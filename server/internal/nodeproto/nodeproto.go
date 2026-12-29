@@ -363,6 +363,9 @@ const (
 	// VisitorGivenID: a visitor's start on a runtime that takes the id it is given (visitor_runtime names it) is kept as the
 	// visitor's, with the process it runs in, before the runtime is asked, and refused if it answers under another id.
 	VisitorGivenID = "visitor_given_id_v1"
+	// VisitorOpencode is VisitorGivenID for a conversation on built-in OpenCode, which runs its tools in a process of its own
+	// or is refused.
+	VisitorOpencode = "visitor_opencode_v1"
 	// OrcaBots: the node answers agentbot.roster and agentbot.items, and agentbot.describe / history / send take a
 	// bot_id they resolve to the bot's open Home Chat (docs/integrations/orca.md "Bots found on a computer",
 	// #16891). Without it the manager finds no bots there; endpoints registered by hand work as before.
@@ -530,7 +533,7 @@ const MarkdownCloseout = "closeout.markdown.v1"
 const BoundaryConstraints = "boundary_constraints_v1"
 
 // Announced is what a node built from this code announces.
-var Announced = []string{MarkdownCloseout, BoundaryConstraints, TaskWorkspace, ScratchWorkspace, SpaceWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, ShareProjectionAgy, CreationReceipt, TodoCreationID, PersonaContracts, ManagerUpdateInventory, MCPWait, InTurnHook, Sessions, SessionExists, SessionsSearch, SessionEchoStatus, SessionImagePreview, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantStyleInstructions, AssistantSegmentClear, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, ModelQueue, HealthSpaces, Preview, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, LauncherSwitchNow, LauncherSwitchIdle, SessionClear, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, NodeUpdateGzip, NativeIdle, PaneNewSpace, MachineDiagnose, MachineStorageUsage, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, PersonaStartedSessionsOnly, NodeLanes, GoalSync, ResumeOutsideHealth, DenyDirs, StartOpID, StartIdempotency, StartSessionID, VisitorIsolation, VisitorCodex, VisitorPiStart, VisitorBinding, VisitorGivenID, OrcaBots, NodeInstance, BrowserSiteAllowlist, NetTunnel, BrowserSecretFill, SecretEnvLaunchers, LocalLaunchers, ComputerSecretFill, ComputerInspect, OwnerLines, DeliveryEvidence, MachinesExec, TelemetryRelay, StopLossSync}
+var Announced = []string{MarkdownCloseout, BoundaryConstraints, TaskWorkspace, ScratchWorkspace, SpaceWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, ShareProjectionAgy, CreationReceipt, TodoCreationID, PersonaContracts, ManagerUpdateInventory, MCPWait, InTurnHook, Sessions, SessionExists, SessionsSearch, SessionEchoStatus, SessionImagePreview, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantStyleInstructions, AssistantSegmentClear, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, ModelQueue, HealthSpaces, Preview, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, LauncherSwitchNow, LauncherSwitchIdle, SessionClear, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, NodeUpdateGzip, NativeIdle, PaneNewSpace, MachineDiagnose, MachineStorageUsage, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, PersonaStartedSessionsOnly, NodeLanes, GoalSync, ResumeOutsideHealth, DenyDirs, StartOpID, StartIdempotency, StartSessionID, VisitorIsolation, VisitorCodex, VisitorPiStart, VisitorBinding, VisitorGivenID, VisitorOpencode, OrcaBots, NodeInstance, BrowserSiteAllowlist, NetTunnel, BrowserSecretFill, SecretEnvLaunchers, LocalLaunchers, ComputerSecretFill, ComputerInspect, OwnerLines, DeliveryEvidence, MachinesExec, TelemetryRelay, StopLossSync, StopLossFallbackSeq}
 
 // TelemetryRelay: the node answers telemetry.spans (proto.MethodTelemetrySpans) with the spans it kept for its manager,
 // and a call keeps it keeping them for a minute (docs/protocol/protocol.md "Spans a node relays"). A manager that
@@ -581,10 +584,16 @@ const SourceSend = "session.source_send"
 // ToolVisibility advertises that the manager sends visibility decisions when a node requests them.
 const ToolVisibility = "tool_visibility"
 
+// DeferredClaudeVersion lets a manager restore a local connection before
+// running the version shell. Only a node that deferred it echoes the feature.
+const DeferredClaudeVersion = "deferred_claude_version_v1"
+
 // NodeInfoQuery is sent by the manager during connection setup.
 type NodeInfoQuery struct {
-	ManagerFeatures  []string `json:"manager_features,omitempty"`
-	RouteEpochPrefix string   `json:"route_epoch_prefix,omitempty"`
+	// ClaudeVersionOnly requests just the deferred field on the same peer.
+	ClaudeVersionOnly bool     `json:"claude_version_only,omitempty"`
+	ManagerFeatures   []string `json:"manager_features,omitempty"`
+	RouteEpochPrefix  string   `json:"route_epoch_prefix,omitempty"`
 	// Replay: where the last manager's reading of this node's connection stopped, handed over when it stopped
 	// (devices/replay.go). A node that still has that connection writes again, before its answer, the events it wrote
 	// on it after that point (rpc.Unread); an older node ignores it.
@@ -624,3 +633,8 @@ func ValidReportOpID(id string) bool {
 	}
 	return true
 }
+
+// NotifyFirstTry: the manager (ManagerFeatures) knows a notification's `spool_live`, the first try of one that its node
+// may send again (#42030), and passes it on without asking its database whether it is a repeat. To a manager that does
+// not announce it, a node sends a first try without an id, as before.
+const NotifyFirstTry = "notify_first_try_v1"

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -117,7 +118,7 @@ func TestToolViewsStrippedBeforeModelRuntimeAcrossAllCallPaths(t *testing.T) {
 	}
 
 	// 1. serveSock mcp.call for assistant + agent pane fallback: no "tool_views" crosses to MCP client.
-	n.panes = map[string]string{"w1:p1": "agent-pane-sess"}
+	n.panes = boundPanes(map[string]string{"w1:p1": "agent-pane-sess"})
 	for _, tc := range []struct {
 		name string
 		req  map[string]any
@@ -236,7 +237,7 @@ func TestToolViewsAttachCorrelateAcrossTranscriptPagesFoldsAndWatches(t *testing
 
 	const sid = "s-tv"
 	n := &Node{home: dir, paths: map[string]string{}, files: map[string]*transcript.File{sid: transcript.NewFile(path)},
-		agents: map[string]host.Agent{}, state: &stateFile{Sessions: map[string]sessionState{}}}
+		panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), state: &stateFile{Sessions: map[string]sessionState{}}}
 
 	// Queue two views (route + cli), then verify BeforeSeq > 0 (allowBind=false) never steals them onto old history!
 	routeRes := proto.ToolResult{ToolViews: []wire.View{testMapView("v-drive", "Drive")}}

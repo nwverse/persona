@@ -456,6 +456,9 @@ final class DemoHub {
                 return data["dirs"] ?? .object([:])
             case "claude-settings", "codex-settings", "agy-settings": return ["settings": .array([])]
             case "claude-dirs": return claudeDirsState(id)
+            case "live-replies":
+                return ["on": .bool(liveReplies[id] ?? true),
+                        "engines": .object(["claude": .bool(liveReplies[id] ?? true), "agy": .bool(liveReplies[id] ?? true)])]
             case "claude-live-replies": return ["on": .bool(liveReplies[id] ?? true)]
             default: throw notFound()
             }
@@ -590,12 +593,37 @@ final class DemoHub {
             modelBindings[id] = ["override": .object(binding), "revision": .number(Double((purpose["revision"]?.int ?? 0) + 1))]
             return try get(p, [:])
         }
-        if p == ["assistant"], method == "PUT", body.object?.count == 1,
-           let mode = body["default_permission_mode"]?.string {
-            var assistant = data["assistant"]?.object ?? [:]
-            assistant["default_permission_mode"] = .string(mode)
-            data["assistant"] = .object(assistant)
-            return try get(p, [:])
+        if p == ["assistant"], method == "PUT", let obj = body.object {
+            if obj.count == 1, let mode = obj["default_permission_mode"]?.string {
+                var assistant = data["assistant"]?.object ?? [:]
+                assistant["default_permission_mode"] = .string(mode)
+                data["assistant"] = .object(assistant)
+                return try get(p, [:])
+            }
+            if let rawTier = obj["permission_tier"]?.string,
+               obj.keys.allSatisfy({ $0 == "permission_tier" || $0 == "confirm_autonomous" }) {
+                let tier = UnifiedPermissionTier.normalize(rawTier)
+                if tier.requiresOwnerConfirmation && obj["confirm_autonomous"]?.bool != true {
+                    throw APIError(status: 400, message: String(localized: "Enabling Full access requires explicit confirmation. [Agent Permissions]"),
+                                   fields: ["code": "full_access_confirmation_required"])
+                }
+                var assistant = data["assistant"]?.object ?? [:]
+                assistant["permission_tier"] = .string(tier.rawValue)
+                assistant["permission_tier_explicit"] = .bool(true)
+                assistant["permission_tiers"] = .array(UnifiedPermissionTier.canonicalOrder.map { .string($0.rawValue) })
+                assistant["default_permission_mode"] = .string(tier.rawValue)
+                assistant["orchestration_policy"] = .string(tier == .bypassPermissions ? "autonomous" : "guided")
+                assistant["auto_approve_reversible_settings"] = .bool(tier == .auto || tier == .bypassPermissions)
+                assistant["park_watch_auto_approve"] = .bool(tier == .bypassPermissions)
+                data["assistant"] = .object(assistant)
+                return try get(p, [:])
+            }
+            if obj.count == 1, let explain = obj["approval_plain_explain"]?.bool {
+                var assistant = data["assistant"]?.object ?? [:]
+                assistant["approval_plain_explain"] = .bool(explain)
+                data["assistant"] = .object(assistant)
+                return try get(p, [:])
+            }
         }
         if let answer = try providers.change(method, p, body) { return answer }
         switch p {
@@ -714,6 +742,28 @@ final class DemoHub {
             return ["ok": true]
         case ("assistant", 4) where p[1] == "tasks": throw refuse() // Run Now
         case ("assistant", 4) where p[1] == "conversations" && p[3] == "pin" && (method == "POST" || method == "DELETE"):
+            #if DEBUG
+            if UserDefaults.standard.bool(forKey: "showSampleOrthogonalPins"),
+               case .object(var assistant) = data["assistant"] {
+                let id = p[2]
+                let machineID = assistant["machine_id"]?.string ?? "server"
+                var pins = assistant["pinned_conversations"]?.array ?? []
+                let wasPinned = pins.contains { $0["conversation_id"]?.string == id }
+                if method == "POST" {
+                    if !wasPinned {
+                        pins.insert(.object(["conversation_id": .string(id), "machine_id": .string(machineID)]), at: 0)
+                    }
+                    assistant["pinned_conversations"] = .array(pins)
+                    data["assistant"] = .object(assistant)
+                    return ["conversation_id": .string(id), "pinned": .bool(true), "changed": .bool(!wasPinned)]
+                } else {
+                    pins.removeAll { $0["conversation_id"]?.string == id }
+                    assistant["pinned_conversations"] = .array(pins)
+                    data["assistant"] = .object(assistant)
+                    return ["conversation_id": .string(id), "pinned": .bool(false), "changed": .bool(wasPinned)]
+                }
+            }
+            #endif
             throw refuse()
         case ("assistant", 4) where p[1] == "directions" && p[3] == "end-and-pin" && method == "POST":
             throw refuse()
@@ -774,6 +824,11 @@ final class DemoHub {
                 return .object(o)
             }
             return ["ok": true]
+        case ("machines", 3) where p[2] == "live-replies" && method == "PUT":
+            guard let on = body["on"]?.bool else { throw refuse() }
+            liveReplies[p[1]] = on
+            return ["on": .bool(on),
+                    "engines": .object(["claude": .bool(on), "agy": .bool(on)])]
         case ("machines", 3) where p[2] == "claude-live-replies" && method == "PUT":
             guard let on = body["on"]?.bool else { throw refuse() }
             liveReplies[p[1]] = on

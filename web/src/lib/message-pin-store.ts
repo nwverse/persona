@@ -12,6 +12,8 @@ export const PIN_TEXT_MAX = 16_000;
 export type MessagePinRole = "assistant" | "user";
 
 export interface MessagePin {
+  /** Previous address kept for a reading panel opened before this anchor was relinked. */
+  previousId?: string;
   /** Stable message/item identifier (`item.id` or `UserMessage.id`). */
   id: string;
   /** Optional `ChatLine.id` (`seg:...`) for direct NavRail turn matching. */
@@ -21,15 +23,31 @@ export interface MessagePin {
   excerpt: string;
   /** Bounded full text preserved for side-panel reading without extra network calls. */
   text: string;
+  generation?: string;
   /** Optional original message timestamp. */
   ts?: string;
   /** Epoch milliseconds when this anchor was pinned. */
   pinnedAt: number;
 }
 
+/** Numeric addresses can be reused even when the replacement has identical words. */
+export function matchesPin(pin: MessagePin, generation?: string, ts?: string) {
+  if (pin.role !== "user" || !/^\d+#\d+$/.test(pin.id)) return true;
+  if (pin.generation) return pin.generation === generation;
+  return !!pin.ts && !!ts && Date.parse(pin.ts) === Date.parse(ts);
+}
+
 export interface PinJumpTarget {
   id: string;
   lineId?: string;
+}
+
+/** Keep the original time on saved position links. A different input can reuse the position after a rewind. */
+export function savedInputTarget(id: string, role: string, ts?: string, proof?: string) {
+  if (role !== "user" || !/^\d+#\d+$/.test(id)) return id;
+  const time = Date.parse(ts ?? "");
+  const stamp = Number.isFinite(time) ? time || "epoch" : "none";
+  return `input-at:${stamp}:${proof ? proof + ":" : ""}${id}`;
 }
 
 export const EMPTY_MESSAGE_PINS: readonly MessagePin[] = Object.freeze([]);
@@ -105,6 +123,8 @@ function parsePin(entry: unknown): MessagePin | null {
   };
   if (typeof obj.lineId === "string" && obj.lineId.trim()) pin.lineId = obj.lineId;
   if (typeof obj.ts === "string" && obj.ts.trim()) pin.ts = obj.ts;
+  if (typeof obj.generation === "string" && /^[a-f0-9]{32}$/.test(obj.generation)) pin.generation = obj.generation;
+  if (typeof obj.previousId === "string" && obj.previousId) pin.previousId = obj.previousId;
   return Object.freeze(pin);
 }
 

@@ -1,0 +1,256 @@
+{
+  "cases": [
+    {
+      "name": "recommendation_plan_all_leaves_and_states",
+      "input": {
+        "patch": {
+          "owner": {
+            "kind": "hub_public",
+            "hub_scope": "example-hub",
+            "manager_id": "layout-manager"
+          },
+          "revision": "r1",
+          "operations": [
+            {
+              "op": "apply_plan",
+              "revision": "r1",
+              "plan_digest": "plan-digest-rec-1",
+              "scope": "web:regular",
+              "source": {
+                "kind": "recommendation"
+              },
+              "selected": [
+                "core/agents.history-actions:core/agents.history-filter:visibility",
+                "core/agents.history-actions::order"
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "plan": {
+          "owner": {
+            "kind": "hub_public",
+            "hub_scope": "example-hub",
+            "manager_id": "layout-manager"
+          },
+          "revision": "r1",
+          "scope": "web:regular",
+          "source": {
+            "kind": "recommendation"
+          },
+          "plan_digest": "plan-digest-rec-1",
+          "changes": [
+            {
+              "key": "core/agents.history-actions:core/agents.history-new:binding",
+              "region_id": "core/agents.history-actions",
+              "id": "core/agents.history-new",
+              "leaf": "binding",
+              "write_scope": "web:regular",
+              "target": {
+                "visibility": "hidden",
+                "slot": "in-composer-left",
+                "entry_variant": "compact"
+              },
+              "state": "new"
+            },
+            {
+              "key": "core/agents.history-actions:core/agents.history-filter:visibility",
+              "region_id": "core/agents.history-actions",
+              "id": "core/agents.history-filter",
+              "leaf": "visibility",
+              "write_scope": "web:regular",
+              "current": {
+                "visibility": "pinned"
+              },
+              "target": {
+                "visibility": "more"
+              },
+              "state": "update"
+            },
+            {
+              "key": "core/composer.actions:core/composer.model:slot",
+              "region_id": "core/composer.actions",
+              "id": "core/composer.model",
+              "leaf": "slot",
+              "write_scope": "web:regular",
+              "current": {
+                "slot": "bottom-bar"
+              },
+              "target": {
+                "slot": "in-composer-left"
+              },
+              "state": "overrides"
+            },
+            {
+              "key": "core/composer.actions:core/composer.model:entry_variant",
+              "region_id": "core/composer.actions",
+              "id": "core/composer.model",
+              "leaf": "entry_variant",
+              "write_scope": "web:regular",
+              "current": {
+                "entry_variant": "compact"
+              },
+              "target": {
+                "entry_variant": "full"
+              },
+              "state": "dormant"
+            },
+            {
+              "key": "core/agents.history-actions::order",
+              "region_id": "core/agents.history-actions",
+              "leaf": "order",
+              "write_scope": "web:regular",
+              "current": {
+                "order": [
+                  "core/agents.history-filter",
+                  "core/agents.history-refresh"
+                ]
+              },
+              "target": {
+                "order": [
+                  "core/agents.history-refresh",
+                  "core/agents.history-filter"
+                ]
+              },
+              "state": "update"
+            },
+            {
+              "key": "core/agents.history-actions::limit",
+              "region_id": "core/agents.history-actions",
+              "leaf": "limit",
+              "write_scope": "web:regular",
+              "current": {
+                "limit": 0
+              },
+              "target": {
+                "limit": 3
+              },
+              "state": "overrides"
+            },
+            {
+              "key": "core/agents.history-actions::variant",
+              "region_id": "core/agents.history-actions",
+              "leaf": "variant",
+              "write_scope": "web:regular",
+              "current": {
+                "variant": "standard"
+              },
+              "target": {
+                "variant": "dense"
+              },
+              "state": "update"
+            },
+            {
+              "key": "core/navigation.sidebar-conversations::indent",
+              "region_id": "core/navigation.sidebar-conversations",
+              "leaf": "indent",
+              "write_scope": "web:regular",
+              "current": {
+                "indent": {
+                  "heading_units": 1,
+                  "row_units": 2,
+                  "anchor": "disclosure"
+                }
+              },
+              "target": {
+                "indent": {
+                  "heading_units": 0,
+                  "row_units": 1,
+                  "anchor": "dot"
+                }
+              },
+              "state": "update"
+            }
+          ]
+        },
+        "rejection": {
+          "code": "plan_conflict",
+          "reread": true
+        }
+      }
+    },
+    {
+      "name": "preset_plan_with_timeline_position",
+      "input": {
+        "patch": {
+          "owner": {
+            "kind": "hub_public",
+            "hub_scope": "example-hub",
+            "manager_id": "layout-manager"
+          },
+          "revision": "r1",
+          "operations": [
+            {
+              "op": "apply_plan",
+              "revision": "r1",
+              "plan_digest": "plan-digest-preset-1",
+              "scope": "web:regular",
+              "source": {
+                "kind": "preset",
+                "preset_id": "compact_focus"
+              },
+              "selected": [
+                "core/agents.history-actions::limit",
+                "timeline:mode_change:position",
+                "timeline:patrol_followup:position"
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "plan": {
+          "owner": {
+            "kind": "hub_public",
+            "hub_scope": "example-hub",
+            "manager_id": "layout-manager"
+          },
+          "revision": "r1",
+          "scope": "web:regular",
+          "source": {
+            "kind": "preset",
+            "preset_id": "compact_focus"
+          },
+          "plan_digest": "plan-digest-preset-1",
+          "changes": [
+            {
+              "key": "core/agents.history-actions::limit",
+              "region_id": "core/agents.history-actions",
+              "leaf": "limit",
+              "write_scope": "web:regular",
+              "current": {
+                "limit": 0
+              },
+              "target": {
+                "limit": 3
+              },
+              "state": "update"
+            }
+          ],
+          "timeline_changes": [
+            {
+              "key": "timeline:mode_change:position",
+              "class_id": "mode_change",
+              "write_scope": "global",
+              "current": "outside",
+              "target": "inside",
+              "state": "update"
+            },
+            {
+              "key": "timeline:patrol_followup:position",
+              "class_id": "patrol_followup",
+              "write_scope": "global",
+              "target": "inside",
+              "state": "new"
+            }
+          ]
+        },
+        "rejection": {
+          "code": "plan_conflict",
+          "reread": true
+        }
+      }
+    }
+  ]
+}

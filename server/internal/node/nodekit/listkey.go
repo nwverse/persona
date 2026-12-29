@@ -86,6 +86,12 @@ func ListKeyWithCompleteness(list []proto.Session, size int, incomplete bool) st
 				w.int(unixOf(&h.SaidAt), '/')
 				w.int(unixOf(&h.RuntimeReadAt), '/')
 			}
+			if bot := s.Bot(); bot != nil {
+				w.b.WriteString("bot:")
+				w.quote(string(bot.ID), '/')
+				w.quote(bot.Name, '/')
+				w.str(strconv.FormatBool(bot.Home), '/')
+			}
 			w.str(strconv.FormatBool(h.AgentIntroduced), '\n')
 		}
 		if a := s.Aliases(); len(a) > 0 { // the ids its conversation went by, which the manager finds it by (agyaliases.go)
@@ -368,8 +374,14 @@ func (w *keyWriter) caps(c *proto.SessionCapabilities) {
 	if c.QueueSendNow != nil {
 		w.b.WriteString(" queue_send_now=" + strconv.FormatBool(*c.QueueSendNow))
 	}
+	if c.QueueWithdraw != nil {
+		w.b.WriteString(fmt.Sprintf(" queue_withdraw=%q", *c.QueueWithdraw))
+	}
 	if c.EditInPlace {
 		w.b.WriteString(" edit_in_place=true")
+	}
+	if c.QueueExpected {
+		w.b.WriteString(" queue_expected=true")
 	}
 	if c.PluginInput {
 		w.b.WriteString(" plugin_input=true")

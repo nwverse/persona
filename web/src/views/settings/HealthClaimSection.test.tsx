@@ -37,6 +37,19 @@ const OFFICIAL_HEALTH: HubExtensionDetail = {
   auto_upgrade: true,
 };
 
+const HASHED_OFFICIAL_HEALTH: HubExtensionDetail = {
+  ...OFFICIAL_HEALTH,
+  market: "a1b2c3d4e5",
+  origin: "market:a1b2c3d4e5/health",
+  market_signature: { state: "official", key_id: "0123456789abcdef" },
+};
+
+const RETIRED_KEY_HEALTH: HubExtensionDetail = {
+  ...HASHED_OFFICIAL_HEALTH,
+  official_package: true,
+  market_signature: { state: "market_invalid", key_id: "fedcba9876543210" },
+};
+
 const BASE_TARGET = {
   extension: "health",
   storage_key: "official/health",
@@ -265,8 +278,12 @@ describe("HealthClaimSection", () => {
     { label: "non-health extension", ext: { ...OFFICIAL_HEALTH, id: "example-extension", name: "Example", origin: "market:official/example-extension" } },
     { label: "built-in health", ext: { ...OFFICIAL_HEALTH, source: "builtin", origin: undefined } },
     { label: "third-party market health", ext: { ...OFFICIAL_HEALTH, origin: "market:thirdparty/health" } },
+    { label: "signed third-party health", ext: { ...OFFICIAL_HEALTH, origin: "market:thirdparty/health", market: "thirdparty", market_signature: { state: "signed", key_id: "abcdef1234567890" } } },
+    { label: "spoofed official market id with non-official signature", ext: { ...OFFICIAL_HEALTH, origin: "market:official/health", market: "official", market_signature: { state: "market_invalid" } } },
+    { label: "manager-rejected health with an official market signature", ext: { ...HASHED_OFFICIAL_HEALTH, official_package: false } },
+    { label: "manager-rejected health with the legacy official market id", ext: { ...OFFICIAL_HEALTH, origin: undefined, market: "official", official_package: false } },
     { label: "local file health", ext: { ...OFFICIAL_HEALTH, origin: "file:/tmp/health.tar.gz" } },
-    { label: "attached health", ext: { ...OFFICIAL_HEALTH, attached: { online: true } } },
+    { label: "attached health", ext: { ...RETIRED_KEY_HEALTH, attached: { online: true } } },
   ])("renders nothing and makes zero claim requests for $label", async ({ ext }) => {
     renderDetail(ext);
     await flush();
@@ -283,9 +300,9 @@ describe("HealthClaimSection", () => {
     expect(claimRequests()[0].method).toBe("GET");
   });
 
-  it("surfaces FROZEN recovery guidance, resume, and abort even when official health is disabled", async () => {
+  it("surfaces FROZEN recovery for a disabled retired-key installation with an invalid catalog signature", async () => {
     statusResponse = { status: 200, body: FROZEN_VIEW };
-    renderDetail({ ...OFFICIAL_HEALTH, enabled: false });
+    renderDetail({ ...RETIRED_KEY_HEALTH, enabled: false });
     await flush();
 
     expect(claimDisclosureButton()!.getAttribute("aria-expanded")).toBe("true");
@@ -341,7 +358,7 @@ describe("HealthClaimSection", () => {
     expect(disclosureBtn).not.toBeNull();
     expect(disclosureBtn.getAttribute("aria-expanded")).toBe("false");
     expect(disclosureBtn.textContent).toContain("Health 数据接管");
-    expect(disclosureBtn.textContent).toContain("当前沿用内置 Health");
+    expect(disclosureBtn.textContent).toContain("健康功能停用中，接管后恢复");
 
     // Expand section: takeover button is disabled before preflight.
     act(() => disclosureBtn.click());
@@ -559,7 +576,7 @@ describe("HealthClaimSection", () => {
     const abortReq = claimRequests().find((r) => r.method === "POST" && r.url.includes("/abort"))!;
     expect(abortReq.body).toEqual({ migration_id: "hm4_paused_run_99" });
     expect(host.querySelector('[data-health-claim-state="LEGACY"]')).not.toBeNull();
-    expect(host.textContent).toContain("已恢复为内置 Health 管理");
+    expect(host.textContent).toContain("在此扩展接管之前健康功能仍然停用");
   });
 
   it("surfaces recovery guidance when execute fails with 409 health_claim_failed", async () => {
@@ -621,5 +638,23 @@ describe("HealthClaimSection", () => {
     await flush();
     expect(host.querySelector<HTMLButtonElement>('[data-testid="health-claim-resume-btn"]')!.disabled).toBe(true);
     expect(host.querySelector<HTMLButtonElement>('[data-testid="health-claim-abort-open-btn"]')!.disabled).toBe(true);
+  });
+
+  it.each([
+    { label: "a current-key official package", ext: { ...HASHED_OFFICIAL_HEALTH, official_package: true } },
+    { label: "a retired-key official package with an invalid catalog signature", ext: RETIRED_KEY_HEALTH },
+    { label: "an older manager's official market signature", ext: HASHED_OFFICIAL_HEALTH },
+    { label: "the legacy official market id", ext: { ...OFFICIAL_HEALTH, origin: undefined, market: "official" } },
+  ])("renders takeover UI for $label", async ({ ext }) => {
+    renderDetail(ext);
+    await flush();
+
+    expect(claimDisclosureButton()).not.toBeNull();
+    expect(claimRequests()).toHaveLength(1);
+    expect(claimRequests()[0].method).toBe("GET");
+    act(() => claimDisclosureButton()!.click());
+    await flush();
+    expect(host.querySelector('[data-health-claim-state="LEGACY"]')).not.toBeNull();
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="health-claim-preflight-btn"]')).not.toBeNull();
   });
 });

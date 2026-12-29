@@ -4,18 +4,14 @@ package node
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -139,23 +135,26 @@ func TestCodexDaemonApprovalCardsAndRefusal(t *testing.T) {
 	}
 }
 
+// daemonQuestion writes the thread's history: it asks an async question, and then holds more.
+func daemonQuestion(t *testing.T, n *Node, more string) string {
+	t.Helper()
+	dir := filepath.Join(n.home, ".codex", "sessions", time.Now().Format("2006"), time.Now().Format("01"), time.Now().Format("02"))
+	path := filepath.Join(dir, "rollout-2026-11-02T10-00-00-"+remoteRaw+".jsonl")
+	history := cxToday(strings.Replace(cxMeta, cxID, remoteRaw, 1)+"\n"+cxAsyncCall+more) + "\n"
+	if err := errors.Join(os.MkdirAll(dir, 0o700), os.WriteFile(path, []byte(history), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	n.registerCodex(filepath.Join(n.home, ".codex"), remoteRaw, path)
+	return path
+}
+
 // An async question of a joined thread is answered with the reply envelope as a message on the app-server.
 func TestCodexDaemonAsyncAnswer(t *testing.T) {
 	n, f, _, _ := daemonPane(t)
 	old := codexPoll
 	codexPoll = 10 * time.Millisecond
 	t.Cleanup(func() { codexPoll = old })
-	day := time.Now()
-	dir := filepath.Join(n.home, ".codex", "sessions", day.Format("2006"), day.Format("01"), day.Format("02"))
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "rollout-2026-11-02T10-00-00-"+remoteRaw+".jsonl")
-	meta := strings.Replace(cxMeta, cxID, remoteRaw, 1)
-	if err := os.WriteFile(path, []byte(cxToday(meta+"\n"+cxAsyncCall)+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	n.registerCodex(filepath.Join(n.home, ".codex"), remoteRaw, path)
+	path := daemonQuestion(t, n, "")
 	n.joinCodexPanes(context.Background())
 	waitFor(t, "joined", func() bool { return n.codexJoined(remoteRaw) })
 	cards := n.codexCardsNow(context.Background(), "")
@@ -191,24 +190,10 @@ func TestCodexDaemonBusyAnswerSteersWithoutQueueOrTerminal(t *testing.T) {
 			old := codexPoll
 			codexPoll = 10 * time.Millisecond
 			t.Cleanup(func() { codexPoll = old })
-			day := time.Now()
-			dir := filepath.Join(n.home, ".codex", "sessions", day.Format("2006"), day.Format("01"), day.Format("02"))
-			if err := os.MkdirAll(dir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			path := filepath.Join(dir, "rollout-2026-11-02T10-00-00-"+remoteRaw+".jsonl")
-			meta := strings.Replace(cxMeta, cxID, remoteRaw, 1)
-			if err := os.WriteFile(path, []byte(cxToday(meta+"\n"+cxAsyncCall+"\n"+`{"type":"event_msg","payload":{"type":"task_started","turn_id":"busy-turn"}}`)+"\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			n.registerCodex(filepath.Join(n.home, ".codex"), remoteRaw, path)
+			path := daemonQuestion(t, n, "\n"+`{"type":"event_msg","payload":{"type":"task_started","turn_id":"busy-turn"}}`)
 			n.joinCodexPanes(context.Background())
 			waitFor(t, "joined", func() bool { return n.codexJoined(remoteRaw) })
-			c.mu.Lock()
-			thread := c.threads[remoteRaw]
-			thread.status, thread.turn = proto.StatusWorking, "busy-turn"
-			c.threads[remoteRaw] = thread
-			c.mu.Unlock()
+			changeThread(c, func(t *remoteThread) { t.status, t.turn = proto.StatusWorking, "busy-turn" })
 			cards := n.codexCardsNow(context.Background(), "")
 			if len(cards) != 1 || !cards[0].ask.Async {
 				t.Fatalf("cards %+v", cards)
@@ -219,11 +204,7 @@ func TestCodexDaemonBusyAnswerSteersWithoutQueueOrTerminal(t *testing.T) {
 					if name != "turn/interrupt" {
 						return nil, false
 					}
-					c.mu.Lock()
-					thread := c.threads[remoteRaw]
-					thread.status, thread.turn = proto.StatusIdle, ""
-					c.threads[remoteRaw] = thread
-					c.mu.Unlock()
+					changeThread(c, func(t *remoteThread) { t.status, t.turn = proto.StatusIdle, "" })
 					appendLine(t, path, `{"type":"event_msg","payload":{"type":"turn_aborted"}}`)
 					return map[string]any{}, true
 				}
@@ -266,47 +247,5 @@ func TestCodexDaemonBusyAnswerSteersWithoutQueueOrTerminal(t *testing.T) {
 			}
 
 		})
-	}
-}
-
-// 0.163's control sockets are aliases: only the target Codex itself computes is followed.
-func TestCodexSocketPathAlias(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o700); err != nil { // as Codex makes app-server-control/ (a umask may leave it group-writable)
-		t.Fatal(err)
-	}
-	alias := filepath.Join(dir, "app-server-control.sock")
-	parent, _ := filepath.EvalSymlinks(dir)
-	tmp, _ := filepath.EvalSymlinks("/tmp")
-	sum := sha256.Sum256([]byte(filepath.Join(parent, "app-server-control.sock")))
-	want := filepath.Join(tmp, "codex-daemon-"+strconv.Itoa(os.Geteuid()), hex.EncodeToString(sum[:]))
-	if err := os.Symlink(want, alias); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := codexdaemon.SocketPath(alias); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("dangling alias: %v", err)
-	}
-	if err := os.Mkdir(filepath.Dir(want), 0o700); err == nil {
-		t.Cleanup(func() { _ = os.Remove(filepath.Dir(want)) })
-	} else if !errors.Is(err, os.ErrExist) {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(want, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Remove(want) })
-	if got, err := codexdaemon.SocketPath(alias); err != nil || got != want {
-		t.Errorf("alias: %q %v, want %q", got, err, want)
-	}
-	other := filepath.Join(dir, "other.sock")
-	if err := os.Symlink(filepath.Join(tmp, "somewhere-else"), other); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := codexdaemon.SocketPath(other); err == nil {
-		t.Error("a symlink to anywhere else was followed")
-	}
-	plain := filepath.Join(dir, "plain.sock")
-	if got, err := codexdaemon.SocketPath(plain); err != nil || got != plain {
-		t.Errorf("plain: %q %v", got, err)
 	}
 }

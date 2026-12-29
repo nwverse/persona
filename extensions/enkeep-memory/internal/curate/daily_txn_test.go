@@ -285,9 +285,7 @@ func TestDailyTxn_StopBeforeCommitLeavesDiskAndResumesInProcess(t *testing.T) {
 						t.Errorf("step %s: %d + %d call(s), want %d", s, first[s], got2[s], n)
 					}
 				}
-				if gotPrint := ckptFingerprint(t, dir); gotPrint != wantPrint {
-					t.Fatalf("resumed day differs from the uninterrupted one:\n--- resumed\n%s\n--- uninterrupted\n%s", gotPrint, wantPrint)
-				}
+				assertCkptEqual(t, ckptFingerprint(t, dir), wantPrint, "resumed day")
 			})
 		}
 	}
@@ -360,9 +358,7 @@ func TestDailyTxn_ModelHeldKeepsCheckpointAndDone(t *testing.T) {
 			t.Errorf("step %s: %d + %d call(s), want %d", s, first[s], got2[s], n)
 		}
 	}
-	if gotPrint := ckptFingerprint(t, dir); gotPrint != wantPrint {
-		t.Fatalf("day after the hold differs from the uninterrupted one:\n--- after\n%s\n--- uninterrupted\n%s", gotPrint, wantPrint)
-	}
+	assertCkptEqual(t, ckptFingerprint(t, dir), wantPrint, "day after the hold")
 }
 
 // TestDailyTxn_ForcedRerunMarkersCommitWithTheDay stops a forced day in its stance pass: the caller's markers (the
@@ -777,9 +773,7 @@ func TestDailyTxn_HubMovesOnWhileStoppedNoCallAskedTwice(t *testing.T) {
 					t.Errorf("step %s: %d + %d call(s), want %d", s, first[s], got2[s], n)
 				}
 			}
-			if gotPrint := ckptFingerprint(t, dir); gotPrint != wantPrint {
-				t.Fatalf("resumed day differs from the uninterrupted one:\n--- resumed\n%s\n--- uninterrupted\n%s", gotPrint, wantPrint)
-			}
+			assertCkptEqual(t, ckptFingerprint(t, dir), wantPrint, "resumed day")
 		})
 	}
 }

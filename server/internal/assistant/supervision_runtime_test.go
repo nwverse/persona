@@ -426,10 +426,9 @@ func TestCapableRuntimeSideChatSupervisesOwnTasks(t *testing.T) {
 	}
 	failSupervisionIf(t, todoNow(s, task.ID).DoneAt == nil, "the capable runtime side chat's review did not close the task")
 	// Closing the last task keeps the fixed safety instruction and side role stable; later calls are re-checked live (#41245).
-	if got := mustSupervisionInstructions(t, s, ctx, "server", side.SessionID); got != prompts.RenderSupervisionSafety() {
-		t.Fatalf("closed-task side chat lost the fixed safety instruction (%d bytes)", len(got))
-	}
+	failSupervisionIf(t, mustSupervisionInstructions(t, s, ctx, "server", side.SessionID) != prompts.RenderSupervisionSafety(), "closed-task side chat lost the fixed safety instruction")
 }
+
 // A capable runtime leader keeps its own supervision signals (not diverted to the background supervisor), and a
 // capable runtime background supervisor stays recognized by backgroundThere and reviews main-chat tasks with policy.
 func TestCapableRuntimeLeaderAndBackgroundSupervisor(t *testing.T) {

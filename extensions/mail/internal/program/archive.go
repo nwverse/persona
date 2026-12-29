@@ -65,6 +65,12 @@ func (r *archiveRotation) forget(id MailAccountID) {
 	delete(r.accounts, id)
 }
 
+func (r *archiveRotation) clear() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	clear(r.accounts)
+}
+
 // Order by discovery attempt, including timeouts. A sequence also orders
 // attempts made within the same clock tick.
 func (r *archiveRotation) order(accounts []MailAccount) {
@@ -274,7 +280,9 @@ func (r *archiveRotation) collect(parent context.Context, s ArchiveSource, curso
 					text = full.Text
 				}
 				if !stopped() {
-					if errors.Is(err, mailwire.ErrLoginRefused) {
+					if errors.Is(err, portable.ErrMessageTooLarge) {
+						logf("mail: %s: archive skipped oversized body for uid %d: %v", a.ID, m.UID, err)
+					} else if errors.Is(err, mailwire.ErrLoginRefused) {
 						// A refused IMAP session also blocks folder reads. Other
 						// sources may still provide summaries after a body refusal.
 						scan.skip = errors.Is(err, portable.ErrLoginRefused)

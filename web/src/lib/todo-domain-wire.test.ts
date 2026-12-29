@@ -8,13 +8,13 @@ import {
   moduleFeatureEnabled,
   narrowWaitingFallback,
   personalItemToTodo,
-  splitTodoPatchByDomain,
   strictClosedManagerIds,
   taskDetailEnrichmentNeeded,
   taskDetailToTodoRow,
   taskDomainBackboneEnabled,
   taskSummaryToTodo,
 } from "./todo-domain-wire";
+import { splitTodoPatchByDomain } from "./todo-patch-split";
 import { failedToStart, todoStatus } from "./todos";
 
 const summary = (over: Partial<TaskSummary> = {}): TaskSummary =>
@@ -28,12 +28,11 @@ const summary = (over: Partial<TaskSummary> = {}): TaskSummary =>
   }) as TaskSummary;
 
 describe("taskDomainBackboneEnabled", () => {
-  it("is on only with the contract feature or kernel flag", () => {
-    expect(taskDomainBackboneEnabled([], false)).toBe(false);
-    expect(taskDomainBackboneEnabled(undefined, undefined)).toBe(false);
-    expect(taskDomainBackboneEnabled(["other"], false)).toBe(false);
-    expect(taskDomainBackboneEnabled(["tasks_contracts_v1"], false)).toBe(true);
-    expect(taskDomainBackboneEnabled([], true)).toBe(true);
+  it("is on only with the contract feature", () => {
+    expect(taskDomainBackboneEnabled([])).toBe(false);
+    expect(taskDomainBackboneEnabled(undefined)).toBe(false);
+    expect(taskDomainBackboneEnabled(["other"])).toBe(false);
+    expect(taskDomainBackboneEnabled(["tasks_contracts_v1"])).toBe(true);
   });
 });
 
@@ -382,5 +381,23 @@ describe("strictClosedManagerIds", () => {
   it("falls back to row stamps and the local default before the roster lands", () => {
     expect(strictClosedManagerIds(null, ["m-row"], "assistant")).toEqual(["m-row", "assistant"]);
     expect(strictClosedManagerIds(undefined, [], "assistant")).toEqual(["assistant"]);
+  });
+});
+
+describe("task freshness wire", () => {
+  it("keeps the server freshness group through the summary and detail adapters", () => {
+    const row = taskSummaryToTodo(summary({ phase: "needs_you", freshness: "recheck", freshness_reason: "needs_recheck_age" }));
+    expect(row.freshness).toBe("recheck");
+    expect(row.freshness_reason).toBe("needs_recheck_age");
+    const detail = taskDetailToTodoRow({
+      ...summary({ phase: "needs_you", freshness: "recheck", freshness_reason: "needs_recheck_age" }),
+      notes: "",
+      created_at: "2026-12-01T00:00:00Z",
+      done_at: null,
+      quiet: false,
+      agents: [],
+    } as unknown as TaskDetailRow);
+    expect(detail?.freshness).toBe("recheck");
+    expect(detail?.freshness_reason).toBe("needs_recheck_age");
   });
 });

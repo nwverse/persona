@@ -28,7 +28,7 @@ test("AC1: an offline saved-hub launch keeps its owner, partition and saved addr
   assert.doesNotMatch(recovery, /hubWindow\.replace\(\)/, "startup failure must not retire the saved hub's generation");
 
   const showMain = section(main, "async function showMain", "async function showSetup");
-  assert.ok(showMain.indexOf("const owner = hub;") < showMain.indexOf("new BrowserWindow"));
+  assert.ok(showMain.indexOf("const owner = hub;") < showMain.indexOf("new WebContentsView"));
   assert.match(showMain, /partition: hubPartition\(owner\)/, "the retry owner must retain its authenticated session partition");
 });
 
@@ -166,4 +166,15 @@ test("open-url delegates through navigateFromDeepLink so destroyed or missing ma
   const openUrl = section(main, 'app.on("open-url"', "app.whenReady().then");
   assert.doesNotMatch(openUrl, /if \(mainWindow\)/, "open-url must not gate on unguarded mainWindow or bypass showSetup()");
   assert.match(openUrl, /navigateFromDeepLink\(raw\)/, "open-url must delegate to navigateFromDeepLink(raw)");
+});
+
+test("a failed store().update during setup connect restores previousHub instead of clearing hub", async () => {
+  const main = await source("main.ts");
+  const connect = section(main, "connect: async", "await setup.loadURL(SETUP_URL)");
+  const persistCatch = section(connect, "attempt.persisting = true;", "Could not save the hub connection.");
+  const rollback = persistCatch.slice(persistCatch.indexOf("} catch (error)"));
+  assert.doesNotMatch(rollback, /\bhub\s*=\s*undefined\b/, "persistence failure rollback must not wipe the previously saved hub");
+  assert.match(rollback, /\bhub\s*=\s*previousHub\b/, "persistence failure rollback must restore previousHub alongside previousRoute and previousPins");
+  assert.match(rollback, /\bpendingInitialURL\s*=\s*undefined\b/, "persistence failure rollback must clear any unconsumed initial URL token");
+  assert.match(rollback, /\bconnectionFailed\s*=\s*attempt\.previousConnectionFailed\b/, "persistence failure rollback must restore previousConnectionFailed");
 });

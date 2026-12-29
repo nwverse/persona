@@ -33,7 +33,7 @@ func TestRapidTerminalQueueModel(t *testing.T) {
 		}
 		for range rapid.IntRange(1, 120).Draw(rt, "operations") {
 			view := views[rapid.IntRange(0, len(views)-1).Draw(rt, "view")]
-			switch rapid.IntRange(0, 3).Draw(rt, "operation") {
+			switch rapid.IntRange(0, 4).Draw(rt, "operation") {
 			case 0:
 				q.Open(view)
 				purge(view)
@@ -66,26 +66,45 @@ func TestRapidTerminalQueueModel(t *testing.T) {
 					if !ok || !bytes.Equal(got, model[0].data) {
 						rt.Fatalf("FIFO frame = %q, %v; want %q", got, ok, model[0].data)
 					}
+					if model[0].end {
+						delete(states, model[0].view)
+					}
 					model = model[1:]
 				}
 			case 3:
 				q.CloseView(view)
 				purge(view)
 				delete(states, view)
+			case 4:
+				seq++
+				end := encodedFrame(seq, 4)
+				got := q.EndView(view, end)
+				want := states[view]
+				if want {
+					states[view] = false
+					model = append(model, terminalFrame{view: view, data: end, end: true})
+				}
+				if got != want {
+					rt.Fatalf("end admission = %v, want %v", got, want)
+				}
 			}
-			if len(model) > maxFrames || len(model) > 1 && modelBytes(model) > maxBytes {
-				rt.Fatalf("model exceeded bounds: %d frames, %d bytes", len(model), modelBytes(model))
+			dataFrames, dataBytes := modelDataUsage(model)
+			if dataFrames > maxFrames || dataFrames > 1 && dataBytes > maxBytes {
+				rt.Fatalf("model exceeded data bounds: %d frames, %d bytes", dataFrames, dataBytes)
 			}
 			q.mu.Lock()
 			if len(q.frames) != len(model) || q.bytes != modelBytes(model) {
 				rt.Fatalf("queue depth = %d/%d, model = %d/%d", len(q.frames), q.bytes, len(model), modelBytes(model))
 			}
 			for i := range model {
-				if q.frames[i].view != model[i].view || !bytes.Equal(q.frames[i].data, model[i].data) {
+				if q.frames[i].view != model[i].view || q.frames[i].end != model[i].end || !bytes.Equal(q.frames[i].data, model[i].data) {
 					rt.Fatalf("frame %d differs", i)
 				}
 			}
 			q.mu.Unlock()
+			if q.ViewCount() != len(states) {
+				rt.Fatalf("view count = %d, model = %d", q.ViewCount(), len(states))
+			}
 			got := counters.Snapshot()
 			if got.TerminalFramesDroppedTotal != drops || got.TerminalViewAbortsTotal != aborts {
 				rt.Fatalf("counters = %+v, want drops=%d aborts=%d", got, drops, aborts)
@@ -100,4 +119,15 @@ func modelBytes(frames []terminalFrame) int {
 		total += len(f.data)
 	}
 	return total
+}
+
+func modelDataUsage(frames []terminalFrame) (int, int) {
+	count, bytes := 0, 0
+	for _, f := range frames {
+		if !f.end {
+			count++
+			bytes += len(f.data)
+		}
+	}
+	return count, bytes
 }

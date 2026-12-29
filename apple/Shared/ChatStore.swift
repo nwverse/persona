@@ -42,10 +42,20 @@ nonisolated extension ChatRow {
 
     var isUserInput: Bool { userInput != nil }
 
+    /// The item of an assistant answer row (words or HTML page, matching `ItemKind.answerKinds`, #41874).
+    var answerItem: Item? {
+        switch self {
+        case .assistant(let i), .page(let i): i
+        default: nil
+        }
+    }
+
+    var isAnswer: Bool { answerItem != nil }
+
     /// The transcript items the row was built from.
     var items: [Item] {
         switch self {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i), .backgroundFold(let i): [i]
+        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .page(let i), .recap(let i), .backgroundFold(let i): [i]
         case .tools(let steps): steps.flatMap { step in
             switch step {
             case .call(let call): [call.use] + [call.result].compactMap { $0 }
@@ -63,6 +73,8 @@ nonisolated enum ChatRow: Identifiable, Hashable, Sendable {
     case tools([ToolStep])
     case notice(Item)
     case image(Item)
+    /// An HTML page the reply shows (`Item.visualization`, #41217): part of the answer, never of the work.
+    case page(Item)
     case recap(Item)
     /// A server-side cross-turn background fold placeholder (`Item.fold.scope == "background"`): one compact row
     /// between exchanges, expanded on demand.
@@ -78,7 +90,7 @@ nonisolated enum ChatRow: Identifiable, Hashable, Sendable {
 
     var id: String {
         switch self {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i), .backgroundFold(let i): i.id
+        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .page(let i), .recap(let i), .backgroundFold(let i): i.id
         case .tools(let steps): "tools-" + (steps.first?.id ?? "")
         }
     }
@@ -87,14 +99,14 @@ nonisolated enum ChatRow: Identifiable, Hashable, Sendable {
 nonisolated extension ChatRow {
     var firstTS: Date? {
         switch self {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i): i.ts
+        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .page(let i), .recap(let i): i.ts
         case .backgroundFold(let i): i.ts
         case .tools(let steps): steps.lazy.compactMap(\.firstTS).first
         }
     }
     var lastTS: Date? {
         switch self {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i): i.ts
+        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .page(let i), .recap(let i): i.ts
         case .backgroundFold(let i): i.fold?.until ?? i.ts
         case .tools(let steps): steps.reversed().lazy.compactMap(\.lastTS).first
         }
@@ -348,6 +360,7 @@ nonisolated enum ChatBlock: Identifiable, Hashable, Sendable {
               Supervision.lastFormalReply(items) == nil else { return false }
         let entry = opening.userInput?.entry
         let stretch = [opening] + rest.dropFirst().prefix { row in
+            if case .backgroundFold = row { return false }
             if case .notice(let item) = row { return item.wake != true }
             guard let input = row.userInput, input.entry != entry else { return true }
             return input.queued == true && isAutomatedInput(input)
@@ -361,20 +374,122 @@ nonisolated enum ChatBlock: Identifiable, Hashable, Sendable {
         return (reply.seq, reply.part) > (closed.seq, closed.part)
     }
 
+    /// Whether an adjacent pair belongs to one transcript input record. The server and Android use this before
+    /// client IDs or entry prefixes can join multipart text and image rows.
+    private static func sameTurnInputRecord(_ previous: Item, _ candidate: Item) -> Bool {
+        guard isTurnInput(previous), isTurnInput(candidate) else { return false }
+        let previousPrefix = turnInputPrefix(previous)
+        let candidatePrefix = turnInputPrefix(candidate)
+        if previous.seq > 0 && candidate.seq > 0 {
+            guard previous.seq == candidate.seq else { return false }
+            return previousPrefix.isEmpty || candidatePrefix.isEmpty || previousPrefix == candidatePrefix
+        }
+        return previous.seq == 0 && candidate.seq == 0 &&
+            !previousPrefix.isEmpty && previousPrefix == candidatePrefix && previous.id != candidate.id
+    }
+
+    private static func turnInputPrefix(_ item: Item) -> String {
+        let id = item.id
+        guard let separator = id.lastIndex(of: "#"), separator > id.startIndex else { return "" }
+        return String(id[..<separator])
+    }
+
+    private static func isTurnInput(_ item: Item) -> Bool {
+        item.role == "user" && item.queued != true && item.toolUseID == nil &&
+            (item.kind == .text || item.kind == .image)
+    }
+
+    /// Multipart compatibility after record boundaries match. A tagged send can only be continued by a plain image;
+    /// a later text send starts a separate message even when its entry prefix is shared.
+    private static func sameTurnInputGroupMember(
+        groupClientID: String,
+        groupSource: MessageSource?,
+        groupRelayID: String,
+        groupHasNonImage: Bool,
+        candidate: Item,
+    ) -> Bool {
+        let candidateClientID = candidate.clientMsgID ?? ""
+        let candidateSource = MessageSource.of(candidate)
+        let candidateRelayID = MessageSource.relayID(candidate)
+
+        switch true {
+        case !groupClientID.isEmpty && !candidateClientID.isEmpty:
+            guard groupClientID == candidateClientID else { return false }
+        case !groupClientID.isEmpty && candidateClientID.isEmpty:
+            guard candidate.kind == .image, candidateSource == nil, candidateRelayID.isEmpty else { return false }
+        case groupClientID.isEmpty && !candidateClientID.isEmpty:
+            guard !groupHasNonImage, groupSource == nil, groupRelayID.isEmpty else { return false }
+        default:
+            break
+        }
+
+        if !groupRelayID.isEmpty && !candidateRelayID.isEmpty {
+            guard groupRelayID == candidateRelayID else { return false }
+        } else if groupClientID.isEmpty && candidateClientID.isEmpty {
+            if !groupRelayID.isEmpty, candidate.kind != .image { return false }
+            if !candidateRelayID.isEmpty, groupHasNonImage { return false }
+        }
+
+        // Two present sources must agree: matching provenance continues the record, a different source starts a new
+        // message. This precedes the client-id and image-only fallbacks, matching the server and Android ordering.
+        if let groupSource, let candidateSource { return groupSource == candidateSource }
+        if !groupClientID.isEmpty || !candidateClientID.isEmpty { return true }
+        if let groupSource { return candidate.kind == .image }
+        if let candidateSource { return !groupHasNonImage }
+        return true
+    }
+
     /// `ended`: the inputs written after a turn's closing record (`inputsAfterTurnEnd`).
     static func build(_ rows: [ChatRow], ended: Set<String> = []) -> [ChatBlock] {
         var blocks: [ChatBlock] = []
         var current: Turn?
         // Where the owner's latest input opened in `current.ordered`; nil when the exchange is not the owner's.
         var ownerStart: Int?
+        // Server-compatible multipart identity for the owner input currently opening the turn.
+        var ownerGroupStarted = false
+        var ownerGroupClientID = ""
+        var ownerGroupSource: MessageSource?
+        var ownerGroupRelayID = ""
+        var ownerGroupHasNonImage = false
+        // A Persona-written input's image/text blocks share one transcript entry even when an image carries no source.
+        var automatedEntry: String?
+
+        func resetOwnerGroup() {
+            ownerGroupStarted = false
+            ownerGroupClientID = ""
+            ownerGroupSource = nil
+            ownerGroupRelayID = ""
+            ownerGroupHasNonImage = false
+            automatedEntry = nil
+        }
+
+        func startOwnerGroup(_ item: Item) {
+            ownerGroupStarted = true
+            ownerGroupClientID = item.clientMsgID ?? ""
+            ownerGroupSource = MessageSource.of(item)
+            ownerGroupRelayID = MessageSource.relayID(item)
+            ownerGroupHasNonImage = item.kind != .image
+        }
+
+        func updateOwnerGroup(_ item: Item) {
+            if ownerGroupClientID.isEmpty, let clientID = item.clientMsgID, !clientID.isEmpty {
+                ownerGroupClientID = clientID
+            }
+            if ownerGroupSource == nil { ownerGroupSource = MessageSource.of(item) }
+            if ownerGroupRelayID.isEmpty { ownerGroupRelayID = MessageSource.relayID(item) }
+            if item.kind != .image { ownerGroupHasNonImage = true }
+        }
 
         func close() {
             ownerStart = nil
+            resetOwnerGroup()
             guard var t = current else { return }
             // The answer is the last thing the assistant said; everything before it is process.
+            // Prefer the last text reply when a reply has companion pages, falling back to a page-only answer (#41874).
             // (Steps after the final words, rare trailing tool calls, stay in the process.)
             t.steps = t.process
-            if let i = t.process.lastIndex(where: { if case .assistant = $0 { true } else { false } }) {
+            if let i = t.process.lastIndex(where: { if case .assistant = $0 { true } else { false } })
+                ?? t.process.lastIndex(where: \.isAnswer) {
                 t.answer = t.process.remove(at: i)
             }
             blocks.append(.turn(t))
@@ -386,27 +501,56 @@ nonisolated enum ChatBlock: Identifiable, Hashable, Sendable {
         var supervisionRound = false
         for (n, row) in rows.enumerated() {
             if let item = row.userInput {
-                let sameMessage = current?.ordered.last?.isUserInput == true && item.entry == messageEntry
+                let sameEntry = current?.ordered.last?.isUserInput == true && item.entry == messageEntry
                 let supervision = Injected.of(item)?.isSupervision == true
                 let automated = isAutomatedInput(item)
-                if automated, !sameMessage, !ended.contains(item.id), let turn = current, let start = ownerStart,
+                let sameAutomatedEntry = sameEntry && (automated || automatedEntry == item.entry)
+                let ownerRecord = !automated && item.queued != true && !sameAutomatedEntry
+                let previousUserInput = current?.ordered.last?.userInput
+                let previousIsOwnerRecord = previousUserInput.map {
+                    !isAutomatedInput($0) && $0.queued != true
+                } ?? false
+                let sameOwnerGroup = ownerRecord && ownerGroupStarted && previousIsOwnerRecord &&
+                    (previousUserInput.map { previous in
+                        sameTurnInputRecord(previous, item) &&
+                            sameTurnInputGroupMember(
+                                groupClientID: ownerGroupClientID,
+                                groupSource: ownerGroupSource,
+                                groupRelayID: ownerGroupRelayID,
+                                groupHasNonImage: ownerGroupHasNonImage,
+                                candidate: item,
+                            )
+                    } ?? false)
+                if automated, !sameEntry, !ended.contains(item.id), let turn = current, let start = ownerStart,
                    continuesOwnerTurn(turn.ordered[start...], trailing: turn.trailing, rest: rows[n...]) {
                     current!.users.append(row)
                     current!.ordered.append(row)
                     current!.continued.insert(item.id)
                     messageEntry = item.entry
+                    automatedEntry = item.entry
                     continue
                 }
-                if current != nil, sameMessage || (item.queued == true && !supervision && !supervisionRound) {
-                    if !sameMessage, !automated { ownerStart = current!.ordered.count }
+                if current != nil,
+                   sameAutomatedEntry || sameOwnerGroup ||
+                   (item.queued == true && !supervision && !supervisionRound) {
+                    if !sameOwnerGroup, !sameEntry, !automated { ownerStart = current!.ordered.count }
                     current!.users.append(row)
                     current!.ordered.append(row)
+                    if ownerRecord {
+                        updateOwnerGroup(item)
+                    } else if item.queued == true && !automated {
+                        resetOwnerGroup()
+                    } else if sameAutomatedEntry {
+                        automatedEntry = item.entry
+                    }
                 } else {
                     close()
                     current = Turn(id: row.id, users: [row], ordered: [row])
                     ownerStart = automated ? nil : 0
+                    if ownerRecord { startOwnerGroup(item) } else { resetOwnerGroup() }
+                    if automated { automatedEntry = item.entry }
                 }
-                if !sameMessage { supervisionRound = supervision }
+                if !sameEntry { supervisionRound = supervision }
                 messageEntry = item.entry
                 continue
             }
@@ -533,6 +677,64 @@ nonisolated extension Fold {
 }
 
 /// Transcript items and live state of one session, shared by every view showing it.
+/// Pre-derived latest computer tool invocation from `ChatStore`'s async `blocks` pipeline so view bodies never scan
+/// `store.items` (P4/P5, #48751).
+nonisolated struct ChatComputerCall: Hashable, Sendable {
+    var toolName: String
+    var toolInput: JSONValue
+    var toolUseID: String
+    var running: Bool
+    /// Deterministic timestamp from the transcript (`result.ts ?? use.ts`); `nil` when neither carries a timestamp so
+    /// equality stays stable across rebuilds.
+    var at: Date?
+
+    static func isCuaTool(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.hasPrefix("mcp__cua") || lower.contains("cua-driver") || lower.contains("cua_driver")
+    }
+
+    static func isComputerTool(_ name: String) -> Bool {
+        let base = HubNaming.baseToolName(name)
+        return base == "computer_run" || base == "computer_state" || isCuaTool(name)
+    }
+
+    static func latest(in items: [Item], window: Int = 300) -> ChatComputerCall? {
+        var resultAt: [String: Date] = [:]
+        for item in items.suffix(window).reversed() {
+            if item.kind == .toolResult, let id = item.toolUseID {
+                resultAt[id] = item.ts ?? .distantPast
+            }
+            guard item.kind == .toolUse, let name = item.toolName, isComputerTool(name), let id = item.toolUseID else { continue }
+            let done = resultAt[id]
+            return ChatComputerCall(
+                toolName: name,
+                toolInput: item.toolInput ?? .object([:]),
+                toolUseID: id,
+                running: done == nil,
+                at: done ?? item.ts
+            )
+        }
+        return nil
+    }
+}
+
+/// Derived read-only transcript metadata published alongside `blocks` in `ChatStore`'s async rebuild pipeline.
+nonisolated struct ChatStoreDerived: Equatable, Sendable {
+    var latestComputerCall: ChatComputerCall? = nil
+    var workflowFoldIndex: WorkflowFoldIndex = .empty
+    var latestPlanSource: ChatPlan.Latest = .transcript(nil)
+
+    static let empty = ChatStoreDerived()
+
+    static func build(_ items: [Item]) -> ChatStoreDerived {
+        ChatStoreDerived(
+            latestComputerCall: ChatComputerCall.latest(in: items),
+            workflowFoldIndex: WorkflowFoldIndex.build(items),
+            latestPlanSource: ChatPlan.newest(in: items)
+        )
+    }
+}
+
 @Observable
 final class ChatStore {
     let key: SessionKey
@@ -549,6 +751,16 @@ final class ChatStore {
     private(set) var images: [ImagePayload] = []
     /// Background tasks and their calls (`TaskIndex`), rebuilt with `blocks`.
     private(set) var tasks = TaskIndex()
+    /// Latest computer tool call in the trailing window, derived in `blocks` pipeline so `ChatView.body` never scans `items`.
+    private(set) var latestComputerCall: ChatComputerCall?
+    /// Fold items and present tool-use IDs, derived incrementally in `blocks` pipeline for workflow-call unfolding.
+    private(set) var workflowFoldIndex = WorkflowFoldIndex.empty
+    /// Newest plan source, derived incrementally in `blocks` pipeline so `ChatView.latestPlan` never scans `items` or mutates scratch.
+    private(set) var latestPlanSource: ChatPlan.Latest = .transcript(nil)
+    /// Resolved newest plan (`latestPlanSource` combined with synced `sessionChecklist`), derived once per change
+    /// so `ChatView.body` never re-maps checklist items during streaming or scroll-driven redraws (#48751).
+    private(set) var latestPlan: ChatPlan?
+    @ObservationIgnored private var sessionChecklist: SessionChecklist?
     /// Bumped when the items start over (another history, or the latest page replacing what was here): a frozen view
     /// of the old items (`ChatView.Frozen`) means nothing any more.
     private(set) var resets = 0
@@ -628,6 +840,9 @@ final class ChatStore {
     private(set) var anchored = false
     /// Session-memory expansion of server background folds keyed by `fold.id` (never written to the chat cache).
     private(set) var backgroundFoldStates: [String: BackgroundFoldLoadState] = [:]
+    /// Session-memory authoritative timeline display metadata keyed by `TimelineEntryMeta.id` (never cached on disk).
+    private(set) var timelineEntries: [TimelineEntryMeta] = []
+    private(set) var timelineEntriesVersion = 0
     /// Snapshot of transcript window flags matching the currently published `blocks`.
     private(set) var blocksWindow = BlocksWindowSnapshot()
     /// True when the latest committed page was a degraded fallback snapshot (`fallback == true`).
@@ -703,6 +918,9 @@ final class ChatStore {
         if autoRetryPending != pending { autoRetryPending = pending }
     }
     var isLoadingOlder = false
+    /// True while a large chat opened from its `.tail.json` slice is loading its older cached items off the main actor.
+    private(set) var loadingCachedHistory = false
+    @ObservationIgnored private var fullHistoryLoadTask: Task<Void, Never>?
     /// This client's latest send survives replacement of its pending bubble by transcript echo.
     var sendFeedback: ChatSendFeedback?
     /// Messages sent from this phone that the transcript has not shown yet: drawn at the end right away, and a failed one
@@ -878,26 +1096,216 @@ final class ChatStore {
     init(key: SessionKey, cacheFolder: URL? = nil) {
         self.key = key
         self.cacheFolder = cacheFolder
-        // Paint the last exchanges from the disk cache right away; the server's backlog merges in after.
-        if let cached = ChatCache.load(key, in: cacheFolder) {
-            clearFloorSeq = cached.clearFloorSeq
-            // Refs again: a cache written before they named a chat's group of hubs (#1555) sent its pictures to the
-            // current group's hub.
-            items = Self.withImageRefs(cached.items, key)
+        // Paint the last exchanges right away: O(1) from prewarm LRU, else a fast tail slice for large chats (loading
+        // the full cached history off the main actor), else the full disk cache for small/legacy chats.
+        if let prewarmed = ChatPrewarmCache.shared.take(key, in: cacheFolder) {
+            clearFloorSeq = prewarmed.clearFloorSeq
+            items = prewarmed.items
             reindexItems()
             for it in items {
                 if let bg = it.branchGroup { branchGroupsByItemID[it.id] = bg }
             }
-            hasMore = cached.hasMore
-            history = cached.history
-            covered = cached.covered ?? (cached.items.last?.seq ?? 0)
-            rows = ChatStore.buildRows(items)
-            blocks = ChatBlock.build(rows)
+            hasMore = prewarmed.hasMore
+            history = prewarmed.history
+            covered = prewarmed.covered
+            rows = prewarmed.rows
+            blocks = prewarmed.blocks
             blocksWindow = makeBlocksWindow(items: items, hasMore: hasMore, loadedOnce: loadedOnce, anchored: anchored, partial: partial)
-            tasks = TaskIndex.build(items)
+            tasks = prewarmed.tasks
+            applyDerived(prewarmed.derived)
             syncPromptMarkers()
             version += 1
+        } else if let tail = ChatCache.loadTail(key, in: cacheFolder) {
+            applyCachedPayload(tail)
+            loadingCachedHistory = true
+            let expectedHistory = tail.history
+            let expectedClearFloor = tail.clearFloorSeq
+            let expectedCovered = tail.covered ?? (tail.items.last?.seq ?? 0)
+            let expectedLastSeq = tail.items.last?.seq
+            let expectedResets = resets
+            fullHistoryLoadTask = Task { [weak self] in
+                let full = await Task.detached(priority: .userInitiated) {
+                    ChatCache.load(key, in: cacheFolder).map { loaded in
+                        (
+                            items: ChatStore.withImageRefs(loaded.items, key),
+                            hasMore: loaded.hasMore,
+                            history: loaded.history,
+                            covered: loaded.covered,
+                            clearFloorSeq: loaded.clearFloorSeq
+                        )
+                    }
+                }.value
+                guard !Task.isCancelled else { return }
+                self?.mergeCachedFullHistory(
+                    full,
+                    expectedHistory: expectedHistory,
+                    expectedClearFloor: expectedClearFloor,
+                    expectedCovered: expectedCovered,
+                    expectedLastSeq: expectedLastSeq,
+                    expectedResets: expectedResets
+                )
+            }
+        } else if let cached = ChatCache.load(key, in: cacheFolder) {
+            applyCachedPayload(cached)
         }
+    }
+
+    private func applyCachedPayload(_ cached: (items: [Item], hasMore: Bool, history: String?, covered: Int?, clearFloorSeq: Int?)) {
+        clearFloorSeq = cached.clearFloorSeq
+        opened = [:]
+        backgroundFoldStates = [:]
+        droppedDuringCachedLoad.removeAll()
+        invalidateSettled()
+        // Refs again: a cache written before they named a chat's group of hubs (#1555) sent its pictures to the
+        // current group's hub.
+        items = Self.withImageRefs(cached.items, key)
+        reindexItems()
+        branchGroupsByItemID = [:]
+        for it in items {
+            if let bg = it.branchGroup { branchGroupsByItemID[it.id] = bg }
+        }
+        hasMore = cached.hasMore
+        history = cached.history
+        covered = cached.covered ?? (cached.items.last?.seq ?? 0)
+        rows = ChatStore.buildRows(items)
+        blocks = ChatBlock.build(rows)
+        blocksWindow = makeBlocksWindow(items: items, hasMore: hasMore, loadedOnce: loadedOnce, anchored: anchored, partial: partial)
+        tasks = TaskIndex.build(items)
+        applyDerived(ChatStoreDerived.build(items))
+        syncPromptMarkers()
+        version += 1
+    }
+
+    private func cancelCachedFullHistoryLoad() {
+        fullHistoryLoadTask?.cancel()
+        fullHistoryLoadTask = nil
+        loadingCachedHistory = false
+        pendingSaveAfterFullHistory = false
+        pendingFlushAfterFullHistory = false
+        droppedDuringCachedLoad.removeAll()
+    }
+
+    private func mergeCachedFullHistory(
+        _ full: (items: [Item], hasMore: Bool, history: String?, covered: Int?, clearFloorSeq: Int?)?,
+        expectedHistory: String?,
+        expectedClearFloor: Int?,
+        expectedCovered: Int,
+        expectedLastSeq: Int?,
+        expectedResets: Int
+    ) {
+        guard !Task.isCancelled, resets == expectedResets else { return }
+        loadingCachedHistory = false
+        fullHistoryLoadTask = nil
+        let droppedIDs = droppedDuringCachedLoad
+        droppedDuringCachedLoad.removeAll()
+        var shouldSave = pendingSaveAfterFullHistory
+        let shouldFlush = pendingFlushAfterFullHistory
+        pendingSaveAfterFullHistory = false
+        pendingFlushAfterFullHistory = false
+        defer {
+            if shouldSave {
+                scheduleSave()
+                if shouldFlush { cacheSaver.flush() }
+            }
+        }
+        guard let full else { return }
+        let fullCovered = full.covered ?? (full.items.last?.seq ?? 0)
+        let tailWasStale = full.history != expectedHistory
+            || full.clearFloorSeq != expectedClearFloor
+            || fullCovered > expectedCovered
+            || (full.items.last?.seq ?? 0) > (expectedLastSeq ?? 0)
+
+        // Full `.json` is always written before `.tail.json`. If no live server state arrived yet and `.tail.json`
+        // lagged behind `.json`, reconcile directly from `full` and schedule a background `.tail.json` refresh:
+        // - A history change supersedes any local fold state opened on the obsolete tail generation.
+        // - Same-history stale replacement only runs when no local folds/drops happened; otherwise fall through to merge.
+        if arrivedAt == nil, !loadedOnce, history == expectedHistory, clearFloorSeq == expectedClearFloor {
+            if full.history != expectedHistory || (tailWasStale && opened.isEmpty && droppedIDs.isEmpty) {
+                applyCachedPayload(full)
+                shouldSave = true
+                return
+            }
+        }
+
+        // If live server data already established a different history, do not overwrite it with a mismatched cache.
+        guard full.history == history else { return }
+
+        let currentFloor = clearFloorSeq ?? -1
+        let fullFloor = full.clearFloorSeq ?? -1
+        var clearReconciled = false
+        if fullFloor > currentFloor {
+            clearFloorSeq = full.clearFloorSeq
+            let beforeCount = items.count
+            items.removeAll { $0.seq <= fullFloor }
+            if items.count != beforeCount {
+                reindexItems()
+                invalidateSettled()
+            }
+            clearReconciled = true
+        }
+
+        let effectiveFloor = clearFloorSeq ?? 0
+        // Keep live folds and opened folds authoritative: never reintroduce cached work or overlapping earlier folds
+        // covered by a live fold, never resurrect IDs dropped during live reconciliation, and never reintroduce a
+        // cached fold over live unfolded work.
+        let existingSeqs = Set(items.map(\.seq))
+        let liveFolds = items.filter { $0.kind == .fold && $0.fold?.isBackground != true }
+        let liveBackgroundFolds = items.filter { $0.kind == .fold && $0.fold?.isBackground == true }
+        let liveWork = items.filter { $0.isWork && $0.kind != .fold }
+        let missing = full.items.filter { item in
+            guard item.seq > effectiveFloor else { return false }
+            guard itemRevisions[item.id] == nil, !existingSeqs.contains(item.seq) else { return false }
+            guard !droppedIDs.contains(item.id) else { return false }
+            guard !stillOpen(item) else { return false }
+            if item.isWork, liveFolds.contains(where: { $0.folds(item) }) { return false }
+            if item.kind != .fold, liveBackgroundFolds.contains(where: { $0.folds(item) }) { return false }
+            if item.kind == .fold, item.fold?.isBackground != true {
+                if liveFolds.contains(where: { $0.id == item.id || $0.folds(item) || Self.earlierFold(item, overlaps: $0) }) {
+                    return false
+                }
+                if liveWork.contains(where: { item.folds($0) }) { return false }
+            }
+            if item.kind == .fold, item.fold?.isBackground == true {
+                if liveBackgroundFolds.contains(where: { $0.id == item.id || $0.folds(item) }) { return false }
+            }
+            return true
+        }
+        let nextCovered = max(covered, fullCovered)
+        let nextHasMore = hasAuthoritativeStart ? hasMore : full.hasMore
+        if tailWasStale { shouldSave = true }
+        guard clearReconciled || !missing.isEmpty || nextCovered != covered || nextHasMore != hasMore else { return }
+
+        if !missing.isEmpty {
+            var merged: [Item] = []
+            merged.reserveCapacity(items.count + missing.count)
+            var i = 0, j = 0
+            while i < missing.count && j < items.count {
+                if (missing[i].seq, missing[i].part) < (items[j].seq, items[j].part) {
+                    merged.append(missing[i])
+                    i += 1
+                } else {
+                    merged.append(items[j])
+                    j += 1
+                }
+            }
+            if i < missing.count { merged.append(contentsOf: missing[i...]) }
+            if j < items.count { merged.append(contentsOf: items[j...]) }
+            items = merged
+            reindexItems()
+            invalidateSettled()
+            for it in missing {
+                if let bg = it.branchGroup { branchGroupsByItemID[it.id] = bg }
+            }
+        }
+        covered = nextCovered
+        hasMore = nextHasMore
+        rows = ChatStore.buildRows(items)
+        blocks = ChatBlock.build(rows)
+        blocksWindow = makeBlocksWindow(items: items, hasMore: hasMore, loadedOnce: loadedOnce, anchored: anchored, partial: partial)
+        tasks = TaskIndex.build(items)
+        applyDerived(ChatStoreDerived.build(items))
+        syncPromptMarkers()
+        version += 1
     }
 
     var lastSeq: Int { items.last?.seq ?? 0 }
@@ -1003,6 +1411,7 @@ final class ChatStore {
         blocksWindow = BlocksWindowSnapshot()
         images = []
         tasks = TaskIndex()
+        applyDerived(.empty)
         dropLive()
         sendFeedback = nil
         cacheSaver.cancel()
@@ -1129,6 +1538,7 @@ final class ChatStore {
             return !remove
         }
         guard !removed.isEmpty else { return DroppedUncommitted(itemsByID: [:], openedFolds: removedOpened) }
+        if loadingCachedHistory { droppedDuringCachedLoad.formUnion(removed.keys) }
         items.removeAll { removed[$0.id] != nil }
         for id in removed.keys {
             itemRevisions[id] = nil
@@ -1389,6 +1799,8 @@ final class ChatStore {
     }
 
     private func reset() {
+        cancelCachedFullHistoryLoad()
+        hasAuthoritativeStart = false
         clearPendingReload()
         prefixReplay = nil
         resets += 1
@@ -1412,6 +1824,10 @@ final class ChatStore {
         partial = false
         historyNotFound = false
         backgroundFoldStates = [:]
+        if !timelineEntries.isEmpty {
+            timelineEntries = []
+            timelineEntriesVersion &+= 1
+        }
         syncPromptMarkers()
         scheduleRebuild()
     }
@@ -1578,6 +1994,9 @@ final class ChatStore {
                 self.hasMore = self.hasMore || hasMore
             } else {
                 self.hasMore = hasMore
+                if !hasMore && reachesStart && !loadingCachedHistory {
+                    hasAuthoritativeStart = true
+                }
             }
         }
         if backlog && !fallback { loadedOnce = true }
@@ -1696,7 +2115,11 @@ final class ChatStore {
         let folds = new.filter { f in f.kind == .fold && f.fold?.isBackground != true && !items.contains { $0.id == f.id && $0.fold == f.fold } }
         guard !folds.isEmpty else { return false }
         let before = items.count
-        items.removeAll { it in it.isWork && folds.contains { $0.folds(it) } }
+        items.removeAll { it in
+            let dropped = it.isWork && folds.contains { $0.folds(it) }
+            if dropped, loadingCachedHistory { droppedDuringCachedLoad.insert(it.id) }
+            return dropped
+        }
         guard items.count != before else { return false }
         reindexItems()
         invalidateSettled()
@@ -1709,7 +2132,11 @@ final class ChatStore {
         let work = new.filter { $0.isWork && $0.kind != .fold }
         guard !work.isEmpty, items.contains(where: { $0.kind == .fold && $0.fold?.isBackground != true }) else { return false }
         let before = items.count
-        items.removeAll { it in it.kind == .fold && it.fold?.isBackground != true && work.contains { it.folds($0) } }
+        items.removeAll { it in
+            let dropped = it.kind == .fold && it.fold?.isBackground != true && work.contains { it.folds($0) }
+            if dropped, loadingCachedHistory { droppedDuringCachedLoad.insert(it.id) }
+            return dropped
+        }
         guard items.count != before else { return false }
         reindexItems()
         invalidateSettled()
@@ -1756,52 +2183,136 @@ final class ChatStore {
 
     @ObservationIgnored private var settled: SettledRows?
 
-    /// The rows and blocks of everything before the last exchange, reused while items only grow at the end (a live
-    /// session): rebuilding all of them on every event took 30 ms at 1000 exchanges.
+    /// The rows, blocks, and incremental derivations of everything before the last exchange, reused while items only
+    /// grow at the end (a live session): rebuilding all of them on every event took 30 ms at 1000 exchanges.
     nonisolated struct SettledRows: Sendable {
         var count: Int
         var firstID: String
         var lastID: String
         var rows: [ChatRow]
         var blocks: [ChatBlock]
+        var folds: [Item] = []
+        var toolUseIDs: Set<String> = []
+        var planSource: ChatPlan.Latest = .transcript(nil)
+    }
+
+    nonisolated struct RebuildOutput: Sendable {
+        var rows: [ChatRow]
+        var blocks: [ChatBlock]
+        var settled: SettledRows?
+        var derived: ChatStoreDerived
     }
 
     /// `buildRows` + `ChatBlock.build`, redoing only what comes after `settled` when that still holds. An exchange
     /// starts at a prompt and nothing before it changes when items are appended — unless a tool result (or a tool's
     /// image) arrives for a call before it; then everything is built again.
     nonisolated static func rebuild(_ items: [Item], settled: SettledRows?) -> (rows: [ChatRow], blocks: [ChatBlock], settled: SettledRows?) {
+        let out = rebuildWithDerived(items, settled: settled)
+        return (out.rows, out.blocks, out.settled)
+    }
+
+    /// Rebuilds rows, blocks, and derived transcript metadata (`latestComputerCall`, `workflowFoldIndex`,
+    /// `latestPlanSource`) incrementally from `settled` whenever items only grow at the end.
+    nonisolated static func rebuildWithDerived(_ items: [Item], settled: SettledRows?) -> RebuildOutput {
         // Before the cut at the last message: a picture sent with it comes first in its line, and went to the rows
         // before it, already built (`picturesAfterTheirText`). `buildRows` orders each part again, which changes nothing.
-        let items = picturesAfterTheirText(items)
-        func full() -> (rows: [ChatRow], blocks: [ChatBlock], settled: SettledRows?) {
-            let rows = buildRows(items)
-            return (rows, ChatBlock.build(rows, ended: ChatBlock.inputsAfterTurnEnd(items)), nil)
+        let ordered = picturesAfterTheirText(items)
+        let latestComputerCall = ChatComputerCall.latest(in: items)
+        func full() -> RebuildOutput {
+            let rows = buildRows(ordered)
+            let derived = ChatStoreDerived(
+                latestComputerCall: latestComputerCall,
+                workflowFoldIndex: WorkflowFoldIndex.build(items),
+                latestPlanSource: ChatPlan.newest(in: items)
+            )
+            return RebuildOutput(rows: rows, blocks: ChatBlock.build(rows, ended: ChatBlock.inputsAfterTurnEnd(ordered)), settled: nil, derived: derived)
         }
         // Only the owner's own prompt surely opens a block: an automated input may continue the turn before it (#38608).
-        guard var cut = items.lastIndex(where: {
+        guard var cut = ordered.lastIndex(where: {
             $0.role == "user" && $0.kind == .text && $0.queued != true && !ChatBlock.isAutomatedInput($0)
         }) else { return full() }
         // Several text blocks and images from one input must stay on the same side of the incremental cut.
-        while cut > 0, items[cut - 1].isUserInput, items[cut - 1].entry == items[cut].entry { cut -= 1 }
-        guard cut > 0, standsAlone(items[cut...]) else { return full() }
+        while cut > 0, ordered[cut - 1].isUserInput, ordered[cut - 1].entry == ordered[cut].entry { cut -= 1 }
+        guard cut > 0, standsAlone(ordered[cut...]) else { return full() }
         var base = settled
         // Still the same items up to it: an older page or a sorted-in item moves them.
-        if let b = base, !(b.count <= cut && items.first?.id == b.firstID && items[b.count - 1].id == b.lastID && standsAlone(items[b.count...])) {
+        if let b = base, !(b.count <= cut && ordered.first?.id == b.firstID && ordered[b.count - 1].id == b.lastID && standsAlone(ordered[b.count...])) {
             base = nil
         }
         var rows = base?.rows ?? []
         var blocks = base?.blocks ?? []
+        var settledFolds = base?.folds ?? []
+        var settledToolUseIDs = base?.toolUseIDs ?? []
+        var settledPlanSource = base?.planSource ?? .transcript(nil)
         let start = base?.count ?? 0
         if start < cut {
-            let slice = Array(items[start..<cut])
-            let more = buildRows(slice)
+            let slice = ordered[start..<cut]
+            let more = buildRows(Array(slice))
             rows += more
-            blocks += ChatBlock.build(more, ended: ChatBlock.inputsAfterTurnEnd(slice))
+            blocks += ChatBlock.build(more, ended: ChatBlock.inputsAfterTurnEnd(Array(slice)))
+            for it in slice {
+                if it.kind == .fold, it.fold != nil { settledFolds.append(it) }
+                else if it.kind == .toolUse, let id = it.toolUseID { settledToolUseIDs.insert(id) }
+            }
+            if let slicePlan = ChatPlan.newestIfPresent(in: slice) {
+                settledPlanSource = slicePlan
+            }
         }
-        let next = SettledRows(count: cut, firstID: items[0].id, lastID: items[cut - 1].id, rows: rows, blocks: blocks)
-        let slice = Array(items[cut...])
-        let tail = buildRows(slice)
-        return (rows + tail, blocks + ChatBlock.build(tail, ended: ChatBlock.inputsAfterTurnEnd(slice)), next)
+        let next = SettledRows(
+            count: cut,
+            firstID: ordered[0].id,
+            lastID: ordered[cut - 1].id,
+            rows: rows,
+            blocks: blocks,
+            folds: settledFolds,
+            toolUseIDs: settledToolUseIDs,
+            planSource: settledPlanSource
+        )
+        let tailSlice = ordered[cut...]
+        let tailArray = Array(tailSlice)
+        let tail = buildRows(tailArray)
+        var allFolds = settledFolds
+        var allToolUseIDs = settledToolUseIDs
+        for it in tailSlice {
+            if it.kind == .fold, it.fold != nil { allFolds.append(it) }
+            else if it.kind == .toolUse, let id = it.toolUseID { allToolUseIDs.insert(id) }
+        }
+        let latestPlanSource = ChatPlan.newestIfPresent(in: tailSlice) ?? settledPlanSource
+        let derived = ChatStoreDerived(
+            latestComputerCall: latestComputerCall,
+            workflowFoldIndex: WorkflowFoldIndex.make(folds: allFolds, presentToolUseIDs: allToolUseIDs),
+            latestPlanSource: latestPlanSource
+        )
+        return RebuildOutput(
+            rows: rows + tail,
+            blocks: blocks + ChatBlock.build(tail, ended: ChatBlock.inputsAfterTurnEnd(tailArray)),
+            settled: next,
+            derived: derived
+        )
+    }
+
+    /// Syncs the session's checklist for older-node `.session` plan sources so `latestPlan` is resolved once per
+    /// checklist change rather than on every `ChatView.body` redraw (#48751).
+    func syncSessionChecklist(_ checklist: SessionChecklist?) {
+        guard sessionChecklist != checklist else { return }
+        sessionChecklist = checklist
+        if case .session = latestPlanSource {
+            updateLatestPlan()
+        }
+    }
+
+    private func updateLatestPlan() {
+        let resolved = latestPlanSource.resolve(sessionChecklist)
+        if resolved != latestPlan { latestPlan = resolved }
+    }
+
+    private func applyDerived(_ derived: ChatStoreDerived) {
+        if derived.latestComputerCall != latestComputerCall { latestComputerCall = derived.latestComputerCall }
+        if derived.workflowFoldIndex != workflowFoldIndex { workflowFoldIndex = derived.workflowFoldIndex }
+        if derived.latestPlanSource != latestPlanSource {
+            latestPlanSource = derived.latestPlanSource
+            updateLatestPlan()
+        }
     }
 
     /// Every tool result and tool image in the slice belongs to a call in it.
@@ -2013,7 +2524,7 @@ final class ChatStore {
                 let items = self.items, settled = self.settled
                 let (built, images, tasks) = await Task.detached(priority: .userInitiated) {
                     // The viewer pages through the pictures drawn: not those of a withdrawn message (#24231).
-                    (ChatStore.rebuild(items, settled: settled), items.compactMap { $0.isWithdrawn ? nil : $0.image }, TaskIndex.build(items))
+                    (ChatStore.rebuildWithDerived(items, settled: settled), items.compactMap { $0.isWithdrawn ? nil : $0.image }, TaskIndex.build(items))
                 }.value
                 guard revision == self.rebuildRevision else { continue }
                 self.rows = built.rows
@@ -2039,6 +2550,7 @@ final class ChatStore {
                 self.settled = built.settled
                 if images.map(\.identity) != self.images.map(\.identity) { self.images = images }
                 if tasks != self.tasks { self.tasks = tasks }
+                self.applyDerived(built.derived)
                 self.version += 1
                 self.rebuildScheduled = false
                 return
@@ -2051,31 +2563,52 @@ final class ChatStore {
     @ObservationIgnored private var keepsCache = true
     /// A continuation from a different history cannot replace the cached tail until a baseline arrives.
     @ObservationIgnored private var awaitsCacheBaseline = false
+    @ObservationIgnored private var pendingSaveAfterFullHistory = false
+    @ObservationIgnored private var pendingFlushAfterFullHistory = false
+    @ObservationIgnored private var hasAuthoritativeStart = false
+    /// IDs removed by live folds/uncommitted drops while `fullHistoryLoadTask` is in flight, so stale cached
+    /// items from `.json` can never reintroduce work that live reconciliation already dropped.
+    @ObservationIgnored private var droppedDuringCachedLoad: Set<String> = []
 
-    func flushCache() { cacheSaver.flush() }
+    func flushCache() {
+        if loadingCachedHistory {
+            if pendingSaveAfterFullHistory { pendingFlushAfterFullHistory = true }
+            return
+        }
+        cacheSaver.flush()
+    }
 
     func stopCaching() {
         keepsCache = false
+        pendingSaveAfterFullHistory = false
+        pendingFlushAfterFullHistory = false
         cacheSaver.cancel()
     }
 
     private func scheduleSave() {
         guard keepsCache, !awaitsCacheBaseline, !partial, !hasFallbackItems else { return }
+        if loadingCachedHistory {
+            pendingSaveAfterFullHistory = true
+            return
+        }
         cacheSaver.run { [weak self] in
-            guard let self, self.keepsCache, !self.awaitsCacheBaseline, !self.partial, !self.hasFallbackItems else { return }
+            guard let self, self.keepsCache, !self.awaitsCacheBaseline, !self.partial, !self.hasFallbackItems,
+                  !self.loadingCachedHistory else { return }
             ChatCache.queueSave(key, items: items, hasMore: hasMore, history: history, covered: covered,
                                 committedToSeq: committedToSeq, clearFloorSeq: clearFloorSeq, in: cacheFolder)
         }
     }
 
-    /// Lazy images learn where to fetch their bytes from, and so do those a fold says its work looked at. Every way
-    /// items come in (a page, a push, the disk cache, the background sync) passes here, so the view feedback goes too.
+    /// Lazy images learn where to fetch their bytes from, and so do those a fold says its work looked at and the HTML pages
+    /// a reply shows. Every way items come in (a page, a push, the disk cache, the background sync) passes here, so the
+    /// view feedback goes too.
     nonisolated static func withImageRefs(_ items: [Item], _ key: SessionKey) -> [Item] {
         let items = withoutViewFeedback(items)
-        guard items.contains(where: { $0.image?.lazy == true || $0.fold?.images?.isEmpty == false }) else { return items }
+        guard items.contains(where: { $0.image?.lazy == true || $0.visualization != nil || $0.fold?.images?.isEmpty == false }) else { return items }
         return items.map { it in
             var it = it
             if it.image?.lazy == true { it.image?.ref = ImageRef.make(key, item: it.id) }
+            it.visualization?.ref = ImageRef.make(key, item: it.id)
             if let images = it.fold?.images {
                 it.fold?.images = images.map { im in
                     var im = im
@@ -2123,6 +2656,7 @@ final class ChatStore {
             let through = $0.fold?.planSnapshot != nil ? $0.fold?.throughSeq ?? $0.seq : $0.seq
             return through > (span.to ?? .max)
         } : []
+        cancelCachedFullHistoryLoad()
         resets += 1
         invalidateSettled()
         items = []
@@ -2130,6 +2664,10 @@ final class ChatStore {
         opened = [:]
         branchGroupsByItemID = [:]
         backgroundFoldStates = [:]
+        if !timelineEntries.isEmpty {
+            timelineEntries = []
+            timelineEntriesVersion &+= 1
+        }
         newestFrom = latest.first.map { ($0.seq, $0.part) }
         if fallback {
             // Degraded fallback pages never claim authoritative anchor, clear page errors, or lock upward paging.
@@ -2153,6 +2691,7 @@ final class ChatStore {
             hasFallbackItems = false
             anchored = true
             self.hasMore = hasMore
+            hasAuthoritativeStart = true
             clearItemsLoadError()
         }
         if let h = span.history { history = h }
@@ -2207,6 +2746,7 @@ final class ChatStore {
     func prependNative(_ older: [Item], hasMore: Bool) {
         let changed = self.hasMore != hasMore
         self.hasMore = hasMore
+        hasAuthoritativeStart = true
         if older.isEmpty {
             if changed { scheduleSave() }
             return
@@ -2215,6 +2755,35 @@ final class ChatStore {
     }
 
     // MARK: Server background fold expansion (session memory)
+
+    func recordTimelineEntries(_ entries: [TimelineEntryMeta]?, replace: Bool = false) {
+        if replace {
+            let next = entries ?? []
+            guard next != timelineEntries else { return }
+            timelineEntries = next
+            timelineEntriesVersion &+= 1
+            return
+        }
+        guard let entries, !entries.isEmpty else { return }
+        var byID = Dictionary(uniqueKeysWithValues: timelineEntries.map { ($0.id, $0) })
+        var order = timelineEntries.map(\.id)
+        var changed = false
+        for entry in entries {
+            if let existing = byID[entry.id] {
+                if existing != entry {
+                    byID[entry.id] = entry
+                    changed = true
+                }
+            } else {
+                byID[entry.id] = entry
+                order.append(entry.id)
+                changed = true
+            }
+        }
+        guard changed else { return }
+        timelineEntries = order.compactMap { byID[$0] }
+        timelineEntriesVersion &+= 1
+    }
 
     func setBackgroundFoldLoading(_ id: String) {
         if backgroundFoldStates[id] != .loading { backgroundFoldStates[id] = .loading }
@@ -2357,9 +2926,28 @@ final class ChatStore {
         var results: [String: [Item]] = [:]
         var images: [String: [ImagePayload]] = [:]
         var unpairedPlans: Set<String> = []
+        var uses = Set<String>()
+        var ambiguous = Set<String>()
+        var open = Set<String>()
+        var opening: String?
+        var incomplete = Set<String>()
         for it in items {
+            if it.isUserInput || it.kind == .fold {
+                open.removeAll(keepingCapacity: true)
+                opening = it.isUserInput ? it.id : nil
+            }
+            // Ordinary orphan results do not render a row. Preserve the missing pair on
+            // the opening input so projecting a truncated page cannot hide an escalation.
+            if it.kind == .toolResult, let opening, it.toolUseID.map(open.contains) != true {
+                incomplete.insert(opening)
+            }
             guard let tid = it.toolUseID else { continue }
+            if it.kind == .toolUse {
+                if !uses.insert(tid).inserted { ambiguous.insert(tid) }
+                open.insert(tid)
+            }
             if it.kind == .toolResult {
+                if open.remove(tid) == nil { ambiguous.insert(tid) }
                 results[tid, default: []].append(it)
                 if it.planSnapshot != nil { unpairedPlans.insert(tid) }
             }
@@ -2389,6 +2977,7 @@ final class ChatStore {
                 let agent = it.toolName == "Agent" || it.toolName == "Task"
                 var call = ToolCall(use: it, result: deliveries.last, results: agent ? deliveries : [],
                                     agentStatus: deliveries.last(where: { $0.task?.kind == "agent" }).map { $0.task?.status ?? "" })
+                if let id = it.toolUseID, ambiguous.contains(id) { call.use.ambiguousReactionPair = true }
                 call.images = it.toolUseID.flatMap { images[$0] } ?? []
                 call.toolViews = deliveries.flatMap { $0.toolViews ?? [] }
                 run.append(.call(call))
@@ -2417,10 +3006,14 @@ final class ChatStore {
             default:
                 if run.isEmpty { flushThoughts(asRows: true) } else { flushThoughts(asRows: false); flushRun() }
                 switch it.kind {
-                case .text: rows.append(it.role == "user" ? .user(it) : .assistant(it))
+                case .text:
+                    var item = it
+                    if incomplete.contains(item.id) { item.ambiguousReactionPair = true }
+                    rows.append(item.role == "user" ? .user(item) : .assistant(item))
                 case .notice: rows.append(.notice(it))
                 case .recap: rows.append(.recap(it))
                 case .image: rows.append(.image(it))
+                case .visualization: rows.append(.page(it))
                 default: break
                 }
             }
@@ -2533,6 +3126,8 @@ nonisolated enum ScreenParser {
         /// A permission prompt for a shell command, as the hub reads it (#5266): nil for any other dialog, and from a hub
         /// before it.
         var commandAsk: CommandAsk?
+        /// Warning and live countdown carried on any screen dialog, including generic cards without `command` (#23311).
+        var notice: ScreenNotice?
 
         init(header: String?, question: String, detail: String?, options: [Option]) {
             self.header = header
@@ -2723,7 +3318,8 @@ nonisolated enum ChatCache {
     /// Bump it whenever the item structure or the text the hub gives an item changes.
     // v27 omits private extension cards from the transcript. Discard pre-filter disk copies.
     // v28: folds carry optional scope/rounds/categories for server background placeholders (Phase 4A).
-    static let folder = "chats-v28"
+    // v29: the HTML pages a reply shows are items of their own kind (#41217); older copies kept them as unknown ones.
+    static let folder = "chats-v29"
 
     /// Once per launch, before the first copy is read or written (a static let runs once, on whichever thread asks first).
     private static let dropOlder: Void = {
@@ -2752,10 +3348,29 @@ nonisolated enum ChatCache {
 
     /// The default group's copies where they always were; another group's in a folder of its own (docs/protocol/multi-hub.md:
     /// the same machine and session ids can be in two groups).
+    /// Threshold above which `save` also maintains a compact `.tail.json` slice for instant first-frame restore.
+    static let tailThresholdBytes = 256 * 1024
+    /// Minimum recent items kept in `.tail.json` (expanded backward to whole `seq` lines so a line is never cut).
+    static let tailItemLimit = 30
+
     private static func url(_ key: SessionKey, in root: URL?) -> URL? {
         guard let dir = directory(key.group, in: root) else { return nil }
         let safe = "\(key.machineID)_\(key.sessionID)".map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "_" }
         return dir.appending(path: String(safe) + ".json")
+    }
+
+    static func tailURL(_ key: SessionKey, in root: URL? = nil) -> URL? {
+        guard let dir = directory(key.group, in: root) else { return nil }
+        let safe = "\(key.machineID)_\(key.sessionID)".map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "_" }
+        return dir.appending(path: String(safe) + ".tail.json")
+    }
+
+    /// The last `limit` items aligned to whole `seq` boundaries (never splitting a multi-part transcript line).
+    static func tailSlice(_ items: [Item], limit: Int = tailItemLimit) -> [Item] {
+        guard items.count > limit, limit > 0 else { return items }
+        var start = items.count - limit
+        while start > 0 && items[start].seq == items[start - 1].seq { start -= 1 }
+        return start > 0 ? Array(items[start...]) : items
     }
 
     private static func directory(_ group: String, in root: URL?) -> URL? {
@@ -2770,6 +3385,7 @@ nonisolated enum ChatCache {
 
     /// A group that is gone: its copies go too (the default group's: the files at the top, not the other groups' folders).
     static func removeGroup(_ group: String, in root: URL? = nil) {
+        ChatPrewarmCache.shared.invalidateGroup(group, in: root)
         guard let dir = directory(group, in: root) else { return }
         guard group.isEmpty else { try? FileManager.default.removeItem(at: dir); return }
         let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
@@ -2923,6 +3539,7 @@ nonisolated enum ChatCache {
     @MainActor
     static func queueSave(_ key: SessionKey, items: [Item], hasMore: Bool, history: String?, covered: Int?,
                           committedToSeq: Int? = nil, clearFloorSeq: Int? = nil, in root: URL?) {
+        ChatPrewarmCache.shared.invalidate(key, in: root)
         let location = CacheLocation(key: key, root: root)
         let id = UUID()
         let entry = Entry(items: items, hasMore: hasMore, history: history, covered: covered, clearFloorSeq: clearFloorSeq)
@@ -2945,6 +3562,11 @@ nonisolated enum ChatCache {
     /// Order deletions after submitted writes and hide the old file from a chat opened while deletion is queued.
     @MainActor
     static func queueRemoval(group: String, key: SessionKey? = nil, in root: URL?) {
+        if let key {
+            ChatPrewarmCache.shared.invalidate(key, in: root)
+        } else {
+            ChatPrewarmCache.shared.invalidateGroup(group, in: root)
+        }
         let id = UUID()
         let removal = Removal(root: root, group: group, key: key)
         pending.withLock {
@@ -2977,6 +3599,19 @@ nonisolated enum ChatCache {
                      history: entry.history, covered: entry.covered, clearFloorSeq: entry.clearFloorSeq)
     }
 
+    /// Reads the compact `.tail.json` slice for a large chat when no fresher in-memory write is queued.
+    static func loadTail(_ key: SessionKey, in root: URL? = nil) -> (items: [Item], hasMore: Bool, history: String?, covered: Int?, clearFloorSeq: Int?)? {
+        let location = CacheLocation(key: key, root: root)
+        let (hasWrite, removing) = pending.withLock {
+            ($0.writes[location] != nil, $0.removals.values.contains { $0.matches(location) })
+        }
+        guard !hasWrite, !removing, let url = tailURL(key, in: root), let data = try? Data(contentsOf: url),
+              let entry = try? JSON.decoder.decode(Entry.self, from: data),
+              let clean = repaired(entry) else { return nil }
+        if clean.items.isEmpty, clean.clearFloorSeq == nil { return nil }
+        return (clean.items, clean.hasMore, clean.history, clean.covered, clean.clearFloorSeq)
+    }
+
     /// Whether a cache file (or queued write not yet removed) exists on disk for `key`, even when `load` returns `nil`
     /// after repairing a legacy corrupt file.
     static func hasCacheFile(_ key: SessionKey, in root: URL? = nil) -> Bool {
@@ -2989,7 +3624,23 @@ nonisolated enum ChatCache {
         return FileManager.default.fileExists(atPath: url.path)
     }
 
+    /// Optional slow-load telemetry callback (`source`, `start`, `end`, `bytes`, `itemCount`).
+    /// Stored inside a struct (never a bare closure in `OSAllocatedUnfairLock`, #36196).
+    nonisolated private struct SlowLoadObserver: Sendable {
+        var record: (@Sendable (String, Date, Date, Int, Int) -> Void)?
+    }
+
+    private static let slowLoadObserver = OSAllocatedUnfairLock(initialState: SlowLoadObserver())
+    static let slowLoadFloorMS: Double = 16
+
+    static var onSlowLoad: (@Sendable (String, Date, Date, Int, Int) -> Void)? {
+        get { slowLoadObserver.withLock { $0.record } }
+        set { slowLoadObserver.withLock { $0.record = newValue } }
+    }
+
     static func load(_ key: SessionKey, in root: URL? = nil) -> (items: [Item], hasMore: Bool, history: String?, covered: Int?, clearFloorSeq: Int?)? {
+        let observer = slowLoadObserver.withLock { $0.record }
+        let startedAt = observer != nil ? Date() : nil
         let location = CacheLocation(key: key, root: root)
         let (queued, removing) = pending.withLock {
             ($0.writes[location], $0.removals.values.contains { $0.matches(location) })
@@ -2998,28 +3649,43 @@ nonisolated enum ChatCache {
             let entry = queued.snapshot
             guard let clean = repaired(entry) else { return nil }
             if clean.items.isEmpty, clean.clearFloorSeq == nil { return nil }
+            if let observer, let startedAt {
+                let endedAt = Date()
+                if endedAt.timeIntervalSince(startedAt) * 1000 >= slowLoadFloorMS {
+                    observer("pending", startedAt, endedAt, 0, clean.items.count)
+                }
+            }
             return (clean.items, clean.hasMore, clean.history, clean.covered, clean.clearFloorSeq)
         }
         guard !removing, let url = url(key, in: root), let data = try? Data(contentsOf: url),
               let entry = try? JSON.decoder.decode(Entry.self, from: data),
               let clean = repaired(entry) else { return nil }
         if clean.items.isEmpty, clean.clearFloorSeq == nil { return nil }
+        if let observer, let startedAt {
+            let endedAt = Date()
+            if endedAt.timeIntervalSince(startedAt) * 1000 >= slowLoadFloorMS {
+                observer("disk", startedAt, endedAt, data.count, clean.items.count)
+            }
+        }
         return (clean.items, clean.hasMore, clean.history, clean.covered, clean.clearFloorSeq)
     }
 
     static func removeAll() {
         _ = dropOlder
+        ChatPrewarmCache.shared.clear()
         guard let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
         try? FileManager.default.removeItem(at: base.appending(path: folder))
     }
 
     static func remove(_ key: SessionKey, in root: URL? = nil) {
-        guard let url = url(key, in: root) else { return }
-        try? FileManager.default.removeItem(at: url)
+        ChatPrewarmCache.shared.invalidate(key, in: root)
+        if let url = url(key, in: root) { try? FileManager.default.removeItem(at: url) }
+        if let tail = tailURL(key, in: root) { try? FileManager.default.removeItem(at: tail) }
     }
 
     static func save(_ key: SessionKey, items: [Item], hasMore: Bool, history: String? = nil, covered: Int? = nil,
                      committedToSeq: Int? = nil, clearFloorSeq: Int? = nil, in root: URL? = nil) {
+        ChatPrewarmCache.shared.invalidate(key, in: root)
         let committed = committedSnapshot(
             items: items, hasMore: hasMore, history: history, covered: covered,
             committedToSeq: committedToSeq, clearFloorSeq: clearFloorSeq
@@ -3073,6 +3739,18 @@ nonisolated enum ChatCache {
             }
         }
         CacheWrites.writeIfChanged(data, to: url)
+        if let tailPath = tailURL(key, in: root) {
+            let tailItems = tailSlice(entry.items, limit: tailItemLimit)
+            if data.count > tailThresholdBytes, tailItems.count < entry.items.count {
+                let tailEntry = Entry(items: tailItems, hasMore: true, history: entry.history,
+                                      covered: entry.covered, clearFloorSeq: entry.clearFloorSeq)
+                if let tailData = try? CacheWrites.encoder.encode(tailEntry) {
+                    CacheWrites.writeIfChanged(tailData, to: tailPath)
+                }
+            } else {
+                try? FileManager.default.removeItem(at: tailPath)
+            }
+        }
     }
 
     /// Items from the `turns`-th last user question on; automatic prompts do not consume the budget (never half a transcript line: what a page before
@@ -3105,6 +3783,225 @@ nonisolated enum ChatCache {
         }
         while start > 0 && items[start - 1].seq == items[start].seq { start -= 1 }
         return Array(items[start...])
+    }
+}
+
+/// Bounded LRU cache of pre-decoded & pre-built chat payloads warmed off `@MainActor` so opening a recent
+/// conversation paints its first frame without synchronous disk I/O or row/block/task construction.
+nonisolated final class ChatPrewarmCache: Sendable {
+    static let shared = ChatPrewarmCache()
+
+    struct Prewarmed: Sendable {
+        let items: [Item]
+        let hasMore: Bool
+        let history: String?
+        let covered: Int
+        let clearFloorSeq: Int?
+        let rows: [ChatRow]
+        let blocks: [ChatBlock]
+        let tasks: TaskIndex
+        let derived: ChatStoreDerived
+
+        init(
+            items: [Item],
+            hasMore: Bool,
+            history: String?,
+            covered: Int,
+            clearFloorSeq: Int?,
+            rows: [ChatRow],
+            blocks: [ChatBlock],
+            tasks: TaskIndex,
+            derived: ChatStoreDerived = .empty
+        ) {
+            self.items = items
+            self.hasMore = hasMore
+            self.history = history
+            self.covered = covered
+            self.clearFloorSeq = clearFloorSeq
+            self.rows = rows
+            self.blocks = blocks
+            self.tasks = tasks
+            self.derived = derived
+        }
+    }
+
+    private struct CacheKey: Hashable, Sendable {
+        let key: SessionKey
+        let root: URL?
+    }
+
+    private struct GroupScope: Hashable, Sendable {
+        let group: String
+        let root: URL?
+    }
+
+    private struct State: Sendable {
+        var entries: [CacheKey: Prewarmed] = [:]
+        var order: [CacheKey] = []
+        var totalItems = 0
+        var generation: UInt64 = 0
+        var lastClearGeneration: UInt64 = 0
+        var invalidatedAt: [CacheKey: UInt64] = [:]
+        var groupInvalidatedAt: [GroupScope: UInt64] = [:]
+    }
+
+    let maxEntries: Int
+    let maxTotalItems: Int
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(maxEntries: Int = 16, maxTotalItems: Int = 12_000) {
+        self.maxEntries = max(1, maxEntries)
+        self.maxTotalItems = max(1, maxTotalItems)
+    }
+
+    /// Removes and returns a prewarmed entry if present.
+    func take(_ key: SessionKey, in root: URL? = nil) -> Prewarmed? {
+        let cacheKey = CacheKey(key: key, root: root)
+        return state.withLock { s in
+            guard let entry = s.entries.removeValue(forKey: cacheKey) else { return nil }
+            s.order.removeAll { $0 == cacheKey }
+            s.totalItems = max(0, s.totalItems - entry.items.count)
+            return entry
+        }
+    }
+
+    func contains(_ key: SessionKey, in root: URL? = nil) -> Bool {
+        let cacheKey = CacheKey(key: key, root: root)
+        return state.withLock { $0.entries[cacheKey] != nil }
+    }
+
+    var count: Int {
+        state.withLock { $0.entries.count }
+    }
+
+    var totalItemCount: Int {
+        state.withLock { $0.totalItems }
+    }
+
+    var currentGeneration: UInt64 {
+        state.withLock { $0.generation }
+    }
+
+    func store(_ entry: Prewarmed, for key: SessionKey, in root: URL? = nil, expectedGeneration: UInt64? = nil) {
+        guard entry.items.count <= maxTotalItems else { return }
+        let cacheKey = CacheKey(key: key, root: root)
+        let groupScope = GroupScope(group: key.group, root: root)
+        state.withLock { s in
+            if let expectedGeneration {
+                if expectedGeneration < s.lastClearGeneration { return }
+                if let groupInv = s.groupInvalidatedAt[groupScope], expectedGeneration < groupInv { return }
+                if let keyInv = s.invalidatedAt[cacheKey], expectedGeneration < keyInv { return }
+            }
+            if let existing = s.entries.removeValue(forKey: cacheKey) {
+                s.totalItems = max(0, s.totalItems - existing.items.count)
+                s.order.removeAll { $0 == cacheKey }
+            }
+            s.entries[cacheKey] = entry
+            s.order.append(cacheKey)
+            s.totalItems += entry.items.count
+            while s.order.count > maxEntries || s.totalItems > maxTotalItems {
+                let oldest = s.order.removeFirst()
+                if let removed = s.entries.removeValue(forKey: oldest) {
+                    s.totalItems = max(0, s.totalItems - removed.items.count)
+                }
+            }
+        }
+    }
+
+    /// Decodes and prebuilds `keys` off the main actor on a `.utility` detached task.
+    func prewarm(_ keys: [SessionKey], in root: URL? = nil) {
+        guard !keys.isEmpty else { return }
+        var seen = Set<SessionKey>()
+        let unique = keys.filter { seen.insert($0).inserted }.prefix(maxEntries)
+        let startGen = state.withLock { $0.generation }
+        let keysToWarm = Array(unique)
+        Task.detached(priority: .utility) { [self] in
+            for key in keysToWarm {
+                guard !Task.isCancelled else { return }
+                if self.contains(key, in: root) { continue }
+                guard let loaded = ChatCache.load(key, in: root) else { continue }
+                let items = ChatStore.withImageRefs(loaded.items, key)
+                let rows = ChatStore.buildRows(items)
+                let blocks = ChatBlock.build(rows)
+                let tasks = TaskIndex.build(items)
+                let derived = ChatStoreDerived.build(items)
+                let prewarmed = Prewarmed(
+                    items: items,
+                    hasMore: loaded.hasMore,
+                    history: loaded.history,
+                    covered: loaded.covered ?? (items.last?.seq ?? 0),
+                    clearFloorSeq: loaded.clearFloorSeq,
+                    rows: rows,
+                    blocks: blocks,
+                    tasks: tasks,
+                    derived: derived
+                )
+                self.store(prewarmed, for: key, in: root, expectedGeneration: startGen)
+            }
+        }
+    }
+
+    func invalidate(_ key: SessionKey, in root: URL? = nil) {
+        let cacheKey = CacheKey(key: key, root: root)
+        state.withLock { s in
+            s.generation &+= 1
+            s.invalidatedAt[cacheKey] = s.generation
+            if let removed = s.entries.removeValue(forKey: cacheKey) {
+                s.totalItems = max(0, s.totalItems - removed.items.count)
+                s.order.removeAll { $0 == cacheKey }
+            }
+            let limit = maxEntries * 4
+            if s.invalidatedAt.count > limit {
+                // Prune oldest half while advancing `lastClearGeneration` so no older in-flight prewarm can ever slip past.
+                let sorted = s.invalidatedAt.sorted { $0.value < $1.value }
+                let dropCount = s.invalidatedAt.count - limit / 2
+                var prunedMax: UInt64 = 0
+                for (oldKey, gen) in sorted.prefix(dropCount) {
+                    s.invalidatedAt.removeValue(forKey: oldKey)
+                    prunedMax = max(prunedMax, gen)
+                }
+                s.lastClearGeneration = max(s.lastClearGeneration, prunedMax)
+            }
+        }
+    }
+
+    func invalidateGroup(_ group: String, in root: URL? = nil) {
+        let scope = GroupScope(group: group, root: root)
+        state.withLock { s in
+            s.generation &+= 1
+            s.groupInvalidatedAt[scope] = s.generation
+            let matching = s.order.filter { $0.key.group == group && $0.root == root }
+            for cacheKey in matching {
+                s.invalidatedAt[cacheKey] = s.generation
+                if let removed = s.entries.removeValue(forKey: cacheKey) {
+                    s.totalItems = max(0, s.totalItems - removed.items.count)
+                }
+            }
+            s.order.removeAll { $0.key.group == group && $0.root == root }
+            let limit = maxEntries * 4
+            if s.groupInvalidatedAt.count > limit {
+                let sorted = s.groupInvalidatedAt.sorted { $0.value < $1.value }
+                let dropCount = s.groupInvalidatedAt.count - limit / 2
+                var prunedMax: UInt64 = 0
+                for (oldScope, gen) in sorted.prefix(dropCount) {
+                    s.groupInvalidatedAt.removeValue(forKey: oldScope)
+                    prunedMax = max(prunedMax, gen)
+                }
+                s.lastClearGeneration = max(s.lastClearGeneration, prunedMax)
+            }
+        }
+    }
+
+    func clear() {
+        state.withLock { s in
+            s.generation &+= 1
+            s.lastClearGeneration = s.generation
+            s.entries.removeAll()
+            s.order.removeAll()
+            s.totalItems = 0
+            s.invalidatedAt.removeAll()
+            s.groupInvalidatedAt.removeAll()
+        }
     }
 }
 
@@ -3204,7 +4101,7 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
 
     /// Comparable form: what the transcript keeps of it — the phone's image note, pasted wrappers and Claude's
     /// "[Image #21]" placeholders removed, whitespace ignored, and a context or file block read under either
-    /// generation's tag name (a hub from before the rename keeps what `HubNaming.outbound` sent it).
+    /// generation's tag name (historical transcripts may keep the previous tag).
     private static let normalized = TextMemo<String>(limit: 512)
 
     static func normalize(_ s: String) -> String {

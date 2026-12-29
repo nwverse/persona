@@ -114,7 +114,10 @@ fun needsYou(
         NeedsYouLine.Agent(request.homeKey, request.id, request.kind, request.toolName,
             who = if (request.homeKey in foldedHomes) agentName(null, null, bySession[request.homeKey])
                 else agentName(request, bySession[request.homeKey]),
-            what = oneLine(if (request.kind == "question") firstQuestionPrompt(request.questions) ?: request.headline.shown else request.headline.shown),
+            what = oneLine(
+                if (request.kind == "question" && request.answerInApp != null) request.firstQuestionPrompt() ?: request.headline.shown
+                else request.headline.shown,
+            ),
             side = request.sideHome, contextView = request.contextView.takeIf { request.kind == "question" })
     }
     val all: List<NeedsYouLine> = agents + inboxLines(messages)
@@ -135,7 +138,12 @@ fun needsYouBySession(rows: List<NeedsYouRow>, sessions: List<Session>, messages
         val session = bySession[row.key]
         NeedsYouLine.Agent(row.key, card?.id.orEmpty(), card?.kind ?: "screen", card?.toolName,
             who = agentName(card?.sessionTitle?.takeIf { card.foldedUnder.isNullOrBlank() }, card?.cwd, session),
-            what = card?.let { oneLine(if (it.kind == "question") firstQuestionPrompt(it.questions) ?: it.headline.shown else it.headline.shown) }.orEmpty(),
+            what = card?.let {
+                oneLine(
+                    if (it.kind == "question" && it.answerInApp != null) it.firstQuestionPrompt() ?: it.headline.shown
+                    else it.headline.shown,
+                )
+            }.orEmpty(),
             row = row.id, terminal = card == null, side = card?.sideHome,
             contextView = card?.contextView.takeIf { card?.kind == "question" })
     }

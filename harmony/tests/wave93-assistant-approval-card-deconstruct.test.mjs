@@ -48,7 +48,8 @@ test('Wave 93: every ID expression retains its suffix, multiplicity and owner', 
     'chat.tasks.summary.new'
     'chat.decisions.position'
     'chat.tasks.question.' + request.id
-    'assistant-feed.draft.' + this.messageId(item)`));
+    'assistant-feed.draft.' + this.messageId(item)
+    'feed.notice'`));
   assert.deepEqual(ids(host), expected(`
     'assistant.detail.plan.' + Wire.text(item(), 'id')
     'assistant.plan.edit'

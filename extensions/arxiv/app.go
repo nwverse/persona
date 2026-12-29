@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"sync"
 	"time"
@@ -14,16 +15,23 @@ const connectorID = "arxiv"
 const pageUI = "papers"
 
 type app struct {
-	mu      sync.RWMutex
-	client  *client
-	locale  string
-	lastOK  time.Time
-	lastErr error
+	references     []referenceSet
+	referenceClock func() time.Time
+	mu             sync.RWMutex
+	client         *client
+	locale         string
+	lastOK         time.Time
+	lastErr        error
 }
 
-func newApp() *app { return &app{client: newClient("https://export.arxiv.org")} }
+func newApp() *app {
+	cl := newClient("https://export.arxiv.org")
+	cl.queue = publicQueue()
+	return &app{client: cl}
+}
 
 func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
+	a.clearReferences()
 	a.mu.Lock()
 	if in != nil {
 		a.locale = in.Hub.Locale
@@ -32,7 +40,18 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 	return nil, nil
 }
 
+func shouldIgnoreHealthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ie inputError
+	return errors.Is(err, context.Canceled) || errors.Is(err, errNotFound) || errors.As(err, &ie)
+}
+
 func (a *app) record(err error) {
+	if shouldIgnoreHealthError(err) {
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err == nil {

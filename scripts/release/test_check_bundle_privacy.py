@@ -21,6 +21,8 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_bundle_privacy as cbp
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test"))
+import fake_exe  # noqa: E402
 
 
 DEPENDENCIES = {"golang.org/x/crypto", "tailscale.com", "github.com/tailscale/web-client-prebuilt"}
@@ -740,6 +742,114 @@ class GoDependenciesTests(unittest.TestCase):
         self.assertIn("email", output)
         code, output = self.scan(plain + b"\x1f\x8b\x08\x00" * 4, words=(word,))
         self.assertEqual(code, 0, output)
+
+    def zstd_frame(self, data):
+        if cbp.zstd is not None:
+            return cbp.zstd.compress(data, options={cbp.zstd.CompressionParameter.checksum_flag: 1})
+        command = shutil.which("zstd")
+        if not command:
+            self.skipTest("needs Python 3.14 or the zstd command")
+        return subprocess.run([command, "-cq19", "--check"], input=data, stdout=subprocess.PIPE, check=True).stdout
+
+    def test_zstd_frames_in_a_binary_are_scanned_unpacked(self):
+        # The runtime packages are a zstd tar, whatever its name says (server/internal/runtimepkg).
+        def part(text):
+            archive = io.BytesIO()
+            with tarfile.open(fileobj=archive, mode="w") as tar:
+                info = tarfile.TarInfo("runtime-sdk/lib/runtime.js")
+                info.size = len(text.encode())
+                tar.addfile(info, io.BytesIO(text.encode()))
+            return self.zstd_frame(archive.getvalue())
+
+        key = "sk-" + "placeholder-key-that-is-not-real"
+        filler = "".join("%x;" % (i * 2654435761 % 2**32) for i in range(60000))
+        plain, long = part("const a = 1;\n" * 50), part("// " + key + " " + filler)
+        binary = b"\x7fELF\x00" * 64
+        cases = {"alone": part("export const key = '" + key + "'"), "inside a binary": binary + part("// " + key) + b"\x00junk" * 8,
+                 "after another frame": plain + part("// " + key), "after a constant that looks like one": cbp.ZSTD_MAGIC + b"\x00\x00" + binary + part("// " + key),
+                 "cut short": long[:len(long) // 2]}
+        for reader, library in self.zstd_readers():
+            for name, data in cases.items():
+                with self.subTest(reader=reader, name=name), patch.object(cbp, "zstd", library):
+                    self.assertNotIn(key.encode(), data)
+                    code, output = self.scan(data, words=(key,))
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("private value", output)
+                    self.assertNotIn(key, output)
+            with self.subTest(reader=reader, name="clean"), patch.object(cbp, "zstd", library):
+                code, output = self.scan(binary + plain + cbp.ZSTD_MAGIC * 3 + b"\x00" * 40, words=(key,))
+                self.assertEqual(code, 0, output)
+        # Nothing to unpack it with: the file fails, it is not passed over.
+        with patch.object(cbp, "zstd", None), patch.object(cbp.shutil, "which", return_value=None):
+            code, output = self.scan(binary + plain, words=(key,))
+            self.assertNotEqual(code, 0)
+            self.assertIn("zstd frame nothing here can unpack", output)
+            code, output = self.scan(binary, words=(key,))
+            self.assertEqual(code, 0, output)
+        # A command that is broken, or dies at a frame, says nothing about it either.
+        real, packed = shutil.which("zstd"), binary + part("// " + key + filler)
+        broken = {"always fails": "exit 1", "crashes": "exit 134", "says nothing": "exit 0", "is not a program": None}
+        if real:
+            broken["dies at the real frame"] = 'head -c 100000 > "$0.in"; [ "$(wc -c < "$0.in")" -gt 100 ] && kill -9 $$; exec "%s" "$@" < "$0.in"' % real
+        for name, script in broken.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
+                if script:
+                    command = fake_exe.write(Path(folder) / "zstd", "#!/bin/sh\n" + script + "\n")
+                else:
+                    command = Path(folder) / "zstd"
+                    command.write_text("nothing", encoding="utf-8")
+                with patch.object(cbp, "zstd", None), patch.object(cbp.shutil, "which", return_value=str(command)):
+                    code, output = self.scan(packed, words=(key,))
+                self.assertNotEqual(code, 0)
+                self.assertIn("zstd frame nothing here can unpack", output)
+
+    def zstd_readers(self):
+        readers = [("the library", cbp.zstd)] if cbp.zstd is not None else []
+        if shutil.which("zstd"):
+            readers.append(("the command", None))
+        if not readers:
+            self.skipTest("needs Python 3.14 or the zstd command")
+        return readers
+
+    @unittest.skipUnless(shutil.which("go"), "needs go")
+    def test_the_runtime_packages_a_build_embeds_are_read(self):
+        # What go generate really writes, with a key in one runtime's own file, one in the SDK and one in an asset.
+        repo = Path(cbp.pc.ROOT)
+        keys = {name: "sk-" + name.split("/")[0] + "-placeholder-that-is-not-real" for name in
+                ("pi/lib/planted.js", "runtime-sdk/lib/planted.js", "claude-code-plugin/hooks/planted.ts")}
+        with tempfile.TemporaryDirectory() as folder:
+            source, dist = Path(folder) / "integrations", Path(folder) / "dist"
+            shutil.copytree(repo / "integrations", source, ignore=shutil.ignore_patterns("node_modules", "test", "e2e"))
+            for name, key in keys.items():
+                (source / name).write_text("export const key = '" + key + "'\n")
+            subprocess.run(["go", "run", "./internal/runtimepkg/gen", "-src", str(source), "-out", str(dist)],
+                           cwd=repo / "server", check=True, stdout=subprocess.DEVNULL)
+            archive, = dist.glob("*.tar.gz")
+            packed = archive.read_bytes()
+        start = packed.index(cbp.ZSTD_MAGIC) + len(cbp.ZSTD_MAGIC)
+        names = b"dist/README.mddist/index.jsondist/" + archive.name.encode()
+        binary = b"\x7fELF\x00" * 64 + names + b"\x00junk" * 8
+        # A form the check cannot read: the frame names a dictionary, its content is not all there, or it is no zstd.
+        unread = {"names a dictionary": packed[:start] + bytes([packed[start] | 1]) + packed[start + 1:],
+                  "cut short": packed[:len(packed) // 2], "another format": packed[start:], "not there": b""}
+        for reader, library in self.zstd_readers():
+            with patch.object(cbp, "zstd", library):
+                for name, key in keys.items():
+                    with self.subTest(reader=reader, planted=name):
+                        self.assertNotIn(key.encode(), packed)
+                        code, output = self.scan(binary + packed, words=(key,))
+                        self.assertNotEqual(code, 0)
+                        self.assertIn("private value", output)
+                        self.assertNotIn(cbp.ARCHIVE_UNREAD, output)
+                        self.assertNotIn(key, output)
+                with self.subTest(reader=reader, name="clean"):
+                    code, output = self.scan(binary + packed, words=("sk-another-key",))
+                    self.assertEqual(code, 0, output)
+                for name, data in unread.items():
+                    with self.subTest(reader=reader, unread=name):
+                        code, output = self.scan(binary + data, words=("sk-another-key",))
+                        self.assertNotEqual(code, 0)
+                        self.assertIn(cbp.ARCHIVE_UNREAD, output)
 
     def test_app_accepts_only_the_exact_configured_public_relay_url(self):
         relay = "https://relay.example.test/relay"

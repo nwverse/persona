@@ -71,6 +71,7 @@ type windowState struct {
 	resetsAt         time.Time
 	calls            int64
 	inflightCalls    int64
+	inflightGen      uint64
 	modelCalls       int64
 	agentRuns        int64
 	inputTokens      int64
@@ -113,7 +114,11 @@ type Limiter struct {
 	lastPersistAt      time.Time
 	persistTimer       *time.Timer
 	persistTimerGen    uint64
+	timerInterval      time.Duration
 	persistClosed      bool
+	leaseLost          error
+	leaseRetry         windowRetry
+	stopLeaseWait      chan struct{}
 	usageObserver      UsageObserver
 	safetyMode         assistantwire.BudgetMode
 	safetyDailyUSD     float64
@@ -200,6 +205,9 @@ func (l *Limiter) SetPolicy(p assistantwire.SpendingCapPolicy) error {
 	}
 	l.updatedAt = now
 	l.publishBreakerLocked()
+	if !dailyChanged && !monthlyChanged {
+		l.scheduleTrailingPersistLocked(now, false)
+	}
 	l.mu.Unlock()
 	if dailyChanged || monthlyChanged {
 		l.maybePersist(context.Background(), true)
@@ -293,6 +301,8 @@ func (l *Limiter) BeginModelCall(ctx context.Context, model, route string) (func
 	}
 	dailyStart := l.daily.periodStart
 	monthlyStart := l.monthly.periodStart
+	dailyInflightGen := l.daily.inflightGen
+	monthlyInflightGen := l.monthly.inflightGen
 	l.daily.inflightCalls++
 	l.monthly.inflightCalls++
 	l.mu.Unlock()
@@ -307,10 +317,10 @@ func (l *Limiter) BeginModelCall(ctx context.Context, model, route string) (func
 			l.mu.Lock()
 			now := l.now()
 			l.rolloverLocked(now)
-			if l.daily.periodStart.Equal(dailyStart) && l.daily.inflightCalls > 0 {
+			if l.daily.periodStart.Equal(dailyStart) && l.daily.inflightGen == dailyInflightGen && l.daily.inflightCalls > 0 {
 				l.daily.inflightCalls--
 			}
-			if l.monthly.periodStart.Equal(monthlyStart) && l.monthly.inflightCalls > 0 {
+			if l.monthly.periodStart.Equal(monthlyStart) && l.monthly.inflightGen == monthlyInflightGen && l.monthly.inflightCalls > 0 {
 				l.monthly.inflightCalls--
 			}
 			var postNotices []assistantwire.SpendingCapNotice
@@ -721,7 +731,7 @@ func (l *Limiter) rolloverLocked(now time.Time) {
 }
 
 func (l *Limiter) resetWindowLocked(w *windowState, start, end time.Time) {
-	name, resetGen, dirtyGen := w.name, w.resetGen, w.dirtyGen
+	name, resetGen, dirtyGen, inflightGen := w.name, w.resetGen, w.dirtyGen, w.inflightGen+1
 	*w = windowState{
 		name:         name,
 		periodStart:  start,
@@ -729,19 +739,44 @@ func (l *Limiter) resetWindowLocked(w *windowState, start, end time.Time) {
 		resetGen:     resetGen,
 		dirtyGen:     dirtyGen,
 		persistedGen: dirtyGen,
+		inflightGen:  inflightGen,
 	}
 }
 
+// localDateStart returns the earliest valid instant on or after the local calendar
+// date (year, month, day) in loc. When midnight falls inside a spring-forward DST
+// gap (or on a skipped date-line calendar day), Go's time.Date resolves to an instant
+// on the prior local day; advancing to ZoneBounds()'s transition end lands on the
+// exact first instant of the day (for example 01:00 on a midnight spring-forward).
+func localDateStart(year int, month time.Month, day int, loc *time.Location) time.Time {
+	y, m, d := time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Date()
+	t := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	ty, tm, td := t.Date()
+	if ty != y || tm != m || td != d {
+		target := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+		got := time.Date(ty, tm, td, 0, 0, 0, 0, time.UTC)
+		start, end := t.ZoneBounds()
+		if got.Before(target) && !end.IsZero() {
+			return end.In(loc)
+		}
+		if got.After(target) && !start.IsZero() {
+			sy, sm, sd := start.In(loc).Date()
+			if !time.Date(sy, sm, sd, 0, 0, 0, 0, time.UTC).Before(target) {
+				return start.In(loc)
+			}
+		}
+	}
+	return t
+}
+
 func dailyBounds(now time.Time, loc *time.Location) (time.Time, time.Time) {
-	t := now.In(loc)
-	start := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
-	return start, start.AddDate(0, 0, 1)
+	y, m, d := now.In(loc).Date()
+	return localDateStart(y, m, d, loc), localDateStart(y, m, d+1, loc)
 }
 
 func monthlyBounds(now time.Time, loc *time.Location) (time.Time, time.Time) {
-	t := now.In(loc)
-	start := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, loc)
-	return start, start.AddDate(0, 1, 0)
+	y, m, _ := now.In(loc).Date()
+	return localDateStart(y, m, 1, loc), localDateStart(y, m+1, 1, loc)
 }
 
 func (w windowState) snapshot() assistantwire.SpendingCapWindowUsage {

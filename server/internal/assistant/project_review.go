@@ -112,7 +112,7 @@ func (s *Service) projectReviewOwnerInput(ctx context.Context, in assistantwire.
 	if err != nil || guest {
 		return err
 	}
-	if space, known := s.conversationSpace(ctx, in.SessionID); space != "" && (!known || s.trackPolicy(ctx, space).ConfirmOutbound || s.trackPolicy(ctx, space).Redact) {
+	if space, known := s.conversationSpace(ctx, in.SessionID); space != "" && (!known || s.trackPolicy(ctx, space).ConfirmsOutbound() || s.trackPolicy(ctx, space).Redacts()) {
 		return nil
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -435,8 +435,4 @@ func (s *Service) projectReviewReceipt(ctx context.Context, target SessionRef, m
 		return item, err
 	}
 	return projectreview.ScanReceipt(ctx, d, model, userStoppedNotice, fetchPage, fetchItem)
-}
-
-func projectReviewOutcome(reply, id string, triage, scoped bool) string {
-	return projectreview.Outcome(reply, id, triage, scoped)
 }

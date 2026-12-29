@@ -645,3 +645,61 @@ func TestListKeyContextInventory(t *testing.T) {
 		t.Fatal("inventory changes must publish even at constant totals")
 	}
 }
+
+func TestListKeyBotMark(t *testing.T) {
+	row := proto.Session{SessionID: "s1", Status: proto.StatusDone, UpdatedAt: time.Unix(100, 0)}
+	key := func() string { return ListKey([]proto.Session{row}, 0) }
+	plain := key()
+
+	row.SetBot(&proto.BotRef{ID: "b1", Name: "Helper", Home: true})
+	home := key()
+	if home == plain {
+		t.Fatal("adding bot mark must change ListKey")
+	}
+
+	row.SetBot(&proto.BotRef{ID: "b1", Name: "Reviewer", Home: true})
+	renamed := key()
+	if renamed == home {
+		t.Fatal("renaming bot must change ListKey")
+	}
+
+	row.SetBot(&proto.BotRef{ID: "b1", Name: "Reviewer", Home: false})
+	side := key()
+	if side == renamed {
+		t.Fatal("changing bot home flag must change ListKey")
+	}
+
+	row.SetBot(&proto.BotRef{ID: "b2", Name: "Reviewer", Home: false})
+	otherID := key()
+	if otherID == side {
+		t.Fatal("changing bot id must change ListKey")
+	}
+
+	row.SetBot(nil)
+	if key() != plain {
+		t.Fatal("clearing bot mark must restore the original ListKey")
+	}
+}
+
+// parent_agent_id goes over the wire, and it or the aliases (#14395) changing alone changes the key.
+func TestListKeyHierarchy(t *testing.T) {
+	s := proto.Session{MachineID: "m", SessionID: "side", Title: "btw: why"}
+	seen := map[string]bool{listKey([]proto.Session{s}): true}
+	s.SetParentAgentID("main")
+	b, err := s.MarshalJSON()
+	var back proto.Session
+	if err != nil || back.UnmarshalJSON(b) != nil || back.ParentAgentID() != "main" {
+		t.Fatalf("parent_agent_id after a round trip = %q in %s: %v", back.ParentAgentID(), b, err)
+	}
+	for _, aliases := range [][]string{nil, {"agy-a"}, {"agy-b"}, {"agy-a", "agy-w1-p2"}} {
+		s.SetAliases(aliases)
+		if key := listKey([]proto.Session{s}); seen[key] || key != listKey([]proto.Session{s}) {
+			t.Fatalf("aliases %v did not change the key, or do each time", aliases)
+		}
+		seen[listKey([]proto.Session{s})] = true
+	}
+	s.SetAliases(nil)
+	if s.SetParentAgentID(""); s.Hierarchy != nil {
+		t.Fatal("a hierarchy with nothing in it is kept")
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -168,7 +169,7 @@ type runtimeToolCall struct {
 }
 
 func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *runtimeConn, p runtimeToolCall) (any, error) {
-	p.OpID = mcpOpID(p.OpID)
+	p.OpID = runtimereg.MCPOpID(p.OpID)
 	p.Name = compat.MCPToolIdentity(p.Name)
 	if h.isAgyDesktopRuntime() {
 		if !isDesktopAllowedTool(p.Name) {
@@ -673,7 +674,7 @@ func (n *Node) agyResumeObserve(h *runtimeConn, l []proto.Session) {
 	}
 	owned := slices.DeleteFunc(slices.Clone(l), func(s proto.Session) bool { return n.runtimes.ownerOf(s.SessionID) != h })
 	n.agyResume.Observe(h.serial, owned, n.stopCause, func(id string) error {
-		p, _ := json.Marshal(map[string]any{"session_id": id})
+		p, _ := json.Marshal(map[string]any{"session_id": id, "source": "agy_resume_observe", "reason": "resume_queued"})
 		_, e, _ := n.runtimeHandle(context.Background(), h, "session.queue.send_now", p)
 		return e
 	})

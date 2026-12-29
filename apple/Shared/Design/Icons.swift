@@ -571,6 +571,8 @@ extension Theme {
         /// A plugin's main-navigation entry by the `icon` it asks for (docs/extensions/extensions.md「UI slots」): one meaning each,
         /// anything else is `plugins`.
         static let pluginChart = "chart.bar"
+        /// An HTML page a reply shows (`ReplyPageCard`): a chart, a diagram, a table.
+        static let replyPage = pluginChart
         static let pluginGauge = "gauge.with.needle"
         static let pluginList = listView
         static let pluginBell = unmute
@@ -810,6 +812,8 @@ extension Theme {
         /// Health: the health space (docs/assistant/health.md), its entry and its conversations' mark.
         static let health = "heart"
         static let healthFilled = "heart.fill"
+        /// The medications the user shares from Health (Settings › Health).
+        static let medications = "pills"
         /// Health intake and the iPhone's Activity summary.
         static let water = pluginDroplet
         static let protein = "fork.knife"

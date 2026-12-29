@@ -49,6 +49,7 @@ internal fun HealthSpaceBody(
     hubScope: String,
     defaultManager: String?,
     historyApi: HealthReadOnlyHistoryApi?,
+    unsupportedHistoryScopes: MutableSet<String> = remember(historyApi) { mutableSetOf() },
     contentPadding: PaddingValues,
     onOpenExtensionHome: (() -> Unit)?,
     chatRow: @Composable (index: Int, total: Int, session: Session) -> Unit,
@@ -59,6 +60,7 @@ internal fun HealthSpaceBody(
         hubScope = hubScope,
         manager = null,
         defaultManager = defaultManager,
+        unsupportedScopes = unsupportedHistoryScopes,
     )
     LazyColumn(
         modifier = Modifier
@@ -114,7 +116,7 @@ internal fun HealthSpaceBody(
         itemsIndexed(history, key = { _, session -> "health/" + session.key.path }) { index, session ->
             chatRow(index, history.size, session)
         }
-        if (recordsBindings != null) {
+        if (recordsBindings != null && !recordsBindings.state.unsupported) {
             healthReadOnlyHistoryItems(recordsBindings)
         }
     }

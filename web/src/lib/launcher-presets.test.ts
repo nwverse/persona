@@ -9,11 +9,13 @@ import {
   presetChoices,
   presetDefaultModel,
   presetHost,
+  presetPickEntries,
   presetRunsClaude,
   presetSubtitle,
   presetTestBody,
   presetTestable,
   presetTitle,
+  presetVariantTitle,
   signupHref,
   testableKey,
   type LauncherPreset,
@@ -46,6 +48,16 @@ describe("launcher presets", () => {
   it("reads the kind and the host", () => {
     expect(presetSubtitle(team)).toBe("Claude Code 启动器 · gateway.example.com");
     expect(presetSubtitle(api)).toBe("直接 API");
+  });
+
+  it("folds presets sharing a group into one entry and keeps the first one's place", () => {
+    const a: LauncherPreset = { ...glm, id: "builtin/volcengine", group: "volcengine", group_name: "火山方舟", group_description: "平台", variant_name: "按量付费" };
+    const b: LauncherPreset = { ...glm, id: "builtin/volcengine-coding", group: "volcengine", variant_name: "Coding Plan" };
+    const single: LauncherPreset = { ...glm, id: "builtin/one", group: "one", group_name: "一个", variant_name: "唯一" };
+    const entries = presetPickEntries([team, a, glm, b, single]);
+    expect(entries.map((e) => e.kind === "group" ? [e.title, e.description, e.presets.map(presetVariantTitle)] : e.preset.id)).toEqual([
+      "example-gateway/team", ["火山方舟", "平台", ["按量付费", "Coding Plan"]], "builtin/glm", "builtin/one",
+    ]);
   });
 
   it("checks names like the hub", () => {

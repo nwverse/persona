@@ -50,7 +50,7 @@ var visitorOutOfReach = map[string]string{
 	"executeInteractiveTurn":    "the same app start run from the turn queue: the owner started it by hand",
 	"deliverQueuedInboxHandoff": "the owner's confirmed Inbox handoff to a new conversation",
 	"startChatAgent":            "the Lark bot's start card: the owner started the Agent by hand",
-	"handoffMain":               "the owner's own main conversation on a fresh installation",
+	"ReserveMain":               "the owner's own main conversation on a fresh installation",
 	"startInboxAgentAuthorized": "an Inbox event's Agent: the Inbox's, not a DM visitor's",
 	"draftReplyWithAgent":       "an Inbox event's drafting Agent: the Inbox's, not a DM visitor's",
 	"StartRepairAgent":          "a launcher repair Agent the launcher health checks start",
@@ -83,6 +83,7 @@ var visitorRefusals = map[string][2]string{
 var visitorDecisions = []string{"WithVisitor", "DMVisitor", "placementTaskKey", "startFromKey"}
 
 func TestEveryStartPathSaysWhoseTreeItIsIn(t *testing.T) {
+	t.Parallel()
 	funcs, entries := startPaths(t)
 	var missing []string
 	for _, name := range entries {

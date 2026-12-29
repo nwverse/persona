@@ -40,6 +40,8 @@ export interface XiaoYiInteraction {
   hasSenderOptions?: boolean;
   hasEditableText?: boolean;
   hasVoiceLintHardBlocks?: boolean;
+  requiresReview?: boolean;
+  reviewStateEstablished?: boolean;
   requiresAppReview?: boolean;
 }
 
@@ -92,13 +94,6 @@ export interface XiaoYiPushItem {
   link?: string;
   time: string;
   createdAtMs: number;
-}
-
-export interface XiaoYiTranscriptEntry {
-  seq: number;
-  kind: string;
-  role: string;
-  text: string;
 }
 
 export interface XiaoYiAssistantAnswer {
@@ -225,7 +220,7 @@ export interface XiaoYiSwarmSummary {
 
 export interface XiaoYiVoiceCapturePlan {
   ok: boolean;
-  errorCode: 'xy2_capture_empty' | 'xiaoyi_unlock_required' | 'xiaoyi_needs_screen' | '';
+  errorCode: 'xy2_capture_empty' | 'xiaoyi_unlock_required' | 'xiaoyi_needs_screen' | 'xiaoyi_draft_too_long' | '';
   target: 'todo' | 'draft';
   title: string;
   notes: string;
@@ -250,7 +245,11 @@ import {
   isOptInHubModuleAllowed
 } from './HubModules.ts';
 import { sha256Hex } from './DraftSha256.ts';
-import { buildXiaoYiRouteUri, createXiaoYiRoute } from './XiaoYiRoutes.ts';
+import { payloadEstablishesReviewState, payloadRequiresReview } from './QuickApprovalGuard.ts';
+import { buildXiaoYiRouteUri, createXiaoYiRoute, checkedXiaoYiDraftUri } from './XiaoYiRoutes.ts';
+import type { XiaoYiTranscriptEntry } from './XiaoYiDelivery.ts';
+export type { XiaoYiTranscriptEntry } from './XiaoYiDelivery.ts';
+export { XiaoYiReplyWindow, xiaoYiDelivery, xiaoYiIntentStatus } from './XiaoYiDelivery.ts';
 
 export { HUB_MODULES_MARKER, HUB_MODULE_PREFIX, RECORDING_MODULE_FEATURE, extractPublishedModules };
 
@@ -374,12 +373,88 @@ export function selectPendingApprovals(
   });
 }
 
+function asInteractionRecord(value: Object | undefined): Record<string, Object> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  return value as Record<string, Object>;
+}
+
+function readInteractionStr(obj: Record<string, Object> | null, key: string, fallback: string = ''): string {
+  if (!obj) return fallback;
+  const v = obj[key];
+  return typeof v === 'string' && v.length > 0 ? (v as string) : fallback;
+}
+
+function readInteractionBool(obj: Record<string, Object> | null, key: string): boolean {
+  if (!obj) return false;
+  const v = obj[key];
+  return v === true || v === 'true';
+}
+
+/** Decode a raw wire interaction row into `XiaoYiInteraction`, propagating top-level & `card.requires_review`. */
+export function parseXiaoYiInteraction(row: Record<string, Object>): XiaoYiInteraction {
+  const nested = asInteractionRecord(row['interaction']);
+  const data = nested && Object.keys(nested).length > 0 ? nested : row;
+  const id = readInteractionStr(data, 'id', readInteractionStr(row, 'id'));
+  const kind = readInteractionStr(data, 'kind', readInteractionStr(row, 'kind'));
+  const outerStatus = readInteractionStr(row, 'status', 'open');
+  const status = isInteractionClosed(outerStatus) ? outerStatus : readInteractionStr(data, 'status', outerStatus);
+  const sources: Record<string, Object>[] = data === row ? [data] : [data, row];
+  let hasRequiredFields = false;
+  let hasSenderOptions = false;
+  let hasEditableText = false;
+  let hasVoiceLintHardBlocks = false;
+  for (let i = 0; i < sources.length; i++) {
+    const src = sources[i];
+    const fields = src['fields'];
+    if (Array.isArray(fields)) {
+      const fList = fields as Object[];
+      for (let j = 0; j < fList.length; j++) {
+        const fRec = asInteractionRecord(fList[j]);
+        if (fRec && !readInteractionBool(fRec, 'optional')) hasRequiredFields = true;
+      }
+    }
+    const senders = src['sender_options'];
+    if (Array.isArray(senders) && (senders as Object[]).length > 0) hasSenderOptions = true;
+    if (typeof src['editable_text'] === 'string') hasEditableText = true;
+    const lint = asInteractionRecord(src['lint_report']);
+    const blocks = lint ? lint['hard_blocks'] : undefined;
+    if (Array.isArray(blocks) && (blocks as Object[]).length > 0) hasVoiceLintHardBlocks = true;
+  }
+  const requiresReview = payloadRequiresReview(row);
+  const reviewStateEstablished = payloadEstablishesReviewState(row);
+  return {
+    id: id,
+    machineId: readInteractionStr(data, 'machine_id', readInteractionStr(row, 'machine_id')),
+    sessionId: readInteractionStr(data, 'session_id', readInteractionStr(row, 'session_id')),
+    kind: kind,
+    status: status,
+    summary: readInteractionStr(
+      data,
+      'summary',
+      readInteractionStr(data, 'plan', readInteractionStr(data, 'prompt', readInteractionStr(data, 'question')))
+    ),
+    toolName: readInteractionStr(data, 'tool_name'),
+    createdAt: readInteractionStr(data, 'created_at', readInteractionStr(row, 'created_at')),
+    delegating: readInteractionBool(data, 'delegating') || readInteractionBool(row, 'delegating'),
+    muted: readInteractionBool(data, 'muted') || readInteractionBool(row, 'muted'),
+    quiet: readInteractionBool(data, 'quiet') || readInteractionBool(row, 'quiet'),
+    planThen: readInteractionStr(data, 'plan_then'),
+    hasRequiredFields: hasRequiredFields,
+    hasSenderOptions: hasSenderOptions,
+    hasEditableText: hasEditableText,
+    hasVoiceLintHardBlocks: hasVoiceLintHardBlocks,
+    requiresReview: requiresReview,
+    reviewStateEstablished: reviewStateEstablished,
+    requiresAppReview: requiresReview
+  };
+}
+
 /**
  * Build the safe Hub resolution payload for a background/card approval.
  * Plans ONLY approve with `acceptEdits` (NEVER `bypassPermissions`); questions/screens defer to the app.
  */
 export function buildApprovalPayload(decision: XiaoYiInteraction): XiaoYiApprovalPayload {
-  if (decision.requiresAppReview || hasSensitiveXiaoYiText(decision.summary) ||
+  if (decision.requiresAppReview || decision.requiresReview === true || hasSensitiveXiaoYiText(decision.summary) ||
     (decision.kind === 'plan' && (decision.hasRequiredFields || decision.hasSenderOptions || decision.hasEditableText || decision.hasVoiceLintHardBlocks))) {
     return { kind: 'needs_screen', reason: 'requires_review' };
   }
@@ -663,12 +738,14 @@ export function formatXiaoYiError(code: string, host: string = '', target: strin
     'xiaoyi_no_online_machine',
     'xiaoyi_no_live_session',
     'xiaoyi_hub_update_required',
+    'xiaoyi_draft_too_long',
     'xiaoyi_need_app_for_new_session',
     'xiaoyi_nothing_pending',
     'xiaoyi_needs_screen',
     'xiaoyi_nothing_to_send',
     'xiaoyi_water_not_enabled',
     'xiaoyi_recording_module_off',
+    'personal_todos_module_off',
     'xiaoyi_timeout',
     'xiaoyi_rate_limited',
     'xy2_watch_not_found',
@@ -874,7 +951,7 @@ export function buildXiaoYiScopedDeepLink(
     route.session = safeSession;
   }
   if (dest === 'share' && text && !hasSensitiveXiaoYiText(text)) {
-    route.text = text;
+    return checkedXiaoYiDraftUri(profileId, managerId, text);
   }
   return buildXiaoYiRouteUri(route);
 }
@@ -1382,7 +1459,7 @@ export function planXiaoYiVoiceCapture(
       redacted: true
     };
   }
-  const cleanedText = sanitizeXiaoYiMultiline(rawText, target === 'todo' ? XIAOYI_CAPTURE_TITLE_MAX : XIAOYI_CAPTURE_BODY_MAX);
+  const cleanedText = target === 'draft' ? normText : sanitizeXiaoYiMultiline(rawText, XIAOYI_CAPTURE_TITLE_MAX);
   const cleanedNotes = sanitizeXiaoYiMultiline(rawNotes, XIAOYI_CAPTURE_BODY_MAX);
   if (!cleanedText) {
     return {
@@ -1411,6 +1488,12 @@ export function planXiaoYiVoiceCapture(
         redacted: true
       };
     }
+    const uri = validXiaoYiText(rawText, XIAOYI_CAPTURE_BODY_MAX)
+      ? checkedXiaoYiDraftUri(profileId, managerId, cleanedText) : '';
+    if (!uri) {
+      return { ok: false, errorCode: 'xiaoyi_draft_too_long', target: 'draft', title: '', notes: '',
+        draftText: '', deepLinkUri: '', autoSend: false, redacted: true };
+    }
     return {
       ok: true,
       errorCode: '',
@@ -1418,7 +1501,7 @@ export function planXiaoYiVoiceCapture(
       title: '',
       notes: '',
       draftText: cleanedText,
-      deepLinkUri: buildXiaoYiScopedDeepLink('share', profileId, managerId, '', '', cleanedText),
+      deepLinkUri: uri,
       autoSend: false,
       redacted: false
     };

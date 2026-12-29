@@ -6,10 +6,18 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func (s *Service) foldPlacement(machine, sid string) (underMachine, under, as, side string, via []string) {
+	s.fleet.foldMu.Lock()
+	defer s.fleet.foldMu.Unlock()
+	underMachine, under, as, side = s.fleet.folds[machine].Placement(sid)
+	return underMachine, under, as, side, s.fleet.folds[machine].Via(sid)
+}
 
 func (s *Service) reviewerHiddenFor(machine string) map[string]bool {
 	rev, keys := s.sessionReviewComp().ReviewerKeys(context.Background())
@@ -113,14 +121,9 @@ func (s *Service) hasPendingCardOn(machines map[string]bool) bool {
 	if len(machines) == 0 {
 		return false
 	}
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	for _, p := range s.fleet.interactions {
-		if !p.claimed && machines[p.ix.MachineID] {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(s.fleet.cards.Views(), func(v fleetstate.ActiveCardView) bool {
+		return !v.Claimed() && machines[v.MachineID()]
+	})
 }
 
 func (s *Service) notifyFoldDependents(republish []string, cardMachines map[string]bool) {

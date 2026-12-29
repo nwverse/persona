@@ -27,6 +27,7 @@ import { refresh, reset } from "../lib/store";
 import { setToken } from "../lib/api";
 import { t } from "../i18n";
 import { setAgentReposLoaderForTest, Sidebar } from "./shell/navigation/Sidebar";
+import { setAgentReposLoaderForTest as setSharedAgentReposLoaderForTest } from "./agents/agent-chunk-loaders";
 
 let host: HTMLDivElement, root: Root;
 const flush = async () => {
@@ -42,8 +43,10 @@ beforeEach(() => {
   reset();
   setToken("chunk-fixture");
   localStorage.setItem("persona.agentGrouping", "repo");
-  vi.stubGlobal("fetch", vi.fn((url: string) => {
+  vi.stubGlobal("fetch", vi.fn((url: string | URL, init?: RequestInit) => {
     const path = new URL(url, "http://fixture").pathname;
+    // chunk recovery asks before it reloads: the stale file is gone (a redeploy)
+    if (init?.method === "HEAD" && path.startsWith("/assets/")) return Promise.resolve(new Response(null, { status: 404 }));
     const body = path.endsWith("/machines") ? { machines: [{ id: "m1", name: "Computer A", online: true }] }
       : path.endsWith("/sessions") ? { sessions: [] }
       : path.endsWith("/workspaces") ? { workspaces: [] }
@@ -59,6 +62,7 @@ afterEach(() => {
   act(() => root?.unmount());
   host?.remove();
   setAgentReposLoaderForTest(null);
+  setSharedAgentReposLoaderForTest(null);
   reset();
   setToken("");
   vi.unstubAllGlobals();
@@ -66,7 +70,9 @@ afterEach(() => {
 
 describe("By repo lazy chunk stale-hash recovery", () => {
   it("reloads once on first stale chunk failure and offers a Reload button on repeat failure", async () => {
-    setAgentReposLoaderForTest(() => Promise.reject(new TypeError("Failed to fetch dynamically imported module: /assets/agent-repos-stale.js")));
+    const stale = () => Promise.reject(new TypeError("Failed to fetch dynamically imported module: /assets/agent-repos-stale.js"));
+    setAgentReposLoaderForTest(stale);
+    setSharedAgentReposLoaderForTest(stale);
     await act(() => refresh());
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();

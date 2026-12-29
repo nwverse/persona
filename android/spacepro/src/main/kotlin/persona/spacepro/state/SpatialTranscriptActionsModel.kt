@@ -13,6 +13,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import persona.core.contracts.Item
+import persona.core.contracts.ProtocolCompatibility
 import persona.core.domain.ShareRedact
 
 /** Redacted quote excerpt staged from a committed transcript row for insertion into a session draft (Wave 38). */
@@ -272,6 +273,9 @@ object SpatialTranscriptActionsModel {
                         SpatialSearchableSlice(rowIndex = idx, stableId = row.stableId, searchableText = it)
                     }
                 }
+                is TranscriptRow.SupervisionRow -> redactForClipboard(row.line).takeIf(String::isNotBlank)?.let {
+                    SpatialSearchableSlice(rowIndex = idx, stableId = row.stableId, searchableText = it)
+                }
                 is TranscriptRow.ToolGroupRow -> {
                     val text = row.steps.joinToString(" ") { "${it.name} ${it.detail}" }.trim()
                     val safe = redactForClipboard(text)
@@ -462,9 +466,9 @@ object SpatialTranscriptActionsModel {
             (title == null || title in LEGACY_COMPACTION_RECOVERY_TITLES)
     }
 
-    /** Strips canonical and legacy `<persona-context>` / `<jarvis-context>` compaction-recovery blocks while preserving user quotes. */
+    /** Strips canonical and legacy compaction-recovery context blocks while preserving user quotes. */
     internal fun stripCompactionRecoveryContexts(raw: String): String {
-        if (!raw.contains("<persona-context") && !raw.contains("<jarvis-context")) return raw
+        if (!raw.contains("-context")) return raw
         return PERSONA_CONTEXT_BLOCK_REGEX.replace(raw) { match ->
             val attrs = parseTagAttrs(match.groupValues[2])
             if (isCompactionRecoveryContext(attrs)) "" else match.value
@@ -609,18 +613,30 @@ object SpatialTranscriptActionsModel {
             if (item.kind == "fold" || item.kind == "recap" || item.kind == "turn_duration") continue
 
             if (item.role == "user" && (item.kind == "text" || (item.kind == "image" && item.toolUseId.isNullOrEmpty()))) {
+                val explicitSupervision = item.isSpatialSupervisionNotice()
+                val legacySupervision = if (!explicitSupervision) legacySupervisionNoticeOf(item) else null
+                val isSupervision = explicitSupervision || legacySupervision != null
+                val effectiveInjected = item.effectiveSpatialInjected()?.takeUnless { it.isSupervisionNotice() }
                 val label = when {
-                    item.injected != null -> words.persona
+                    isSupervision || effectiveInjected != null -> words.persona
                     !item.from.isNullOrBlank() -> words.from(collapseSingleLine(redactForClipboard(item.from.orEmpty())))
                     else -> words.you
                 }
                 val serverCut = (item.fullSize ?: 0) > 0
                 val body = when {
                     item.kind == "image" -> "_[${words.image}]_"
-                    item.injected != null -> {
+                    isSupervision -> {
+                        val line = if (explicitSupervision) {
+                            item.spatialSupervisionDisplayLine()
+                        } else {
+                            legacySupervision?.line?.let(ProtocolCompatibility::stripSupervisionTags)?.trim().orEmpty()
+                        }
+                        redactForClipboard(line).trim()
+                    }
+                    effectiveInjected != null -> {
                         val parts = listOfNotNull(
-                            item.injected?.line?.let(::redactForClipboard)?.trim()?.takeIf(String::isNotEmpty),
-                            item.injected?.detail?.let(::redactForClipboard)?.trim()?.takeIf(String::isNotEmpty),
+                            effectiveInjected.line.let(::redactForClipboard).trim().takeIf(String::isNotEmpty),
+                            effectiveInjected.detail?.let(::redactForClipboard)?.trim()?.takeIf(String::isNotEmpty),
                         )
                         parts.joinToString("\n\n")
                     }

@@ -9,6 +9,7 @@ import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { AGENTS_LAUNCH_MACHINE } from "./launch-bar-layout";
+import { foundNowhere } from "./useAutoComputer";
 
 export type MachineChipOption = Machine & {
   isAutoChoice?: boolean;
@@ -176,6 +177,8 @@ export interface MachineRecommendationStripProps {
   selectedRecSummary: string;
   workspaceLocked: boolean;
   onSelectAuto: () => void;
+  /** The engine the computers were asked for, as people call it; "" for a launcher of another kind or another route. */
+  engine: string;
 }
 
 export function MachineRecommendationStrip({
@@ -189,6 +192,7 @@ export function MachineRecommendationStrip({
   selectedRecSummary,
   workspaceLocked,
   onSelectAuto,
+  engine,
 }: MachineRecommendationStripProps) {
   const dispatchData = dispatchState.data;
   const canSwitchToRecommended = Boolean(
@@ -220,6 +224,7 @@ export function MachineRecommendationStrip({
   if (dispatchState.status !== "ready" || !dispatchData) return null;
 
   if (!autoTargetId) {
+    const notFound = Boolean(engine) && foundNowhere(dispatchData.recommendations);
     return (
       <div
         data-testid="new-agent-machine-recommendation"
@@ -228,7 +233,7 @@ export function MachineRecommendationStrip({
         className="flex items-center gap-x-1.5 px-1 text-submeta text-orange"
       >
         <Icon name="warning" size={12} className="shrink-0 text-orange" />
-        <span className="min-w-0 truncate">{t("newagent.machine_rec_no_match")}</span>
+        <span className="min-w-0 [overflow-wrap:anywhere]">{notFound ? t("newagent.machine_rec_none_has", { engine }) : t("newagent.machine_rec_no_match")}</span>
       </div>
     );
   }

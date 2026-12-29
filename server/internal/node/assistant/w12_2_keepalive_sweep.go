@@ -54,7 +54,10 @@ func SweepCacheWarm(d CacheWarmDeps, ctx context.Context, now time.Time) {
 			check, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
 			launcher, current, known := d.AssistantModelDecision(check, id)
-			if current.Visitor || d.IsVisitorSession(id) || current.IsRouter() || d.IsRouterSession(id) || d.ExecutionFingerprint(e.Launcher(), modelswitch.Execution{}) != e.Stamp() || !known || launcher != e.Launcher() || current.Model != e.Execution().Model || current.Effort != e.Execution().Effort || current.Fingerprint != e.Execution().Fingerprint || current.IsMain != e.Execution().IsMain || current.Interactive != e.Execution().Interactive || current.SupervisionInstructions != e.Execution().SupervisionInstructions || current.StyleResolved && current.StyleInstructions != e.Execution().StyleInstructions || current.SystemPromptResolved && current.SystemPrompt != e.Execution().SystemPrompt || d.OriginToolPolicy(current.Origin) != d.OriginToolPolicy(e.Execution().Origin) {
+			if !known || current.Visitor || d.IsVisitorSession(id) || current.IsRouter() || d.IsRouterSession(id) ||
+				launcher != e.Launcher() ||
+				d.ExecutionFingerprint(e.Launcher(), modelswitch.Execution{}) != e.Stamp() ||
+				!modelswitch.SameCacheWarmExecution(current, e.Execution()) {
 				e.Proxy().Forget()
 				return
 			}

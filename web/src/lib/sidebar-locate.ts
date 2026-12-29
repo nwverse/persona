@@ -124,6 +124,7 @@ export function useSidebarLocate({
   active,
   activeKey,
   routeIdentity,
+  resolveTarget,
   onStart,
   onCancel,
 }: {
@@ -131,6 +132,8 @@ export function useSidebarLocate({
   activeKey: string;
   /** Optional route identifier (e.g. `href(route)`) so switching between two drill-down chats also cancels pending scroll. */
   routeIdentity?: string;
+  /** Optionally redirects a locate request before Agents runs (e.g. omitted `bot.home` directly to `botRowKey`). */
+  resolveTarget?: (req: SidebarLocateRequest) => SidebarLocateRequest;
   onStart?: (req: SidebarLocateRequest) => void;
   onCancel?: () => void;
 }) {
@@ -144,6 +147,8 @@ export function useSidebarLocate({
   const fallbacks = useRef(new Set<(key: string) => boolean>());
   const prevActiveKey = useRef(activeKey);
   const prevRouteId = useRef(routeIdentity);
+  const resolveTargetRef = useRef(resolveTarget);
+  resolveTargetRef.current = resolveTarget;
   const onStartRef = useRef(onStart);
   onStartRef.current = onStart;
   const onCancelRef = useRef(onCancel);
@@ -165,11 +170,12 @@ export function useSidebarLocate({
     if (activeRequestId.current === req.id) return;
     if (lastHandledId.current === req.id) return;
     lastHandledId.current = req.id;
+    const resolved = resolveTargetRef.current ? resolveTargetRef.current(req) : req;
     activeRequestId.current = req.id;
     activeRequestKey.current = req.key;
-    setRequest(req);
+    setRequest(resolved);
     setLocateGen((n) => n + 1);
-    onStartRef.current?.(req);
+    onStartRef.current?.(resolved);
   }, [active]);
 
   // Pick up any request triggered while the sidebar was collapsed to the rail or closed in a drawer.

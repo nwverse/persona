@@ -23,6 +23,7 @@ internal data class HealthEntryWiring(
     val defaultManager: String?,
     val hubScope: String,
     val extensionHomeTitle: String?,
+    val unsupportedHistoryScopes: MutableSet<String> = mutableSetOf(),
 )
 
 @Composable
@@ -35,6 +36,7 @@ internal fun rememberHealthEntryWiring(
 ): HealthEntryWiring {
     val extensions = rememberHealthExtensionManagement(demo)
     val historyApi = rememberHealthReadOnlyHistoryApi(demo)
+    val unsupportedHistoryScopes = remember(historyApi) { mutableSetOf<String>() }
     var refreshTick by remember(extensions, hubScope) { mutableIntStateOf(0) }
     var extensionSlotsReady by remember(extensions, hubScope, defaultManager) { mutableStateOf(false) }
     var extensionHomePlace by remember(extensions, hubScope, defaultManager) { mutableStateOf<ExtensionUiPlace?>(null) }
@@ -89,5 +91,6 @@ internal fun rememberHealthEntryWiring(
         defaultManager = defaultManager,
         hubScope = hubScope,
         extensionHomeTitle = extensionHomePlace?.title?.takeIf(String::isNotBlank),
+        unsupportedHistoryScopes = unsupportedHistoryScopes,
     )
 }

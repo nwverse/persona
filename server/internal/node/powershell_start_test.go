@@ -8,37 +8,17 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 )
 
 const powerShellTestBash = `C:\Program Files\Git\bin\bash.exe`
 
 func withPowerShellTestBash(t *testing.T) {
 	t.Helper()
-	old := powerShellStartShell
-	powerShellStartShell = func() (string, error) { return powerShellTestBash, nil }
-	t.Cleanup(func() { powerShellStartShell = old })
-}
-
-func TestPowerShellQuote(t *testing.T) {
-	for _, tc := range []struct{ name, in, want string }{
-		{"empty", "", "''"},
-		{"plain", "plain", "'plain'"},
-		{"spaces", `C:\a path\start.sh`, "'C:\\a path\\start.sh'"},
-		{"apostrophe", `C:\O'Brien\start.sh`, "'C:\\O''Brien\\start.sh'"},
-		{"smart quotes", `C:\‘’‚‛“”\start.sh`, "'C:\\‘‘’’‚‚‛‛“”\\start.sh'"},
-		{"dollar", `$HOME\start.sh`, "'$HOME\\start.sh'"},
-		{"backtick", "`HOME\\start.sh", "'`HOME\\start.sh'"},
-		{"operators", `a&b;c`, "'a&b;c'"},
-		{"non-ASCII", `雪😀`, "'雪😀'"},
-		{"UNC", `\\server\share\start.sh`, "'\\\\server\\share\\start.sh'"},
-		{"drive root", `C:\`, "'C:\\'"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := powerShellQuote(tc.in); got != tc.want {
-				t.Fatalf("powerShellQuote(%q) = %q, want %q", tc.in, got, tc.want)
-			}
-		})
-	}
+	old := termherdr.PowerShellStartShell
+	termherdr.PowerShellStartShell = func() (string, error) { return powerShellTestBash, nil }
+	t.Cleanup(func() { termherdr.PowerShellStartShell = old })
 }
 
 const (
@@ -50,7 +30,7 @@ const (
 func withWindowsAdoptedPanes(t *testing.T) {
 	t.Helper()
 	old := adoptedPaneShells
-	adoptedPaneShells = windowsAdoptedPaneShells
+	adoptedPaneShells = hostproc.WindowsAdoptedPaneShells
 	t.Cleanup(func() { adoptedPaneShells = old })
 }
 

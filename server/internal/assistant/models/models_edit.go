@@ -127,12 +127,21 @@ func headlessPurpose(p ModelPurpose) bool {
 	return p.Kind == "launcher" && (p.LaunchForm() == "headless" || p.CategoryID == "assistant")
 }
 
+// The agy@ namespace belongs to node-managed accounts. A shell entry or a
+// configured wrapper cannot claim one by name, even if it reports a supported agent.
+func validProfileOrigin(l proto.Launcher, agent string) bool {
+	if l.Source != proto.AgyProfileSource && !strings.HasPrefix(l.Name, "agy@") {
+		return true
+	}
+	return l.IsAgyProfile() && agent == "agy" && !l.RemoteAgent && l.External == nil && l.Path == "" && l.ShellKind == ""
+}
+
 // inboxLauncherCompatible reports whether one machine's launcher entry l (running resolved agent) is allowed to
 // execute the Inbox AI twin (origin:inbox). Only non-runtime Claude Code, Codex, and TRAE CLI launchers, plus a
 // verified built-in Antigravity companion that explicitly advertises InboxPolicy, are permitted.
 func inboxLauncherCompatible(l proto.Launcher, agent string) bool {
 	src := compat.Source(l.Source)
-	if src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp {
+	if src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp || !validProfileOrigin(l, agent) {
 		return false
 	}
 	if RuntimeSource(l.Source) {
@@ -323,6 +332,9 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 // ModelLauncherCompatible applies the shared provider rule to the current, merged launcher on one machine. Unlike
 // the global discovery table, this includes new shell launchers, hub.json wrappers and a runtime's current caps.
 func (c *Component) ModelLauncherCompatible(p ModelPurpose, l assistantwire.ConfiguredLauncher, stored []StoredLauncher) bool {
+	if !validProfileOrigin(l.Launcher, cmp.Or(l.AgentType, l.Agent)) {
+		return false
+	}
 	if proto.IsExternalLauncher(l.Name) || l.Source == proto.ExternalLauncherSource {
 		return p.ID == "assistant" && p.MachineID != "" && ExternalLauncherError(l.Launcher) == nil
 	}
@@ -599,6 +611,9 @@ func (c *Component) purposeProviderTypeCompatible(p ModelPurpose, v ModelProvide
 
 func (c *Component) InboxModelCheckAgentAllowed(ctx context.Context, machine, name, agent string) bool {
 	l, ok := c.TargetMachineLauncher(ctx, machine, name)
+	if strings.HasPrefix(name, "agy@") {
+		return ok && inboxLauncherCompatible(l.Launcher, agent)
+	}
 	if ok {
 		if src := compat.Source(l.Source); src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp {
 			return false
@@ -715,6 +730,8 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 	if p.ID == kb.PurposeMeetingRoom && !s.roomClaudeCode(ctx, p.MachineID, b.Provider, providers) {
 		return errMeetingRoomClaudeOnly // before anything else: Codex, a runtime, a Responses or Chat connection
 	}
+	// New Agents' default on a runtime's launcher the provider list leaves out (agentNewProvider).
+	runtimeAgentDefault := false
 	if headlessPurpose(p) && p.MachineID != "" {
 		// Model settings and the picker share the current machine's merged launchers, not the global discovery cache.
 		name, isLauncher := strings.CutPrefix(b.Provider, "launcher.")
@@ -755,9 +772,16 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 			}
 			return r.refusal
 		}
-		// A launcher the machine's list could not confirm still runs an ordinary headless purpose: an unreadable list is
-		// not proof of a miss (#6884). Only the Inbox AI twin and the Lark agent, whose launchers must be checked
-		// compatible, require the purpose's own list to name it (#19060).
+		// A task can synthesize a placeholder during a discovery outage (#6884).
+		// A managed account still needs a matching entry on this computer.
+		if !r.Verified && strings.HasPrefix(p.ID, "task.") && strings.HasPrefix(name, "agy@") {
+			check := p
+			check.Effective = b
+			if !s.purposeMachineOffers(ctx, check) {
+				return i18n.Err("assistant-models.err_provider_missing")
+			}
+		}
+		// The Inbox AI twin and the Lark agent require the purpose's own list to name the launcher (#19060).
 		if !r.Verified && (p.ID == PurposeAgent || p.ID == PurposeLarkAgent) {
 			if provider != nil {
 				if !slices.Contains(p.ProviderIDs, b.Provider) {
@@ -775,10 +799,18 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 			}
 		}
 	} else {
+		// The provider list leaves out a runtime's launchers (listedRCLauncher): New Agents may default to one a
+		// computer's New Agent picker offers (#44338), as the main chat may (#11772). The picker's description of it
+		// stands in for the provider below (model probe, effort, permission mode).
+		if provider == nil && p.ID == "agent.new" {
+			if provider = s.agentNewProvider(ctx, b.Provider, p.MachineID); provider != nil {
+				runtimeAgentDefault = true
+			}
+		}
 		if provider == nil {
 			return i18n.Err("assistant-models.err_provider_missing")
 		}
-		if !slices.Contains(p.ProviderIDs, b.Provider) {
+		if !runtimeAgentDefault && !slices.Contains(p.ProviderIDs, b.Provider) {
 			return purposeUnsupportedError(p.ID)
 		}
 	}
@@ -941,7 +973,9 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 						return errLarkAgentLauncher
 					}
 				case "agent.new":
-					if result.Agent != "claude" && result.Agent != "codex" && result.Agent != "agy" && result.Agent != "omp" && result.Agent != "traex" {
+					// A runtime's launcher answers with its own agent (kiro, dsh…), the one its picker entry names.
+					runtimeAgent := runtimeAgentDefault && result.Agent != "" && result.Agent == provider.Agent
+					if !runtimeAgent && result.Agent != "claude" && result.Agent != "codex" && result.Agent != "agy" && result.Agent != "omp" && result.Agent != "traex" {
 						return i18n.Err("assistant-models.err_agent_launcher")
 					}
 				case kb.PurposeMeetingRoom:

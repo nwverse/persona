@@ -45,15 +45,14 @@ func (s *Service) seedFleetSessionViews(ctx context.Context) {
 	ready := r.got || r.seedComplete
 	needTodos := !r.got && r.links == nil && r.completed == nil && r.quiet == nil && r.originWork == nil
 	r.mu.RUnlock()
-	if needTodos {
-		if err := s.ensureTodosLoaded(ctx); err == nil {
-			if report := s.loadedTodoReport(); report != nil {
-				r.mu.Lock()
-				if !r.got {
-					r.links, r.completed, r.quiet, r.originWork, _ = fleetinventory.SeedTodoLinks(report, r.links, r.completed, r.quiet, r.originWork)
-				}
-				r.mu.Unlock()
+	if needTodos && fleetinventory.SeedLinksNow(ctx, s.todosLoaded) && s.ensureTodosLoaded(ctx) == nil {
+		if report := s.loadedTodoReport(); report != nil {
+			r.mu.Lock()
+			if !r.got {
+				r.links, r.completed, r.quiet, r.originWork, _ = fleetinventory.SeedTodoLinks(report, r.links, r.completed, r.quiet, r.originWork)
+				r.rev.Add(1)
 			}
+			r.mu.Unlock()
 		}
 	}
 	if ready {
@@ -70,6 +69,7 @@ func (s *Service) seedFleetSessionViews(ctx context.Context) {
 		next, tagChanged := fleetinventory.SeedSessionViews(views, r.sessions, partial)
 		r.sessions, r.seedComplete = next, !partial // #29441
 		r.unknownTags.MarkAll(tagChanged)
+		r.rev.Add(1)
 	}
 	if !fleetinventory.SeedTagRefreshDeferred(ctx) {
 		refresh = r.unknownTags.Pending(r.got || r.seedComplete)
@@ -97,6 +97,7 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 	oldWork, oldOn, oldLinks, oldQuiet, oldMarks, oldCompleted, oldOrigins := r.work, r.workOn, r.links, r.quiet, r.marks, r.completed, r.originWork
 	oldProfile, oldInbox, oldReady := r.profile, r.inbox, r.got && !r.stalePartial
 	r.stalePartial = snap.Partial
+	r.rev.Add(1)
 	var changed []string
 	// An empty cache can use provisional views until the first complete report.
 	if !snap.Partial || !r.got && len(r.sessions) == 0 {
@@ -134,7 +135,7 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 		add(mid)
 	}
 	if oldOn != r.workOn || fleetinventory.UnreadInputsChanged(s.agentPrefs().UnreadQuietPolicy().Any(), oldReady, r.got && !r.stalePartial, oldProfile, r.profile, oldInbox, r.inbox) {
-		for _, m := range s.fleetMachines() {
+		for _, m := range s.listFleetMachines(true) {
 			add(m.ID)
 		}
 	}
@@ -171,19 +172,13 @@ func (s *Service) quietSession(mid, sid string) bool {
 }
 
 func (s *Service) pendingInteractionsForSession(machine, session string) []proto.Interaction {
-	s.fleet.mu.Lock()
-	raw := make([]proto.Interaction, 0, len(s.fleet.interactions))
-	for _, p := range s.fleet.interactions {
-		if p == nil || p.claimed || p.graceEnded || p.expired || p.route != nil {
+	var raw []proto.Interaction
+	for _, v := range s.fleet.cards.ViewsOf(session) {
+		if v.Claimed() || v.GraceEnded() || v.Expired() || v.Routed() || v.MachineID() != machine {
 			continue
 		}
-		ix := p.displayInteraction()
-		if ix.MachineID != machine || ix.SessionID != session {
-			continue
-		}
-		raw = append(raw, ix)
+		raw = append(raw, v.Display())
 	}
-	s.fleet.mu.Unlock()
 
 	reviewCards, _ := s.sessionReviewInteractions(context.Background())
 	reviewCurrent := make(map[string]bool, len(reviewCards))

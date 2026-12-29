@@ -122,6 +122,13 @@ func (d Delivery) Prepare(msg assistantwire.FleetSessions, patches bool) (string
 	return d.history.Prepare(msg, patches)
 }
 
+// PrepareDirty attaches this delivery's wire completeness and prepares a
+// fleet.sessions_patch by encoding only dirty and newly added rows when safe.
+func (d Delivery) PrepareDirty(msg assistantwire.FleetSessions, patches bool, dirty map[string]struct{}) (string, rpc.Marshaled) {
+	msg.Incomplete = d.next.incomplete
+	return d.history.PrepareDirty(msg, patches, dirty)
+}
+
 // TellArchived sends this delivery's fleet.archived snapshot carrying its wire
 // completeness flag.
 func (d Delivery) TellArchived(part archiveread.Part, hide map[[2]string]bool, attach func(string, []proto.Session), tell func(string, any) error) bool {

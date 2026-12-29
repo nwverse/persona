@@ -17,6 +17,7 @@ internal fun AgentBots.inGroup(names: GroupNames): AgentBots {
     val source = this
     return object : AgentBots {
         override val bots = source.bots.map { list -> list.map { it.copy(machineId = names.machineId(it.machineId)) } }
+        override val restored = source.restored
         override suspend fun follow() = source.follow()
     }
 }
@@ -24,5 +25,6 @@ internal fun AgentBots.inGroup(names: GroupNames): AgentBots {
 /** Every paired hub's bots, hub after hub, each in its hub's order. One that cannot be reached keeps what this phone has of it. */
 internal fun mergedAgentBots(hubs: List<AgentBots>): AgentBots? = if (hubs.size < 2) hubs.singleOrNull() else object : AgentBots {
     override val bots: Flow<List<AgentBot>> = combine(hubs.map { it.bots }) { lists -> lists.asList().flatten() }
+    override val restored: Flow<Boolean> = combine(hubs.map { it.restored }) { flags -> flags.all { it } }
     override suspend fun follow(): Unit = coroutineScope { hubs.forEach { launch { it.follow() } } }
 }

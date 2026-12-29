@@ -17,6 +17,8 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/outboundreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
@@ -259,7 +261,7 @@ func TestFI2IdentitySwitchManualEditAndStaleCallbackFence(t *testing.T) {
 	}
 	_, _, dispatchTarget, sendText, _, _, sendMentions, rendererVer, approvedHash, _, err := outboundvoice.ResolvePreparedMessageSendDelivery(
 		false, "larkcli", "ou_peer_human", "", false, "bot", "",
-		chosenUser, prepCard, prepCard.EditableText, prepCard.EditableText, prepCard.WireText,
+		chosenUser, prepCard.EditableText, prepCard.EditableText,
 		nil, false, frozenOpts,
 	)
 	if err != nil {
@@ -288,15 +290,15 @@ func TestFI2IdentitySwitchManualEditAndStaleCallbackFence(t *testing.T) {
 	actionEditID := comp.BeginMessageSendIngress()
 	comp.RecordRenderedCard(actionEditID, prepCard.EditableText)
 	editedBody := "Hi! Staging passed—please confirm if we can merge at 5pm."
-	finalEditable, finalWire, surviving, edited, err := outboundvoice.ApplyMessageSendEdit(
-		prepCard, prepCard.EditableText, nil, chosenUser, editedBody, false, true, errors.New("invalid edit"),
+	finalEditable, _, surviving, edited, err := outboundvoice.ApplyMessageSendEdit(
+		prepCard, prepCard.EditableText, nil, false, editedBody, false, true, errors.New("invalid edit"),
 	)
 	if err != nil || !edited || finalEditable != editedBody {
 		t.Fatalf("ApplyMessageSendEdit failed: edited=%v text=%q err=%v", edited, finalEditable, err)
 	}
 	_, _, dispatchEdit, sendTextEdit, _, _, mentionsEdit, rendererVerEdit, approvedHashEdit, _, err := outboundvoice.ResolvePreparedMessageSendDelivery(
 		false, "larkcli", "ou_peer_human", "", false, "bot", "",
-		chosenUser, prepCard, prepCard.EditableText, finalEditable, finalWire,
+		chosenUser, prepCard.EditableText, finalEditable,
 		surviving, edited, frozenOpts,
 	)
 	if err != nil {
@@ -319,7 +321,7 @@ func TestFI2IdentitySwitchManualEditAndStaleCallbackFence(t *testing.T) {
 	}
 
 	// (c) Real approvaldurable lifecycle fence: ReserveComposingWithJournal -> WithdrawCAS -> PromoteOrPersist(ErrWithdrawn),
-	//     plus real ResolveFlow.ResolvePreparedAnswerAt -> FinishPrepared -> Discard("resolved") proving UserResolution stays allowed_*.
+	//     plus real ResolveFlow.AnswerPrepared -> Publish -> Discard("resolved") proving UserResolution stays allowed_*.
 	fi2Store := newFI2LifecycleStore()
 	fi2Host := &fi2DurableHost{FakeBase: platformtest.NewBase(t)}
 	fi2Host.SetStore(fi2Store)
@@ -349,7 +351,7 @@ func TestFI2IdentitySwitchManualEditAndStaleCallbackFence(t *testing.T) {
 		t.Fatalf("DurableMessageSendEventID = %q, want %q", gotEvt, lateActionID)
 	}
 
-	// Real ResolveFlow.ResolvePreparedAnswerAt -> FinishPrepared fires Op.Discard(ctx, "resolved"):
+	// Real ResolveFlow.AnswerPrepared -> Publish fires Op.Discard(ctx, "resolved"):
 	// RecordCardDiscarded("resolved") MUST NOT overwrite the settled ResolutionAllowedIdentitySwitched!
 	resolveIx := approvaldurable.NewMessageSendPlaceholderIx("ix_fi2_resolve", "m1", "s1", "Peer Human", false, created.Add(time.Minute), time.Hour)
 	resolveDurable := fi2MessageSendDurable(t, "ix_fi2_resolve", actionID, "outbound:fi2-resolve")
@@ -358,30 +360,23 @@ func TestFI2IdentitySwitchManualEditAndStaleCallbackFence(t *testing.T) {
 		t.Fatal("PersistTracked for ResolveFlow failed")
 	}
 	discardDone := make(chan string, 1)
-	card := &fi2ResolveCard{
-		ix:       resolveIx,
-		resolved: make(chan struct{}),
-		done:     make(chan proto.Resolution, 1),
-		prepared: &approvaldurable.Prepared{
-			Caller:  context.Background(),
-			Durable: savedDurable,
-			Op: approvalops.Operation{
-				Durable: resolveDurable,
-				Apply: func(_ context.Context, _ proto.Resolution) (string, error) {
-					comp.RecordActionSettlement(actionID, chosenUser.Connector, "main", "card", false, true, approvedHash, sentHash, false, nil, nil, nil)
-					return `{"sent":true}`, nil
-				},
-				Discard: func(_ context.Context, status string) {
-					comp.RecordCardDiscarded(actionID, status)
-					discardDone <- status
-				},
-			},
+	op := approvalops.Operation{
+		Durable: resolveDurable,
+		Apply: func(_ context.Context, _ proto.Resolution) (string, error) {
+			comp.RecordActionSettlement(actionID, chosenUser.Connector, "main", "card", false, true, approvedHash, sentHash, false, nil, nil, nil)
+			return `{"sent":true}`, nil
+		},
+		Discard: func(_ context.Context, status string) {
+			comp.RecordCardDiscarded(actionID, status)
+			discardDone <- status
 		},
 	}
-	port := &fi2ResolvePort{base: fi2Host, durable: durableComp, card: card}
+	port := &fi2ResolvePort{base: fi2Host, durable: durableComp}
+	resolveIx.ExpiresAt = time.Now().Add(time.Hour)
+	card := cardbooktest.Pend(&port.cards, cardbooktest.Card{Ix: resolveIx, Prepared: cardbook.NewRetained(context.Background(), op, savedDurable, resolveIx.ExpiresAt)})
 	yes := true
-	if err := (approvaldurable.ResolveFlow{}).ResolvePreparedAnswerAt(port, context.Background(), card, proto.Resolution{Allow: &yes}, false, false, func(proto.Interaction) bool { return true }); err != nil {
-		t.Fatalf("ResolvePreparedAnswerAt failed: %v", err)
+	if err := (approvaldurable.ResolveFlow{}).AnswerPrepared(port, context.Background(), card, proto.Resolution{Allow: &yes}, false, false, cardbooktest.Any); err != nil {
+		t.Fatalf("AnswerPrepared failed: %v", err)
 	}
 	select {
 	case st := <-discardDone:
@@ -1161,66 +1156,15 @@ func (h *fi2DurableHost) RecordEndBy(proto.Interaction, string, string, *proto.R
 func (h *fi2DurableHost) RestoresItself(proto.Interaction) bool    { return false }
 func (h *fi2DurableHost) TellResolved(assistantwire.FleetResolved) {}
 
-type fi2ResolveCard struct {
-	ix         proto.Interaction
-	prepared   *approvaldurable.Prepared
-	claimed    bool
-	resolution *proto.Resolution
-	endedBy    string
-	resolved   chan struct{}
-	done       chan proto.Resolution
-	expired    bool
-}
-
-func (c *fi2ResolveCard) IxPtr() *proto.Interaction           { return &c.ix }
-func (c *fi2ResolveCard) Prepared() *approvaldurable.Prepared { return c.prepared }
-func (c *fi2ResolveCard) Claimed() bool                       { return c.claimed }
-func (c *fi2ResolveCard) SetClaimed(v bool)                   { c.claimed = v }
-func (c *fi2ResolveCard) Orphaned() bool                      { return false }
-func (c *fi2ResolveCard) HandedToOwner() bool                 { return false }
-func (c *fi2ResolveCard) Resolution() *proto.Resolution       { return c.resolution }
-func (c *fi2ResolveCard) SetResolution(r *proto.Resolution)   { c.resolution = r }
-func (c *fi2ResolveCard) Resolved() chan struct{}             { return c.resolved }
-func (c *fi2ResolveCard) SetResolved(ch chan struct{})        { c.resolved = ch }
-func (c *fi2ResolveCard) Done() chan proto.Resolution         { return c.done }
-func (c *fi2ResolveCard) EndedBy() string                     { return c.endedBy }
-func (c *fi2ResolveCard) SetEndedBy(by string)                { c.endedBy = by }
-func (c *fi2ResolveCard) Expired() bool                       { return c.expired }
-func (c *fi2ResolveCard) SetExpired(v bool)                   { c.expired = v }
-func (c *fi2ResolveCard) SetAnswered(_, _ string)             {}
-
 type fi2ResolvePort struct {
-	approvaldurable.ClarifyPort
+	approvaldurable.ResolvePort
 	base    platform.Base
-	mu      sync.Mutex
 	durable *approvaldurable.Component
-	card    *fi2ResolveCard
+	cards   cardbook.Book
 }
 
-type fi2FleetTx struct {
-	approvaldurable.FleetTx
-	card *fi2ResolveCard
-}
-
-func (tx fi2FleetTx) CardByID(id string) approvaldurable.ClarifyCard {
-	if tx.card == nil || tx.card.ix.ID != id {
-		return nil
-	}
-	return tx.card
-}
-
-func (tx fi2FleetTx) CardCurrent(card approvaldurable.ClarifyCard) bool {
-	c, ok := card.(*fi2ResolveCard)
-	return ok && c == tx.card
-}
-
-func (p *fi2ResolvePort) Hello(ctx context.Context) assistantwire.Hello { return p.base.Hello(ctx) }
-func (p *fi2ResolvePort) WithFleet(fn func(approvaldurable.FleetTx)) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	fn(fi2FleetTx{card: p.card})
-}
-func (p *fi2ResolvePort) PersistentOwnerProposal(proto.Interaction) bool        { return false }
+func (p *fi2ResolvePort) Hello(ctx context.Context) assistantwire.Hello         { return p.base.Hello(ctx) }
+func (p *fi2ResolvePort) Cards() *cardbook.Book                                 { return &p.cards }
 func (p *fi2ResolvePort) ClearCardNotice(string, time.Time)                     {}
 func (p *fi2ResolvePort) RecordEndBy(string, string, string, *proto.Resolution) {}
 func (p *fi2ResolvePort) RecordEndOccurrenceStrictBy(proto.Interaction, string, string, *proto.Resolution) error {
@@ -1231,21 +1175,18 @@ func (p *fi2ResolvePort) CardBurstResolved(context.Context, proto.Interaction, p
 }
 func (p *fi2ResolvePort) InteractionResolvedSoon(context.Context, proto.Interaction, proto.Resolution, string) {
 }
-func (p *fi2ResolvePort) FinishPending(approvaldurable.ClarifyCard) {}
-func (p *fi2ResolvePort) Durable() *approvaldurable.Component       { return p.durable }
+func (p *fi2ResolvePort) FinishPending(*cardbook.Card)        {}
+func (p *fi2ResolvePort) Durable() *approvaldurable.Component { return p.durable }
 func (p *fi2ResolvePort) AlreadyAnswered(id, status string, _ proto.Resolution) error {
 	return errors.New("already answered " + id + ":" + status)
 }
-func (p *fi2ResolvePort) TerminalError(n approvaldurable.TerminalNotice) error { return n.Msg }
+func (p *fi2ResolvePort) TerminalError(n cardbook.TerminalNotice) error { return n.Msg }
 func (p *fi2ResolvePort) JournalApplying(context.Context, proto.Interaction) error {
 	return nil
 }
 func (p *fi2ResolvePort) KeepAlways(proto.Interaction, proto.Resolution)                           {}
 func (p *fi2ResolvePort) JournalFinished(context.Context, proto.Interaction, string, string, bool) {}
 func (p *fi2ResolvePort) JournalAborted(context.Context, proto.Interaction)                        {}
-func (p *fi2ResolvePort) EndPreparedIf(card approvaldurable.ClarifyCard, status, reason, text string, guard func(*approvaldurable.Prepared) bool) bool {
-	return (approvaldurable.ResolveFlow{}).EndPreparedIfBy(p, card, status, reason, text, guard, "")
-}
 func (p *fi2ResolvePort) DispatchConversationScheduled(context.Context, string, string) bool {
 	return false
 }
@@ -1315,7 +1256,7 @@ func TestFI5ControlledDocWriteCoreComposeTildePrepRevisionConflictAndReadback(t 
 
 	// 1. ModeOff: 0 model calls, 0 hook calls, 0 disk writes, ActionReceipt=skipped_mode_off, raw body unchanged.
 	var modeOffCalls atomic.Int32
-	compOff := New(host, WithClock(clock), WithHookProviders(hookSrc), WithCompleter(&funcCompleter{fn: func(context.Context, outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
+	compOff := New(host, WithDocPolicy(host), WithClock(clock), WithHookProviders(hookSrc), WithCompleter(&funcCompleter{fn: func(context.Context, outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
 		modeOffCalls.Add(1)
 		return outboundcompose.NewCompletionResponse(`{"text":"unused"}`, false, "m", 10, 5), nil
 	}}))
@@ -1342,7 +1283,7 @@ func TestFI5ControlledDocWriteCoreComposeTildePrepRevisionConflictAndReadback(t 
 	//    0 IPC hook calls, skipped_no_model, explicit Doc intent degrades cleanly to structured
 	//    disclosable_facts with ~ -> – normalization without leaking raw working notes.
 	host.docBriefMode = outboundcompose.ModeEnforce
-	compNoModel := New(host, WithClock(clock), WithHookProviders(hookSrc))
+	compNoModel := New(host, WithDocPolicy(host), WithClock(clock), WithHookProviders(hookSrc))
 	resNoModel := compNoModel.PrepareControlledDoc(context.Background(), NewDocBriefRequest(
 		"m1", "s1", visiblewrite.PurposeReview, outboundcompose.DocOpNew, "INTERNAL SCRATCHPAD DO NOT LEAK",
 		WithDocBriefIntent(docIntent),
@@ -1388,7 +1329,7 @@ func TestFI5ControlledDocWriteCoreComposeTildePrepRevisionConflictAndReadback(t 
 		outboundreceipt.WithBreakerWindow(15*time.Minute),
 		outboundreceipt.WithBreakerCooldown(10*time.Minute),
 	)
-	compEnf := New(host, WithClock(clock), WithActionLedger(docLedger), WithHookProviders(hookSrc), WithCompleter(&funcCompleter{
+	compEnf := New(host, WithDocPolicy(host), WithClock(clock), WithActionLedger(docLedger), WithHookProviders(hookSrc), WithCompleter(&funcCompleter{
 		fn: func(ctx context.Context, req outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
 			capturedPrompt = req.UserPrompt()
 			if dl, ok := ctx.Deadline(); ok {
@@ -1573,7 +1514,7 @@ func TestFI5ControlledDocWriteCoreComposeTildePrepRevisionConflictAndReadback(t 
 		outboundreceipt.WithBreakerCooldown(10*time.Minute),
 	)
 	var failCalls atomic.Int32
-	compTimeout := New(host, WithClock(clock), WithActionLedger(timeoutLedger), WithCompleter(&funcCompleter{
+	compTimeout := New(host, WithDocPolicy(host), WithClock(clock), WithActionLedger(timeoutLedger), WithCompleter(&funcCompleter{
 		fn: func(ctx context.Context, _ outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
 			n := failCalls.Add(1)
 			if n == 1 {
@@ -1705,7 +1646,8 @@ func TestFI6BashLarkCLIBypassAuditGapAndActionReceiptUniversalDenominator(t *tes
 	kbDirAll := t.TempDir()
 	shAll := newStubHost(t)
 	shAll.telemetryDir = kbDirAll
-	compAll := New(&docBriefStubHost{stubHost: shAll, docBriefMode: outboundcompose.ModeOff})
+	hostAll := &docBriefStubHost{stubHost: shAll, docBriefMode: outboundcompose.ModeOff}
+	compAll := New(hostAll, WithDocPolicy(hostAll))
 
 	bypassCmds := []struct {
 		name      string
@@ -1780,7 +1722,7 @@ func TestFI6BashLarkCLIBypassAuditGapAndActionReceiptUniversalDenominator(t *tes
 	shMath := newStubHost(t)
 	shMath.telemetryDir = kbDirMath
 	hostMath := &docBriefStubHost{stubHost: shMath, docBriefMode: outboundcompose.ModeEnforce}
-	compMath := New(hostMath, WithCompleter(&funcCompleter{
+	compMath := New(hostMath, WithDocPolicy(hostMath), WithCompleter(&funcCompleter{
 		fn: func(_ context.Context, _ outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
 			return outboundcompose.NewCompletionResponse(`{"text":"Rollout update ready for review."}`, false, "core-v1", 40, 15), nil
 		},
@@ -1851,7 +1793,8 @@ func TestFI6BashLarkCLIBypassAuditGapAndActionReceiptUniversalDenominator(t *tes
 	t.Run("pass1_replay_declined_slack_concurrent_and_expanded_cli", func(t *testing.T) {
 		shHard := newStubHost(t)
 		shHard.telemetryDir = t.TempDir()
-		compHard := New(&docBriefStubHost{stubHost: shHard, docBriefMode: outboundcompose.ModeOff})
+		hostHard := &docBriefStubHost{stubHost: shHard, docBriefMode: outboundcompose.ModeOff}
+		compHard := New(hostHard, WithDocPolicy(hostHard))
 
 		// 3a. Replay: first IM observe claims coveredIM; second replay MUST count as uncovered_bypass!
 		covIM := compHard.BeginMessageSendIngress()
@@ -2214,7 +2157,7 @@ func TestP0EndToEndCardPublicationPayloadHashAndMissingRefWarning(t *testing.T) 
 			}
 			_, _, dispatchTarget, sendText, _, _, sendMentions, rendererVer, approvedHash, _, err := outboundvoice.ResolvePreparedMessageSendDelivery(
 				false, in.Channel, in.Target, "", false, "bot", "",
-				chosen, prepCard, prepCard.EditableText, prepCard.EditableText, prepCard.WireText,
+				chosen, prepCard.EditableText, prepCard.EditableText,
 				outboundtext.PreparedMentions(prepCard.Bindings), false, frozenOpts,
 			)
 			if err != nil {
@@ -2227,7 +2170,7 @@ func TestP0EndToEndCardPublicationPayloadHashAndMissingRefWarning(t *testing.T) 
 				dispatchedWire = body
 			}
 			mockDispatch(dispatchTarget, sendText)
-			if dispatchedTarget != in.Target || dispatchedWire != prepCard.WireText || !strings.Contains(dispatchedWire, `<at user_id="ou_bob">Bob</at>`) || strings.Contains(dispatchedWire, "12-18双方约定") { // i18n-ignore: synthetic regression check
+			if dispatchedTarget != in.Target || dispatchedWire != prepCard.EditableText || !strings.Contains(dispatchedWire, "@Bob") || strings.Contains(dispatchedWire, "12-18双方约定") { // i18n-ignore: synthetic regression check
 				t.Fatalf("%s mock transport dispatched unexpected payload: target=%q wire=%q", label, dispatchedTarget, dispatchedWire)
 			}
 			sentHash := outboundvoice.ComputeMessageSendOptionPayloadHash(

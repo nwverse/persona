@@ -71,6 +71,13 @@ type Host interface {
 	ResolvePublicShareManager(ctx context.Context, handle []byte) (managerID string, ok bool)
 	IsAssistantSession(machine, session string) bool
 
+	// Delegated sharing machine trust/revocation, live owner re-verification, and persistence.
+	MachineUntrusted(id string) bool
+	IsMachineRevoked(id string) bool
+	VerifyDelegationOwner(ctx context.Context, issuer, tokenHash string, caller devicewire.Caller) bool
+	ShareDelegation() ShareDelegationStore
+	ShareRouting() ShareRoutingStore
+
 	// Assistant manager-owner binding store and bus presence.
 	ManagerOwner() ManagerOwnerStore
 	ManagerPresence(id string) (connected, capable bool)
@@ -167,6 +174,21 @@ type ManagerOwnerStore interface {
 // ManagerOwnerAutoBindStore auto-binds the builtin manager for the sole owner.
 type ManagerOwnerAutoBindStore interface {
 	EnsureSingleOwnerBuiltinManagerBinding(ctx context.Context, issuer, managerID string) (*db.ManagerOwnerBinding, error)
+}
+
+// ShareDelegationStore persists short-lived delegated sharing turn tokens and
+// one-time plan-start grants.
+type ShareDelegationStore interface {
+	PutShareDelegationTurn(ctx context.Context, rawToken string, turn db.ShareDelegationTurn) error
+	RevokeShareDelegationTurn(ctx context.Context, rawToken string) error
+	VerifyShareDelegationTurn(ctx context.Context, rawToken, managerID, convMachine, convSession, clientMsgID, issuer string) (db.ShareDelegationTurnIdentity, bool, error)
+	PutSharePlanStartGrants(ctx context.Context, grants []db.SharePlanStartGrant) error
+	ConsumeSharePlanStartGrant(ctx context.Context, rawToken, managerID, planID string, taskIndex int, todoID, issuer, machineID string) (db.ShareDelegationTurnIdentity, bool, error)
+}
+
+// ShareRoutingStore resolves the persisted share routing authority for a machine.
+type ShareRoutingStore interface {
+	ShareRouting(ctx context.Context, issuer, machine, manager string) (db.ShareRoute, error)
 }
 
 // InventoryResponse is the manager sharing-inventory subset the admin sessions

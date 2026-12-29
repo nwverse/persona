@@ -16,7 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -446,8 +448,8 @@ func clearSignalDriftCheck(g *superviseSignal) {
 	g.DriftCheckReopenedAt = time.Time{}
 }
 
-func driftTrackPolicyBlocked(p TrackPolicy) bool {
-	return p.Redact || p.ConfirmOutbound || p.HideFromExtensions || p.DenyMainRead
+func driftTrackPolicyBlocked(p sceneuse.TrackPolicy) bool {
+	return p.Redacts() || p.ConfirmsOutbound() || p.HidesFromExtensions() || p.DeniesMainRead()
 }
 
 func (s *Service) driftSessionPolicyBlocked(ctx context.Context, hintMachine, sid string) bool {
@@ -678,7 +680,7 @@ func countCurrentStretchReviews(t Todo) int {
 	return count
 }
 
-func isNonCodeOrNoDiffPhase(t Todo, brief *TaskBrief) bool {
+func isNonCodeOrNoDiffPhase(t Todo, brief *briefs.TaskBrief) bool {
 	state, errText := "", ""
 	if v := t.Supervision; v != nil && v.AutoReview != nil {
 		state, errText = v.AutoReview.State, v.AutoReview.Error
@@ -690,7 +692,7 @@ func isNonCodeOrNoDiffPhase(t Todo, brief *TaskBrief) bool {
 	return codereview.NonCodeOrNoDiffPhase(t.StageKind, workMode, t.PRURL, len(t.PRs) > 0, state, errText)
 }
 
-func driftExpectMinutes(v *Supervision, brief *TaskBrief) int {
+func driftExpectMinutes(v *Supervision, brief *briefs.TaskBrief) int {
 	briefExpect := 0
 	if brief != nil {
 		briefExpect = brief.ExpectNow
@@ -710,7 +712,7 @@ func hasFreshCleanAutoReview(v *Supervision) bool {
 
 // shouldTriggerDriftCheck applies objective thresholds to decide whether task t warrants
 // a read-only stage drift audit during supervision.
-func shouldTriggerDriftCheck(t Todo, brief *TaskBrief, g superviseSignal, now time.Time) (bool, string) {
+func shouldTriggerDriftCheck(t Todo, brief *briefs.TaskBrief, g superviseSignal, now time.Time) (bool, string) {
 	v := t.Supervision
 	if v == nil || t.DoneAt != nil || t.Cancelled() {
 		return false, ""
@@ -834,9 +836,9 @@ func driftProgressSummary(v *Supervision) string {
 		met, notMet, unchecked := 0, 0, 0
 		for _, c := range v.Criteria {
 			switch c.State {
-			case criterionMet:
+			case "met":
 				met++
-			case criterionNotMet:
+			case "not_met":
 				notMet++
 			default:
 				unchecked++
@@ -864,7 +866,7 @@ func driftCloseoutGap(c *prompts.SuperviseCloseout) string {
 	return outboundtext.SingleLine(strings.Join(parts, "; "), driftCheckCloseoutMaxRunes)
 }
 
-func buildDriftCheckInput(t Todo, brief *TaskBrief, e prompts.SuperviseEntry, g superviseSignal, trigger string, now time.Time) driftCheckInput {
+func buildDriftCheckInput(t Todo, brief *briefs.TaskBrief, e prompts.SuperviseEntry, g superviseSignal, trigger string, now time.Time) driftCheckInput {
 	v := t.Supervision
 	in := driftCheckInput{
 		Trigger:       trigger,
@@ -1002,8 +1004,8 @@ func (s *Service) evaluateTaskDriftCheck(ctx context.Context, budget *driftDiges
 	if s.driftCheckPolicyBlocked(ctx, to, t, e, g, "") {
 		return "", 0, time.Time{}, false
 	}
-	var brief *TaskBrief
-	if b, hasBrief := s.briefOfTodo(t.ID); hasBrief {
+	var brief *briefs.TaskBrief
+	if b, hasBrief := s.tbriefs.OfTodo(s, t.ID); hasBrief {
 		brief = &b
 	}
 	now := s.driftCheckTime()
@@ -1122,7 +1124,7 @@ func (s *Service) attachDriftChecks(ctx context.Context, here Settings, to strin
 				return
 			}
 			g := kept[i]
-			if g.Todo == "" || g.DriftCheck != "" || evaluatedTodos[g.Todo] || !driftCheckSignalEligible(g) {
+			if g.Todo == "" || g.DriftCheck != "" || !g.Rewound.IsZero() || evaluatedTodos[g.Todo] || !driftCheckSignalEligible(g) {
 				continue
 			}
 			isFoldedReport := g.Kind == sigReport && hasStopSignal[g.Todo]

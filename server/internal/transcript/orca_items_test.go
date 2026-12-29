@@ -458,3 +458,94 @@ func TestOrcaMarksOfALine(t *testing.T) {
 		t.Error("a prompt of another session is taken for one of Orca's")
 	}
 }
+
+// Picture-only and picture+envelope messages keep the right provenance in both Claude chats (image blocks before text)
+// and Codex rollouts (local_image + text), both as turn-opening prompts and as mid-turn queued steering.
+func TestOrcaChatPictureInputs(t *testing.T) {
+	imgBlock := map[string]any{
+		"type":   "image",
+		"source": map[string]any{"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="},
+	}
+	slackPeerEmpty := orcaChatOf("Slack · direct message", "<@U02|Alice Example>, who has access (not your owner)", "[Orca: their message]", orcaData(""))
+	slackOwnerEmpty := orcaChatOf("Slack · direct message", "<@U01> (your owner)", "[Orca: their message]", orcaData(""))
+	mailText := orcaMailOf(orcaPeerAddr, "status", "Screenshot", "Look at this.", orcaReply)
+
+	for _, tc := range []struct {
+		name     string
+		text     string // empty means no text block at all
+		wantBy   string
+		wantText string // expected accompanying KindText text, if any
+	}{
+		{"owner picture alone", "", "", ""},
+		{"owner picture behind context", orcaChats, "", ""},
+		{"owner picture with words", orcaChats + "\n\nWhat is this?", "", "What is this?"},
+		{"owner Slack picture alone", slackOwnerEmpty, "", ""},
+		{"scheduled run picture with empty body", orcaRunSay, "scheduled_task:", ""},
+		{"scheduled run picture with prompt", orcaRunSay + "\n\nInspect the chart.", "scheduled_task:", "Inspect the chart."},
+		{"colleague Slack picture alone", slackPeerEmpty, "Alice Example", ""},
+		{"agent mail picture", mailText, FromSession, "Screenshot\n\nLook at this."},
+		{"background update picture alone", "[Orca sent this background update. No person sent a new message.]", "notice:Orca", ""},
+	} {
+		for _, steered := range []bool{false, true} {
+			t.Run("claude/"+tc.name+"/steered="+fmt.Sprint(steered), func(t *testing.T) {
+				l := newOrcaLog(false, "orca")
+				if steered {
+					l.ask("Start.")
+				}
+				blocks := []any{imgBlock}
+				if tc.text != "" {
+					blocks = append(blocks, map[string]any{"type": "text", "text": tc.text})
+				}
+				if steered {
+					l.line(map[string]any{"type": "attachment", "attachment": map[string]any{
+						"type": "queued_command", "commandMode": "prompt", "prompt": blocks,
+					}})
+				} else {
+					l.line(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": blocks}})
+				}
+				items := l.read(1, &Meta{})
+				if steered {
+					items = items[1:]
+				}
+				var img *proto.Item
+				var gotText string
+				for i := range items {
+					if items[i].Kind == proto.KindImage {
+						img = &items[i]
+					} else if items[i].Kind == proto.KindText {
+						gotText = items[i].Text
+					}
+				}
+				if img == nil || img.Role != "user" || img.ToolUseID != "" || img.Queued != steered {
+					t.Fatalf("missing or wrong image item: %+v", items)
+				}
+				if got := saidBy(*img); got != tc.wantBy {
+					t.Fatalf("image provenance = %q, want %q (items=%+v)", got, tc.wantBy, items)
+				}
+				if gotText != tc.wantText {
+					t.Fatalf("text = %q, want %q", gotText, tc.wantText)
+				}
+			})
+		}
+
+		// Codex rollout with local_image + optional text.
+		t.Run("codex/"+tc.name, func(t *testing.T) {
+			l := newOrcaLog(true, "orca_desktop")
+			l.event(map[string]any{"type": "task_started", "turn_id": "t1"})
+			content := []map[string]any{{"type": "local_image", "path": "/home/example/shot.png"}}
+			if tc.text != "" {
+				content = append(content, map[string]any{"type": "text", "text": tc.text})
+			}
+			l.event(map[string]any{"type": "item_completed", "item": map[string]any{
+				"type": "UserMessage", "id": "i1", "content": content,
+			}})
+			items := l.read(1, &Meta{})
+			if len(items) != 1 || items[0].Role != "user" || items[0].Kind != proto.KindText || !strings.Contains(items[0].Text, "<attached_images>") {
+				t.Fatalf("codex items = %+v", items)
+			}
+			if got := saidBy(items[0]); got != tc.wantBy {
+				t.Fatalf("codex provenance = %q, want %q (item=%+v)", got, tc.wantBy, items[0])
+			}
+		})
+	}
+}

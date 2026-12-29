@@ -41,17 +41,13 @@ func newFullNode(t *testing.T, openErr error) *termNode {
 	h.byID[m.cfg.ID], fn.hub = m, h
 	return fn
 }
-
 func (fn *termNode) nothingMore(t *testing.T, n int) {
 	t.Helper()
 	time.Sleep(60 * time.Millisecond)
 	fn.mu.Lock()
 	defer fn.mu.Unlock()
-	if len(fn.log) != n {
-		t.Fatalf("node log %q, want %d entries", fn.log, n)
-	}
+	requireThat(t, len(fn.log) == n, "node log %q, want %d entries", fn.log, n)
 }
-
 func told(c *client) []map[string]any {
 	var out []map[string]any
 	for {
@@ -79,14 +75,11 @@ func awaitTold(t *testing.T, c *client, n int) []map[string]any {
 	return got
 }
 func b64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
-
 func nodeID(t *testing.T, h *Hub) string {
 	t.Helper()
 	h.fulls.mu.Lock()
 	defer h.fulls.mu.Unlock()
-	if len(h.fulls.byNode) != 1 {
-		t.Fatalf("%d views, want 1", len(h.fulls.byNode))
-	}
+	requireThat(t, len(h.fulls.byNode) == 1, "%d views, want 1", len(h.fulls.byNode))
 	for k := range h.fulls.byNode {
 		return k
 	}
@@ -97,6 +90,7 @@ func views(h *Hub) int {
 	defer h.fulls.mu.Unlock()
 	return len(h.fulls.byNode)
 }
+func queueViewCount(c *client) int { return c.terminal.ViewCount() }
 func dataMsg(id string, data string) json.RawMessage {
 	b, _ := json.Marshal(map[string]any{"client_id": id, "data": data})
 	return b
@@ -112,13 +106,10 @@ func TestHerdrViewNeedsAFullDevice(t *testing.T) {
 	fn.nothingMore(t, 0) // the node was never asked
 	say(h, full, map[string]any{"type": "herdr_open", "machine_id": "m1", "id": "v1", "session_id": "pane:w1:p2", "cols": 100, "rows": 30, "focus": true})
 	log := fn.await(t, 1)
-	if !strings.HasPrefix(log[0], "herdr.client.open ") || !strings.Contains(log[0], `"cols":100`) ||
-		!strings.Contains(log[0], `"session_id":"pane:w1:p2"`) || !strings.Contains(log[0], `"focus":true`) {
-		t.Fatalf("node log = %q", log)
-	}
-	if m := awaitTold(t, full, 1)[0]; m["type"] != "herdr_state" || m["state"] != "open" || m["id"] != "v1" {
-		t.Fatalf("told %v", m)
-	}
+	requireThat(t, strings.HasPrefix(log[0], "herdr.client.open ") && strings.Contains(log[0], `"cols":100`) &&
+		strings.Contains(log[0], `"session_id":"pane:w1:p2"`) && strings.Contains(log[0], `"focus":true`), "node log = %q", log)
+	m := awaitTold(t, full, 1)[0]
+	requireThat(t, m["type"] == "herdr_state" && m["state"] == "open" && m["id"] == "v1", "told %v", m)
 }
 func TestHerdrViewRejectsBadRequests(t *testing.T) {
 	fn := newFullNode(t, nil)
@@ -132,9 +123,8 @@ func TestHerdrViewRejectsBadRequests(t *testing.T) {
 		{"type": "herdr_open", "machine_id": "nowhere", "id": "v", "cols": 80, "rows": 24},
 	} {
 		say(h, full, bad)
-		if got := awaitTold(t, full, 1); got[0]["type"] != "herdr_end" {
-			t.Fatalf("%v was told %v", bad, got)
-		}
+		got := awaitTold(t, full, 1)
+		requireThat(t, got[0]["type"] == "herdr_end", "%v was told %v", bad, got)
 	}
 	requireThat(t, views(h) == 0, "a bad request made a view")
 	fn.nothingMore(t, 0)
@@ -168,9 +158,7 @@ func TestHerdrViewRelaysBothWays(t *testing.T) {
 		fmt.Sprintf(`herdr.client.ack {"bytes":5,"client_id":%q}`, id),
 		fmt.Sprintf(`herdr.client.close {"client_id":%q}`, id),
 	}
-	if fmt.Sprint(log[1:]) != fmt.Sprint(want) {
-		t.Fatalf("node log\n %q\nwant\n %q", log[1:], want)
-	}
+	requireThat(t, fmt.Sprint(log[1:]) == fmt.Sprint(want), "node log\n %q\nwant\n %q", log[1:], want)
 	requireThat(t, views(h) == 0, "the view outlived its close")
 	say(h, a, map[string]any{"type": "herdr_input", "id": "v1", "data": "x"})
 	h.onHerdrClientData("m1", dataMsg(id, b64("late")))
@@ -191,14 +179,13 @@ func TestHerdrViewIsOnlyReachableByItsOwner(t *testing.T) {
 	requireThat(t, views(h) == 1, "another connection closed the view")
 	say(h, b, map[string]any{"type": "herdr_open", "machine_id": "m1", "id": "v1", "cols": 80, "rows": 24})
 	fn.await(t, 2)
-	if views(h) != 2 {
-		t.Fatalf("%d views, want 2", views(h))
-	}
+	requireThat(t, views(h) == 2, "%d views, want 2", views(h))
 }
 func TestHerdrViewCapsPerConnectionAndRefusesDuplicates(t *testing.T) {
 	fn := newFullNode(t, nil)
 	h := fn.hub
 	a := termClient(h, roleFull)
+	a.terminal = socketflow.NewTerminalQueue(16, 4096, &h.traffic.flow)
 	for i := 0; i < fullPerClient; i++ {
 		say(h, a, map[string]any{"type": "herdr_open", "machine_id": "m1", "id": fmt.Sprint("v", i), "cols": 80, "rows": 24})
 	}
@@ -216,6 +203,12 @@ func TestHerdrViewCapsPerConnectionAndRefusesDuplicates(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	requireThat(t, len(ends) == 2 && ends[0]["code"] == "bad_request" && ends[1]["code"] == "too_many", "ends = %v", ends)
+	before := queueViewCount(a)
+	for range 8 {
+		say(h, a, map[string]any{"type": "herdr_open", "machine_id": "m1", "id": "v0", "cols": 80, "rows": 24})
+		say(h, a, map[string]any{"type": "herdr_open", "machine_id": "m1", "id": "extra", "cols": 80, "rows": 24})
+	}
+	requireThat(t, queueViewCount(a) == before, "refused opens retained queue views: before=%d after=%d", before, queueViewCount(a))
 	fn.nothingMore(t, fullPerClient)
 }
 func TestHerdrViewEndsWhenTheNodeCannot(t *testing.T) {
@@ -234,19 +227,12 @@ func TestHerdrViewEndsWhenTheNodeCannot(t *testing.T) {
 			a := termClient(h, roleFull)
 			say(h, a, map[string]any{"type": "herdr_open", "machine_id": "m1", "id": "v1", "cols": 80, "rows": 24})
 			got := awaitTold(t, a, 1)
-			if got[0]["type"] != "herdr_end" || (got[0]["unsupported"] == true) != tc.unsupported || fmt.Sprint(got[0]["code"]) != fmt.Sprint(orNil(tc.code)) {
-				t.Fatalf("told %v", got)
-			}
+			requireThat(t, got[0]["type"] == "herdr_end" && (got[0]["unsupported"] == true) == tc.unsupported && fmt.Sprint(got[0]["code"]) == fmt.Sprint(orNil(tc.code)), "told %v", got)
 			requireThat(t, views(h) == 0, "a refused view stays registered")
 		})
 	}
 }
-func orNil(s string) any {
-	if s == "" {
-		return nil
-	}
-	return s
-}
+func orNil(s string) any { return map[bool]any{true: nil, false: s}[s == ""] }
 func TestHerdrViewBackpressure(t *testing.T) {
 	fn := newFullNode(t, nil)
 	h := fn.hub
@@ -275,9 +261,8 @@ func TestHerdrViewBackpressure(t *testing.T) {
 	}
 	requireThat(t, end != nil && strings.Contains(fmt.Sprint(end["error"]), "behind"), "end = %v", end)
 	log := fn.await(t, 1+64+1)
-	if last := log[len(log)-1]; !strings.HasPrefix(last, "herdr.client.close ") {
-		t.Fatalf("node's last message = %q", last)
-	}
+	last := log[len(log)-1]
+	requireThat(t, strings.HasPrefix(last, "herdr.client.close "), "node's last message = %q", last)
 }
 func TestHerdrViewEndsWhenTheBrowsersQueueIsFull(t *testing.T) {
 	fn := newFullNode(t, nil)
@@ -313,24 +298,43 @@ func TestHerdrViewGoesWithItsConnectionItsMachineAndItsClient(t *testing.T) {
 	fn.await(t, 2)
 	told(a)
 	told(b)
+	a.terminal = socketflow.NewTerminalQueue(4, 4096, &h.traffic.flow)
+	aNode := a.fullViews["v1"].nodeID
+	a.terminal.Open("h\x00" + aNode)
+	h.onHerdrClientData("m1", dataMsg(aNode, b64("discard on close")))
 	h.fullDrop(a)
+	frames, _ := a.terminal.Depth()
+	requireThat(t, frames == 0 && queueViewCount(a) == 0, "client close retained terminal state")
 	log := fn.await(t, 3)
-	if !strings.HasPrefix(log[2], "herdr.client.close ") || views(h) != 1 {
-		t.Fatalf("node log %q, %d views", log, views(h))
-	}
+	requireThat(t, strings.HasPrefix(log[2], "herdr.client.close ") && views(h) == 1, "node log %q, %d views", log, views(h))
 	id := nodeID(t, h)
-	h.onHerdrClientEnd("m1", json.RawMessage(fmt.Sprintf(`{"client_id":%q,"error":"herdr client exited: 1"}`, id)))
-	if m := awaitTold(t, b, 1)[0]; m["type"] != "herdr_end" || m["id"] != "v1" || m["error"] != "herdr client exited: 1" {
-		t.Fatalf("told %v", m)
+	b.terminal = socketflow.NewTerminalQueue(4, 4096, &h.traffic.flow)
+	b.terminal.Open("h\x00" + id)
+	for _, tail := range []string{"tail one", "tail two"} {
+		h.onHerdrClientData("m1", dataMsg(id, b64(tail)))
 	}
+	h.onHerdrClientEnd("m1", json.RawMessage(fmt.Sprintf(`{"client_id":%q,"error":"herdr client exited: 1"}`, id)))
+	for _, want := range []string{"tail one", "tail two"} {
+		raw, ok := b.terminal.Pop()
+		requireThat(t, ok, "node end discarded tail frame %q", want)
+		var data herdrDataPush
+		requireNoError(t, json.Unmarshal(raw, &data))
+		requireThat(t, data.Type == "herdr_data" && data.Data == b64(want), "tail frame = %v, want %q", data, want)
+	}
+	raw, ok := b.terminal.Pop()
+	requireThat(t, ok, "node end did not queue herdr_end after the tail")
+	var end map[string]any
+	requireNoError(t, json.Unmarshal(raw, &end))
+	requireThat(t, end["type"] == "herdr_end" && end["id"] == "v1" && end["error"] == "herdr client exited: 1", "end = %v", end)
+	frames, _ = b.terminal.Depth()
+	requireThat(t, frames == 0 && queueViewCount(b) == 0, "drained end retained terminal state")
 	requireThat(t, views(h) == 0, "an ended view stays registered")
 	say(h, a, map[string]any{"type": "herdr_open", "machine_id": "m1", "id": "v2", "cols": 80, "rows": 24})
 	fn.await(t, 4)
 	told(a)
 	h.fullsOffline("m1")
-	if m := awaitTold(t, a, 1)[0]; m["type"] != "herdr_end" || m["code"] != "offline" {
-		t.Fatalf("told %v", m)
-	}
+	m := awaitTold(t, a, 1)[0]
+	requireThat(t, m["type"] == "herdr_end" && m["code"] == "offline", "told %v", m)
 	requireThat(t, views(h) == 0, "a view stays on an offline machine")
 }
 func TestHerdrViewKeepaliveNamesTheViewsItHas(t *testing.T) {
@@ -357,9 +361,8 @@ func TestHerdrViewEndsWithItsNodesConnection(t *testing.T) {
 	fn.await(t, 1)
 	told(a)
 	h.connectionEnded(h.byID["m1"], "电脑离线") // what the hub does when a node's connection is gone
-	if m := awaitTold(t, a, 1)[0]; m["type"] != "herdr_end" || m["code"] != "offline" {
-		t.Fatalf("told %v", m)
-	}
+	m := awaitTold(t, a, 1)[0]
+	requireThat(t, m["type"] == "herdr_end" && m["code"] == "offline", "told %v", m)
 	requireThat(t, views(h) == 0, "a view stays on a machine whose connection ended")
 }
 func TestHerdrFocusIsForTheViewsOwnerOnAFullDevice(t *testing.T) {
@@ -376,9 +379,8 @@ func TestHerdrFocusIsForTheViewsOwnerOnAFullDevice(t *testing.T) {
 	fn.nothingMore(t, 1)
 	say(h, a, map[string]any{"type": "herdr_focus", "id": "v1", "session_id": "pane:w1:p2"})
 	log := fn.await(t, 2)
-	if want := fmt.Sprintf(`herdr.client.focus {"client_id":%q,"session_id":"pane:w1:p2"}`, id); log[1] != want {
-		t.Fatalf("node log = %q, want %q", log[1], want)
-	}
+	want := fmt.Sprintf(`herdr.client.focus {"client_id":%q,"session_id":"pane:w1:p2"}`, id)
+	requireThat(t, log[1] == want, "node log = %q, want %q", log[1], want)
 	a.role = roleAnswer
 	say(h, a, map[string]any{"type": "herdr_focus", "id": "v1", "session_id": "pane:w1:p3"})
 	fn.nothingMore(t, 2)
@@ -412,9 +414,7 @@ func TestHerdrFocusEventsTellEachViewWhetherTheChangeIsItsOwn(t *testing.T) {
 	event(map[string]any{"workspace_id": "w1", "tab_id": "w1:t2", "pane_id": "w1:p2", "session_id": "s1", "source": "client", "client_id": idA})
 	ma, mb := only(a), only(b)
 	for _, m := range []map[string]any{ma, mb} {
-		if m["machine_id"] != "m1" || m["pane_id"] != "w1:p2" || m["tab_id"] != "w1:t2" || m["workspace_id"] != "w1" || m["session_id"] != "s1" || m["source"] != "client" {
-			t.Fatalf("told %v", m)
-		}
+		requireThat(t, m["machine_id"] == "m1" && m["pane_id"] == "w1:p2" && m["tab_id"] == "w1:t2" && m["workspace_id"] == "w1" && m["session_id"] == "s1" && m["source"] == "client", "told %v", m)
 	}
 	requireThat(t, ma["id"] == "va" && ma["mine"] == true && mb["id"] == "vb" && mb["mine"] == false, "mine: a %v, b %v", ma, mb)
 	event(map[string]any{"workspace_id": "w1", "tab_id": "w1:t1", "pane_id": "w1:p1", "source": "persona", "client_id": idA})
@@ -428,7 +428,6 @@ func TestHerdrFocusEventsTellEachViewWhetherTheChangeIsItsOwn(t *testing.T) {
 	event(map[string]any{"workspace_id": "w1", "source": "other"})
 	requireEqual(t, len(told(a)), 0, "told")
 }
-
 func BenchmarkHerdrClientData(b *testing.B) {
 	c := &client{out: make(chan []byte, 1)}
 	c.terminal = socketflow.NewTerminalQueue(socketflow.DefaultTerminalFrames, socketflow.DefaultTerminalBytes, nil)

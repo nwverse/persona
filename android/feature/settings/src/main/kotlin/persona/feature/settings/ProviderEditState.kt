@@ -163,7 +163,13 @@ internal fun providerDraftOf(l: HubLauncher): NewProviderDraft {
     val mode = proxyModeOf(l.proxy.orEmpty(), noProxy, gatewayHost(url))
     return NewProviderDraft(
         name = l.name, displayName = l.displayName, kind = if (l.isApi) "api" else "launcher", api = l.api?.takeIf { it.isNotBlank() } ?: "messages",
-        baseUrl = url, auth = if (l.auth == "bearer") "bearer" else "api_key", model = model,
+        baseUrl = url,
+        remoteBaseUrl = l.remoteBaseUrl.orEmpty(),
+        machineBaseUrls = l.machineBaseUrls.entries
+            .filter { (_, value) -> value.isNotBlank() }
+            .sortedBy { it.key }
+            .map { (machineId, value) -> MachineBaseUrlRow(machineId = machineId, url = value) },
+        auth = if (l.auth == "bearer") "bearer" else "api_key", model = model,
         smallModel = l.smallModel.orEmpty(), subagentModel = l.subagentModel.orEmpty(), args = l.args.joinToString(" "),
         agent = l.agent?.takeIf { it.isNotBlank() } ?: "claude", models = models,
         opusModel = l.opusModel.orEmpty(), sonnetModel = l.sonnetModel.orEmpty(), haikuModel = l.haikuModel.orEmpty(), fableModel = l.fableModel.orEmpty(),
@@ -206,12 +212,23 @@ internal fun NewProviderDraft.envValue(): String? = env.takeIf { it.isNotBlank()
  * others only when they changed, the key only when typed, headers and environment only when typed or cleared, and the
  * scope's [scope] fields.
  */
-internal fun providerUpdate(d: NewProviderDraft, old: HubLauncher, scope: ScopeFields = ScopeFields()): ProviderUpdate {
+internal fun providerUpdate(
+    d: NewProviderDraft,
+    old: HubLauncher,
+    scope: ScopeFields = ScopeFields(),
+    remoteBaseUrlsSupported: Boolean = true,
+): ProviderUpdate {
     val api = d.kind == "api"
     val openAi = api && (d.api == "responses" || d.api == "chat")
     val now = d.extras()
     val before = providerDraftOf(old).extras()
     fun <T> changed(pick: (Extras) -> T): T? = pick(now).takeIf { !d.chat && it != pick(before) }
+    val nextRemote = d.remoteBaseUrl.trim()
+    val prevRemote = old.remoteBaseUrl.orEmpty().trim()
+    // Only a hub advertising launcher_remote_base_urls accepts these fields; on an older hub leave them out entirely so
+    // an edit cannot wipe stored values by omission and the unsupported fields are never sent.
+    val remoteBaseUrlOut = if (remoteBaseUrlsSupported) nextRemote.takeIf { it != prevRemote } else null
+    val machineBaseUrlsOut = if (remoteBaseUrlsSupported) machineBaseUrlPatch(d.machineBaseUrls, old) else null
     return ProviderUpdate(
         name = old.name, kind = d.kind, api = if (api) d.api else "messages", baseUrl = d.baseUrl.trim(), model = d.model.trim(),
         smallModel = if (api) "" else d.smallModel.trim(), subagentModel = if (api) "" else d.subagentModel.trim(),
@@ -233,11 +250,17 @@ internal fun providerUpdate(d: NewProviderDraft, old: HubLauncher, scope: ScopeF
         share = scope.share, scopeMachines = scope.scopeMachines, delivery = scope.delivery, ownService = scope.ownService,
         machineKeys = scope.machineKeys, machineKeyReferences = scope.machineKeyReferences,
         viaMachine = d.viaMachine.takeIf { api && it != old.viaMachine.orEmpty() },
+        remoteBaseUrl = remoteBaseUrlOut,
+        machineBaseUrls = machineBaseUrlsOut,
     )
 }
 
 /** POST's body with what the form's "Advanced" and the scope add: only what was set, so a plain gateway sends what it always did. */
-internal fun NewProvider.withExtras(d: NewProviderDraft, scope: ScopeFields): NewProvider {
+internal fun NewProvider.withExtras(
+    d: NewProviderDraft,
+    scope: ScopeFields,
+    remoteBaseUrlsSupported: Boolean = true,
+): NewProvider {
     val api = d.kind == "api"
     val e = d.extras()
     fun String.set() = takeIf { it.isNotEmpty() }
@@ -257,6 +280,8 @@ internal fun NewProvider.withExtras(d: NewProviderDraft, scope: ScopeFields): Ne
         effort = e.effort.set().takeIf { launch },
         share = scope.share, scopeMachines = scope.scopeMachines, delivery = scope.delivery, ownService = scope.ownService,
         machineKeys = scope.machineKeys, machineKeyReferences = scope.machineKeyReferences,
+        remoteBaseUrl = if (remoteBaseUrlsSupported) d.remoteBaseUrl.trim().set() else null,
+        machineBaseUrls = if (remoteBaseUrlsSupported) machineBaseUrlCreateMap(d.machineBaseUrls) else null,
     )
 }
 

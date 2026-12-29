@@ -3,14 +3,16 @@ package assistant
 import (
 	"context"
 	"errors"
-	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/deployverify/deploymentwake"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile/relayrows"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/writerlease"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 const maxSettingCASAttempts = 16
@@ -92,7 +94,7 @@ func (s *Service) commitRelayLocked(ctx context.Context, candidate relayState) (
 		base.Later, base.LaterSends, target.Later, target.LaterSends = nil, nil, nil, nil
 	}
 	return s.commitRelayWithLocked(ctx, candidate.Later, candidate.LaterSends, target, func(fresh relayState) relayState {
-		return mergeRelayStateDelta(base, target, fresh, s.relays.draining)
+		return mergeRelayStateDelta(base, target, fresh, s.relays.sending.All())
 	})
 }
 
@@ -154,7 +156,7 @@ func (s *Service) relayWriteCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(s.runCtx()), relayWriteTimeout)
 }
 func (b *relayBook) mergeDelta(base, target, cur relayState) relayState {
-	return mergeRelayStateDelta(base, target, cur, b.draining)
+	return mergeRelayStateDelta(base, target, cur, b.sending.All())
 }
 func (s *Service) flushRelayLocked(ids ...string) error {
 	b := &s.relays
@@ -176,24 +178,53 @@ func (s *Service) saveRelayRowsLocked(ids ...string) {
 		s.scheduleRelayRetryLocked(bound, err)
 	}
 }
-func (s *Service) admitRelayLocked(to, from, tool string, durable bool, now time.Time, apply func(*relayState)) (int, error) {
-	b, bound := &s.relays, s.boundWriterLease()
+
+// relayStock stores the state for a message that tool of from puts into the queue (relay.Stock), with the wakes counted
+// in sendFanout. bound is the writer lease the write runs under, read under the lock: one bound while the caller waited
+// for the lock must not keep a failed write from being tried again.
+type relayStock struct {
+	relayReceiver
+	from, tool string
+	bound      *db.ManagerWriterLease
+}
+
+func (r *relayStock) QueueIn(st *relayState) []relayMsg           { return st.Queue[r.to] }
+func (r *relayStock) SetQueueIn(st *relayState, queue []relayMsg) { relay.Put(&st.Queue, r.to, queue) }
+
+func (r *relayStock) paced(change func(*relayState)) func(*relayState) {
+	return func(st *relayState) {
+		b := &r.s.relays
+		supervisequeue.Left(b.holdsLocked(st), r.to, st.Queue[r.to], b.sentByLocked(r.to), false) // however the earlier ones left
+		change(st)
+	}
+}
+func (r *relayStock) whole(change func(*relayState)) func(*relayState) {
+	return func(st *relayState) {
+		r.paced(change)(st)
+		st.Fanout = mergeFanoutDelta(r.s.relays.persisted.Fanout, r.s.sendFanout.Snapshot(r.now), st.Fanout)
+	}
+}
+func (r *relayStock) Keep(change func(*relayState), why error) {
+	r.whole(change)(&r.s.relays.st)
+	r.retry(why)
+}
+func (r *relayStock) retry(why error) {
+	r.s.observeStoreWriteErr(why)
+	r.s.scheduleRelayRetryLocked(r.bound, why)
+}
+func (r *relayStock) Admit(change func(*relayState), must bool) error {
+	s, b, applyWhole := r.s, &r.s.relays, r.whole(change)
+	r.bound = s.boundWriterLease()
 	ctx, cancel := s.relayWriteCtx()
 	defer cancel()
-	applyWhole := func(rs *relayState) {
-		apply(rs)
-		rs.Fanout = mergeFanoutDelta(b.persisted.Fanout, s.sendFanout.Snapshot(now), rs.Fanout)
-	}
-	staged := 0
-	committed, usedFallback, err := relayrows.RunAdmit(ctx, &b.rows, &b.mu, &b.st, &b.persisted, &b.loaded, to, tool == superviseTool, durable,
+	committed, usedFallback, err := relayrows.RunAdmit(ctx, &b.rows, &b.mu, &b.st, &b.persisted, &b.loaded, r.to, r.tool == superviseTool, must,
 		func(rs *relayState) bool {
-			apply(rs)
-			if tool == "conversation_send" && from == to {
-				relayrows.SyncSenderFanout(&rs.Fanout, b.persisted.Fanout, to, s.sendFanout.SenderWindow(to, now))
+			r.paced(change)(rs)
+			if r.tool == "conversation_send" && r.from == r.to {
+				relayrows.SyncSenderFanout(&rs.Fanout, b.persisted.Fanout, r.to, s.sendFanout.SenderWindow(r.to, r.now))
 			}
-			staged = len(rs.Queue[to])
 			return true
-		}, applyWhole, b.mergeDelta,
+		}, b.mergeDelta,
 		func(fctx context.Context) error {
 			ls, base, preTarget := s.relayLaterStore(), b.persisted, b.st
 			if ls != nil {
@@ -203,7 +234,7 @@ func (s *Service) admitRelayLocked(to, from, tool string, durable bool, now time
 			applyWhole(&initial)
 			_, ferr := s.commitRelayWithLocked(fctx, b.st.Later, b.st.LaterSends, initial, func(fresh relayState) relayState {
 				if !relayrows.StatesEqual(&base, &preTarget) {
-					fresh = mergeRelayStateDelta(base, preTarget, fresh, b.draining)
+					fresh = mergeRelayStateDelta(base, preTarget, fresh, b.sending.All())
 				}
 				applyWhole(&fresh)
 				return fresh
@@ -218,36 +249,35 @@ func (s *Service) admitRelayLocked(to, from, tool string, durable bool, now time
 				s.observeStoreWriteErr(rerr)
 			}
 			s.logf("save conversation relay: %v", rerr)
-		},
-		func(ferr error) { s.observeStoreWriteErr(ferr); s.scheduleRelayRetryLocked(bound, ferr) })
-	if err != nil {
-		return 0, err
+		}, r.retry)
+	if committed && !usedFallback && r.tool == "conversation_send" && r.from != "" && r.from != r.to {
+		relayrows.SyncSenderFanout(&b.st.Fanout, b.persisted.Fanout, r.from, s.sendFanout.SenderWindow(r.from, r.now))
+		s.saveRelayRowsLocked(r.from)
 	}
-	if committed && !usedFallback && tool == "conversation_send" && from != "" && from != to {
-		relayrows.SyncSenderFanout(&b.st.Fanout, b.persisted.Fanout, from, s.sendFanout.SenderWindow(from, now))
-		s.saveRelayRowsLocked(from)
-	}
-	return max(staged, len(b.st.Queue[to])), nil
+	return err
 }
-func (s *Service) retireRelayHeadLocked(id string, msg relayMsg, replayOK bool) (taken bool, replay []superviseSignal, headChanged bool, err error) {
-	b, bound := &s.relays, s.boundWriterLease()
+func (r *relayStock) Retire(change func(*relayState) bool, whole func()) (bool, error) {
+	s, b := r.s, &r.s.relays
+	r.bound = s.boundWriterLease()
 	ctx, cancel := s.relayWriteCtx()
 	defer cancel()
-	taken, err = relayrows.RetireOrFallback(ctx, &b.rows, &b.mu, &b.st, &b.persisted, &b.loaded, id, msg.Tool == superviseTool,
-		func(rs *relayState) bool {
-			var ok bool
-			replay, ok = takeRelayHeadInState(rs, id, msg, replayOK)
-			return ok
-		}, func(base, target, cur relayState) relayState { return mergeRelayStateDelta(base, target, cur, nil) },
-		func() { delete(b.draining, id) }, s.saveRelayLocked,
-		func(rerr error) { s.observeStoreWriteErr(rerr); s.logf("save conversation relay rows: %v", rerr) },
-		func(ferr error) { s.observeStoreWriteErr(ferr); s.scheduleRelayRetryLocked(bound, ferr) })
-	if err != nil || !taken {
-		return false, nil, false, err
+	return relayrows.RetireOrFallback(ctx, &b.rows, &b.mu, &b.st, &b.persisted, &b.loaded, r.to, r.tool == superviseTool, change,
+		func(base, target, cur relayState) relayState { return mergeRelayStateDelta(base, target, cur, nil) }, whole, s.saveRelayLocked,
+		func(err error) { s.observeStoreWriteErr(err); s.logf("save conversation relay rows: %v", err) }, r.retry)
+}
+
+// admitDeploymentWake queues msg for conversation to if deploymentwake.Admit lets failure key through. The failure table and
+// the queue are saved in one write; when it fails both are as before (the relay's other upkeep in that write is not undone).
+func (s *Service) admitDeploymentWake(ctx context.Context, cfg Settings, to, key string, msg relayMsg) (bool, error) {
+	failures := relayRecord[time.Time]{&s.relays.st, func(st *relayState) *map[string]time.Time { return &st.DeploymentFailures }}
+	admitted, err := relay.EnqueueNoted(ctx, relay.NewReceiver(&s.relays.mu, relayReceiver{s: s, to: to, now: msg.At}), failures,
+		func(seen map[string]time.Time, _ []relayMsg) (next map[string]time.Time, _ relayMsg, enqueue, ok bool) {
+			next, msg.OnceID, ok = deploymentwake.Admit(seen, key, msg.At)
+			return next, msg, true, ok
+		})
+	if admitted {
+		s.publish(ctx)
+		s.drainIfIdle(ctx, s.directionMachine(ctx, cfg, to), to)
 	}
-	if slices.ContainsFunc(b.st.Queue[id], func(m relayMsg) bool { return relayMsgID(id, m) == relayMsgID(id, msg) }) {
-		return false, nil, true, nil
-	}
-	s.clearRelayHeadBookLocked(id, msg)
-	return true, replay, false, nil
+	return admitted, err
 }

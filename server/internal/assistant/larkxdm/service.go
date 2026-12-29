@@ -38,8 +38,9 @@ type Host interface {
 	Lang(ctx context.Context) i18n.Lang
 	Logf(format string, args ...any)
 	// StartGuest starts either an isolated visitor guest (fullSession=false) or an opt-in ordinary Persona
-	// conversation (fullSession=true), returning the runtime session id.
-	StartGuest(ctx context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession bool) (string, error)
+	// conversation (fullSession=true), returning the runtime session id. unrestricted is the turn's one reading of
+	// the owner's switch, the value its record keeps; the host does not read the switch again.
+	StartGuest(ctx context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession, unrestricted bool) (string, error)
 	SendOnce(ctx context.Context, machine string, params map[string]any) error
 	// SessionReusable reports whether a previously bound conversation is still active (not archived, deleted, or
 	// confirmed missing on machine). Returning false causes the next visitor turn to start a fresh session.
@@ -54,16 +55,36 @@ type Host interface {
 	ReviewModel(ctx context.Context, system, question, answer string) (action, reason string, err error)
 }
 
+// FullSessionThreadBinder attaches an opt-in full-session guest conversation to its owner channel thread.
+type FullSessionThreadBinder interface {
+	BindFullSessionThread(ctx context.Context, chatID, rootID, machine, session string) bool
+}
+
+// BindOption configures explicit collaborator ports alongside Bind.
+type BindOption func(*Service)
+
+// WithWorkspaceHost binds the explicit workspace-research and guest-stop collaborator port.
+func WithWorkspaceHost(wh WorkspaceHost) BindOption {
+	return func(s *Service) { s.workspace = wh }
+}
+
+// WithThreadBinder binds the explicit full-session owner channel thread binder.
+func WithThreadBinder(b FullSessionThreadBinder) BindOption {
+	return func(s *Service) { s.threadBinder = b }
+}
+
 // Service owns the durable request book and optional test model override. The zero value is ready; Bind installs the
-// host once from the root package's thin wiring.
+// host and any explicit collaborator ports once from the root package's thin wiring.
 type Service struct {
-	host     Host
-	once     sync.Once
-	policyMu sync.RWMutex
-	book     larkxDMBook
-	starts   visitorStarts // the visitors' starts (visitor_starts.go)
-	review   func(context.Context, string, string) (reviewDecision, error)
-	newID    func() string
+	host         Host
+	workspace    WorkspaceHost
+	threadBinder FullSessionThreadBinder
+	once         sync.Once
+	policyMu     sync.RWMutex
+	book         larkxDMBook
+	starts       visitorStarts // the visitors' starts (visitor_starts.go)
+	review       func(context.Context, string, string) (reviewDecision, error)
+	newID        func() string
 	// unrestricted reports the owner's explicit default-off escape for full DM sessions.
 	unrestricted func(context.Context) bool
 }
@@ -75,9 +96,16 @@ func (s *Service) SetUnrestrictedPolicy(policy func(context.Context) bool) {
 	s.unrestricted = policy
 }
 
-// Bind installs the ambient assistant host. Repeated calls are harmless.
-func (s *Service) Bind(h Host) {
-	s.once.Do(func() { s.host = h })
+// Bind installs the ambient assistant host and any explicit collaborator ports. Repeated calls are harmless.
+func (s *Service) Bind(h Host, opts ...BindOption) {
+	s.once.Do(func() {
+		s.host = h
+		for _, opt := range opts {
+			if opt != nil {
+				opt(s)
+			}
+		}
+	})
 }
 
 func (s *Service) larkxDMBook() *larkxDMBook { return &s.book }

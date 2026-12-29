@@ -19,6 +19,7 @@ const (
 type terminalFrame struct {
 	view string
 	data []byte
+	end  bool
 }
 
 // TerminalQueue is a per-connection, bounded, multi-view terminal data lane.
@@ -73,6 +74,24 @@ func (q *TerminalQueue) CloseView(view string) {
 	delete(q.views, view)
 }
 
+// EndView stops new data and queues end after every frame already waiting.
+// Popping that end releases the view; CloseView still discards it immediately.
+func (q *TerminalQueue) EndView(view string, end []byte) bool {
+	if q == nil {
+		return false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed || !q.views[view] {
+		return false
+	}
+	q.views[view] = false
+	q.frames = append(q.frames, terminalFrame{view: view, data: end, end: true})
+	q.bytes += len(end)
+	q.signalLocked()
+	return true
+}
+
 // Push admits one frame. FrameOverflow is returned once for a view; later
 // frames are rejected until Open, preventing repeated abort work.
 func (q *TerminalQueue) Push(view string, data []byte) int {
@@ -120,6 +139,9 @@ func (q *TerminalQueue) Pop() ([]byte, bool) {
 	q.frames[0] = terminalFrame{}
 	q.frames = q.frames[1:]
 	q.bytes -= len(f.data)
+	if f.end {
+		delete(q.views, f.view)
+	}
 	if len(q.frames) == 0 {
 		q.frames = nil
 	} else {
@@ -137,6 +159,16 @@ func (q *TerminalQueue) Depth() (int, int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return len(q.frames), q.bytes
+}
+
+// ViewCount reports open and draining views for lifecycle diagnostics.
+func (q *TerminalQueue) ViewCount() int {
+	if q == nil {
+		return 0
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.views)
 }
 
 // Close releases all buffered data and rejects every later operation.

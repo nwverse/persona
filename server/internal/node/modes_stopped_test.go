@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,9 +24,7 @@ func stubUserProcessArgv(t *testing.T, fn func(bool) (map[int][]string, bool, bo
 
 func stubProcOpenFiles(t *testing.T, fn func(int) []string) {
 	t.Helper()
-	old := procOpenFiles
-	procOpenFiles = fn
-	t.Cleanup(func() { procOpenFiles = old })
+	t.Cleanup(hostproc.SetOpenFilesForTest(fn))
 }
 
 func stubProcessTable(t *testing.T, fn func(context.Context) (map[int]proc, error)) {

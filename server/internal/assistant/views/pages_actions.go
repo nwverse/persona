@@ -433,7 +433,7 @@ func (c *Component) CleanPages(ctx context.Context, st PageStore, now time.Time)
 		c.host.Logf("assistant pages: purging: %v", err)
 	} else {
 		for _, routine := range routines {
-			c.host.PageRoutineDeleted(ctx, "", routine) // their routines go with them
+			c.host.PageRoutines().Deleted(ctx, "", routine) // their routines go with them
 		}
 		if n > 0 {
 			c.PagesListChanged(ctx) // Recently removed lost them

@@ -1,11 +1,159 @@
 package upgrade
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
+	"slices"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// A real claim travels from the sender through a candidate process that has only the published windows.
+func TestHealthClaimedPreflightReachesCandidate(t *testing.T) {
+	hub, manager := db.HubMigrationTrack(), db.ManagerMigrationTrack()
+	claim := candidateReceipt{db.HealthAuthorityDataGeneration, db.HealthAuthorityRollbackReceipt}
+	cutover := candidateReceipt{2, "manager-cutover"}
+	policy, err := ParseHubPolicy([]byte(`{"format":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy = policy.WithClientFloors(proto.MinAppBuild, proto.MinClientProtocol)
+	for _, tc := range []struct {
+		name string
+		want []candidateReceipt
+	}{
+		{"claim only", []candidateReceipt{claim}},
+		{"after the Manager cutover", []candidateReceipt{cutover, claim}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			d, err := db.Open(ctx, pipelineDatabase(t), db.AllSets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			exec := func(sql string) {
+				t.Helper()
+				if err := d.Transaction(ctx, func(tx pgx.Tx) error { _, err := tx.Exec(ctx, sql); return err }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ledger := func() db.MigrationLedger {
+				t.Helper()
+				l, err := db.ReadMigrationLedger(ctx, d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return l
+			}
+			// An ordinary update targets each track's live generation.
+			record := func() HubSnapshot {
+				t.Helper()
+				l, s := ledger(), policy.NewSnapshot(10, proto.Protocol)
+				for _, track := range []db.MigrationTrack{hub, manager} {
+					if err := s.RecordStartup(track, l.Generation(track), l); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return s
+			}
+			blocked := func(s HubSnapshot) bool {
+				t.Helper()
+				checks, err := RunHubPreflight(ctx, os.Args[0], policy, s)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(checks) == 0 {
+					return false
+				}
+				if len(checks) != 1 || checks[0].Code != proto.HubUpgradeCodeDatabaseIncompatible ||
+					!slices.Equal(checks[0].Affected, []proto.HubUpgradeAffected{proto.HubUpgradeAffectedManagerDatabase}) {
+					t.Fatalf("unexpected findings %+v", checks)
+				}
+				return true
+			}
+			// Without the exact claim the snapshot holds only the facts, with no receipts.
+			requireFactsOnly := func() HubSnapshot {
+				t.Helper()
+				l, s, facts := ledger(), record(), policy.NewSnapshot(10, proto.Protocol)
+				for _, track := range []db.MigrationTrack{hub, manager} {
+					facts.RequireDatabaseStartup(track, l.Generation(track), l.CompatibilitySnapshot(track))
+				}
+				got, gotErr := json.Marshal(s.data)
+				want, wantErr := json.Marshal(facts.data)
+				if err := errors.Join(gotErr, wantErr); err != nil || string(got) != string(want) {
+					t.Fatalf("unclaimed snapshot = %s, want %s (%v)", got, want, err)
+				}
+				return s
+			}
+
+			// The sender refuses receipts it cannot explain. A candidate given them by another sender refuses too,
+			// with or without the receipts themselves.
+			requireRefused := func(receipts ...candidateReceipt) {
+				t.Helper()
+				l, s := ledger(), policy.NewSnapshot(10, proto.Protocol)
+				if err := s.RecordStartup(manager, l.Generation(manager), l); !errors.Is(err, db.ErrMigrationPrerequisite) {
+					t.Fatalf("sender recorded unknown receipts: %v", err)
+				}
+				for _, sent := range [][]candidateReceipt{nil, receipts} {
+					s := policy.NewSnapshot(10, proto.Protocol)
+					for _, track := range []db.MigrationTrack{hub, manager} {
+						s.RequireDatabaseStartup(track, l.Generation(track), l.CompatibilitySnapshot(track))
+					}
+					s.data.DatabaseLedgers.Manager.Receipts = sent
+					if !blocked(s) {
+						t.Fatalf("candidate accepted generation %d with receipts %+v", l.Generation(manager), sent)
+					}
+				}
+			}
+
+			if blocked(requireFactsOnly()) {
+				t.Fatal("baseline installation rejected")
+			}
+			if len(tc.want) == 2 {
+				exec(`INSERT INTO schema_migrations (version, name, part) VALUES (-2, 'upgrade:manager-cutover', 'upgrade:manager')`)
+				requireRefused(cutover)
+			}
+
+			lease, err := d.TakeoverManagerWriterLease(ctx, "claimed-preflight-test", time.Minute)
+			if err != nil || lease == nil {
+				t.Fatalf("writer lease: %+v, %v", lease, err)
+			}
+			d.SetWriterLease(lease)
+			if err := d.EnableHealthAuthority(ctx); err != nil {
+				t.Fatal(err)
+			}
+			frozen, err := d.FreezeHealthAuthority(ctx, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.ClaimHealthAuthority(ctx, db.HealthAuthorityClaim{ExpectedEpoch: frozen.Epoch,
+				Target:   db.HealthAuthorityTarget{Extension: "health", StorageKey: "space", SpaceID: "space", InstallationGeneration: 1},
+				Evidence: db.HealthAuthorityEvidence{Source: "confirmed"}}); err != nil {
+				t.Fatal(err)
+			}
+
+			s := record()
+			if blocked(s) {
+				t.Fatal("claimed installation rejected as incompatible")
+			}
+			if got := s.data.DatabaseLedgers; !slices.Equal(got.Manager.Receipts, tc.want) || got.Hub.Receipts != nil {
+				t.Fatalf("sent Manager receipts %+v and Hub receipts %+v, want %+v and none", got.Manager.Receipts, got.Hub.Receipts, tc.want)
+			}
+			s.data.DatabaseLedgers.Manager.Receipts[0].Unit = "forged"
+			if !blocked(s) {
+				t.Fatal("candidate accepted a forged receipt")
+			}
+			exec(`UPDATE schema_migrations SET name = 'upgrade:forged' WHERE version = -3 AND part = 'upgrade:manager'`)
+			requireRefused(candidateReceipt{3, "forged"})
+		})
+	}
+}
 
 func TestHealthClaimedCandidateStartupIsTerminal(t *testing.T) {
 	track := db.ManagerMigrationTrack()

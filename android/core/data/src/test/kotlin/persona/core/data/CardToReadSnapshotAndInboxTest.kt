@@ -97,6 +97,21 @@ class CardToReadSnapshotAndInboxTest {
         assertEquals("Which branch?", inboxInteractionAskLine(flattened))
     }
 
+    @Test fun inboxAskLineKeepsAllParagraphsOfOrdinaryThreeParagraphQuestion() {
+        val threeParagraphs = "First paragraph sets the context.\n\nSecond paragraph explains the trade-off.\n\nThird paragraph asks what you prefer?"
+        val ordinary = Interaction(
+            id = "ix-ord-3p",
+            machineId = "box",
+            sessionId = "s2",
+            kind = "question",
+            questions = listOf(Question(question = threeParagraphs, options = emptyList())),
+        )
+        assertEquals(
+            "First paragraph sets the context. Second paragraph explains the trade-off. Third paragraph asks what you prefer?",
+            inboxInteractionAskLine(ordinary),
+        )
+    }
+
     private class IdleConnection : HubConnection {
         override val state = MutableStateFlow(ConnectionState.WaitingForNetwork)
         override val events = MutableSharedFlow<ServerEvent>()

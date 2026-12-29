@@ -3,18 +3,12 @@ package hub
 import (
 	"cmp"
 	"context"
-	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hub/federation"
-)
-
-const (
-	meshRecordKeep = federation.MeshRecordKeep // a record not heard of for this long is forgotten
-	meshTTL        = federation.MeshTTL        // hops a forwarded message or request may take
 )
 
 // Refresh round trips and expire stale records at this interval.
@@ -25,21 +19,20 @@ var meshRefreshEvery = 30 * time.Second
 // (peers, links, records, dialers, election, snapshot persistence) is owned
 // solely by Hub.peerFed (server/internal/hub/federation).
 type meshState struct {
-	// mu guards handedTo, handoverRetry, handoverGen, discovered, server,
-	// peerAuth, and peerAuthRevoked. It is never nested with federation.Peer's
-	// internal mutex.
+	// mu guards handedTo, handoverRetry, handoverGen, discovered and server. It
+	// is never nested with federation.Peer's internal mutexes.
 	mu sync.Mutex
 
 	// handedTo: the center (and term) this hub last handed its device credentials to.
-	handedTo      meshGroup
+	handedTo      federation.Group
 	handoverRetry *time.Timer
 	handoverGen   uint64
 
-	view atomic.Pointer[meshView]
+	view atomic.Pointer[federation.TopologyView]
 	// kick coalesces work for viewLoop outside the link reader.
 	kick chan struct{}
 
-	discovered map[string]discoveredHub // mDNS (mesh_discovery.go)
+	discovered map[string]federation.DiscoveredHub // mDNS (mesh_discovery.go)
 
 	server *peerServer
 
@@ -48,10 +41,6 @@ type meshState struct {
 	// localAuthedAPI is the post-auth API stack (quiesceGate -> extensionAPIs -> api) used by standby local voice
 	// fallback after the caller has been verified by the primary hub over the authenticated mesh link.
 	localAuthedAPI atomic.Value
-	// peerAuth holds in-memory primary-verified full device principals on a member hub for standby voice fallback
-	// during primary outages; peerAuthRevoked fences revoked device IDs and token hashes (never written to store).
-	peerAuth        map[string]cachedPeerAuth
-	peerAuthRevoked map[string]struct{}
 }
 
 // Load durable group membership before the machines reconnect.
@@ -65,45 +54,31 @@ func (h *Hub) initMesh(ctx context.Context) {
 	p.Bootstrap(ctx)
 }
 
-func (h *Hub) loadPeers(ctx context.Context) { h.peerComponent().LoadPeers(ctx) }
-
 // startMesh starts what needs the hub's TLS identity and addresses: the dialers, discovery and the record loop.
 func (h *Hub) startMesh(ctx context.Context) {
 	h.startPeerServer(ctx)
-	h.startLinkTunnelServer(ctx)
+	h.peerComponent().StartLinkTunnelServer(ctx)
 	h.peerComponent().StartAllPairedDialers()
 	go h.meshLoop(ctx)
 	if h.cfg.Mesh.discovery() {
 		go h.runDiscovery(ctx)
 	}
-	h.meshTouch()
+	h.peerComponent().MeshTouch()
 }
 
-type keptRecord = federation.KeptRecord
-
-// meshView is the current picture; nil while the mesh is not running.
-func (h *Hub) meshView() *meshView { return h.mesh.view.Load() }
-
-// meshTouch schedules this hub's record to be built and, when it changed, sent.
-func (h *Hub) meshTouch() { h.peerComponent().MeshTouch() }
-
-// meshPublish builds this hub's record and floods it when it differs from the last one (or always, when forced).
-func (h *Hub) meshPublish(force bool) { h.peerComponent().MeshPublish(force) }
-
-func (h *Hub) meshPublishRecord(force bool, build func() *hubRecord) {
-	h.peerComponent().MeshPublishRecord(force, build)
-}
+// topologyView is the current lock-free routing picture; nil while the mesh is not running.
+func (h *Hub) topologyView() *federation.TopologyView { return h.mesh.view.Load() }
 
 // buildRecord is this hub's record as things are now (epoch and rev are set when it is published).
-func (h *Hub) buildRecord() *hubRecord {
+func (h *Hub) buildRecord() *federation.Record {
 	port, fp, fpNext := h.tlsPins()
-	rec := &hubRecord{HubID: h.hubID(), Name: h.hubName(), Version: h.version, TLSPort: port, FP: fp, FPNext: fpNext, PlainEndpoints: h.plainEndpoints(), Instance: h.drInstance(), CenterInstance: h.drCenterInstance()}
+	rec := &federation.Record{HubID: h.hubID(), Name: h.hubName(), Version: h.version, TLSPort: port, FP: fp, FPNext: fpNext, PlainEndpoints: h.plainEndpoints(), Instance: h.drInstance(), CenterInstance: h.drCenterInstance()}
 	rec.Endpoints = h.meshEndpoints(false)
 	rec.Neighbors, rec.Center, rec.Term = h.peerComponent().RecordHeader()
 	rec.Machines = h.recordEntries() // how the manager reaches each (devices_link.go)
 	rec.AppOrigins = h.localArtifactAppOrigins()
 	rec.ShareOrigins = h.sharing().LocalPublicShareOrigins()
-	if h.isCenter() {
+	if h.peerComponent().IsCenter() {
 		if origin, _, dedicated := h.sharing().SharingOriginTarget(); origin != "" {
 			rec.SharingOrigin = origin
 			rec.SharingDedicated = dedicated
@@ -123,13 +98,8 @@ func (h *Hub) buildRecord() *hubRecord {
 	return rec
 }
 
-// Flood newer records to every link except their sender.
-func (h *Hub) meshRecord(from *peerLink, rec *hubRecord) {
-	h.peerComponent().MeshRecord(from, rec)
-}
-
-func (h *Hub) maybeSyncCenterRevocations(from *peerLink, rec *hubRecord) {
-	if from != nil && from.HubID == rec.HubID && !h.isCenter() && rec.HubID == h.centerID() && rec.RevokedSync {
+func (h *Hub) maybeSyncCenterRevocations(from *federation.Link, rec *federation.Record) {
+	if from != nil && from.HubID == rec.HubID && !h.peerComponent().IsCenter() && rec.HubID == h.peerComponent().CenterID() && rec.RevokedSync {
 		go h.syncCenterMachineRevocations(rec)
 	}
 }
@@ -148,24 +118,9 @@ func meshPut[K comparable, V any](m *map[K]V, key K, value V) {
 	(*m)[key] = value
 }
 
-// A slow database must not hold up routing, credential handover or failover.
-func (h *Hub) peerSeenLoop(ctx context.Context) { h.peerComponent().RunPeerSeenLoop(ctx) }
-
-// flushPeerSeen runs on the peer metadata worker. A failed write can retry on the next refresh.
-func (h *Hub) flushPeerSeen(ctx context.Context) { h.peerComponent().FlushPeerSeen(ctx) }
-
 // meshRebuild works the picture out again from the records and acts on what changed.
 func (h *Hub) meshRebuild() {
-	rebuilt := h.peerComponent().RebuildTopology(h.mesh.view.Load(), func(own *hubRecord, records map[string]*hubRecord, keep func(id string, reachable bool) bool) {
-		v := computeView(own, records)
-		for id, vh := range v.hubs {
-			if !keep(id, vh.reachable) {
-				delete(v.hubs, id)
-			}
-		}
-		h.mesh.view.Store(v)
-	})
-	if rebuilt {
+	if h.peerComponent().RebuildTopology(h.mesh.view.Load(), h.mesh.view.Store) {
 		meshWake(h.mesh.kick)
 	}
 }
@@ -175,7 +130,7 @@ func (h *Hub) viewLoop(ctx context.Context) {
 	ms := &h.mesh
 	resend := time.NewTicker(revocationResendEvery)
 	defer resend.Stop()
-	var applied *meshView
+	var applied *federation.TopologyView
 	var lastShareOrigin string
 	var lastShareDedicated bool
 	for {
@@ -183,48 +138,27 @@ func (h *Hub) viewLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-resend.C:
-			h.sendRevocations(newlyReachable(nil, ms.view.Load()))
+			h.peerComponent().SendRevocations(federation.NewlyReachable(nil, ms.view.Load()))
 			continue
 		case <-ms.kick:
 		}
 		v := ms.view.Load()
-		if reachableHubs(applied) != reachableHubs(v) {
+		if federation.ReachableHubs(applied) != federation.ReachableHubs(v) {
 			h.sendLinkEndpoints()
 		}
-		if h.isCenter() {
+		if h.peerComponent().IsCenter() {
 			shareOrigin, _, shareDedicated := h.sharing().SharingOriginTarget()
 			if shareOrigin != lastShareOrigin || shareDedicated != lastShareDedicated {
 				lastShareOrigin, lastShareDedicated = shareOrigin, shareDedicated
 				h.devicesConfigChanged()
-				h.meshTouch()
+				h.peerComponent().MeshTouch()
 			}
 		}
 		h.fleetRegroup()
 		h.handOverCredentials()
-		h.sendRevocations(newlyReachable(applied, v))
+		h.peerComponent().SendRevocations(federation.NewlyReachable(applied, v))
 		applied = v
 	}
-}
-
-// newlyReachable is the other hubs v can reach and old could not.
-func newlyReachable(old, v *meshView) []string {
-	var out []string
-	for id := range v.onlineIDs {
-		if id != v.self && !old.reachable(id) {
-			out = append(out, id)
-		}
-	}
-	slices.Sort(out)
-	return out
-}
-
-// reachableHubs is how many hubs of the group are online, this one included.
-func reachableHubs(v *meshView) int {
-	n := 0
-	for range v.onlineIDs {
-		n++
-	}
-	return max(n, 1)
 }
 
 // Retry pending writes and refresh liveness on idle meshes.
@@ -242,9 +176,6 @@ func (h *Hub) meshLoop(ctx context.Context) {
 	}
 }
 
-// Persist fresh remote records at most once a minute unless forced.
-func (h *Hub) meshPersist(force bool) { h.peerComponent().MeshPersist(force) }
-
 func (h *Hub) resumeMeshPersist() {
 	if h.store == nil || !h.peerComponent().TakeDeferredPersist() {
 		return
@@ -252,7 +183,7 @@ func (h *Hub) resumeMeshPersist() {
 	h.nodeWorkers.Add(1)
 	go func() {
 		defer h.nodeWorkers.Done()
-		h.meshPersist(true)
+		h.peerComponent().MeshPersist(true)
 	}()
 }
 
@@ -281,26 +212,26 @@ func (h *Hub) meshEndpoints(includePlain bool) []string {
 
 func (h *Hub) meshHubs() []meshHub {
 	self := h.hubID()
-	center := h.centerID()
+	center := h.peerComponent().CenterID()
 	port, fp, fpNext := h.tlsPins()
 	me := meshHub{HubID: self, Name: h.hubName(), Online: true, Self: true, Center: center == self,
 		TLSPort: port, FP: fp, FPNext: fpNext}
 	me.Endpoints = nonNilSlice(h.meshEndpoints(port == 0))
 	out := []meshHub{me}
-	v := h.meshView()
+	v := h.topologyView()
 	if v == nil {
 		return out
 	}
 	peers := h.peerComponent().PeersSnapshot()
 	rest := make([]meshHub, 0, len(peers))
-	for id, vh := range v.hubs {
+	for id, vh := range v.AllHubs {
 		p, paired := peers[id]
-		if id == self || !vh.reachable && !paired && id != center {
+		if id == self || !vh.Reachable && !paired && id != center {
 			continue
 		}
-		fp, fpNext := federation.ResolvedMemberPins(p, paired, vh.rec.FP, vh.rec.FPNext)
-		mh := meshHub{HubID: id, Name: vh.rec.Name, Online: vh.reachable, Center: id == center,
-			Endpoints: append([]string{}, vh.rec.Endpoints...), TLSPort: vh.rec.TLSPort, FP: fp, FPNext: fpNext}
+		fp, fpNext := federation.ResolvedMemberPins(p, paired, vh.Rec.FP, vh.Rec.FPNext)
+		mh := meshHub{HubID: id, Name: vh.Rec.Name, Online: vh.Reachable, Center: id == center,
+			Endpoints: append([]string{}, vh.Rec.Endpoints...), TLSPort: vh.Rec.TLSPort, FP: fp, FPNext: fpNext}
 		if paired {
 			mh.Name = cmp.Or(mh.Name, p.Name)
 			if len(mh.Endpoints) == 0 {
@@ -310,7 +241,7 @@ func (h *Hub) meshHubs() []meshHub {
 		rest = append(rest, mh)
 	}
 	for id, p := range peers {
-		if v.hubs[id] == nil {
+		if v.Hub(id) == nil {
 			fp, fpNext := federation.ResolvedMemberPins(p, true, "", "")
 			rest = append(rest, meshHub{HubID: id, Name: p.Name, Center: id == center, Endpoints: httpsOnly(p.Endpoints), FP: fp, FPNext: fpNext})
 		}
@@ -323,9 +254,6 @@ func (h *Hub) meshHubs() []meshHub {
 	})
 	return append(out, rest...)
 }
-
-// meshWait returns a channel closed at the next change of the picture.
-func (h *Hub) meshWait() <-chan struct{} { return h.peerComponent().Wait() }
 
 // hubLabel is a hub for the log: its name and the start of its id.
 func (h *Hub) hubLabel(id string) string {
@@ -340,10 +268,8 @@ func (h *Hub) hubNameOf(id string) string {
 	if id == h.hubID() {
 		return h.hubName()
 	}
-	if v := h.meshView(); v != nil {
-		if vh := v.hubs[id]; vh != nil && vh.rec != nil && vh.rec.Name != "" {
-			return vh.rec.Name
-		}
+	if name := h.topologyView().Name(id); name != "" {
+		return name
 	}
 	return h.peerComponent().KnownHubName(id)
 }

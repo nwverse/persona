@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
@@ -18,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
-	"github.com/nwverse/persona/server/internal/writeboundary"
 )
 
 type runtimeCompaction struct {
@@ -136,6 +136,16 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	if n.state != nil {
 		st, _ = n.state.get(id)
 	}
+	var roGen, roCapGen uint64
+	roEnforce := false
+	var err error
+	if host != nil {
+		roGen, roCapGen = host.currentProfileGen(), host.currentCapGen()
+		roEnforce, err = n.readonlyActionGate(ctx, host, id, roGen, roCapGen, false, false, nil, st.Launcher, false)
+		if err != nil {
+			return nil, err
+		}
+	}
 	isGuest, isRoom, guestKind, guestTools, resolvedCwd := n.guestSessionInfo(id, "")
 	if isGuest {
 		if host != nil && !n.runtimeSupportsGuest(host) {
@@ -164,11 +174,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	}
 	isInbox := n.assistantOrigin(id) == originInbox && !noOwnerData
 	if isInbox && host != nil && !n.runtimeSupportsInbox(host) {
-		return nil, refusal(
-			proto.CodeLauncherIncompatible,
-			i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
-			map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"},
-		)
+		return nil, refusal(proto.CodeLauncherIncompatible, i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"), map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"})
 	}
 	var agyChannel *agyChannelSpec
 	if host != nil && host.agent() == agyAgent && st.Launcher != "" {
@@ -195,35 +201,31 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	var agyCompaction *agyCompactionCursor
 	localAgy := localAgyCompactionRuntime(host)
 	if (isAssistant || isInbox) && !noOwnerData && localAgy {
-		agyCompaction = n.observeAgyCompactionsLocked(id, false)
-		defer n.observeAgyCompactionsLocked(id, false)
+		agyCompaction = n.observeAgyCompactionsLocked(host, id, false)
+		defer n.observeAgyCompactionsLocked(host, id, false)
 	}
 	n.publishSessionsSoon()
 	compactText := "/compact"
 	if (isAssistant || isInbox) && !noOwnerData {
 		compactText = n.assistantCompactCommand(id)
 	}
-	params := nodekit.CompactParams(id, compactText, cwd, localAgy, silent)
-	if compaction.generation != "" {
-		params["compaction_generation"] = compaction.generation
-	}
+	req := agentexec.SendRequest{SilentCompaction: silent, Compaction: compaction.generation, Reading: agentexec.ReadCompaction}
+	req.Text, req.CompactOnly = nodekit.CompactText(compactText, cwd, localAgy)
 	if main && host != nil && host.agent() == agyAgent {
-		writeboundary.ApplyRuntimeProfile(params, writeProfile, host.supportsWriteProfiles())
+		req.Writes = agentexec.NewWriteBoundary(writeProfile.ForRuntime(host.supportsWriteProfiles()))
 	}
 	if noOwnerData {
-		params["assistant"] = true
-		params["mode"] = proto.ModeDefault
-		if env := n.guestEnvForRuntime(host); env != nil {
-			params["env"] = env
-		}
+		req.Assistant, req.Mode, req.Env = true, proto.ModeDefault, n.guestEnvForRuntime(host)
 	} else if isAssistant || isInbox {
-		params["assistant"] = true
-		if env := n.assistantEnvForRuntime(host, cwd, id); env != nil {
-			params["env"] = env
-		}
+		req.Assistant, req.Env = true, n.assistantEnvForRuntime(host, cwd, id)
 	}
-	if agyChannel != nil {
-		params["channel"] = agyChannel
+	req.Channel = agyChannel
+	if roEnforce && host != nil {
+		req.Mode = proto.ModeDefault
+		if _, gateErr := n.readonlySendGate(ctx, host, id, roGen, roCapGen, true, false, &req, st.Launcher, false); gateErr != nil {
+			n.finishRuntimeCompaction(id, compaction, gateErr)
+			return nil, gateErr
+		}
 	}
 	var compactPendingOrigin *pendingOriginStart
 	if isInbox {
@@ -234,9 +236,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 				n.runtimes.abortOriginStart(compactPendingOrigin)
 			}
 		}()
-		params["origin"] = originInbox
-		params["origin_token"] = compactToken
-		params["inbox_policy"] = n.inboxRuntimePolicy(cwd)
+		req.Origin, req.OriginToken, req.InboxPolicy = new(originInbox), compactToken, n.inboxRuntimePolicy(cwd).ForRuntime()
 	}
 	var compactPendingGuest *pendingGuestStart
 	if useGuestPolicy {
@@ -244,31 +244,33 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 		if isGuest {
 			compactRoomID = st.GuestRoomID
 		}
-		compactPendingGuest = n.beginRuntimeGuestPolicy(host, params, guestKind, guestTools, st.Launcher, cwd, compactRoomID, id, false)
+		compactPendingGuest, req.Guest = n.beginGuestIsolation(host, guestKind, guestTools, st.Launcher, cwd, compactRoomID, id)
 		defer func() {
 			if compactPendingGuest != nil {
 				n.runtimes.abortGuestStart(compactPendingGuest)
 			}
 		}()
 	}
-	var reply struct {
-		Queued         bool   `json:"queued"`
-		PermissionMode string `json:"permission_mode"`
-	}
 	sentAt := time.Now()
+	if host != nil {
+		if _, lateErr := n.readonlyActionGate(ctx, host, id, roGen, roCapGen, roEnforce, true, nil, st.Launcher, false); lateErr != nil {
+			n.finishRuntimeCompaction(id, compaction, lateErr)
+			return nil, lateErr
+		}
+	}
 	finishAgy := n.runtimes.agyWorkBegin(host, "session.send", id)
-	err = host.peer.Call(callCtx, "session.send", params, &reply)
+	reply, err := host.sender().Send(callCtx, agentexec.SessionBinding(id), req)
 	guestEscalated := err == nil && useGuestPolicy && reply.PermissionMode != "" && reply.PermissionMode != proto.ModeDefault
 	if guestEscalated {
 		err = errors.New("guest runtime compaction escalated permission mode")
 	}
 	finishAgy(err, false)
 	if compactPendingOrigin != nil {
-		n.runtimes.releaseOriginStartRecForCall(compactPendingOrigin, reply.Queued, err)
+		n.runtimes.releaseOriginStartRecForCall(compactPendingOrigin, reply.Queued(), err)
 		compactPendingOrigin = nil
 	}
 	if compactPendingGuest != nil && (err == nil || (errors.Is(err, context.DeadlineExceeded) && !guestEscalated)) {
-		n.runtimes.releaseGuestStartRecForCall(compactPendingGuest, reply.Queued, err)
+		n.runtimes.releaseGuestStartRecForCall(compactPendingGuest, reply.Queued(), err)
 		compactPendingGuest = nil
 	}
 	if err != nil {
@@ -293,7 +295,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	if (isAssistant || isInbox) && !isGuest {
 		n.explicitRuntimeContextCompacted(id, agyCompaction)
 	}
-	if reply.Queued {
+	if reply.Queued() {
 		const message = "Compaction was queued, so its completion could not be tracked."
 		n.finishRuntimeCompaction(id, compaction, errors.New(message))
 		return nil, &rpc.Error{Code: "compaction_queued", Message: message}

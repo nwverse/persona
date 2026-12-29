@@ -119,11 +119,11 @@ struct FewerRepeatReadsTests {
         var on = true
         let hub = FakeHub()
         hub.on("GET", "/api/v1/assistant/notifications", json: #"{"notifications":[]}"#)
-        hub.on("GET", "/api/v1/push/ln-mode") { _ in Data(#"{"enabled":\#(on)}"#.utf8) }
+        hub.on("GET", "/api/v1/push/grading") { _ in Data(#"{"enabled":\#(on)}"#.utf8) }
         hub.on("GET", "/api/v1/push/intercepts", json: #"{"intercepts":[]}"#)
         let store = AssistantNotificationsStore(deps: .init(api: { hub.client }, report: { _ in }, toast: { _ in }, open: { _ in }),
                                                 knownTodoIDs: { [] })
-        func reads() -> Int { hub.sent("GET", "/api/v1/push/ln-mode").count }
+        func reads() -> Int { hub.sent("GET", "/api/v1/push/grading").count }
         store.configure(group: "g1")
         await store.load()
         await store.load()
@@ -167,7 +167,7 @@ struct FewerRepeatReadsTests {
         hub.on("GET", "/api/v1/assistant/notifications", json: #"{"notifications":[]}"#)
         hub.on("GET", "/api/v1/push/intercepts", json: #"{"intercepts":[]}"#)
         let held = Held()
-        hub.onAsync("GET", "/api/v1/push/ln-mode") { _ in
+        hub.onAsync("GET", "/api/v1/push/grading") { _ in
             await held.wait()
             return Data(#"{"enabled":true}"#.utf8)
         }
@@ -183,7 +183,7 @@ struct FewerRepeatReadsTests {
         try await waitForRefreshTest { hub.sent("GET", "/api/v1/assistant/notifications").count == 2 }
         for _ in 0..<200 { await Task.yield() }
         #expect(!store.lowDistractionEnabled, "the older answer did not undo the event")
-        #expect(hub.sent("GET", "/api/v1/push/ln-mode").count == 1)
+        #expect(hub.sent("GET", "/api/v1/push/grading").count == 1)
     }
 
     /// The switch's event against the reads of one load, in each order that can come (#41175 review): whatever the
@@ -194,7 +194,7 @@ struct FewerRepeatReadsTests {
         let hub = FakeHub()
         hub.on("GET", "/api/v1/assistant/notifications", json: #"{"notifications":[]}"#)
         var mode = true
-        hub.on("GET", "/api/v1/push/ln-mode") { _ in Data(#"{"enabled":\#(mode)}"#.utf8) }
+        hub.on("GET", "/api/v1/push/grading") { _ in Data(#"{"enabled":\#(mode)}"#.utf8) }
         let held = Held()
         var interceptReads = 0
         hub.onAsync("GET", "/api/v1/push/intercepts") { _ in
@@ -214,7 +214,7 @@ struct FewerRepeatReadsTests {
         try await waitForRefreshTest { hub.sent("GET", "/api/v1/assistant/notifications").count == 2 && !store.isRefreshing }
         #expect(!store.lowDistractionEnabled, "the intercepts read did not put the switch back on")
         #expect(store.entries.isEmpty, "no intercept shows with the switch off")
-        #expect(hub.sent("GET", "/api/v1/push/ln-mode").count == (named ? 1 : 2), "asked again only for an event without it")
+        #expect(hub.sent("GET", "/api/v1/push/grading").count == (named ? 1 : 2), "asked again only for an event without it")
         #expect(interceptReads == 1)
     }
 
@@ -224,7 +224,7 @@ struct FewerRepeatReadsTests {
         hub.on("GET", "/api/v1/assistant/notifications", json: #"{"notifications":[]}"#)
         hub.on("GET", "/api/v1/push/intercepts", json: Self.oneIntercept)
         let held = Held()
-        hub.onAsync("GET", "/api/v1/push/ln-mode") { _ in
+        hub.onAsync("GET", "/api/v1/push/grading") { _ in
             await held.wait()
             return Data(#"{"enabled":false}"#.utf8)
         }
@@ -237,14 +237,14 @@ struct FewerRepeatReadsTests {
         try await waitForRefreshTest { hub.sent("GET", "/api/v1/assistant/notifications").count == 2 && !store.isRefreshing }
         #expect(store.lowDistractionEnabled)
         #expect(store.entries.map(\.title) == ["Agent finished"])
-        #expect(hub.sent("GET", "/api/v1/push/ln-mode").count == 1)
+        #expect(hub.sent("GET", "/api/v1/push/grading").count == 1)
     }
 
     /// An event before any read is under way: nothing races, and the load after it does not ask for the switch.
     @Test func anEventWithNoReadUnderWayIsTakenAsItIs() async {
         let hub = FakeHub()
         hub.on("GET", "/api/v1/assistant/notifications", json: #"{"notifications":[]}"#)
-        hub.on("GET", "/api/v1/push/ln-mode", json: #"{"enabled":true}"#)
+        hub.on("GET", "/api/v1/push/grading", json: #"{"enabled":true}"#)
         hub.on("GET", "/api/v1/push/intercepts", json: Self.oneIntercept)
         let store = Self.notifications(hub)
         await store.load()
@@ -252,7 +252,7 @@ struct FewerRepeatReadsTests {
         await store.handlePushGradingChangedAndWait(enabled: false)
         #expect(!store.lowDistractionEnabled)
         #expect(store.entries.isEmpty)
-        #expect(hub.sent("GET", "/api/v1/push/ln-mode").count == 1)
+        #expect(hub.sent("GET", "/api/v1/push/grading").count == 1)
     }
 
     private static let oneIntercept = #"""
@@ -274,12 +274,12 @@ struct FewerRepeatReadsTests {
     /// declare and list are read again all the same (#41175 review).
     @Test func anUninstallOnAnOlderHubDropsTheCopies() async throws {
         let hub = FakeHub()
-        hub.on("DELETE", "/api/v1/plugins/example-calendar/-/", json: #"{"ok":true}"#)
+        hub.on("DELETE", "/api/v1/extensions/example-calendar/-/", json: #"{"ok":true}"#)
         let operations = ExtensionOperations(deps: .init(api: { hub.client }, features: { [] }, hub: { "fake" },
                                                          defaultID: { nil }, poll: .milliseconds(10), patience: 60))
         let before = ExtensionDeclarations.revision
         _ = try await operations.uninstall("example-calendar", name: nil, cascade: false, members: false)
-        #expect(hub.sent("DELETE", "/api/v1/plugins/example-calendar/-/").count == 1)
+        #expect(hub.sent("DELETE", "/api/v1/extensions/example-calendar/-/").count == 1)
         #expect(ExtensionDeclarations.revision > before)
     }
 
@@ -297,6 +297,45 @@ struct FewerRepeatReadsTests {
         op.updatedAt = started.addingTimeInterval(5)
         operations.received(op)
         #expect(ExtensionDeclarations.revision > before)
+    }
+
+    /// On a hub with operation events, an operation that ended while offline is discovered on reconnect by `reload()`
+    /// and invalidates `ExtensionDeclarations`, forcing the shared extension list (and tunnel refresh) to reread (#41175 review).
+    @Test func anOfflineEndedOperationFoundOnReloadDropsTheCopiesAndFencesInFlightReads() async throws {
+        let hub = FakeHub()
+        var phase = "before"
+        let held = Held()
+        hub.onAsync("GET", "/api/v1/extensions") { _ in
+            if phase == "before" {
+                await held.wait()
+                return Data(#"{"extensions":[{"id":"old-tunnel","name":"Old","kind":"tunnel","status":"running"}]}"#.utf8)
+            }
+            return Data(#"{"extensions":[{"id":"new-tunnel","name":"New","kind":"tunnel","status":"running"}]}"#.utf8)
+        }
+        hub.on("GET", "/api/v1/extensions/-/operations", json: #"""
+        {"operations":[{"id":"op-offline","kind":"install","extension_id":"new-tunnel","state":"succeeded","started_at":"2026-12-26T00:00:00Z","updated_at":"2026-12-26T00:01:00Z"}]}
+        """#)
+        var api = hub.client
+        api.extensionsAPI = true
+        let cache = ExtensionListCache()
+        let operations = ExtensionOperations(deps: .init(api: { api }, features: { ["extension_operations"] }, hub: { "fake" },
+                                                         defaultID: { nil }, poll: .milliseconds(10), patience: 60))
+
+        // Start a tunnel/list read before reload discovers the offline-ended operation.
+        let staleRead = Task { try await cache.plugins(api) }
+        try await waitForRefreshTest { held.started }
+        let before = ExtensionDeclarations.revision
+        phase = "after"
+        await operations.reload()
+        #expect(ExtensionDeclarations.revision > before, "reload discovered an operation that ended while offline")
+
+        // A reader after reload must not join the stale in-flight read and must see the fresh list.
+        let fresh = try await cache.plugins(api)
+        #expect(fresh.map(\.id) == ["new-tunnel"])
+        held.release()
+        _ = try await staleRead.value
+        #expect(try await cache.plugins(api).map(\.id) == ["new-tunnel"], "the stale read did not overwrite the fresh cache")
+        #expect(hub.sent("GET", "/api/v1/extensions").count == 2)
     }
 
     /// A list with an extension still starting (the hub just restarted) is not kept: the next asker reads again.

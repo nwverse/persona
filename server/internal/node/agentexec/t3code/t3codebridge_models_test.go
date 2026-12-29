@@ -24,6 +24,7 @@ func t3codeTestBridge(t *testing.T, f *fakeT3Code) *t3codeBridge {
 		b.settings = st.settings
 	}
 	b.namesAtLaunch = m.toolTakes(context.Background(), "t3_thread_launch", "generateTitle")
+	b.workspaceAtLaunch = m.toolTakes(context.Background(), "t3_thread_launch", "workspaceStrategy")
 	projects, err := b.listProjects(context.Background())
 	if err != nil {
 		t.Fatal(err)

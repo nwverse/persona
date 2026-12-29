@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,13 +26,23 @@ type executionSettings struct {
 }
 
 func (c *Component) executionSettings(ctx context.Context) executionSettings {
-	var v executionSettings
-	if st := c.host.Store(); st != nil {
-		if _, err := MemoSetting(ctx, st, executionSettingsKey, &v); err != nil {
-			c.host.Logf("execution: read %s: %v", executionSettingsKey, err)
-		}
-	}
+	v, _ := c.executionSettingsKnown(ctx)
 	return v
+}
+
+// executionSettingsKnown is executionSettings with whether assistant.execution was read. A failed read is not an
+// empty declaration: callers that would act on missing custom runtimes must stop.
+func (c *Component) executionSettingsKnown(ctx context.Context) (executionSettings, bool) {
+	var v executionSettings
+	st := c.host.Store()
+	if st == nil {
+		return v, true
+	}
+	if _, err := MemoSetting(ctx, st, executionSettingsKey, &v); err != nil {
+		c.host.Logf("execution: read %s: %v", executionSettingsKey, err)
+		return v, false
+	}
+	return v, true
 }
 
 // managedProtocol is the protocol a managed launcher's agent, or its direct API, speaks to its Base URL: the API it
@@ -56,6 +67,53 @@ func managedProtocol(l proto.ManagedLauncher, caps map[string]proto.RuntimeCapab
 
 // snapshotRuntime is the runtime a launcher a computer listed runs: its agent, Claude Code when it names none.
 func snapshotRuntime(l proto.Launcher) string { return cmp.Or(namedAgent(l.Name, l.Agent), "claude") }
+
+// enforcedReadonlySourceAllowed reports whether source may back a local enforced-readonly runtime of family rt.
+// Built-in, shell/PATH, desktop app, external adapter, and runtime engine sources never qualify; managed
+// ("persona") launchers qualify only for Antigravity, whose companion projects EnforceReadonly onto them.
+func enforcedReadonlySourceAllowed(source, rt string) bool {
+	src := compat.Source(source)
+	if src == "" || src == "builtin" || src == "zshrc" || src == "path" ||
+		src == proto.ExternalLauncherSource || src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp ||
+		proto.RuntimeEngine(src) {
+		return false
+	}
+	if src == "persona" {
+		return rt == "agy"
+	}
+	return true
+}
+
+// enforcesReadonlyLauncher reports whether a launcher entry may claim local read-only enforcement.
+// External adapters, built-in CLI families (claude, codex, cursor), restricted sources, and explicitly
+// unsupported entries never qualify.
+func enforcesReadonlyLauncher(name, agent, source string, enforceReadonly, readonlyUnsupported bool) bool {
+	if !enforceReadonly || readonlyUnsupported || proto.IsExternalLauncher(name) ||
+		compat.Source(source) == proto.ExternalLauncherSource {
+		return false
+	}
+	rt := cmp.Or(namedAgent(name, agent), "claude")
+	if rt == "" || rt == "claude" || rt == "codex" || rt == "cursor" {
+		return false
+	}
+	// Only the agy companion's own base entry and its account profiles may back the agy family's enforced-runtime
+	// fact (or a Persona-managed agy launcher projecting the companion's claim); another same-family alias starts
+	// on its own runtime and cannot establish that the managed companion entry is sandboxed. The node names profiles
+	// "agy@<id>" (Source "agy-profile"); "agy-profile:<id>" is the protocol-side usage-source form.
+	if rt == "agy" && compat.Source(source) != "persona" {
+		baseCompanion := name == "agy" && compat.Source(source) == proto.HostAgy
+		profileLauncher := compat.Source(source) == proto.AgyProfileSource &&
+			(strings.HasPrefix(name, proto.AgyProfileSource+":") || strings.HasPrefix(name, "agy@"))
+		if !baseCompanion && !profileLauncher {
+			return false
+		}
+	}
+	return enforcedReadonlySourceAllowed(source, rt)
+}
+
+func launcherEnforcesReadonly(l proto.Launcher) bool {
+	return enforcesReadonlyLauncher(l.Name, l.Agent, l.Source, l.EnforceReadonly, l.ReadonlyUnsupported)
+}
 
 // snapshotChannel is the channel a launcher a computer listed stands for: its runtime's own sign-in when it is the
 // runtime itself (named as it, no Base URL of its own, or the built-in companion), else a shell launcher of its own.
@@ -411,14 +469,7 @@ func (s *Component) buildExecDecl(ctx context.Context, computers, recent bool, p
 				d.agyCatalogs[execModelScope{machine: dev.ID, launcher: launcher}] = rows
 			}
 			if runtime == "claude" && len(rows) > 0 {
-				a := execModelAliases{}
-				a.addRows(rows, d.noAliasContextMarker[launcher])
-				d.modelAliases[execModelScope{machine: dev.ID, launcher: launcher}] = a
-				for i, row := range rows {
-					if target, _ := d.modelAlias(dev.ID, launcher, row.ID); target != "" {
-						rows[i].ID = target
-					}
-				}
+				rows = d.applyClaudeModelRows(dev.ID, launcher, rows)
 			}
 			if len(localChannels[ch.Name].Models) == 0 {
 				localChannels[ch.Name] = hydrateChannelModels(ch, rows)
@@ -449,6 +500,30 @@ func (s *Component) buildExecDecl(ctx context.Context, computers, recent bool, p
 		}
 		var devSeen []proto.Launcher
 		hasListedClaude := false
+		// Runtimes that claim read-only enforcement on this machine. The node's claim is accepted only for a
+		// launcher that may back a local enforced runtime and, for discovered entries, one Persona has allowed.
+		enforcedRts := map[string]bool{}
+		for _, z := range seen {
+			if z.MachineID != dev.ID {
+				continue
+			}
+			for _, l := range z.Launchers {
+				if !launcherEnforcesReadonly(l) {
+					continue
+				}
+				if l.Source != "persona" && !s.IsDiscoveredAllowed(ctx, dev.ID, l) {
+					continue
+				}
+				rt := snapshotRuntime(l)
+				enforcedRts[rt] = true
+				d.enforcedReadonlyRuntimes[dev.ID] = execAdd(d.enforcedReadonlyRuntimes[dev.ID], rt)
+			}
+		}
+		for _, l := range stored {
+			if l.Local && s.RegisteredOn(l, dev.ID) && s.ScopeReason(l, dev.ID) == "" && enforcedRts[l.AgentType()] {
+				d.readonlyUnsupported[dev.ID] = execAdd(d.readonlyUnsupported[dev.ID], l.Name)
+			}
+		}
 		for _, z := range seen {
 			if z.MachineID != dev.ID {
 				continue
@@ -456,20 +531,20 @@ func (s *Component) buildExecDecl(ctx context.Context, computers, recent bool, p
 			mr.Known = len(z.Launchers) > 0 || z.Sync.SyncedAt != nil
 			devSeen = append(devSeen, z.Launchers...)
 			for _, l := range z.Launchers {
-				if l.ReadonlyUnsupported {
+				if isExternalAdapterLauncher(l) {
+					continue // an external adapter is not a runtime
+				}
+				if l.Source != "persona" && !s.IsDiscoveredAllowed(ctx, dev.ID, l) {
+					continue
+				}
+				if l.ReadonlyUnsupported || (enforcedRts[snapshotRuntime(l)] && !launcherEnforcesReadonly(l)) {
 					d.readonlyUnsupported[dev.ID] = execAdd(d.readonlyUnsupported[dev.ID], l.Name)
-				}
-				if l.Agent == "agy" && l.EnforceReadonly {
-					d.enforcedReadonlyRuntimes[dev.ID] = execAdd(d.enforcedReadonlyRuntimes[dev.ID], "agy")
-				}
-				if l.Source == "persona" || proto.IsExternalLauncher(l.Name) {
-					continue // a managed one is listed above; an external adapter is not a runtime
 				}
 				if local, ok := storedByName[l.Name]; ok && local.Local && s.RegisteredOn(local, dev.ID) {
 					continue // the registered one is what that name runs there, listed above when it can run
 				}
-				if !s.IsDiscoveredAllowed(ctx, dev.ID, l) {
-					continue
+				if l.Source == "persona" {
+					continue // a managed one is listed above
 				}
 				if l.Name == "claude" {
 					hasListedClaude = true

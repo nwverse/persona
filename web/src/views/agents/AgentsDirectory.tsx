@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement, type ReactNode } from "react";
 import { t } from "../../i18n";
+import { omitListedBotHomes } from "../../lib/agent-bot";
 import { isSelectableAgentSession } from "../../lib/agent-selection-key";
 import { awaitsReply, justFinished } from "../../lib/agent-groups";
 import { useScopedInteractions, useScopedMachines } from "../../lib/current-assistant";
@@ -22,6 +23,7 @@ import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { AgentRowMenu } from "../AgentMenus";
 import { AgentSelectionScope } from "./AgentSelectionScope";
 import { AgentsDirectoryRow, type RowMenuTarget } from "./AgentsDirectoryRow";
+import { useSidebarBotHomes } from "./bot-homes";
 import { DeleteSessionDialog, RenameDialog } from "../chat/SessionDialogs";
 import { lazyDialog } from "../LazyOverlay";
 import { NoComputers, useAddComputer } from "../machines/AddComputerEntry";
@@ -38,7 +40,6 @@ import {
 } from "./agents-directory-placements";
 
 const LinkTodoDialog = memo(lazyDialog(() => import("../LinkTodoDialog").then((m) => m.LinkTodoDialog)));
-const MoveToDirectionDialog = memo(lazyDialog(() => import("../MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog)));
 const NewTerminalDialog = memo(lazyDialog(() => import("../terminal/NewTerminalDialog").then((m) => m.NewTerminalDialog)));
 
 type FilterKind = "all" | "needs" | "working" | "unread";
@@ -107,10 +108,10 @@ export function AgentsDirectory({
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [deleting, setDeleting] = useState<Session | null>(null);
   const [linkTarget, setLinkTarget] = useState<Session | null>(null);
-  const [moveTarget, setMoveTarget] = useState<Session | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  const sessions = useMemo(() => {
+  const botHomeKeys = useSidebarBotHomes(false);
+  const rawSessions = useMemo(() => {
     const merged = new Map<string, Session>();
     for (const s of pagedSnap.rows) {
       if ((!s.assistant || s.listed_in_agents) && !s.hidden_in_agents) merged.set(sessionKey(s), s);
@@ -135,6 +136,7 @@ export function AgentsDirectory({
     });
     return list;
   }, [pagedSnap.rows, fullSessions, storeSessions, interactions]);
+  const sessions = useMemo(() => omitListedBotHomes(rawSessions, botHomeKeys), [rawSessions, botHomeKeys]);
 
   const counts = useMemo(() => {
     let needs = 0;
@@ -161,7 +163,10 @@ export function AgentsDirectory({
     });
   }, [sessions, effectiveFilter, interactions]);
 
-  const totalCount = paged && pagedSnap.loaded && pagedSnap.total > sessions.length ? pagedSnap.total : sessions.length;
+  const omittedCount = rawSessions.length - sessions.length;
+  const totalCount = paged && pagedSnap.loaded && pagedSnap.total > rawSessions.length
+    ? Math.max(sessions.length, pagedSnap.total - omittedCount)
+    : sessions.length;
   const noComputers = sessions.length === 0 && loaded && machines.length === 0 && !hasLaunches;
 
   const openSession = useCallback((s: Session) => {
@@ -391,7 +396,6 @@ export function AgentsDirectory({
           onRename={setRenaming}
           onDelete={setDeleting}
           onLinkTodo={setLinkTarget}
-          onMoveToDirection={setMoveTarget}
           onSelectRow={selection.enter}
         />
       )}
@@ -405,7 +409,6 @@ export function AgentsDirectory({
         />
       )}
       <LinkTodoDialog open={Boolean(linkTarget)} session={linkTarget ?? undefined} onClose={() => setLinkTarget(null)} />
-      <MoveToDirectionDialog open={Boolean(moveTarget)} session={moveTarget} onClose={() => setMoveTarget(null)} />
       <NewTerminalDialog open={newTerminalOpen} onClose={() => setNewTerminalOpen(false)} />
       {adding.dialog}
       </>)}

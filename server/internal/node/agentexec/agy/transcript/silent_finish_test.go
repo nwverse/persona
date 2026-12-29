@@ -251,3 +251,121 @@ func TestSilentFinishInvalidReceiptLocksEvenAfterLaterValidReceipt(t *testing.T)
 		t.Fatalf("an earlier noop/downgraded receipt must keep the tail error visible, got %q", turn.TurnError())
 	}
 }
+
+func TestSilentFinishUnresolvedSiblingToolKeepsTailError(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "planner generation error while sibling tool is unresolved",
+			raw: strings.Join([]string{
+				`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-21T11:20:03Z","content":"supervision ping"}`,
+				`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-21T11:20:04Z","tool_calls":[{"name":"mcp_persona_supervision_finish","args":{"summary":"All clear.","visibility":"silent"}},{"name":"mcp_persona_agent_send","args":{"text":"continue"}}]}`,
+				`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"2026-12-21T11:20:08Z","content":"{\"level\":\"triage\",\"summary\":\"All clear.\",\"visibility\":\"silent\"}"}`,
+				`{"step_index":3,"type":"PLANNER_RESPONSE","status":"ERROR","error":"response encountered a generation error","created_at":"2026-12-21T11:20:09Z"}`,
+				`{"step_index":4,"type":"PLANNER_RESPONSE","status":"ERROR","error":"response encountered a generation error","created_at":"2026-12-21T11:20:10Z"}`,
+			}, "\n") + "\n",
+		},
+		{
+			name: "error message generation error while sibling tool is unresolved",
+			raw: strings.Join([]string{
+				`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-21T11:20:03Z","content":"supervision ping"}`,
+				`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-21T11:20:04Z","tool_calls":[{"name":"mcp_persona_supervision_finish","args":{"summary":"All clear.","visibility":"silent"}},{"name":"mcp_persona_agent_send","args":{"text":"continue"}}]}`,
+				`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"2026-12-21T11:20:08Z","content":"{\"level\":\"triage\",\"summary\":\"All clear.\",\"visibility\":\"silent\"}"}`,
+				`{"step_index":3,"type":"ERROR_MESSAGE","status":"DONE","error":"response encountered a generation error","created_at":"2026-12-21T11:20:09Z"}`,
+			}, "\n") + "\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			steps, _ := agytranscript.ParseSteps([]byte(tc.raw), "conv-unresolved-sibling")
+			turn := agytranscript.SummarizeTurn(steps)
+			if !strings.Contains(turn.TurnError(), "generation error") {
+				t.Fatalf("unresolved sibling tool must keep generation error visible, got %q", turn.TurnError())
+			}
+			history := agytranscript.MapHistory(steps, time.Date(2026, 12, 21, 11, 21, 0, 0, time.UTC), nil)
+			found := false
+			for _, it := range history.Items() {
+				if strings.Contains(it.Text, "API Error:") && strings.Contains(it.Text, "generation error") {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("expected API Error item to remain visible for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestSilentFinishResolvedSiblingToolStillSuppressesTailNoise(t *testing.T) {
+	raw := strings.Join([]string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-21T11:20:03Z","content":"supervision ping"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-21T11:20:04Z","tool_calls":[{"name":"mcp_persona_supervision_finish","args":{"summary":"All clear.","visibility":"silent"}},{"name":"mcp_persona_agent_send","args":{"text":"continue"}}]}`,
+		`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"2026-12-21T11:20:08Z","content":"{\"level\":\"triage\",\"summary\":\"All clear.\",\"visibility\":\"silent\"}"}`,
+		`{"step_index":3,"type":"GENERIC","status":"DONE","created_at":"2026-12-21T11:20:09Z","content":"{\"ok\":true}"}`,
+		`{"step_index":4,"type":"PLANNER_RESPONSE","status":"ERROR","error":"response encountered a generation error","created_at":"2026-12-21T11:20:10Z"}`,
+	}, "\n") + "\n"
+
+	steps, _ := agytranscript.ParseSteps([]byte(raw), "conv-resolved-sibling")
+	turn := agytranscript.SummarizeTurn(steps)
+	if turn.TurnError() != "" {
+		t.Fatalf("cleanly resolved sibling batch should still suppress trailing generation error, got %q", turn.TurnError())
+	}
+	history := agytranscript.MapHistory(steps, time.Date(2026, 12, 21, 11, 21, 0, 0, time.UTC), nil)
+	for _, it := range history.Items() {
+		if strings.Contains(it.Text, "API Error") || strings.Contains(it.Text, "generation error") {
+			t.Fatalf("unexpected trailing error item after cleanly resolved sibling batch: %+v", it)
+		}
+	}
+}
+
+func TestSilentFinishRecognizesDefaultAPIAndCallMCPTool(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		toolCall string
+	}{
+		{
+			name:     "default_api prefixed mcp_persona_supervision_finish",
+			toolCall: `{"name":"default_api:mcp_persona_supervision_finish","args":{"summary":"All clear.","visibility":"silent"}}`,
+		},
+		{
+			name:     "default_api call_mcp_tool persona supervision_finish",
+			toolCall: `{"name":"default_api:call_mcp_tool","args":{"ServerName":"persona","ToolName":"supervision_finish","Arguments":{"summary":"All clear.","visibility":"silent"}}}`,
+		},
+		{
+			name:     "default_api call_mcp_tool hashed persona folded persona_tool_call",
+			toolCall: `{"name":"default_api:call_mcp_tool","args":{"ServerName":"persona_19d68ad7","ToolName":"persona_tool_call","Arguments":{"name":"supervision_finish","arguments":{"summary":"All clear.","visibility":"silent"}}}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := strings.Join([]string{
+				`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-21T11:20:03Z","content":"supervision ping"}`,
+				`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-21T11:20:04Z","tool_calls":[` + tc.toolCall + `]}`,
+				`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"2026-12-21T11:20:08Z","content":"{\"level\":\"triage\",\"summary\":\"All clear.\",\"visibility\":\"silent\"}"}`,
+				`{"step_index":3,"type":"PLANNER_RESPONSE","status":"ERROR","error":"response encountered a generation error","created_at":"2026-12-21T11:20:09Z"}`,
+			}, "\n") + "\n"
+
+			steps, _ := agytranscript.ParseSteps([]byte(raw), "conv-default-api-silent")
+			turn := agytranscript.SummarizeTurn(steps)
+			if turn.TurnError() != "" || turn.TurnErrorKind() != "" {
+				t.Fatalf("expected silent finish tail noise suppressed, got turn_error=%q kind=%q", turn.TurnError(), turn.TurnErrorKind())
+			}
+			history := agytranscript.MapHistory(steps, time.Date(2026, 12, 21, 11, 21, 0, 0, time.UTC), nil)
+			var sawCanonical bool
+			for _, it := range history.Items() {
+				if it.ToolName == "mcp__persona__supervision_finish" {
+					sawCanonical = true
+				}
+				if strings.Contains(it.Text, "API Error") || strings.Contains(it.Text, "generation error") {
+					t.Fatalf("unexpected trailing error item projected after silent finish: %+v", it)
+				}
+			}
+			if !sawCanonical {
+				t.Fatalf("expected canonical mcp__persona__supervision_finish item in history: %+v", history.Items())
+			}
+		})
+	}
+}

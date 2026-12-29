@@ -102,8 +102,8 @@ internal fun InteractionPanel(
     /** Drawn under a card that is not folded: the rule a question a supervisor passed up suggests (#4929); null: nothing. */
     suggestion: (@Composable (Interaction) -> Unit)? = null,
     commandInputErrors: Map<String, String> = emptyMap(),
-    /** Interrupts the chat turn from a read-only card when the chat offers Stop (#41220); null hides Stop. */
-    onStop: ((Interaction) -> Unit)? = null,
+    /** Resolves Stop per read-only card against its own session (#41220, #41762); returning null hides Stop on that card. */
+    stopFor: ((Interaction) -> (() -> Unit)?)? = null,
     stopping: Boolean = false,
 ) {
     // The card open on its full page, by its id: cards come and go around it (answered on another device, expired).
@@ -144,6 +144,8 @@ internal fun InteractionPanel(
                 linkVisible = linkVisible,
                 blockedReason = resolveRequestApprovalBlockedReason(request, blockFor(request)),
                 onResolve = { resolution -> onResolve(request, resolution) },
+                onStop = stopFor?.invoke(request),
+                stopping = stopping,
             )
         } else {
             key(request.id, request.dialog?.rev, complete) {
@@ -154,7 +156,7 @@ internal fun InteractionPanel(
                 RequestEditor(request, machine, busyId != null, request.id in uncertainIds, complete,
                     onTerminal = onTerminal, onExpand = { full = request.id }, linkVisible = linkVisible, blockedReason = blockFor(request),
                     terminalHelp = terminalHelp, refusal = commandInputErrors[request.id], onInterrupt = onInterrupt,
-                    onStop = onStop?.let { stop -> { stop(request) } }, stopping = stopping) { action, value, planRead ->
+                    onStop = stopFor?.invoke(request), stopping = stopping) { action, value, planRead ->
                     AnswerBuilder.build(request, action, value, AnswerContext(fullPlanRead = planRead)).resolution?.let {
                         onResolve(request, it)
                     }
@@ -281,7 +283,7 @@ internal fun Interaction.isLocalDiscard(blocked: String?): Boolean =
 private fun Interaction.cardTitle(): String = when {
     isCommandInputPermission -> stringResource(R.string.chat_command_input_waiting)
     dialog?.commandAsk != null -> stringResource(R.string.chat_command_ask_title, agentDisplayName ?: "Claude")
-    isTerminalOnly && kind == "question" && parseReadOnlyQuestions(questions).size > 1 ->
+    isTerminalOnly && kind == "question" && parseReadOnlyQuestions(this).size > 1 ->
         stringResource(R.string.chat_card_questions_title)
     kind == "permission" && !isSecretRun && !isSecretHandoff -> semanticPermissionTitle(this)
     kind == "question" && format == "markdown" -> headline.text().let { title -> remember(title) { plainQuestion(title) } }
@@ -355,8 +357,12 @@ internal fun InteractionForm(
     val context = AnswerContext(state = if (unavailable || (blocked && !stoppedWork)) "unknown" else "pending", sending = busy,
         fullPlanRead = planRead)
     val editable = !busy && !unavailable && (!blocked || stoppedWork)
+    val outboundPreviewState = rememberOutboundPreviewExpandState(interaction)
+    val previewBodyShown = interaction.kind == "permission" && !interaction.isSecretRun &&
+        command == null && !interaction.isSecretHandoff
     fun act(action: AnswerAction, value: AnswerDraft = draft) {
         if (supervisorHeld || terminalOnly || RequestExpiry.expired(interaction.expiresAt, Instant.now())) return
+        if (!phoneOutboundActionAllowed(interaction, action, outboundPreviewState, previewBodyShown)) return
         // A stopped card's page turn is navigation only, as on Web. AnswerBuilder may resolve Advance when every
         // question is answered, so only the last page's Submit may produce that Resolution (#6839).
         if (stoppedWork && action == AnswerAction.Advance) {
@@ -372,6 +378,7 @@ internal fun InteractionForm(
     }
     fun enabled(action: AnswerAction): Boolean {
         if (supervisorHeld || terminalOnly) return false
+        if (!phoneOutboundActionAllowed(interaction, action, outboundPreviewState, previewBodyShown)) return false
         if (stoppedWork && action == AnswerAction.Advance) {
             return editable && draft.page < interaction.questions.orEmpty().lastIndex
         }
@@ -420,7 +427,8 @@ internal fun InteractionForm(
             // A card with fields (#4641): its form, Deny and Fill In & Allow, no Always.
             else if (interaction.hasFieldsForm) PermissionFieldsActions(interaction.fields.orEmpty(), fieldValues, { fieldValues = it }, editable,
                 canDeny = enabled(AnswerAction.Deny),
-                canAllow = AnswerBuilder.build(interaction, AnswerAction.Allow, draft.copy(values = fieldValues), context).allowed,
+                canAllow = AnswerBuilder.build(interaction, AnswerAction.Allow, draft.copy(values = fieldValues), context).allowed &&
+                    phoneOutboundActionAllowed(interaction, AnswerAction.Allow, outboundPreviewState, previewBodyShown),
                 onDeny = { act(AnswerAction.Deny) }, onAllow = { act(AnswerAction.Allow, draft.copy(values = fieldValues)) },
                 modifier = Modifier.padding(top = Tokens.Space.s)) else {
                 PermissionDecisionFooter(interaction, draft, ::enabled) { act(it) }
@@ -558,6 +566,7 @@ internal fun InteractionForm(
                 }
                 PermissionVoiceLintBanner(interaction, draft, update, editable && !supervisorHeld)
                 PermissionRequestSummary(interaction)
+                OutboundPreviewBlock(interaction, expandState = outboundPreviewState)
                 PermissionApprovalSummaryLine(interaction)
                 if (!supervisorHeld) PermissionSenderPicker(interaction, draft, update, editable)
                 if (!supervisorHeld && !interaction.hasFieldsForm) PermissionEditableTextSection(interaction, draft, update, editable)
@@ -618,9 +627,10 @@ internal fun InteractionForm(
                     }, label = stringResource(R.string.chat_question_other), modifier = Modifier.fillMaxWidth(), enabled = editable && !stoppedWork)
                 } else JTextButton(stringResource(R.string.chat_question_other_open), { otherOpen = true }, enabled = editable && !stoppedWork)
             }
-            "elicitation" -> if (supervisorHeld || terminalOnly) SelectableOnItsOwn {
+            "elicitation" -> if (terminalOnly) SelectableOnItsOwn {
                 interaction.elicitation?.message?.takeIf(String::isNotBlank)?.let { CardLinkText(it) }
             }
+            else if (supervisorHeld) interaction.elicitation?.message?.takeIf(String::isNotBlank)?.let { CardLinkText(it) }
             else ElicitationFields(interaction, draft, update, editable)
             "screen" -> if (terminalOnly) {
                 CardToReadScreenBody(interaction, items, fallback, options, now)
@@ -689,28 +699,9 @@ internal fun InteractionForm(
     val scrollableOptionActions = interaction.kind == "screen" && !secret && commandPair == null && options.isNotEmpty()
     Column(if (full) Modifier.fillMaxHeight() else Modifier) {
         if (largeText || effectiveReadOnly) {
-            val fadeInk = PersonaTheme.palette.ink
-            val fadeBottom = terminalOnly && !readOnly && scroll.canScrollForward
             val bodyScrollMod = Modifier
                 .weight(1f, fill = full)
-                .then(
-                    if (fadeBottom) {
-                        Modifier
-                            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                            .drawWithContent {
-                                drawContent()
-                                val fadeStart = (size.height - Tokens.Space.xl.toPx()).coerceAtLeast(0f)
-                                drawRect(
-                                    Brush.verticalGradient(
-                                        listOf(fadeInk, Tokens.Android.RichText.transparent),
-                                        startY = fadeStart,
-                                        endY = size.height,
-                                    ),
-                                    blendMode = BlendMode.DstIn,
-                                )
-                            }
-                    } else Modifier,
-                )
+                .cardToReadScrollFade(terminalOnly && !readOnly && scroll.canScrollForward, PersonaTheme.palette.ink)
                 .verticalScroll(scroll)
                 .testTag("interaction-card-body")
             Column(bodyScrollMod) {

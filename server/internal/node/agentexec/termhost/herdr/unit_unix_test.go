@@ -8,11 +8,11 @@ import (
 )
 
 func TestHerdrServerUnitOfSession(t *testing.T) {
-	if got := UnitOf(""); got != Unit {
-		t.Fatalf("default unit = %q, want %q", got, Unit)
+	if got := unitOf(""); got != unit {
+		t.Fatalf("default unit = %q, want %q", got, unit)
 	}
 	for _, session := range []string{"custom-data-directory", "custom/path with.dots"} {
-		if got := UnitOf(session); got == Unit || strings.ContainsAny(got, "./ ") {
+		if got := unitOf(session); got == unit || strings.ContainsAny(got, "./ ") {
 			t.Fatalf("unit %q for session %q", got, session)
 		}
 	}

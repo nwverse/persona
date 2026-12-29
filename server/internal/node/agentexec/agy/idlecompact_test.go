@@ -1171,6 +1171,71 @@ func TestIdleCompactorWarmRequiresRecentSafeIdle(t *testing.T) {
 	}
 }
 
+// TestIdleCompactorAssistantWarmWindowBackstopAlignment pins the timing order behind cold-restart compaction risk:
+// the turn-end warm window (WarmCompactMaxAge) closes far before the assistant idle backstop
+// (DefaultAssistantIdleAutoCompactMinutes), so a missed warm window waits for the backstop. The runtime's observed
+// idle-process reclaim (~25 minutes) is external to this repository; without reclaim/compaction hit-rate evidence we
+// do not move the defaults. The age-independent pre-input hard-limit gate still compacts before the next message.
+func TestIdleCompactorAssistantWarmWindowBackstopAlignment(t *testing.T) {
+	base := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	var c IdleCompactor
+	c.SetClock(func() time.Time { return base })
+	host := newFakeCompactHost()
+	rt := newFakeIdleHost("agy")
+	id := "agy-assistant-align"
+	host.managed[id] = true
+	host.assistants[id] = true
+	host.owners[id] = rt
+	// Guard the turn during observation so ObserveSessions does not start the turn-end compaction
+	// goroutine and latch an attempt that could race the synthetic-clock assertions below.
+	host.activeIx[id] = true
+	policy := assistantwire.DefaultAgyIdleCompaction()
+	policy.MainCompactWindow = 400_000
+	host.policy = policy
+
+	row := proto.Session{SessionID: id, Status: proto.StatusDone, Rev: 2, ContextTokens: 400_000, UpdatedAt: base}
+	rt.setRow(row)
+	working := row
+	working.Status = proto.StatusWorking
+	working.Rev = 1
+	c.ObserveSessions(host, rt, []proto.Session{working})
+	c.ObserveSessions(host, rt, []proto.Session{row})
+	delete(host.activeIx, id)
+
+	limits := c.Limits(host, host.Policy(), id, false)
+	if !limits.assistant || limits.thresholds.IdleMinutes != assistantwire.DefaultAssistantIdleAutoCompactMinutes {
+		t.Fatalf("limits=%+v, want assistant default %d minutes", limits, assistantwire.DefaultAssistantIdleAutoCompactMinutes)
+	}
+	matchAt := func(d time.Duration) IdleMatch {
+		return c.Ready(host, rt, row, limits, base.Add(d), true)
+	}
+	if m := matchAt(0); !m.Warm() || m.Threshold() != 400_000 {
+		t.Fatalf("turn-end match warm=%v threshold=%d, want warm 400000", m.Warm(), m.Threshold())
+	}
+	if m := matchAt(WarmCompactMaxAge - time.Second); !m.Warm() {
+		t.Fatalf("warm match at %s: warm=%v, want true", WarmCompactMaxAge-time.Second, m.Warm())
+	}
+	if m := matchAt(WarmCompactMaxAge + time.Second); m.Threshold() != 0 {
+		t.Fatalf("at %s threshold=%d, want 0 until the idle backstop", WarmCompactMaxAge+time.Second, m.Threshold())
+	}
+	backstop := time.Duration(assistantwire.DefaultAssistantIdleAutoCompactMinutes) * time.Minute
+	if m := matchAt(backstop - time.Second); m.Threshold() != 0 {
+		t.Fatalf("one second before backstop threshold=%d, want 0", m.Threshold())
+	}
+	if m := matchAt(backstop); m.Warm() || m.Threshold() != limits.thresholds.ContextTokens {
+		t.Fatalf("backstop match warm=%v threshold=%d, want backstop %d", m.Warm(), m.Threshold(), limits.thresholds.ContextTokens)
+	}
+	if !preInputDue(900_000, 1_000_000) || preInputDue(400_000, 1_000_000) {
+		t.Fatal("pre-input hard-limit gate did not behave at the documented share")
+	}
+	if WarmCompactMaxAge >= time.Duration(assistantwire.DefaultAgyIdleAutoCompactMinutes)*time.Minute {
+		t.Fatalf("warm window %s is not before the task backstop", WarmCompactMaxAge)
+	}
+	if WarmCompactMaxAge >= backstop {
+		t.Fatalf("warm window %s is not before the assistant backstop %s", WarmCompactMaxAge, backstop)
+	}
+}
+
 // Migrated from server/internal/node/agy_idle_compact_test.go (TestAgyWarmCompactionSharesBackoffWithIdleBackstop).
 func TestIdleCompactorWarmSharesBackoffWithIdleBackstop(t *testing.T) {
 	base := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
@@ -1686,5 +1751,62 @@ func TestIdleCompactorWarmBeforeInputGuardsAndBoundaries(t *testing.T) {
 			t.Fatalf("handed-off pre-input warm compaction did not release slot/latch: inFlight=%d snap=%+v", c.InFlight(), snap)
 		case <-tick.C:
 		}
+	}
+}
+
+func TestIdleCompactorExplicitCompactManagedProfile(t *testing.T) {
+	base := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	var c IdleCompactor
+	c.SetClock(func() time.Time { return base })
+	host := newFakeCompactHost()
+
+	managedRT := newFakeIdleHost("agy-work")
+	managedID := "agy-work-11111111-2222-4333-8444-555555555501"
+	managedRow := proto.Session{
+		SessionID: managedID, Status: proto.StatusIdle, Rev: 1, UpdatedAt: base,
+		ContextTokens: 90_000, ContextWindow: 100_000,
+		Capabilities: &proto.SessionCapabilities{Send: true, IdleCompactIfFull: true},
+	}
+	managedRT.setRow(managedRow)
+	managedRT.closeGen[managedID] = 4
+	host.managed[managedID] = true
+	host.owners[managedID] = managedRT
+	host.liveGen[managedID] = 2
+
+	remoteRT := newFakeIdleHost("agy-remote")
+	remoteRT.localCompaction = false
+	remoteID := "agy-remote-11111111-2222-4333-8444-555555555502"
+	remoteRow := proto.Session{
+		SessionID: remoteID, Status: proto.StatusIdle, Rev: 1, UpdatedAt: base,
+		ContextTokens: 90_000, ContextWindow: 100_000,
+		Capabilities: &proto.SessionCapabilities{Send: true, IdleCompactIfFull: true},
+	}
+	remoteRT.setRow(remoteRow)
+	remoteRT.closeGen[remoteID] = 4
+	host.managed[remoteID] = true
+	host.owners[remoteID] = remoteRT
+	host.liveGen[remoteID] = 2
+
+	if !c.EligibleExplicitCompact(host, managedRT, managedRow) {
+		t.Fatal("EligibleExplicitCompact returned false for local managed profile agy-work")
+	}
+	if c.EligibleExplicitCompact(host, remoteRT, remoteRow) {
+		t.Fatal("EligibleExplicitCompact unexpectedly returned true for non-local runtime")
+	}
+
+	host.startFn = func(_ context.Context, h IdleHost, id string, _, silent, onlyRunning bool) (IdleCompaction, error) {
+		if h.ID() != "agy-work" || id != managedID || !silent || !onlyRunning {
+			t.Fatalf("unexpected start args: rt=%q id=%q silent=%v onlyRunning=%v", h.ID(), id, silent, onlyRunning)
+		}
+		comp := newFakeIdleCompaction(true, "gen-managed")
+		comp.finish(nil)
+		return comp, nil
+	}
+	gen, err := c.CompactIdleTask(context.Background(), host, managedRT, managedID, 2, 4)
+	if err != nil || gen != "gen-managed" {
+		t.Fatalf("CompactIdleTask(managed) = (%q, %v), want (gen-managed, nil)", gen, err)
+	}
+	if _, err := c.CompactIdleTask(context.Background(), host, remoteRT, remoteID, 2, 4); err == nil {
+		t.Fatal("CompactIdleTask unexpectedly succeeded for non-local runtime")
 	}
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -55,6 +56,10 @@ type cleanupPorts struct {
 // archives it with the busy/interrupt retry loop. It is the faithful move of
 // the node closeFailedCodexStart body.
 func CloseFailed(ctx context.Context, start AbandonedStart, p CleanupPorts) error {
+	return closeFailed(ctx, start, p, nil)
+}
+
+func closeFailed(ctx context.Context, start AbandonedStart, p CleanupPorts, used func() bool) error {
 	if err := CloseStart(ctx, start, p.PaneGone, p.CleanupFailedMessage); err != nil {
 		p.Logf("codex failed start pane %s: close failed: %v", start.Created.Pane.String(), err)
 		return err
@@ -63,14 +68,25 @@ func CloseFailed(ctx context.Context, start AbandonedStart, p CleanupPorts) erro
 	if start.Session == "" {
 		return nil
 	}
+	if used != nil && used() {
+		return ErrUsed
+	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	p.DeleteAgent(start.Session, start.Created.Pane.String())
-	p.StopState(start.Session)
+	if used == nil {
+		p.StopState(start.Session)
+	}
 	interrupted := false
-	for {
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 && used != nil && used() {
+			return ErrUsed
+		}
 		err := p.NativeArchive(cleanup, start.Session)
 		if err == nil {
+			if used != nil {
+				p.StopState(start.Session)
+			}
 			p.Logf("codex failed start pane %s: native archive done for %s", start.Created.Pane.String(), start.Session)
 			p.Unclaim(start.Session)
 			p.Notify()
@@ -92,6 +108,44 @@ func CloseFailed(ctx context.Context, start AbandonedStart, p CleanupPorts) erro
 		case <-time.After(250 * time.Millisecond): // the closed process releases its rollout writer lock
 		}
 	}
+}
+
+// ErrUsed: the session that a failed start made is somebody's by now, or that cannot be told. It is left alone.
+var ErrUsed = errors.New("the session has been used since, or that could not be checked")
+
+// unusedArchiveWait is how long Codex is asked to archive the empty thread of a failed start, whose connection may be the
+// very thing that failed.
+const unusedArchiveWait = 3 * time.Second
+
+// CloseUnused is CloseFailed for a session whose first message never went in, for as long as nobody has used it: used is
+// asked before the pane is closed and before the thread is archived, and a turn that runs there is never stopped. Once
+// the pane is closed nothing runs, so an empty thread that Codex does not archive keeps nobody from starting again. forget is
+// called when the session is put away, so that the thread does not come back as a session while Codex still lists it.
+func CloseUnused(ctx context.Context, start AbandonedStart, p CleanupPorts, used func() bool, forget func()) error {
+	if used() {
+		return ErrUsed
+	}
+	var end time.Time
+	archive := p.NativeArchive
+	p.Interrupt = func(context.Context, string) error { return nil }
+	p.NativeArchive = func(ctx context.Context, id string) error {
+		if end.IsZero() {
+			end = time.Now().Add(unusedArchiveWait)
+		}
+		ctx, cancel := context.WithDeadline(ctx, end)
+		defer cancel()
+		err := archive(ctx, id)
+		if err != nil && !time.Now().Before(end) {
+			p.Logf("codex %s: the empty thread of a failed start stays in Codex's list: %v", id, err)
+			return nil
+		}
+		return err
+	}
+	if err := closeFailed(ctx, start, p, used); err != nil {
+		return err
+	}
+	forget()
+	return nil
 }
 
 // CloseStart stops one abandoned start independently of other starts in the
@@ -136,4 +190,18 @@ func CloseStart(ctx context.Context, start AbandonedStart, gone func(ctx context
 func PaneGone(layoutPanes, layoutAgents []host.Agent, paneID string) bool {
 	matches := func(a host.Agent) bool { return a.PaneID == paneID }
 	return !slices.ContainsFunc(layoutPanes, matches) && !slices.ContainsFunc(layoutAgents, matches)
+}
+
+// CleanupFailedMessage says that a failed start's pane could not be closed.
+func CleanupFailedMessage(lang i18n.Lang) func(pane, reason string) string {
+	return func(pane, reason string) string {
+		return i18n.T(lang, "node-codex-start.cleanup_failed", i18n.Args{"pane": pane, "reason": reason})
+	}
+}
+
+// CleanupTimeoutMessage says that a failed start's session could not be put away.
+func CleanupTimeoutMessage(lang i18n.Lang) func(reason string) string {
+	return func(reason string) string {
+		return i18n.T(lang, "node-codex-start.session_cleanup_failed", i18n.Args{"reason": reason})
+	}
 }

@@ -1088,14 +1088,16 @@ func TestProbeModelRecoveriesIgnoresStaleProbeAfterMarkerChanges(t *testing.T) {
 	})
 }
 
-func TestSupervisionLeavesTheOwnerModelOnResume(t *testing.T) {
+// After the manager convergence (#41500) a supervision delivery on an existing session carries the conversation's
+// own execution, so persisting it must leave the owner's launcher, model, effort, fingerprint and follows setting.
+func TestSupervisionWithOwnerExecutionLeavesTheOwnerModel(t *testing.T) {
 	const id = recoveryChoiceProvenanceID
 	n, _ := recoveryTestNode(t, id, true, false)
 	st, _ := n.state.get(id)
 	st.ModelEffort, st.ModelFingerprint, st.FollowsSetting = "high", "owner", true
 	n.state.put(id, st)
-	n.persistAssistantSendMetadata(id, "backup", st.Cwd, modelExecution{supervision: true, Model: "review", Effort: "low", Fingerprint: "temporary", IsMain: true, FollowsSetting: false}, false, true, true)
+	n.persistAssistantSendMetadata(id, st.Launcher, st.Cwd, modelExecution{supervision: true, Model: st.Model, Effort: "high", Fingerprint: "owner", IsMain: true, FollowsSetting: true}, false, true, true)
 	if got, _ := n.state.get(id); got.Launcher != st.Launcher || got.Model != st.Model || got.ModelEffort != st.ModelEffort || got.ModelFingerprint != st.ModelFingerprint || got.FollowsSetting != st.FollowsSetting {
-		t.Fatal("a supervision turn changed the owner's next model")
+		t.Fatal("a converged supervision turn changed the owner's next model")
 	}
 }

@@ -2,8 +2,6 @@ package assistant
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"maps"
 	"slices"
 	"strings"
@@ -13,11 +11,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/directionidle"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -56,6 +54,7 @@ type leaderReportBook struct {
 	loaded bool
 	told   leaderReportsTold
 	run    sync.Mutex // one sync at a time
+	gate   directionidle.ReportGate
 	// plansDue: a leader's plan was just made; the next sync reads the waiting plans even when it is not the loop's.
 	plansDue atomic.Bool
 }
@@ -122,7 +121,7 @@ func (s *Service) leaderReportsLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			s.leaderReportsSync(ctx, time.Now(), true)
-			s.directionTreeSoon() // a task of the tree may be stuck now with nothing else changing (direction_tree.go)
+			s.refreshDirectionTree(false) // a task of the tree may be stuck now with nothing else changing (direction_tree.go)
 		}
 	}
 }
@@ -139,37 +138,45 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 	// #33595 B: direction-level idle sweep, serialized by b.run so its own settings-key book
 	// read-modify-write needs no mutex. Placed before the task/plan empty early return so a
 	// direction with no task or plan is still checked.
-	s.directionIdleSync(ctx, now)
+	directionidle.RunIf(stuckToo, func() { s.directionIdleSync(ctx, now) })
 	b.mu.Lock()
 	ok := s.leaderReportsLocked(ctx) // read (and started) before anything else, so Since is the first read's
+	since := b.told.Since
 	b.mu.Unlock()
 	if !ok {
 		return
 	}
 	cfg := s.settings(ctx)
 	seats, _ := s.supervisors(ctx).ActiveSupervisors(ctx)
-	var leads []string
-	spaces := map[string]string{}
+	leads, spaces := make([]string, 0, len(seats)), make(map[string]string, len(seats))
 	for _, v := range seats {
-		leads = append(leads, v.ID)
-		spaces[v.ID] = v.Space
+		leads, spaces[v.ID] = append(leads, v.ID), v.Space
 	}
 	if len(leads) == 0 {
 		return
 	}
+	plansDue := stuckToo || s.lreports.plansDue.Swap(false) // a plan waits rarely: the loop's, or right after task_plan made one
 	s.todos.mu.RLock()
+	todoGen := s.todos.gen.Load()
+	if !plansDue && b.gate.Unchanged(todoGen, leads) {
+		s.todos.mu.RUnlock()
+		return
+	}
 	var tasks []Todo
 	for _, t := range s.todos.todos {
 		if t.Supervision != nil && slices.Contains(leads, t.Supervision.Supervisor) {
-			tasks = append(tasks, copyTodoLocked(t))
+			if r := triageLatestReview(t.Supervision); stuckToo || r != nil && !r.At.Before(since) && now.Sub(r.At) < leaderReportsKeep {
+				tasks = append(tasks, copyTodoLocked(t))
+			}
 		}
 	}
 	s.todos.mu.RUnlock()
 	var plans []leaderPlan
-	if stuckToo || s.lreports.plansDue.Swap(false) { // a plan waits rarely: the loop's, or right after task_plan made one
+	if plansDue {
 		plans = s.leaderPlans(ctx, cfg.Main, leads, now)
 	}
 	if len(tasks) == 0 && len(plans) == 0 {
+		b.gate.Mark(todoGen, leads)
 		return
 	}
 	slices.SortFunc(tasks, func(a, b Todo) int { return a.CreatedAt.Compare(b.CreatedAt) })
@@ -180,23 +187,9 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		asks := s.todoAsks(ctx)
 		lists, reachedTasks := s.agentSessionLists(ctx, tasks)
 		reached = reachedTasks
-		look := func(machine, id string) (proto.Session, bool) {
-			for _, c := range lists[machine] {
-				if c.SessionID == id {
-					return c, true
-				}
-			}
-			return proto.Session{}, false
-		}
 		loc := s.location(ctx)
 		listed := make([]listedTodo, len(tasks))
-		sessions := map[[2]string]proto.Session{}
-		for machine, list := range lists {
-			for _, c := range list {
-				c.MachineID = machine
-				sessions[[2]string{machine, c.SessionID}] = c
-			}
-		}
+		sessions := fleetinventory.IndexReportSessions(lists)
 		wantCards := map[string]map[string]bool{}
 		for i, t := range tasks {
 			listed[i] = listedTodo{Todo: t}
@@ -241,18 +234,13 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		views := projection.Views(facts, now)
 		projByID = make(map[string]todoTriage, len(listed))
 		for i := range listed {
-			projByID[listed[i].ID] = todoTriageFromProjectionView(listed[i], views[i], look)
+			projByID[listed[i].ID] = todoTriageFromProjectionView(listed[i], views[i], sessions.Lookup)
 		}
-	}
-	names := s.leaderNames(ctx, leads) // before the book's lock: it reads the titles and the knowledge base
-	private := map[string]bool{}       // so is a direction's space, read from its conversation (#34853)
-	for _, lead := range leads {
-		private[lead] = s.noticePrivate(ctx, spaces[lead], lead)
 	}
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if !s.leaderReportsLocked(ctx) {
+		b.mu.Unlock()
 		return
 	}
 	told := &b.told
@@ -284,11 +272,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 			key := "stuck|" + t.ID + "|" + now.UTC().Format(time.RFC3339Nano)
 			text := leaderReportText(l, assistantwire.LeaderStuck, t, "", tr.Section)
 			out = append(out, leaderReport(key, lead, assistantwire.LeaderStuck, t, text, now))
-			if private[lead] { // a direction's name is its conversation's title (leaderNames hides a space seat's only)
-				names[lead], text = s.privateSpaceName(ctx), sigLeaderStuck
-			}
-			stuckSigs = append(stuckSigs, superviseSignal{To: cfg.Main, RaisedBy: lead, SpaceSlug: spaces[lead], Todo: t.ID, Kind: sigLeaderStuck, Key: key,
-				Detail: clip(names[lead]+" · "+oneLine(text), 200)})
+			stuckSigs = append(stuckSigs, superviseSignal{To: cfg.Main, RaisedBy: lead, SpaceSlug: spaces[lead], Todo: t.ID, Kind: sigLeaderStuck, Key: key, Detail: text})
 		}
 	}
 	for _, lp := range plans {
@@ -302,8 +286,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		for _, t := range p.Tasks {
 			titles = append(titles, clip(oneLine(t.Title), 60))
 		}
-		sum := sha256.Sum256([]byte(key))
-		out = append(out, assistantwire.LeaderReportEvent{ID: "lrep_" + hex.EncodeToString(sum[:8]), Leader: lp.lead,
+		out = append(out, assistantwire.LeaderReportEvent{ID: directionidle.ReportID(key), Leader: lp.lead,
 			Kind: assistantwire.LeaderDecision, Plan: p.ID, At: p.CreatedAt.UTC(), Text: clip(i18n.T(l, "assistant-reports.leader_plan_waiting",
 				i18n.Args{"tasks": strings.Join(titles, i18n.T(l, "assistant-tasks.list_sep"))}), assistantwire.LeaderReportTextMost)})
 	}
@@ -312,12 +295,22 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 	maps.DeleteFunc(told.Reviews, past)
 	maps.DeleteFunc(told.Stuck, past)
 	if len(out) == 0 {
+		b.mu.Unlock()
+		b.gate.Mark(todoGen, leads)
 		return
 	}
 	if err := s.saveLeaderReportsLocked(ctx); err != nil {
 		s.logf("save leader reports: %v (not told: they would be told again)", err)
 		b.loaded = false // read the book again next time, as it is in the store
+		b.mu.Unlock()
+		b.gate.Invalidate()
 		return
+	}
+	b.mu.Unlock()
+	b.gate.Mark(todoGen, leads)
+	var private directionidle.LazyLookup // so is a direction's space, read from its conversation (#34853)
+	isPrivate := func(lead string) bool {
+		return private.Get(lead, func() bool { return s.noticePrivate(ctx, spaces[lead], lead) })
 	}
 	for _, r := range out {
 		if !s.todoEventsOn() {
@@ -326,7 +319,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		if slug := spaces[r.Leader]; slug != "" {
 			r.Scope, r.SpaceSlug = "space", slug
 		}
-		if private[r.Leader] {
+		if isPrivate(r.Leader) {
 			r.Text, r.Link = r.Kind, ""
 		}
 		r.Level = s.leaderReportLevel(ctx, r.Kind)
@@ -336,6 +329,11 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		s.todoQueue(todoNotice{assistantwire.EventLeaderReport, r})
 	}
 	if len(stuckSigs) > 0 {
+		names := s.leaderNames(ctx, leads) // outside the book's lock: it reads the titles and the knowledge base
+		for i := range stuckSigs {
+			// a direction's name is its conversation's title (leaderNames hides a space seat's only)
+			stuckSigs[i].Detail = directionidle.MaskStuckDetail(names[stuckSigs[i].RaisedBy], oneLine(stuckSigs[i].Detail), isPrivate(stuckSigs[i].RaisedBy), func() string { return s.privateSpaceName(ctx) }, sigLeaderStuck, clip)
+		}
 		go func() { // not under the book's lock
 			for _, g := range stuckSigs {
 				s.signal(g)
@@ -375,25 +373,7 @@ func (s *Service) leaderPlans(ctx context.Context, main string, leads []string, 
 
 // openPlans are conversation's plans made since then that still wait for Start and have tasks, oldest first.
 func (s *Service) openPlans(ctx context.Context, conversation string, since time.Time) []*TaskPlan {
-	var all []*TaskPlan
-	if st := s.store(); st == nil {
-		s.tasks.mu.Lock()
-		for _, p := range s.tasks.plans {
-			if p.Conversation == conversation && p.State == planOpen {
-				cp := *p
-				cp.Tasks = slices.Clone(p.Tasks)
-				all = append(all, &cp)
-			}
-		}
-		s.tasks.mu.Unlock()
-	} else {
-		rows, err := db.OpenTaskPlansForConversation(ctx, st, conversation)
-		if err == nil {
-			for _, r := range rows {
-				all = append(all, planFromRow(r))
-			}
-		}
-	}
+	all, _ := plansFromRows(s.tasks.planBook.OpenFor(ctx, s.store(), conversation))
 	out := slices.DeleteFunc(all, func(p *TaskPlan) bool { return len(p.Tasks) == 0 || !p.CreatedAt.After(since) })
 	slices.SortFunc(out, func(a, b *TaskPlan) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	return out
@@ -475,8 +455,7 @@ func (s *Service) agentSessionLists(ctx context.Context, tasks []Todo) (map[stri
 
 // leaderReport is one report, named by its key.
 func leaderReport(key, lead, kind string, t Todo, text string, at time.Time) assistantwire.LeaderReportEvent {
-	sum := sha256.Sum256([]byte(key))
-	return assistantwire.LeaderReportEvent{ID: "lrep_" + hex.EncodeToString(sum[:8]), Leader: lead, Kind: kind, Todo: t.ID,
+	return assistantwire.LeaderReportEvent{ID: directionidle.ReportID(key), Leader: lead, Kind: kind, Todo: t.ID,
 		Text: clip(text, assistantwire.LeaderReportTextMost), Link: t.PRURL, At: at.UTC()}
 }
 
@@ -505,7 +484,7 @@ func (s *Service) directionIdleSync(ctx context.Context, now time.Time) {
 	cfg := s.settings(ctx)
 	_, quiet := autopullInQuietHours(cfg, now)
 	h := &directionIdleHost{Base: s, s: s} // names are resolved by the first raise (Seat), not by every sweep (#39826)
-	directionidle.Run(ctx, now, directionidle.NewConfig(cfg.DirectionIdleHours, quiet, cfg.Main, cfg.BackgroundSupervisor), h)
+	directionidle.Run(ctx, now, directionidle.NewConfig(cfg.DirectionIdle.IdleHours(), quiet, cfg.Main, cfg.BackgroundSupervisor), h)
 }
 
 type directionIdleHost struct {
@@ -521,12 +500,12 @@ func (h *directionIdleHost) Leads(ctx context.Context) ([]string, bool) {
 // Closed merges the archived-conversation and ended-direction checks. An unreadable archive set
 // or direction record returns ok=false, so that lead is skipped fail closed.
 func (h *directionIdleHost) Closed(ctx context.Context, lead string) (bool, bool) {
-	archived, err := h.s.archiveSnapshot(ctx)
+	archived, err := h.s.archive().Snapshot(ctx)
 	if err != nil {
 		h.Logf("direction idle: archive snapshot: %v", err)
 		return false, false
 	}
-	if archived[lead] != nil {
+	if archived.Has(lead) {
 		return true, true
 	}
 	d, _, loaded := h.s.directionSnapshot(ctx, lead)

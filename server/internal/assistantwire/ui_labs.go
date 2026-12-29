@@ -42,13 +42,15 @@ type UILabs struct {
 	// derived work popover. Unset and explicit true keep the historical click-to-popover behavior; explicit false
 	// navigates only and leaves the count entry as the popover's keyboard-accessible opener.
 	SidebarDerivedClickPopover LabChoice `json:"sidebar_derived_click_popover"`
+	// MainTrayExcludeDirections hides tasks owned by resident directions from the main conversation's non-Needs-you
+	// task trays (display-only; escalated Needs-you owner decisions and each direction's own tray stay intact).
+	MainTrayExcludeDirections LabChoice `json:"main_tray_exclude_directions"`
 }
 
 // LabExpectations contains the optional compare-and-swap values for a partial assistant settings update.
 type LabExpectations struct {
 	ExpectedUILabs                 map[string]*bool `json:"expected_ui_labs"`
 	ExpectedWorkGuide              *bool            `json:"expected_work_guide"`
-	ExpectedTasksKernel            *bool            `json:"expected_tasks_kernel"` // Deprecated: Legacy write check (assistant.tasks-kernel).
 	ExpectedAgentsHighlights       *bool            `json:"expected_agents_highlights"`
 	ExpectedTimelineHighlights     *bool            `json:"expected_timeline_highlights"`
 	ExpectedReadableWorkRows       *bool            `json:"expected_readable_work_rows"`

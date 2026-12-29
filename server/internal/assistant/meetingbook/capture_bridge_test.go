@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/meetingsessionwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
+	"github.com/nwverse/persona/server/internal/testhome"
 )
 
 const captureTestID = "rec-c4a1"
@@ -64,7 +65,7 @@ type captureFake struct {
 
 func newCaptureFake(t *testing.T, token string) *captureFake {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "capture.sock")
+	path := filepath.Join(testhome.ShortTempDir(t), "capture.sock")
 	ln, err := net.Listen("unix", path)
 	if err != nil {
 		t.Fatal(err)

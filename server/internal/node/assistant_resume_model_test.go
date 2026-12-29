@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
 
 // A conversation whose model configuration names no model resumes on its launcher's default: Claude Code would keep
@@ -36,15 +38,14 @@ func TestAssistantResumeModel(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			fakeClaudeHome(t, "read line\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
-			for _, k := range append([]string{"CLAUDE_CONFIG_DIR"}, claudeModelVars...) {
+			for _, k := range append([]string{"CLAUDE_CONFIG_DIR"}, nodeassistant.ClaudeModelVars()...) {
 				t.Setenv(k, "")
 			}
 			managed, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs
 			claudeManagedSettings, claudeManagedSettingsDirs = nil, nil
 			t.Cleanup(func() { claudeManagedSettings, claudeManagedSettingsDirs = managed, managedDirs })
-			if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), ".zshrc"), []byte(tt.rc+"\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			writeFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"), tt.rc+"\n")
+			settleFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"))
 			n := codexTestNode(t)
 			n.home = os.Getenv("HOME")
 			n.dir = t.TempDir()
@@ -85,15 +86,14 @@ func TestResumeModelOfPrecedenceAndUnset(t *testing.T) {
 	setup := func(t *testing.T, rc string) (*Node, string, string) {
 		t.Helper()
 		fakeClaudeHome(t, "exit 0\n")
-		for _, k := range append([]string{"CLAUDE_CONFIG_DIR"}, claudeModelVars...) {
+		for _, k := range append([]string{"CLAUDE_CONFIG_DIR"}, nodeassistant.ClaudeModelVars()...) {
 			t.Setenv(k, "")
 		}
 		managed, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs
 		claudeManagedSettings, claudeManagedSettingsDirs = nil, nil
 		t.Cleanup(func() { claudeManagedSettings, claudeManagedSettingsDirs = managed, managedDirs })
-		if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), ".zshrc"), []byte(rc+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		writeFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"), rc+"\n")
+		settleFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"))
 		n := codexTestNode(t)
 		n.home = os.Getenv("HOME")
 		n.dir = t.TempDir()

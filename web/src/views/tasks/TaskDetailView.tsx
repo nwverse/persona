@@ -12,6 +12,7 @@ import { formatDate, t } from "../../i18n";
 import { ApiError, credentialOwner, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
 import { answerTaken, blockedChoice, recordedRefusal } from "../../lib/answer-taken";
 import { ago, safeWebURL } from "../../lib/format";
+import { plannedTaskForTodo, useFeed } from "../../lib/feed";
 import { openFromPage } from "../../lib/handoff";
 import { lazyPage } from "../../lib/lazy-page";
 import { TaskDetailSections, type DetailTab } from "./TaskDetailSections";
@@ -37,7 +38,8 @@ import { ONE_PANE, useMedia } from "../../lib/viewport";
 import { onTodoReadsChanged } from "../../lib/todo-read-changes";
 import { useTodoLookup } from "../../lib/todo-owner-needs";
 import { reviewState } from "../../lib/supervision";
-import { askOptions, askTake, laterRound, openAsk, type AskResponse, type Todo, type TodoAgent, type TodoAsk, type TodoImage } from "../../lib/todos";
+import { askOptions, laterRound, openAsk, type AskResponse, type Todo, type TodoAgent, type TodoAsk, type TodoImage } from "../../lib/todos";
+import { askTake } from "../../lib/todos-ask";
 import {
   deliveryGateSettingsHref,
   findPRAuthReadFailure,
@@ -46,6 +48,8 @@ import {
 import { stateName } from "../../lib/state-labels";
 import type { AgentState } from "../../lib/types";
 import { HandoverDialog } from "../../features/tasks/lazy-task-dialog";
+import { ownerDeliveryApproval } from "../../lib/todo-triage";
+import { taskDecisionCue } from "./task-decision-cue";
 import { coreTaskGlance } from "../../features/tasks/glance";
 import { useReachableTask } from "../../features/tasks/todo-reads";
 import { agentName } from "../../lib/agent-kind";
@@ -70,6 +74,7 @@ import type { MenuItem } from "../../ui/menu-model";
 import { RepositoryMark } from "../../ui/RepositoryMark";
 import { TodoStageBar } from "../TodoStageBar";
 import "./task-detail.css";
+import { cancelFollowUp } from "../../lib/owner-cancel";
 import { AgentCommunicationScopes } from "../settings/AgentCommunicationScopes";
 import {
   acceptTask,
@@ -891,6 +896,7 @@ export function TaskDetailView({
     if (offersHandOver) void HandoverDialog.preload();
   }, [offersHandOver]);
   const machines = useStore((s) => s.machines);
+  const plans = useFeed((s) => s.plans);
   const machineName = (id: string) => machines.find((m) => m.id === id)?.name ?? id;
   const now = useNow(60_000);
   // its supervisor waits for another task's result: that task by its name, a link once it was read (it may be gone)
@@ -1089,6 +1095,14 @@ export function TaskDetailView({
     if (!task || !canWrite) return;
     const nextDone = !isTerminalTaskPhase(task.phase);
     void runAction("done", async () => {
+      if (nextDone && task.close_guard?.code === "investigation_handoff_open") {
+        if (await cancelFollowUp(task, "POST", targetManager)) {
+          toast(t("task-story.event_cancelled"), "ok");
+          onMutated?.();
+          reload();
+        }
+        return;
+      }
       const reply = await editTask(task.id, { done: nextDone }, targetManager);
       applyTaskWrittenToCache(reply.task);
       // closed while its Agent still runs something (#25811): say what, with View and Undo
@@ -1130,7 +1144,9 @@ export function TaskDetailView({
   const confirmDelete = () => {
     if (!task || !canWrite) return;
     void runAction("delete", async () => {
-      await deleteTask(task.id, targetManager);
+      if (task.close_guard?.code === "investigation_handoff_open") {
+        if (!await cancelFollowUp(task, "DELETE", targetManager)) return;
+      } else await deleteTask(task.id, targetManager);
       removeTaskFromCache(targetManager, task.id);
       setDeleteDialogOpen(false);
       toast(t("tasks-core.deleted"), "ok");
@@ -1988,7 +2004,10 @@ export function TaskDetailView({
 
   const terminal = isTerminalTaskPhase(task.phase);
   const parsedPhase = parseCoreTaskPhase(task.phase);
-  const tone = taskPhaseTone(task.phase);
+  const decision = taskDecisionCue(task);
+  // The question's source check does not resolve a separate delivery hold.
+  const cue = taskTodo && ownerDeliveryApproval(taskTodo) ? undefined : decision;
+  const tone = cue?.muted ? "muted" : taskPhaseTone(task.phase);
   const prAuthFailure = findPRAuthReadFailure(task, assistantDeliveryGate);
   const settingsManager = isMultiAssistant ? targetManager : undefined;
   const automationSettingsUrl = deliveryGateSettingsHref(settingsManager);
@@ -2025,7 +2044,11 @@ export function TaskDetailView({
     </span>
   ) : null;
   const lead = primaryActiveAgent && agentLookup(primaryActiveAgent.machine_id, primaryActiveAgent.session_id);
-  const glance = coreTaskGlance(task, criteria, { now, machines, session: agentLookup, lead });
+  const planned = plannedTaskForTodo(plans, task.id, task.plan_id);
+  const glance = coreTaskGlance(task, criteria, { now, machines, session: agentLookup, lead, planned });
+  if (cue?.muted && glance.state === "needs_you") {
+    glance.status = { ...glance.status, tone: "idle", icon: "clock", text: cue.recheck ? t("tasks-core.recheck") : glance.status.text };
+  }
   const storyTodo = taskDetailStoryTodo(task);
   const legacyStory = taskStory({ todo: storyTodo, glance, now });
   const saidWait = WAIT_SAID.has(glance.state) || (tabbed && showProgressTimeline && progress?.latest.trim() === waitReasonText);
@@ -2053,7 +2076,6 @@ export function TaskDetailView({
   </>;
 
   const notesToggle = notesOverflow && !editingNotes && (
-    // expands or collapses long markdown task notes
     <button type="button" data-testid="task-notes-toggle" aria-expanded={notesExpanded}
       aria-controls={notesContentId} onClick={() => setNotesExpanded((v) => !v)} className="task-detail-notes-toggle">
       <Icon name="chevron" size={12} stroke={2.2} className={cx("task-detail-notes-chevron", notesExpanded && "rotate-180")} />
@@ -2062,7 +2084,11 @@ export function TaskDetailView({
   );
   const stageBar = showStageBar && (
     <div className="task-detail-stage-wrap" data-testid="task-detail-stage-bar">
-      <TodoStageBar stage={task.stage} stageKind={task.stage_kind} done={terminal} />
+      <TodoStageBar
+        stage={task.stage}
+        stageKind={task.stage_kind}
+        done={terminal || task.stage_done}
+      />
     </div>
   );
   const hasQuickAddRow =
@@ -2101,7 +2127,7 @@ export function TaskDetailView({
               onClick={toggleDone}
               className="whitespace-nowrap"
             >
-              {t("tasks-core.action_complete")}
+              {t(task.close_guard?.code === "investigation_handoff_open" ? "tasks-core.cancel_follow_up" : "tasks-core.action_complete")}
             </Button>
           )}
         </>
@@ -2133,7 +2159,7 @@ export function TaskDetailView({
             onClick={toggleDone}
             className="whitespace-nowrap"
           >
-            {t("tasks-core.action_complete")}
+            {t(task.close_guard?.code === "investigation_handoff_open" ? "tasks-core.cancel_follow_up" : "tasks-core.action_complete")}
           </Button>
         </>
       ) : canWrite ? (
@@ -2461,10 +2487,14 @@ export function TaskDetailView({
                 )}
               </div>
 
+              {decision?.check && (
+                <div data-task-decision-check className="text-label text-ink-2 [overflow-wrap:anywhere]">{decision.check}</div>
+              )}
+
               {/* Single-assistant view omits redundant assistant name; shown only in multi-assistant hubs */}
               {(task.quiet || (!tabbed && managerDisplayName)) && (
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-label text-ink-3" data-testid="task-detail-meta">
-                  {task.quiet && <span className="tasks-core-pill" data-tone="muted">{t("tasks-core.action_quiet_on")}</span>}
+                  {task.quiet && <span className="tasks-core-pill" data-tone="muted">{t("tasks-core.quiet_status")}</span>}
                   {!tabbed && managerDisplayName && (
                     <span data-testid="task-detail-manager" className="text-ink-2">
                       {t("tasks-core.meta_manager", { name: managerDisplayName })}
@@ -2546,13 +2576,14 @@ export function TaskDetailView({
             {!later && (visibleAsk || activeDismissal) && (
               <section
                 className="tasks-core-card flex flex-col gap-3"
-                data-emphasis={visibleAsk ? "attention" : undefined}
+                data-emphasis={visibleAsk && !cue?.muted ? "attention" : undefined}
                 data-testid="task-ask-card"
               >
                 <div className="tasks-core-section-title mb-0">
-                  <span className={cx("flex items-center gap-1.5", visibleAsk ? "text-attention" : "text-ink-2")}>
-                    <Icon name="hand" size={14} />
-                    {visibleAsk ? t("tasks-core.section_ask") : t("tasks-core.ask_dismissed_label")}
+                  <span className={cx("flex items-center gap-1.5", visibleAsk && !cue?.muted ? "text-attention" : "text-ink-2")}>
+                    <Icon name={cue?.muted ? "clock" : "hand"} size={14} />
+                    {!visibleAsk ? t("tasks-core.ask_dismissed_label") : cue?.recheck ? t("tasks-core.recheck") :
+                      cue?.quiet ? t("tasks-core.cause_decision") : t("tasks-core.section_ask")}
                   </span>
                   {activeDismissal && canWrite && (
                     // undoes dismissing the active ask card in task detail body
@@ -2588,7 +2619,7 @@ export function TaskDetailView({
                             <Button tone="primary" size="sm" icon="send" busy={busyAction === `opt:${kept}`} onClick={() => answerAskOption({ option: kept })}>
                               {t("todos.ask_resend")}
                             </Button>
-                            {/* dismisses a blocked ask option answer */}
+                            {/* Dismiss sends a decline for a blocked answer. */}
                             <Button tone="quiet" size="sm" busy={busyAction === "dismiss"} onClick={handBlockedAnswer}>
                               {t("tasks-core.ask_dismiss")}
                             </Button>
@@ -2601,7 +2632,7 @@ export function TaskDetailView({
                           const permission = execution.choiceFor(opt, index);
                           const isRec = opt === recommendedOption;
                           const action = (
-                            // selects an ask option button in task detail body
+                            // Choosing an option submits the answer immediately.
                             <Button
                               key={opt.label}
                               tone={isRec || opt === primaryExecution ? "primary" : "secondary"}
@@ -2759,7 +2790,7 @@ export function TaskDetailView({
                 data-testid={tabbed ? "task-wait-info" : "task-detail-wait-banner"}
               >
                 <Icon
-                  name={parsedPhase === "needs_you" ? "hand" : "clock"}
+                  name={parsedPhase === "needs_you" && !cue?.muted ? "hand" : "clock"}
                   size={14}
                   stroke={2}
                   className="task-detail-wait-icon"
@@ -3004,7 +3035,7 @@ export function TaskDetailView({
                                       );
                                     })()}
                                     {canWrite && !item.bindingOnly && (
-                                      // removes an external repository link row
+                                      // In both lists, use the Inbox item ID for Inbox links and the link ID for other sources.
                                       <IconButton
                                         icon="x"
                                         size={24}
@@ -3230,7 +3261,6 @@ export function TaskDetailView({
                                 </>
                               )}
                               {canWrite && !item.bindingOnly && (
-                                // removes an external source link row
                                 <IconButton
                                   icon="x"
                                   size={24}
@@ -3469,7 +3499,6 @@ export function TaskDetailView({
 
                 {historyAgents.length > 0 && (
                   <div className="flex flex-col gap-1.5">
-                    {/* expands or collapses past linked agent sessions */}
                     <button
                       type="button"
                       data-testid="task-agents-history-toggle"
@@ -3510,12 +3539,10 @@ export function TaskDetailView({
                   <span>{t("tasks-core.section_external_run")}</span>
                   {canWrite && (
                     <div className="flex items-center gap-1.5">
-                      {/* opens inline external run editor in task body */}
                       <Button tone="quiet" size="sm" icon="pencil" onClick={openExternalRunEditor}>
                         {t("tasks-core.external_run_edit")}
                       </Button>
                       {task.external_run && (
-                        // clears external run metadata in task body
                         <Button
                           tone="quiet"
                           size="sm"
@@ -3639,7 +3666,6 @@ export function TaskDetailView({
                     )}
                   </span>
                   {canWrite && (
-                    // toggles inline record-decision form in task body
                     <Button tone="quiet" size="sm" icon="plus" onClick={() => setDecisionFormOpen((v) => !v)}>
                       {t("tasks-core.decision_add")}
                     </Button>
@@ -3754,7 +3780,6 @@ export function TaskDetailView({
                       })}
                     </ul>
                     {hasMoreDecisions && (
-                      // expands or collapses extra recorded decisions in task body
                       <button
                         type="button"
                         data-testid="task-decisions-toggle"
@@ -3825,7 +3850,6 @@ export function TaskDetailView({
                       <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-submeta text-ink-3">
                         <span>{t("tasks-core.notes_edit_hint")}</span>
                         <div className="flex shrink-0 items-center gap-1.5" onMouseDown={(e) => e.preventDefault()}>
-                          {/* cancels inline task notes editing */}
                           <Button
                             tone="quiet"
                             size="sm"
@@ -3834,7 +3858,6 @@ export function TaskDetailView({
                           >
                             {t("tasks-core.cancel")}
                           </Button>
-                          {/* saves inline task notes editing */}
                           <Button
                             tone="primary"
                             size="sm"

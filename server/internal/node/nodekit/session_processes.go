@@ -96,6 +96,16 @@ func (s *SessionProcesses) OwnerOf(pid int) (session string, runtime int) {
 	return own.session, own.runtime
 }
 
+// Alone says whether session runs in a process that runs it alone (Own) now.
+func (s *SessionProcesses) Alone(session string) bool {
+	for pid, own := range s.own {
+		if running, _ := VisitorProcessRunning(own.kept); own.session == session && running == pid {
+			return true
+		}
+	}
+	return false
+}
+
 // Start records that session is asked of p's runtime now, until it is listed, or NotStarted says that it did not start. It
 // is false when the process it would run in is not known.
 func (s *SessionProcesses) Start(p RuntimeProcess, session string) bool {

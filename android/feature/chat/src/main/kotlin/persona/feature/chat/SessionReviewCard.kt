@@ -114,6 +114,8 @@ internal fun SessionReviewCard(
     showHeader: Boolean = false,
     onResolve: (Resolution) -> Unit,
     modifier: Modifier = Modifier,
+    onStop: (() -> Unit)? = null,
+    stopping: Boolean = false,
 ) {
     key(model.uid) {
         val palette = PersonaTheme.palette
@@ -258,7 +260,15 @@ internal fun SessionReviewCard(
                 }
             }
 
-            if (interaction.isTerminalOnly) return@Column
+            if (interaction.isTerminalOnly) {
+                if (!readOnly) {
+                    Spacer(Modifier.height(Tokens.Space.s))
+                    JDivider()
+                    Spacer(Modifier.height(Tokens.Space.s))
+                    CardToReadNote(interaction, onStop = onStop, stopping = stopping)
+                }
+                return@Column
+            }
             if (!readOnly) {
                 Spacer(Modifier.height(Tokens.Space.s))
                 JDivider()

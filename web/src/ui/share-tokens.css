@@ -158,6 +158,6 @@
 .share-snippet-text .prose-j > * { margin-top: 0; margin-bottom: 0.25em; }
 .share-snippet-text .prose-j table { font-size: inherit; margin: 0; box-shadow: none; border-radius: 0; }
 .share-snippet-text .prose-j :is(th, td) { padding: 0 0.75em 0 0; border: 0; background: none; }
-.share-snippet-text [data-table-copy] { display: none; }
+.share-snippet-text .md-table::after, .share-snippet-text [data-table-copy] { display: none; }
 .share-stack > h3, .share-links > h3 { font-size: 0.9375rem; }
 .share-setting > strong, .share-options .share-toggle strong { font-size: 0.875rem; }

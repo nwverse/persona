@@ -628,7 +628,11 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 		rec.RouteModel, rec.RouteWide = nextRouteModel(old, kind, r, r.Err)
 	}
 	rec.recordModelCooldown(r, at)
+	endpointOK := false
 	if r.Ok {
+		if r.Model != "" && !isAgy && (rec.State == HealthOK || target.multiProto && target.protocol != "") {
+			rec.recordModelSuccess(modelSuccessKey(r.Scope, r.Model), at)
+		}
 		okView := LauncherHealth{
 			Machine:     machine,
 			Launcher:    launcher,
@@ -642,7 +646,8 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 		} else {
 			okView.State, okView.QuotaScope = rec.State, rec.QuotaScope
 		}
-		if okView.State == HealthOK {
+		endpointOK = okView.State == HealthOK
+		if endpointOK {
 			pruneRecoveredQuotaLimitsLocked(b, okView, machine, now, true, pruneOpt)
 		}
 	}
@@ -659,7 +664,7 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 		if !r.At.IsZero() {
 			successAt = r.At.UTC()
 		}
-		if out.State == HealthOK {
+		if endpointOK {
 			c.purposeHealth.RecordObservedProviderSuccess(LauncherProvider(launcher), r.Model, successAt, c.hostLogf())
 		}
 		if r.Model != "" {
@@ -960,6 +965,8 @@ func (c *Component) LauncherLimitTurnSettled(ctx context.Context, machine, sid s
 				if matchedKey, _, blocked := c.agyModelQuotaMatch(ctx, machine, sess.Launcher, sess.Model, h, false); blocked && sess.UpdatedAt.After(h.agyModelCooldown(matchedKey).CheckedAt) {
 					c.RecordHealth(ctx, machine, sess.Launcher, HealthResult{Ok: true, Agent: "agy", Model: sess.Model, Scope: cmp.Or(sess.QuotaScope(), h.QuotaScope), Source: HealthSourceSession, At: sess.UpdatedAt, Observed: &h})
 				}
+			} else if !agy {
+				c.observeSessionQuotaRecovery(ctx, machine, sess)
 			}
 			return
 		}

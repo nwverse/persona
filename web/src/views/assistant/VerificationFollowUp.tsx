@@ -11,7 +11,8 @@ import { ownerHeaders, sameManager, shownManager } from "../../lib/manager-choic
 import { closePanel } from "../../lib/panel";
 import { navigate } from "../../lib/router";
 import { getState } from "../../lib/store";
-import { personalVerificationAsk, type Todo } from "../../lib/todos";
+import { type Todo } from "../../lib/todos";
+import { personalVerificationAsk } from "../../lib/todos-ask";
 import type { AssistantInfo } from "../../lib/types";
 import { Button, toast } from "../../ui/atoms";
 

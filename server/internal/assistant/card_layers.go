@@ -32,12 +32,13 @@ const (
 const (
 	cardSecretForm         = "secret_form"        // the manager's own secret or form card (secret_run, secret_store, secret_handoff)
 	cardAgentSecretForm    = "agent_secret_form"  // an Agent's card asking for a password, fields or an MCP form (elicitation)
-	cardConfirmOutbound    = "confirm_outbound"   // health.go confirmOutbound: a conversation hands sensitive words to another Agent
+	cardConfirmOutbound    = "confirm_outbound"   // outboundonce.Gate: a conversation hands sensitive words to another Agent
 	cardOutboundWrite      = "outbound_write"     // a connector's write the gate left to the owner (mail_send, a chat message, a comment)
 	cardLeaderNeedsUser    = "leader_needs_user"  // a task waited on the owner (needs_user); before decision rights it was pushed straight to them, kept for the history it counts
 	cardDecision           = "decision"           // todo_ask.go pushDecision: legacy/fallback decision source kept for historical rows
 	cardTodoRemind         = "todo_remind"        // todo_plan.go: a reminder the owner set
 	cardHealthWater        = "health_water"       // health_water.go: the water reminders the owner switched on
+	cardHealthClaim        = "health_claim"       // service_run.go, healthtell.TellToClaim: Health needs its extension after an upgrade
 	cardPageAlert          = "page_alert"         // views/pages_alert.go: a watch page's alert rule newly tripped
 	cardExternalWatch      = "external_watch"     // inbox_external_watch.go: a deterministic external watch rule matched
 	cardMinutesReady       = "minutes_ready"      // kb_minutes.go: a recording's minutes

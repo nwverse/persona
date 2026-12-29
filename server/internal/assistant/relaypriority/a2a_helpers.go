@@ -155,9 +155,10 @@ func A2AStopped(sess proto.Session) bool {
 	return false
 }
 
-// A2AIdle reports whether sess is live, not starting, not compacting, has no queued input, and is idle/done.
+// A2AIdle reports whether sess is live, not starting, not compacting, has no input waiting in a queue, and is idle/done.
 func A2AIdle(sess proto.Session) bool {
-	return !sess.Starting && !sess.Compaction.Running() && len(sess.Queued) == 0 && (sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone)
+	return !sess.Starting && !sess.Compaction.Running() && sess.QueuedRelayed == 0 && len(proto.WaitingQueued(sess)) == 0 &&
+		(sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone)
 }
 
 // A2ACannotDeliverReason returns a truthful waiting reason when sess cannot accept or be woken right now.
@@ -343,6 +344,7 @@ func (b *WakeBook) checkRateLocked(target [2]string, senderKey string, now time.
 func (b *WakeBook) Begin(target [2]string, senderKey string, now time.Time, coalesce, window time.Duration, targetMax, senderMax int) (bool, string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.pruneCoalesceLocked(now, coalesce)
 	if b.isCoalescedLocked(target, now, coalesce) {
 		return false, WakeCoalescedWaitingReason
 	}
@@ -399,6 +401,20 @@ func (b *WakeBook) RefundLastWake(target [2]string, startedAt time.Time) {
 	defer b.mu.Unlock()
 	if last, ok := b.lastWake[target]; ok && last.Equal(startedAt) {
 		delete(b.lastWake, target)
+	}
+}
+
+// pruneCoalesceLocked drops coalesce markers whose window has elapsed. Such a
+// marker can no longer block a wake, and without this sweep the table would
+// retain one entry per woken target for the process lifetime.
+func (b *WakeBook) pruneCoalesceLocked(now time.Time, coalesce time.Duration) {
+	if len(b.lastWake) == 0 {
+		return
+	}
+	for target, at := range b.lastWake {
+		if now.Sub(at) >= coalesce {
+			delete(b.lastWake, target)
+		}
 	}
 }
 
@@ -469,7 +485,8 @@ func A2AResumeAllowed(sess proto.Session, allowSubagent bool) bool {
 
 // A2AAssistantWakeAllowed reports whether an offline assistant conversation may be woken on send.
 func A2AAssistantWakeAllowed(sess proto.Session, sendable bool) bool {
-	return sess.Assistant && sess.Status == proto.StatusOffline && !sess.Starting && len(sess.Queued) == 0 && sendable && !A2AStopped(sess)
+	return sess.Assistant && sess.Status == proto.StatusOffline && !sess.Starting && sess.QueuedRelayed == 0 && len(proto.WaitingQueued(sess)) == 0 &&
+		sendable && !A2AStopped(sess)
 }
 
 // A2ABusyEligible evaluates whether an urgent A2A message may proceed against a non-idle target session

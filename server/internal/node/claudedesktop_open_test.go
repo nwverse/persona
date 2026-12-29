@@ -19,15 +19,13 @@ const desktopLocal = "eeeeeeee-0000-4000-8000-000000000001" // the app's own id 
 func recordDesktopLinks(t *testing.T, fail error, then func()) <-chan string {
 	t.Helper()
 	links := make(chan string, 4)
-	old := openDesktopLink
-	openDesktopLink = func(_ context.Context, link string) error {
+	t.Cleanup(desktop.OverrideOpenLinkForTest(func(_ context.Context, link string) error {
 		links <- link
 		if then != nil {
 			go then()
 		}
 		return fail
-	}
-	t.Cleanup(func() { openDesktopLink = old })
+	}))
 	return links
 }
 
@@ -55,9 +53,7 @@ func waitSend(t *testing.T, done <-chan error) error {
 
 func shortDesktopWaits(t *testing.T, open, grace time.Duration) {
 	t.Helper()
-	oldOpen, oldGrace := desktopOpenWait, desktopInboxGrace
-	desktopOpenWait, desktopInboxGrace = open, grace
-	t.Cleanup(func() { desktopOpenWait, desktopInboxGrace = oldOpen, oldGrace })
+	t.Cleanup(desktop.OverrideOpenWaitsForTest(open, grace))
 }
 
 // A session of the desktop app's sidebar that nothing runs is opened in the app, in the background, at its own link;
@@ -278,7 +274,7 @@ func TestWithoutABackgroundOpenTheIndexIsForTheListAlone(t *testing.T) {
 	shellLaunchers(t)
 	bgTranscript(t, home, home, sidA, "plan")
 	writeDesktopEntry(t, first, desktopLocal, sidA, false, nil, "")
-	if readClaudeDesktopIndex(home).About[sidA].Local == "" {
+	if desktop.ReadIndex(home).About[sidA].Local == "" {
 		t.Fatal("the index was not read")
 	}
 	links := recordDesktopLinks(t, nil, nil)
@@ -295,20 +291,5 @@ func TestWithoutABackgroundOpenTheIndexIsForTheListAlone(t *testing.T) {
 	}
 	if _, added := n.withDesktopLauncher(nil); added {
 		t.Fatal("the app's launcher offered")
-	}
-}
-
-// The index keeps an unarchived session's local id, only in the app's own form (it goes into a link).
-func TestTheIndexKeepsTheAppsOwnID(t *testing.T) {
-	first, third := useDesktopDirs(t)
-	home := t.TempDir()
-	writeDesktopEntry(t, first, desktopLocal, sidA, false, nil, "")
-	writeDesktopEntry(t, third, "ffffffff-0000-4000-8000-000000000002", sidB, false, nil, `,"sessionId":"local_x y"`)
-	x := readClaudeDesktopIndex(home)
-	if got := x.About[sidA].Local; got != "local_"+desktopLocal {
-		t.Errorf("local id %q", got)
-	}
-	if got := x.About[sidB].Local; got != "" {
-		t.Errorf("a malformed id kept: %q", got)
 	}
 }

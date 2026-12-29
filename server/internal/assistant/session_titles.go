@@ -2,12 +2,14 @@ package assistant
 
 import (
 	"context"
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"path"
 	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -26,8 +28,8 @@ func isGenericInteractionTitle(title string) bool {
 		strings.EqualFold(t, "assistant")
 }
 
-func interactionTrackPolicyBlocked(pol TrackPolicy) bool {
-	return pol.Redact || pol.DenyMainRead || pol.ConfirmOutbound
+func interactionTrackPolicyBlocked(pol sceneuse.TrackPolicy) bool {
+	return pol.Redacts() || pol.DeniesMainRead() || pol.ConfirmsOutbound()
 }
 
 type cachedAgentDirs interface {
@@ -38,7 +40,7 @@ func (s *Service) interactionSessionIsAssistant(machine string, sess proto.Sessi
 	if sess.Assistant {
 		return true
 	}
-	if m, ok := s.fleetMachine(machine); ok && m.isAssistant(sess) {
+	if m, ok := s.fleetMachine(machine); ok && fleetIsAssistant(m, sess) {
 		return true
 	}
 	return false
@@ -163,7 +165,7 @@ func (s *Service) cachedSpaceBlocked(space string) bool {
 	return true
 }
 
-// interactionSpacePolicyBlocked checks canonicalized cross-machine session space policy (health.go sessionSpacePolicyBlocked
+// interactionSpacePolicyBlocked checks canonicalized cross-machine session space policy (track_registry.go sessionSpacePolicyBlocked
 // plus DenyMainRead and directory-hidden checks). Returns (blocked, verified), where verified is true only when a concrete
 // space or non-empty Cwd was observed on a matching session (preventing empty stubs from bypassing space checks).
 func (s *Service) interactionSpacePolicyBlocked(ctx context.Context, hintMachine, sid string) (blocked, verified bool) {
@@ -221,7 +223,7 @@ func (s *Service) interactionSpacePolicyBlocked(ctx context.Context, hintMachine
 			}
 		}
 	}
-	for _, m := range s.strictFleetMachines() {
+	for _, m := range s.listFleetMachines(false) {
 		if checkMachine(m.ID) {
 			return true, true
 		}
@@ -230,22 +232,12 @@ func (s *Service) interactionSpacePolicyBlocked(ctx context.Context, hintMachine
 }
 
 // cachedConversationTitle looks up one session's stored title from memory in O(1) without DB or map cloning.
-func (s *Service) cachedConversationTitle(sid string) (shownTitle, bool) {
-	b := &s.titles
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.loaded {
-		return shownTitle{}, false
-	}
-	t := b.m[sid]
-	if t == nil || t.Title == "" {
-		return shownTitle{}, false
-	}
-	return shownTitle{title: t.Title, machine: t.MachineID}, true
+func (s *Service) cachedConversationTitle(sid string) (titlebook.View, bool) {
+	return s.titles.Cached(sid)
 }
 
 // cachedDirectionTitle looks up one leader direction's display name and machine from loaded in-memory state in O(1).
-func (s *Service) cachedDirectionTitle(cfg Settings, sid string, stored shownTitle, hasStored bool) (name, machine string, ok bool) {
+func (s *Service) cachedDirectionTitle(cfg Settings, sid string, stored titlebook.View, hasStored bool) (name, machine string, ok bool) {
 	if sid == "" || sid == cfg.Main || !slices.Contains(cfg.Leaders, sid) {
 		return "", "", false
 	}
@@ -267,12 +259,12 @@ func (s *Service) cachedDirectionTitle(cfg Settings, sid string, stored shownTit
 	}
 	b.mu.Unlock()
 	if machine == "" && hasStored {
-		machine = stored.machine
+		machine = stored.MachineID()
 	}
 	if machine == "" {
 		machine = cfg.MachineID
 	}
-	name = nameOf(&copyDir, stored.title, nil, false)
+	name = nameOf(&copyDir, stored.Title(), nil, false)
 	return name, machine, name != ""
 }
 
@@ -347,8 +339,8 @@ func (s *Service) resolveInteractionSessionTitleCached(ix proto.Interaction) pro
 			}
 		}
 		// 2. Stored conversation title from loaded in-memory titles.
-		if hasStored && s.interactionSameMachine(ix.MachineID, stored.machine, cfg.MachineID) {
-			if cand := transcript.Title(stored.title); !isGenericInteractionTitle(cand) {
+		if hasStored && s.interactionSameMachine(ix.MachineID, stored.MachineID(), cfg.MachineID) {
+			if cand := transcript.Title(stored.Title()); !isGenericInteractionTitle(cand) {
 				return ix.WithOwnTitle(cand)
 			}
 		}
@@ -458,11 +450,11 @@ func (s *Service) resolveInteractionSessionTitleCore(ctx context.Context, ix pro
 		(hasExtraSess && s.interactionSessionIsAssistant(ix.MachineID, extraSess))
 	mainChecked := hasCfg || ((hasSess || hasExtraSess) && !isAssistant)
 	if !isMain && mainChecked && spaceVerified && ix.MachineID != "" {
-		var titles map[string]shownTitle
+		var titles map[string]titlebook.View
 		var titlesLoaded bool
-		loadTitles := func() map[string]shownTitle {
+		loadTitles := func() map[string]titlebook.View {
 			if !titlesLoaded {
-				titles, _ = s.conversationTitles()
+				titles, _ = s.titles.Snapshot()
 				titlesLoaded = true
 			}
 			return titles
@@ -481,8 +473,8 @@ func (s *Service) resolveInteractionSessionTitleCore(ctx context.Context, ix pro
 			}
 		}
 		// 2. Stored conversation title for the same session and machine.
-		if t, ok := loadTitles()[ix.SessionID]; ok && s.interactionSameMachine(ix.MachineID, t.machine, cfg.MachineID) {
-			if cand := transcript.Title(t.title); !isGenericInteractionTitle(cand) {
+		if t, ok := loadTitles()[ix.SessionID]; ok && s.interactionSameMachine(ix.MachineID, t.MachineID(), cfg.MachineID) {
+			if cand := transcript.Title(t.Title()); !isGenericInteractionTitle(cand) {
 				return ix.WithOwnTitle(cand), false
 			}
 		}
@@ -522,7 +514,7 @@ func (s *Service) feishuDirections(ctx context.Context) map[string]string {
 	if len(cfg.Leaders) == 0 {
 		return nil
 	}
-	titles, _ := s.conversationTitles()
+	titles, _ := s.titles.Snapshot()
 	return s.directionSessionNames(ctx, cfg, titles)
 }
 
@@ -552,7 +544,7 @@ func (s *Service) feishuAgentPlaceParts(ctx context.Context, ix proto.Interactio
 	sess, listed := s.nodeSession(ix.MachineID, ix.SessionID)
 	if listed {
 		if m, found := s.fleetMachine(ix.MachineID); found {
-			sess.Assistant = m.isAssistant(sess)
+			sess.Assistant = fleetIsAssistant(m, sess)
 		}
 		if sess.HerdrTabName() != "" {
 			preferTab := s.useHerdrTabName(ctx)

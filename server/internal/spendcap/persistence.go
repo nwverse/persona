@@ -18,12 +18,34 @@ import (
 
 const (
 	DefaultSafetyDailyCapUSD = 100.0
-	defaultPersistInterval   = 2 * time.Second
+	defaultPersistInterval   = 5 * time.Second
+	leaseRetryFloor          = 2 * time.Second
 )
 
 type WindowStore interface {
 	LoadSpendCapWindow(ctx context.Context, window string, periodStart time.Time) (assistantwire.SpendingCapWindowUsage, time.Time, bool, error)
-	UpsertSpendCapWindow(ctx context.Context, usage assistantwire.SpendingCapWindowUsage) error
+	UpsertSpendCapWindows(ctx context.Context, windows []assistantwire.SpendingCapWindowUsage, epoch int64) error
+}
+
+type leasedWindowStore interface {
+	SpendCapWriter() (epoch, takeBackFrom int64, expires time.Time, renewed <-chan struct{})
+}
+
+// Keep the failed writer identity, never a snapshot of counters that a reset or new usage could invalidate.
+type windowRetry struct {
+	epoch      int64
+	expires    time.Time
+	delay      time.Duration
+	superseded bool
+}
+
+func (l *Limiter) leaseWaitingLocked() bool {
+	return l.leaseRetry.superseded || l.leaseRetry.epoch != 0 && l.persistTimer != nil
+}
+
+// WithWriterLeaseLoss identifies the store's wrapped writer fence error.
+func WithWriterLeaseLoss(lost error) Option {
+	return func(l *Limiter) { l.leaseLost = lost }
 }
 
 type UsageObserver func(ctx context.Context, model, source string, usage aiwire.Usage, costUSD float64)
@@ -71,6 +93,12 @@ func WithWindowStore(st WindowStore) Option {
 		l.storeGen++
 		l.lastPersistAt = time.Time{}
 		l.stopPersistTimerLocked()
+		if l.leaseRetry.epoch != 0 {
+			// An adapter swap cannot turn the failed writer's totals into fresh
+			// increments on top of a successor's baseline.
+			l.leaseRetry.superseded = true
+			return
+		}
 		l.daily.hydratedGen, l.daily.hydratedStart = 0, time.Time{}
 		l.monthly.hydratedGen, l.monthly.hydratedStart = 0, time.Time{}
 		if st != nil {
@@ -100,6 +128,7 @@ func (l *Limiter) SetSafetyDailyCap(mode assistantwire.BudgetMode, maxCostUSD fl
 	l.setSafetyDailyCapLocked(mode, maxCostUSD)
 	l.evalSafetyDailyLocked(now)
 	l.publishBreakerLocked()
+	l.scheduleTrailingPersistLocked(now, false)
 }
 
 func (l *Limiter) setSafetyDailyCapLocked(mode assistantwire.BudgetMode, maxCostUSD float64) {
@@ -163,7 +192,7 @@ func (l *Limiter) HydrateWindows(ctx context.Context) error {
 func (l *Limiter) hydrateLocked(ctx context.Context) error {
 	l.mu.Lock()
 	st, storeGen := l.windowStore, l.storeGen
-	if st == nil {
+	if st == nil || l.leaseRetry.superseded {
 		// Return before rolloverLocked so nil-store hydration stays a no-op
 		// and does not invoke the location callback during startup wiring.
 		l.publishBreakerLocked()
@@ -270,7 +299,7 @@ func (l *Limiter) Flush(ctx context.Context) error {
 	}
 	l.persistMu.Lock()
 	defer l.persistMu.Unlock()
-	return l.flushLocked(ctx)
+	return l.flushLocked(ctx, false)
 }
 
 // FlushWithTimeout synchronously flushes dirty spendcap windows with a detached timeout context.
@@ -309,18 +338,106 @@ func (l *Limiter) ShutdownWithTimeout(timeout time.Duration) error {
 
 type pendingWindowSnap struct {
 	idx         int
-	snap        assistantwire.SpendingCapWindowUsage
 	dirtyGen    uint64
 	periodStart time.Time
 }
 
 // flushLocked persists dirty windows, hydrating any unhydrated dirty window first so PG history is never wiped.
 // Caller must hold l.persistMu.
-func (l *Limiter) flushLocked(ctx context.Context) error {
+func (l *Limiter) flushLocked(ctx context.Context, automatic bool) error {
+	l.mu.Lock()
+	storeGen := l.storeGen
+	writer, _ := l.windowStore.(leasedWindowStore)
+	var epoch, takeBackFrom int64
+	var expires time.Time
+	var renewed <-chan struct{}
+	if writer != nil && l.leaseLost != nil {
+		epoch, takeBackFrom, expires, renewed = writer.SpendCapWriter()
+	}
+	if l.windowStore == nil {
+		l.mu.Unlock()
+		return nil
+	}
+	if retry := l.leaseRetry; retry.epoch != 0 {
+		// A verified handover rollback returns control to the same parent
+		// under a fresh epoch. A takeover has no such continuity.
+		if !retry.superseded && takeBackFrom == retry.epoch && epoch > retry.epoch && !expires.IsZero() {
+			retry.epoch, retry.expires = epoch, time.Time{}
+			l.leaseRetry = retry
+		}
+		if retry.superseded || epoch != retry.epoch {
+			// A successor owns the durable baseline. Never replay this process's totals into it.
+			if epoch == 0 && !retry.superseded {
+				l.waitForLeaseLocked(renewed)
+			} else {
+				l.leaseRetry.superseded = true
+				l.stopPersistTimerLocked()
+			}
+			err := l.leaseLost
+			l.mu.Unlock()
+			if automatic {
+				return nil
+			}
+			return err
+		}
+		// Compare database timestamps only. Postgres checks expiry on every write.
+		if automatic && (!expires.After(retry.expires) || expires.IsZero()) {
+			l.waitForLeaseLocked(renewed)
+			l.mu.Unlock()
+			return nil
+		}
+	}
+	l.mu.Unlock()
+
+	err := l.writeWindowsLocked(ctx, storeGen, epoch)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.storeGen == storeGen {
+		if epoch != 0 && err != nil && errors.Is(err, l.leaseLost) {
+			l.leaseRetry.epoch, l.leaseRetry.expires = epoch, expires
+			l.waitForLeaseLocked(renewed)
+		} else if err != nil && l.leaseRetry.epoch != 0 {
+			l.waitForLeaseLocked(renewed)
+		} else {
+			l.leaseRetry = windowRetry{}
+		}
+	}
+	return err
+}
+
+// The timer only rechecks the local binding. A successful renewal wakes the same
+// pending attempt immediately. Neither path acquires or renews a lease.
+func (l *Limiter) waitForLeaseLocked(renewed <-chan struct{}) {
+	l.stopPersistTimerLocked()
+	if l.persistClosed || !l.hasDirtyLocked() {
+		return
+	}
+	r := &l.leaseRetry
+	r.delay = min(8*time.Second, max(leaseRetryFloor, 2*r.delay))
+	gen := l.persistTimerGen
+	timer := time.NewTimer(r.delay)
+	stop := make(chan struct{})
+	l.persistTimer, l.stopLeaseWait = timer, stop
+	go func() {
+		select {
+		case <-stop:
+			return
+		case <-timer.C:
+		case <-renewed:
+		}
+		l.runTrailingPersist(gen)
+	}()
+}
+
+func (l *Limiter) writeWindowsLocked(ctx context.Context, storeGen uint64, epoch int64) error {
 	for attempt := 0; attempt < 2; attempt++ {
 		l.mu.Lock()
+		if l.storeGen != storeGen {
+			l.mu.Unlock()
+			return nil
+		}
 		l.stopPersistTimerLocked()
-		st, storeGen := l.windowStore, l.storeGen
+		st := l.windowStore
 		if st == nil {
 			l.mu.Unlock()
 			return nil
@@ -337,32 +454,30 @@ func (l *Limiter) flushLocked(ctx context.Context) error {
 			}
 			continue
 		}
-		var toWrite []pendingWindowSnap
+		pending := make([]pendingWindowSnap, 0, 2)
+		windows := make([]assistantwire.SpendingCapWindowUsage, 0, 2)
 		for i, w := range [2]*windowState{&l.daily, &l.monthly} {
 			if w.isDirty() {
-				toWrite = append(toWrite, pendingWindowSnap{idx: i, snap: w.snapshot(), dirtyGen: w.dirtyGen, periodStart: w.periodStart})
+				windows = append(windows, w.snapshot())
+				pending = append(pending, pendingWindowSnap{idx: i, dirtyGen: w.dirtyGen, periodStart: w.periodStart})
 			}
 		}
 		l.mu.Unlock()
-		if len(toWrite) == 0 {
+		if len(windows) == 0 {
 			return nil
 		}
-		for _, item := range toWrite {
-			if err := st.UpsertSpendCapWindow(ctx, item.snap); err != nil {
-				return err
-			}
-			l.mu.Lock()
-			if l.storeGen == storeGen {
-				ws := [2]*windowState{&l.daily, &l.monthly}
+		if err := st.UpsertSpendCapWindows(ctx, windows, epoch); err != nil {
+			return err
+		}
+		l.mu.Lock()
+		if l.storeGen == storeGen {
+			ws := [2]*windowState{&l.daily, &l.monthly}
+			for _, item := range pending {
 				w := ws[item.idx]
 				if w.periodStart.Equal(item.periodStart) && w.persistedGen < item.dirtyGen {
 					w.persistedGen = item.dirtyGen
 				}
 			}
-			l.mu.Unlock()
-		}
-		l.mu.Lock()
-		if l.storeGen == storeGen {
 			l.lastPersistAt = l.now()
 			if l.hasDirtyLocked() && !l.persistClosed {
 				l.scheduleTrailingPersistLocked(l.lastPersistAt, false)
@@ -382,11 +497,31 @@ func (l *Limiter) persistIntervalLocked() time.Duration {
 	if l.persistIntervalSet {
 		return l.persistInterval
 	}
+	if l.policy.Enabled {
+		if nearLimit(l.daily, l.policy.Daily) || nearLimit(l.monthly, l.policy.Monthly) {
+			return time.Second
+		}
+	} else if l.safetyMode != assistantwire.BudgetModeOff && l.safetyDailyUSD > 0 && l.daily.estimatedCostUSD >= 0.9*l.safetyDailyUSD {
+		return time.Second
+	}
 	return defaultPersistInterval
+}
+
+func nearLimit(w windowState, cfg assistantwire.SpendingCapWindowConfig) bool {
+	// Subtraction rounds the threshold up and avoids multiplying large counts.
+	near := func(n int64, limit *int64) bool {
+		return limit != nil && *limit > 0 && n >= *limit-*limit/10
+	}
+	return near(w.calls, cfg.MaxCalls) || near(w.totalTokens, cfg.MaxTokens) ||
+		cfg.MaxCostUSD != nil && *cfg.MaxCostUSD > 0 && w.estimatedCostUSD >= *cfg.MaxCostUSD*0.9
 }
 
 func (l *Limiter) stopPersistTimerLocked() {
 	l.persistTimerGen++
+	if l.stopLeaseWait != nil {
+		close(l.stopLeaseWait)
+		l.stopLeaseWait = nil
+	}
 	if l.persistTimer != nil {
 		l.persistTimer.Stop()
 		l.persistTimer = nil
@@ -394,10 +529,18 @@ func (l *Limiter) stopPersistTimerLocked() {
 }
 
 func (l *Limiter) scheduleTrailingPersistLocked(now time.Time, retryAfterErr bool) {
-	if l.windowStore == nil || l.persistClosed || !l.hasDirtyLocked() || l.persistTimer != nil {
+	if l.windowStore == nil || l.persistClosed || !l.hasDirtyLocked() || l.leaseWaitingLocked() {
 		return
 	}
 	interval := l.persistIntervalLocked()
+	if l.persistTimer != nil {
+		// A threshold crossing must shorten a previously scheduled normal flush.
+		if interval >= l.timerInterval {
+			return
+		}
+		l.stopPersistTimerLocked()
+	}
+	l.timerInterval = interval
 	delay := interval
 	if retryAfterErr {
 		if delay <= 0 {
@@ -406,11 +549,11 @@ func (l *Limiter) scheduleTrailingPersistLocked(now time.Time, retryAfterErr boo
 	} else if interval <= 0 {
 		delay = 10 * time.Millisecond
 	} else if !l.lastPersistAt.IsZero() {
-		rem := interval - now.Sub(l.lastPersistAt)
-		if rem <= 0 {
+		elapsed := now.Sub(l.lastPersistAt)
+		if elapsed < 0 || elapsed >= interval {
 			delay = min(interval, 50*time.Millisecond)
 		} else {
-			delay = rem
+			delay = interval - elapsed
 		}
 	}
 	if delay < time.Millisecond {
@@ -429,7 +572,7 @@ func (l *Limiter) runTrailingPersist(gen uint64) {
 		l.mu.Unlock()
 		return
 	}
-	l.persistTimer = nil
+	l.stopPersistTimerLocked()
 	if l.persistClosed || l.windowStore == nil || !l.hasDirtyLocked() {
 		l.mu.Unlock()
 		return
@@ -440,13 +583,21 @@ func (l *Limiter) runTrailingPersist(gen uint64) {
 
 func (l *Limiter) persistDueLocked(now time.Time) bool {
 	interval := l.persistIntervalLocked()
-	return interval <= 0 || l.lastPersistAt.IsZero() || now.Sub(l.lastPersistAt) >= interval
+	if interval <= 0 || l.lastPersistAt.IsZero() {
+		return true
+	}
+	elapsed := now.Sub(l.lastPersistAt)
+	return elapsed < 0 || elapsed >= interval
 }
 
 func (l *Limiter) maybePersist(ctx context.Context, force bool) {
 	l.mu.Lock()
 	now := l.now()
 	if l.persistClosed || l.windowStore == nil || !l.hasDirtyLocked() {
+		l.mu.Unlock()
+		return
+	}
+	if l.leaseWaitingLocked() {
 		l.mu.Unlock()
 		return
 	}
@@ -461,7 +612,7 @@ func (l *Limiter) maybePersist(ctx context.Context, force bool) {
 		l.persistMu.Lock()
 	} else if !l.persistMu.TryLock() {
 		l.mu.Lock()
-		if !l.persistClosed && l.windowStore != nil && l.hasDirtyLocked() {
+		if !l.persistClosed && l.windowStore != nil && l.hasDirtyLocked() && !l.leaseWaitingLocked() {
 			l.scheduleTrailingPersistLocked(l.now(), false)
 		}
 		l.mu.Unlock()
@@ -475,6 +626,10 @@ func (l *Limiter) maybePersist(ctx context.Context, force bool) {
 		l.mu.Unlock()
 		return
 	}
+	if l.leaseWaitingLocked() {
+		l.mu.Unlock()
+		return
+	}
 	if !force && !l.persistDueLocked(now) {
 		l.scheduleTrailingPersistLocked(now, false)
 		l.mu.Unlock()
@@ -485,12 +640,12 @@ func (l *Limiter) maybePersist(ctx context.Context, force bool) {
 
 	pCtx, cancel := context.WithTimeout(context.WithoutCancel(cmp.Or(ctx, context.Background())), 5*time.Second)
 	defer cancel()
-	if err := l.flushLocked(pCtx); err != nil {
+	if err := l.flushLocked(pCtx, true); err != nil {
 		if logf != nil {
 			logf("spendcap: persist windows: %v", err)
 		}
 		l.mu.Lock()
-		if !l.persistClosed && l.windowStore != nil && l.hasDirtyLocked() {
+		if !l.persistClosed && l.windowStore != nil && l.hasDirtyLocked() && l.leaseRetry.epoch == 0 {
 			l.scheduleTrailingPersistLocked(l.now(), true)
 		}
 		l.mu.Unlock()
@@ -555,7 +710,7 @@ func (l *Limiter) BreakerSnapshots(now time.Time) []breakerreg.Snapshot {
 	}
 	var active []breakerreg.Snapshot
 	for _, e := range cache.entries {
-		if e.periodStart.IsZero() || !now.Before(e.resetsAt) {
+		if e.periodStart.IsZero() || now.Before(e.periodStart) || !now.Before(e.resetsAt) {
 			continue
 		}
 		active = append(active, breakerreg.NewSnapshot("spendcap.global_daily", e.window, e.state, e.since, e.reason))

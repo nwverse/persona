@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func TestRuntimeSupervisionTempModel(t *testing.T) {
+func TestRuntimeSupervisionSendsNoTemporaryModel(t *testing.T) {
 	h := newVisitorNodeHarness(t, "", nil)
 	cwd := filepath.Join(h.dir, "assistant")
 	const id = "agy-11111111-2222-4333-8444-555555555555"
@@ -24,7 +24,8 @@ func TestRuntimeSupervisionTempModel(t *testing.T) {
 	type capturedSend struct {
 		Model          string `json:"model"`
 		Effort         string `json:"effort"`
-		TemporaryModel bool   `json:"temporary_model"`
+		TemporaryModel *bool  `json:"temporary_model"`
+		Keys           map[string]json.RawMessage
 	}
 	sends := make(chan capturedSend, 4)
 	conn, err := net.DialTimeout("unix", filepath.Join(h.sockDir, "r.sock"), 5*time.Second)
@@ -42,6 +43,11 @@ func TestRuntimeSupervisionTempModel(t *testing.T) {
 			if err := json.Unmarshal(raw, &s); err != nil {
 				t.Errorf("unmarshal session.send: %v", err)
 			}
+			var keys map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &keys); err != nil {
+				t.Errorf("unmarshal session.send keys: %v", err)
+			}
+			s.Keys = keys
 			sends <- s
 		}
 		return map[string]bool{"ok": true}, nil
@@ -66,24 +72,27 @@ func TestRuntimeSupervisionTempModel(t *testing.T) {
 		t.Fatalf("owner send: %v", err)
 	}
 	first := <-sends
-	if first.TemporaryModel || first.Model != "owner-model" || first.Effort != "low" {
+	if first.TemporaryModel != nil || first.Model != "owner-model" || first.Effort != "low" {
 		t.Fatalf("ordinary turn: %+v", first)
 	}
 
-	// 2. Deliver a supervision turn with a dedicated model and different effort.
+	// 2. Deliver a supervision turn carrying the conversation's own execution (manager convergence, #41500).
 	if _, err := h.call("assistant.send", map[string]any{
 		"session_id": id, "launcher": "mock-rt", "cwd": cwd, "text": "supervise check",
-		"model": "supervision-model", "effort": "high",
+		"model": "owner-model", "effort": "low",
 		"message_source": map[string]any{"kind": proto.SourceSupervision},
 	}); err != nil {
 		t.Fatalf("supervision send: %v", err)
 	}
 	sup := <-sends
-	if !sup.TemporaryModel || sup.Model != "supervision-model" || sup.Effort != "high" {
-		t.Fatalf("supervision turn must set temporary_model=true: %+v", sup)
+	if _, present := sup.Keys["temporary_model"]; present {
+		t.Fatalf("supervision turn must not emit temporary_model: %+v", sup.Keys)
+	}
+	if sup.Model != "owner-model" || sup.Effort != "low" {
+		t.Fatalf("supervision turn must pass the owner execution through: %+v", sup)
 	}
 
-	// 3. Verify persisted node state kept the owner's launcher and effort ("low"), never "high".
+	// 3. Persisted node state keeps the owner's launcher and effort ("low").
 	var persisted struct {
 		Launcher  string `json:"launcher"`
 		AppEffort string `json:"app_effort"`
@@ -96,7 +105,7 @@ func TestRuntimeSupervisionTempModel(t *testing.T) {
 	}
 }
 
-func TestNativeClaudeSupervisionPreservesEffortAndFollowsSetting(t *testing.T) {
+func TestNativeClaudeSupervisionWithOwnerExecutionKeepsPersistedState(t *testing.T) {
 	h := newVisitorNodeHarness(t, "", nil)
 	cwd := filepath.Join(h.dir, "assistant")
 
@@ -141,17 +150,16 @@ func TestNativeClaudeSupervisionPreservesEffortAndFollowsSetting(t *testing.T) {
 		<-tick.C
 	}
 
-	// 2. Deliver a supervision turn with a different model, effort="low", and follows_setting=false.
-	// This triggers L0 liveSwitch + syncAssistantModes -> apply_flag_settings -> recordAssistantMode.
+	// 2. Deliver a supervision turn with the conversation's own model, effort and follows setting.
 	if _, err := h.call("assistant.send", map[string]any{
 		"session_id": id, "launcher": "claude", "cwd": cwd, "text": "supervise check",
-		"model": "claude-sonnet-4-6", "effort": "low", "follows_setting": false,
+		"model": "claude-opus-4-6", "effort": "high", "follows_setting": true,
 		"message_source": map[string]any{"kind": proto.SourceSupervision},
 	}); err != nil {
 		t.Fatalf("supervision send: %v", err)
 	}
 
-	// 3. Verify persisted state kept owner model, effort ("high"), AppEffort ("high"), and FollowsSetting (true).
+	// 3. Persisted state keeps the owner model, effort ("high"), AppEffort ("high"), and FollowsSetting (true).
 	var persisted struct {
 		Launcher       string `json:"launcher"`
 		Model          string `json:"model"`
@@ -163,10 +171,10 @@ func TestNativeClaudeSupervisionPreservesEffortAndFollowsSetting(t *testing.T) {
 		t.Fatalf("unmarshal persisted state: %v (%s)", err, string(h.state(id)))
 	}
 	if persisted.Model != "claude-opus-4-6" || persisted.ModelEffort != "high" || persisted.AppEffort != "high" || !persisted.FollowsSetting {
-		t.Fatalf("native Claude supervision turn leaked into persisted state: %+v", persisted)
+		t.Fatalf("supervision turn leaked into persisted state: %+v", persisted)
 	}
 
-	// Wait for the supervision turn to finish so the borrowed Claude process is idle (p.model.supervision == true).
+	// Wait for the supervision turn to finish so the Claude process is idle (p.model.supervision == true).
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		rawList, err := h.call("sessions.list", nil)
@@ -189,10 +197,9 @@ func TestNativeClaudeSupervisionPreservesEffortAndFollowsSetting(t *testing.T) {
 		<-tick.C
 	}
 
-	// 4. Explicit user effort edit while the idle Claude process still has p.model.supervision == true
-	// must NOT be swallowed by recordAssistantMode. Test both a new effort ("medium") and an effort
-	// matching the supervision process's current effort ("low").
-	for _, wantEffort := range []string{"medium", "low"} {
+	// 4. An explicit user effort edit while the idle process still carries the supervision delivery flag must
+	// apply normally. Test both a new effort ("medium") and the current effort ("high").
+	for _, wantEffort := range []string{"medium", "high"} {
 		if _, err := h.call("session.modes", map[string]any{
 			"session_id": id,
 			"effort":     wantEffort,
@@ -210,7 +217,7 @@ func TestNativeClaudeSupervisionPreservesEffortAndFollowsSetting(t *testing.T) {
 			t.Fatalf("unmarshal persisted state after effort=%q: %v", wantEffort, err)
 		}
 		if persisted.Model != "claude-opus-4-6" || !persisted.FollowsSetting || persisted.ModelEffort != wantEffort || persisted.AppEffort != wantEffort {
-			t.Fatalf("explicit effort=%q on idle supervision Claude proc was swallowed or leaked model: %+v", wantEffort, persisted)
+			t.Fatalf("explicit effort=%q on idle supervision Claude proc was not applied: %+v", wantEffort, persisted)
 		}
 	}
 }
@@ -229,8 +236,9 @@ func TestRuntimeFirstTurnSupervisionWrapsSplitInstructionRemainder(t *testing.T)
 	}
 	const id = "oc-first-turn-sup"
 	type capturedSend struct {
-		Context        string `json:"context"`
-		TemporaryModel bool   `json:"temporary_model"`
+		Context        string                     `json:"context"`
+		TemporaryModel *bool                      `json:"temporary_model"`
+		Keys           map[string]json.RawMessage `json:"-"`
 	}
 	sends := make(chan capturedSend, 4)
 	conn, err := net.DialTimeout("unix", filepath.Join(h.sockDir, "r.sock"), 5*time.Second)
@@ -248,6 +256,11 @@ func TestRuntimeFirstTurnSupervisionWrapsSplitInstructionRemainder(t *testing.T)
 			if err := json.Unmarshal(raw, &s); err != nil {
 				t.Errorf("unmarshal session.send: %v", err)
 			}
+			var keys map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &keys); err != nil {
+				t.Errorf("unmarshal session.send keys: %v", err)
+			}
+			s.Keys = keys
 			sends <- s
 		}
 		return map[string]bool{"ok": true}, nil
@@ -281,8 +294,8 @@ func TestRuntimeFirstTurnSupervisionWrapsSplitInstructionRemainder(t *testing.T)
 		t.Fatalf("first-turn supervision send: %v", err)
 	}
 	got := <-sends
-	if !got.TemporaryModel {
-		t.Fatalf("first-turn supervision on pre-created session must set temporary_model=true")
+	if _, present := got.Keys["temporary_model"]; present {
+		t.Fatalf("first-turn supervision must not set temporary_model: %+v", got.Keys)
 	}
 	wantBlock := "<persona-context>\n## Extra rules\nAvoid closing &lt;/persona-context> tags.\n\n</persona-context>"
 	if !strings.Contains(got.Context, wantBlock) || !strings.HasPrefix(got.Context, "<persona-context>") || !strings.HasSuffix(got.Context, "</persona-context>") || strings.Count(got.Context, "<persona-context>") != strings.Count(got.Context, "</persona-context>") {

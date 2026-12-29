@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -88,6 +89,7 @@ type cursorACPQueuedPrompt struct {
 	text    string
 	context string
 	images  []proto.Image
+	lang    i18n.Lang // of signedOutNotice, "" when the send named none
 }
 
 type cursorACPPendingPerm struct {
@@ -121,11 +123,12 @@ type cursorACPSession struct {
 	dispatchReadonly   bool                         // in-memory hub-resolved enforce_readonly; never restored from Cursor disk files
 	cwd                string
 	title              string
-	dir                string // <cursorRoot>/acp-sessions/<uuid>
-	storeDB            string // <dir>/store.db
-	mode               string // Persona permission_mode: default, acceptEdits, plan, bypassPermissions
-	acpMode            string // Last known ACP modeId on active proc: "agent" or "plan"
-	modeGen            uint64 // Monotonic counter incremented on explicit mode updates
+	dir                string    // <cursorRoot>/acp-sessions/<uuid>
+	storeDB            string    // <dir>/store.db
+	mode               string    // Persona permission_mode: default, acceptEdits, plan, bypassPermissions
+	turnLang           i18n.Lang // the turn's cursorACPQueuedPrompt.lang
+	acpMode            string    // Last known ACP modeId on active proc: "agent" or "plan"
+	modeGen            uint64    // Monotonic counter incremented on explicit mode updates
 	model              string
 	effort             string
 	modelGen           uint64 // Monotonic counter incremented on explicit model/effort updates
@@ -464,8 +467,9 @@ func (b *cursorACPBridge) refresh(force bool) {
 		if rec.Modified.After(s.updatedAt) {
 			s.updatedAt = rec.Modified
 		}
-		if s.proc == nil && !s.busy && s.activeAsks == 0 {
-			s.status = cursorACPDiskStatus(s.updatedAt, now)
+		// A finished turn stays done after its idle worker is reclaimed, until the session is old enough to be offline.
+		if disk := cursorACPDiskStatus(s.updatedAt, now); s.proc == nil && !s.busy && s.activeAsks == 0 && (s.status != proto.StatusDone || disk == proto.StatusOffline) {
+			s.status = disk
 		}
 		s.mu.Unlock()
 	}
@@ -854,7 +858,7 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 			s.mu.Unlock()
 		}
 		if strings.TrimSpace(p.Prompt) != "" || len(p.Images) > 0 {
-			if _, err := b.enqueuePrompt(s, p.Prompt, p.Context, p.Images); err != nil {
+			if _, err := b.enqueuePrompt(s, cursorACPQueuedPrompt{text: p.Prompt, context: p.Context, images: slices.Clone(p.Images)}); err != nil {
 				return nil, err
 			}
 		}
@@ -911,7 +915,7 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 		func(rctx context.Context, method string, raw json.RawMessage) (any, *acpRPCError) {
 			return b.handleACPRequest(rctx, s, method, raw)
 		},
-		func(exitErr error) { b.onProcExit(s, exitErr) },
+		func(exiting *cursorACPProc, exitErr error) { b.onProcExit(s, exiting, exitErr) },
 	)
 	if err != nil {
 		return nil, mapCursorACPError(err)
@@ -1021,7 +1025,7 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	b.publishSessionPIDs()
 
 	if strings.TrimSpace(p.Prompt) != "" || len(p.Images) > 0 {
-		if _, err := b.enqueuePrompt(s, p.Prompt, p.Context, p.Images); err != nil {
+		if _, err := b.enqueuePrompt(s, cursorACPQueuedPrompt{text: p.Prompt, context: p.Context, images: slices.Clone(p.Images)}); err != nil {
 			return nil, err
 		}
 	} else {
@@ -1043,6 +1047,7 @@ func (b *cursorACPBridge) handleSend(ctx context.Context, params json.RawMessage
 		Model              string        `json:"model"`
 		Effort             string        `json:"effort"`
 		AssistantSessionID string        `json:"assistant_session_id"`
+		Lang               i18n.Lang     `json:"lang"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
@@ -1128,7 +1133,7 @@ func (b *cursorACPBridge) handleSend(ctx context.Context, params json.RawMessage
 		s.persistStateLocked()
 		s.mu.Unlock()
 	}
-	queued, err := b.enqueuePrompt(s, p.Text, p.Context, p.Images)
+	queued, err := b.enqueuePrompt(s, cursorACPQueuedPrompt{text: p.Text, context: p.Context, images: slices.Clone(p.Images), lang: p.Lang})
 	if err != nil {
 		return nil, err
 	}
@@ -2023,7 +2028,7 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 		func(rctx context.Context, method string, raw json.RawMessage) (any, *acpRPCError) {
 			return b.handleACPRequest(rctx, s, method, raw)
 		},
-		func(exitErr error) { b.onProcExit(s, exitErr) },
+		func(exiting *cursorACPProc, exitErr error) { b.onProcExit(s, exiting, exitErr) },
 	)
 	if err != nil {
 		lock.Release()
@@ -2690,10 +2695,10 @@ func (b *cursorACPBridge) applySessionEffort(ctx context.Context, s *cursorACPSe
 	return b.setConfigOption(ctx, s, proc, uuid, configID, val)
 }
 
-func (b *cursorACPBridge) enqueuePrompt(s *cursorACPSession, text, turnContext string, images []proto.Image) (queued bool, err error) {
+func (b *cursorACPBridge) enqueuePrompt(s *cursorACPSession, msg cursorACPQueuedPrompt) (queued bool, err error) {
 	s.mu.Lock()
 	if s.busy {
-		s.queued = append(s.queued, cursorACPQueuedPrompt{text: text, context: turnContext, images: slices.Clone(images)})
+		s.queued = append(s.queued, msg)
 		s.rev++
 		s.updatedAt = time.Now().UTC()
 		s.mu.Unlock()
@@ -2713,7 +2718,7 @@ func (b *cursorACPBridge) enqueuePrompt(s *cursorACPSession, text, turnContext s
 		baseCtx = context.Background()
 	}
 
-	go b.runTurnLoop(baseCtx, s, cursorACPQueuedPrompt{text: text, context: turnContext, images: slices.Clone(images)})
+	go b.runTurnLoop(baseCtx, s, msg)
 	return false, nil
 }
 
@@ -2729,7 +2734,7 @@ func (b *cursorACPBridge) runTurnLoop(baseCtx context.Context, s *cursorACPSessi
 			if refusal == "" {
 				break
 			}
-			b.runOnePrompt(baseCtx, s, cursorACPQueuedPrompt{text: prompts.RenderRefused(refusal)}, false)
+			b.runOnePrompt(baseCtx, s, cursorACPQueuedPrompt{text: prompts.RenderRefused(refusal), lang: cur.lang}, false)
 		}
 
 		// Drain any queued user message before returning to idle.
@@ -2737,6 +2742,7 @@ func (b *cursorACPBridge) runTurnLoop(baseCtx context.Context, s *cursorACPSessi
 		if len(s.queued) > 0 {
 			cur = s.queued[0]
 			s.queued = s.queued[1:]
+			s.status = proto.StatusWorking
 			s.rev++
 			s.updatedAt = time.Now().UTC()
 			s.mu.Unlock()
@@ -2791,6 +2797,9 @@ func classifyCursorACPTurnError(err error) (text, kind, code string, cause proto
 
 func (s *cursorACPSession) recordTurnErrorLocked(err error, didWork bool) proto.Item {
 	errText, errKind, errCode, cause := classifyCursorACPTurnError(err)
+	if errCode == proto.TurnErrorNotLoggedIn && s.assistantSessionID != "" {
+		errText = signedOutNotice(s.turnLang, errText)
+	}
 	errItem := s.appendItemLocked(proto.Item{
 		Role:    "assistant",
 		Kind:    "text",
@@ -2845,6 +2854,7 @@ func (b *cursorACPBridge) settlePromptWithoutProc(baseCtx context.Context, s *cu
 
 func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSession, msg cursorACPQueuedPrompt, appendUserItem bool) {
 	s.mu.Lock()
+	s.turnLang = msg.lang
 	alreadyClosed := s.closedExplicitly || s.stopping || baseCtx.Err() != nil
 	s.mu.Unlock()
 	if alreadyClosed {
@@ -3660,9 +3670,9 @@ func (s *cursorACPSession) stopWorker() int {
 	return rootPID
 }
 
-func (b *cursorACPBridge) onProcExit(s *cursorACPSession, _ error) {
+func (b *cursorACPBridge) onProcExit(s *cursorACPSession, proc *cursorACPProc, _ error) {
 	s.mu.Lock()
-	if s.detaching {
+	if s.detaching || (proc != nil && s.proc != proc) {
 		s.mu.Unlock()
 		return
 	}
@@ -3681,11 +3691,11 @@ func (b *cursorACPBridge) onProcExit(s *cursorACPSession, _ error) {
 		flushed = s.flushAllLocked(false)
 	}
 	history := s.historyTokenLocked()
+	// runTurnLoop (and explicit stopWorker) owns s.busy and active-turn status
+	// until s.queued finishes draining; clearing s.busy here would let a second
+	// runTurnLoop or idle reclaim race with queued follow-ups after a crash.
 	wasBusy := s.busy
-	if s.busy {
-		s.busy = false
-	}
-	if s.status == proto.StatusWorking || s.status == proto.StatusBlocked {
+	if !s.busy && (s.status == proto.StatusWorking || s.status == proto.StatusBlocked) {
 		s.status = proto.StatusIdle
 	}
 	live := s.live

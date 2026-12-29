@@ -213,7 +213,7 @@ class CardToReadShotsTest {
                                 onResolve = { _, _ -> },
                                 onTerminal = null,
                                 onOverlay = {},
-                                onStop = {},
+                                stopFor = { {} },
                             )
                         }
                     }

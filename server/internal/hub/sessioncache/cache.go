@@ -18,6 +18,7 @@ import (
 	"errors"
 	"net/url"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -241,11 +242,35 @@ func QueryFrom(q url.Values) Query {
 	}
 }
 
+// ApplyItemsRPCParams copies the incremental cursor and boolean presentation flags from an HTTP session.items query
+// into the node RPC params map. When both after_seq and fold_work=1 are requested, it also sets fold_after: true so
+// a newer node knows this hub excludes folded after_seq pages from sessioncache (an older or rolled-back hub omits
+// fold_after and receives unfolded raw rows).
+func ApplyItemsRPCParams(params map[string]any, q url.Values) {
+	if params == nil {
+		return
+	}
+	if q.Has("after_seq") { // what came after the app's newest item (background sync); has_more is meaningless here
+		params["after_seq"] = atoi(q.Get("after_seq"))
+	}
+	for _, key := range [...]string{"lazy_images", "fold_work", "fold_background", "timeline_meta"} {
+		if q.Get(key) == "1" {
+			params[key] = true
+		}
+	}
+	if q.Has("after_seq") && q.Get("fold_work") == "1" {
+		params["fold_after"] = true
+	}
+}
+
 // cacheable reports whether the query may be answered from or stored in the hot tail cache. A background fold is a
 // turns-only, latest-page projection with its own compressed shape, so it is cached under its own foldBackground
-// identity but never mixed with raw or fold_work entries.
+// identity but never mixed with raw or fold_work entries. A folded page after a seq is neither: chats continue from
+// raw after_seq rows, which its folds must not replace and cannot be answered from.
 func (q Query) cacheable() bool {
-	return !q.strict && !q.userInputs && !q.includeBeforeClear && !q.foldRange && !q.timelineMeta && q.foldClasses == ""
+	return !q.strict && !q.userInputs && !q.includeBeforeClear && !q.foldRange && !q.timelineMeta && q.foldClasses == "" &&
+		!(q.after && q.foldWork) &&
+		(!q.foldBackground || q.backgroundFoldQuery())
 }
 
 // Kind names which read q is, the way telemetry sends it as persona.items.read (navigation reads, which never reach the
@@ -284,7 +309,7 @@ var (
 	AnswerImages       = Answer{"images"}        // cached without its images, and this read wants them
 	AnswerRange        = Answer{"range"}         // the cached span does not cover what this read asks
 	AnswerAssistant    = Answer{"assistant"}     // an assistant conversation, which the cache never holds
-	AnswerNotCacheable = Answer{"not_cacheable"} // a strict, user-input, before-clear or fold-range read
+	AnswerNotCacheable = Answer{"not_cacheable"} // a strict, user-input, before-clear, fold-range or folded after_seq read
 )
 
 // String is the answer's name.
@@ -299,14 +324,19 @@ func (q Query) backgroundFoldQuery() bool {
 	return q.foldBackground && q.turns > 0 && !q.after && q.beforeSeq == 0 && !q.foldRange && !q.strict
 }
 
-// atoi matches the hub's query parsing: leading decimal digits, zero when there are none.
+// atoi matches the hub's query parsing: non-negative decimal digits, zero on empty, non-digit, or int overflow.
 func atoi(s string) int {
-	n := 0
-	for _, c := range s {
-		if c < '0' || c > '9' {
+	if s == "" {
+		return 0
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
 			return 0
 		}
-		n = n*10 + int(c-'0')
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0
 	}
 	return n
 }
@@ -363,9 +393,10 @@ type entry struct {
 // or an offline fallback carrying a stale ticket is rejected. The epoch lives in fences independently of the
 // entries map, so evicting or deleting the cached entry does not forget the invalidation.
 type Ticket struct {
-	key    Key
-	epoch  uint64
-	global uint64
+	key        Key
+	epoch      uint64
+	machineGen uint64
+	global     uint64
 }
 
 // fenceState records the latest invalidation epoch for one key and when it happened, so the fence map can be
@@ -390,6 +421,9 @@ type Cache struct {
 	// fences is the independent invalidation record keyed by conversation. It must never be cleared by entry
 	// eviction: a late read's ticket is validated against it even after its entry is gone.
 	fences map[Key]fenceState
+	// machineGen tracks per-machine invalidation generations so InvalidateMachine also fences cold in-flight
+	// read tickets for keys that have no cached entry or per-key fence record yet.
+	machineGen map[string]uint64
 	// generation is bumped by a cache-wide Clear and fences every ticket minted before it.
 	generation uint64
 	total      int
@@ -404,7 +438,7 @@ func (c *Cache) BeginRead(key Key) Ticket {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return Ticket{key: key, epoch: c.fenceEpochLocked(key), global: c.generation}
+	return Ticket{key: key, epoch: c.fenceEpochLocked(key), machineGen: c.machineGen[key.machineID], global: c.generation}
 }
 
 // TicketValid reports whether t is still the current fence for its key.
@@ -425,7 +459,7 @@ func (c *Cache) fenceEpochLocked(key Key) uint64 {
 }
 
 func (c *Cache) ticketValidLocked(t Ticket) bool {
-	return c.generation == t.global && c.fenceEpochLocked(t.key) == t.epoch
+	return c.generation == t.global && c.machineGen[t.key.machineID] == t.machineGen && c.fenceEpochLocked(t.key) == t.epoch
 }
 
 // bumpFenceLocked invalidates every ticket minted for key before this moment.
@@ -508,27 +542,33 @@ func (c *Cache) Invalidate(machineID, sessionID string) {
 	c.deleteLocked(k)
 }
 
-// InvalidateMachine forgets every conversation of one computer and invalidates their in-flight tickets.
+// InvalidateMachine forgets every conversation of one computer and invalidates their in-flight tickets,
+// including cold read tickets for keys without an existing entry or per-key fence.
 func (c *Cache) InvalidateMachine(machineID string) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	seen := map[Key]struct{}{}
+	if c.machineGen == nil {
+		c.machineGen = map[string]uint64{}
+	}
+	c.machineGen[machineID]++
+	if len(c.machineGen) > maxFenceKeys {
+		// Fail closed on overflow so unbounded machine IDs cannot grow machineGen without bound.
+		c.generation++
+		c.machineGen = nil
+		c.fences = nil
+	}
 	for k := range c.entries {
 		if k.machineID == machineID {
-			seen[k] = struct{}{}
+			c.deleteLocked(k)
 		}
 	}
 	for k := range c.fences {
 		if k.machineID == machineID {
-			seen[k] = struct{}{}
+			delete(c.fences, k)
 		}
-	}
-	for k := range seen {
-		c.bumpFenceLocked(k)
-		c.deleteLocked(k)
 	}
 }
 
@@ -543,6 +583,7 @@ func (c *Cache) Clear() {
 	c.generation++
 	c.entries = nil
 	c.fences = nil
+	c.machineGen = nil
 	c.total = 0
 }
 
@@ -554,6 +595,20 @@ func (c *Cache) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.entries)
+}
+
+// Tip returns the highest cached transcript sequence and history token for key, if cached.
+func (c *Cache) Tip(key Key) (seq int, history string, ok bool) {
+	if c == nil {
+		return 0, "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entries[key]
+	if e == nil || e.history == "" {
+		return 0, "", false
+	}
+	return e.coveredTo, e.history, true
 }
 
 func (c *Cache) deleteLocked(k Key) {
@@ -712,7 +767,7 @@ func mergeItems(existing, incoming []proto.Item, replaceThrough int) []proto.Ite
 	}
 	for _, it := range incoming {
 		if i, ok := index[it.ID]; ok && it.ID != "" {
-			if it.Seq > replaceThrough && out[i].Seq <= replaceThrough {
+			if out[i].Seq > replaceThrough && it.Seq < out[i].Seq {
 				// An item beyond the replaced range is kept when the incoming copy is older.
 				continue
 			}
@@ -760,7 +815,7 @@ func (c *Cache) insertLocked(e *entry) {
 	}
 	trimLocked(e)
 	e.imagesLazy = !imagesComplete(e.items)
-	if e.bytes > MaxBytes {
+	if e.bytes > MaxBytesPerSession || e.bytes > MaxBytes {
 		return
 	}
 	// Trimming empties the item slice only when a single seq group is itself larger than the per-session budget.
@@ -796,12 +851,10 @@ func (c *Cache) touchLocked(e *entry) {
 	e.lastUsed = c.stampLocked()
 }
 
-// recountLocked recomputes an in-map entry's footprint after an in-place metadata change (such as tail branches)
-// that bypasses insertLocked, keeping c.total exact.
+// recountLocked enforces per-session and global byte budgets after an in-place metadata change (such as
+// tail branches), keeping c.total exact and within MaxBytes.
 func (c *Cache) recountLocked(e *entry) {
-	old := e.bytes
-	e.bytes = entryBytes(e)
-	c.total += e.bytes - old
+	c.insertLocked(e)
 }
 
 // Answer serves q from the cache the way the hub's items read asks it first: while the computer cannot be reached
@@ -984,23 +1037,31 @@ func (c *Cache) storeLatestLocked(key Key, session Session, q Query, p Page, ite
 			if e.folded || e.foldBackground {
 				return
 			}
+			// Do not let an older in-flight lazy-image read overwrite a newer full-image tail with placeholders.
+			if !e.imagesLazy && next.imagesLazy {
+				return
+			}
 			// A push advanced the cache while this read was in flight: keep the newer tail and refresh
-			// the items this page covers.
-			if p.hasMore && next.coveredFrom > e.coveredTo {
+			// the items this page covers, without splicing a disjoint older window across a gap.
+			if next.coveredTo < e.coveredFrom {
 				return
 			}
 			e.items = mergeItems(e.items, items, next.coveredTo)
-			if p.hasMore && next.coveredFrom < e.coveredFrom {
+			switch {
+			case next.coveredFrom < e.coveredFrom:
 				e.coveredFrom = next.coveredFrom
+				e.older = next.older
+			case next.coveredFrom == e.coveredFrom:
+				e.older = e.older && next.older
 			}
-			e.older = e.older || older
 			sortItems(e.items)
 			c.insertLocked(e)
 			return
 		} else if e.coveredTo >= next.coveredFrom {
 			// Overlapping coverage: keep the older cached items the new page did not carry and extend.
 			// Folded responses are authoritative for their exact window; replacing them avoids mixing
-			// windows folded for different pages.
+			// windows folded for different pages. Avoid splicing lazy older placeholders into a full-image
+			// page, which would re-mark the entry imagesLazy and force repeated AnswerImages misses.
 			if !e.folded && !e.foldBackground && e.coveredFrom < next.coveredFrom && e.newPageCoversPendingProjection(next) {
 				olderItems := make([]proto.Item, 0)
 				for _, it := range e.items {
@@ -1008,9 +1069,11 @@ func (c *Cache) storeLatestLocked(key Key, session Session, q Query, p Page, ite
 						olderItems = append(olderItems, it)
 					}
 				}
-				next.items = mergeItems(olderItems, items, next.coveredTo)
-				next.coveredFrom = e.coveredFrom
-				next.older = e.older
+				if next.imagesLazy || imagesComplete(olderItems) {
+					next.items = mergeItems(olderItems, items, next.coveredTo)
+					next.coveredFrom = e.coveredFrom
+					next.older = e.older
+				}
 			}
 			// When the new page does not re-cover the old entry's unreplaced projected interval, keep only the
 			// new window (next already carries its own paging frontier: coveredFrom and older from hasMore).
@@ -1177,7 +1240,7 @@ func (c *Cache) storeAfterLocked(key Key, session Session, q Query, p Page, item
 			if reread {
 				e.items = dropProjectedTail(e.items, floor, to)
 			}
-			e.items = mergeItems(e.items, itemsAfter(items, e.coveredFrom), intOf(p.span.toSeq))
+			e.items = mergeItems(e.items, itemsAfter(items, e.coveredFrom), to)
 			if to >= e.coveredTo {
 				e.coveredTo = to
 				e.atEnd = atEnd
@@ -1233,9 +1296,9 @@ func (c *Cache) storeAfterLocked(key Key, session Session, q Query, p Page, item
 			if reread {
 				e.items = dropProjectedTail(e.items, floor, to)
 			}
-			e.items = mergeItems(e.items, itemsAfter(items, from), e.coveredTo)
+			e.items = mergeItems(e.items, itemsAfter(items, from), to)
 			e.coveredFrom = from
-			e.older = e.older || older
+			e.older = e.coveredFrom > 0 && (e.older || older)
 			if to >= e.coveredTo {
 				e.coveredTo = to
 				e.atEnd = atEnd
@@ -1342,7 +1405,7 @@ func (c *Cache) ApplyPushFrame(key Key, session Session, span Span, moreAfter, b
 		newer = to
 	}
 	oldCoveredTo := e.coveredTo
-	e.items = mergeItems(e.items, itemsAfter(raw, min(from, e.coveredFrom)), e.coveredTo)
+	e.items = mergeItems(e.items, itemsAfter(raw, min(from, e.coveredFrom)), newer)
 	if newer > e.coveredTo {
 		e.coveredTo = newer
 	}
@@ -1404,10 +1467,16 @@ func entryPage(e *entry, items []proto.Item, hasMore bool, to int) Page {
 }
 
 func serveStaleLocked(e *entry, q Query) (Page, bool) {
+	if q.after {
+		if q.foldBackground || e.folded || e.foldBackground || !q.lazyImages && e.imagesLazy {
+			return Page{}, false
+		}
+		return serveStaleAfterLocked(e, q)
+	}
 	if p, ok := serveLocked(e, q); ok {
 		return p, true
 	}
-	if q.after || q.foldBackground || e.folded || e.foldBackground || !q.lazyImages && e.imagesLazy {
+	if q.foldBackground || e.folded || e.foldBackground || !q.lazyImages && e.imagesLazy {
 		return Page{}, false
 	}
 	if q.foldWork {
@@ -1459,6 +1528,52 @@ func sliceTailItems(all []proto.Item, q Query) ([]proto.Item, bool) {
 		start--
 	}
 	return cloneItems(all[start:end]), start > 0
+}
+
+// serveStaleAfterLocked serves contiguous cached items after q.afterSeq when the node is
+// unavailable, regardless of whether e.atEnd was true when cached. It preserves strict
+// contiguity (coveredFrom <= afterSeq < coveredTo), requires forward progress (at least
+// one cached item after afterSeq so zero-progress tails still surface an error when the
+// session revision may have advanced), preserves live-projection watermarks, and always
+// sets moreAfter=true because a stale cache cannot prove an unreachable node has no newer items.
+func serveStaleAfterLocked(e *entry, q Query) (Page, bool) {
+	n := q.afterSeq
+	if e.committedToSeq != nil {
+		if n <= *e.committedToSeq || e.rereadThrough != nil || unreplacedFrontier(e) < *e.committedToSeq {
+			return Page{}, false
+		}
+	}
+	if n < e.coveredFrom || n >= e.coveredTo {
+		return Page{}, false
+	}
+	all := make([]proto.Item, 0, len(e.items))
+	for _, it := range e.items {
+		if it.Seq > n {
+			all = append(all, it)
+		}
+	}
+	if len(all) == 0 {
+		return Page{}, false
+	}
+	truncated := false
+	if len(all) > maxAfterItems {
+		end := maxAfterItems
+		for end < len(all) && all[end].Seq == all[end-1].Seq {
+			end++
+		}
+		truncated = end < len(all)
+		all = all[:end]
+	}
+	to := max(e.coveredTo, n)
+	if truncated && len(all) > 0 {
+		to = all[len(all)-1].Seq
+	}
+	from := n
+	return Page{
+		items: all, tailBranches: cloneBranches(e.tailBranches), committedToSeq: cloneInt(e.committedToSeq),
+		hasMore: false, moreAfter: true,
+		span: Span{history: e.history, fromSeq: &from, toSeq: &to, clearFloorSeq: e.clear.ptr()},
+	}, true
 }
 
 // itemsAfter are the items an entry covering what follows from can hold of an after_seq page or a pushed frame. Either may

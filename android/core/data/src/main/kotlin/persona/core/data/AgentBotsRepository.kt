@@ -32,14 +32,20 @@ class AgentBotsRepository(
 ) : AgentBots {
     private val state = MutableStateFlow<List<AgentBot>>(emptyList())
     override val bots: Flow<List<AgentBot>> = state.asStateFlow()
+    private val restoredState = MutableStateFlow(snapshots == null)
+    override val restored: Flow<Boolean> = restoredState.asStateFlow()
 
-    private val restored = scope.async {
-        snapshots.restore<List<AgentBot>>(SNAPSHOT_KEY)?.let { state.value = it }
+    private val restoredJob = scope.async {
+        try {
+            snapshots.restore<List<AgentBot>>(SNAPSHOT_KEY)?.let { state.value = it }
+        } finally {
+            restoredState.value = true
+        }
     }
 
     override suspend fun follow() = withContext(Dispatchers.IO) {
         coroutineScope {
-            restored.await()
+            restoredJob.await()
             // A burst of changes is one more read, not one each; one that comes during a read is read after it.
             val due = Channel<Unit>(Channel.CONFLATED).apply { trySend(Unit) }
             launch(start = CoroutineStart.UNDISPATCHED) {

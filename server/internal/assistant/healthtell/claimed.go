@@ -39,7 +39,7 @@ var ErrHealthDisabled = errors.New("health delivery is disabled")
 // through the same reservation and send machinery as the legacy worker. It never runs a background loop: the plugin's
 // worker is the single owner in CLAIMED authority.
 func (c *Component) DeliverClaimed(ctx context.Context, id, text, key string) (ClaimedDelivery, error) {
-	if gate, ok := c.host.(healthDisabledHost); ok && gate.HealthDisabled() {
+	if c.isHealthDisabled() {
 		return ClaimedDelivery{disabled: true}, ErrHealthDisabled
 	}
 	st, ok := c.host.Store().(claimedTellStore)

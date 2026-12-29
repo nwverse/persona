@@ -89,7 +89,7 @@ func TestAccessForKeepsReadOnlyReads(t *testing.T) {
 	for _, name := range []string{
 		"kb_search", "todo_list", "task_get", "conversation_read", "agent_read",
 		"expand_event",
-		"direction_get", "inbox_get", "mail_read", "meeting_bookings", "github_read",
+		"direction_get", "inbox_get", "mail_read", "mail_mailboxes", "meeting_bookings", "github_read",
 		"subscription_dry_run", "rulebook_read", "cloud_hosts", "phone_write_queue_list",
 		"model_profile_get", "view_get", "owner_messages", "bgjob_status", "dispatch_read",
 	} {
@@ -100,13 +100,6 @@ func TestAccessForKeepsReadOnlyReads(t *testing.T) {
 }
 
 func TestCodeModeAllowedProjection(t *testing.T) {
-	if CodeModeEnabled(nil) {
-		t.Fatal("unset must be off")
-	}
-	on := true
-	if !CodeModeEnabled(&on) {
-		t.Fatal("explicit true must be on")
-	}
 	// Only owner assistant, non-guest, full tool set.
 	if !CodeModeAllowed(true, true, false, "") {
 		t.Fatal("owner full set should allow")

@@ -86,6 +86,12 @@ data class Hello(
         (imageLimits ?: ImageLimitsTable.Standard).forAgent(agent)
 }
 
+/** The event, and the client feature that asks for it, that replaces a hello's features on the same socket. */
+const val FeaturesChangedFeature = "features_changed"
+
+/** The features and public layout owner a hello to this socket would carry now, replacing the ones it had. */
+data class FeaturesChangedEvent(val features: List<String>, val uiPlacementsOwner: UIPlacementOwnerRef?) : ServerEvent
+
 @KeepGeneratedSerializer
 @Serializable(with = HubMeshSerializer::class)
 data class HubMesh(val hubs: List<MeshHub> = emptyList())
@@ -526,6 +532,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
         val type = (obj["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content
         return when (type) {
             "hello" -> input.json.decodeFromJsonElement<Hello>(obj)
+            FeaturesChangedFeature -> input.json.decodeFromJsonElement<Hello>(obj).let { FeaturesChangedEvent(it.features, it.uiPlacementsOwner) }
             "ui_placements_changed" -> UIPlacementsChangedEvent(input.json.decodeFromJsonElement(obj))
             "items" -> input.json.decodeFromJsonElement<ItemsEvent>(obj)
             "sessions" -> input.json.decodeFromJsonElement<SessionsEvent>(obj).let { event ->
@@ -610,6 +617,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             }
             "assistant_saved_prompts" -> input.json.decodeFromJsonElement<SavedPromptsEvent>(obj)
             "assistant_starred" -> input.json.decodeFromJsonElement<StarredMessagesEvent>(obj)
+            "assistant_message_reactions" -> input.json.decodeFromJsonElement<MessageReactionsEvent>(obj)
             "conversation_topics" -> input.json.decodeFromJsonElement<ConversationTopicsEvent>(obj).also {
                 require(it.conversation.isNotBlank()) { "A conversation_topics event names its conversation" }
             }
@@ -661,6 +669,8 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
         val output = encoder as? JsonEncoder ?: throw SerializationException("Events require JSON")
         val (type, payload) = when (value) {
             is Hello -> "hello" to output.json.encodeToJsonElement(value)
+            is FeaturesChangedEvent -> FeaturesChangedFeature to
+                output.json.encodeToJsonElement(Hello(features = value.features, uiPlacementsOwner = value.uiPlacementsOwner))
             is UIPlacementsChangedEvent -> "ui_placements_changed" to output.json.encodeToJsonElement(value.invalidation)
             is ItemsEvent -> "items" to output.json.encodeToJsonElement(value)
             is SessionRowEvent -> "session" to output.json.encodeToJsonElement(value)
@@ -709,6 +719,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is AssistantTrayEvent -> "assistant_tray" to output.json.encodeToJsonElement(value)
             is SavedPromptsEvent -> "assistant_saved_prompts" to output.json.encodeToJsonElement(value)
             is StarredMessagesEvent -> "assistant_starred" to output.json.encodeToJsonElement(value)
+            is MessageReactionsEvent -> "assistant_message_reactions" to output.json.encodeToJsonElement(value)
             is ConversationTopicsEvent -> "conversation_topics" to output.json.encodeToJsonElement(value)
             is NavigationEvent -> "navigation" to NavigationWire.json(value.record)
             is WorkspaceBoardEvent -> "workspace_board" to output.json.encodeToJsonElement(value)
@@ -829,3 +840,12 @@ object KnowledgeSelectionEventSerializer : WireSerializer<KnowledgeSelectionEven
 object SubscriptionEventSerializer : WireSerializer<SubscriptionEvent>(SubscriptionEvent.generatedSerializer())
 object ExtensionOperationEventSerializer : WireSerializer<ExtensionOperationEvent>(ExtensionOperationEvent.generatedSerializer())
 object ExtensionAuthEventSerializer : WireSerializer<ExtensionAuthEvent>(ExtensionAuthEvent.generatedSerializer())
+
+@Serializable
+data class MessageReactionsEvent(
+    @SerialName("machine_id") val machineId: String,
+    @SerialName("session_id") val sessionId: String,
+    val history: String,
+    val revision: Long,
+    val manager: String? = null,
+) : ServerEvent

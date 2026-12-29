@@ -59,7 +59,7 @@ class PermissionModeNamesTest(unittest.TestCase):
 
         for mode in MODES:
             if mode == "default":
-                # An unset mode falls back to the shared Default permissions name, as web's perm_default does.
+                # An unset mode falls back to the shared Default permissions name.
                 pattern = r'default:\s*fallbackToDefault\s*\?\s*String\(localized:\s*"([^"]+)"'
             else:
                 pattern = rf'case\s+"{re.escape(mode)}":\s*(?:String\(localized:\s*"([^"]+)"|AgentPermissionCopy\.modeTitle\("{re.escape(mode)}"\))'

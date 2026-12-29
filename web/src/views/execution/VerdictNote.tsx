@@ -8,14 +8,26 @@ import { effortTitle } from "../../lib/session-actions";
 import { Button, Pill } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 
-/** An alternative in words: model · effort · engine · channel (the dimensions it names). */
+/** An alternative in words: model · effort · engine · channel (the dimensions it names). An engine's own sign-in goes
+ *  without saying, and a computer's own launcher by its name alone. */
 export function specText(catalog: ExecutionCatalog | null | undefined, spec: ExecutionSpec): string {
   return [
     spec.model ? modelLabel(catalog, spec.model) : "",
     spec.effort ? effortTitle(spec.effort) : "",
     runtimeLabel(spec.runtime),
-    channelLabel(catalog, spec.channel),
+    spec.runtime && spec.channel === `native:${spec.runtime}` ? "" : spec.channel?.startsWith("shell:") ? spec.channel.slice("shell:".length) : channelLabel(catalog, spec.channel),
   ].filter(Boolean).join(" · ");
+}
+
+/** Why the combination is blocked: the hub's words, but an engine the computer lacks by its product name, with `model`,
+ *  which can't run for that. */
+export function blockedText(catalog: ExecutionCatalog | null | undefined, verdict: CombinationVerdict, machine?: string, model?: string): string {
+  const first = verdict.reasons?.[0], name = catalog?.machines.find((m) => m.machine === machine)?.name;
+  if (first?.code === "runtime_not_ready" && verdict.spec.runtime && name) {
+    const what = { machine: name, runtime: runtimeLabel(verdict.spec.runtime) };
+    return model ? t("execution.runtime_missing_model", { ...what, model: modelLabel(catalog, model) }) : t("execution.runtime_missing", what);
+  }
+  return first?.text || t("execution.blocked_generic");
 }
 
 const ICON: Record<string, IconName> = {
@@ -28,9 +40,11 @@ const ICON: Record<string, IconName> = {
   model_unlisted: "info",
 };
 
-export function VerdictNote({ verdict, catalog, onReplace, busy }: {
+export function VerdictNote({ verdict, catalog, machine, onReplace, busy }: {
   verdict: CombinationVerdict | null | undefined;
   catalog?: ExecutionCatalog | null;
+  /** The computer the verdict is about, whose name a missing engine is said with. */
+  machine?: string;
   /** One alternative was tapped: the form takes it. Absent: the alternatives are only named. */
   onReplace?: (spec: ExecutionSpec) => void;
   busy?: boolean;
@@ -38,13 +52,12 @@ export function VerdictNote({ verdict, catalog, onReplace, busy }: {
   if (!verdict || verdict.level === "allowed") return null;
   const reasons = verdict.reasons ?? [];
   if (verdict.level === "blocked") {
-    const first = reasons[0];
     const alternatives = verdict.alternatives ?? [];
     return (
       <div role="alert" data-verdict="blocked" className="flex min-w-0 flex-col gap-2 rounded-control bg-inset px-3 py-2 text-label text-red">
         <div className="flex min-w-0 items-start gap-2">
           <Icon name="alertCircle" size={13} stroke={2} className="mt-0.5 shrink-0" />
-          <span className="min-w-0 flex-1 break-words">{first?.text || t("execution.blocked_generic")}</span>
+          <span className="min-w-0 flex-1 break-words">{blockedText(catalog, verdict, machine)}</span>
         </div>
         {alternatives.length > 0 && (
           <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-ink-2">

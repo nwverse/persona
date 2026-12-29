@@ -1,4 +1,11 @@
 import type { ShellContribution, ShellProjection } from "../../core/ui-contracts";
+import { webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import {
+  findResolvedRegion,
+  resolveRegionPlacements,
+  type ReleasedRegionSpec,
+  type ResolvedUIPlacementRegion,
+} from "../../lib/ui-placements-resolve";
 import type { MenuItem } from "../../ui/menu-model";
 
 // Fixed controls keep their native position. Only previously shipped keys have a fallback
@@ -13,15 +20,30 @@ type FixedBinding = {
   }
 }[ShellContribution["region"]];
 
-export function fixedChatKeys(sheet: readonly ShellProjection[], binding: FixedBinding): ReadonlySet<string> {
-  const bucket = sheet.find((item) => item.region_id === binding.region);
+export function fixedChatKeys(
+  sheet: readonly ShellProjection[],
+  binding: FixedBinding,
+  resolved?: readonly ResolvedUIPlacementRegion[],
+  formFactor: UIPlacementFormFactor = "regular",
+): ReadonlySet<string> {
+  const entries = Object.entries(binding.entries) as [string, FixedEntry][];
+  const spec: ReleasedRegionSpec<string> = {
+    regionId: binding.region,
+    countRule: "none",
+    entries: entries.map(([id, entry]) => ({
+      id,
+      visibility: (typeof entry === "string" ? binding.shipped : (entry.shipped ?? binding.shipped)) ?? "hidden",
+    })),
+  };
+  const applied = resolveRegionPlacements(undefined, formFactor, spec, {
+    bucket: sheet.find((item) => item.region_id === binding.region),
+    resolvedRegion: findResolvedRegion(resolved, webUIPlacementScope(formFactor), binding.region),
+  });
   const keys = new Set<string>();
   const prefixLen = binding.prefix?.length ?? 0;
-  for (const [id, entry] of Object.entries(binding.entries)) {
+  for (const [id, entry] of entries) {
     const key = typeof entry === "string" ? id.slice(prefixLen) : entry.key;
-    const shipped = typeof entry === "string" ? binding.shipped : (entry.shipped ?? binding.shipped);
-    const accepted = bucket?.entries?.find((item) => item.id === id && item.binding?.hosts.includes("web"));
-    const visibility = accepted?.visibility ?? shipped ?? "hidden";
+    const visibility = applied.visibility[id];
     if (visibility === "pinned" || visibility === "more") keys.add(key);
   }
   return keys;

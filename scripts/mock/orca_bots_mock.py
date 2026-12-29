@@ -42,7 +42,7 @@ BOTS = (
 )
 NO_CHAT = "sorter"  # no list has its chat
 HIDDEN_FOLDER = {"machine": "studio", "pattern": "~/quiet/*"}  # Settings > Agents' hidden folders: "Backup keeper"
-STATE = {"old": False, "changed": {}, "sent": {}, "hidden": {}}
+STATE = {"old": False, "sources_off": False, "changed": {}, "sent": {}, "hidden": {}}
 START = int(time.time())  # what the bots' last activity counts back from: a row holds still between reads
 
 
@@ -131,6 +131,8 @@ def list_sessions(h, req):
 
 
 def list_sources(h, req):
+    if STATE["sources_off"]:
+        return h.send_json({"sources": []})
     bots = [{"source": r["source"], "enabled": True, "providers": [{"provider": "bot", "connection": "server", "available": True}],
              "accounts": [{"accountId": r["accountId"], "provider": "bot", "displayName": r["title"], "status": "active", "sessionCount": 1}]}
             for r in map(row, BOTS)]
@@ -226,24 +228,43 @@ def note(h, req):
     changed()
 
 
+def sync_session_bots():
+    """Keep `bot` on each Home Chat session in sync with STATE['old'] (#42034)."""
+    if HUB is None:
+        return
+    by_sid = {chat_of(b[0]): {"id": source_of(b[0]), "name": b[1], "home": True} for b in BOTS if b[0] != NO_CHAT}
+    for s in HUB.SESSIONS:
+        meta = by_sid.get(s.get("session_id"))
+        if not meta:
+            continue
+        if STATE["old"]:
+            s.pop("bot", None)
+        else:
+            s["bot"] = dict(meta)
+
+
 def control(h, req):
     query = {k: v[0] for k, v in req.query.items()}
     if "reset" in query:
         reset()
     if "old" in query:
         STATE["old"] = query["old"] != "0"
+        sync_session_bots()
+    if "sources" in query:
+        STATE["sources_off"] = query["sources"] == "off"
     key = query.pop("bot", None)
     if key is not None:
         if key not in [b[0] for b in BOTS]:
             return h.send_json({"error": "no such bot", "bots": [b[0] for b in BOTS]}, 404)
         STATE["changed"][key] = {**STATE["changed"].get(key, {}), **{k: v for k, v in query.items() if k in ("status", "ask", "needs", "words", "chat")},
                                  "at": int(time.time() * 1000)}
-    h.send_json({"bots": [row(b) for b in BOTS], "old": STATE["old"]})
+    h.send_json({"bots": [row(b) for b in BOTS], "old": STATE["old"], "sources_off": STATE["sources_off"]})
     changed(key)
 
 
 def reset():
-    STATE.update(old=False, changed={}, sent={}, hidden={})
+    STATE.update(old=False, sources_off=False, changed={}, sent={}, hidden={})
+    sync_session_bots()
 
 
 def install(hub):
@@ -261,7 +282,7 @@ def install(hub):
         sid, wid = chat_of(key), "bots::" + cwd
         hub.SESSIONS.append(hub.sess(mid, sid, title, cwd, status, shown, title, 40 + i, "Home", 1, minutes, words, agent=agent, pending=facts["needsYou"],
                                      launcher=agent, model={"claude": "opus", "codex": "gpt-5.5"}.get(agent, ""), space_kind="orca", space_id=wid, workspace_id=wid, slot_id="tab-" + key, tab_id="tab-" + key,
-                                     pane_id="orca:tab-%s:leaf1" % key, **({"agent_label": label} if label else {})))
+                                     pane_id="orca:tab-%s:leaf1" % key, bot={"id": source_of(key), "name": title, "home": True}, **({"agent_label": label} if label else {})))
         hub.ITEMS[sid] = [hub.it("user", "text", minutes + 1, text="How far are you?")] + (
             hub.tool("Bash", {"command": "make report"}, "ok", minutes) + [hub.it("assistant", "text", minutes, text=words)] if words else [])
         if facts.get("ask"):

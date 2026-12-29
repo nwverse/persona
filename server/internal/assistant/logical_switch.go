@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/undeliveredbg"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
@@ -47,6 +48,32 @@ type logicalInput struct {
 	Wake      *routedWake          `json:"card_wake,omitempty"`
 }
 
+// mainHandoff is a conversation's handoff as its node answers it (assistant.handoff), for a segment switch and a
+// direction's replacement. What the main conversation left is mainchat's record of the same shape.
+type mainHandoff struct {
+	From              string                     `json:"from"`
+	MachineID         string                     `json:"machine_id"`
+	Until             time.Time                  `json:"until"`
+	For               string                     `json:"for,omitempty"`
+	FromEngine        string                     `json:"from_engine,omitempty"`
+	NativeSessionID   string                     `json:"native_session_id,omitempty"`
+	TranscriptPath    string                     `json:"transcript_path,omitempty"`
+	FromLauncher      string                     `json:"from_launcher,omitempty"`
+	FromModel         string                     `json:"from_model,omitempty"`
+	Summary           string                     `json:"summary,omitempty"`
+	SummarySource     proto.HandoffSummarySource `json:"summary_source,omitempty"`
+	SummaryFallback   string                     `json:"summary_fallback,omitempty"`
+	OpenTodos         string                     `json:"open_todos,omitempty"`
+	WorkflowProtocols string                     `json:"workflow_protocols,omitempty"`
+	Partial           bool                       `json:"partial,omitempty"`
+	Recent            []struct {
+		Role string `json:"role"`
+		Text string `json:"text"`
+	} `json:"recent,omitempty"`
+	Older []prompts.EngineHandoffTranscript `json:"older,omitempty"`
+	Pick  *models.ModelPick                 `json:"pick,omitempty"`
+}
+
 // segmentHandoff adds preparation metadata to the private first-input handoff, which is dropped on delivery.
 type segmentHandoff struct {
 	mainHandoff
@@ -69,6 +96,24 @@ func knownSegmentTarget(target segmentTarget) bool {
 }
 func (s *Service) logicalTarget(ctx context.Context, machine, launcher string) (segmentTarget, error) {
 	return s.checkLogicalTarget(ctx, machine, launcher, "")
+}
+
+// segmentEngine says which engine a launcher runs on machine.
+func (s *Service) segmentEngine(ctx context.Context, machine string) func(string) (string, error) {
+	return func(launcher string) (string, error) {
+		target, err := s.logicalTarget(ctx, machine, launcher)
+		return target.Engine, models.Asked(ctx, err)
+	}
+}
+
+// followsDefault is whether conversation session on machine follows its model purpose's default, and that purpose.
+func (s *Service) followsDefault(ctx context.Context, machine, session string) (follows bool, purpose string) {
+	cfg, purposeMachine := s.settings(ctx), machine
+	main := cfg.Main != "" && session == cfg.Main && s.sameConversationMachine(session, cfg.mainRouteMachine(), machine)
+	if main {
+		purposeMachine = cfg.mainRouteMachine()
+	}
+	return main || s.supervisionRoleOf(ctx, session).IsLeader() || s.isBackground(ctx, session) || s.isTaskConversation(ctx, machine, session) || s.startedByTask(session) || s.models().FollowsDefaults(ctx, machine, session), s.conversationModelPurpose(ctx, purposeMachine, session)
 }
 
 // logicalEngine is the execution identity the node resolves for launcher and whether it prepares a segment.
@@ -118,10 +163,12 @@ func (s *Service) larkAgentModel() *larkagentmodel.Component {
 		LarkxChannelOrigin:         s.larkAgentChannelOrigin,
 		LogicalChanged:             func() { s.logicalHistory().LogicalChanged() },
 		LogicalEngine:              s.logicalEngine,
-		LogicalSendModel:           s.logicalSendModel,
-		Models:                     s.models,
-		SegmentsEnabled:            s.segmentsEnabled,
-		SessionEngineAgent:         sessionEngineAgent,
+		LogicalSendModel: func(ctx context.Context, machine, session string, p map[string]any) (bool, error) {
+			return s.resolveLogicalSendModel(ctx, machine, session, p, i18n.From(ctx), false, false)
+		},
+		Models:             s.models,
+		SegmentsEnabled:    s.segmentsEnabled,
+		SessionEngineAgent: sessionEngineAgent,
 	})
 }
 
@@ -144,7 +191,7 @@ func (s *Service) convswitch() *convswitch.Component {
 			}
 			return logicalSwitches{s: s, st: st}
 		},
-		ConfirmOutbound:           s.confirmOutbound,
+		ConfirmOutbound:           s.outboundGate().Confirm,
 		ConversationSwitchBlocked: s.conversationSwitchBlocked,
 		DirectionMachine:          s.directionMachineNow,
 		HistoryWake:               s.historyWake,
@@ -153,7 +200,7 @@ func (s *Service) convswitch() *convswitch.Component {
 			fb convswitch.ConversationSwitchFallback) (valid, held bool) {
 			machine, id := item.Machine, item.ConversationID
 			valid = s.limitFallbackStillStopped(ctx, machine, id, row, fb) &&
-				s.limitFallbackPassedOver(ctx, item.Before.Machine, item.Target.Launcher, item.Before.Model) == ""
+				s.models().CheckLimitFallbackTarget(ctx, item.Target, time.Now()) == nil
 			return valid, fb.FailedTurnAt.IsZero() &&
 				(s.conversationSwitchBusy(machine, id, row) || s.meetingHooks().TurnNow(machine, id))
 		},
@@ -166,8 +213,9 @@ func (s *Service) convswitch() *convswitch.Component {
 		MachineID: func(ctx context.Context) string {
 			return s.settings(ctx).MachineID
 		},
-		Models:  func() convswitch.SwitchModels { return s.models() },
-		Refusal: logicalRefusal,
+		Models:              func() convswitch.SwitchModels { return s.models() },
+		PendingBatchCleared: func(ctx context.Context, id string) { s.resumeSetupRelays(ctx, "", id) },
+		Refusal:             logicalRefusal,
 	}, s.settleLimitFallbacks, s.settleMachineFallbacks, s.autoFresh().Settle))
 	return s.convswitchComponent.Load()
 }
@@ -267,10 +315,10 @@ func (s *Service) conversationExecutionViewWith(ctx context.Context, machine, id
 	if !loaded && (s.store() != nil || b.st.Queue == nil) {
 		loaded = s.relayLocked(ctx)
 	}
-	mq, known, draining := len(b.st.Queue[id]), loaded || b.st.Queue != nil, b.draining[id]
+	mq, known, draining, held := len(b.st.Queue[id]), loaded || b.st.Queue != nil, b.sending.Sending(id), supervisequeue.QueueYieldsToSwitch(b.holdsLocked(&b.st), id, b.st.Queue[id], b.sentByLocked(id), b.clock(), !fresh && s.convswitch().HasPendingBatch(id))
 	b.mu.Unlock()
 	rec, blocker := s.relays.patrol.Load().Status(id)
-	return reconcile.DeriveConversationState(reconcile.NewConversationSignals(row, hasPending, mq, known, draining, logicalSwitchPending, false, rec, blocker))
+	return reconcile.DeriveConversationState(reconcile.NewConversationSignals(row, hasPending, mq, known, draining, logicalSwitchPending, false, rec, blocker).Held(held && !draining))
 }
 func (s *Service) conversationExecutionView(machine, id string, row proto.Session, fresh bool, logicalSwitchPending ...bool) reconcile.ExecutionView {
 	return s.conversationExecutionViewWith(context.Background(), machine, id, row, fresh, s.pendingInteractions(), len(logicalSwitchPending) > 0 && logicalSwitchPending[0])
@@ -293,15 +341,10 @@ func (s *Service) logicalPickConversation(ctx context.Context, machine, session 
 }
 
 func (s *Service) logicalUpdatePick(ctx context.Context, session string, change func(models.ModelPick, bool) (*models.ModelPick, bool)) (bool, error) {
-	st, ok := s.store().(logicalPickStore)
-	if !ok {
-		return false, nil
+	if st, ok := s.store().(logicalPickStore); ok || models.UnscopedReset(ctx) {
+		return (logicalSwitches{s: s}).updateSegmentPick(ctx, st, session, change)
 	}
-	handled, picked, err := (logicalSwitches{s: s}).updateSegmentPick(ctx, st, session, change)
-	if handled && err == nil && picked {
-		s.models().DropFollowMark(ctx, session)
-	}
-	return handled, err
+	return false, nil
 }
 
 // logicalSwitches is the single-conversation switch owner behind convswitch.ConversationSwitch.
@@ -383,80 +426,72 @@ func (l logicalSwitches) Apply(ctx context.Context, q convswitch.ConditionalSwit
 	return l.Begin(ctx, m, id, q.Handoff())
 }
 
-// updatePick commits a single conversation's pick change directly through the switch owner (for switched
-// segments) or the epoch-1 original pick store, avoiding bidirectional callbacks through models.UpdateModelPick.
+// updatePick commits a switch directly without calling back through models.UpdateModelPick.
 func (l logicalSwitches) updatePick(ctx context.Context, id string, change func(models.ModelPick, bool) (*models.ModelPick, bool)) error {
-	modelsNow := l.s.models()
 	if st, ok := l.st.(logicalPickStore); ok {
-		handled, picked, err := l.updateSegmentPick(ctx, st, id, change)
-		if handled {
-			if err == nil && picked {
-				modelsNow.DropFollowMark(ctx, id)
-			}
+		if handled, err := l.updateSegmentPick(ctx, st, id, change); handled {
 			return err
 		}
 	}
-	return modelsNow.CommitOriginalModelPick(ctx, id, change)
+	return l.s.models().CommitOriginalModelPick(ctx, id, change)
 }
 
-// updateSegmentPick is the single writer to SetConversationPick for switched conversations (active segment
-// ordinal > 1). Unswitched conversations return handled=false so the epoch-1 pick book owns them.
-func (l logicalSwitches) updateSegmentPick(ctx context.Context, st logicalPickStore, session string, change func(models.ModelPick, bool) (*models.ModelPick, bool)) (handled, picked bool, err error) {
-	c, err := convswitch.PickRoot(ctx, st, l.s.logicalHistory().PhysicalDevices(), models.PickMachine(ctx), session, func() (string, bool, error) {
+// updateSegmentPick writes switched segments and passes routed resets to the original pick book.
+func (l logicalSwitches) updateSegmentPick(ctx context.Context, st logicalPickStore, session string, change func(models.ModelPick, bool) (*models.ModelPick, bool)) (bool, error) {
+	c, machine, err := convswitch.PickRoot(ctx, st, l.s.logicalHistory().PhysicalDevices(), models.PickMachine(ctx), session, func() (string, bool, error) {
 		return l.s.lookupConversationMachine(ctx, l.s.settings(ctx), session, 0)
 	})
 	if err != nil {
-		return true, false, err
+		return true, err
 	}
-	if c == nil {
-		return false, false, nil
+	var a logwire.Segment
+	if c != nil {
+		a, _ = c.Active()
 	}
-	a, ok := c.Active()
-	if !ok || a.Ordinal == 1 {
-		return false, false, nil
+	if a.Ordinal <= 1 {
+		if machine != "" && models.UnscopedReset(ctx) {
+			return true, l.s.models().CommitOriginalModelPick(models.WithPickMachine(ctx, machine), session, change)
+		}
+		return false, nil
 	}
 	route := c.Route(a.ID)
 	old := models.ModelPick{MachineID: c.MachineID, Launcher: a.Launcher, Model: a.Model, Effort: a.Effort, Runtime: route.Runtime, Channel: route.Channel}
 	next, changed := change(old, true)
 	if !changed {
-		return true, false, nil
+		return true, nil
 	}
-	picked = next != nil
+	picked := next != nil
 	if next == nil {
-		cfg := l.s.settings(ctx)
-		main, purposeMachine := cfg.Main != "" && session == cfg.Main && l.s.sameConversationMachine(session, cfg.mainRouteMachine(), c.MachineID), c.MachineID
-		if main {
-			purposeMachine = cfg.mainRouteMachine()
-		}
-		follows := main || l.s.supervisionRoleOf(ctx, session).IsLeader() || l.s.isBackground(ctx, session) || l.s.isTaskConversation(ctx, c.MachineID, session) || l.s.startedByTask(session) || l.s.models().FollowsDefaults(ctx, c.MachineID, session) || models.FollowDefaultsReset(ctx)
-		r := l.s.models().ResetLogicalPick(ctx, l.s.conversationModelPurpose(ctx, purposeMachine, session), follows, c.MachineID, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, func(launcher string) (string, error) {
-			t, err := l.s.logicalTarget(ctx, a.MachineID, launcher)
-			return t.Engine, err
-		})
+		follows, purpose := l.s.followsDefault(ctx, c.MachineID, session)
+		follows = follows || models.FollowDefaultsReset(ctx)
+		r := l.s.models().ResetLogicalPick(ctx, purpose, follows, c.MachineID, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, l.s.segmentEngine(ctx, a.MachineID))
 		if models.RemovedLauncherPrune(ctx) && !follows && r.Launcher == a.Launcher {
-			return true, false, nil
+			return true, nil
 		}
 		next = &r
 	}
 	if !l.s.sameConversationMachine(session, next.MachineID, c.MachineID) {
-		return true, false, db.ErrConversationEpoch
+		return true, db.ErrConversationEpoch
 	}
 	if picked || next.Launcher != a.Launcher {
 		target, err := l.s.logicalTarget(ctx, a.MachineID, next.Launcher)
 		if err != nil {
-			return true, false, err
+			return true, err
 		}
 		if target.Engine != a.Engine || l.s.models().LeavesPrivateProfile(ctx, old, *next) {
-			return true, false, logicalRefusal(ctx, "explicit_switch_required") // a handoff, never a pick every send refuses
+			return true, logicalRefusal(ctx, "explicit_switch_required") // a handoff, never a pick every send refuses
 		}
 	}
 	if err = st.SetConversationPick(ctx, c.MachineID, session, c.Epoch, db.ConversationPick{Switch: models.SwitchPick(ctx), Launcher: next.Launcher, Runtime: next.Runtime, Channel: next.Channel, Model: next.Model, Effort: next.Effort}); err != nil {
-		return true, false, err
+		return true, err
+	}
+	if picked {
+		l.s.models().DropFollowMark(ctx, session)
 	}
 	l.s.logicalHistory().LogicalChanged()
 	l.s.publish(ctx)
-	l.s.resumeSetupRelays(ctx, "", session, true)
-	return true, picked, nil
+	l.s.resumeSetupRelays(ctx, "", session)
+	return true, nil
 }
 
 func (l logicalSwitches) Observe(ctx context.Context, k convswitch.OperationKey) (convswitch.Receipt, error) {
@@ -599,7 +634,7 @@ func (l logicalSwitches) beginWithBinding(ctx context.Context, machine, id strin
 			return convswitch.Receipt{}, logicalRefusal(ctx, "unavailable")
 		}
 	}
-	if !p.AllowOfflineSource && s.conversationSwitchBusy(machine, id, row) {
+	if !p.AllowOfflineSource && s.conversationExecutionView(machine, id, row, fresh || p.FreshSegment || p.AutoFreshSegment).BusyForSwitch() {
 		return convswitch.Receipt{}, logicalRefusal(ctx, "busy")
 	}
 	target, err := s.logicalTarget(ctx, p.MachineID, p.Launcher)
@@ -773,14 +808,10 @@ func (s *Service) logicalSweep(ctx context.Context) {
 	}) + 1
 	for i := range rows {
 		c := rows[(start+i)%len(rows)]
-		closing := false
-		for _, seg := range c.Segments {
-			closing = closing || seg.ClosePending
-		}
-		if c.Switch == nil && !pending[[2]string{c.MachineID, c.SessionID}] && !closing {
+		key := [2]string{c.MachineID, c.SessionID}
+		if !convswitch.NeedsSweep(c, pending[key]) {
 			continue
 		}
-		key := [2]string{c.MachineID, c.SessionID}
 		capReached, busy := lh.BeginSweep(key, logicalSweepAdvanceLimit)
 		if capReached {
 			break
@@ -793,7 +824,11 @@ func (s *Service) logicalSweep(ctx context.Context) {
 			run, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
 			if logicalhistory.ClearIntent(c.Switch) == nil && s.expireLogicalSwitch(run, st, &c, time.Now()) {
-				return
+				next, err := st.LogicalConversation(run, c.MachineID, c.SessionID)
+				if err != nil || next == nil || next.Switch != nil {
+					return
+				}
+				c = *next
 			}
 			if err := s.advanceLogicalConversation(run, st, &c); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, db.ErrConversationEpoch) {
 				s.logf("assistant: segment operation awaits reconciliation: %v", err)
@@ -882,9 +917,9 @@ func (s *Service) logicalSwitchNoticeContext(ctx context.Context, c *db.LogicalC
 		title = strings.TrimSpace(row.Title)
 	}
 	if title == "" {
-		titles, _ := s.conversationTitles()
+		titles, _ := s.titles.Snapshot()
 		names := s.directionNames(ctx, s.settings(ctx), titles, true)
-		title = cmp.Or(strings.TrimSpace(names[c.SessionID]), strings.TrimSpace(titles[c.SessionID].title), i18n.T(l, "assistant-conversation_segments.switch_expired_untitled"))
+		title = cmp.Or(strings.TrimSpace(names[c.SessionID]), strings.TrimSpace(titles[c.SessionID].Title()), i18n.T(l, "assistant-conversation_segments.switch_expired_untitled"))
 	}
 	for _, seg := range c.Segments {
 		if seg.ID == op.SourceSegment {
@@ -1350,6 +1385,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalhistory.Lo
 		if isMainSession(s.settings(ctx), c.MachineID, c.SessionID) {
 			s.retireOpenPlans(ctx, c.SessionID)
 		}
+		s.resumeSetupRelays(ctx, "", c.SessionID) // what waited there for another launcher goes in
 		retiredEpoch := c.Epoch
 		source, hadSource := c.Active()
 		var err error
@@ -1560,28 +1596,16 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalhistory.Logic
 		return err
 	}
 	if a.Ordinal > 1 {
-		// Execution choices were resolved against the source when this input was
-		// queued. Only its content/provenance travels; the activated target owns
-		// launcher/model/permission and process-specific configuration.
-		for _, key := range []string{"launcher", "model", "effort", "permission_mode", "config_dir", "model_fingerprint", "proc_fingerprint", "runtime", "external", "exec"} {
-			delete(queued.Params, key)
-		}
-		queued.Params["launcher"], queued.Params["model"], queued.Params["effort"], queued.Params["permission_mode"] = a.Launcher, a.Model, a.Effort, a.PermissionMode
 		route := c.Route(a.ID)
-		s.withSwitchExec(ctx, queued.Params, logicalSwitchRequest{Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: a.Effort})
-		// Fingerprinted like the preparation and a direct send: a choice that no longer checks goes on as before
-		// rather than holding the queue.
-		if a.Model == "" && !proto.IsExternalLauncher(a.Launcher) {
-			delete(queued.Params, "model")
-			purpose := s.conversationModelPurpose(ctx, c.MachineID, c.SessionID)
-			if err := models.PreservePermissionMode(queued.Params, func() error { return s.models().ApplyModel(ctx, purpose, queued.Params) }); err != nil {
+		pick := models.ModelPick{Launcher: a.Launcher, Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: a.Effort}
+		follows, purpose := s.followsDefault(ctx, c.MachineID, c.SessionID)
+		follows = follows && !s.schedule().KeepsFollowupModel(ctx, c.MachineID, c.SessionID, queued.Params)
+		if s.models().QueuedSegmentSend(ctx, purpose, c.MachineID, c.SessionID, a.MachineID, pick, a.Engine, a.PermissionMode, follows, queued.Params, s.segmentEngine(ctx, a.MachineID)) {
+			s.withSwitchExec(ctx, queued.Params, logicalSwitchRequest{Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: a.Effort})
+			// Fingerprinted like the preparation and a direct send.
+			if err := s.fingerprintSegmentTurn(ctx, queued.Params); err != nil {
 				s.logf("[%s] %s: queued input's segment model: %v", c.MachineID, short(c.SessionID), err)
 			}
-			if _, set := queued.Params["model"]; !set {
-				queued.Params["model"] = ""
-			}
-		} else if err := s.fingerprintSegmentTurn(ctx, queued.Params); err != nil {
-			s.logf("[%s] %s: queued input's segment model: %v", c.MachineID, short(c.SessionID), err)
 		}
 		s.putSegmentProcessPolicies(ctx, c, queued.Params, h.Clear)
 		// The active segment's mode is inherited state, not the queued caller's explicit choice. A Claude segment uses
@@ -1727,7 +1751,7 @@ func (s *Service) putSegmentProcessPolicies(ctx context.Context, c *db.LogicalCo
 	if strings.TrimSpace(source.Role) == "" {
 		p["model_source"] = s.conversationModelSource(ctx, c.MachineID, c.SessionID)
 	}
-	settings.PutSessionProcessPolicies(cfg.ClaudeInteractive != nil && *cfg.ClaudeInteractive, settings.SubmitConfirmOn(cfg.TUISubmitConfirm), leader || s.isBackground(ctx, c.SessionID), p)
+	cfg.Process.PutSession(leader || s.isBackground(ctx, c.SessionID), p)
 	putMainCompactWindow(ctx, s, cfg, c.MachineID, c.SessionID, p, leader || clear || s.compactRole(ctx, cfg, c.MachineID, c.SessionID) != "")
 	s.putCacheKeepalive(ctx, c.MachineID, c.SessionID, main, p)
 }

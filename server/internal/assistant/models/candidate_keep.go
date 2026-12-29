@@ -131,7 +131,7 @@ func (s *Component) keepTierCandidate(ctx context.Context, p *ModelProfile, avai
 			return false
 		}
 		if strings.TrimSpace(c.Model) != "" {
-			resolved, offered := s.ResolveCandidateModel(ctx, avail.machine, c.Launcher, c.Model)
+			resolved, offered := s.resolveTierCandidateModel(ctx, avail.machine, c.Launcher, c.Model)
 			if !offered {
 				return false
 			}

@@ -44,13 +44,20 @@ func (c *Connector) MachineID() string {
 // UseMachine reads the token of machine id (its display name for messages) through fetch from now on; the device
 // flow's token is forgotten.
 func (c *Connector) UseMachine(ctx context.Context, id, name string, fetch TokenSource) {
-	_ = c.forgetDevice(ctx, false)
+	c.saving.Lock()
+	nextDev, updated, err := c.clearDeviceSecretLocked(ctx, false)
 	c.mu.Lock()
+	if err == nil && updated {
+		c.dev, c.devLoaded = nextDev, true
+	}
 	c.source, c.machineID, c.machine, c.fetch, c.token = SourceMachine, id, name, fetch, ""
 	c.scopes, c.scopesKnown = nil, false
+	c.pending = nil
 	c.status = statusWaiting("正在读取 " + name + " 上的 gh 登录…")
+	c.invalidateAccountLocked()
 	c.mu.Unlock()
-	c.resetAuthState()
+	c.saving.Unlock()
+	c.clearAccountCaches()
 	c.kickCheck()
 }
 
@@ -61,11 +68,13 @@ func (c *Connector) UseDevice() {
 	c.source, c.token = SourceDevice, ""
 	if changed {
 		c.scopes, c.scopesKnown = nil, false
+		c.pending = nil
 		c.status = statusWaiting(notSignedIn)
+		c.invalidateAccountLocked()
 	}
 	c.mu.Unlock()
 	if changed {
-		c.resetAuthState()
+		c.clearAccountCaches()
 	}
 	c.kickCheck()
 }
@@ -128,6 +137,14 @@ func (c *Connector) canWrite() bool {
 	return CanWrite(c.scopes, c.scopesKnown)
 }
 
+// SetScopeChangedHook registers the hub notification fired when the effective
+// write capability changes after a successful /user scope read.
+func (c *Connector) SetScopeChangedHook(hook func()) {
+	c.mu.Lock()
+	c.scopeChanged = hook
+	c.mu.Unlock()
+}
+
 // scopesOf reads X-OAuth-Scopes ("repo, read:org"); known is false when GitHub did not send it.
 func scopesOf(h http.Header) ([]string, bool) {
 	if h == nil || len(h.Values("X-OAuth-Scopes")) == 0 {
@@ -144,7 +161,7 @@ func scopesOf(h http.Header) ([]string, bool) {
 
 // MachineLogin is how a computer's gh login looks to GitHub.
 type MachineLogin struct {
-	// State: signed_in, not_signed_in (gh has no login, or GitHub refused it), no_gh, too_old (its jarvisd),
+	// State: signed_in, not_signed_in (gh has no login, or GitHub refused it), no_gh, too_old (its personad),
 	// offline, error.
 	State   string          `json:"state"`
 	Account string          `json:"account,omitempty"`

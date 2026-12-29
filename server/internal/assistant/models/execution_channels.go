@@ -495,20 +495,32 @@ func WithChannelAliases(owned []StoredLauncher, channels []StoredChannel, caps m
 // RuntimeCaps are the runtime declarations: the built-in adapters' with assistant.execution's over them, kept as long
 // as the channel catalog is (every launcher read needs them to make the channels' aliases).
 func (c *Component) RuntimeCaps(ctx context.Context) map[string]proto.RuntimeCapability {
+	caps, _ := c.runtimeCapsKnown(ctx)
+	return caps
+}
+
+// runtimeCapsKnown is RuntimeCaps with whether assistant.execution was read. A failed read returns the built-ins but
+// is not cached: treating the custom runtimes as absent could remove their channels' aliases, and the next read tries
+// again at once.
+func (c *Component) runtimeCapsKnown(ctx context.Context) (map[string]proto.RuntimeCapability, bool) {
 	b := &c.execChannels
 	b.Mu.Lock()
 	if b.caps != nil && time.Since(b.capsAt) < execChannelFresh {
 		caps := b.caps
 		b.Mu.Unlock()
-		return caps
+		return caps, true
 	}
 	b.Mu.Unlock()
-	caps := MergeRuntimeCaps(BuiltinRuntimeCaps(), c.executionSettings(ctx).Runtimes)
+	settings, ok := c.executionSettingsKnown(ctx)
+	caps := MergeRuntimeCaps(BuiltinRuntimeCaps(), settings.Runtimes)
+	if !ok {
+		return caps, false
+	}
 	b.Mu.Lock()
 	b.caps, b.capsAt = caps, time.Now()
 	b.gen++
 	b.Mu.Unlock()
-	return caps
+	return caps, true
 }
 
 // persistedLaunchers is list without the channels' aliases: what launchers.managed keeps.
@@ -539,12 +551,26 @@ type execChannelBook struct {
 	caps   map[string]proto.RuntimeCapability
 	capsAt time.Time
 	gen    uint64
+	// listGen counts explicit channel mutations, not a read filling the cache, so a view being assembled can tell
+	// its own catalog load from a concurrent change.
+	listGen uint64
 }
 
 func (b *execChannelBook) Set(list []StoredChannel) {
+	b.set(list, true)
+}
+
+func (b *execChannelBook) cache(list []StoredChannel) {
+	b.set(list, false)
+}
+
+func (b *execChannelBook) set(list []StoredChannel, mutation bool) {
 	b.Mu.Lock()
 	b.List, b.At = slices.Clone(list), time.Now()
 	b.gen++
+	if mutation {
+		b.listGen++
+	}
 	b.Mu.Unlock()
 }
 
@@ -553,7 +579,14 @@ func (b *execChannelBook) invalidate() {
 	b.At = time.Time{}
 	b.List = nil
 	b.gen++
+	b.listGen++
 	b.Mu.Unlock()
+}
+
+func (b *execChannelBook) mutationGen() uint64 {
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	return b.listGen
 }
 
 func (b *execChannelBook) freshGen() (uint64, bool) {
@@ -579,7 +612,7 @@ func (c *Component) channelCatalog(ctx context.Context) ([]StoredChannel, bool) 
 		c.host.Logf("execution: read %s: %v", ExecChannelsKey, err)
 		return nil, false
 	}
-	b.Set(list)
+	b.cache(list)
 	return list, true
 }
 
@@ -642,6 +675,7 @@ type execChannelRecords struct {
 	state    execChannelState
 	ledger   []ledgerChannel
 	launched []ledgerLauncher
+	removed  []removedLauncher // nil: unchanged
 }
 
 // readChannelRecords reads them all from the store, s.models.mu held; any failed read fails the change.
@@ -748,6 +782,9 @@ func (c *Component) storeChannelRecords(ctx context.Context, r execChannelRecord
 	}
 	more := map[string]any{ExecChannelsKey: catalog, execChannelStateKey: r.state, execChannelLedgerKey: ledger,
 		execChannelLedgerLaunchersKey: launched}
+	if r.removed != nil {
+		more[launchersRemovedKey] = r.removed
+	}
 	if err := c.storeManagedAnd(ctx, WithChannelAliases(r.owned, catalog, c.RuntimeCaps(ctx)), more); err != nil {
 		return err
 	}
@@ -1191,7 +1228,9 @@ func (s *Component) deleteChannel(ctx context.Context, name string, revision *in
 	for _, owned := range r.owned {
 		delete(removedAliases, owned.Name)
 	}
-	err = s.storeChannelRecords(ctx, r)
+	if r.removed, err = s.recordRemoved(ctx, WithChannelAliases(nil, []StoredChannel{deleted}, caps), slices.Sorted(maps.Keys(removedAliases))); err == nil {
+		err = s.storeChannelRecords(ctx, r)
+	}
 	s.models.Mu.Unlock()
 	if err == nil && len(removedAliases) > 0 {
 		s.pruneRemovedLauncherPicks(ctx, func(_, launcher string) bool { return removedAliases[launcher] })

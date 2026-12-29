@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -252,10 +253,6 @@ func (n *Node) canContinueCodex(ctx context.Context) bool {
 }
 
 // The listing is advisory. Preparation and commit both inspect the actual writer and lock again.
-func (n *Node) codexTakeoverRow(id string, src codexSource, m quickMeta, running bool) *proto.CodexTakeover {
-	return n.codexTakeoverRowIn(id, src, m, running, nil)
-}
-
 func (n *Node) codexTakeoverRowIn(id string, src codexSource, m quickMeta, running bool, pass *codexListPass) *proto.CodexTakeover {
 	o := codexThreadOriginIn(src, pass)
 	if (!o.cli && !o.desktop && !o.interactive()) || o.exec || o.sub || o.parent != "" || o.guardian {
@@ -391,9 +388,7 @@ func (n *Node) takeoverWriters(src codexSource) ([]codexWriter, error) {
 		return n.takeovers.writers(src)
 	}
 	// Discovery's shared process snapshot lasts ten seconds, which is unsafe at a writer handoff.
-	procSnapshot.Lock()
-	procSnapshot.at = time.Time{}
-	procSnapshot.Unlock()
+	hostproc.InvalidateProcSnapshot()
 	n.codices.mu.Lock()
 	scan := n.codices.checked
 	n.codices.mu.Unlock()
@@ -610,7 +605,7 @@ func (n *Node) codexTakeoverPorts() codextakeover.TakeoverPorts {
 		ResumeCodex:     n.leafResumeCodex,
 		AgentPane:       n.leafAgentPane,
 		WaitTakeover:    n.waitCodexTakeover,
-		PutState:        n.leafPutState,
+		RecordTakeover:  n.state.takeOverCodex,
 		SessionFor:      n.leafSessionFor,
 
 		DefaultHome:   func() string { return n.codexHome() },
@@ -745,10 +740,6 @@ func (n *Node) leafResumeCodex(ctx context.Context, launch any, id string, st co
 func (n *Node) leafAgentPane(id string) (string, bool) {
 	a, ok := n.agent(id)
 	return a.PaneID, ok
-}
-
-func (n *Node) leafPutState(id string, st codextakeover.SessionState) {
-	n.state.put(id, sessionState{Launcher: st.Launcher, Cwd: st.Cwd, Pane: st.Pane})
 }
 
 func (n *Node) leafSessionFor(id string) *proto.Session {

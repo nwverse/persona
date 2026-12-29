@@ -50,7 +50,7 @@ final class SharedExtensionTexts {
     private let maxAge: Duration
     private let revision: () -> Int
     private var copies: [String: (stamp: ExtensionDeclarations.Stamp, copy: Copy)] = [:]
-    private var reads: [String: Task<Copy, Never>] = [:]
+    private var reads: [String: (revision: Int, read: Task<Copy, Never>)] = [:]
 
     /// `revision`: what says a copy is stale (tests count their own).
     init(maxAge: Duration = ExtensionDeclarations.maxAge, revision: @escaping () -> Int = { ExtensionDeclarations.revision }) {
@@ -60,18 +60,19 @@ final class SharedExtensionTexts {
 
     func read(_ api: APIClient) async -> Copy {
         let key = ExtensionDeclarations.key(api)
-        if let kept = copies[key], ExtensionDeclarations.isFresh(kept.stamp, revision: revision(), maxAge: maxAge) { return kept.copy }
-        if let running = reads[key] { return await running.value }
-        let stamp = ExtensionDeclarations.stamp(revision: revision())
+        let currentRevision = revision()
+        if let kept = copies[key], ExtensionDeclarations.isFresh(kept.stamp, revision: currentRevision, maxAge: maxAge) { return kept.copy }
+        if let running = reads[key], running.revision == currentRevision { return await running.read.value }
+        let stamp = ExtensionDeclarations.stamp(revision: currentRevision)
         let read = Task {
             async let prompts = try? api.extensionPrompts()
             async let templates = try? api.extensionTriageTemplates()
             return await Copy(prompts: prompts, templates: templates)
         }
-        reads[key] = read
+        reads[key] = (currentRevision, read)
         let copy = await read.value
-        reads[key] = nil
-        if copy.prompts != nil, copy.templates != nil { copies[key] = (stamp, copy) }
+        if reads[key]?.read == read { reads[key] = nil }
+        if stamp.revision == revision(), copy.prompts != nil, copy.templates != nil { copies[key] = (stamp, copy) }
         return copy
     }
 }

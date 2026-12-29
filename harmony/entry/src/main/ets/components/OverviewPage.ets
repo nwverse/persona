@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { i18n } from '@kit.LocalizationKit';
 import { Colors } from '../design/Colors';
 import { IconActions } from '../design/IconActions';
 import { ButtonStyles } from '../design/Controls';
@@ -10,9 +11,10 @@ import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { TokenFormat } from '../core/TokenUsage';
 import {
-  FLEET_CRITICAL_PERCENT,
   FLEET_CPU_WARNING_PERCENT,
-  FLEET_MEMORY_WARNING_PERCENT
+  FLEET_MEMORY_WARNING_PERCENT,
+  fleetReadingLabel,
+  resourcesFleetStatus
 } from '../core/ResourcesCore';
 import type {
   ResourcesFleetException,
@@ -42,6 +44,7 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 @ComponentV2
 export struct OverviewPage {
   @Require @Param model: ClientModel;
+  @Param overviewModel?: OverviewModel = undefined;
   @Param active: boolean = true;
   @Event onNavigate: (kind: string, primary: string, secondary: string) => void = () => {};
   @Event onOpenResources: (section: ResourcesSection) => void = () => {};
@@ -82,9 +85,10 @@ export struct OverviewPage {
   }
 
   @Local private env: NativeEnvironment = nativeEnvironment;
-  @Local private overview: OverviewModel = new OverviewModel();
+  @Local private ownedOverview: OverviewModel = new OverviewModel();
   @Local private paneWidth: number = 0;
 
+  private get overview(): OverviewModel { return this.overviewModel ?? this.ownedOverview; }
   @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
 
   private refreshOverview(force: boolean = false): void {
@@ -94,23 +98,49 @@ export struct OverviewPage {
 
   aboutToAppear(): void {
     this.overview.quotaExpiry.setActive(this.active);
-    this.refreshOverview(false);
+    if (this.active && !this.overview.isWarmFor(this.model)) {
+      this.refreshOverview(false);
+    }
   }
 
   aboutToDisappear(): void {
     this.overview.quotaExpiry.setActive(false);
   }
 
-  @Monitor('model.connected', 'model.profile', 'model.demo', 'active')
+  @Monitor('model.connected', 'model.profile', 'model.demo', 'active', 'overviewModel')
   onScopeChanged(): void {
     this.overview.quotaExpiry.setActive(this.active);
-    if (this.active) {
+    if (this.active && !this.overview.isWarmFor(this.model)) {
       this.refreshOverview(false);
     }
   }
 
   private sidePadding(): number {
     return this.isCompact ? Tokens.spaceM : Tokens.spaceL;
+  }
+
+  private isOverviewUnavailable(): boolean {
+    return !this.model.demo && (!this.model.connected || !!this.overview.error);
+  }
+
+  private overviewStatusErrorText(): string {
+    return tr(this.overview.error || 'offline');
+  }
+
+  private isNeedsYouUnavailable(): boolean {
+    return !this.model.demo && (!this.model.connected || !!this.overview.error || !!this.overview.needsYouError);
+  }
+
+  private needsYouStatusErrorText(): string {
+    return tr(this.overview.needsYouError || this.overview.error || 'offline');
+  }
+
+  private isScheduleUnavailable(): boolean {
+    return !this.model.demo && (!this.model.connected || !!this.overview.error || !!this.overview.scheduleError);
+  }
+
+  private scheduleStatusErrorText(): string {
+    return tr(this.overview.scheduleError || this.overview.error || 'offline');
   }
 
   private greetingText(): string {
@@ -121,8 +151,21 @@ export struct OverviewPage {
 
   private todayDateText(): string {
     const now = new Date();
+    let loc = (this.model.language || '').trim();
+    if (!loc || loc === 'default') {
+      try { loc = i18n.System.getSystemLanguage(); } catch (_) { loc = ''; }
+    }
+    const normalized = loc.toLowerCase();
+    if (normalized.startsWith('zh')) {
+      const days = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+      return (now.getMonth() + 1) + '月' + now.getDate() + '日 ' + days[now.getDay()];
+    }
+    if (normalized.startsWith('ja')) {
+      const days = ['日', '月', '火', '水', '木', '金', '土'];
+      return (now.getMonth() + 1) + '月' + now.getDate() + '日（' + days[now.getDay()] + '）';
+    }
     try {
-      return now.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+      return now.toLocaleDateString(loc || 'en-US', { weekday: 'short', month: 'short', day: 'numeric' });
     } catch (_) {
       return (now.getMonth() + 1) + '/' + now.getDate();
     }
@@ -158,12 +201,31 @@ export struct OverviewPage {
   }
 
   private fleetStatusText(): string {
-    const f = this.overview.computers.fleet;
-    if (f.totalCount === 0) return tr('overview_computers_none');
-    if (f.criticalCount > 0) return tr('overview_computers_crit_count').replace('{count}', String(f.criticalCount));
-    if (f.busyCount > 0) return tr('overview_computers_busy_count').replace('{count}', String(f.busyCount));
-    if (f.offlineCount > 0) return tr('overview_computers_offline_count').replace('{count}', String(f.offlineCount));
-    return tr('overview_computers_all_normal');
+    return resourcesFleetStatus(this.overview.computers.fleet, tr);
+  }
+
+  private hasFleetReading(): boolean {
+    const fleet = this.overview.computers.fleet;
+    return fleet.cpuPercent !== null || fleet.memoryPercent !== null;
+  }
+
+  private hasMeaningfulCpuTrend(): boolean {
+    const trend = this.overview.computers.cpuTrend;
+    let validCount = 0;
+    let hasPositive = false;
+    for (let i = 0; i < trend.length; i++) {
+      const value = trend[i];
+      if (value !== null && Number.isFinite(value)) {
+        validCount++;
+        if (value > 0) hasPositive = true;
+      }
+    }
+    return validCount >= 2 && hasPositive;
+  }
+
+  private todayTokensText(): string {
+    const today = this.overview.tokens.today;
+    return today.source === 'none' ? tr('unknown') : TokenFormat.count(today.todayTokens);
   }
 
   private exceptionColor(item: ResourcesFleetException): ResourceColor {
@@ -174,13 +236,14 @@ export struct OverviewPage {
 
   private exceptionMetric(item: ResourcesFleetException): string {
     if (item.kind === 'offline') return tr('offline');
-    if (item.cpuPercent >= FLEET_CRITICAL_PERCENT || item.cpuPercent >= FLEET_CPU_WARNING_PERCENT) {
-      return 'CPU ' + String(Math.round(item.cpuPercent)) + '%';
-    }
-    if (item.memoryPercent >= FLEET_CRITICAL_PERCENT || item.memoryPercent >= FLEET_MEMORY_WARNING_PERCENT) {
+    if (item.memoryPercent !== null && item.memoryPercent >= FLEET_MEMORY_WARNING_PERCENT &&
+      (item.cpuPercent === null || item.memoryPercent > item.cpuPercent)) {
       return 'MEM ' + String(Math.round(item.memoryPercent)) + '%';
     }
-    return String(Math.round(Math.max(item.cpuPercent, item.memoryPercent))) + '%';
+    if (item.cpuPercent !== null && item.cpuPercent >= FLEET_CPU_WARNING_PERCENT) {
+      return 'CPU ' + String(Math.round(item.cpuPercent)) + '%';
+    }
+    return tr('unknown');
   }
 
   private kbSegmentColor(kind: KBSegmentKind): ResourceColor {
@@ -261,7 +324,8 @@ export struct OverviewPage {
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.secondary)
             .layoutWeight(1)
-            .maxLines(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .width('100%')
 
@@ -278,58 +342,86 @@ export struct OverviewPage {
           .fontFeature(Tokens.tabularNumerals)
           .maxLines(1)
 
-        if (this.overview.computers.cpuTrend.length > 0) {
+        if (this.hasMeaningfulCpuTrend()) {
           Row({ space: 1 }) {
-            ForEach(this.overview.computers.cpuTrend, (frac: number, _idx: number) => {
+            ForEach(this.overview.computers.cpuTrend, (frac: number | null, _idx: number) => {
               Column() {
                 Blank().layoutWeight(1)
-                Row()
-                  .width('100%')
-                  .height(Math.max(2, Math.round(frac * 16)))
-                  .backgroundColor(Colors.working)
-                  .borderRadius(1)
+                if (frac !== null) {
+                  Row()
+                    .width('100%')
+                    .height(Math.max(2, Math.round(frac * 16)))
+                    .backgroundColor(Colors.working)
+                    .borderRadius(1)
+                }
               }
               .layoutWeight(1)
               .height(16)
-            }, (frac: number, idx: number) => String(idx) + ':' + String(Math.round(frac * 100)))
+            }, (frac: number | null, idx: number) => String(idx) + ':' + String(frac === null ? -1 : Math.round(frac * 16)))
           }
           .width('100%')
-        } else if (this.overview.computers.fleet.cpuPercent !== null) {
-          Text(
-            'CPU ' + String(Math.round(this.overview.computers.fleet.cpuPercent ?? 0)) + '% · MEM ' +
-              String(Math.round(this.overview.computers.fleet.memoryPercent ?? 0)) + '%'
-          )
+        } else if (this.hasFleetReading()) {
+          Text(fleetReadingLabel(this.overview.computers.fleet))
             .fontSize(Tokens.typeSize('label', this.isCompact))
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary)
             .fontFeature(Tokens.tabularNumerals)
             .maxLines(1)
-        } else {
+        } else if (this.overview.computers.previewExceptions.length !== 1) {
           Blank().height(16)
         }
 
         if (this.overview.computers.previewExceptions.length > 0) {
           Column({ space: 2 }) {
             ForEach(this.overview.computers.previewExceptions, (item: ResourcesFleetException) => {
-              Row({ space: 4 }) {
-                Circle().width(6).height(6).fill(this.exceptionColor(item))
-                Text(item.name)
-                  .fontSize(Tokens.typeSize('label', this.isCompact))
-                  .minFontScale(Tokens.typeMinScale('label'))
-                  .maxFontScale(Tokens.typeMaxScale('label'))
-                  .fontColor(Colors.ink)
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .layoutWeight(1)
-                Text(this.exceptionMetric(item))
-                  .fontSize(Tokens.typeSize('label', this.isCompact))
-                  .minFontScale(Tokens.typeMinScale('label'))
-                  .maxFontScale(Tokens.typeMaxScale('label'))
-                  .fontColor(this.exceptionColor(item))
-                  .fontFeature(Tokens.tabularNumerals)
-              }.width('100%')
-            }, (item: ResourcesFleetException) => item.id + ':' + item.kind)
+              if (this.overview.computers.previewExceptions.length === 1 &&
+                !this.hasFleetReading() && !this.hasMeaningfulCpuTrend()) {
+                Column({ space: 2 }) {
+                  Row({ space: 4 }) {
+                    Circle().width(6).height(6).fill(this.exceptionColor(item)).flexShrink(0)
+                    Text(item.name)
+                      .fontSize(Tokens.typeSize('label', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('label'))
+                      .maxFontScale(Tokens.typeMaxScale('label'))
+                      .fontColor(Colors.ink)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .layoutWeight(1)
+                  }.width('100%').alignItems(VerticalAlign.Center)
+                  Text(this.exceptionMetric(item))
+                    .fontSize(Tokens.typeSize('label', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontColor(this.exceptionColor(item))
+                    .fontFeature(Tokens.tabularNumerals)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .padding({ left: 10 })
+                }.width('100%').alignItems(HorizontalAlign.Start)
+              } else {
+                Row({ space: 4 }) {
+                  Circle().width(6).height(6).fill(this.exceptionColor(item)).flexShrink(0)
+                  Text(item.name)
+                    .fontSize(Tokens.typeSize('label', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontColor(Colors.ink)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                  Text(this.exceptionMetric(item))
+                    .fontSize(Tokens.typeSize('label', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontColor(this.exceptionColor(item))
+                    .fontFeature(Tokens.tabularNumerals)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }.width('100%').alignItems(VerticalAlign.Center)
+              }
+            }, (item: ResourcesFleetException, index: number) =>
+              JSON.stringify([index, item.id, item.kind, item.name, this.exceptionMetric(item)]))
           }.width('100%')
         } else {
           Text(this.fleetStatusText())
@@ -337,16 +429,18 @@ export struct OverviewPage {
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary)
-            .maxLines(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
     }
     .layoutWeight(1)
-    .constraintSize({ minHeight: 118 })
+    .constraintSize({ minHeight: 126 })
+    .align(Alignment.TopStart)
     .padding(Tokens.spaceM)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(Colors.surface)
     .borderRadius(PhoneStyle.cardRadius)
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -355,7 +449,8 @@ export struct OverviewPage {
         (this.overview.computers.fleet.totalCount > 0
           ? String(this.overview.computers.fleet.onlineCount) + '/' + String(this.overview.computers.fleet.totalCount)
           : '0') +
-        ', ' + this.fleetStatusText()
+        ', ' + this.fleetStatusText() +
+        (this.hasFleetReading() ? ', ' + fleetReadingLabel(this.overview.computers.fleet) : '')
     )
     .onClick(() => {
       Haptics.selection();
@@ -378,11 +473,12 @@ export struct OverviewPage {
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.secondary)
             .layoutWeight(1)
-            .maxLines(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .width('100%')
 
-        Text(TokenFormat.count(this.overview.tokens.today.todayTokens))
+        Text(this.todayTokensText())
           .fontSize(Tokens.typeSize('metricCompact', this.isCompact))
           .minFontScale(Tokens.typeMinScale('metricCompact'))
           .maxFontScale(Tokens.typeMaxScale('metricCompact'))
@@ -397,7 +493,7 @@ export struct OverviewPage {
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(this.paceColor())
-            .maxLines(1)
+            .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         } else if (this.overview.tokens.today.projected > 0) {
           Text(tr('overview_tiles_projected').replace('{count}', TokenFormat.count(this.overview.tokens.today.projected)))
@@ -405,7 +501,7 @@ export struct OverviewPage {
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary)
-            .maxLines(1)
+            .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         } else {
           Blank().height(16)
@@ -419,7 +515,7 @@ export struct OverviewPage {
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(this.overview.tokens.tightestQuota?.tone === 'danger' ? Colors.danger : Colors.secondary)
-            .maxLines(1)
+            .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         } else {
           Text(tr('resources_tab_usage'))
@@ -427,21 +523,23 @@ export struct OverviewPage {
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary)
-            .maxLines(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
     }
     .layoutWeight(1)
-    .constraintSize({ minHeight: 118 })
+    .constraintSize({ minHeight: 126 })
+    .align(Alignment.TopStart)
     .padding(Tokens.spaceM)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(Colors.surface)
     .borderRadius(PhoneStyle.cardRadius)
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
     .accessibilityText(
-      tr('overview_tile_tokens') + ': ' + TokenFormat.count(this.overview.tokens.today.todayTokens) +
+      tr('overview_tile_tokens') + ': ' + this.todayTokensText() +
         (this.paceText() ? ', ' + this.paceText() : '')
     )
     .onClick(() => {
@@ -455,7 +553,7 @@ export struct OverviewPage {
     Button({ type: ButtonType.Normal }) {
       Column({ space: Tokens.spaceXs }) {
         Row({ space: Tokens.spaceXs }) {
-          SymbolGlyph($r('sys.symbol.books_vertical_fill'))
+          SymbolGlyph($r('sys.symbol.book'))
             .fontSize('15vp')
             .fontColor([Colors.ai])
           Text(tr('overview_tile_knowledge'))
@@ -465,7 +563,8 @@ export struct OverviewPage {
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.secondary)
             .layoutWeight(1)
-            .maxLines(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .width('100%')
 
@@ -505,30 +604,33 @@ export struct OverviewPage {
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(this.overview.knowledge?.indexReady ? Colors.positive : Colors.secondary)
-            .maxLines(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         } else {
           Text('—')
             .fontSize(Tokens.typeSize('metricCompact', this.isCompact))
             .minFontScale(Tokens.typeMinScale('metricCompact'))
             .maxFontScale(Tokens.typeMaxScale('metricCompact'))
             .fontWeight(FontWeight.Bold)
-            .fontColor(Colors.tertiary)
+            .fontColor(Colors.ink)
           Blank().height(5)
           Text(this.overview.knowledgeLoaded ? tr('overview_kb_unavailable') : tr('resources_tile_loading'))
             .fontSize(Tokens.typeSize('label', this.isCompact))
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary)
-            .maxLines(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
     }
     .layoutWeight(1)
-    .constraintSize({ minHeight: 112 })
+    .constraintSize({ minHeight: 124 })
+    .align(Alignment.TopStart)
     .padding(Tokens.spaceM)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(Colors.surface)
     .borderRadius(PhoneStyle.cardRadius)
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -559,7 +661,8 @@ export struct OverviewPage {
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.secondary)
             .layoutWeight(1)
-            .maxLines(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .width('100%')
 
@@ -570,7 +673,7 @@ export struct OverviewPage {
             .maxFontScale(Tokens.typeMaxScale('cardTitle'))
             .fontWeight(FontWeight.Bold)
             .fontColor(Colors.ink)
-            .maxLines(1)
+            .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
 
           Text(
@@ -595,27 +698,31 @@ export struct OverviewPage {
             Blank().height(14)
           }
         } else {
-          Text(tr('overview_calendar_clear'))
+          Text(this.isScheduleUnavailable() ? tr('overview_calendar_unavailable') : tr('overview_calendar_clear'))
             .fontSize(Tokens.typeSize('secondary', this.isCompact))
             .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.secondary)
             .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
     }
     .layoutWeight(1)
-    .constraintSize({ minHeight: 112 })
+    .constraintSize({ minHeight: 124 })
+    .align(Alignment.TopStart)
     .padding(Tokens.spaceM)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(Colors.surface)
     .borderRadius(PhoneStyle.cardRadius)
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
     .accessibilityText(
-      tr('overview_tile_calendar') + ': ' + (this.overview.calendar.nextEvent ? this.overview.calendar.nextEvent.title : tr('overview_calendar_clear'))
+      tr('overview_tile_calendar') + ': ' + (this.overview.calendar.nextEvent
+        ? this.overview.calendar.nextEvent.title
+        : (this.isScheduleUnavailable() ? tr('overview_calendar_unavailable') : tr('overview_calendar_clear')))
     )
     .onClick(() => {
       Haptics.selection();
@@ -624,11 +731,51 @@ export struct OverviewPage {
     .id('overview.tile.calendar')
   }
 
+  private digestUrgencyLevel(codeOrText: string): 'critical' | 'warning' | 'neutral' {
+    const norm = codeOrText.trim().toLowerCase();
+    if (norm === 'p0_card' || norm === 'overdue' || norm === 'irreversible' ||
+      norm === 'lifecycle_expired' || norm === 'recipient_invalid' ||
+      /^p0(?:[_\s:-]|$)/.test(norm) || norm.includes('overdue') || norm.includes('irreversible') ||
+      norm.includes('expired') || norm.includes('recipient invalid') ||
+      norm.includes('逾期') || norm.includes('不可逆')) {
+      return 'critical';
+    }
+    if (norm === 'p1_card' || norm === 'priority_high' || norm === 'lifecycle_needs_recheck' ||
+      norm === 'blocks_children' || norm === 'owner_decision_waiting_age' ||
+      norm === 'acceptance_waiting_age' || norm === 'deterministic_backoff' ||
+      /^p1(?:[_\s:-]|$)/.test(norm) || norm.includes('high priority') || norm.includes('blocks children') ||
+      norm.includes('waiting') || norm.includes('等待')) {
+      return 'warning';
+    }
+    return 'neutral';
+  }
+
+  private digestItemKey(item: OverviewDigestItem): string {
+    const reasonSig = item.reasons
+      .map((r: OverviewDigestReason) => r.code + ':' + String(r.count ?? '') + ':' + String(r.durationValue ?? '') + ':' + (r.durationUnit ?? '') + ':' + (r.textFallback ?? ''))
+      .join('|');
+    return item.id + ':' + item.title + ':' + item.summary + ':' + reasonSig + ':' + item.reasonChips.join('|');
+  }
+
+  private digestChipInk(codeOrText: string): ResourceColor {
+    const level = this.digestUrgencyLevel(codeOrText);
+    if (level === 'critical') return Colors.danger;
+    if (level === 'warning') return Colors.working;
+    return Colors.link;
+  }
+
+  private digestChipFill(codeOrText: string): ResourceColor {
+    const level = this.digestUrgencyLevel(codeOrText);
+    if (level === 'critical') return Colors.dangerWash;
+    if (level === 'warning') return Colors.workingWash;
+    return Colors.selection;
+  }
+
   @Builder digestSectionCard() {
     if (this.overview.digest && this.overview.digest.items.length > 0) {
       ForEach(this.overview.digest ? [this.overview.digest] : [], (digest: OverviewDigestData) => {
         this.digestSectionCardInner(digest)
-      }, (d: OverviewDigestData) => d.items.map((i: OverviewDigestItem) => i.id + ':' + i.title + ':' + i.summary).join(','))
+      }, (d: OverviewDigestData) => d.items.map((i: OverviewDigestItem) => this.digestItemKey(i)).join(','))
     }
   }
 
@@ -652,7 +799,7 @@ export struct OverviewPage {
                     .layoutWeight(1)
                   SymbolGlyph(Symbols.expand)
                     .fontSize('12vp')
-                    .fontColor([Colors.tertiary])
+                    .fontColor([Colors.secondarySymbol(this.env.dark)])
                 }.width('100%')
 
                 if (item.summary && item.summary.trim().toLowerCase() !== 'ungrouped') {
@@ -672,26 +819,26 @@ export struct OverviewPage {
                         .fontSize(Tokens.typeSize('label', this.isCompact))
                         .minFontScale(Tokens.typeMinScale('label'))
                         .maxFontScale(Tokens.typeMaxScale('label'))
-                        .fontColor(Colors.link)
+                        .fontColor(this.digestChipInk(reason.code))
                         .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, top: 2, bottom: 2 })
                         .margin({ right: Tokens.spaceXs, top: 2 })
-                        .backgroundColor(Colors.selection)
+                        .backgroundColor(this.digestChipFill(reason.code))
                         .borderRadius(Tokens.radiusControl)
-                    }, (reason: OverviewDigestReason, rIdx: number) => item.id + ':' + String(rIdx) + ':' + reason.code)
+                    }, (reason: OverviewDigestReason, rIdx: number) => item.id + ':' + String(rIdx) + ':' + reason.code + ':' + String(reason.count ?? '') + ':' + String(reason.durationValue ?? '') + ':' + (reason.durationUnit ?? '') + ':' + (reason.textFallback ?? ''))
                   }.width('100%')
                 } else if (item.reasonChips.length > 0) {
                   Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
-                    ForEach(item.reasonChips, (chip: string) => {
+                    ForEach(item.reasonChips, (chip: string, cIdx: number) => {
                       Text(chip)
                         .fontSize(Tokens.typeSize('label', this.isCompact))
                         .minFontScale(Tokens.typeMinScale('label'))
                         .maxFontScale(Tokens.typeMaxScale('label'))
-                        .fontColor(Colors.link)
+                        .fontColor(this.digestChipInk(chip))
                         .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, top: 2, bottom: 2 })
                         .margin({ right: Tokens.spaceXs, top: 2 })
-                        .backgroundColor(Colors.selection)
+                        .backgroundColor(this.digestChipFill(chip))
                         .borderRadius(Tokens.radiusControl)
-                    }, (chip: string) => item.id + ':' + chip)
+                    }, (chip: string, cIdx: number) => item.id + ':' + String(cIdx) + ':' + chip)
                   }.width('100%')
                 }
               }
@@ -701,7 +848,7 @@ export struct OverviewPage {
             .width('100%')
             .constraintSize({ minHeight: Tokens.controlBar })
             .padding(Tokens.spaceM)
-            .backgroundColor(Colors.sheetCard)
+            .backgroundColor(Colors.surface)
             .borderRadius(PhoneStyle.cardRadius)
             .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
             .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -723,7 +870,7 @@ export struct OverviewPage {
               }
             })
             .id('overview.digest.item.' + item.id)
-          }, (item: OverviewDigestItem) => item.id + ':' + item.title)
+          }, (item: OverviewDigestItem) => this.digestItemKey(item))
         }.width('100%')
       }
       .width('100%')
@@ -790,7 +937,7 @@ export struct OverviewPage {
         }
         .width('100%')
         .padding(Tokens.spaceL)
-        .backgroundColor(Colors.sheetCard)
+        .backgroundColor(Colors.surface)
         .borderRadius(PhoneStyle.cardRadius)
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -805,14 +952,14 @@ export struct OverviewPage {
     Column({ space: Tokens.spaceS }) {
       PersonaSectionLabel({ text: tr('overview_needs_you_section') })
       if (this.overview.needsYou.length === 0) {
-        Text(tr('overview_needs_you_empty'))
+        Text(this.isNeedsYouUnavailable() ? this.needsYouStatusErrorText() : tr('overview_needs_you_empty'))
           .fontSize(Tokens.typeSize('secondary', this.isCompact))
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.secondary)
           .width('100%')
           .padding(Tokens.spaceM)
-          .backgroundColor(Colors.sheetCard)
+          .backgroundColor(Colors.surface)
           .borderRadius(PhoneStyle.cardRadius)
           .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
       } else {
@@ -843,7 +990,7 @@ export struct OverviewPage {
                   }
                   .layoutWeight(1)
                   .alignItems(HorizontalAlign.Start)
-                  SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
+                  SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondarySymbol(this.env.dark)])
                 }
                 .width('100%')
                 .alignItems(VerticalAlign.Center)
@@ -870,7 +1017,7 @@ export struct OverviewPage {
           }, (item: OverviewNeedsYouItem) => item.id + ':' + String(item.urgent))
         }
         .width('100%')
-        .backgroundColor(Colors.sheetCard)
+        .backgroundColor(Colors.surface)
         .borderRadius(PhoneStyle.cardRadius)
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -901,14 +1048,14 @@ export struct OverviewPage {
     Column({ space: Tokens.spaceS }) {
       PersonaSectionLabel({ text: tr('overview_today_section') })
       if (this.overview.calendar.timelineItems.length === 0) {
-        Text(tr('overview_today_empty'))
+        Text(this.isScheduleUnavailable() ? this.scheduleStatusErrorText() : tr('overview_today_empty'))
           .fontSize(Tokens.typeSize('secondary', this.isCompact))
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.secondary)
           .width('100%')
           .padding(Tokens.spaceM)
-          .backgroundColor(Colors.sheetCard)
+          .backgroundColor(Colors.surface)
           .borderRadius(PhoneStyle.cardRadius)
           .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
       } else {
@@ -964,7 +1111,7 @@ export struct OverviewPage {
               .width('100%')
               .constraintSize({ minHeight: Tokens.controlBar })
               .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceS })
-              .backgroundColor(Colors.sheetCard)
+              .backgroundColor(Colors.surface)
               .borderRadius(PhoneStyle.cardRadius)
               .border({
                 width: PhoneStyle.surfaceEdgeWidth(0.5),
@@ -1025,14 +1172,20 @@ export struct OverviewPage {
 
             Button({ type: ButtonType.Circle }) {
               if (this.overview.loading) {
-                LoadingProgress().width(18).height(18)
+                LoadingProgress().width(16).height(16)
               } else {
                 SymbolGlyph(IconActions.symbol('refresh'))
-                  .fontSize(Tokens.symbolFont)
+                  .fontSize('18vp')
                   .fontColor([Colors.ink])
               }
             }
-            .attributeModifier(ButtonStyles.icon)
+            .width(38)
+            .height(38)
+            .padding(0)
+            .responseRegion(ButtonStyles.touchRegion(38))
+            .backgroundColor(Colors.surface)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.floatingBorder(this.env.dark), radius: 19 })
+            .shadow(PhoneStyle.floatingElevation(this.env.dark))
             .accessibilityText(tr('refresh'))
             .bindTips(tr('refresh'))
             .enabled(!this.overview.loading)
@@ -1076,7 +1229,29 @@ export struct OverviewPage {
         .width('100%')
         .alignItems(HorizontalAlign.Start)
 
-        if (this.env.fontScale >= 2.0 || (this.paneWidth > 0 && this.paneWidth < 360)) {
+        if (this.isOverviewUnavailable()) {
+          Row({ space: Tokens.spaceS }) {
+            SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
+              .fontSize('15vp')
+              .fontColor([Colors.secondarySymbol(this.env.dark)])
+              .accessibilityLevel('no')
+            Text(this.overviewStatusErrorText())
+              .fontSize(Tokens.typeSize('secondary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor(Colors.secondary)
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+          .padding(Tokens.spaceM)
+          .backgroundColor(Colors.surface)
+          .borderRadius(PhoneStyle.cardRadius)
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+          .id('overview.offline.banner')
+        }
+
+        if (this.env.fontScale >= 1.4 || (this.paneWidth > 0 && this.paneWidth < 360)) {
           Column({ space: Tokens.spaceM }) {
             Row() { this.computersTile() }.width('100%')
             Row() { this.tokensTile() }.width('100%')
@@ -1114,7 +1289,7 @@ export struct OverviewPage {
           .fontSize(Tokens.typeSize('label', this.isCompact))
           .minFontScale(Tokens.typeMinScale('label'))
           .maxFontScale(Tokens.typeMaxScale('label'))
-          .fontColor(Colors.tertiary)
+          .fontColor(Colors.secondary)
       }
       .width('100%')
       .padding({ left: this.sidePadding(), right: this.sidePadding(), top: Tokens.spaceM, bottom: Tokens.spaceXl })
@@ -1122,7 +1297,8 @@ export struct OverviewPage {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(Colors.canvas)
+    .scrollBar(BarState.Off)
+    .backgroundColor(Colors.grouped)
     .align(Alignment.TopStart)
     .onAreaChange((_old: Area, area: Area) => {
       const w = Number(area.width);

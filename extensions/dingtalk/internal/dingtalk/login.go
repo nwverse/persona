@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/dingtalk/internal/dingtalk/api"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
@@ -40,6 +41,10 @@ func randomCode() string {
 }
 
 func (b *Bot) LoginStep(ctx context.Context, step string, values map[string]string) (wire.ConnectorPrompt, error) {
+	// The credential check below runs outside the lock; a logout or newer binding meanwhile must win.
+	b.mu.Lock()
+	gen := b.sessionGen
+	b.mu.Unlock()
 	if err := b.load(ctx); err != nil {
 		return wire.ConnectorPrompt{}, err
 	}
@@ -55,19 +60,21 @@ func (b *Bot) LoginStep(ctx context.Context, step string, values map[string]stri
 			_, err = c.Token(ctx)
 		}
 		if err != nil {
-			return credsPrompt(l, t(l, "login.creds_refused", "error", err.Error())), nil
+			return credsPrompt(l, t(l, "login.creds_refused", "error", api.Redact(err))), nil
 		}
 		b.mu.Lock()
+		if b.sessionGen != gen {
+			b.mu.Unlock()
+			return credsPrompt(l, t(l, "login.changed")), nil
+		}
 		if b.st.ClientID != id {
 			b.st.Seen = nil
-			b.last = time.Time{}
-			clear(b.replied)
-			clear(b.hubErrorTold)
 		}
 		b.sessionGen++
 		b.st.ClientID, b.st.ClientSecret, b.st.Owner = id, secret, nil
 		b.unreadable = false // binding again replaces a stored state that did not read
 		b.problem = ""
+		b.clearSessionCachesLocked()
 		b.pairing = &pairing{code: b.opt.Code(), expires: b.opt.Now().Add(pairFor)}
 		b.saveLocked(ctx)
 		b.reconnectLocked()
@@ -152,9 +159,8 @@ func (b *Bot) Logout(ctx context.Context) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.sessionGen++
-	b.st, b.pairing, b.problem, b.live, b.unreadable, b.last = state{}, nil, "", false, false, time.Time{}
-	clear(b.replied)
-	clear(b.hubErrorTold)
+	b.st, b.pairing, b.problem, b.unreadable = state{}, nil, "", false
+	b.clearSessionCachesLocked()
 	b.reconnectLocked()
 	return b.secrets.Delete(ctx)
 }

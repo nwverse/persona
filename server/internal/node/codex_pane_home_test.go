@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testhome"
 )
@@ -35,7 +36,7 @@ func TestHerdrWaitsForPaneHomeForDuplicateThreadOrTitle(t *testing.T) {
 	for _, reported := range []*host.AgentSession{nil, {Kind: "id", Value: remoteRaw}} {
 		a.AgentSession = reported
 		n.setAgentsAt([]host.Agent{a}, 0, nil)
-		if len(n.agents) != 0 {
+		if n.panes.View().AgentCount() != 0 {
 			t.Fatal("ambiguous title or raw UUID acquired a live owner")
 		}
 	}
@@ -196,12 +197,11 @@ func TestVerifiedHerdrPaneDoesNotNeedAHistoryScanSlot(t *testing.T) {
 // restore the live pane without waiting forever on an earlier wedged syscall, while per-pane inflight capping keeps
 // one permanently wedged mount from starving healthy panes.
 func TestCodexPaneIdentitySupersedesTimedOutReadAfterCooldown(t *testing.T) {
-	oldRetry := codexPaneReadRetry
-	codexPaneReadRetry = 40 * time.Millisecond
-	t.Cleanup(func() { codexPaneReadRetry = oldRetry })
+	const retry = 40 * time.Millisecond
 
 	t.Run("supersedes wedged lookup after cooldown once home switches", func(t *testing.T) {
 		n := remoteTestNode(t)
+		n.codices.paneReads.retry = retry
 		slowRoot, fastRoot := t.TempDir(), t.TempDir()
 		const fastID = "f6000000-0000-4000-8000-000000000002"
 		writeThread(t, slowRoot, remoteRaw, n.home, "slow")
@@ -239,7 +239,7 @@ func TestCodexPaneIdentitySupersedesTimedOutReadAfterCooldown(t *testing.T) {
 			n.codices.paneReads.Lock()
 			defer n.codices.paneReads.Unlock()
 			for _, read := range n.codices.paneReads.pending {
-				return time.Since(read.started) >= codexPaneReadRetry
+				return time.Since(read.started) >= retry
 			}
 			return false
 		})
@@ -265,6 +265,7 @@ func TestCodexPaneIdentitySupersedesTimedOutReadAfterCooldown(t *testing.T) {
 
 	t.Run("per-pane cap prevents a permanently wedged mount from starving healthy panes", func(t *testing.T) {
 		n := remoteTestNode(t)
+		n.codices.paneReads.retry = retry
 		slowRoot, fastRoot := t.TempDir(), t.TempDir()
 		const fastID = "f7000000-0000-4000-8000-000000000002"
 		writeThread(t, slowRoot, remoteRaw, n.home, "slow")
@@ -290,7 +291,7 @@ func TestCodexPaneIdentitySupersedesTimedOutReadAfterCooldown(t *testing.T) {
 				n.codices.paneReads.Lock()
 				defer n.codices.paneReads.Unlock()
 				for _, read := range n.codices.paneReads.pending {
-					return time.Since(read.started) >= codexPaneReadRetry
+					return time.Since(read.started) >= retry
 				}
 				return false
 			})
@@ -314,9 +315,27 @@ func TestCodexPaneIdentitySupersedesTimedOutReadAfterCooldown(t *testing.T) {
 	})
 }
 
+// A lookup that finishes after the pane went on to another session is not the new session's answer.
+func TestCodexPaneIdentityDropsAnEarlierOccupantsRead(t *testing.T) {
+	n, done := remoteTestNode(t), make(chan struct{})
+	const nextID = "f9000000-0000-4000-8000-000000000002"
+	a := host.Agent{Agent: "codex", PaneID: "w1:p1", Cwd: n.home, AgentSession: &host.AgentSession{Kind: "id", Value: nextID}}
+	n.codices.byPane = map[string]string{a.PaneID: n.codexHome()}
+	close(done)
+	n.codices.paneReads.pending = map[string]*codexPaneRead{a.PaneID: {done: done, result: codexPaneMatch{id: remoteRaw},
+		query: codexPaneQuery{home: n.codexHome(), reported: remoteRaw}}}
+	want := codexSourceID(n.codexHome(), nextID, n.codexInventory().LegacyHome)
+	if match, ok := n.codexPaneIdentity(a, "", false, nil, time.Now().Add(5*time.Second)); !ok || match.id != want {
+		t.Fatalf("pane identity = %+v, %v, want %s", match, ok, want)
+	}
+	if s, ok := n.codexSource(want); !ok || s.home != n.codexHome() || s.thread != nextID { // its rollout is not written yet
+		t.Fatalf("source of the listed pane = %+v, %v", s, ok)
+	}
+}
+
 func TestHerdrFollowsCodexInPlaceRewriteAndLegacyHookBinary(t *testing.T) {
-	if !codexHookBinary("/opt/bin/"+compat.DaemonBinary) || !codexHookBinary("/opt/bin/"+compat.NodeUpgrade+".exe") {
-		t.Fatal("codexHookBinary rejected legacy daemon or node binary")
+	if !codexhooks.Binary("/opt/bin/"+compat.DaemonBinary) || !codexhooks.Binary("/opt/bin/"+compat.NodeUpgrade+".exe") {
+		t.Fatal("codexhooks.Binary rejected legacy daemon or node binary")
 	}
 	n, childID := remoteTestNode(t), "f8000000-0000-4000-8000-000000000002"
 	writeThread(t, n.home, remoteRaw, n.home, "original")
@@ -337,7 +356,7 @@ func TestHerdrFollowsCodexInPlaceRewriteAndLegacyHookBinary(t *testing.T) {
 	n.codices.byPane, n.codices.byPanePID = map[string]string{a.PaneID: home}, map[string]int{a.PaneID: os.Getpid()}
 	n.setAgentsAt([]host.Agent{a}, 0, nil)
 	if _, ok := n.agent(childID); !ok {
-		t.Fatalf("pane did not follow rewrite to %s; agents=%v", childID, n.agents)
+		t.Fatalf("pane did not follow rewrite to %s; agents=%v", childID, n.panes.View().AgentsSnapshot())
 	}
 }
 
@@ -349,7 +368,7 @@ func TestCodexPaneStillBoundToAClaudeSessionIsNotItsThread(t *testing.T) {
 		n := remoteTestNode(t)
 		const claudeID = "aaaa0000-0000-4000-8000-0000000c1a0d"
 		n.mu.Lock()
-		n.panes, n.paths = map[string]string{pane: claudeID}, map[string]string{claudeID: filepath.Join(n.home, ".claude", "projects", "-code", claudeID+".jsonl")}
+		n.panes, n.paths = boundPanes(map[string]string{pane: claudeID}), map[string]string{claudeID: filepath.Join(n.home, ".claude", "projects", "-code", claudeID+".jsonl")}
 		n.mu.Unlock()
 		n.setAgentsAt([]host.Agent{{Agent: "codex", PaneID: pane, Cwd: n.home, AgentStatus: proto.StatusIdle}}, 0, nil)
 		if _, listed := n.agent(claudeID); listed || n.codexBlocked(claudeID) {

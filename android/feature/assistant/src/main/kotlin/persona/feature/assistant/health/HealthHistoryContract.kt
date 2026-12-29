@@ -1,5 +1,7 @@
 package persona.feature.assistant.health
 
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import kotlinx.serialization.json.Json
@@ -126,13 +128,16 @@ data class HealthHistoryQuery(
     val defaultManager: String? = null,
 )
 
-/** Completed NDJSON export payload from `/api/v1/assistant/health/history/<dataset>/export`. */
+/**
+ * Bounded metadata for a completed NDJSON export from `/api/v1/assistant/health/history/<dataset>/export`.
+ * Full archive payloads are streamed directly to the caller's destination on `Dispatchers.IO` and are never
+ * retained in UI or controller state.
+ */
 data class HealthHistoryExportResult(
     val dataset: HealthHistoryDataset,
     val filename: String,
-    val ndjson: String,
     val recordCount: Int,
-    val bytes: Int,
+    val bytes: Long,
 )
 
 /** Permanent host-owned Health read-only history & export consumer contract. */
@@ -142,9 +147,14 @@ interface HealthReadOnlyHistoryApi {
         query: HealthHistoryQuery = HealthHistoryQuery(),
     ): HealthHistoryPage<HealthHistoryRow>
 
+    /**
+     * Streams `/api/v1/assistant/health/history/<dataset>/export` directly into [destination] on `Dispatchers.IO`
+     * with a fixed-size buffer, returning only bounded summary metadata.
+     */
     suspend fun exportNdjson(
         dataset: HealthHistoryDataset,
         query: HealthHistoryQuery = HealthHistoryQuery(),
+        destination: OutputStream,
     ): HealthHistoryExportResult
 }
 
@@ -257,9 +267,12 @@ internal object HealthHistoryContract {
         return HealthHistoryPage(changes = changes, next = next, hasMore = hasMore, highWater = highWater)
     }
 
+    /** Default download filename for a dataset export (`health-<dataset>-history.ndjson`). */
+    fun defaultExportFilename(dataset: HealthHistoryDataset): String = "health-${dataset.slug}-history.ndjson"
+
     /** Extracts a safe filename from `Content-Disposition`, falling back to `health-<dataset>-history.ndjson`. */
     fun parseExportFilename(contentDisposition: String?, dataset: HealthHistoryDataset): String {
-        val fallback = "health-${dataset.slug}-history.ndjson"
+        val fallback = defaultExportFilename(dataset)
         if (contentDisposition.isNullOrBlank()) return fallback
         val candidate = (quotedFilename.find(contentDisposition)?.groupValues?.getOrNull(1)
             ?: bareFilename.find(contentDisposition)?.groupValues?.getOrNull(1))
@@ -291,14 +304,49 @@ internal object HealthHistoryContract {
         return merged
     }
 
-    /** Counts non-empty NDJSON records in an exported stream. */
-    fun countNdjsonLines(ndjson: String): Int {
-        if (ndjson.isEmpty()) return 0
-        var count = 0
-        for (line in ndjson.lineSequence()) {
-            if (line.isNotBlank()) count++
+    internal data class StreamedNdjsonStats(
+        val bytes: Long,
+        val recordCount: Int,
+    )
+
+    /**
+     * Copies an NDJSON stream from [input] to [output] using a fixed buffer, counting total UTF-8 bytes and
+     * non-blank NDJSON records in a single O(1)-memory pass without materializing the archive in heap memory.
+     */
+    fun copyAndCountNdjson(
+        input: InputStream,
+        output: OutputStream,
+        bufferSize: Int = 8192,
+        onChunk: () -> Unit = {},
+    ): StreamedNdjsonStats {
+        val buffer = ByteArray(bufferSize.coerceAtLeast(256))
+        var totalBytes = 0L
+        var recordCount = 0
+        var lineHasContent = false
+        while (true) {
+            onChunk()
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (read == 0) continue
+            output.write(buffer, 0, read)
+            totalBytes += read
+            for (i in 0 until read) {
+                val b = buffer[i].toInt() and 0xFF
+                if (b == '\n'.code) {
+                    if (lineHasContent) {
+                        recordCount++
+                        lineHasContent = false
+                    }
+                } else if (b != '\r'.code && b != ' '.code && b != '\t'.code) {
+                    lineHasContent = true
+                }
+            }
         }
-        return count
+        if (lineHasContent) {
+            recordCount++
+        }
+        output.flush()
+        return StreamedNdjsonStats(bytes = totalBytes, recordCount = recordCount)
     }
 
     /** Human-readable display label for a raw archive sample type slug. */

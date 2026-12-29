@@ -7,9 +7,28 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
-// BundleID is Claude Desktop's application bundle id (the value lsappinfo
+// bundleID is Claude Desktop's application bundle id (the value lsappinfo
 // reports for the front app).
-const BundleID = "com.anthropic.claudefordesktop"
+const bundleID = "com.anthropic.claudefordesktop"
+
+var attendedOverride func() bool
+
+// OverrideAttendedForTest replaces the attendance probe for tests and returns
+// a restore function.
+func OverrideAttendedForTest(fn func() bool) func() {
+	old := attendedOverride
+	attendedOverride = fn
+	return func() { attendedOverride = old }
+}
+
+// AttendedNow reports whether Claude Desktop is currently attended by an active
+// user, honoring any test override before consulting the platform probe.
+func AttendedNow() bool {
+	if attendedOverride != nil {
+		return attendedOverride()
+	}
+	return platformAttendedNow()
+}
 
 // attendIdle is how long someone may be idle before the app counts them away:
 // the app's own rule for attending a session.

@@ -30,6 +30,9 @@ struct ApproveFirstIntent: AppIntent {
                                           mutes: try await mutesRequest) else {
                 throw IntentFailure.noPending
             }
+            if let block = first.codexSourceBlock {
+                return .result(value: block.message, dialog: IntentSupport.dialog(block.message))
+            }
             guard let resolution = Self.resolution(for: first) else {
                 let hint = IntentText.needsApp(first.kind)
                 return .result(value: hint, dialog: IntentSupport.dialog(hint))
@@ -56,7 +59,7 @@ struct ApproveFirstIntent: AppIntent {
     /// What to send, or nil when this kind cannot be settled from Siri. Plans approve in acceptEdits, like the
     /// notification button: Siri never shows the plan in full, so commands still ask. "Approve & Auto-Run" stays in the app.
     static func resolution(for ix: Interaction) -> Resolution? {
-        guard !ix.requiresInput else { return nil }
+        guard !ix.requiresInput, ix.codexSourceBlock == nil else { return nil }
         return switch ix.kind {
         case .permission: Resolution(allow: true)
         case .plan: Resolution(approve: true, mode: "acceptEdits")

@@ -13,8 +13,8 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona-extensions/pluginkit"
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -75,6 +76,9 @@ type magpieWindow struct {
 	ResetsAt  string   `json:"resetsAt"`
 	Text      bool     `json:"text"`
 	Unlimited bool     `json:"unlimited"`
+	// NotReadSince is the reset a kept window passed without being read again. Magpie then sends used 0 for routing;
+	// what the window holds now is unknown.
+	NotReadSince string `json:"notReadSince"`
 }
 
 type account struct {
@@ -97,9 +101,16 @@ type window struct {
 	Title         string     `json:"title,omitempty"`
 }
 
+// providerMapping is one row of provider_mappings: Magpie's exact provider identifier and the Persona provider to show.
+type providerMapping struct {
+	Magpie  string `json:"magpie_provider"`
+	Persona string `json:"persona_provider"`
+}
+
 type mapOptions struct {
 	includeProviders map[string]bool
 	excludeProviders map[string]bool
+	personaProviders map[string]string // by Magpie's identifier as sent
 	anonymousNames   bool
 }
 
@@ -120,12 +131,16 @@ func program() ext.Program {
 	return ext.Program{
 		ID: "magpie-usage", Version: version, Manifest: manifest,
 		Init: func(_ context.Context, in *ext.Init, _ *ext.Hub) (map[string]any, error) {
+			if in == nil {
+				return nil, errors.New("invalid Magpie configuration")
+			}
 			cfg := struct {
-				Local            string   `json:"local_address"`
-				Remote           string   `json:"remote_address"`
-				IncludeProviders []string `json:"include_providers"`
-				ExcludeProviders []string `json:"exclude_providers"`
-				AnonymousNames   bool     `json:"anonymous_names"`
+				Local            string            `json:"local_address"`
+				Remote           string            `json:"remote_address"`
+				IncludeProviders []string          `json:"include_providers"`
+				ExcludeProviders []string          `json:"exclude_providers"`
+				ProviderMappings []providerMapping `json:"provider_mappings"`
+				AnonymousNames   bool              `json:"anonymous_names"`
 			}{Local: defaultMagpieURL}
 			if err := in.Config(&cfg); err != nil {
 				return nil, errors.New("invalid Magpie configuration")
@@ -135,11 +150,11 @@ func program() ext.Program {
 				localAddr = defaultMagpieURL
 			}
 			nextBase, nextRemote, nextQuotaKey := localAddr, false, ""
-			if strings.TrimSpace(cfg.Remote) != "" {
-				nextBase, nextRemote = cfg.Remote, true
+			if remoteAddr := strings.TrimSpace(cfg.Remote); remoteAddr != "" {
+				nextBase, nextRemote = remoteAddr, true
 				nextQuotaKey = strings.TrimSpace(in.Secrets["magpie_quota_key"])
 			}
-			nextOpts := buildMapOptions(cfg.IncludeProviders, cfg.ExcludeProviders, cfg.AnonymousNames)
+			nextOpts := buildMapOptions(cfg.IncludeProviders, cfg.ExcludeProviders, cfg.ProviderMappings, cfg.AnonymousNames)
 			dir := in.Info().DataDir
 			if dir == "" {
 				// The standalone Persona conformance runner provides the directory through the environment.
@@ -150,8 +165,12 @@ func program() ext.Program {
 				return nil, errors.New("cannot initialize Magpie account aliases")
 			}
 			mu.Lock()
+			connChanged := base != nextBase || remote != nextRemote || quotaKey != nextQuotaKey
 			base, remote, quotaKey, opts, secret = nextBase, nextRemote, nextQuotaKey, nextOpts, nextSecret
 			mu.Unlock()
+			if connChanged {
+				client.CloseIdleConnections()
+			}
 			return nil, nil
 		},
 		Namespaces: map[string]ext.Handler{"usage": func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
@@ -183,8 +202,16 @@ func program() ext.Program {
 	}
 }
 
-func buildMapOptions(include, exclude []string, anonymous bool) mapOptions {
-	opts := mapOptions{anonymousNames: anonymous}
+func buildMapOptions(include, exclude []string, mappings []providerMapping, anonymous bool) mapOptions {
+	opts := mapOptions{anonymousNames: anonymous, personaProviders: make(map[string]string, len(mappings))}
+	for _, m := range mappings {
+		if m.Magpie == "" {
+			continue
+		}
+		if persona := normalizeMappedProvider(m.Persona); persona != "" {
+			opts.personaProviders[m.Magpie] = persona
+		}
+	}
 	for _, raw := range include {
 		if p := normalizeProvider(raw); p != "" {
 			if opts.includeProviders == nil {
@@ -214,19 +241,68 @@ func (o mapOptions) allowProvider(provider string) bool {
 	return true
 }
 
-func fetchQuotas(ctx context.Context, client *http.Client, base string, remote bool, key string) (string, string, error) {
-	u, err := url.Parse(strings.TrimSpace(base))
+func hasControlOrSpace(s string) bool {
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func validMagpieURL(raw string) (*url.URL, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || hasControlOrSpace(raw) || strings.Contains(raw, "\\") || !utf8.ValidString(raw) {
+		return nil, false
+	}
+	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, false
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return nil, false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return nil, false
+		}
+	}
+	for _, seg := range strings.Split(u.EscapedPath(), "/") {
+		if seg == ".." {
+			return nil, false
+		}
+		unesc, err := url.PathUnescape(seg)
+		if err != nil || unesc == ".." || strings.ContainsAny(unesc, "/\\") || hasControlOrSpace(unesc) {
+			return nil, false
+		}
+	}
+	return u, true
+}
+
+func fetchQuotas(ctx context.Context, client *http.Client, base string, remote bool, key string) (string, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	u, ok := validMagpieURL(base)
+	if !ok {
 		return "", "", errors.New("invalid Magpie address")
 	}
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	ip := net.ParseIP(host)
-	loopback := host == "host.persona.internal" || host == "localhost" || strings.HasSuffix(host, ".localhost") || (ip != nil && ip.IsLoopback())
-	unspecified := ip != nil && ip.IsUnspecified()
+	addr, addrErr := netip.ParseAddr(host)
+	if strings.Contains(host, "%") || (addrErr == nil && addr.Zone() != "") {
+		return "", "", errors.New("invalid Magpie address")
+	}
+	unmapped := addr.Unmap()
+	loopback := host == "host.persona.internal" || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		(addrErr == nil && unmapped.IsLoopback())
+	disallowedRemoteIP := addrErr == nil && (unmapped.IsUnspecified() ||
+		unmapped.IsLinkLocalUnicast() || unmapped.IsLinkLocalMulticast() ||
+		unmapped.IsInterfaceLocalMulticast() || unmapped.IsMulticast())
 	switch {
 	case !remote && loopback && (u.Scheme == "http" || u.Scheme == "https"):
 		key = "" // an optional remote key must never go to the host's local service
-	case remote && !loopback && !unspecified && u.Scheme == "https" && key != "" && !strings.ContainsAny(key, "\r\n"):
+	case remote && !loopback && !disallowedRemoteIP && u.Scheme == "https" && key != "" && !hasControlOrSpace(key):
 	case remote:
 		return "", "", errors.New("remote Magpie requires HTTPS and a dedicated quota key")
 	default:
@@ -256,6 +332,12 @@ func fetchQuotas(ctx context.Context, client *http.Client, base string, remote b
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
 		return "", "", errors.New("cannot reach Magpie for subscription usage")
 	}
 	defer resp.Body.Close()
@@ -297,9 +379,10 @@ func mapQuotas(body string, secret []byte, scope, lang string, opts mapOptions) 
 			continue
 		}
 		parsedWindows := parseAccountWindows(src.Windows)
-		if len(parsedWindows) == 0 {
+		if len(parsedWindows) == 0 && !hasUnreadWindow(src.Windows) {
 			continue
 		}
+		// Identity and filters use Magpie's own provider, so a mapping never merges or hides accounts.
 		mac := hmac.New(sha256.New, secret)
 		mac.Write([]byte(scope + "\x00" + provider + "\x00" + identity))
 		if from := strings.TrimSpace(src.From); from != "" {
@@ -312,7 +395,7 @@ func mapQuotas(body string, secret []byte, scope, lang string, opts mapOptions) 
 		seen[id] = true
 		a := account{
 			ID:       id,
-			Provider: provider,
+			Provider: cmp.Or(opts.personaProviders[src.Provider], provider),
 			Name:     displayName(src, id, opts.anonymousNames),
 			Plan:     normalizePlan(src.Plan, opts.anonymousNames),
 			Windows:  []window{},
@@ -341,6 +424,21 @@ func mapQuotas(body string, secret []byte, scope, lang string, opts mapOptions) 
 		)
 	})
 	return out, nil
+}
+
+var personaProviderRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// normalizeMappedProvider preserves already-valid Persona provider identifiers
+// verbatim and normalizes only invalid mapping values.
+func normalizeMappedProvider(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if personaProviderRE.MatchString(trimmed) {
+		return trimmed
+	}
+	return normalizeProvider(trimmed)
 }
 
 // normalizeProvider converts a Magpie provider identifier into Persona's ^[a-z0-9][a-z0-9_-]{0,31}$ contract.
@@ -499,7 +597,7 @@ func parseAccountWindows(raw []magpieWindow) []window {
 	scopeCount := make(map[string]int)
 	for _, w := range raw {
 		pw, ok := parseMagpieWindow(w)
-		if !ok {
+		if !ok || strings.TrimSpace(w.NotReadSince) != "" {
 			continue
 		}
 		items = append(items, pw)
@@ -554,6 +652,14 @@ func parseAccountWindows(raw []magpieWindow) []window {
 		out = append(out, ws...)
 	}
 	return out
+}
+
+// hasUnreadWindow reports whether the account has a periodic window whose current use Magpie has not read.
+func hasUnreadWindow(raw []magpieWindow) bool {
+	return slices.ContainsFunc(raw, func(w magpieWindow) bool {
+		_, ok := parseMagpieWindow(w)
+		return ok && strings.TrimSpace(w.NotReadSince) != ""
+	})
 }
 
 func parseMagpieWindow(w magpieWindow) (parsedWindow, bool) {
@@ -641,6 +747,51 @@ func normalizeMonthMinutes(minutes int) int {
 
 var spanUnitRE = regexp.MustCompile(`^(\d+)\s*(m|mins?|minutes?|h|hrs?|hours?|d|days?|w|wks?|weeks?|mo|months?)$`)
 
+// localizedPeriodWords maps recurring-period names in Chinese and Japanese payloads to the
+// same spans as their English equivalents. Keys are matched as whole segments so a qualifier
+// such as "每月额度" is only treated as a period when the whole segment is a period word.
+var localizedPeriodWords = map[string]int{
+	// Chinese
+	"每小时": 60,
+	"每小時": 60,
+	"每日":  24 * 60,
+	"每天":  24 * 60,
+	"每周":  7 * 24 * 60,
+	"每星期": 7 * 24 * 60,
+	"每月":  30 * 24 * 60,
+	"月度":  30 * 24 * 60,
+	// Japanese
+	"毎時": 60,
+	"毎日": 24 * 60,
+	"毎週": 7 * 24 * 60,
+	"毎月": 30 * 24 * 60,
+}
+
+// cjkUnitPattern lists the Chinese and Japanese duration units, longest first so alternation
+// prefers "个月" over "月" and "週間" over "週".
+const cjkUnitPattern = `分钟|小時|小时|時間|个月|星期|週間|ヶ月|か月|分|時|天|日|周|週|月`
+
+// spanUnitCJKRE matches an Arabic numeral followed by a Chinese or Japanese duration unit,
+// e.g. "5小时", "7天", "1个月", "5時間", "7週間".
+var spanUnitCJKRE = regexp.MustCompile(`^(\d+)\s*(` + cjkUnitPattern + `)$`)
+
+func parseLocalizedSpanUnit(unit string) (int, bool) {
+	switch unit {
+	case "分钟", "分":
+		return 1, true
+	case "小時", "小时", "時間", "時":
+		return 60, true
+	case "星期", "周", "週", "週間":
+		return 7 * 24 * 60, true
+	case "天", "日":
+		return 24 * 60, true
+	case "个月", "月", "ヶ月", "か月":
+		return 30 * 24 * 60, true
+	default:
+		return 0, false
+	}
+}
+
 func parseSpanMinutes(s string) (int, bool) {
 	n := strings.ToLower(strings.TrimSpace(s))
 	if n == "" {
@@ -659,6 +810,25 @@ func parseSpanMinutes(s string) (int, bool) {
 		return 5 * 60, true
 	case "seven_day", "seven day", "seven days", "seven-day", "7-day":
 		return 7 * 24 * 60, true
+	}
+	// Common Chinese and Japanese period words. The words name the recurring period itself,
+	// so they map to the same spans as their English equivalents.
+	if minutes, ok := localizedPeriodWords[n]; ok {
+		return minutes, true
+	}
+	if m := spanUnitCJKRE.FindStringSubmatch(n); m != nil {
+		count, err := strconv.Atoi(m[1])
+		if err != nil || count <= 0 {
+			return 0, false
+		}
+		unit, ok := parseLocalizedSpanUnit(m[2])
+		if !ok {
+			return 0, false
+		}
+		if count > maxWindowMinutes/unit {
+			return 0, false
+		}
+		return normalizeMonthMinutes(count * unit), true
 	}
 	m := spanUnitRE.FindStringSubmatch(n)
 	if m == nil {
@@ -690,11 +860,9 @@ func parseSpanMinutes(s string) (int, bool) {
 }
 
 // splitEmbeddedSpan extracts a period and model/pool qualifier from single-segment names without "·",
-// such as "Weekly Sonnet", "MCP Monthly", "Opus (7d)", or "5h Opus".
+// such as "Weekly Sonnet", "MCP Monthly", "Opus (7d)", "5h Opus", or "Pro（毎週）".
 func splitEmbeddedSpan(s string) (int, string, bool) {
-	if open := strings.LastIndex(s, "("); open > 0 && strings.HasSuffix(s, ")") {
-		outer := cleanLine(s[:open])
-		inner := cleanLine(s[open+1 : len(s)-1])
+	if outer, inner, ok := parenthesizedSpanParts(s); ok {
 		if m, ok := parseSpanMinutes(inner); ok && validQualifier(outer) {
 			return m, outer, true
 		}
@@ -706,7 +874,6 @@ func splitEmbeddedSpan(s string) (int, string, bool) {
 	if len(words) < 2 {
 		return 0, "", false
 	}
-	// Try 2-word and 1-word spans at the beginning or end.
 	for _, spanLen := range []int{2, 1} {
 		if len(words) <= spanLen {
 			continue
@@ -725,6 +892,43 @@ func splitEmbeddedSpan(s string) (int, string, bool) {
 		}
 	}
 	return 0, "", false
+}
+
+// parenthesizedSpanParts splits a name whose trailing parenthesis encloses either the span
+// ("Pro (7d)" / "Pro（毎月）") or the qualifier ("每月 (Pro)"). Both ASCII and full-width
+// parentheses are accepted because localized payloads commonly use the latter.
+func parenthesizedSpanParts(s string) (outer, inner string, ok bool) {
+	closeIdx, closeRune := -1, rune(0)
+	if i := strings.LastIndex(s, ")"); i > closeIdx {
+		closeIdx, closeRune = i, ')'
+	}
+	if i := strings.LastIndex(s, "）"); i > closeIdx {
+		closeIdx, closeRune = i, '）'
+	}
+	if closeIdx <= 0 {
+		return "", "", false
+	}
+	// Index values are byte offsets; advance by the rune size so a full-width parenthesis
+	// does not leave trailing bytes in the remainder.
+	if strings.TrimSpace(s[closeIdx+utf8.RuneLen(closeRune):]) != "" {
+		return "", "", false
+	}
+	openIdx, openRune := -1, rune(0)
+	if i := strings.LastIndex(s[:closeIdx], "("); i > openIdx {
+		openIdx, openRune = i, '('
+	}
+	if i := strings.LastIndex(s[:closeIdx], "（"); i > openIdx {
+		openIdx, openRune = i, '（'
+	}
+	if openIdx <= 0 {
+		return "", "", false
+	}
+	outer = cleanLine(s[:openIdx])
+	inner = cleanLine(s[openIdx+utf8.RuneLen(openRune) : closeIdx])
+	if outer == "" || inner == "" {
+		return "", "", false
+	}
+	return outer, inner, true
 }
 
 func validQualifier(q string) bool {

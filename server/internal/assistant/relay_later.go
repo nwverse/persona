@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
@@ -285,13 +286,7 @@ func (s *Service) isExternalQuietDuplicate(to, onceID string, now time.Time) (in
 		return 0, time.Time{}, false, false
 	}
 	now = now.UTC()
-	if ls := s.relayLaterStore(); ls != nil {
-		if expiredIDs, noted := s.pruneRelayLaterConvLocked(to, now); len(expiredIDs) > 0 {
-			s.deleteRelayLaterBestEffortLocked(ls, expiredIDs, nil, noted)
-		}
-	} else {
-		s.pruneRelayLaterLocked(now)
-	}
+	s.dropExpiredQuietLocked(to, now)
 	q := b.st.Later[to]
 	exp, dup := keptwatch.FindExternalDup(q, to, onceID, now, relayLaterKeep,
 		isExternalQuietMsg, relayMsgOnceID, relayMsgQueuedAt, &b.laterTrack)
@@ -432,12 +427,7 @@ func (s *Service) settleRelayLaterLocked(to, dropKey string, items []relayMsg) (
 		} else {
 			b.st.Later[to] = rest
 		}
-		now := time.Now().UTC()
-		for _, m := range taken {
-			if (m.Tool == externalQuietTool || m.Tool == scheduledrun.CardRoutineDone || m.Tool == cardScheduleFailed) && m.OnceID != "" {
-				b.laterTrack.MarkConsumed(to, m.OnceID, now)
-			}
-		}
+		s.noteConsumedLocked(to, taken, time.Now().UTC())
 	}
 	if keyDeleted {
 		delete(b.st.LaterSends, dropKey)
@@ -559,6 +549,33 @@ func (s *Service) keptMessages() *undelivered.Component {
 		MessageParams:            s.messageParams,
 		ReapSupervisorSettles:    s.reapSupervisorSettles,
 		RelayLaterOwnerOutcome:   s.relayLaterOwnerOutcome,
+		SettleReaction: func(ctx context.Context, r ConversationSent) {
+			s.reactions().Settle(ctx, r)
+			c := &s.chans
+			channelpace.ApplyKeptOutcome(r,
+				func() bool { return s.keptMessages().HasEntry(ctx, r.SessionID, r.ClientMsgID) },
+				func(machine, sid, mid string) {
+					c.mu.Lock()
+					s.loadChannelStateLocked(ctx)
+					ids := channelpace.MarkKeptDelivered(c.st.Runs, machine, sid, mid, c.clock())
+					for _, id := range ids {
+						if p := c.live[id]; p != nil {
+							p.checked = time.Time{}
+						}
+					}
+					if len(ids) > 0 {
+						s.saveChannelStateLocked()
+					}
+					c.mu.Unlock()
+				},
+				func(machine, sid, mid string) (string, string, bool) {
+					c.mu.Lock()
+					defer c.mu.Unlock()
+					s.loadChannelStateLocked(ctx)
+					return channelpace.KeptRunRef(c.st.Runs, machine, sid, mid)
+				},
+				s.recallChannelRun)
+		},
 		VoidHumanSend: func(session, id string) {
 			s.humanSent.voidSend(session, id)
 		},
@@ -787,6 +804,25 @@ func (s *Service) pruneRelayLaterAllLocked(now time.Time) ([]int64, []string, bo
 			return m.watchedKeptSend() && m.From != conv
 		})
 	return append(ids, scheduledrun.PruneConsumedConclusions(s.relays.st.Later, "", s.relays.st.ConsumedConclusions, now.Add(-relayLaterKeep), relayMsgTool, relayMsgOnceID, relayMsgLaterID)...), keys, noted
+}
+
+// dropExpiredQuietLocked takes away what is kept for conversation to past its time.
+func (s *Service) dropExpiredQuietLocked(to string, now time.Time) {
+	ls := s.relayLaterStore()
+	if ls == nil {
+		s.pruneRelayLaterLocked(now)
+	} else if expired, noted := s.pruneRelayLaterConvLocked(to, now); len(expired) > 0 {
+		s.deleteRelayLaterBestEffortLocked(ls, expired, nil, noted)
+	}
+}
+
+// noteConsumedLocked remembers the outside notes and run conclusions among taken: sent again, they are not kept again.
+func (s *Service) noteConsumedLocked(to string, taken []relayMsg, now time.Time) {
+	for _, m := range taken {
+		if m.Tool == externalQuietTool || m.Tool == scheduledrun.CardRoutineDone || m.Tool == cardScheduleFailed {
+			s.relays.laterTrack.MarkConsumed(to, m.OnceID, now)
+		}
+	}
 }
 
 func (s *Service) pruneRelayLaterLocked(now time.Time) {

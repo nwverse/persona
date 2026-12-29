@@ -1341,7 +1341,8 @@ frame the bot sent, so the bot never spoke.
   persona revision it was ported from: the record names the code floor the port must carry, and `tools/portcheck`
   refuses a lower package version. The package may publish higher than the record (1.3.0 over record 1.2.26) when it
   carries the same module code with package-side changes; a packaging-only republish of newer module code re-ports from
-  the newer revision and the record is raised with the module change.
+  the newer revision and the record is raised with the module change. Newly ported module code always needs a version
+  above the published package's: the publisher skips a version that is already out, so the code would reach no hub.
   `nwverse/persona-extensions`'s `tools/portcheck` is the place to check it (nwverse/persona-extensions#1809).
 - **The package runs itself.** On a build with the module, an installed official voice package (the built-in's verified
   successor or a fresh install from the official marketplace) runs its own published program under its row: the host no

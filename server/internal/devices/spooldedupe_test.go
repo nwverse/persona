@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -481,5 +482,194 @@ func TestSpoolDedupeRealPostgresRestartAndExpiry(t *testing.T) {
 	mStale.onEvent("hook.event", json.RawMessage(`{"event":"Stop","spool_id":"pg-stale"}`))
 	if staleCount.Load() != 1 || hooks != 2 {
 		t.Fatalf("stale manager lease: staleCount=%d hooks=%d, want 1 and 2", staleCount.Load(), hooks)
+	}
+}
+
+// hungStore is a database that answers nothing until it is released.
+type hungStore struct {
+	fakeSpoolDedupeStore
+	release chan struct{}
+	asked   chan struct{} // a write is asked for
+	written chan struct{} // a write is done
+}
+
+func (h *hungStore) ListActiveNodeSpoolDedupe(ctx context.Context, machine string, limit int) ([]db.NodeSpoolDedupeEntry, error) {
+	<-h.release
+	return h.fakeSpoolDedupeStore.ListActiveNodeSpoolDedupe(ctx, machine, limit)
+}
+
+func (h *hungStore) HasActiveNodeSpoolDedupe(ctx context.Context, machine, key, category string) (bool, error) {
+	<-h.release
+	return h.fakeSpoolDedupeStore.HasActiveNodeSpoolDedupe(ctx, machine, key, category)
+}
+
+func (h *hungStore) RecordNodeSpoolDedupe(ctx context.Context, machine, key, category string, ttl time.Duration) (bool, error) {
+	h.asked <- struct{}{}
+	<-h.release
+	defer func() { h.written <- struct{}{} }()
+	return h.fakeSpoolDedupeStore.RecordNodeSpoolDedupe(ctx, machine, key, category, ttl)
+}
+
+func newHungStore() *hungStore {
+	return &hungStore{release: make(chan struct{}), asked: make(chan struct{}, 4), written: make(chan struct{}, 4)}
+}
+
+// A notification sent for its command does not wait for the database: it may say that the database is down. Its id gets
+// there all the same, so that the next manager drops the replay of one whose answer was lost.
+func TestLiveNotifyDoesNotWaitForTheDatabase(t *testing.T) {
+	st := newHungStore()
+	forwarded := 0
+	manager := func() *Machine {
+		d := newTestDevices(t)
+		d.opts.Store = st
+		d.opts.Hub.(*fakeHost).request = func(context.Context, devicewire.NodeCall) (json.RawMessage, error) {
+			forwarded++
+			return json.RawMessage(`{"sent":true}`), nil
+		}
+		return newMachine(d, MachineConfig{ID: "box", Name: "Box", Kind: "ssh", SSHHost: "box.invalid"})
+	}
+	m := manager()
+	answered := make(chan error, 1)
+	go func() {
+		_, err := m.onRequest(t.Context(), "notify", json.RawMessage(`{"title":"t","spool_live":true,"spool_id":"n1"}`))
+		answered <- err
+	}()
+	select {
+	case err := <-answered:
+		if err != nil || forwarded != 1 {
+			t.Fatalf("live: %v, forwarded %d", err, forwarded)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a live notification waits for the database")
+	}
+	replay := json.RawMessage(`{"title":"t","spool_id":"n1"}`)
+	close(st.release)
+	select {
+	case <-st.written:
+	case <-time.After(10 * time.Second):
+		t.Fatal("its id did not get to the database")
+	}
+	for name, m := range map[string]*Machine{"the same manager": m, "the next manager": manager()} {
+		out, err := m.onRequest(t.Context(), "notify", replay)
+		if r, _ := out.(map[string]any); err != nil || r["duplicate"] != true || forwarded != 1 {
+			t.Fatalf("its replay to %s: %v %v, forwarded %d", name, out, err, forwarded)
+		}
+	}
+}
+
+// When the link to the hub dropped after the notification went out, the phone may have it, and its node will send it
+// again: the id is in the database before the node hears of it.
+func TestLiveNotifyThatMayHaveGoneOutIsWrittenFirst(t *testing.T) {
+	st := newHungStore()
+	d := newTestDevices(t)
+	d.opts.Store = st
+	d.opts.Hub.(*fakeHost).request = func(context.Context, devicewire.NodeCall) (json.RawMessage, error) { return nil, rpc.ErrDropped }
+	m := newMachine(d, MachineConfig{ID: "box", Name: "Box", Kind: "ssh", SSHHost: "box.invalid"})
+	answered := make(chan struct{})
+	go func() {
+		defer close(answered)
+		_, _ = m.onRequest(t.Context(), "notify", json.RawMessage(`{"title":"t","spool_live":true,"spool_id":"n1"}`))
+	}()
+	<-st.asked
+	select {
+	case <-answered:
+		t.Fatal("answered before its id was written")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(st.release)
+	<-answered
+	if len(st.written) != 1 {
+		t.Fatalf("written %d times", len(st.written))
+	}
+}
+
+// So may one whose node's connection ended while the hub was asked: the hub alerts all the same. Its replay is a repeat.
+func TestNotifyWhoseConnectionEndedMeanwhileIsNotSentTwice(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		sent int
+	}{
+		"the hub was asked": {context.Canceled, 1},
+		"nothing went out":  {errors.Join(rpc.ErrNotSent, context.Canceled), 2},
+		"no link to it":     {bus.ErrOffline, 2},
+		"the hub said no":   {&rpc.Error{Code: "no_device", Message: "no device"}, 2},
+	} {
+		d := newTestDevices(t)
+		connection, end := context.WithCancel(t.Context())
+		asked := 0
+		d.opts.Hub.(*fakeHost).request = func(context.Context, devicewire.NodeCall) (json.RawMessage, error) {
+			if asked++; asked == 1 {
+				end()
+				return nil, tc.err
+			}
+			return json.RawMessage(`{"sent":true}`), nil
+		}
+		m := newMachine(d, MachineConfig{ID: "box", Name: "Box", Kind: "ssh", SSHHost: "box.invalid"})
+		_, _ = m.onRequest(connection, "notify", json.RawMessage(`{"title":"t","spool_live":true,"spool_id":"n1"}`))
+		if _, err := m.onRequest(t.Context(), "notify", json.RawMessage(`{"title":"t","spool_id":"n1"}`)); err != nil || asked != tc.sent {
+			t.Errorf("%s: %v, the hub asked %d times, want %d", name, err, asked, tc.sent)
+		}
+	}
+}
+
+// The connection may also end before the hub is asked, while the manager looks up who sends it. That replay is the first.
+func TestNotifyCutBeforeTheHubIsAskedIsSentAgain(t *testing.T) {
+	d := newTestDevices(t)
+	connection, end := context.WithCancel(t.Context())
+	looked, asked := 0, 0
+	d.opts.Answer = func(ctx context.Context, _, _ string, _ json.RawMessage) (any, bool, error) {
+		if looked++; looked > 1 {
+			return nil, false, nil
+		}
+		end()
+		return nil, true, ctx.Err()
+	}
+	d.opts.Hub.(*fakeHost).request = func(context.Context, devicewire.NodeCall) (json.RawMessage, error) {
+		asked++
+		return json.RawMessage(`{"sent":true}`), nil
+	}
+	m := newMachine(d, MachineConfig{ID: "box", Name: "Box", Kind: "ssh", SSHHost: "box.invalid"})
+	_, _ = m.onRequest(connection, "notify", json.RawMessage(`{"title":"t","spool_live":true,"spool_id":"n1"}`))
+	if out, err := m.onRequest(t.Context(), "notify", json.RawMessage(`{"title":"t","spool_id":"n1"}`)); err != nil || looked != 2 || asked != 1 {
+		t.Fatalf("%v %v, looked up %d times, the hub asked %d times", out, err, looked, asked)
+	}
+}
+
+// A manager that already read its list looks up a replay's id all the same: the one before it may have written the id
+// after that. When the database does not answer then, the list decides.
+func TestReplayIsLookedUpAfterTheListWasRead(t *testing.T) {
+	st := &fakeSpoolDedupeStore{}
+	d := newTestDevices(t)
+	d.opts.Store = st
+	forwarded := 0
+	d.opts.Hub.(*fakeHost).request = func(context.Context, devicewire.NodeCall) (json.RawMessage, error) {
+		forwarded++
+		return json.RawMessage(`{"sent":true}`), nil
+	}
+	m := newMachine(d, MachineConfig{ID: "box", Name: "Box", Kind: "ssh", SSHHost: "box.invalid"})
+	m.hydrateSpoolDedupe(t.Context())
+	if _, err := st.RecordNodeSpoolDedupe(t.Context(), "box", "late", db.SpoolDedupeKindNotify, time.Hour); err != nil || !m.spooled.hydrated.Load() {
+		t.Fatal(err)
+	}
+	out, err := m.onRequest(t.Context(), "notify", json.RawMessage(`{"title":"t","spool_id":"late"}`))
+	if r, _ := out.(map[string]any); err != nil || r["duplicate"] != true || forwarded != 0 {
+		t.Fatalf("an id written after the list was read: %v %v, forwarded %d", out, err, forwarded)
+	}
+	st.hasErr = errors.New("the database is down")
+	if _, err := m.onRequest(t.Context(), "notify", json.RawMessage(`{"title":"t","spool_id":"n1"}`)); err != nil || forwarded != 1 {
+		t.Fatalf("without the database: %v, forwarded %d", err, forwarded)
+	}
+}
+
+// Only an id that still counts and had to go makes the manager ask the database again.
+func TestExpiredSpoolIDsLeaveQuietly(t *testing.T) {
+	var s spoolSeen
+	past, now := time.Now().Add(-time.Hour), time.Now()
+	for i := range spoolSeenMost {
+		s.rememberLocked(fmt.Sprintf("old-%d", i), past.Add(time.Minute), past)
+	}
+	s.rememberLocked("new", now.Add(time.Hour), now)
+	if s.truncated.Load() || len(s.order) != spoolSeenMost {
+		t.Fatalf("truncated %t, %d ids", s.truncated.Load(), len(s.order))
 	}
 }

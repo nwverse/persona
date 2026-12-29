@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
@@ -753,8 +754,15 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 		if a.c != nil && a.c.St != nil && a.c.St.Dir != "" {
 			probe := curate.ReadDailyProbe(a.c.St.Dir)
 			for _, d := range probe.Days {
-				fmt.Fprintf(&b, "\nDaily checkpoint: %s stage=%s completed=%d/%d units=%d/%d running=%t graceful_stop=%t replayed=%d replayed_units=%d resumes=%d updated=%s.",
+				fmt.Fprintf(&b, "\nDaily checkpoint: %s stage=%s completed=%d/%d units=%d/%d running=%t graceful_stop=%t replayed=%d replayed_units=%d resumes=%d updated=%s",
 					d.Day, d.Stage, len(d.CompletedStages), len(curate.DailyStages), d.Done, d.Total, d.RunningKind != "", d.GracefulStop, d.Replayed, d.ReplayedUnits, d.Resumes, d.LastCheckpointAt)
+				if sr := clipStatusReason(d.StopReason, 300); sr != "" {
+					fmt.Fprintf(&b, " stop_reason=%q", sr)
+				}
+				if le := clipStatusReason(d.LastError, 300); le != "" {
+					fmt.Fprintf(&b, " last_error=%q", le)
+				}
+				b.WriteByte('.')
 			}
 			if report := a.unfinishedCheckpointReport(); report.Count > 0 {
 				b.WriteString("\n" + report.Summary())
@@ -810,6 +818,18 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 	return "", errors.New("unknown tool " + name)
 }
 
+func clipStatusReason(s string, maxBytes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := max(0, maxBytes-3)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
+}
+
 // seedSwitches are the switches as the pages' snapshot has them.
 func (a *app) seedSwitches() map[string]entry.SwitchSetting {
 	st, _, done := a.c.Read()
@@ -862,7 +882,9 @@ func (a *app) localDay() string {
 		if a.c.Now != nil {
 			now = a.c.Now
 		}
-		if a.c.Loc != nil {
+		if override := a.readLoc.Load(); override != nil {
+			loc = override
+		} else if a.c.Loc != nil {
 			loc = a.c.Loc
 		}
 	}
@@ -979,33 +1001,60 @@ func (a *app) markWrongTool(ctx context.Context, raw json.RawMessage) (string, e
 	}
 
 	marked, missing, l0Changed := a.markWrongAndSyncLineageLocked(ids, "assistant", reason)
+	missingSet := make(map[string]bool, len(missing))
+	for _, mid := range missing {
+		missingSet[mid] = true
+	}
+	var appliedEvs []store.LiveDeltaEvent
+	allAppendedPersisted := true
+	for _, ev := range appended {
+		evPersisted := len(ev.TargetIDs) > 0
+		for _, tid := range ev.TargetIDs {
+			if missingSet[stripMemoryIDPrefix(tid)] {
+				evPersisted = false
+				break
+			}
+		}
+		if evPersisted {
+			appliedEvs = append(appliedEvs, ev)
+		} else {
+			allAppendedPersisted = false
+		}
+	}
 	var maxSeq uint64
-	if len(appended) > 0 {
+	if len(appliedEvs) > 0 {
 		if a.c.St.S.AppliedLiveDelta == nil {
 			a.c.St.S.AppliedLiveDelta = map[string]string{}
 		}
-		for _, ev := range appended {
+		for _, ev := range appliedEvs {
 			a.c.St.S.AppliedLiveDelta[ev.EventID] = ev.At
-			if ev.Seq > maxSeq {
+			if allAppendedPersisted && ev.Seq > maxSeq {
 				maxSeq = ev.Seq
 			}
 		}
 	}
-	drainSeq, _, _ := a.c.DrainLiveDeltaLocked()
-	if drainSeq > maxSeq {
-		maxSeq = drainSeq
+	// Only drain and truncate when every newly appended event was durably persisted.
+	// Unpersisted IDs stay in LiveDelta (never marked applied or truncated) so
+	// they cannot be silently dropped.
+	if allAppendedPersisted {
+		drainSeq, _, _ := a.c.DrainLiveDeltaLocked()
+		if drainSeq > maxSeq {
+			maxSeq = drainSeq
+		}
 	}
 	if l0Changed {
 		a.withdraw(ctx)
 	}
-	if l0Changed || maxSeq > 0 {
+	if l0Changed || len(appliedEvs) > 0 || maxSeq > 0 {
 		if err := a.c.St.SaveReleasingLock(); err != nil {
 			unlock()
 			return "", err
 		}
 		a.c.Publish()
-		if err := a.c.TruncateLiveDeltaAfterPublish(maxSeq); err != nil {
-			a.logf("enkeep-memory: mark_wrong live-delta truncate: %v", err)
+		if allAppendedPersisted && maxSeq > 0 {
+			if err := a.c.TruncateLiveDeltaAfterPublish(maxSeq); err != nil {
+				a.logf("enkeep-memory: mark_wrong live-delta truncate: %v", err)
+			}
 		}
 	}
 	unlock()
@@ -1013,6 +1062,9 @@ func (a *app) markWrongTool(ctx context.Context, raw json.RawMessage) (string, e
 	if len(marked) > 0 {
 		a.invalidateMemoryCaches("mark_wrong")
 		a.warmMemoryPoolAsync()
+	}
+	if len(marked) == 0 && len(missing) > 0 {
+		return "", fmt.Errorf("mark_wrong: unsupported or unknown id(s): %s", strings.Join(missing, ", "))
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Marked wrong: %d entr(ies)", len(marked))

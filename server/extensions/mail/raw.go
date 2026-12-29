@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -91,41 +93,107 @@ type rawConn struct {
 	tag  int
 }
 
+const (
+	maxRawIMAPLineBytes     = 1 << 20
+	maxRawIMAPResponseBytes = 4 << 20
+	maxRawIMAPContinuations = 4
+)
+
 func (s *IMAP) rawDial(ctx context.Context, a *MailAccount) (*rawConn, error) {
+	sec := IMAPSecurity(a)
+	switch sec {
+	case "tls", "starttls", "none":
+	default:
+		return nil, fmt.Errorf("mail: unknown imap security %q", sec)
+	}
 	host := strings.TrimSuffix(strings.TrimPrefix(a.IMAPHost, "["), "]")
 	c, err := s.host.DialTCP(ctx, a, net.JoinHostPort(host, strconv.Itoa(a.IMAPPort)))
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { c.Close() })
 	raw := &rawConn{conn: c, r: bufio.NewReader(c)}
-	switch IMAPSecurity(a) {
+	switch sec {
 	case "starttls":
 		if _, err := raw.command(ctx, "STARTTLS"); err != nil {
+			stopped := stop()
 			c.Close()
+			if !stopped {
+				return nil, ctx.Err()
+			}
 			return nil, err
+		}
+		if raw.r.Buffered() > 0 {
+			stop()
+			c.Close()
+			return nil, errors.New("imap: unexpected buffered data before STARTTLS")
 		}
 		fallthrough
 	case "tls":
 		tc := tls.Client(c, &tls.Config{ServerName: host})
 		if err := tc.HandshakeContext(ctx); err != nil {
+			stopped := stop()
 			c.Close()
+			if !stopped {
+				return nil, ctx.Err()
+			}
 			return nil, err
 		}
 		raw = &rawConn{conn: tc, r: bufio.NewReader(tc)}
+	case "none":
+	}
+	if !stop() {
+		raw.conn.Close()
+		return nil, ctx.Err()
 	}
 	return raw, nil
 }
 
-// readLine reads one CRLF-terminated line.
+// readLine reads one bounded CRLF-terminated line.
 func (rc *rawConn) readLine(ctx context.Context) (string, error) {
 	if d, ok := ctx.Deadline(); ok {
 		rc.conn.SetReadDeadline(d)
 	}
-	line, err := rc.r.ReadString('\n')
-	if err != nil {
-		return "", err
+	var buf []byte
+	for {
+		frag, err := rc.r.ReadSlice('\n')
+		if len(buf)+len(frag) > maxRawIMAPLineBytes {
+			return "", errors.New("imap: response line too long")
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			return strings.TrimRight(string(buf), "\r\n"), nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return "", normalizeReadError(ctx, err)
+		}
 	}
-	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// normalizeReadError reports a deadline-caused read failure as the context
+// error. The connection read deadline is set from ctx.Deadline(), but the
+// socket timer and the context timer share an instant and are not ordered: the
+// socket can fire first and return a timeout while ctx.Err() is still nil. When
+// the context already ended its error is preserved. A timeout without a context
+// deadline, or before the context deadline, is an ordinary socket timeout and is
+// returned unchanged.
+func normalizeReadError(ctx context.Context, err error) error {
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok || !isConnectionTimeout(err) || time.Now().Before(deadline) {
+		return err
+	}
+	return context.DeadlineExceeded
+}
+
+func isConnectionTimeout(err error) bool {
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return errors.Is(err, os.ErrDeadlineExceeded)
 }
 
 // command sends one command and returns its untagged response lines, or an
@@ -150,7 +218,11 @@ func (rc *rawConn) execCommand(ctx context.Context, cmd string, literal *string)
 	if _, err := io.WriteString(rc.conn, tag+" "+cmd+"\r\n"); err != nil {
 		return nil, err
 	}
-	var lines []string
+	var (
+		lines           []string
+		totalBytes      int
+		unexpectedConts int
+	)
 	literalSent := false
 	for {
 		line, err := rc.readLine(ctx)
@@ -175,11 +247,22 @@ func (rc *rawConn) execCommand(ctx context.Context, cmd string, literal *string)
 				literalSent = true
 				continue
 			}
+			unexpectedConts++
+			if unexpectedConts > maxRawIMAPContinuations {
+				return nil, errors.New("imap: too many unexpected continuation responses")
+			}
 			// Unexpected continuation: abort it so the session can continue.
+			if d, ok := ctx.Deadline(); ok {
+				rc.conn.SetWriteDeadline(d)
+			}
 			if _, err := io.WriteString(rc.conn, "\r\n"); err != nil {
 				return nil, err
 			}
 			continue
+		}
+		totalBytes += len(line)
+		if totalBytes > maxRawIMAPResponseBytes {
+			return nil, errors.New("imap: response too large")
 		}
 		lines = append(lines, line)
 	}

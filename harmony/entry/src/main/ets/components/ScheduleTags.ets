@@ -6,6 +6,7 @@ import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { ManagementModel } from '../models/ManagementModel';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
+import { EdgeFadeScroller } from './EdgeFade';
 
 @ComponentV2
 export struct ScheduleTagBadges {
@@ -60,13 +61,15 @@ export struct ScheduleTagFilter {
   build() {
     Row({ space: Tokens.spaceS }) {
       this.option('')
-      Scroll() {
-        Row({ space: Tokens.spaceS }) {
-          ForEach(this.management.scheduleTagOptions, (tag: string) => {
-            this.option(tag)
-          }, (tag: string) => tag)
+      Column() {
+        EdgeFadeScroller({ fadeColor: Colors.grouped, fadeEdgeVp: 28, identity: 'schedule.tags.scroll' }) {
+          Row({ space: Tokens.spaceS }) {
+            ForEach(this.management.scheduleTagOptions, (tag: string) => {
+              this.option(tag)
+            }, (tag: string) => tag)
+          }.padding({ right: 16 })
         }
-      }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).layoutWeight(1)
+      }.layoutWeight(1)
     }.width('100%')
   }
 }

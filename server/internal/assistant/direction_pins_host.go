@@ -23,8 +23,8 @@ func switchAllConversation(s *Service, ctx context.Context, machine, sid string)
 			title = n
 		}
 	default:
-		if titles, ok := s.conversationTitles(); ok {
-			title = strings.TrimSpace(titles[sid].title)
+		if titles, ok := s.titles.Snapshot(); ok {
+			title = strings.TrimSpace(titles[sid].Title())
 		}
 	}
 	if title == "" {
@@ -101,7 +101,6 @@ func (s *Service) logicalLeadPinPick(ctx context.Context, machine, sid, execMach
 			return s.models().LauncherAgent(models.WithUnhidden(ctx, name), on, name)
 		},
 		func(on, name string) (string, error) {
-			t, err := s.logicalTarget(ctx, on, name)
-			return t.Engine, err
+			return s.segmentEngine(ctx, on)(name)
 		}, s.models().LauncherLeavesProfile(ctx))
 }

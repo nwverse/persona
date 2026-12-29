@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 )
 
 type relayOwnerTestEnv struct {
@@ -97,19 +98,11 @@ func newRelayOwnerTestEnv(t *testing.T, storeOverride busStore, payload string) 
 		clients:       map[*client]struct{}{},
 	}
 	h.devices.kept = map[string]string{"m1": "mgr-old"}
-	h.mesh.view.Store(&meshView{
-		self: "hub-center",
-		hubs: map[string]*viewHub{
-			"hub-member": {
-				rec:       &hubRecord{Name: "Member"},
-				reachable: true,
-				hops:      1,
-				next:      "hub-member",
-			},
-		},
-	})
-	h.peerComponent().SetLink("hub-member", &peerLink{
-		H:         h,
+	h.mesh.view.Store(federation.NewTopologyView("hub-center", map[string]*federation.ViewHub{
+		"hub-member": {Rec: &federation.Record{Name: "Member"}, Reachable: true, Hops: 1, Next: "hub-member"},
+	}))
+	h.peerComponent().SetLink("hub-member", &federation.Link{
+		H:         h.peerComponent(),
 		HubID:     "hub-member",
 		Ctx:       linkCtx,
 		Transport: transport,

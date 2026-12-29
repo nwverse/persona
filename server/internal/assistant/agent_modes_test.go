@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -383,7 +384,7 @@ func TestAgentModesTargetAndSafetyRefusals(t *testing.T) {
 		ft := agentModesRig(t)
 		macDev, _ := ft.s.fleetMachine("mac")
 		asst := runningAgentSession("a1abcdef01")
-		asst.Cwd = macDev.assistantCwd()
+		asst.Cwd = macDev.AssistantCwd()
 		asst.Assistant = true
 
 		stopped := runningAgentSession("s2abcdef01")
@@ -484,9 +485,7 @@ func TestAgentModesTargetAndSafetyRefusals(t *testing.T) {
 		ft.s.todos.activeBySession = map[[2]string]string{{"mac", "s1abcdef01"}: todo.ID}
 		ft.s.todos.mu.Unlock()
 
-		ft.s.tasks.mu.Lock()
-		ft.s.tasks.plans["plan_ro"] = &TaskPlan{ID: "plan_ro", Conversation: "conv1", State: planStarted, Tasks: []PlanTask{{TodoID: todo.ID, Readonly: true}}}
-		ft.s.tasks.mu.Unlock()
+		mustSaveTestPlan(t, ft.s, &TaskPlan{ID: "plan_ro", Conversation: "conv1", State: planStarted, Tasks: []PlanTask{{TodoID: todo.ID, Readonly: true}}})
 
 		_, err := runAgentModes(t, ft, "conv1", map[string]any{
 			"machine": "mac", "session_id": "s1abcdef", "permission_mode": "acceptEdits",
@@ -510,7 +509,11 @@ func TestAgentModesTargetAndSafetyRefusals(t *testing.T) {
 		if err != nil || !strings.Contains(res, "effort=high") {
 			t.Fatalf("readonly effort = %q, err = %v", res, err)
 		}
-		ft.s.tasks.plans["plan_ro"].Tasks[0].Resolved = &assistantwire.ResolvedLaunchWire{Capability: "readonly", Runtime: "claude", ReadonlyMode: "prompt"}
+		if err := ft.s.patchPlanTask(t.Context(), "plan_ro", 0, func(pt *PlanTask) {
+			pt.Resolved = &assistantwire.ResolvedLaunchWire{Capability: "readonly", Runtime: "claude", ReadonlyMode: "prompt"}
+		}); err != nil {
+			t.Fatal(err)
+		}
 		if readonly, err := ft.s.isReadonlyTaskSession(context.Background(), "mac", "s1abcdef01"); err != nil || readonly {
 			t.Errorf("prompt-only Claude: readonly=%v err=%v, want false", readonly, err)
 		}
@@ -523,9 +526,7 @@ func TestAgentModesTargetAndSafetyRefusals(t *testing.T) {
 			ID: "ix_wait", MachineID: "mac", SessionID: "s1abcdef01", Kind: proto.IxPermission,
 			ToolName: "Bash", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
 		}
-		ft.s.fleet.mu.Lock()
-		ft.s.ixMapLocked()["ix_wait"] = &pending{ix: waitIx, done: make(chan proto.Resolution, 1)}
-		ft.s.fleet.mu.Unlock()
+		pendCard(ft.s, cardbooktest.Card{Ix: waitIx})
 
 		_, err := runAgentModes(t, ft, "conv1", map[string]any{
 			"machine": "mac", "session_id": "s1abcdef", "permission_mode": proto.ModeBypass,
@@ -569,7 +570,7 @@ func TestAgentModesPrivacySpaceAndTOCTOU(t *testing.T) {
 			t.Fatalf("health->default lookup err = %v, want no agent", err)
 		}
 
-		// Health space model-only change still requires confirmOutbound owner card.
+		// Health space model-only change still requires the outbound gate's owner card.
 		ft.f.nodes = map[string]nodeAnswer{
 			DeviceSessionModes: func(string, json.RawMessage) (any, error) {
 				return map[string]any{"ok": true, "changed": true}, nil

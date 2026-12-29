@@ -1,10 +1,16 @@
 import { Colors } from '../design/Colors';
-import { ButtonStyles } from '../design/Controls';
+import { ButtonStyles, SelectStyles } from '../design/Controls';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { PhoneSectionTitle, PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
 import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
+import { cursorPermissionModes } from '../core/PhoneSettingsPermissions';
+import {
+  needsCursorModelConfigTierProbe,
+  resolveAuthoritativeCursorPermissionTier,
+  unifiedPermissionTierTitleKey
+} from '../core/UnifiedPermissionTier';
 import {
   extractUrlHost,
   formatQuotaAmount,
@@ -27,6 +33,7 @@ import {
 } from '../core/ProviderWizard';
 import { AdminWorkspace } from '../models/AdminWorkspace';
 import { ClientModel } from '../models/ClientModel';
+import { settingsV2StateStore } from '../models/SettingsV2State';
 import { toastCenter } from '../models/ToastCenter';
 import { ResourceRow, Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
@@ -38,6 +45,7 @@ export struct ModelLaunchersDirectory {
   @Require @Param model: ClientModel;
   @Require @Param workspace: AdminWorkspace;
   @Event onRefresh: () => void = () => {};
+  @Event onOpenPermissions: () => void = () => {};
 
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private query: string = '';
@@ -52,6 +60,71 @@ export struct ModelLaunchersDirectory {
   @Local private checkResult: LauncherCheck | undefined = undefined;
   @Local private showSourceDefinition: boolean = false;
   @Local private confirmDelete: boolean = false;
+  @Local private persistedModelTier: string = '';
+  @Local private savingCursorMode: boolean = false;
+  @Local private cursorModeOverride: string = '';
+  @Local private cursorModeError: string = '';
+  @Local private actionBusy: boolean = false;
+  private mounted: boolean = false;
+  private cursorProbeSeq: number = 0;
+  private quotaSeq: number = 0;
+  private checkSeq: number = 0;
+  private cursorSaveSeq: number = 0;
+  private actionSeq: number = 0;
+  private scopeSeq: number = 0;
+
+  aboutToAppear(): void {
+    this.mounted = true;
+  }
+
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.scopeSeq++;
+    this.invalidateDetailOps();
+  }
+
+  @Monitor('model', 'model.profile')
+  onScopeChanged(): void {
+    this.scopeSeq++;
+    this.invalidateDetailOps();
+    this.detailOpen = false;
+    this.wizardOpen = false;
+    this.detailName = '';
+    this.wizardExisting = undefined;
+    this.confirmDelete = false;
+  }
+
+  @Monitor('detailOpen')
+  onDetailOpenChanged(): void {
+    if (!this.detailOpen) {
+      this.invalidateDetailOps();
+      this.confirmDelete = false;
+    }
+  }
+
+  private invalidateDetailOps(): void {
+    this.cursorProbeSeq++;
+    this.quotaSeq++;
+    this.checkSeq++;
+    this.cursorSaveSeq++;
+    this.actionSeq++;
+    this.quotaLoading = false;
+    this.checkLoading = false;
+    this.savingCursorMode = false;
+    this.actionBusy = false;
+  }
+
+  private ownerScope(owner: ClientModel): string {
+    return typeof owner.scope === 'function' ? owner.scope() : (owner.profile?.id || '');
+  }
+
+  private ownerGeneration(owner: ClientModel): number {
+    return typeof owner.connectionGeneration === 'function' ? owner.connectionGeneration() : 0;
+  }
+
+  private ownerStillOwns(owner: ClientModel, generation: number, scope: string): boolean {
+    return owner === this.model && (typeof owner.owns === 'function' ? owner.owns(generation, scope) : true);
+  }
 
   private machineNameMap(): Record<string, string> {
     const out: Record<string, string> = {};
@@ -101,70 +174,255 @@ export struct ModelLaunchersDirectory {
   }
 
   private openDetail(l: LauncherView): void {
+    this.invalidateDetailOps();
     this.detailName = l.name;
     this.checkResult = undefined;
     this.quotaAnswer = undefined;
     this.showSourceDefinition = false;
     this.confirmDelete = false;
+    this.persistedModelTier = '';
+    this.cursorModeOverride = '';
+    this.cursorModeError = '';
     this.workspace.selectLauncher(l.name);
     this.workspace.reloadLauncherDetail(l.name).catch(() => undefined);
     this.detailOpen = true;
     if (l.kind !== 'api') {
       this.loadQuota(l.name, false).catch(() => undefined);
     }
+    if (l.agent === 'cursor') {
+      this.probeCursorUnifiedTier(l.name).catch(() => undefined);
+    }
+  }
+
+  private authoritativeCursorTier(): string {
+    const snap = settingsV2StateStore.snapshotFor(this.model);
+    return resolveAuthoritativeCursorPermissionTier(
+      snap.permission_tier,
+      snap.permission_tier_explicit,
+      this.persistedModelTier
+    );
+  }
+
+  private cursorModeLabel(mode: string): string {
+    const clean = (mode || '').trim();
+    if (cursorPermissionModes.includes(clean) || clean === 'auto') {
+      return tr('assistant_feed_permission_' + clean);
+    }
+    return clean ? tr(unifiedPermissionTierTitleKey(clean)) : tr('assistant_feed_permission_default');
+  }
+
+  private async probeCursorUnifiedTier(launcherName: string): Promise<void> {
+    if (!this.model.connected || !this.mounted) return;
+    const owner = this.model;
+    const gen = this.ownerGeneration(owner);
+    const scope = this.ownerScope(owner);
+    const scopeSeq = this.scopeSeq;
+    const seq = ++this.cursorProbeSeq;
+    const isCurrent = (): boolean =>
+      this.mounted &&
+      this.detailOpen &&
+      scopeSeq === this.scopeSeq &&
+      seq === this.cursorProbeSeq &&
+      this.detailName === launcherName &&
+      this.ownerStillOwns(owner, gen, scope);
+    const snap = settingsV2StateStore.snapshotFor(owner);
+    let tier = snap.permission_tier;
+    let explicit = snap.permission_tier_explicit;
+    if (!tier) {
+      try {
+        const profile = await owner.repo().call('/api/v1/assistant');
+        if (!isCurrent()) return;
+        settingsV2StateStore.ingestAssistantRecord(owner, profile);
+        tier = Wire.text(profile, 'permission_tier') || undefined;
+        explicit = typeof profile['permission_tier_explicit'] === 'boolean'
+          ? (profile['permission_tier_explicit'] as boolean)
+          : undefined;
+      } catch (_) {
+        return;
+      }
+    }
+    if (!needsCursorModelConfigTierProbe(tier, explicit)) return;
+    try {
+      const mc = await owner.repo().call('/api/v1/model-config');
+      if (!isCurrent()) return;
+      const mcTier = Wire.text(mc, 'permission_tier');
+      if (mcTier) this.persistedModelTier = mcTier;
+    } catch (_) {
+      // Ignore probe failure on older hubs that do not project permission_tier on /model-config.
+    }
+  }
+
+  private openSettings(): void {
+    Haptics.tap();
+    this.detailOpen = false;
+    this.onOpenPermissions();
+  }
+
+  private async saveCursorDefaultMode(l: LauncherView, nextMode: string): Promise<void> {
+    if (this.savingCursorMode || !this.mounted || !this.model.connected || !cursorPermissionModes.includes(nextMode)) return;
+    const currentMode = this.cursorModeOverride || l.default_permission_mode || 'bypassPermissions';
+    if (nextMode === currentMode) return;
+    const owner = this.model;
+    const gen = this.ownerGeneration(owner);
+    const scope = this.ownerScope(owner);
+    const scopeSeq = this.scopeSeq;
+    const seq = ++this.cursorSaveSeq;
+    const targetName = l.name;
+    const isCurrent = (): boolean =>
+      this.mounted &&
+      this.detailOpen &&
+      scopeSeq === this.scopeSeq &&
+      seq === this.cursorSaveSeq &&
+      this.detailName === targetName &&
+      this.ownerStillOwns(owner, gen, scope);
+    this.savingCursorMode = true;
+    this.cursorModeError = '';
+    try {
+      const reply = await owner.repo().call(
+        '/api/v1/launchers/' + encodeURIComponent(targetName),
+        'PUT',
+        Wire.payload(['default_permission_mode'], [nextMode])
+      );
+      if (!isCurrent()) return;
+      const updated = Wire.object(reply, 'launcher');
+      const echoed = Wire.text(updated, 'default_permission_mode') || nextMode;
+      this.cursorModeOverride = echoed;
+      if (Object.keys(updated).length > 0) {
+        this.workspace.launcherDetail = updated;
+      }
+      toastCenter.success(tr('saved'));
+      this.onRefresh();
+    } catch (_) {
+      if (isCurrent()) {
+        this.cursorModeError = tr('failed');
+      }
+    } finally {
+      if (this.mounted && scopeSeq === this.scopeSeq && seq === this.cursorSaveSeq) {
+        this.savingCursorMode = false;
+      }
+    }
   }
 
   private async loadQuota(name: string, refresh: boolean): Promise<void> {
-    if (this.quotaLoading) return;
+    if (this.quotaLoading || !this.mounted) return;
+    const owner = this.model;
+    const gen = this.ownerGeneration(owner);
+    const scope = this.ownerScope(owner);
+    const scopeSeq = this.scopeSeq;
+    const seq = ++this.quotaSeq;
+    const isCurrent = (): boolean =>
+      this.mounted &&
+      this.detailOpen &&
+      scopeSeq === this.scopeSeq &&
+      seq === this.quotaSeq &&
+      this.detailName === name &&
+      this.ownerStillOwns(owner, gen, scope);
     this.quotaLoading = true;
     try {
       const raw = await this.workspace.loadLauncherQuota(this.workspace.capture(), name, refresh);
-      if (raw) {
-        this.quotaAnswer = parseLauncherQuota(raw);
-      }
+      if (!isCurrent() || !raw) return;
+      this.quotaAnswer = parseLauncherQuota(raw);
     } finally {
-      this.quotaLoading = false;
+      if (this.mounted && scopeSeq === this.scopeSeq && seq === this.quotaSeq) {
+        this.quotaLoading = false;
+      }
     }
   }
 
   private async runCheck(name: string): Promise<void> {
-    if (this.checkLoading) return;
+    if (this.checkLoading || !this.mounted) return;
+    const owner = this.model;
+    const gen = this.ownerGeneration(owner);
+    const scope = this.ownerScope(owner);
+    const scopeSeq = this.scopeSeq;
+    const seq = ++this.checkSeq;
+    const isCurrent = (): boolean =>
+      this.mounted &&
+      this.detailOpen &&
+      scopeSeq === this.scopeSeq &&
+      seq === this.checkSeq &&
+      this.detailName === name &&
+      this.ownerStillOwns(owner, gen, scope);
     this.checkLoading = true;
     try {
       const machine = this.workspace.selectedMachine;
       const path = '/api/v1/launchers/' + encodeURIComponent(name) + '/check' +
         (machine ? '?machine=' + encodeURIComponent(machine) : '');
       const ok = await this.workspace.checkLauncher(this.workspace.capture(path), name);
-      if (ok) {
-        this.checkResult = parseLauncherCheck(this.workspace.healthResult);
-      }
+      if (!isCurrent() || !ok) return;
+      this.checkResult = parseLauncherCheck(this.workspace.healthResult);
     } finally {
-      this.checkLoading = false;
+      if (this.mounted && scopeSeq === this.scopeSeq && seq === this.checkSeq) {
+        this.checkLoading = false;
+      }
     }
   }
 
   private async restore(name: string): Promise<void> {
-    const path = '/api/v1/launchers/' + encodeURIComponent(name) + '/restore';
-    const ok = await this.workspace.restoreLauncher(this.workspace.capture(path), name);
-    if (ok) {
-      Haptics.success();
-      toastCenter.success(tr('pw_dir_unhide'));
-      this.detailOpen = false;
-      this.onRefresh();
-    } else {
-      Haptics.error();
+    if (this.actionBusy || !this.mounted) return;
+    const owner = this.model;
+    const gen = this.ownerGeneration(owner);
+    const scope = this.ownerScope(owner);
+    const scopeSeq = this.scopeSeq;
+    const seq = ++this.actionSeq;
+    const isCurrent = (): boolean =>
+      this.mounted &&
+      this.detailOpen &&
+      scopeSeq === this.scopeSeq &&
+      seq === this.actionSeq &&
+      this.detailName === name &&
+      this.ownerStillOwns(owner, gen, scope);
+    this.actionBusy = true;
+    try {
+      const path = '/api/v1/launchers/' + encodeURIComponent(name) + '/restore';
+      const ok = await this.workspace.restoreLauncher(this.workspace.capture(path), name);
+      if (!isCurrent()) return;
+      if (ok) {
+        Haptics.success();
+        toastCenter.success(tr('pw_dir_unhide'));
+        this.detailOpen = false;
+        this.onRefresh();
+      } else {
+        Haptics.error();
+      }
+    } finally {
+      if (this.mounted && scopeSeq === this.scopeSeq && seq === this.actionSeq) {
+        this.actionBusy = false;
+      }
     }
   }
 
   private async deleteOrHide(l: LauncherView): Promise<void> {
-    const path = '/api/v1/launchers/' + encodeURIComponent(l.name);
-    const ok = await this.workspace.deleteLauncher(this.workspace.capture(path), l.name);
-    if (ok) {
-      Haptics.success();
-      this.detailOpen = false;
-      this.onRefresh();
-    } else {
-      Haptics.error();
+    if (this.actionBusy || !this.mounted) return;
+    const owner = this.model;
+    const gen = this.ownerGeneration(owner);
+    const scope = this.ownerScope(owner);
+    const scopeSeq = this.scopeSeq;
+    const seq = ++this.actionSeq;
+    const targetName = l.name;
+    const isCurrent = (): boolean =>
+      this.mounted &&
+      this.detailOpen &&
+      scopeSeq === this.scopeSeq &&
+      seq === this.actionSeq &&
+      this.detailName === targetName &&
+      this.ownerStillOwns(owner, gen, scope);
+    this.actionBusy = true;
+    try {
+      const path = '/api/v1/launchers/' + encodeURIComponent(targetName);
+      const ok = await this.workspace.deleteLauncher(this.workspace.capture(path), targetName);
+      if (!isCurrent()) return;
+      if (ok) {
+        Haptics.success();
+        this.detailOpen = false;
+        this.onRefresh();
+      } else {
+        Haptics.error();
+      }
+    } finally {
+      if (this.mounted && scopeSeq === this.scopeSeq && seq === this.actionSeq) {
+        this.actionBusy = false;
+      }
     }
   }
 
@@ -325,6 +583,80 @@ export struct ModelLaunchersDirectory {
             }
             .width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.spaceL)
             .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
+
+            // Cursor permissions card
+            if (this.detailLauncher()!.agent === 'cursor') {
+              PersonaSectionLabel({ text: tr('cursor_default_permission_mode_title') })
+              Column({ space: Tokens.spaceS }) {
+                if (this.authoritativeCursorTier()) {
+                  Row({ space: Tokens.spaceS }) {
+                    Text(tr('cursor_default_permission_mode_title'))
+                      .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('secondary'))
+                      .maxFontScale(Tokens.typeMaxScale('secondary'))
+                      .fontColor(Colors.secondary)
+                      .layoutWeight(1)
+                    Text(this.cursorModeLabel(this.detailLauncher()!.default_permission_mode || this.authoritativeCursorTier()))
+                      .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('secondary'))
+                      .maxFontScale(Tokens.typeMaxScale('secondary'))
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Colors.ink)
+                  }.width('100%')
+                  Text(tr('unified_permission_cursor_hint'))
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontColor(Colors.secondary)
+                    .width('100%')
+                  Button(tr('unified_permission_open_settings'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+                    .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                    .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                    .fontColor(Colors.link)
+                    .constraintSize({ minHeight: Tokens.controlBar })
+                    .onClick(() => this.openSettings())
+                    .id('launcher.detail.cursor_permissions.open')
+                } else {
+                  Row({ space: Tokens.spaceS }) {
+                    Text(tr('cursor_default_permission_mode_title'))
+                      .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('secondary'))
+                      .maxFontScale(Tokens.typeMaxScale('secondary'))
+                      .fontColor(Colors.secondary)
+                      .layoutWeight(1)
+                    Select(cursorPermissionModes.map((m: string): SelectOption => ({ value: this.cursorModeLabel(m) } as SelectOption)))
+                      .attributeModifier(SelectStyles.inline)
+                      .value(this.cursorModeLabel(this.cursorModeOverride || this.detailLauncher()!.default_permission_mode || 'bypassPermissions'))
+                      .enabled(!this.savingCursorMode && this.model.connected)
+                      .onSelect((index: number) => {
+                        const mode = cursorPermissionModes[index];
+                        if (mode && this.detailLauncher()) {
+                          void this.saveCursorDefaultMode(this.detailLauncher()!, mode);
+                        }
+                      })
+                      .id('launcher.detail.cursor_permissions.select')
+                  }.width('100%')
+                  Text(tr('cursor_default_permission_mode_hint'))
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontColor(Colors.secondary)
+                    .width('100%')
+                  if (this.cursorModeError) {
+                    Text(this.cursorModeError)
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.danger)
+                      .width('100%')
+                  }
+                }
+              }
+              .width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.spaceL)
+              .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
+              .id('launcher.detail.cursor_permissions')
+            }
 
             // Quota card
             if (this.detailLauncher()!.kind !== 'api' && !this.quotaAnswer?.unsupported) {

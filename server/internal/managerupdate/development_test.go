@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/update"
-	"github.com/nwverse/persona/server/internal/upgrade"
 )
 
 func stageFixtureManager(t *testing.T, dir, letter, script string) *DevelopmentImage {
@@ -174,6 +173,7 @@ func TestDevelopmentManagerDoesNotBlacklistBeforeRunningATrial(t *testing.T) {
 			}
 			calls := 0
 			var log bytes.Buffer
+			start := time.Now()
 			err := RunDevelopment(t.Context(), dir, update.Build{Version: "stable", Number: 1}, &log, func(context.Context) error {
 				calls++
 				if calls == 1 {
@@ -186,6 +186,12 @@ func TestDevelopmentManagerDoesNotBlacklistBeforeRunningATrial(t *testing.T) {
 			}
 			if tried, err := DevelopmentTried(dir, image.Target); tried || err != nil {
 				t.Fatalf("an image that never ran a trial was blacklisted: tried=%t err=%v", tried, err)
+			}
+			if name == "controlled preflight" {
+				retry := requireDevelopmentRetry(t, dir, image.SHA256, 1, start, 20*time.Second)
+				if !strings.Contains(log.String(), retry.Until.Format(time.RFC3339Nano)) {
+					t.Fatalf("preparation failure omitted the retry deadline: %s", &log)
+				}
 			}
 		})
 	}
@@ -326,33 +332,11 @@ func TestDevelopmentManagerKeepsItsOwnBuild(t *testing.T) {
 	// held partway. Once that is settled, keep_own_build applies again.
 	state.RequiresCurrent = false
 	next := stageFixtureManager(t, dir, "b", "exit 1\n")
-	pending, candidate := managerInstallState(dir), upgrade.NewCandidateID()
-	intent, err := upgrade.NewSwitchIntent(candidate, pending.BackupPath(candidate, time.Now()), []string{"manager"}, []string{staged.binary(dir)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	id, err := pending.Begin(intent)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Only a live database yields a cutover plan, so the journal gets the followed build's part here.
-	journal := map[string]any{}
-	if _, err := update.Load(pending.DiagnosticPath(), &journal); err != nil {
-		t.Fatal(err)
-	}
-	journal["candidate_build"] = next.Target.Build
-	journal["cutover"] = []map[string]any{{"part": "manager", "identity": "database", "from_generation": 1}}
-	journal["standalone_manager"] = map[string]any{"path": next.binary(dir), "sha256": next.SHA256, "commit": next.Target.Commit,
-		"from_version": build.Version, "to_version": next.Target.Version}
-	if err := update.Save(pending.DiagnosticPath(), journal); err != nil {
-		t.Fatal(err)
-	}
+	assertRecovered := interruptDevelopmentCutover(t, dir, build, staged, next)
 	if installed, worker := run(`{"keep_own_build":true}`, state); installed || !worker {
 		t.Fatalf("interrupted cutover: installed %v, staged worker %v; want the staged worker", installed, worker)
 	}
-	if status, err := pending.Inspect(); err != nil || status.AttemptID() == id && status.Phase() == upgrade.Prepared() {
-		t.Fatalf("the interrupted cutover was not recovered: %v, %v", status.Phase(), err)
-	}
+	assertRecovered()
 	if installed, worker := run(`{"keep_own_build":true}`, state); !installed || worker {
 		t.Fatalf("after recovery: installed %v, staged worker %v; want only the installed program", installed, worker)
 	}

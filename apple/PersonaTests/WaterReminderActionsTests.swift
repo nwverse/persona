@@ -183,7 +183,7 @@ struct WaterReminderActionsTests {
 
         #expect(!toast.isEmpty)
         let operationID = try #require(await hub.snapshot().operationIDs.first)
-        #expect(store.record(operationID)?.phase == .confirmed)
+        #expect(store.savedOperation(operationID)?.phase == .confirmed)
     }
 
     @Test func typedQuickAmountsAcceptCommonLocalizedUnitsButNotFractionsOrJunk() {

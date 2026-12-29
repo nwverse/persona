@@ -8,9 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,29 +60,57 @@ func setSupportedForTest(inTest bool, fn func() bool) func() {
 	}
 }
 
-// Prefix returns the argv used before a native engine's executable.
-func Prefix(bin string, roots []string) ([]string, error) {
+func hasDotSegment(path string) bool {
+	rest := path[len(filepath.VolumeName(path)):]
+	for _, seg := range strings.FieldsFunc(rest, func(r rune) bool { return r == '/' || r == filepath.Separator }) {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isVolumeRoot(cleaned string) bool {
+	return cleaned == filepath.VolumeName(cleaned)+string(filepath.Separator)
+}
+
+func validateSandboxRoots(roots []string) ([]string, error) {
 	if len(roots) == 0 {
 		return nil, errors.New("assistant write sandbox requires writable directories")
 	}
+	normalized := make([]string, 0, len(roots))
 	for _, root := range roots {
-		if !filepath.IsAbs(root) || root == filepath.VolumeName(root)+string(filepath.Separator) || strings.ContainsAny(root, "\x00\r\n") {
+		if !filepath.IsAbs(root) || strings.ContainsAny(root, "\x00\r\n") || hasDotSegment(root) {
 			return nil, errors.New("invalid assistant write sandbox root")
 		}
+		cleaned := filepath.Clean(root)
+		if isVolumeRoot(cleaned) {
+			return nil, errors.New("invalid assistant write sandbox root")
+		}
+		if real, err := filepath.EvalSymlinks(cleaned); err == nil {
+			if isVolumeRoot(filepath.Clean(real)) || strings.ContainsAny(real, "\x00\r\n") {
+				return nil, errors.New("invalid assistant write sandbox root")
+			}
+		}
+		normalized = append(normalized, cleaned)
+	}
+	return normalized, nil
+}
+
+// Prefix returns the argv used before a native engine's executable.
+func Prefix(bin string, roots []string) ([]string, error) {
+	normalized, err := validateSandboxRoots(roots)
+	if err != nil {
+		return nil, err
 	}
 	switch runtime.GOOS {
 	case "darwin":
-		var profile strings.Builder
-		profile.WriteString("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write-data (literal \"/dev/null\" \"/dev/tty\"))\n")
-		for _, root := range roots {
-			profile.WriteString("(allow file-write* (subpath " + strconv.Quote(root) + "))\n")
-		}
-		return []string{"/usr/bin/sandbox-exec", "-p", profile.String()}, nil
+		return []string{"/usr/bin/sandbox-exec", "-p", seatbeltProfile(normalized)}, nil
 	case "linux":
 		if !filepath.IsAbs(bin) {
 			return nil, errors.New("assistant write sandbox requires an absolute node binary")
 		}
-		raw, err := json.Marshal(roots)
+		raw, err := json.Marshal(normalized)
 		if err != nil {
 			return nil, err
 		}
@@ -93,12 +121,80 @@ func Prefix(bin string, roots []string) ([]string, error) {
 }
 
 func Run(args []string) error {
-	if len(args) < 3 || args[1] != "--" {
+	if len(args) < 3 || args[1] != "--" || strings.TrimSpace(args[2]) == "" {
 		return errors.New("assistant write sandbox requires roots and an executable")
 	}
 	var roots []string
 	if err := json.Unmarshal([]byte(args[0]), &roots); err != nil || len(roots) == 0 {
 		return errors.New("invalid assistant write sandbox directories")
 	}
-	return replaceWithRestrictedProcess(roots, args[2:])
+	normalized, err := validateSandboxRoots(roots)
+	if err != nil {
+		return err
+	}
+	return replaceWithRestrictedProcess(normalized, args[2:])
+}
+
+// seatbeltProfile is the macOS write-deny profile allowing writes only beneath roots.
+func seatbeltProfile(roots []string) string {
+	var profile strings.Builder
+	// Allow data writes to standard terminal devices and kernel-scoped PTY slaves;
+	// com.apple.sandbox.pty restricts slave writes to PTYs allocated by this process tree.
+	profile.WriteString("(version 1)\n(allow default)\n(deny file-write*)\n" +
+		"(allow file-write-data (literal \"/dev/null\" \"/dev/tty\" \"/dev/ptmx\"))\n" +
+		"(allow file-write-data (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))\n")
+	seen := make(map[string]struct{}, len(roots)*2)
+	for _, root := range roots {
+		for _, spelling := range spellings(root) {
+			if _, ok := seen[spelling]; ok {
+				continue
+			}
+			seen[spelling] = struct{}{}
+			profile.WriteString("(allow file-write* (subpath " + seatbeltString(spelling) + "))\n")
+		}
+	}
+	return profile.String()
+}
+
+// spellings returns root and, when an ancestor of root is a symbolic link, the path those links
+// resolve to. macOS reaches /tmp and /var through /private, and Seatbelt matches the resolved path,
+// so a root named by way of such a link can leave the directory it names refusing writes. Both
+// name the same directory, so allowing both grants nothing beyond root. When root itself is a
+// link, ends in a dot segment, does not resolve, or resolves to the volume root or a control-byte
+// path, only the given spelling is used, so a link in the last component never widens what root
+// allows.
+func spellings(root string) []string {
+	trimmed := strings.TrimRight(root, string(filepath.Separator))
+	if trimmed == "" {
+		return []string{root}
+	}
+	if base := filepath.Base(trimmed); base == "." || base == ".." {
+		return []string{root}
+	}
+	real, err := filepath.EvalSymlinks(root)
+	if err != nil || real == root || real == filepath.VolumeName(real)+string(filepath.Separator) || strings.ContainsAny(real, "\x00\r\n") {
+		return []string{root}
+	}
+	if info, err := os.Lstat(trimmed); err != nil || info.Mode()&os.ModeSymlink != 0 {
+		return []string{root}
+	}
+	return []string{root, real}
+}
+
+// seatbeltString writes s as a Seatbelt string literal, escaping only backslash and double quote
+// and leaving every other rune as is. strconv.Quote also rewrote some runes as \x.. or \u...., which
+// the profile reader is not known to accept. Invalid UTF-8 becomes U+FFFD.
+func seatbeltString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\', '"':
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	b.WriteByte('"')
+	return b.String()
 }

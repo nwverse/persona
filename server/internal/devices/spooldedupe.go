@@ -136,6 +136,14 @@ func spoolID(params json.RawMessage) string {
 	return p.SpoolID
 }
 
+func spoolLive(params json.RawMessage) bool {
+	var p struct {
+		Live bool `json:"spool_live"`
+	}
+	_ = json.Unmarshal(params, &p)
+	return p.Live
+}
+
 func (s *spoolSeen) seenLocked(key string, now time.Time) bool {
 	if exp, ok := s.ids[key]; ok && now.Before(exp) {
 		return true
@@ -158,7 +166,9 @@ func (s *spoolSeen) rememberLocked(key string, expiresAt, now time.Time) {
 		s.order[0], s.order = spoolOrderEntry{}, s.order[1:]
 		if cur, ok := s.ids[oldest.key]; ok && cur.Equal(oldest.expiresAt) {
 			delete(s.ids, oldest.key)
-			s.truncated.Store(true)
+			if now.Before(oldest.expiresAt) { // an expired one is nothing to ask the database for
+				s.truncated.Store(true)
+			}
 		}
 	}
 }
@@ -181,20 +191,32 @@ func (m *Machine) observeSpoolStoreErr(err error) {
 	}
 }
 
+// handleSpooledNotify hands the hub a notification its node may send again under id, once.
+//
+// A live one (spool_live: sent for its command, not a replay) is no repeat of an earlier connection's, so neither it
+// nor its answer waits for the database, which may be what it reports on. Its id is written there all the same: when
+// only the answer was lost the node sends it again, maybe to the next manager. When the link to the hub dropped, that is
+// certain, and the id is there before the node hears of it.
 func (m *Machine) handleSpooledNotify(ctx context.Context, id, method string, params json.RawMessage) (any, error) {
-	m.hydrateSpoolDedupe(ctx)
+	live := spoolLive(params)
+	if !live {
+		m.hydrateSpoolDedupe(ctx)
+	}
 	if dup, busy := m.spooled.begin(id); dup {
 		return map[string]any{"sent": true, "duplicate": true}, nil
 	} else if busy {
 		return nil, &rpc.Error{Code: nodeproto.ErrSpoolBusy, Message: "this notification is still being sent"}
 	}
 	st := m.d.spoolDedupeStore()
-	if st != nil && (!m.spooled.hydrated.Load() || m.spooled.truncated.Load()) {
+	if st != nil && !live {
 		sctx, cancel := m.storeCtx()
 		seen, err := st.HasActiveNodeSpoolDedupe(sctx, m.cfg.ID, id, db.SpoolDedupeKindNotify)
 		cancel()
 		if err != nil {
 			m.observeSpoolStoreErr(err)
+		}
+		// With the whole list read, the question is only about an id that an earlier manager wrote after that.
+		if err != nil && (!m.spooled.hydrated.Load() || m.spooled.truncated.Load()) {
 			m.spooled.end(id, false)
 			return nil, &rpc.Error{Code: nodeproto.ErrSpoolBusy, Message: "spool dedupe store temporarily unavailable"}
 		}
@@ -204,13 +226,22 @@ func (m *Machine) handleSpooledNotify(ctx context.Context, id, method string, pa
 		}
 	}
 	out, err := m.passOn(ctx, method, params)
+	// The hub may have it: the link to it dropped, or the node's connection ended the wait for its answer (passOn). Any
+	// other error is one that the hub gave, or one from before it was asked.
 	dropped := errors.Is(err, rpc.ErrDropped)
 	delivered := err == nil || dropped
 	if delivered && st != nil {
-		sctx, cancel := m.storeCtx()
-		_, rerr := st.RecordNodeSpoolDedupe(sctx, m.cfg.ID, id, db.SpoolDedupeKindNotify, m.spooled.window())
-		cancel()
-		m.observeSpoolStoreErr(rerr)
+		record := func() {
+			sctx, cancel := m.storeCtx()
+			defer cancel()
+			_, rerr := st.RecordNodeSpoolDedupe(sctx, m.cfg.ID, id, db.SpoolDedupeKindNotify, m.spooled.window())
+			m.observeSpoolStoreErr(rerr)
+		}
+		if live && !dropped {
+			go record()
+		} else {
+			record()
+		}
 	}
 	m.spooled.end(id, delivered)
 	if err != nil && !dropped && ctx.Err() == nil && (!m.d.busUp() || errors.Is(err, rpc.ErrClosed)) {

@@ -38,7 +38,7 @@ The hub and the relay are both in the public repository (`server/internal/hub`, 
 | Only a Mac + a phone | This Mac | Install Docker Desktop or OrbStack first (the hub's database runs on it), then paste one command. When you close the lid, Persona rests too |
 | A Mac laptop + an always-on Linux | Linux | Install the hub on Linux and connect the Mac as "your computer". Persona Link on the Mac currently has to be built yourself |
 | A NAS (Synology, QNAP, etc.) | The NAS's Docker | The hub installs, but no work can happen on the NAS, so you must add another computer. The install package currently needs a GitHub login to download; suited to people who know Docker, see [docker.md](docker.md) |
-| Only a phone, just want a look | Nothing to install | Use the App's demo mode: on the pairing screen tap **No Hub? Try the Demo**. All data is made up and nothing connects to any server |
+| Only a phone, just want a look | Nothing to install | On the iPhone welcome screen, tap **Explore demo**. The app uses sample data and simulated replies. It does not send messages to your contacts or computers. |
 | A work computer (can't install software) | A Linux at home, a NAS or a cloud server | The hub installs and the phone connects; the main chat still needs a computer that can run Claude Code |
 | A Windows computer | Can't be the hub | Can only be "your computer", and currently has to be built yourself |
 
@@ -53,6 +53,26 @@ If you have an always-on computer, put the hub on it. A laptop works as the hub 
 | Web | Nothing to install: once the hub is set up, open the hub's address in a browser (explained below). On a computer you can also install it as an app ([web.md](../web/web.md), "On computers") |
 | Android | No public package yet; build it yourself ([android.md](../android/android.md)) |
 | Desktop app | Electron around the hub-hosted web UI ([desktop.md](../desktop/desktop.md)); no local node is required just to chat or use Agents on another computer. A computer whose Agents Persona should reach also needs the separately installed Persona Link ("Connect a computer" below) |
+
+### Homebrew on macOS
+
+If you already use Homebrew, check that `brew info --cask nwverse/tap/persona` or
+`brew info nwverse/tap/personad` lists the package you need. If it is unavailable,
+use the [desktop downloads](https://github.com/nwverse/persona/releases/latest) or the hub installer below.
+
+- **To connect to a hub**, on macOS 15 or later run `brew install --cask nwverse/tap/persona`,
+  open Persona and pair it. The desktop app has its own updater.
+- **To host a new hub**, start Docker Desktop or OrbStack for PostgreSQL and run
+  `brew install nwverse/tap/personad`. If you want to run Agents in a terminal on this Mac,
+  install the Agent's command-line tool, such as Claude Code or Codex CLI. For the default setup,
+  also run `brew install herdr` to install the [terminal host](../integrations/engines.md#two-concepts).
+  Run `personad hub setup`. When the QR code appears, [pair your phone](#connect-your-phone-by-scanning).
+  You can skip the shell installer.
+
+Installing the CLI alone starts no services. On a new Mac, setup copies the program to
+`~/.persona/bin` and registers login services. Use the hub's update controls for that copy.
+`brew upgrade nwverse/tap/personad` and `brew uninstall nwverse/tap/personad` only affect
+Homebrew's CLI. Removing either package leaves the hub and its data in place.
 
 ## Install the hub: paste one command
 
@@ -155,7 +175,7 @@ Pick a path based on what you have:
   Grok is the exception: it can't run the main chat or Agents, only background work such as sorting and processing.
 - **Have nothing**: pick a vendor from the same list, click **Where do I get a key?** to sign up on their site and copy a key, then come back and paste it.
 
-The list currently has: Anthropic official, DeepSeek, Kimi (Moonshot AI), Zhipu GLM, Alibaba Cloud Model Studio (Qwen), MiniMax, and Grok (xAI); Kimi and MiniMax also have international editions.
+The list currently has: Anthropic official, DeepSeek, Kimi (Moonshot AI), Zhipu GLM, Alibaba Cloud Model Studio (Qwen), MiniMax, Volcengine Ark (pay as you go, Coding Plan and Agent Plan), and Grok (xAI); Kimi and MiniMax also have international editions.
 The ones marked as directly available in mainland China can be opened with a Chinese phone number and payment method; Anthropic official, Grok and the two international editions need an overseas account and payment method. If none fit, choose **Custom compatible gateway** at the end of the list.
 
 **Settings › Model Providers** on iPhone and Android has the same "pick a vendor, just paste the key" wizard as the web.
@@ -183,7 +203,8 @@ The same cards appear in the iPhone and Android apps' main chat, with the same a
 - Installing the hub means pasting one command in that computer's terminal, once.
 - A new pairing code for a phone, when no other phone or tablet is still connected, takes one command in the hub machine's terminal ("Pair again").
 - A Mac as the hub needs Docker Desktop or OrbStack first.
-- Persona Link on the Mac, the Mac App, the Android App and the Windows programs have no packages yet; you build them yourself.
+- The Mac desktop app and Persona Link are separate. See [Persona Link installation](persona-link-install.md),
+  [Android](../android/android.md) and [Windows](windows.md) for their installation options.
 - Installing Claude Code on a computer and signing in to Claude Code each have to be done once in that computer's terminal.
 - With only an API key and no computer, the main chat doesn't work; you must connect a computer that has Claude Code.
 - The NAS install package needs a GitHub login to download.

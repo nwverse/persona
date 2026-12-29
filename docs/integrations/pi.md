@@ -172,6 +172,7 @@ usage, cache warming's `usage` entries and the compaction and branch summaries' 
 ### Architecture
 
 - The parent process owns the Persona socket connection, the worker pool, the durable session store and the bridge IPC server (`<data-dir>/bridge/bridge.sock`).
+- The node uses `session.items` to check which runtime owns a session. The companion returns `not_found` for IDs absent from its store. A recorded Pi session can return an empty page before its first turn writes a history file.
 - Every session runs in its own Pi RPC child process. The Persona pi extension inside that child connects back to the private bridge socket using a one-shot, per-epoch bootstrap token; tokens are bound to exactly one session and a token presented under another session id is rejected.
 - Session state is written atomically (`0700` directory, `0600` files, temp-file plus rename) and reset safely after a crash. Session history is rebuilt from the JSONL session file; unknown or foreign session files are quarantined rather than trusted.
 - Projection is incremental: item sequence numbers, history pages and watch deltas are derived from the store, with mtime/size caching for the on-disk session file.
@@ -210,7 +211,30 @@ When the LLM proxy is enabled (the default), the parent process runs a loopback 
 
 The child receives only the proxy base URL and the placeholder `$PERSONA_PI_PROXY_KEY` reference. Provider environment variable names (for example `$ALPHA_API_KEY`) are collected dynamically from the configured providers (including header references); when proxying is on, the real names are removed from the child environment and `PERSONA_PI_BLOCKED_ENV` is passed to the extension's shell environment cleaner. With the proxy disabled (`useLlmProxy: false`), the gateway-key stripping is off and only the environment names referenced by the selected provider are allowed (`PERSONA_PI_ALLOWED_ENV`); every other provider's names remain blocked, while `PERSONA_PI_BLOCKED_ENV` only hides explicitly blocked or generic secret names and never removes the selected provider's own credential. Because those names and the provider projection are baked into the worker at spawn time, switching a live session (through `session.modes` or a later `session.start`, including a bare model name resolved through the catalog) to a model on another provider in direct mode retires the old worker, revokes its epoch credentials and rebuilds it for the new provider; the atomic store commit and failure rollback follow the same path as an immutable binding change. The proxy key itself is delivered through a per-epoch one-shot bootstrap file that the extension deletes after reading it.
 
+### Launcher health checks
+
+The headless companion advertises `caps.check` so the node sends `launchers.check` over RPC. A runtime-only
+launcher needs no matching shell command. Each probe runs a disposable Pi process with the selected model,
+normal provider authentication and a private temporary home. It disables tools, context discovery and session
+history. Only a completed text answer from the requested model succeeds. The companion stops the process,
+revokes its proxy key and removes its temporary files after success, failure, cancellation or a two-minute
+deadline. Older runtimes without this capability keep their existing shell check.
+
 ### Enforced read-only sandbox
+
+An update that changes only the model or thinking level sends no new permission mode. Pi returns the existing
+`plan` mode. The node checks that reply against the launcher's enforced mode and keeps the original permission
+binding. Explicit permission changes remain blocked (#49020).
+
+The RPC companion advertises `plan` in its launcher permission modes. For an enforced read-only task the node sends
+`permission_mode: "plan"` and `enforce_readonly: true` together on `session.start`, checks the returned mode and
+uses `mode: "plan"` on follow-up sends. Pi treats an explicit `default` as writable. A resume uses the existing
+session named by `resume` and its stored sandbox binding. An ID-only resume keeps the directory, model and
+thinking level. Explicit choices take priority. A model switch keeps a compatible thinking level and falls
+back to the selected model's default when necessary. Older rows without saved choices use the usual launch
+defaults. A missing session or conflicting `session_id` fails
+before worker acquisition. Updating the node fixes new starts and retries with existing companions. Update the
+companion too for resumes, as earlier versions could allocate a fresh ID when the node sent only `resume`.
 
 When bubblewrap is available and the runtime advertises `caps.enforce_readonly`, read-only sessions are spawned through the sandbox (`--unshare-all --share-net`, no `--setenv`). The system root is bound read-only (`--ro-bind / /`) with a fresh private tmpfs at `/tmp`; the per-session `sessionDir` and `agentDir` are bound writable so Pi can write its session and agent state, and only a concrete `/tmp/<subdir>` workspace is bound (after `realpath` normalization; `..` traversal and symlinks escaping `/tmp`, or pointing at `/tmp` itself, are rejected). By default (when no explicit boolean `enforceReadonly` override is configured), the capability is derived at startup from a real `bwrap` probe (`PERSONA_PI_BWRAP_BIN`, then `PATH`) and advertised only when the probe succeeds. An explicit boolean `enforceReadonly` in configuration or dependencies takes precedence over the startup probe; when false the SDK omits the capability from the hello message. If enforcement is requested but no working sandbox exists, startup fails closed with `readonly_unsupported` rather than running an unsandboxed process.
 

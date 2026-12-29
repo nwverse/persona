@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -167,6 +168,18 @@ type NodeSession struct {
 	// writes, and none may take it back. VisitorProcess is the process the session last ran in (nodekit.VisitorProcessRunning).
 	Visitor        bool   `json:"visitor,omitempty"`
 	VisitorProcess string `json:"visitor_process,omitempty"`
+	// DispatchReadonly latches like Visitor. The first runtime binding owns its sandbox evidence.
+	DispatchReadonly         bool   `json:"dispatch_readonly,omitempty"`
+	EnforceReadonlyRuntime   string `json:"enforce_readonly_runtime,omitempty"`
+	EnforceReadonlyOSSandbox bool   `json:"enforce_readonly_os_sandbox,omitempty"`
+	// The latest snapshot owns main status, post-plan mode, strict execution and the desktop import mode. Older nodes
+	// omit a false or empty value, so an omission clears. The two segment epochs only move forward.
+	IsMain            bool   `json:"is_main"`
+	PlanThen          string `json:"plan_then"`
+	TaskExecution     bool   `json:"task_execution"`
+	DesktopImportPlan bool   `json:"desktop_import_plan"`
+	RetiredAtEpoch    int64  `json:"retired_at_epoch,omitempty"`
+	MinSegmentEpoch   int64  `json:"min_segment_epoch,omitempty"`
 	// What an assistant conversation's rewinds left (node/session_state.go): the one its next message goes on from, the
 	// cuts its transcript does not show by itself, and the messages that go in again. Node-owned, the cuts and messages
 	// opaque here. Every put carries the whole record, so the newest wins and an omission clears.
@@ -176,6 +189,10 @@ type NodeSession struct {
 	PendingRewindCut     json.RawMessage `json:"pending_rewind_cut,omitempty"`
 	RewindCuts           json.RawMessage `json:"rewind_cuts,omitempty"`
 	RewindHeld           json.RawMessage `json:"rewind_held,omitempty"`
+	// OpeningFreeze holds the conversation's versioned frozen opening record (fixed instructions,
+	// supervision policy, tone card, router prompt). Opaque to storage except for monotonic
+	// (revision, needs_refresh) conflict merging.
+	OpeningFreeze json.RawMessage `json:"opening_freeze,omitempty"`
 }
 
 // startedAtUnknown is the effective unknown-start projection for a state, including the private override set by
@@ -230,7 +247,12 @@ const putNodeSessionSQL = `WITH saved AS (
 				'session_profile', $73::text, 'system_prompt', $74::text, 'router_preassigned_id', $75::text)
 			|| jsonb_build_object('visitor', $76::boolean, 'visitor_process', $77::text, 'boundary_constraints', $78::jsonb)
 			|| jsonb_build_object('pending_rewind_anchor', $79::text, 'pending_rewind_cut_uuid', $80::text, 'pending_rewind_reset', $81::boolean,
-				'pending_rewind_cut', $82::jsonb, 'rewind_cuts', $83::jsonb, 'rewind_held', $84::jsonb), now() FROM saved
+				'pending_rewind_cut', $82::jsonb, 'rewind_cuts', $83::jsonb, 'rewind_held', $84::jsonb, 'opening_freeze', $85::jsonb)
+			|| jsonb_build_object('dispatch_readonly', $86::boolean, 'enforce_readonly_runtime', $87::text,
+				'enforce_readonly_os_sandbox', $88::boolean)
+			|| jsonb_build_object('is_main', $89::boolean, 'plan_then', $90::text,
+				'task_execution', $91::boolean, 'desktop_import_plan', $92::boolean,
+				'retired_at_epoch', $93::bigint, 'min_segment_epoch', $94::bigint), now() FROM saved
 		ON CONFLICT (key) DO UPDATE SET value = (CASE
 			WHEN COALESCE((settings.value->>'stop_cause_at')::bigint, 0) > $26
 				OR (COALESCE((settings.value->>'stop_cause_at')::bigint, 0) = $26
@@ -238,6 +260,9 @@ const putNodeSessionSQL = `WITH saved AS (
 			THEN EXCLUDED.value || jsonb_build_object('stop_cause', settings.value->'stop_cause',
 				'stop_cause_at', settings.value->'stop_cause_at')
 			ELSE EXCLUDED.value END)
+			-- Each segment fence advances independently.
+			|| jsonb_build_object('retired_at_epoch', GREATEST($93::bigint, (settings.value->>'retired_at_epoch')::bigint),
+				'min_segment_epoch', GREATEST($94::bigint, (settings.value->>'min_segment_epoch')::bigint))
 			-- ran_at only moves forward; an older node omitting a role cannot clear it.
 			-- automatic_compacts preserves an older node's omission, but accepts explicit JSON null or [].
 			|| jsonb_build_object('ran_at', GREATEST(COALESCE((settings.value->>'ran_at')::bigint, 0), $36::bigint),
@@ -269,6 +294,12 @@ const putNodeSessionSQL = `WITH saved AS (
 				'remote_agent', COALESCE((settings.value->>'remote_agent')::boolean, false) OR $38::boolean,
 				'runtime_assistant', COALESCE((settings.value->>'runtime_assistant')::boolean, false) OR $41::boolean,
 				'visitor', COALESCE((settings.value->>'visitor')::boolean, false) OR $76::boolean,
+				'dispatch_readonly', COALESCE((settings.value->>'dispatch_readonly')::boolean, false) OR $86::boolean,
+				'enforce_readonly_runtime', COALESCE(NULLIF(settings.value->>'enforce_readonly_runtime', ''), $87::text),
+				'enforce_readonly_os_sandbox', CASE
+					WHEN NULLIF(settings.value->>'enforce_readonly_runtime', '') IS NULL THEN $88::boolean
+					ELSE COALESCE((settings.value->>'enforce_readonly_os_sandbox')::boolean, false)
+						AND (settings.value->>'enforce_readonly_runtime' <> $87::text OR $88::boolean) END,
 				'boundary_constraints', COALESCE($78::jsonb, settings.value->'boundary_constraints'),
 				'external_resume', COALESCE((settings.value->>'external_resume')::boolean, $43::boolean),
 				'launch_transcript', COALESCE(NULLIF(settings.value->>'launch_transcript', ''), $44::text),
@@ -327,7 +358,24 @@ const putNodeSessionSQL = `WITH saved AS (
 						) latest
 					) kept
 				))
-				ELSE '{}'::jsonb END,
+				ELSE '{}'::jsonb END
+			-- opening_freeze merges monotonically by (revision, needs_refresh): higher revision wins,
+			-- at equal revision needs_refresh=true wins, and an older node omitting it (NULL) keeps existing.
+			-- tool_list and skill_list survive a same-revision write from a node older than they are (keepOpeningLists).
+			|| jsonb_build_object('opening_freeze', CASE
+				WHEN $85::jsonb IS NULL THEN settings.value->'opening_freeze'
+				WHEN settings.value->'opening_freeze' IS NULL THEN $85::jsonb
+				WHEN COALESCE(($85::jsonb->>'revision')::bigint, 0) > COALESCE((settings.value->'opening_freeze'->>'revision')::bigint, 0)
+					THEN $85::jsonb
+				WHEN COALESCE(($85::jsonb->>'revision')::bigint, 0) < COALESCE((settings.value->'opening_freeze'->>'revision')::bigint, 0)
+					THEN settings.value->'opening_freeze'
+				WHEN COALESCE((settings.value->'opening_freeze'->>'needs_refresh')::boolean, false)
+					AND NOT COALESCE(($85::jsonb->>'needs_refresh')::boolean, false)
+					THEN jsonb_strip_nulls(jsonb_build_object('tool_list', $85::jsonb->'tool_list', 'tool_digest', $85::jsonb->'tool_digest', 'skill_list', $85::jsonb->'skill_list'))
+						|| (settings.value->'opening_freeze')
+				ELSE jsonb_strip_nulls(jsonb_build_object('tool_list', settings.value->'opening_freeze'->'tool_list',
+						'tool_digest', settings.value->'opening_freeze'->'tool_digest',
+						'skill_list', settings.value->'opening_freeze'->'skill_list')) || $85::jsonb END),
 			updated_at = now()`
 
 func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSession) error {
@@ -369,6 +417,10 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 	if err != nil {
 		return err
 	}
+	openingFreeze, err := sanitizeSettingJSONB("node_model", jsonOrNil(s.OpeningFreeze))
+	if err != nil {
+		return err
+	}
 	var boundaryConstraints json.RawMessage
 	if s.BoundaryConstraints.Active() {
 		normBC, nerr := s.BoundaryConstraints.Normalize()
@@ -392,7 +444,9 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 		s.FreshFork, s.InheritedTitle, s.TodoCreationID, s.RevokedGuestRoomID, jsonOrNil(s.CodexGoalPause), s.RecoveryPending,
 		s.RecoveryHookPending, s.SegmentRetired, s.SideOf, s.SidePromoted, jsonOrNil(s.MCPPolicy), s.CompactProfile, s.CompactInstructions, s.DiscussionLedger, discussionRevision(s.DiscussionLedger), jsonOrNil(s.PendingModel), s.DesktopSeedRetry, jsonOrNil(contentTaint), s.ReclaimedHerdr && s.Pane == "",
 		s.SessionProfile, s.SystemPrompt, s.RouterPreassignedID, s.Visitor, s.VisitorProcess, jsonOrNil(boundaryConstraints),
-		s.PendingRewindAnchor, s.PendingRewindCutUUID, s.PendingRewindReset, jsonOrNil(s.PendingRewindCut), jsonOrNil(s.RewindCuts), jsonOrNil(rewindHeld))
+		s.PendingRewindAnchor, s.PendingRewindCutUUID, s.PendingRewindReset, jsonOrNil(s.PendingRewindCut), jsonOrNil(s.RewindCuts), jsonOrNil(rewindHeld), jsonOrNil(openingFreeze),
+		s.DispatchReadonly, s.EnforceReadonlyRuntime, s.EnforceReadonlyOSSandbox,
+		s.IsMain, s.PlanThen, s.TaskExecution, s.DesktopImportPlan, s.RetiredAtEpoch, s.MinSegmentEpoch)
 	return err
 }
 
@@ -501,12 +555,24 @@ type nodeModel struct {
 	Visitor             bool                       `json:"visitor"`
 	VisitorProcess      string                     `json:"visitor_process"`
 
+	DispatchReadonly         bool   `json:"dispatch_readonly"`
+	EnforceReadonlyRuntime   string `json:"enforce_readonly_runtime"`
+	EnforceReadonlyOSSandbox bool   `json:"enforce_readonly_os_sandbox"`
+
+	IsMain            bool   `json:"is_main"`
+	PlanThen          string `json:"plan_then"`
+	TaskExecution     bool   `json:"task_execution"`
+	DesktopImportPlan bool   `json:"desktop_import_plan"`
+	RetiredAtEpoch    int64  `json:"retired_at_epoch"`
+	MinSegmentEpoch   int64  `json:"min_segment_epoch"`
+
 	PendingRewindAnchor  string          `json:"pending_rewind_anchor"`
 	PendingRewindCutUUID string          `json:"pending_rewind_cut_uuid"`
 	PendingRewindReset   bool            `json:"pending_rewind_reset"`
 	PendingRewindCut     json.RawMessage `json:"pending_rewind_cut"`
 	RewindCuts           json.RawMessage `json:"rewind_cuts"`
 	RewindHeld           json.RawMessage `json:"rewind_held"`
+	OpeningFreeze        json.RawMessage `json:"opening_freeze"`
 }
 
 // jsonOrNil is raw, or nil when it holds nothing (empty, or a JSON null).
@@ -559,6 +625,11 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.AgyIdleCompacted = jsonOrNil(m.AgyIdleCompacted)
 		s.IsSubagent = m.IsSubagent
 		s.Visitor, s.VisitorProcess = m.Visitor, m.VisitorProcess
+		s.DispatchReadonly = m.DispatchReadonly
+		s.EnforceReadonlyRuntime, s.EnforceReadonlyOSSandbox = m.EnforceReadonlyRuntime, m.EnforceReadonlyOSSandbox
+		s.IsMain, s.PlanThen = m.IsMain, m.PlanThen
+		s.TaskExecution, s.DesktopImportPlan = m.TaskExecution, m.DesktopImportPlan
+		s.RetiredAtEpoch, s.MinSegmentEpoch = m.RetiredAtEpoch, m.MinSegmentEpoch
 		s.ParentSessionID = m.ParentSessionID
 		s.ParentMachineID = m.ParentMachineID
 		s.SubagentOrigin = m.SubagentOrigin
@@ -581,6 +652,7 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.SessionProfile, s.SystemPrompt, s.RouterPreassignedID = m.SessionProfile, m.SystemPrompt, m.RouterPreassignedID
 		s.PendingRewindAnchor, s.PendingRewindCutUUID, s.PendingRewindReset = m.PendingRewindAnchor, m.PendingRewindCutUUID, m.PendingRewindReset
 		s.PendingRewindCut, s.RewindCuts, s.RewindHeld = jsonOrNil(m.PendingRewindCut), jsonOrNil(m.RewindCuts), jsonOrNil(m.RewindHeld)
+		s.OpeningFreeze = jsonOrNil(m.OpeningFreeze)
 		s.StopCause, s.StopCauseAt = m.StopCause, m.StopCauseAt
 		s.RanAt = m.RanAt
 		s.ReclaimedHerdr = m.ReclaimedHerdr && s.Pane == ""
@@ -619,16 +691,11 @@ func (d *DB) OlderPersonaStarts(ctx context.Context, machine string) ([]string, 
 }
 
 // personaStartedSessionRows joins launch aliases only after selecting bounded session candidates.
-const personaStartedSessionRows = `SELECT n.machine_id, origin.id, n.started_at,
-			COALESCE((model.value->>'started_at_unknown') = 'true', false)
-		FROM candidates n
-		LEFT JOIN settings model ON model.key = 'node_model.' || n.machine_id || '.' || n.session_id
-		CROSS JOIN LATERAL (VALUES (n.session_id), (model.value->>'launch_transcript')) origin(id)
-		WHERE (model.value->>'external_resume') IS DISTINCT FROM 'true'
-		AND (n.launcher <> '' OR n.cwd <> '' OR (model.value->>'started_at_unknown') IS DISTINCT FROM 'true')
-		AND origin.id <> ''`
+//
+//go:embed persona_started_session_rows.sql
+var personaStartedSessionRows string
 
-const personaStartedSessionsRecentSQL = `WITH candidates AS MATERIALIZED (
+var personaStartedSessionsRecentSQL = `WITH candidates AS MATERIALIZED (
 		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
 		WHERE machine_id = ANY($1) AND started_at >= $3
 		UNION
@@ -639,7 +706,7 @@ const personaStartedSessionsRecentSQL = `WITH candidates AS MATERIALIZED (
 		WHERE machine_id = ANY($1) AND session_id = ANY($2)
 	) ` + personaStartedSessionRows
 
-const personaStartedSessionsAllSQL = `WITH candidates AS MATERIALIZED (
+var personaStartedSessionsAllSQL = `WITH candidates AS MATERIALIZED (
 		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
 		WHERE machine_id = ANY($1)
 	) ` + personaStartedSessionRows

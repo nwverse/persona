@@ -279,7 +279,7 @@ func (s *Engine) DispatchRetry(ctx context.Context, from a2aRef, messageID strin
 // Persona binds callers to Node-attested sessions and keeps discovery and delivery
 // within the owning manager's confirmed computers. Peer discovery and unsolicited
 // peer sends exclude subagents; A2A-launched subagents remain eligible as the target
-// endpoint of their own launch task (a2aTaskEndpointAllowed / a2aToolAllowed).
+// endpoint of their own launch task (A2ATaskEndpointAllowed / a2aToolAllowed).
 func (s *Engine) A2AAllowed(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef) bool {
 	return s.A2AEndpointAllowed(ctx, cfg, ref, false)
 }
@@ -310,7 +310,7 @@ func (s *Engine) A2AEndpointAllowed(ctx context.Context, cfg assistantwire.A2ACo
 	return err == nil && !guest
 }
 
-// a2aTaskEndpointAllowed permits an A2A-launched subagent to act as the target endpoint
+// A2ATaskEndpointAllowed permits an A2A-launched subagent to act as the target endpoint
 // of its own launch task, while keeping peer discovery closed to subagents.
 func (s *Engine) A2ATaskEndpointAllowed(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef, t *a2aTask) bool {
 	allowSubagent := t != nil && t.Launch != nil && t.Target() == ref
@@ -560,10 +560,12 @@ func (s *Engine) A2AStart(ctx context.Context, st a2aStore, cfg assistantwire.A2
 	// Concurrent retries may share an approval. Compare only the context supplied by the caller.
 	requestContext := contextID
 	if launch != nil {
+		explicitCallerCeiling := launch.CallerCeiling != ""
 		dev, err := ValidateLaunchTarget(s, ctx, cfg, c.Ref, to, contextID, launch)
 		if err != nil {
 			return nil, err
 		}
+		requestedPermissionMode := launch.PermissionMode
 		// Check for an idempotent retry BEFORE validating current launch toggle, caller permission,
 		// model resolution, or user confirmation, so a caller recovering from a lost launch reply
 		// is never blocked by later policy/mode changes or re-prompted.
@@ -573,11 +575,11 @@ func (s *Engine) A2AStart(ctx context.Context, st a2aStore, cfg assistantwire.A2
 		if !cfg.LaunchAllowed() {
 			return nil, errA2ALaunchDisabled
 		}
-		if launch.CallerCeiling == "" {
+		if !explicitCallerCeiling {
 			launch.CallerCeiling, launch.CallerCeilingSource = s.callerCapabilityCeiling(ctx, c.Ref.Machine, c.Ref.Session)
 		}
-		if launch.PermissionMode != "" {
-			if launch.PermissionMode, err = s.A2ALaunchPermissionMode(ctx, c.Ref, launch.PermissionMode); err != nil {
+		if requestedPermissionMode != "" {
+			if launch.PermissionMode, err = s.A2ALaunchPermissionMode(ctx, c.Ref, requestedPermissionMode); err != nil {
 				return nil, err
 			}
 		}
@@ -585,13 +587,35 @@ func (s *Engine) A2AStart(ctx context.Context, st a2aStore, cfg assistantwire.A2
 			if err := opts.PrepareLaunch(dev, launch); err != nil {
 				return nil, err
 			}
-			if _, err = ValidateLaunchTarget(s, ctx, cfg, c.Ref, to, contextID, launch); err != nil {
+			// Re-check for an idempotent retry before revalidating live launch policy so a
+			// concurrent caller that raced through PrepareLaunch for an already-committed
+			// request still gets its task back even if policy tightened afterward.
+			if old, err := DecodeA2A(st.A2ARequest(ctx, c.Owner, id)); old != nil || err != nil {
+				return CheckRetry(old, err, to, requestContext, text, wake, launch, opts)
+			}
+			// PrepareLaunch may block waiting for user confirmation; revalidate launch
+			// enablement, target policy, caller ceiling, and launch permission mode against
+			// live state before acquiring the admission lock and committing.
+			liveCfg := s.A2AConfig(ctx)
+			if !cfg.LaunchAllowed() || !liveCfg.LaunchAllowed() {
+				return nil, errA2ALaunchDisabled
+			}
+			if liveCfg.Machines != nil && !s.A2AMachineAllowed(ctx, liveCfg, to.Machine) {
+				return nil, errA2AUnavailable
+			}
+			if _, err := ValidateLaunchTarget(s, ctx, cfg, c.Ref, to, contextID, launch); err != nil {
 				return nil, err
 			}
-			if launch.PermissionMode != "" {
-				if launch.PermissionMode, err = s.A2ALaunchPermissionMode(ctx, c.Ref, launch.PermissionMode); err != nil {
+			if !explicitCallerCeiling {
+				launch.CallerCeiling, launch.CallerCeilingSource = s.callerCapabilityCeiling(ctx, c.Ref.Machine, c.Ref.Session)
+			}
+			if requestedPermissionMode != "" {
+				if launch.PermissionMode, err = s.A2ALaunchPermissionMode(ctx, c.Ref, requestedPermissionMode); err != nil {
 					return nil, err
 				}
+			}
+			if err := s.checkResolvedLaunchCeiling(ctx, launch); err != nil {
+				return nil, err
 			}
 		}
 		s.admit.Lock()
@@ -734,7 +758,9 @@ func (s *Engine) AdmitDispatch(ctx context.Context, from a2aRef, target, request
 	if err := s.checkDispatchCapacity(ctx, from, now, surface); err != nil {
 		return nil, false, err
 	}
-	if dev, ok := s.machineByName(ctx, target); !ok || !dev.Online && !dev.Reachable {
+	if dev, ok := s.machineByName(ctx, target); !ok || dev.StatusTimedOut && !dev.Reachable {
+		return nil, false, fmt.Errorf("cannot confirm the status of %s; nothing was started", target)
+	} else if !dev.Online && !dev.Reachable {
 		return nil, false, fmt.Errorf("%s is offline; nothing was started", target)
 	}
 	if refused != nil {
@@ -795,6 +821,25 @@ func (s *Engine) A2ALaunchPermissionMode(ctx context.Context, caller a2aRef, req
 		return "", fmt.Errorf("%w: %s", errA2AInvalid, i18n.T(s.lang(ctx), "assistant-execution.refusal_mode_exceeds_ceiling", i18n.Args{"requested": requested, "ceiling": ceiling, "source": why}))
 	}
 	return mode, nil
+}
+
+// checkResolvedLaunchCeiling verifies that a launch plan resolved before user
+// confirmation still fits within the caller's refreshed live capability ceiling.
+func (s *Engine) checkResolvedLaunchCeiling(ctx context.Context, launch *a2aLaunch) error {
+	if launch == nil || launch.Resolved == nil || launch.CallerCeiling == "" {
+		return nil
+	}
+	exceeded := ""
+	if capLevel := strings.TrimSpace(launch.Resolved.Capability); capLevel != "" && !dispatchcap.Covers(launch.CallerCeiling, capLevel) {
+		exceeded = capLevel
+	} else if mode := strings.TrimSpace(launch.Resolved.LegacyMode); mode != "" && mode != "plan" && !dispatchcap.Covers(launch.CallerCeiling, dispatchcap.ModeRequiredCeiling(mode)) {
+		exceeded = mode
+	}
+	if exceeded == "" {
+		return nil
+	}
+	why := launchadapt.CeilingSourceText(string(s.lang(ctx)), launch.CallerCeilingSource).Text
+	return fmt.Errorf("%w: %s", errA2AInvalid, i18n.T(s.lang(ctx), "assistant-execution.refusal_mode_exceeds_ceiling", i18n.Args{"requested": exceeded, "ceiling": launch.CallerCeiling, "source": why}))
 }
 
 func CheckRetry(t *a2aTask, err error, to a2aRef, contextID, text string, wake bool, launch *a2aLaunch, sendOpts ...a2aSendOpts) (*a2aTask, error) {

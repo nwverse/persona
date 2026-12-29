@@ -14,6 +14,7 @@ import (
 
 type sessionRelayHost struct {
 	Host
+	stubDirectionPort
 	c     *Component
 	leads map[string]bool
 	pin   ModelPick
@@ -44,6 +45,7 @@ func newSessionRelayHost(s *Component) *sessionRelayHost {
 		},
 	}
 	s.host = h
+	s.directions = h
 	return h
 }
 
@@ -162,6 +164,7 @@ func TestSupervisionRelayExternalPickScope(t *testing.T) {
 	s, host, _, launcher := newBotMainExternalFixture(t)
 	relay := &sessionRelayHost{Host: s.host, c: s, leads: map[string]bool{}}
 	s.host = relay
+	s.directions = relay
 	saveTestPick(t, s, "main", launcher.Name, "vendor/model-one", "")
 	ctx := t.Context()
 

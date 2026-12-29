@@ -83,11 +83,13 @@ internal fun encodeOperation(value: AgentStartOperation): String = buildJsonObje
     put("request", JsonCodec.parseToJsonElement(JsonCodec.encodeToString(value.request)))
     value.firstMessage?.let { put("first", it) }
     value.firstMessageId?.let { put("first_id", it) }
+    value.folder?.let { put("folder", it) }
 }.toString()
 
 /** Corrupt records fail closed (throw) rather than silently allow another launch; older records have no first message. */
 internal fun decodeOperation(raw: String): AgentStartOperation {
     val value = JsonCodec.parseToJsonElement(raw).jsonObject
     return AgentStartOperation(value.getValue("id").jsonPrimitive.content, JsonCodec.decodeFromJsonElement(value.getValue("request")),
-        value["first"]?.jsonPrimitive?.contentOrNull, value["first_id"]?.jsonPrimitive?.contentOrNull)
+        value["first"]?.jsonPrimitive?.contentOrNull, value["first_id"]?.jsonPrimitive?.contentOrNull,
+        folder = value["folder"]?.jsonPrimitive?.contentOrNull)
 }

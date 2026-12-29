@@ -116,6 +116,30 @@ struct DirectionOKRViewTests {
     }
 
     @Test func missingMeasurementDisplaysPlaceholderInsteadOfBaselineFallback() throws {
+        let omittedJSON = #"""
+        {
+          "series": { "id": "s1", "metric_id": "m1", "env_fingerprint": "ios", "role": "primary" },
+          "baseline": 640,
+          "verified_self": 0,
+          "verified_external": 0,
+          "unverified": 0,
+          "measurement_trust": "missing",
+          "target_status": "no_measurement",
+          "budget_status": "unknown",
+          "change_significance": "observing",
+          "attribution_status": "none",
+          "freshness_state": "missing"
+        }
+        """#
+        let omitted = try JSONDecoder().decode(DirectionOKRSeriesState.self, from: Data(omittedJSON.utf8))
+        #expect(omitted.current == nil)
+        #expect(omitted.netChange == nil)
+        #expect(DirectionOKRFormat.currentValue(for: omitted, unit: "ms") == "—")
+        #expect(DirectionOKRFormat.signedDelta(for: omitted, unit: "ms") == "—")
+        #expect(DirectionOKRFormat.percent(for: omitted) == nil)
+        #expect(DirectionOKRFormat.changeRate(for: omitted) == nil)
+        #expect(DirectionOKRFormat.clampedProgress(for: omitted) == nil)
+
         let missingJSON = #"""
         {
           "series": { "id": "s1", "metric_id": "m1", "env_fingerprint": "ios", "role": "primary" },
@@ -151,6 +175,14 @@ struct DirectionOKRViewTests {
         #expect(DirectionOKRFormat.currentValue(for: noMeasurement, unit: "ms") == "—")
         #expect(DirectionOKRFormat.currentValue(for: nil, unit: "ms") == "—")
 
+        // Definition-migration fallback without a backing observation also suppresses baseline/zero fallback.
+        let migrationFallbackJSON = missingJSON
+            .replacingOccurrences(of: #""measurement_trust": "missing""#, with: #""measurement_trust": "definition_changed""#)
+            .replacingOccurrences(of: #""target_status": "no_measurement""#, with: #""target_status": "not_configured""#)
+        let migrationFallback = try JSONDecoder().decode(DirectionOKRSeriesState.self, from: Data(migrationFallbackJSON.utf8))
+        #expect(DirectionOKRFormat.currentValue(for: migrationFallback, unit: "ms") == "—")
+        #expect(DirectionOKRFormat.signedDelta(for: migrationFallback, unit: "ms") == "—")
+
         // When a real measurement exists, current value and ratios render normally.
         let validJSON = missingJSON
             .replacingOccurrences(of: #""current": 640"#, with: #""current": 480"#)
@@ -164,6 +196,33 @@ struct DirectionOKRViewTests {
         #expect(DirectionOKRFormat.percent(for: valid) == "50%")
         #expect(DirectionOKRFormat.changeRate(for: valid) == "−25.0%")
         #expect(DirectionOKRFormat.clampedProgress(for: valid) == 0.5)
+    }
+
+    @Test(arguments: [
+        // current, target, unit, status, shown
+        (99.86, 99.9, "%", "not_achieved", "99.86%"),
+        (99.96, 100, "%", "not_achieved", "99.96%"),
+        (1800.4, 1800, "ms", "not_achieved", "1,800.4 ms"),
+        (4.996, 5, "h", "not_achieved", "4.996 h"),
+        (0.004, 0, "%", "not_achieved", "0.004%"),
+        (-0.0001, 0, "%", "not_achieved", "0%"),
+        // Reached, or told apart already: as before.
+        (99.92, 99.9, "%", "achieved", "99.9%"),
+        (99.86, 99.9, "%", "incomparable", "99.9%"),
+        (99.4, 99.9, "%", "not_achieved", "99.4%"),
+        (1890, 1800, "ms", "not_achieved", "1,890 ms"),
+        // One more decimal and no further: still the target's text.
+        (99.996, 100, "%", "not_achieved", "100%"),
+    ])
+    func aValueShortOfItsTargetIsNotShownAsTheTarget(
+        current: Double, target: Double, unit: String, status: String, shown: String
+    ) throws {
+        let json = """
+        {"series": {"id": "s1"}, "current": \(current), "measurement_trust": "trusted", "target_status": "\(status)"}
+        """
+        let series = try JSONDecoder().decode(DirectionOKRSeriesState.self, from: Data(json.utf8))
+        #expect(DirectionOKRFormat.currentValue(for: series, unit: unit, target: target) == shown)
+        #expect(DirectionOKRFormat.currentValue(for: series, unit: unit) == DirectionOKRFormat.value(current, unit: unit))
     }
 
     @Test func validatedPresentationRendersThroughExistingExtensionEvidenceView() throws {
@@ -351,7 +410,7 @@ struct DirectionOKRViewTests {
         await mock.enqueue(json: #"{"default":"assistant","managers":[{"id":"assistant","online":true,"tasks_contracts_v1":true,"module_features":["modules","module.task-workspace"]}]}"#)
         await mock.enqueue(json: #"{"tasks":[],"counts":{"open":0,"closed":0,"needs_you":0}}"#)
 
-        let session = TasksKernelSession()
+        let session = TasksKernelSession(kept: .forTests())
         session.configure(.init(makeTransport: { _ in mock.makeTransport() }, toast: { _ in }))
 
         let scopeA = TasksKernelScopeKey(

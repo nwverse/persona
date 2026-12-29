@@ -51,6 +51,7 @@ type ReconcileOutcome struct {
 	gone      []string
 	replaced  map[string]bool
 	skip      map[string]bool
+	unlisted  map[string]bool
 }
 
 // EachCompleted calls f, in order, for each native question its rollout facts settled.
@@ -72,6 +73,14 @@ func (o ReconcileOutcome) EachChanged(f func(id string, sourceUnknown, terminalO
 func (o ReconcileOutcome) EachSkipChange(f func(id string, canSkip bool)) {
 	for id, canSkip := range o.skip {
 		f(id, canSkip)
+	}
+}
+
+// EachListing calls f for each native question the reconciliation kept pending, with whether the node's listing
+// left it out. A listing without native evidence reports none: it ends what it leaves out.
+func (o ReconcileOutcome) EachListing(f func(id string, unlisted bool)) {
+	for id, unlisted := range o.unlisted {
+		f(id, unlisted)
 	}
 }
 
@@ -104,7 +113,7 @@ func ReconcileExisting(
 	listed map[string]proto.Interaction,
 	sameOccurrence func(a, b proto.Interaction) bool,
 ) ReconcileOutcome {
-	out := ReconcileOutcome{replaced: map[string]bool{}, skip: map[string]bool{}}
+	out := ReconcileOutcome{replaced: map[string]bool{}, skip: map[string]bool{}, unlisted: map[string]bool{}}
 	for _, pd := range existing {
 		if !pd.codex || pd.ix.MachineID != machine {
 			continue
@@ -124,6 +133,7 @@ func ReconcileExisting(
 				continue
 			}
 			if !present || same {
+				out.unlisted[pd.id] = !present
 				unknown := !present || next.QuestionSourceUnavailable
 				if pd.nativeSourceUnknown != unknown || same && !unknown && pd.nativeTerminalOnly != next.TerminalOnly {
 					out.changed = append(out.changed, reconcileChange{
@@ -193,31 +203,46 @@ func TrackAnnounced(
 	return quiet, announced, ended
 }
 
-// PublishHooks delivers side effects for added interactions after unlocking the manager map.
-type PublishHooks interface {
-	// Record persists the card.
-	Record(proto.Interaction)
-	// TellApps makes a card that cannot be answered from the apps the user's there, without announcing it.
-	TellApps(proto.Interaction)
-	// Show puts a quiet card on the apps without a push.
-	Show(proto.Interaction)
-	// AskBack has the channels ask a quiet card again, as after its node reconnected.
-	AskBack(proto.Interaction)
-	// Announce puts a new card on the apps, pushes it and gives it to the channels.
-	Announce(proto.Interaction)
-}
-
-// PublishAdded persists and publishes newly added Codex interactions according to quiet/status flags.
-func PublishAdded(added []proto.Interaction, quiet map[string]bool, h PublishHooks) {
+// PublishAdded persists and publishes newly added Codex interactions according to quiet/status flags, after the
+// manager map is unlocked.
+//
+// It saves the cards in its turn at their stored rows (turn is fleetstate.Turn.Take): no pass ends a card as over with its
+// session between the check that the card is still the manager's pending card of its id (pending) and the write,
+// and a card such a pass ended before is not saved, which would reopen its end. It then takes the turn once more
+// and gives it back, so that a pass that waited through the saves is done before anything is shown. Only then are
+// the cards published, and one that is no longer pending is left out: it is neither shown nor announced.
+//
+// record persists the card. tellApps makes a card that cannot be answered from the apps the user's there, without
+// announcing it. show puts a quiet card on the apps without a push, and askBack has the channels ask it again, as
+// after its node reconnected. announce puts a new card on the apps, pushes it and gives it to the channels.
+func PublishAdded(added []proto.Interaction, quiet map[string]bool, turn func() (release func()),
+	pending func(id string) (proto.Interaction, bool), record, tellApps, show, askBack, announce func(proto.Interaction)) {
+	if len(added) == 0 {
+		return
+	}
+	current := func(ix proto.Interaction) bool {
+		cur, ok := pending(ix.ID)
+		return ok && cur.CreatedAt.Equal(ix.CreatedAt)
+	}
+	release := turn()
 	for _, ix := range added {
-		h.Record(ix)
+		if current(ix) {
+			record(ix)
+		}
+	}
+	release()
+	turn()()
+	for _, ix := range added {
+		if !current(ix) {
+			continue
+		}
 		if ix.TerminalOnly || ix.QuestionSourceUnavailable || ix.AnswerState.IsUnconfirmed() {
-			h.TellApps(ix)
+			tellApps(ix)
 		} else if quiet[ix.ID] {
-			h.Show(ix)
-			h.AskBack(ix)
+			show(ix)
+			askBack(ix)
 		} else {
-			h.Announce(ix)
+			announce(ix)
 		}
 	}
 }
@@ -227,11 +252,15 @@ type IntentStore interface {
 	SaveCodexQuestionIntent(context.Context, proto.Interaction, *db.CodexQuestionIntent) error
 }
 
-// PersistIntent saves intent via store using timeout.
-func PersistIntent(ctx context.Context, timeout time.Duration, store IntentStore, ix proto.Interaction, intent *db.CodexQuestionIntent) error {
+// PersistIntent saves intent via store using timeout. It answers missing when store keeps no intents.
+func PersistIntent(ctx context.Context, timeout time.Duration, store any, missing error, ix proto.Interaction, intent *db.CodexQuestionIntent) error {
+	intents, ok := store.(IntentStore)
+	if !ok {
+		return missing
+	}
 	c, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return store.SaveCodexQuestionIntent(c, ix, intent)
+	return intents.SaveCodexQuestionIntent(c, ix, intent)
 }
 
 // RecordStore is the store's one interaction with its outcome (db.DB).
@@ -253,7 +282,7 @@ func RecordLoader(store any, runCtx func() context.Context, timeout time.Duratio
 	}
 }
 
-// BuildListed normalizes node-reported cards into a keyed map before taking the fleet lock.
+// BuildListed normalizes node-reported cards into a keyed map before taking the cards' lock.
 func BuildListed(
 	machine string,
 	payload proto.CodexInteractions,

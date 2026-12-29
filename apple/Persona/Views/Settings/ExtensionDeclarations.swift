@@ -46,7 +46,7 @@ import Foundation
     private let maxAge: Duration
     private let revision: () -> Int
     private var copies: [String: (stamp: ExtensionDeclarations.Stamp, list: [HubExtension])] = [:]
-    private var reads: [String: Task<[HubExtension], any Error>] = [:]
+    private var reads: [String: (revision: Int, read: Task<[HubExtension], any Error>)] = [:]
     /// Counts `forget`s: a read under way at one keeps no copy.
     private var forgets = 0
 
@@ -60,17 +60,18 @@ import Foundation
     /// read keeps no copy.
     func plugins(_ api: APIClient) async throws -> [HubExtension] {
         let key = ExtensionDeclarations.key(api)
-        if let copy = copies[key], ExtensionDeclarations.isFresh(copy.stamp, revision: revision(), maxAge: maxAge) { return copy.list }
-        if let running = reads[key] { return try await running.value }
-        let stamp = ExtensionDeclarations.stamp(revision: revision())
+        let currentRevision = revision()
+        if let copy = copies[key], ExtensionDeclarations.isFresh(copy.stamp, revision: currentRevision, maxAge: maxAge) { return copy.list }
+        if let running = reads[key], running.revision == currentRevision { return try await running.read.value }
+        let stamp = ExtensionDeclarations.stamp(revision: currentRevision)
         let started = forgets
         let read = Task { try await api.plugins() }
-        reads[key] = read
-        defer { if reads[key] == read { reads[key] = nil } }
+        reads[key] = (currentRevision, read)
+        defer { if reads[key]?.read == read { reads[key] = nil } }
         let list = try await read.value
         // A list with an extension still starting (just after the hub restarted, or one this phone just changed) is not
         // kept: in a few seconds it says something else, and voice takes only a running one.
-        if started == forgets, !list.contains(where: { $0.status == "starting" }) { copies[key] = (stamp, list) }
+        if started == forgets, stamp.revision == revision(), !list.contains(where: { $0.status == "starting" }) { copies[key] = (stamp, list) }
         return list
     }
 

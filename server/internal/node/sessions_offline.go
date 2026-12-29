@@ -46,7 +46,7 @@ func (n *Node) appendOffline(dst []proto.Session, live map[string]bool) []proto.
 	if time.Since(offlineCache.at) > sessionexec.OfflineRefreshTTL(offlineCache.scanDur) || offlineCache.home != n.offlineCacheKey() {
 		started := time.Now()
 		offlineCache.list = n.scanOffline()
-		desktop := readClaudeDesktopIndex(n.home) // its files were just read: unchanged ones are not parsed again
+		desktop := claudedesktop.ReadIndex(n.home) // its files were just read: unchanged ones are not parsed again
 		offlineCache.parents, offlineCache.origins = desktop.Parents, desktop.Origins
 		offlineCache.folds = desktopFolds{earlier: desktop.Earlier, before: desktop.Before}
 		archived := map[string]bool{}
@@ -76,7 +76,7 @@ func (n *Node) appendOffline(dst []proto.Session, live map[string]bool) []proto.
 const maxRuntimeKeepSessions = 512
 
 // setKept replaces the sessions that are always listed; the next list has them. A runtime's session ("agy-<uuid>")
-// is one too: its rows are bounded by the same keep (agyassistants_bound.go, agy_idle_compact.go) and forwarded to
+// is one too: its rows are bounded by the same keep (agy_desktop_pids.go, agy_idle_compact.go) and forwarded to
 // connected runtimes so their recent-session caps do not evict active conversations.
 func (n *Node) setKept(ids []string) bool {
 	m := map[string]bool{}
@@ -210,7 +210,7 @@ func (n *Node) scanOffline() []proto.Session {
 	n.mu.Unlock()
 	unlisted := n.runtimes.unlistedTranscripts() // sessions of a runtime's own that it no longer lists (runtimeunlisted.go)
 	// The desktop app's sessions as its sidebar lists them (claudedesktop.go).
-	desktop := readClaudeDesktopIndex(n.home)
+	desktop := claudedesktop.ReadIndex(n.home)
 	desktopProjects := map[string]string{}
 	ownedOnly := n.personaStartedSessionsOnly.Load()
 	elig := n.newEligCtx(keep, forked, unlisted, desktop)
@@ -329,7 +329,7 @@ func (n *Node) scanOffline() []proto.Session {
 			Agent: "claude", AgentSurface: m.surface,
 			Subagents: subagentsInPass(id, subagentDirectory(c.path), nil, n.backgroundScan(c.path)),
 			LastText:  snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(),
-			Goal: m.goal,
+			Goal: m.goal, Plan: m.plan,
 		}
 		m.putActivity(&s)
 		n.setSessionContext(&s, m)
@@ -364,14 +364,7 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *codexListPass
 	if n.state == nil || n.codices == nil {
 		return nil
 	}
-	n.state.mu.Lock()
-	cwds := map[string]string{}
-	for id, st := range n.state.Sessions {
-		if !seen[id] && validID(id) && (st.Cwd != "" || canRestoreCodexAssistant(st)) {
-			cwds[id] = st.Cwd
-		}
-	}
-	n.state.mu.Unlock()
+	cwds := n.state.codexAssistantCwds()
 	keep := n.keptSessions()
 	type cand struct {
 		id, path, cwd string
@@ -379,6 +372,9 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *codexListPass
 	}
 	var cands []cand
 	for id, stored := range cwds {
+		if seen[id] {
+			continue
+		}
 		cwd := n.resolvedCodexAssistantDir(id, sessionState{Cwd: stored}, pass)
 		if cwd == "" {
 			continue

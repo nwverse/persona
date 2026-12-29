@@ -47,7 +47,7 @@ func TestInboxTaskLegacyHumanCanStillLink(t *testing.T) {
 	}
 	// An explicit user identity in another connector's opaque ID is not a Lark identity.
 	it.Connector.Thread = "example:chat:other"
-	if inboxTaskLinkEligible(it) {
+	if it.TaskLinkEligible() {
 		t.Fatal("a different connector's sender ID overrode its bot kind")
 	}
 }
@@ -57,12 +57,12 @@ func TestInboxTaskHandledBroadcastDoesNotFollowContinuation(t *testing.T) {
 	previous := supervisedTodo(t, s, "Old work")
 	next := supervisedTodo(t, s, "Continuing work")
 	closeTodo(t, s, previous.ID)
-	continuesTask(s, next.ID, previous.ID)
+	continuesTask(t, s, next.ID, previous.ID)
 	it := heldItem(s, previous.ID)
 	now := time.Now()
-	s.inbox.mu.Lock()
+	s.inbox.Hold()
 	it.Kind, it.Connector, it.DoneAt = KindBot, taskNotification("cli_example"), &now
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 
 	s.linkInboxTaskURLs(context.Background())
 	if got := linkOf(s, it); got != previous.ID {
@@ -86,7 +86,7 @@ func TestInboxTaskRecheckClearsBulkLinkOnly(t *testing.T) {
 	if code != 200 || out["status"] != "cleared" || out["method"] != "policy" || string(rawJSON(before)) != string(rawJSON(after)) {
 		t.Fatalf("correction: %d %+v; agent %+v", code, out, it.Agent)
 	}
-	if !it.open() || it.Handling.State != HandlingDone || it.Suggestion.Version != 3 || len(calls()) != 0 || len(h.f.notices()) != 0 {
+	if !it.Open() || it.Handling.State != HandlingDone || it.Suggestion.Version != 3 || len(calls()) != 0 || len(h.f.notices()) != 0 {
 		t.Fatal("correction changed handling, called the model or notified a conversation")
 	}
 	if got, ok := h.Service.todoNow(todo.ID); !ok || got.DoneAt != nil {
@@ -110,7 +110,7 @@ func TestInboxTaskBulkCorrectionRollsBackFailedSave(t *testing.T) {
 	}
 	it := actionItem("example:notification", time.Now())
 	it.Kind, it.Connector, it.Agent = KindBot, taskNotification("cli_example"), &InboxAgent{State: AgentSkipped, TodoID: "original"}
-	h.Service.inbox.items[it.ID] = it
+	h.Service.inbox.look().Items()[it.ID] = it
 	before := stateOf(h, it)
 	st.failAll = true
 	_, code, err := h.Service.recheckInboxTask(context.Background(), it.ID)

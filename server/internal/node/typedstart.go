@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -136,6 +137,9 @@ func writeStartScriptContent(dir, cmd, prelude string, shells ...string) (string
 // typedStart's done removes the start file if the shell has not read it yet; call done once the start is over. The
 // typedStart itself stays available after done for preserving its script as failure evidence (#21297).
 func (n *Node) runAgentCommand(ctx context.Context, launch host.Launcher, created *host.Created, ws, anchor, cmd string, shells ...string) (*typedStart, error) {
+	if env := startToolEnvFrom(ctx); len(env) > 0 {
+		cmd = withToolEnvCommand(cmd, env, localShellQuote, shells...)
+	}
 	t, err := n.typeStart(ctx, launch, created, ws, anchor, cmd, shells...)
 	if err != nil {
 		return t, err
@@ -225,7 +229,7 @@ func (n *Node) typeStartMode(ctx context.Context, launch host.Launcher, created 
 	bash := ""
 	if useStartFile && powerShellPane(shells...) {
 		var err error
-		bash, err = powerShellStartShell()
+		bash, err = termherdr.PowerShellStartShell()
 		if err != nil {
 			if closeOnError {
 				n.closeNewTab(ctx, launch, created, ws)

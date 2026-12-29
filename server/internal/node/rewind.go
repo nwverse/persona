@@ -225,23 +225,41 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 		}
 		cctx, cancel := context.WithTimeout(ctx, rewindTotalLimit)
 		defer cancel()
-		var res map[string]any
-		params := o.runtimeParams(id, o.Restore)
+		roGen, roCapGen := h.currentProfileGen(), h.currentCapGen()
+		rewindRO, roErr := n.readonlyActionGate(cctx, h, id, roGen, roCapGen, false, false, nil, "", false)
+		if roErr != nil {
+			return nil, roErr
+		}
+		if rewindRO && o.Restore != RestoreConversation {
+			return nil, readonlyStartUnsupported()
+		}
 		launcher := ""
 		if n.state != nil {
 			if st, ok := n.state.get(id); ok {
 				launcher = st.Launcher
 			}
 		}
-		if err := n.applyAgySessionParams(cctx, h, id, launcher, params, false, true); err != nil {
+		params := o.runtimeParams(id, o.Restore)
+		if rewindRO {
+			if _, err := n.readonlyActionGate(cctx, h, id, roGen, roCapGen, true, false, params, launcher, true); err != nil {
+				return nil, err
+			}
+		} else if err := n.applyAgySessionParams(cctx, h, id, launcher, params, false, true); err != nil {
 			return nil, err
 		}
 		n.invalidateRuntimeReadFlights(id)
 		defer n.invalidateRuntimeReadFlights(id)
+		if _, lateErr := n.readonlyActionGate(cctx, h, id, roGen, roCapGen, rewindRO, true, nil, launcher, false); lateErr != nil {
+			return nil, lateErr
+		}
+		var res map[string]any
 		finishAgy := n.runtimes.agyWorkBegin(h, "session.rewind", id)
 		err := h.peer.Call(cctx, "session.rewind", params, &res)
 		finishAgy(err, false)
 		return res, err
+	}
+	if n.enforcedReadonlyRuntimeOf(id) != "" || n.runtimes.isPendingReadonly(nil, n.readonlySessionIDs(nil, id)...) {
+		return nil, readonlyStartUnsupported()
 	}
 	if _, known := n.codexSource(id); known {
 		return n.rewindCodex(ctx, id, o)
@@ -417,9 +435,7 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 	if err := n.sendKeys(ctx, pane, "enter"); err != nil {
 		return nil, err
 	}
-	if _, closed, err := r.until(ctx, rewindDoneWait, func(s string) bool {
-		return screen.ParseRewind(s) == nil && !screen.Choosing(s)
-	}); err != nil {
+	if _, closed, err := r.until(ctx, rewindDoneWait, func(s string) bool { return screen.ParseRewind(s) == nil && !screen.Choosing(s) }); err != nil {
 		return nil, err
 	} else if !closed {
 		return nil, rewindError(rewindFailed, "确认之后回退界面还开着：到电脑上看看终端。")

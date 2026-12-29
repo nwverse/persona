@@ -88,7 +88,7 @@ type Handback struct {
 	Accept                         func() *httptest.ResponseRecorder
 	AskAgain                       func() bool
 	Pending                        func() bool
-	Restart                        func()
+	Restart                        func(...platform.Store) // on the plain database without one
 	Replay                         func()
 	Reconnect                      func() // the sweep of a hub that has just connected
 	Told                           func() []assistantwire.TodoAnswerDelivery

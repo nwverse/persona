@@ -41,8 +41,8 @@ func newOwnerTmuxTestNode(t *testing.T, status, plain, ansi string, withInbox, w
 	n, f, home := herdrNode(t)
 	noPaneEnv(t)
 	shortPeerWait(t, 2*time.Second)
-	withSubmitGrace(t, 20*time.Millisecond)
-	withSubmitWindow(t, 2*time.Second, 20*time.Millisecond)
+	n.claudeTiming.Grace = 20 * time.Millisecond
+	n.claudeTiming.Window, n.claudeTiming.Poll = 2*time.Second, 20*time.Millisecond
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 
 	transcript := bgTranscript(t, home, home, sidA, "plan")
@@ -251,7 +251,7 @@ func setNode(t *testing.T) (*Node, *setHost, *setHost, string) {
 	n, home := testNode(t)
 	hh := newSetHost(host.Herdr, claudeIn(herdrPane, sidShared, proto.StatusWorking))
 	oh := newSetHost(host.Orca, claudeIn(orcaPane, sidShared, proto.StatusIdle), claudeIn("orca:t2:l1", sidOnly, proto.StatusIdle))
-	n.hosts, n.panes, n.panePIDs = host.NewRegistry(hh, oh), map[string]string{}, map[string]panePID{}
+	n.hosts, n.panePIDs = host.NewRegistry(hh, oh), map[string]panePID{}
 	c := proto.EngineChoice{Hosts: []string{"herdr", "orca"}, Default: "herdr"}
 	n.eng.name, n.eng.set = proto.LegacyEngine(c), &c
 	return n, hh, oh, home
@@ -278,7 +278,7 @@ type setHost struct {
 }
 
 func (h *setHost) Snapshot(context.Context) (*host.Layout, error) {
-	return nil, errors.New("no snapshot") // lookAt falls back to Agents
+	return nil, errors.New("no snapshot") // the refresh falls back to Agents
 }
 
 func (h *setHost) Agents(context.Context) ([]host.Agent, error) {

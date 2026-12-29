@@ -23,18 +23,30 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import persona.core.contracts.GroupKeys
 import persona.core.contracts.Interaction
 import persona.core.contracts.Item
 import persona.core.contracts.Question
+import persona.core.contracts.Session
+import persona.core.contracts.SessionKey
 import persona.core.contracts.SettingsApprovalDiff
+import persona.core.designsystem.HostingEngine
+import persona.core.designsystem.JHostingEngineMark
 import persona.core.designsystem.JButton
 import persona.core.designsystem.JButtonKind
 import persona.core.designsystem.JButtonSize
@@ -56,7 +68,64 @@ import persona.core.domain.answer.normalizedPreview
 import persona.core.domain.answer.parseReadOnlyQuestions
 import persona.core.domain.answer.permissionSummary
 import persona.core.domain.answer.requestCommand
+import persona.core.domain.sort.canInterrupt
 import java.time.Instant
+
+/**
+ * Resolves the exact session a read-only card's Stop button interrupts ([Interaction.sessionKey]) and gates
+ * Stop on that session's own [Session.canInterrupt] and reachability (#41762).
+ *
+ * Returns null (hiding Stop) whenever the card is not `terminal_only`, the page is read-only or offline,
+ * the requesting session cannot be resolved by exact [Interaction.sessionKey], that session cannot be
+ * interrupted, or its owning manager is offline. Never falls back to [chatSession] for a child task or
+ * folded side-session request.
+ */
+internal fun cardStopSession(
+    request: Interaction,
+    chatSession: Session?,
+    sessionList: List<Session>,
+    childSessions: Map<SessionKey, Session> = emptyMap(),
+    sideSessions: List<Session> = emptyList(),
+    taskAgentSessions: Map<SessionKey, Session> = emptyMap(),
+    lookupSessions: List<Session> = emptyList(),
+    chatKey: SessionKey? = chatSession?.key,
+    readOnly: Boolean = false,
+    online: Boolean = true,
+    managerOffline: (Session) -> Boolean = { false },
+): Session? {
+    if (!request.isTerminalOnly || readOnly || !online) return null
+    val targetKey = request.sessionKey
+    if (targetKey.machineId.isBlank() || targetKey.sessionId.isBlank()) return null
+    val target = chatSession?.takeIf { it.key == targetKey }
+        ?: sessionList.firstOrNull { it.key == targetKey }
+        ?: childSessions[targetKey]
+        ?: sideSessions.firstOrNull { it.key == targetKey }
+        ?: lookupSessions.firstOrNull { it.key == targetKey }
+        ?: taskAgentSessions[GroupKeys.rawKey(targetKey)]
+            ?.takeIf {
+                chatKey == null || GroupKeys.namespaceOf(targetKey.machineId) == GroupKeys.namespaceOf(chatKey.machineId)
+            }
+            ?.let { if (it.machineId == targetKey.machineId) it else it.copy(machineId = targetKey.machineId) }
+        ?: return null
+    if (!target.canInterrupt || managerOffline(target)) return null
+    return target
+}
+
+/** Soft bottom fade for a scrollable read-only card body when more content remains below (#41220). */
+internal fun Modifier.cardToReadScrollFade(enabled: Boolean, ink: Color): Modifier = if (!enabled) this else this
+    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+    .drawWithContent {
+        drawContent()
+        val fadeStart = (size.height - Tokens.Space.xl.toPx()).coerceAtLeast(0f)
+        drawRect(
+            Brush.verticalGradient(
+                listOf(ink, Tokens.Android.RichText.transparent),
+                startY = fadeStart,
+                endY = size.height,
+            ),
+            blendMode = BlendMode.DstIn,
+        )
+    }
 
 /** Localized guidance saying where a `terminal_only` / `answer_in` card must be answered (#41220). */
 fun cardToReadMessage(res: Resources, interaction: Interaction): String =
@@ -82,9 +151,8 @@ fun CardToReadNote(
 ) {
     val palette = PersonaTheme.palette
     val res = LocalResources.current
-    val message = remember(interaction.answerIn, interaction.terminalOnly, interaction.kind, res) {
-        cardToReadMessage(res, interaction)
-    }
+    val message = cardToReadMessage(res, interaction)
+    val engine = interaction.answerInDisplayName?.let { HostingEngine.fromId(it) }
     val iconTop = if (LocalDensity.current.fontScale >= 1.2f) Tokens.Space.xs else Tokens.Space.xxs
     val guidance: @Composable (Modifier) -> Unit = { m ->
         Row(
@@ -92,19 +160,21 @@ fun CardToReadNote(
             horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
             verticalAlignment = Alignment.Top,
         ) {
-            JIcon(
+            if (engine is HostingEngine.Known) {
+                JHostingEngineMark(engine.known, Tokens.Size.iconXS, Modifier.padding(top = iconTop))
+            } else JIcon(
                 PersonaIcons.screen,
                 null,
                 modifier = Modifier.padding(top = iconTop),
                 size = Tokens.Size.markS,
-                tint = palette.ink3,
+                tint = palette.detailInk,
                 decorative = true,
             )
             Text(
                 message,
                 modifier = Modifier.weight(1f),
                 style = PersonaTheme.type.caption,
-                color = palette.ink2,
+                color = palette.ink,
             )
         }
     }
@@ -153,9 +223,6 @@ fun CardToReadNote(
 
 private const val CollapsedCommandLines = 4
 
-private fun commandExceedsCollapsedPreview(command: String): Boolean =
-    command.split('\n').sumOf { maxOf(1, (it.length + 35) / 36) } > CollapsedCommandLines
-
 /**
  * Read-only permission body for a card answered elsewhere (#41220): shows the description, expandable
  * selectable command or tool summary, and expandable raw tool input without any answer controls.
@@ -173,7 +240,8 @@ internal fun CardToReadPermissionBody(interaction: Interaction, full: Boolean) {
     val whole = interaction.showsWholeCardLinks
     val codeText = if (diff == null) bashCommand ?: summary.text.text().takeIf { summary.monospace } else null
     var expanded by rememberSaveable(interaction.id, codeText) { mutableStateOf(false) }
-    val folds = codeText != null && !full && commandExceedsCollapsedPreview(codeText)
+    var overflows by remember(interaction.id, codeText) { mutableStateOf(false) }
+    val folds = codeText != null && !full && (expanded || overflows)
     var showInput by remember(interaction.id, interaction.toolInput) { mutableStateOf(false) }
 
     SelectableOnItsOwn {
@@ -181,7 +249,7 @@ internal fun CardToReadPermissionBody(interaction: Interaction, full: Boolean) {
             interaction.reason?.takeIf { interaction.fromOtherAgent && it.isNotBlank() }?.let {
                 CardLinkText(
                     it,
-                    style = PersonaTheme.type.callout.copy(color = palette.ink2),
+                    style = PersonaTheme.type.callout.copy(color = palette.detailInk),
                     whole = whole,
                 )
             }
@@ -191,20 +259,25 @@ internal fun CardToReadPermissionBody(interaction: Interaction, full: Boolean) {
                 summary.description?.let { desc ->
                     CardLinkText(
                         desc,
-                        style = PersonaTheme.type.callout.copy(color = palette.ink2),
+                        style = PersonaTheme.type.callout.copy(color = palette.detailInk),
                         whole = whole,
                     )
                 }
                 JCodeBlock(
-                    codeText,
+                    remember(codeText) { AnnotatedString(codeText) },
                     modifier = Modifier.testTag("card-to-read-command"),
-                    maxLines = if (full || expanded || !folds) Int.MAX_VALUE else CollapsedCommandLines,
+                    maxLines = if (full || expanded) Int.MAX_VALUE else CollapsedCommandLines,
+                    onTextLayout = { result ->
+                        // Wrapping depends on the actual phone width, script and text size.
+                        overflows = result.lineCount > CollapsedCommandLines ||
+                            result.isLineEllipsized(result.lineCount - 1)
+                    },
                 )
                 val extra = summary.text.text()
                 if (bashCommand != null && extra != bashCommand && extra != summary.description) {
                     CardLinkText(
                         extra,
-                        style = PersonaTheme.type.callout.copy(color = palette.ink2),
+                        style = PersonaTheme.type.callout.copy(color = palette.detailInk),
                         whole = whole,
                     )
                 }
@@ -217,7 +290,7 @@ internal fun CardToReadPermissionBody(interaction: Interaction, full: Boolean) {
                 summary.description?.let { desc ->
                     CardLinkText(
                         desc,
-                        style = PersonaTheme.type.caption.copy(color = palette.ink2),
+                        style = PersonaTheme.type.caption.copy(color = palette.detailInk),
                         whole = whole,
                     )
                 }
@@ -268,7 +341,9 @@ internal fun CardToReadPermissionBody(interaction: Interaction, full: Boolean) {
 @Composable
 internal fun CardToReadQuestionsBody(interaction: Interaction, full: Boolean) {
     val palette = PersonaTheme.palette
-    val blocks = remember(interaction.questions) { parseReadOnlyQuestions(interaction.questions) }
+    val blocks = remember(interaction.terminalOnly, interaction.answerIn, interaction.questions) {
+        parseReadOnlyQuestions(interaction)
+    }
     val recommendedTag = stringResource(persona.core.designsystem.R.string.designsystem_decision_recommended)
 
     SelectableOnItsOwn {
@@ -353,7 +428,7 @@ internal fun CardToReadQuestionsBody(interaction: Interaction, full: Boolean) {
                                             CardLinkText(
                                                 desc,
                                                 modifier = Modifier.padding(start = Tokens.Space.m),
-                                                style = PersonaTheme.type.caption.copy(color = palette.ink2),
+                                                style = PersonaTheme.type.caption.copy(color = palette.detailInk),
                                                 inlineCodeStyle = true,
                                             )
                                         }
@@ -410,7 +485,7 @@ internal fun CardToReadScreenBody(
                     Text(
                         stringResource(R.string.chat_screen_command_ids, command.requestId, command.toolUseId),
                         style = PersonaTheme.type.caption,
-                        color = palette.ink2,
+                        color = palette.detailInk,
                     )
                 } else {
                     (interaction.dialog?.detail ?: fallback?.detail)?.let { CardLinkText(it) }
@@ -431,7 +506,7 @@ internal fun CardToReadScreenBody(
                             CardLinkText(
                                 detail,
                                 modifier = Modifier.padding(start = Tokens.Space.m),
-                                style = PersonaTheme.type.caption.copy(color = palette.ink2),
+                                style = PersonaTheme.type.caption.copy(color = palette.detailInk),
                             )
                         }
                     }

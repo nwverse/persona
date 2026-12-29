@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/task/orphans"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -27,7 +27,7 @@ import (
 // supervised task waiting for its review or for the user's decision (it waits on them, not on an agent); one with an
 // agent that is an assistant conversation (a message always reaches it).
 
-// Why an open to-do has nobody working on it (TodoOrphan.Reason; stable: clients branch on them).
+// Why an open to-do has nobody working on it (orphans.Observation.Reason; stable: clients branch on them).
 const (
 	orphanError   = "error"   // its agent ended on a model error nothing retries, and is closed
 	orphanClosed  = "closed"  // its agent's tab was closed (by the user, or for being idle) and nothing brings it back
@@ -37,26 +37,9 @@ const (
 
 const orphanQueuedAfter = 10 * time.Minute
 
-// orphanOfflineAfter is how long a computer must have been away before its tasks count as orphaned: a dropped link or
-// a restart of its node comes back within minutes.
-var orphanOfflineAfter = 10 * time.Minute
-
 // orphanReconnectWait is how long after its node connected again a computer's agents are not taken as gone: a node
 // that started over (an ssh node whose link dropped) lists its agents again only once it has found them.
 var orphanReconnectWait = 2 * time.Minute
-
-// TodoOrphan says an open to-do has nobody working on it: why, and since when as stored (its Agents' last activity, a
-// queue's start; zero and left out when nothing says, #24266); observed is when this manager first saw it (memory).
-type TodoOrphan struct {
-	Reason   string    `json:"reason"`
-	Since    time.Time `json:"since,omitzero"`
-	observed time.Time
-	// What the supervisor's signal needs: the stretch of state it is about (key), the agent it names and its error.
-	key              string
-	machine, session string
-	detail           string
-	workerSet        string
-}
 
 // orphanAgent is one agent of a to-do as the pass found it: whether its computer answers, whether that computer lists
 // the session, the session, and when its computer's node connected (zero: not known).
@@ -80,77 +63,55 @@ func agentGone(a orphanAgent, now time.Time) string {
 	return taskapp.EvaluateAgentGone(a.reachable, a.listed, a.connected, orphanReconnectWait, a.c, orphanSessionClosed(a.c), archiveread.WakePending(a.c), now)
 }
 
-func taskOrphan(t Todo, agents []orphanAgent, now time.Time) (TodoOrphan, bool) {
+func taskOrphan(t Todo, agents []orphanAgent, now time.Time) (orphans.Observation, bool) {
 	if t.DoneAt != nil || len(agents) == 0 || orphanWaitsOnDecision(t) {
-		return TodoOrphan{}, false
+		return orphans.Observation{}, false
 	}
 	reason, key, machine, session, detail, since, ok := taskapp.EvaluateTaskOrphan(len(agents), func(i int) (string, string, bool, proto.Session, string) {
 		a := agents[i]
 		return a.machine, a.session, a.listed, a.c, agentGone(a, now)
 	})
 	if !ok {
-		return TodoOrphan{}, false
+		return orphans.Observation{}, false
 	}
-	return TodoOrphan{Reason: reason, Since: since, key: key, machine: machine, session: session, detail: detail}, true
-}
-
-const (
-	orphanActivityGrace = 2 * time.Minute  // keep treating a closed-tab session as active while transcript entries advance
-	orphanFreshActivity = 45 * time.Second // recent rollout activity before the first pass (#12389)
-)
-
-type orphanProgress struct {
-	rev         int64
-	updatedAt   time.Time
-	lastMovedAt time.Time
-	closed      bool
-}
-
-// orphanBook is what the pass found last: the orphaned to-dos by id, and since when each candidate was seen.
-type orphanBook struct {
-	mu       sync.Mutex
-	now      map[string]TodoOrphan
-	seen     map[string]time.Time
-	progress map[string]map[[2]string]orphanProgress
-}
-
-// orphanOf is to-do id's orphan state as the last pass found it.
-func (s *Service) orphanOf(id string) (TodoOrphan, bool) {
-	b := &s.orphans
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	o, ok := b.now[id]
-	return o, ok
+	return orphans.NewObservation(reason, since, key, machine, session, detail), true
 }
 
 // orphanAgents are open to-do t's active agents as their computers show them now; known is false when a computer that
-// is connected could not be asked, so nothing can be said of t this time.
-func (s *Service) orphanAgents(ctx context.Context, t Todo, reachable map[string]bool, lists map[string]map[string]proto.Session, failed map[string]bool) (agents []orphanAgent, known bool) {
+// is connected could not be asked, its snapshot is incomplete, or an unlisted session is not confirmed absent.
+func (s *Service) orphanAgents(ctx context.Context, t Todo, now time.Time, reachable map[string]bool, cache *taskapp.OrphanSessionCache) (agents []orphanAgent, known bool) {
+	fetch := func(machine string) ([]proto.Session, bool, error) {
+		got, _, complete, err := s.sessionsMutedWithCompleteness(ctx, machine)
+		if err != nil {
+			return nil, false, err
+		}
+		return s.deletionRows(ctx, machine, got, false), complete, nil
+	}
+	probe := func(machine, sid string, remaining time.Duration) (bool, bool, []proto.Session, bool, bool) {
+		if s.standalone() {
+			return true, false, nil, false, false
+		}
+		p, trip, fb, fbComplete, hasFB := s.probeUnlistedSessionOutcome(ctx, machine, sid, false, remaining)
+		return p == sessionPresenceMissing, trip, fb, fbComplete, hasFB
+	}
 	for _, a := range t.Agents {
 		if a.ReleasedAt != nil || a.DismissedAt != nil {
 			continue
 		}
-		oa := orphanAgent{machine: a.MachineID, session: a.SessionID, reachable: reachable[a.MachineID]}
+		up, listed := reachable[a.MachineID]
+		if !listed {
+			return nil, false
+		}
+		oa := orphanAgent{machine: a.MachineID, session: a.SessionID, reachable: up}
 		if oa.reachable {
 			if s.devs != nil {
 				oa.connected = s.devs.ConnectedAt(a.MachineID)
 			}
-			if _, asked := lists[a.MachineID]; !asked && !failed[a.MachineID] {
-				got, err := s.sessions(ctx, a.MachineID)
-				if err != nil {
-					failed[a.MachineID] = true
-				} else {
-					list := make(map[string]proto.Session, len(got))
-					for _, c := range got {
-						list[c.SessionID] = c
-					}
-					lists[a.MachineID] = list
-				}
-			}
-			if failed[a.MachineID] {
+			c, listed, ok := cache.Resolve(a.MachineID, a.SessionID, oa.connected, orphanReconnectWait, now, fetch, probe)
+			if !ok {
 				return nil, false
 			}
-			oa.c, oa.listed = lists[a.MachineID][a.SessionID]
+			oa.c, oa.listed = c, listed
 		}
 		agents = append(agents, oa)
 	}
@@ -216,7 +177,7 @@ func (s *Service) orphanWatch(ctx context.Context, now time.Time) {
 	}
 	s.todos.mu.RUnlock()
 
-	queued := map[string]TodoOrphan{}
+	queued := map[string]orphans.Observation{}
 	if len(open) > 0 {
 		for _, p := range s.queueCandidatePlans(ctx) {
 			if p.State != planStarted {
@@ -231,111 +192,45 @@ func (s *Service) orphanWatch(ctx context.Context, now time.Time) {
 	}
 	reachable := map[string]bool{}
 	if len(open) > 0 {
-		devices := s.devices(ctx)
-		for _, d := range devices {
-			reachable[d.ID] = d.Reachable
-		}
+		reachable = s.machineReachability(ctx)
 	}
-	lists, failed := map[string]map[string]proto.Session{}, map[string]bool{}
-	found, unknown := map[string]TodoOrphan{}, map[string]bool{}
+	cache := taskapp.NewOrphanSessionCache()
+	found, unknown := map[string]orphans.Observation{}, map[string]bool{}
 	listed := map[string][]orphanAgent{}
 	for _, t := range open {
-		if len(reachable) == 0 && slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.active() }) {
-			unknown[t.ID] = true // an unavailable inventory says nothing about linked agents
-			continue
-		}
-		agents, known := s.orphanAgents(ctx, t, reachable, lists, failed)
+		agents, known := s.orphanAgents(ctx, t, now, reachable, cache)
 		if !known {
-			unknown[t.ID] = true
+			unknown[t.ID] = !orphanWaitsOnDecision(t)
 			continue
 		}
 		listed[t.ID] = agents
 		o, orphaned := taskOrphan(t, agents, now)
 		if q, ok := queued[t.ID]; ok && len(agents) == 0 &&
-			!queuedStartWaits(t) && !s.taskStartOnWay(t.ID) {
+			!queuedStartWaits(t) && !s.taskStartInFlight(t.ID) {
 			found[t.ID] = q
 		} else if orphaned {
 			if group := workers[t.ID]; !group.incomplete && len(group.accepted) > 0 && slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
 				return a.active() && a.Source == sourceLeader
 			}) {
-				o.workerSet = group.key()
-				o.key += "|workers:" + o.workerSet
-				o.detail = strings.TrimSpace(o.detail + " " + i18n.T(s.botLang(ctx), "assistant-tasks.workers_accepted", i18n.Args{"count": len(group.accepted)}))
+				o = o.WithAcceptedWorkers(group.key(), i18n.T(s.botLang(ctx), "assistant-tasks.workers_accepted", i18n.Args{"count": len(group.accepted)}))
 			}
 			found[t.ID] = o
 		}
 	}
 
-	b := &s.orphans
-	b.mu.Lock()
-	next, seen := map[string]TodoOrphan{}, map[string]time.Time{}
-	progress := map[string]map[[2]string]orphanProgress{}
-	for id := range unknown { // not asked: as before
-		if at, ok := b.seen[id]; ok {
-			seen[id] = at
-		}
-		if o, ok := b.now[id]; ok {
-			next[id] = o
-		}
-		if p, ok := b.progress[id]; ok {
-			progress[id] = p
-		}
-	}
+	listedAgents := map[string][]orphans.Agent{}
 	for id, agents := range listed {
-		cur := map[[2]string]orphanProgress{}
-		active := false
-		prevTodo := b.progress[id]
+		facts := make([]orphans.Agent, 0, len(agents))
 		for _, a := range agents {
-			if !a.listed || !orphanSessionClosed(a.c) {
-				continue
+			stopCause := ""
+			if a.c.Capabilities != nil {
+				stopCause = string(a.c.Capabilities.StopCause)
 			}
-			k := [2]string{a.machine, a.session}
-			prev, had := prevTodo[k]
-			movedAt := prev.lastMovedAt
-			if had && prev.closed && (a.c.Rev > prev.rev || a.c.UpdatedAt.After(prev.updatedAt)) {
-				movedAt = now
-			} else if !had && a.c.TurnError == "" && (a.c.Capabilities == nil || a.c.Capabilities.StopCause == "") &&
-				!a.c.UpdatedAt.IsZero() && now.Sub(a.c.UpdatedAt) >= 0 && now.Sub(a.c.UpdatedAt) < orphanFreshActivity {
-				movedAt = a.c.UpdatedAt
-			}
-			if !movedAt.IsZero() && now.Sub(movedAt) < orphanActivityGrace {
-				active = true
-			}
-			cur[k] = orphanProgress{rev: a.c.Rev, updatedAt: a.c.UpdatedAt, lastMovedAt: movedAt, closed: true}
+			facts = append(facts, orphans.NewAgent(a.machine, a.session, a.c.Rev, a.c.UpdatedAt, a.c.TurnError, stopCause, a.listed && orphanSessionClosed(a.c)))
 		}
-		if len(cur) > 0 {
-			progress[id] = cur
-		}
-		if active {
-			if o, ok := found[id]; ok && o.Reason == orphanClosed {
-				delete(found, id)
-			}
-		}
+		listedAgents[id] = facts
 	}
-	for id, o := range found {
-		since, ok := b.seen[id]
-		if !ok {
-			since = now
-		}
-		seen[id] = since
-		if _, was := b.now[id]; o.Reason == orphanOffline && !was && now.Sub(since) < orphanOfflineAfter {
-			continue // its computer may be back in a moment
-		}
-		o.observed = since.UTC()
-		next[id] = o
-	}
-	changed := len(next) != len(b.now)
-	for id, o := range next {
-		if prev, ok := b.now[id]; !ok || prev.Reason != o.Reason || !prev.Since.Equal(o.Since) || o.Reason == orphanQueued && o.key != prev.key {
-			changed = true
-		}
-	}
-	b.now, b.seen, b.progress = next, seen, progress
-	if changed {
-		s.trevision.changed()
-	}
-	b.mu.Unlock()
-	if changed {
+	if s.orphans.Apply(orphans.NewRound(now, unknown, listedAgents, found), s.revision.Changed) {
 		s.todosPushSoon()
 		s.boardChanged()
 	}
@@ -359,26 +254,26 @@ func queuedStartWaits(t Todo) bool {
 	return orphanWaitsOnDecision(t) || t.Supervision.state(t) == reviewUserCheck
 }
 
-func queuedTaskOrphan(planID string, t PlanTask, now time.Time) (TodoOrphan, bool) {
+func queuedTaskOrphan(planID string, t PlanTask, now time.Time) (orphans.Observation, bool) {
 	q := t.Queue
 	if t.TodoID == "" || q == nil || q.Claimed || q.QueuedAt.IsZero() || len(q.Blockers) != 0 ||
 		q.Key != pendingPlacementQueueKey && q.Key != workspaceQueueKey || now.Sub(q.QueuedAt) < orphanQueuedAfter {
-		return TodoOrphan{}, false
+		return orphans.Observation{}, false
 	}
-	return TodoOrphan{Reason: orphanQueued, Since: q.QueuedAt,
-		key:     "orphaned:queued:" + planID + "@" + q.QueuedAt.UTC().Format(time.RFC3339Nano),
-		machine: t.Machine, detail: clip(oneLine(t.queueReason()), 160)}, true
+	return orphans.NewObservation(orphanQueued, q.QueuedAt,
+		"orphaned:queued:"+planID+"@"+q.QueuedAt.UTC().Format(time.RFC3339Nano),
+		t.Machine, "", clip(oneLine(t.queueReason()), 160)), true
 }
 
 // orphanSignal is the supervisor's signal for supervised task t while nobody works on it: one per stretch (its key).
 func (s *Service) orphanSignal(t Todo) (superviseSignal, bool) {
-	o, ok := s.orphanOf(t.ID)
+	o, ok := s.orphans.Snapshot(t.ID)
 	if !ok || t.Supervision == nil || t.DoneAt != nil {
 		return superviseSignal{}, false
 	}
 	if st := t.Supervision.state(t); st == reviewTimedOut || st == reviewClosing {
 		return superviseSignal{}, false
 	}
-	return superviseSignal{Todo: t.ID, Kind: sigOrphaned, Key: o.key, Machine: o.machine, Session: o.session,
-		Detail: o.detail, Orphan: o.Reason, WorkerSet: o.workerSet}, true
+	return superviseSignal{Todo: t.ID, Kind: sigOrphaned, Key: o.Key(), Machine: o.Machine(), Session: o.Session(),
+		Detail: o.Detail(), Orphan: o.Reason(), WorkerSet: o.WorkerSet()}, true
 }

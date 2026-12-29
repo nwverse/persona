@@ -166,8 +166,8 @@ async function bots(fixture) {
     await shot("bots-hidden-chat");
   }
 
-  // a chat has two rows, the bot's and its session's in the Agents list. Opened by a link the bot's is the one in view; the
-  // other only when it is the one pressed
+  // With Bots shown, bot.home sessions leave the Agents list and Agents page, empty groups are not drawn, and the opened
+  // chat is lit in one place (#42034). With Bots hidden (sources=off), they stay in Agents and on /agents with the Bot mark.
   const botInView = async (title) => {
     const seen = () => page.waitForFunction((title) => {
       const row = [...document.querySelectorAll("[data-sidebar-column] a[aria-current=page]:has([data-bot-line])")].find((a) => a.textContent.includes(title));
@@ -179,21 +179,31 @@ async function bots(fixture) {
     await seen();
   };
   if (wide) {
+    await page.goto(`${base}/agents`, { waitUntil: "domcontentloaded" });
+    await side.locator("a:has([data-bot-line])").nth(7).waitFor({ state: "attached", timeout: 30_000 });
+    await main.locator("[data-testid=agents-directory]").waitFor({ state: "visible", timeout: 30_000 });
+    await page.waitForTimeout(600);
+    assert.equal(await side.locator(`[data-sidebar-agents] a[href*="${chat("Release bot")}"]`).count(), 0, "bot.home omitted from sidebar Agents block");
+    assert.equal(await main.locator(`[data-agent-directory-row*="${chat("Release bot")}"]`).count(), 0, "bot.home omitted from /agents directory");
+    assert.equal(await side.locator("[data-sidebar-agents]").innerText().then((t) => t.includes("Attic PC")), false, "empty Attic PC group omitted");
+    await shot("bots-agents-shown");
+
+    // Hide Bots sources -> bot.home sessions stay reachable in Agents and on /agents with the Bot mark.
+    await mock({ sources: "off" });
+    await side.locator(`[data-sidebar-agents] a[href*="${chat("Release bot")}"] [data-bot-mark]`).waitFor({ state: "visible", timeout: 15_000 });
+    await main.locator(`[data-agent-directory-row*="${chat("Release bot")}"] [data-bot-mark]`).waitFor({ state: "visible", timeout: 15_000 });
+    await page.waitForTimeout(400);
+    await shot("bots-agents-hidden");
+    await mock({ sources: "on" });
+    await side.locator("a:has([data-bot-line])").nth(7).waitFor({ state: "attached", timeout: 15_000 });
+    await page.waitForFunction((sid) => document.querySelectorAll(`[data-sidebar-agents] a[href*="${sid}"]`).length === 0, chat("Release bot"), { timeout: 15_000 });
+
     await page.goto(`${base}/a`, { waitUntil: "domcontentloaded" });
     await side.locator("a:has([data-bot-line])").nth(7).waitFor({ state: "attached", timeout: 30_000 });
     await main.getByRole("link", { name: /Docs helper/ }).click();
     await inChat("Docs helper");
     await botInView("Docs helper");
-    // down to the Agents list by hand: from then on the sidebar follows nothing until another page opens
-    await side.locator("a:has([data-bot-line])").first().hover();
-    await page.mouse.wheel(0, 5_000);
-    await page.waitForTimeout(600);
-    const place = await scrolled();
-    assert.ok(place > top, "the chats' own rows are further down");
-    await side.locator(`a[href*="${chat("Release bot")}"]:not(:has([data-bot-line]))`).first().click();
-    await inChat("Release bot");
-    await page.waitForTimeout(900);
-    assert.equal(await scrolled(), place, "the sidebar stays with the row that was pressed");
+    assert.equal(await side.locator("a[aria-current=page]").count(), 1, "opened bot Home Chat is lit in one place");
   }
 
   // an older link to a bot is its chat now, with no step of its own in the history

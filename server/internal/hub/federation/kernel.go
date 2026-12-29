@@ -112,18 +112,6 @@ type keptRecord struct {
 // KeptRecord is the exported alias used for mesh.records settings persistence.
 type KeptRecord = keptRecord
 
-// View is the read-only routing picture the peer core and the admin routes need. Root adapts its concrete
-// *meshView to this interface so the private type never crosses. A nil concrete view answers Available false.
-type View interface {
-	Available() bool
-	Reachable(id string) bool
-	Next(id string) string
-	// Name is the published name of a hub ("" when unknown).
-	Name(id string) string
-	// RouteHubs is every row of the routing picture, in map order; the admin projection sorts it.
-	RouteHubs() []RouteHub
-}
-
 // routeHub is one hub row of the admin routing picture. RTT is the measured round trip in milliseconds, or -1
 // when no link's RTT is known; Self marks this hub and Reachable whether it can be reached now.
 type routeHub struct {
@@ -136,7 +124,7 @@ type routeHub struct {
 	Self      bool
 }
 
-// RouteHub is the exported alias the root's meshView returns.
+// RouteHub is the exported alias TopologyView.RouteHubs returns.
 type RouteHub = routeHub
 
 // routeMachine is one local computer with its reported paths for the admin routing picture.

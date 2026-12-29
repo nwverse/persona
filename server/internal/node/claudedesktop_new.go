@@ -62,9 +62,9 @@ func desktopSeedEnv(env []string) []string {
 }
 
 // desktopKeepsSessions: the desktop app on this computer keeps Claude Code sessions (its index directory is there), so
-// it can take one. claudeDesktopDirs knows the native platform's data directories.
+// it can take one. desktop.DefaultDirs knows the native platform's data directories.
 func (n *Node) desktopKeepsSessions() bool {
-	return desktop.DesktopNewKeepsSessions(claudeDesktopOpens, claudeDesktopDirs(n.home))
+	return desktop.DesktopNewKeepsSessions(claudeDesktopOpens, desktop.DefaultDirs(n.home))
 }
 
 // withDesktopLauncher is list with the desktop app's launcher after it, on a computer whose app keeps sessions and
@@ -147,11 +147,6 @@ func (n *Node) resumeDesktopSession(ctx context.Context, p runtimeStartParams) (
 	return n.desktopNewFlow().ResumeSession(ctx, newDesktopRequest(p))
 }
 
-// awaitDesktopImport waits for the app's index to list session id.
-func (n *Node) awaitDesktopImport(ctx context.Context, id string) bool {
-	return n.desktopNewFlow().AwaitImport(ctx, id)
-}
-
 // desktopPlanReady requires a current plugin enabled in Desktop's config directory, or a live Desktop plugin
 // advertising permission approval for the session being resumed (any Desktop session for a new start).
 func (n *Node) desktopPlanReady(id string) bool {
@@ -166,12 +161,7 @@ func stampDesktopMode(path, mode string) error {
 
 // desktopStartDir is where a new session of the app runs (codexapp_new reuses it).
 func (n *Node) desktopStartDir(dir string) (string, error) {
-	return desktop.DesktopNewStartDir(dir, n.home, n.desktopScratchDir())
-}
-
-// desktopScratchDir is the scratch folder beside the folder holding most app sessions' folders.
-func (n *Node) desktopScratchDir() string {
-	return desktop.DesktopNewScratchDir(n.home, readClaudeDesktopIndex(n.home).About)
+	return desktop.DesktopNewStartDir(dir, n.home, desktop.DesktopNewScratchDir(n.home, desktop.ReadIndex(n.home).About))
 }
 
 // desktopTitle names a new chat of the Codex App (codexapp_new.go).
@@ -200,14 +190,11 @@ func (d *desktopStartDeps) ReadonlyUnsupported() error         { return readonly
 func (d *desktopStartDeps) PeerCommandRefusal() error {
 	return refusal(peerCommand, peerCommandMsg, nil)
 }
-func (d *desktopStartDeps) CreatedError(s *proto.Session, cause error, first bool) error {
-	return desktopCreatedError(s, cause, first)
-}
 func (d *desktopStartDeps) SeedSession(ctx context.Context, claude, dir, id, title string) error {
 	return seedDesktopSession(ctx, claude, dir, id, title)
 }
 func (d *desktopStartDeps) OpenLink(ctx context.Context, link string) error {
-	return openDesktopLink(ctx, link)
+	return desktop.OpenLink(ctx, link)
 }
 func (d *desktopStartDeps) StampMode(path, mode string) error { return stampDesktopMode(path, mode) }
 func (d *desktopStartDeps) NoteModel(id, model, from string)  { d.n.noteModel(id, model, from) }
@@ -224,16 +211,12 @@ func (d *desktopStartDeps) PluginInstalled(dir string) bool { return ccPluginIns
 func (d *desktopStartDeps) PermissionsCapable(id string, pid int) bool {
 	return d.n.ccPluginPermissionsCapable(id, pid)
 }
-func (d *desktopStartDeps) StatePut(id string, st desktop.DesktopNewState) {
-	d.n.state.put(id, sessionState{Launcher: st.Launcher(), Cwd: st.Cwd(), StartedAt: st.StartedAt(),
-		DesktopImportPlan: st.ImportPlan(), PlanThen: st.PlanThen()})
+
+func (d *desktopStartDeps) RecordDesktopStart(id string, st desktop.DesktopNewState) {
+	d.n.state.recordDesktopStart(id, st)
 }
-func (d *desktopStartDeps) UpdatePlanState(id, askedThen string) bool {
-	return d.n.state.update(id, func(s *sessionState) bool {
-		_, then, changed := desktop.DesktopNewPlanTransition(s.DesktopImportPlan, s.PlanThen, askedThen)
-		s.DesktopImportPlan, s.PlanThen = true, then
-		return changed
-	})
+func (d *desktopStartDeps) ConfirmDesktopImportPlan(id, askedThen string) {
+	d.n.state.confirmDesktopPlan(id, askedThen)
 }
 func (d *desktopStartDeps) BeforeDispatch(ctx context.Context, id string) error {
 	b := localws.LaunchFrom(ctx)

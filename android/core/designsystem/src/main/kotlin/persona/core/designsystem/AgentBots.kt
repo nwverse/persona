@@ -121,12 +121,12 @@ private fun BotWords(name: String, status: Status, statusText: String?, preview:
             Text(name, Modifier.weight(1f), style = type.label.copy(fontWeight = if (waiting > 0 || status == Status.NeedsYou) FontWeight.SemiBold else FontWeight.Medium),
                 color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (waiting > 0) { Spacer(Modifier.width(Tokens.Space.s)); JToneCount(waiting, Status.NeedsYou) }
-            else if (!time.isNullOrEmpty()) { Spacer(Modifier.width(Tokens.Space.s)); Text(time, style = type.micro, color = palette.ink3, maxLines = 1) }
+            else if (!time.isNullOrEmpty()) { Spacer(Modifier.width(Tokens.Space.s)); Text(time, style = type.micro, color = palette.detailInk, maxLines = 1) }
         }
         // In the sessions' words: their state in its color, what they say quiet (Brief writes Working in ink).
         Text((statusText ?: preview).orEmpty(), Modifier.evenLine(type.caption.fontSize), maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = type.caption.copy(fontWeight = if (statusText != null) FontWeight.Medium else FontWeight.Normal),
-            color = if (statusText == null) palette.ink2 else if (PersonaTheme.style == AppStyle.Brief && status == Status.Working) palette.ink
+            color = if (statusText == null) palette.detailInk else if (PersonaTheme.style == AppStyle.Brief && status == Status.Working) palette.ink
                 else palette.status(status).text)
     }
 }

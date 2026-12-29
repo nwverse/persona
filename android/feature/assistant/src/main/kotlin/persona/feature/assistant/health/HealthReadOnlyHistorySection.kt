@@ -1,5 +1,6 @@
 package persona.feature.assistant.health
 
+import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +18,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -26,7 +28,7 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
-import java.nio.charset.StandardCharsets
+import java.io.OutputStream
 import java.text.DecimalFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -54,15 +56,17 @@ import persona.core.designsystem.icons.PersonaIcons
 import persona.feature.assistant.R
 
 /**
- * Optional host/test hook to persist or inspect an exported Health history NDJSON payload without opening the
- * Android system document picker. Null uses `ActivityResultContracts.CreateDocument`.
+ * Optional host/test hook to receive a streaming Health history NDJSON export without opening the
+ * Android system document picker. [stream] writes directly to the caller's [OutputStream] on `Dispatchers.IO`
+ * and returns bounded summary metadata. Null uses `ActivityResultContracts.CreateDocument`.
  */
-val LocalHealthHistoryExportSaver = staticCompositionLocalOf<((HealthHistoryExportResult) -> Unit)?> { null }
+val LocalHealthHistoryExportSaver = staticCompositionLocalOf<
+    (suspend (HealthHistoryDataset, stream: suspend (OutputStream) -> HealthHistoryExportResult) -> HealthHistoryExportResult)?
+> { null }
 
 internal class HealthReadOnlyHistoryBindings(
     val state: HealthReadOnlyHistoryState,
     val exportStatus: String?,
-    val exportSaveError: String?,
     val onSelectDataset: (HealthHistoryDataset) -> Unit,
     val onRetry: () -> Unit,
     val onLoadMore: () -> Unit,
@@ -75,50 +79,67 @@ internal fun rememberHealthReadOnlyHistoryBindings(
     hubScope: String,
     manager: String? = null,
     defaultManager: String? = null,
+    unsupportedScopes: MutableSet<String> = remember(api) { mutableSetOf() },
 ): HealthReadOnlyHistoryBindings? {
     if (api == null) return null
     val context = LocalContext.current
     val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     val exportSaverOverride = LocalHealthHistoryExportSaver.current
-    val controller = remember(api) {
+    val controller = remember(api, unsupportedScopes) {
         HealthReadOnlyHistoryController(
             api = api,
+            unsupportedScopes = unsupportedScopes,
             formatError = { error -> failureReasonText(error).resolve(resources) },
         )
     }
     val state by controller.state.collectAsState()
-    var pendingSave by remember(controller) { mutableStateOf<HealthHistoryExportResult?>(null) }
-    var exportStatus by remember(controller, hubScope, state.dataset) { mutableStateOf<String?>(null) }
-    var exportSaveError by remember(controller, hubScope, state.dataset) { mutableStateOf<String?>(null) }
+    // Saved so an Activity recreation while the SAF picker is open still knows which dataset the
+    // user asked to export. A plain remember would be lost and the callback could otherwise export
+    // the controller's reset default dataset (#41744).
+    var pendingExportDatasetSlug by rememberSaveable { mutableStateOf<String?>(null) }
+    // Do not key this on state.dataset: a restored SAF result re-selects the saved dataset in the
+    // same callback that later writes the saved banner, and re-creating the state there would make
+    // the async write land in an unobserved instance. Dataset switches clear it explicitly in
+    // onSelectDataset; scope/controller changes reset it via the keys below.
+    var exportStatus by remember(controller, hubScope) { mutableStateOf<String?>(null) }
 
     val saveDocument = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/x-ndjson"),
     ) { uri ->
-        val payload = pendingSave
-        pendingSave = null
-        if (uri == null || payload == null) return@rememberLauncherForActivityResult
+        val expectedDataset = pendingExportDatasetSlug
+            ?.let { slug -> HealthHistoryDataset.entries.firstOrNull { it.slug == slug } }
+        pendingExportDatasetSlug = null
+        if (uri == null || expectedDataset == null) {
+            // User cancelled, or the pending intent was lost across recreation: never guess and
+            // export the controller's current (possibly reset) dataset.
+            return@rememberLauncherForActivityResult
+        }
+        // Recreation rebuilds the controller on its default dataset. The registry can redeliver
+        // the pending result while the launcher registers, before the post-restore LaunchedEffect
+        // binds scope. Bind synchronously here so that later effect sees the same identity and does
+        // not bump the export generation out from under this export; re-select the saved target so
+        // the stream matches exactly the dataset chosen before opening the picker.
+        controller.bindScope(hubScope, manager = manager, defaultManager = defaultManager)
+        controller.selectDataset(expectedDataset)
         scope.launch {
-            val saved = runCatching {
+            val result = controller.exportCurrent { writeTo ->
                 withContext(Dispatchers.IO) {
                     val stream = context.contentResolver.openOutputStream(uri)
                         ?: error("Unable to open destination")
-                    stream.use { output ->
-                        output.write(payload.ndjson.toByteArray(StandardCharsets.UTF_8))
-                        output.flush()
+                    try {
+                        stream.use { output -> writeTo(output) }
+                    } catch (error: Throwable) {
+                        try {
+                            DocumentsContract.deleteDocument(context.contentResolver, uri)
+                        } catch (_: Exception) {
+                            // Best-effort cleanup of a partial SAF document after a failed stream.
+                        }
+                        throw error
                     }
                 }
-            }
-            if (saved.isSuccess) {
-                exportSaveError = null
-                exportStatus = resources.getString(R.string.assistant_health_records_export_saved, payload.filename)
-            } else {
-                exportStatus = null
-                exportSaveError = resources.getString(
-                    R.string.assistant_health_records_export_failed,
-                    saved.exceptionOrNull()?.let { failureReasonText(it).resolve(resources) }.orEmpty(),
-                )
-            }
+            } ?: return@launch
+            exportStatus = resources.getString(R.string.assistant_health_records_export_saved, result.filename)
         }
     }
 
@@ -130,11 +151,9 @@ internal fun rememberHealthReadOnlyHistoryBindings(
     return HealthReadOnlyHistoryBindings(
         state = state,
         exportStatus = exportStatus,
-        exportSaveError = exportSaveError,
         onSelectDataset = { dataset ->
             if (controller.selectDataset(dataset)) {
                 exportStatus = null
-                exportSaveError = null
                 scope.launch { controller.loadInitial() }
             }
         },
@@ -145,26 +164,23 @@ internal fun rememberHealthReadOnlyHistoryBindings(
             scope.launch { controller.loadMore() }
         },
         onExport = {
+            val targetDataset = controller.state.value.dataset
+            if (controller.state.value.unsupported || controller.state.value.exporting) return@HealthReadOnlyHistoryBindings
             exportStatus = null
-            exportSaveError = null
-            scope.launch {
-                val result = controller.exportCurrent() ?: return@launch
-                if (exportSaverOverride != null) {
-                    exportSaverOverride(result)
+            if (exportSaverOverride != null) {
+                scope.launch {
+                    val result = controller.exportCurrent { writeTo ->
+                        exportSaverOverride(targetDataset, writeTo)
+                    } ?: return@launch
                     exportStatus = resources.getString(
                         R.string.assistant_health_records_export_ready,
                         result.filename,
                         result.recordCount,
                     )
-                } else {
-                    pendingSave = result
-                    exportStatus = resources.getString(
-                        R.string.assistant_health_records_export_ready,
-                        result.filename,
-                        result.recordCount,
-                    )
-                    saveDocument.launch(result.filename)
                 }
+            } else {
+                pendingExportDatasetSlug = targetDataset.slug
+                saveDocument.launch(HealthHistoryContract.defaultExportFilename(targetDataset))
             }
         },
     )
@@ -175,6 +191,7 @@ internal fun rememberHealthReadOnlyHistoryBindings(
  */
 internal fun LazyListScope.healthReadOnlyHistoryItems(bindings: HealthReadOnlyHistoryBindings) {
     val state = bindings.state
+    if (state.unsupported) return
     val datasets = HealthHistoryDataset.entries
 
     item(key = "health-records-header") {
@@ -200,7 +217,7 @@ internal fun LazyListScope.healthReadOnlyHistoryItems(bindings: HealthReadOnlyHi
                 kind = JButtonKind.Secondary,
                 size = JButtonSize.Small,
                 icon = PersonaIcons.share,
-                enabled = !state.exporting,
+                enabled = !state.exporting && (state.loaded || state.rows.isNotEmpty()),
                 loading = state.exporting,
             )
         }
@@ -224,12 +241,11 @@ internal fun LazyListScope.healthReadOnlyHistoryItems(bindings: HealthReadOnlyHi
         )
     }
 
-    val hasExportBanner = bindings.exportSaveError != null || state.exportError != null || bindings.exportStatus != null
+    val hasExportBanner = state.exportError != null || bindings.exportStatus != null
     if (hasExportBanner) {
-        val failed = bindings.exportSaveError != null || state.exportError != null
+        val failed = state.exportError != null
         item(key = "health-records-export-status") {
-            val exportMessage = bindings.exportSaveError
-                ?: state.exportError?.let { stringResource(R.string.assistant_health_records_export_failed, it) }
+            val exportMessage = state.exportError?.let { stringResource(R.string.assistant_health_records_export_failed, it) }
                 ?: bindings.exportStatus.orEmpty()
             JInlineStatus(
                 text = exportMessage,
