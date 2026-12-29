@@ -209,6 +209,8 @@ go server/internal/assistant/cardburst core
 go server/internal/assistant/cardburst/integration core
 go server/internal/assistant/cardpolicy core
 go server/internal/assistant/cardpolicy/cardledger core
+go server/internal/assistant/conversation/cardbook core
+go server/internal/assistant/conversation/cardbook/cardbooktest core
 go server/internal/assistant/conversation/cardroute core
 go server/internal/assistant/cardreceipt core
 go server/internal/assistant/cardreport core
@@ -232,6 +234,8 @@ go server/internal/assistant/codexq/codexqtest core
 go server/internal/assistant/commandgate core
 go server/internal/assistant/convattention core
 go server/internal/assistant/conversation/archive core
+go server/internal/assistant/conversation/direction core
+go server/internal/assistant/conversation/direction/directiontest core
 go server/internal/assistant/conversation/mainchat core
 go server/internal/assistant/conversation/relay core
 go server/internal/assistant/conversation/titles core
@@ -1041,6 +1045,7 @@ go server/internal/node/assistant/tuisubmit core
 go server/internal/node/assistant/tuisubmit/tuisubmittest core
 go server/internal/node/assistant/turnend core
 go server/internal/node/assistantrecovery core
+go server/internal/node/botmuxcursortest core
 go server/internal/node/checkpointrewind core
 go server/internal/node/clipshare core
 go server/internal/node/codexapptest core
