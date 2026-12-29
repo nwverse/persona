@@ -164,18 +164,21 @@ nonisolated struct ExtensionSurfaceClient: Sendable {
     }
 
     private func helloFeatures() async throws -> Set<String> {
-        guard var url = URLComponents(url: credential.url, resolvingAgainstBaseURL: false) else { throw URLError(.badURL) }
-        url.scheme = credential.url.scheme?.lowercased() == "https" ? "wss" : "ws"
-        url.path = "/" + url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/v1/ws"
-        if url.path.hasPrefix("//") { url.path.removeFirst() }
-        url.queryItems = nil; url.fragment = nil
-        guard let endpoint = url.url else { throw URLError(.badURL) }
-        var request = URLRequest(url: endpoint, timeoutInterval: 15)
-        request.setValue("Bearer \(credential.token)", forHTTPHeaderField: "Authorization")
-        if let managerID, !managerID.isEmpty {
-            request.setValue(managerID, forHTTPHeaderField: "X-Persona-Manager")
-        }
-        CloudflareAccess.apply(credential.access, to: &request, hub: credential.url)
+        guard let endpoint = WebSocketKeepAlive.webSocketURL(
+            from: credential.url,
+            percentEncodedPathSuffix: "/api/v1/ws",
+            queryItems: []
+        ) else { throw URLError(.badURL) }
+        var request = HubHTTPRequestBuilder.build(
+            url: endpoint,
+            method: "GET",
+            bearerToken: credential.token,
+            managerID: managerID,
+            access: credential.access,
+            accessHubURL: credential.url,
+            cachePolicy: .useProtocolCachePolicy,
+            timeoutInterval: 15
+        )
         clientMetadata.apply(to: &request)
         if let helloTransport { return try await helloTransport(request) }
         let socket = ExtensionSurfaceSession.session(for: credential).webSocketTask(with: request)

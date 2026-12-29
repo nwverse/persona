@@ -2334,32 +2334,33 @@ nonisolated extension APIClient {
             try JSON.decoder.decode(TaskList.self, from: data)
         }.value
         var tasks = firstPage.tasks
-        var pages = 1
-        var cursor = firstPage.nextCursor?.rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        var seenCursors = Set<String>()
-        while let current = cursor, !current.isEmpty {
-            guard seenCursors.insert(current).inserted, pages < Self.coreTaskPageLimit else {
+        var pager = CursorPager(maxPages: Self.coreTaskPageLimit)
+        var step = pager.advance(nextCursor: firstPage.nextCursor?.rawValue)
+        while true {
+            switch step {
+            case .finished:
+                let etagOut = pager.pagesLoaded > 1
+                    ? Self.composeCoreETag(page: first.etag, revision: revision, multiPage: true)
+                    : first.etag
+                return .read(CoreTaskPages(tasks: tasks, etag: etagOut, revision: revision))
+            case .cycle, .pageLimitReached:
                 throw APIError(status: 502,
                                message: String(localized: "The task list couldn't be read completely. [Tasks]"),
                                fields: ["code": "task_list_incomplete"])
+            case .next(let current):
+                let nextQuery = [includeKey: includeValue, limitKey: limitValue, "cursor": current]
+                let next = try await conditionalGet("/api/v1/tasks", query: nextQuery, etag: nil,
+                                                    headers: [Self.taskOwnerRowsHeader, Self.taskOwnerRowsAliasHeader])
+                guard Self.ownerRowsHonored(next.headers), let nextData = next.data else {
+                    return .legacyFallback
+                }
+                let page = try await Task.detached(priority: .userInitiated) {
+                    try JSON.decoder.decode(TaskList.self, from: nextData)
+                }.value
+                tasks += page.tasks
+                step = pager.advance(nextCursor: page.nextCursor?.rawValue)
             }
-            let nextQuery = [includeKey: includeValue, limitKey: limitValue, "cursor": current]
-            let next = try await conditionalGet("/api/v1/tasks", query: nextQuery, etag: nil,
-                                                headers: [Self.taskOwnerRowsHeader, Self.taskOwnerRowsAliasHeader])
-            guard Self.ownerRowsHonored(next.headers), let nextData = next.data else {
-                return .legacyFallback
-            }
-            let page = try await Task.detached(priority: .userInitiated) {
-                try JSON.decoder.decode(TaskList.self, from: nextData)
-            }.value
-            tasks += page.tasks
-            pages += 1
-            cursor = page.nextCursor?.rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let etagOut = pages > 1
-            ? Self.composeCoreETag(page: first.etag, revision: revision, multiPage: true)
-            : first.etag
-        return .read(CoreTaskPages(tasks: tasks, etag: etagOut, revision: revision))
     }
 
     private static let taskIncludeOwnerRows = "owner_rows"
