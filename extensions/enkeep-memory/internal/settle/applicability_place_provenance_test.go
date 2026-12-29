@@ -58,3 +58,48 @@ func TestClaimGroupInputUnverifiedCoordsDoNotBindAgentPlace(t *testing.T) {
 		})
 	}
 }
+
+func TestClaimGroupInputLegacyUnknownKDDoesNotReplaceEvidence(t *testing.T) {
+	for _, verified := range []bool{false, true} {
+		name := "unverified stays excluded"
+		if verified {
+			name = "available verified evidence is recomputed"
+		}
+		t.Run(name, func(t *testing.T) {
+			ev := entry.Evidence{
+				Source: entry.SrcAgent, Ref: "agents/synthetic-session", Day: "2026-12-01",
+				Role: "user", Speaker: "来源待核",
+			}
+			if verified {
+				ev.Speaker = ""
+				ev.Who = entry.WhoSelf
+				ev.Authority = entry.AuthDirectSelfStatement
+				ev.SessionClass = entry.SessionDirectHuman
+			}
+			e := &entry.Entry{
+				ID: "u-synthetic-old", Facet: entry.Persona, Type: "current_work",
+				Scopes:   []entry.Scope{{Kind: entry.ScopeProject, Name: "project-alpha"}},
+				Evidence: []entry.Evidence{ev},
+			}
+			claims, err := entry.LegacyClaims(e, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			g := claims.G[0]
+			g.K.D = true
+			for i := range g.P {
+				g.P[i].Ow = 0
+			}
+			in := ClaimGroupInput(g, ClaimsContext{
+				ID: e.ID, KnownProjects: []string{"Project-Alpha"}, CurrentEntry: e,
+			})
+			app := ComputeApplicability(in)
+			if !verified && (app.Place.Value != TriUnstated || len(app.Place.LimitedTo) != 0) {
+				t.Fatalf("K.D promoted unverified old group: %+v", app.Place)
+			}
+			if verified && (app.Place.Value != TriLimited || len(app.Place.LimitedTo) != 1) {
+				t.Fatalf("verified old evidence was not recomputed: %+v", app.Place)
+			}
+		})
+	}
+}

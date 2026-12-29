@@ -81,9 +81,8 @@ type ClaimsContext struct {
 	// lazy-evidence states validate c.Seen against the precomputed full-evidence
 	// digest without reading the evidence sidecar on disk.
 	ClaimsReadable func(*entry.Entry, *entry.Claims) (bool, string) `json:"-"`
-	// EntryEvidence, when non-nil, resolves full evidence rows on demand strictly
-	// when Claims is absent or unreadable and the legacy fallback runs (never called
-	// on the regular readable-Claims path).
+	CurrentEntry *entry.Entry `json:"-"`
+	// EntryEvidence resolves full evidence for legacy fallback and old-coordinate recomputation.
 	EntryEvidence func(*entry.Entry) []entry.Evidence `json:"-"`
 	// EntrySelfFact, when non-nil, evaluates entry.SelfFact(e) in O(1) against lazy
 	// evidence metadata without reading the evidence sidecar on disk.
@@ -421,8 +420,23 @@ func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
 				continue
 			}
 			agentGroup = true
-			if p.Ow == entry.ClaimOwnerVerified || (p.Ow == 0 && g.K.D) {
+			if p.Ow == entry.ClaimOwnerVerified {
 				verifiedPlace = true
+				continue
+			}
+			if p.Ow != 0 || ctx.CurrentEntry == nil {
+				continue
+			}
+			ref := claimCoordRef(p)
+			evs := ctx.CurrentEntry.Evidence
+			if ctx.EntryEvidence != nil {
+				if resolved := ctx.EntryEvidence(ctx.CurrentEntry); len(resolved) > 0 { evs = resolved }
+			}
+			for _, ev := range evs {
+				if ev.Ref == ref && entry.IsVerifiedOwnerEvidenceResolved(ev, entry.SessionQuoteHint{}, "", true) {
+					verifiedPlace = true
+					break
+				}
 			}
 		}
 		if !agentGroup {
@@ -614,6 +628,7 @@ func readEntryClaimsRaw(e *entry.Entry, c *entry.Claims, born string, ctx Claims
 	var r ClaimsReading
 	var ok bool
 	var why string
+	ctx.CurrentEntry = e
 	if ctx.ClaimsReadable != nil {
 		ok, why = ctx.ClaimsReadable(e, c)
 	} else {
