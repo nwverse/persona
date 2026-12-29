@@ -76,7 +76,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 			return trace.Source(known && owner) && trace.Owner(s.notOwnerSession(ctx, machine, origin)) &&
 				trace.Space(s.conversationSpace(ctx, origin)) && trace.Role(t.OwnerStarted && explicit != "" || s.isMain(ctx, origin) || s.isLeader(ctx, origin))
 		}
-		a.Entries, recheck = kbtools.NewWithSync(kbToolsHost{s}, s.ext).PrepareTaskHandoff(ctx, trace, local, t.Title, t.Prompt, t.Project, f.MemoryLang, authorize)
+		a.Entries, recheck = kbtools.NewWithSync(kbToolsHost{s}, s.ext).PrepareTaskHandoff(ctx, trace, local, t.Title, t.Goal, t.Prompt, t.Project, f.MemoryLang, authorize)
 	}
 	a.dispatch = memoryapp.NewDispatch(a.Entries, local, answerLanguage(s.hello(ctx).Locale), recheck)
 	a.project = t.Project
@@ -88,8 +88,7 @@ func assembleHandoffChannels(logf func(string, ...any), all []proto.AssistantEnt
 	return assembled{Entries: entries, Sensitive: sensitive}
 }
 
-// noteHandOffMemory writes into to-do todoID's brief which entries its first message carried, once the start went
-// through, and once per set: a start tried again with the same entries notes nothing more. A to-do with no brief yet keeps no note (logged).
+// noteHandOffMemory records each delivered set once in the existing task brief.
 func (s *Service) noteHandOffMemory(ctx context.Context, supervisor, todoID string, a assembled) {
 	a.Entries = a.dispatch.Delivered()
 	if len(a.Entries) == 0 {

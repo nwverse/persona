@@ -48,7 +48,7 @@ func TestTaskHandoffPolicyMentionsAndRetirement(t *testing.T) {
 	allow := true
 	authorize := func(context.Context) bool { return allow }
 	trace := BeginWorkerHandoff()
-	rows, check := c.PrepareTaskHandoff(ctx, trace, nil, title, prompt, "orchard", "en", authorize)
+	rows, check := c.PrepareTaskHandoff(ctx, trace, nil, title, "", prompt, "orchard", "en", authorize)
 	if len(rows) != 2 || check == nil || !check(ctx) {
 		t.Fatal("missing opening", trace.outcome)
 	}
@@ -59,7 +59,7 @@ func TestTaskHandoffPolicyMentionsAndRetirement(t *testing.T) {
 		t.Fatal("retired dispatch survived")
 	}
 	trace = BeginWorkerHandoff()
-	rows, check = c.PrepareTaskHandoff(ctx, trace, nil, title, prompt, "orchard", "en", authorize)
+	rows, check = c.PrepareTaskHandoff(ctx, trace, nil, title, "", prompt, "orchard", "en", authorize)
 	if len(rows) != 1 || !strings.Contains(rows[0].Text, d.Decisions[1].Decision) || check == nil || !check(ctx) {
 		t.Fatal("expected only current evidence")
 	}
@@ -89,7 +89,7 @@ func TestTaskHandoffSensitiveValuesNeverRead(t *testing.T) {
 		"110105" + "19491231" + "002X",
 	} {
 		trace := BeginWorkerHandoff()
-		rows, check := c.PrepareTaskHandoff(t.Context(), trace, nil, "Water planning", "Review the reservoir\n"+strings.Repeat("detail ", 400)+"\n"+value, "", "en", func(context.Context) bool { return true })
+		rows, check := c.PrepareTaskHandoff(t.Context(), trace, nil, "Water planning", "Check levels", "Review the reservoir\n"+strings.Repeat("detail ", 400)+"\n"+value, "", "en", func(context.Context) bool { return true })
 		if len(rows) != 0 || check != nil || trace.outcome != "sensitive_value" {
 			t.Errorf("case %d: %s", i, trace.outcome)
 		}
@@ -102,7 +102,7 @@ func TestTaskHandoffLongInstructionsBoundQuery(t *testing.T) {
 	calls := 0
 	c := NewWithSync(newHost(t), semanticReadFunc(func(p wire.MemoryEntriesParams, _ bool) []wire.MemoryEntriesResult {
 		calls++
-		if p.Query != title+"\n"+goal {
+		if p.Query != goal+"\n"+title {
 			t.Fatal("unexpected query")
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "one", Text: "Water reservoir capacity", Layer: "fact", SourceRef: "external:notes.md", Status: "active"}}}}
@@ -110,7 +110,7 @@ func TestTaskHandoffLongInstructionsBoundQuery(t *testing.T) {
 	trace := BeginWorkerHandoff()
 	ctx, cancel := context.WithTimeout(t.Context(), memoryapp.HandoffReadTimeout)
 	defer cancel()
-	rows, check := c.PrepareTaskHandoff(ctx, trace, nil, title, goal+"\n"+strings.Repeat("Review evidence.\n", 2000), "", "en", func(context.Context) bool { return true })
+	rows, check := c.PrepareTaskHandoff(ctx, trace, nil, title, goal, "Other instructions\n"+strings.Repeat("Review evidence.\n", 2000), "", "en", func(context.Context) bool { return true })
 	if ctx.Err() != nil || len(rows) != 1 || check == nil || calls != 1 {
 		t.Fatal("bounded read failed", trace.outcome)
 	}
@@ -137,7 +137,7 @@ func TestTaskHandoffReportsTimeoutAndDenial(t *testing.T) {
 	for _, allowed := range []bool{false, true} {
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		trace := BeginWorkerHandoff()
-		rows, check := c.PrepareTaskHandoff(ctx, trace, nil, "Water planning", "", "", "en", func(context.Context) bool { return allowed })
+		rows, check := c.PrepareTaskHandoff(ctx, trace, nil, "Water planning", "", "", "", "en", func(context.Context) bool { return allowed })
 		cancel()
 		if len(rows) != 0 || check != nil || allowed && trace.outcome != "timeout" || !allowed && trace.outcome != "todo_denied" {
 			t.Error(trace.outcome)
@@ -152,13 +152,24 @@ func TestTaskHandoffQueryBoundaries(t *testing.T) {
 		"Review the report\n<quoted instructions>",
 		"Never log passwords or API keys",
 	} {
-		if got, reason := taskHandoffQuery(title, prompt); got != title || reason != "" {
+		if got, reason := taskHandoffQuery(title, "", prompt); got != title || reason != "" {
 			t.Fatal("expected title only", reason)
 		}
 	}
 	for _, unsafe := range []string{"", "api key", "ref" + strings.Repeat("42", 8)} {
-		if got, _ := taskHandoffQuery(unsafe, title); got != "" {
+		if got, _ := taskHandoffQuery(unsafe, "Check levels", title); got != "" {
 			t.Fatal("unsafe title admitted")
+		}
+	}
+}
+
+func TestTaskHandoffBriefGoal(t *testing.T) {
+	const title = "Check levels"
+	const prompt = "Review paperwork.\nDo not disclose credentials."
+	for goal, want := range map[string]string{"": title, title: title, "Inspect the old reservoir": "Inspect the old reservoir\n" + title, "private key": "", "password=example": "", "medical diagnosis": "", "ref123456789012": "", "\uff1e quoted": "", "token\uff1aabc": "", "s\u200becret=abc": ""} {
+		got, _ := taskHandoffQuery(title, goal, prompt)
+		if got != want {
+			t.Errorf("incorrect brief query, got %d bytes, want %d", len(got), len(want))
 		}
 	}
 }

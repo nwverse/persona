@@ -62,8 +62,7 @@ var handoffPersonalNumber = lazyre.New(`(?i)(?:^|[^0-9])(?:1[3-9](?:[ .-]?[0-9])
 
 // Use complete fields only. Truncating before screening could turn a secret
 // into an apparently harmless prefix. The full task stays available locally.
-func taskHandoffQuery(title, prompt string) (string, string) {
-
+func taskHandoffQuery(title, goal, prompt string) (string, string) {
 	title = strings.TrimSpace(title)
 	if strings.ContainsAny(title, "\r\n") || !memoryQueryAllowed(title) {
 		return "", "title_denied"
@@ -71,34 +70,36 @@ func taskHandoffQuery(title, prompt string) (string, string) {
 	if !utf8.ValidString(prompt) || strings.ContainsRune(prompt, 0) {
 		return "", "invalid_prompt"
 	}
-	full := strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		if r >= 0xff01 && r <= 0xff5e {
-			return r - 0xfee0
-		}
-		return r
-	}, html.UnescapeString(title+"\n"+prompt))
+	normalize := func(text string) string {
+		return strings.Map(func(r rune) rune {
+			if unicode.Is(unicode.Cf, r) {
+				return -1
+			}
+			if r >= 0xff01 && r <= 0xff5e {
+				return r - 0xfee0
+			}
+			return r
+		}, html.UnescapeString(text))
+	}
+	full := normalize(title + "\n" + prompt)
 	if privateFactText(full) || credentialSyntax.MatchString(full) || handoffValue.MatchString(full) || handoffPersonalNumber.MatchString(full) {
 		return "", "sensitive_value"
 	}
-	normalizedTitle, _, _ := strings.Cut(full, "\n")
-	if !memoryQueryAllowed(normalizedTitle) || handoffNumber.MatchString(normalizedTitle) {
-		return "", "title_denied"
+	goal = strings.TrimSpace(goal)
+	query := title
+	if goal != "" && goal != title {
+		query = goal + "\n" + title
 	}
-	goal, _, _ := strings.Cut(strings.TrimSpace(prompt), "\n")
-	if goal != "" && !strings.HasPrefix(goal, ">") &&
-		!strings.Contains(full, "<") && !handoffNumber.MatchString(full) && !credentialText(full) && memoryQueryAllowed(title+"\n"+goal) {
-		return title + "\n" + goal, ""
+	normalized := normalize(query)
+	if !memoryQueryAllowed(query) || !memoryQueryAllowed(normalized) || handoffValue.MatchString(normalized) || handoffNumber.MatchString(normalized) || strings.HasPrefix(normalized, ">") {
+		return "", "query_denied"
 	}
-	return title, ""
+	return query, ""
 }
 
-// PrepareTaskHandoff keeps local selection independent of the short provider
-// query. Only shared entries need a live grant at each send.
-func (c *Component) PrepareTaskHandoff(ctx context.Context, trace *handoffTrace, local []proto.AssistantEntry, title, prompt, project, lang string, authorize func(context.Context) bool) ([]proto.AssistantEntry, func(context.Context) bool) {
-	query, reason := taskHandoffQuery(title, prompt)
+// PrepareTaskHandoff searches with the brief and title. The full prompt stays local.
+func (c *Component) PrepareTaskHandoff(ctx context.Context, trace *handoffTrace, local []proto.AssistantEntry, title, goal, prompt, project, lang string, authorize func(context.Context) bool) ([]proto.AssistantEntry, func(context.Context) bool) {
+	query, reason := taskHandoffQuery(title, goal, prompt)
 	if reason != "" {
 		trace.outcome = reason
 		return memoryapp.MergeHandoff(local), nil
