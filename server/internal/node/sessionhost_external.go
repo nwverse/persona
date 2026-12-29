@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/noderunner"
@@ -143,7 +144,7 @@ func (rh *RuntimeHost) releaseSlotAgy(c *agyCompanion) bool {
 	if err != nil {
 		return false
 	}
-	cursor, ok := r.handOff(runnerHandoverWithin)
+	cursor, ok := nodeassistant.W123RunnerHandOff(r, runnerHandoverWithin, false)
 	if !ok {
 		return false
 	}

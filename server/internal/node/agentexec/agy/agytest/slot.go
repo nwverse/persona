@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
@@ -32,9 +33,41 @@ func check(t *testing.T, err error) {
 	}
 }
 
-// Break removes one source of identity. The runner or child remains alive
+// Prepare applies the requested failure after detach. A non-nil callback
+// ends an unidentifiable child after the test has checked launch exclusion.
+func (d detached) Prepare(t *testing.T, mode string) func() {
+	t.Helper()
+	switch mode {
+	case "unknownChild", "rollbackUnknownChild", "rollbackLostPID", "missingMetadata", "rollbackMissingMetadata":
+		return d.breakIdentity(t, mode)
+	case "missing", "rollbackLostReceipt":
+		check(t, os.Remove(d.Record))
+	case "oldFormat", "corrupt", "rollbackExpired", "rollbackWrongChild":
+		var rec resident.CompanionRecord
+		b, err := os.ReadFile(d.Record)
+		check(t, err)
+		check(t, json.Unmarshal(b, &rec))
+		switch mode {
+		case "oldFormat":
+			rec.Slot.Version++
+		case "rollbackExpired":
+			rec.Slot.At = time.Now().Add(-time.Minute)
+		case "rollbackWrongChild":
+			rec.ChildPID = 0
+		case "corrupt":
+			rec.State = json.RawMessage(`{"schema":"unknown"}`)
+		}
+		b, err = json.Marshal(rec)
+		check(t, err)
+		check(t, resident.WritePrivateFile(d.Record, b))
+	}
+	return nil
+}
+
+// breakIdentity removes one source of identity. The runner or child remains alive
 // until the test explicitly ends it, even if the bridge starts too early.
-func (d detached) Break(t *testing.T, missing bool) func() {
+func (d detached) breakIdentity(t *testing.T, mode string) func() {
+	missing := mode == "missingMetadata" || mode == "rollbackMissingMetadata"
 	t.Helper()
 	path := filepath.Join(d.Dir, "run", "runners", d.Conv+".json")
 	m, err := noderunner.ReadMetadata(path)
@@ -56,6 +89,13 @@ func (d detached) Break(t *testing.T, missing bool) func() {
 		check(t, os.WriteFile(path, b, 0600))
 		check(t, runner.KillIfStill(m.PID))
 		until(t, 5*time.Second, func() bool { return !runner.StillIs(m.PID) })
+		if mode == "rollbackLostPID" {
+			// The receipt is now the only evidence of the surviving child.
+			m.ChildPID = 0
+			b, err := json.Marshal(m)
+			check(t, err)
+			check(t, resident.WritePrivateFile(path, b))
+		}
 	}
 	return func() {
 		if !child.StillIs(d.PID) {

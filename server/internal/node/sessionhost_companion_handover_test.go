@@ -384,31 +384,13 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 				t.Fatalf("switch stopped the active companion: %v", starts(co.marks))
 			}
 			path := companionRecordPath(co.data, co.conv)
-			var finish func()
+			detached := agytest.Detached{Dir: co.data, Record: path, Conv: co.conv, PID: co.childPID}
+			finish := detached.Prepare(t, mode)
 			var probe func(func())
 			switch mode {
 			case "legacyRollback":
 				agytest.CheckDetachedTimeout(t, co.data, co.conv, co.childPID)
 				return
-			case "unknownChild", "missingMetadata", "rollbackMissingMetadata", "rollbackUnknownChild", "rollbackLostPID":
-				finish = (agytest.Detached{Dir: co.data, Record: path, Conv: co.conv, PID: co.childPID}).Break(t, mode == "missingMetadata" || mode == "rollbackMissingMetadata")
-				if mode == "rollbackLostPID" {
-					// The runner died and its metadata no longer names the
-					// still-live child. The receipt is the remaining evidence.
-					metaPath := filepath.Join(co.data, "run", "runners", co.conv+".json")
-					meta, err := noderunner.ReadMetadata(metaPath)
-					if err != nil {
-						t.Fatal(err)
-					}
-					meta.ChildPID = 0
-					data, err := json.Marshal(meta)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := resident.WritePrivateFile(metaPath, data); err != nil {
-						t.Fatal(err)
-					}
-				}
 			case "lostBinary":
 				probe = agytest.Probe(t, &findAgyExecutable, 2)
 				fallthrough
@@ -419,28 +401,6 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 				fallthrough
 			case "upgrade":
 				writeAgy(t, pkg, `{"type":"module","version":"0.2.0"}`)
-			case "missing", "rollbackLostReceipt":
-				if err := os.Remove(path); err != nil {
-					t.Fatal(err)
-				}
-			case "oldFormat", "corrupt", "rollbackExpired", "rollbackWrongChild":
-				rec := readCompanionRecords(co.data, t.Logf)[co.conv]
-				if mode == "rollbackExpired" {
-					rec.Slot.At = time.Now().Add(-time.Minute)
-				} else if mode == "rollbackWrongChild" {
-					rec.ChildPID = 0
-				} else if mode == "oldFormat" {
-					rec.Slot.Version++
-				} else {
-					rec.State = json.RawMessage(`{"schema":"unknown"}`)
-				}
-				data, err := json.Marshal(rec)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := resident.WritePrivateFile(path, data); err != nil {
-					t.Fatal(err)
-				}
 			}
 			for i := range 2 {
 				version := fmt.Sprint(i)

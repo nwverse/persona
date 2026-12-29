@@ -448,13 +448,9 @@ func (rh *RuntimeHost) replaceLeftAgy(ctx context.Context, began time.Time) (wai
 			wait = again
 		}
 	}
-	if wait == 0 {
-		// A runner or occupied endpoint can survive a missing receipt.
-		// Recovery either queues the original child, confirms cleanup or
-		// blocks startup until cancellation.
-		if err := rh.recoverSlotAgy(ctx); err != nil && !rh.slotTransfer().AwaitRecovery(ctx, err, rh.recoverSlotAgy) {
-			return agyBridgeProbeEvery
-		}
+	// Even without a receipt, reconcile runners and occupied endpoints before launch.
+	if wait == 0 && !rh.slotTransfer().AwaitRecovery(ctx, rh.recoverSlotAgy(ctx), rh.recoverSlotAgy) {
+		return agyBridgeProbeEvery
 	}
 	return wait
 }

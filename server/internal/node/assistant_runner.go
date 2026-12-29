@@ -143,7 +143,7 @@ func (r *runnerProcess) attach(c *noderunner.Client, meta runnerproto.Metadata, 
 // cursor the next process re-dials with, and false when there is nothing to hand over: the CLI already ended, or the
 // control connection is gone. The process ends right after (a hot update's exec); nothing of this runner is used again.
 func (r *runnerProcess) handOff(within time.Duration) (uint64, bool) {
-	return nodeassistant.W123RunnerHandOff(r, within)
+	return nodeassistant.W123RunnerHandOff(r, within, true)
 }
 
 // appliedCursor is how far this process applied the runner's output so far (runner_handover.go records it).

@@ -329,7 +329,9 @@ func W123RunnerAttach(sink W123RunnerAttachSink, c *noderunner.Client, meta runn
 // next node process and stops this one reading it. It returns the applied
 // cursor the next process re-dials with, and false when there is nothing to
 // hand over: the CLI already ended, or the control connection is gone.
-func W123RunnerHandOff(sink W123RunnerAttachSink, within time.Duration) (uint64, bool) {
+// A generation can replay final output after exit. Local slot recovery
+// accepts only a live child, so it must let an exited runner retire.
+func W123RunnerHandOff(sink W123RunnerAttachSink, within time.Duration, holdAfterExit bool) (uint64, bool) {
 	if sink.W123Client() == nil || sink.W123ChildFinished() {
 		return 0, false
 	}
@@ -342,8 +344,7 @@ func W123RunnerHandOff(sink W123RunnerAttachSink, within time.Duration) (uint64,
 		return 0, false
 	}
 	deadline := time.Now().Add(within)
-	hold := true
-	_ = sink.W123Client().Send(runnerproto.Request{Type: runnerproto.RequestHeartbeat, HoldReplay: &hold})
+	_ = sink.W123Client().Send(runnerproto.Request{Type: runnerproto.RequestHeartbeat, HoldReplay: &holdAfterExit})
 	_ = sink.W123Client().Close()
 	timer := time.NewTimer(within)
 	select {
