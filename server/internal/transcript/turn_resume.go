@@ -313,6 +313,11 @@ const (
 	phaseContinuation
 )
 
+func automatedResumeInput(it proto.Item) bool {
+	return it.Wake || it.From != "" || it.Injected != nil ||
+		prompts.ItemSource(it) != nil || prompts.ParseInjected(it.Text) != nil
+}
+
 // A delivery ID anywhere in the page outranks every text match. Keep the
 // first part of a multipart delivery so the entire opening is assessed.
 func resumeInputIndex(items []proto.Item, rawID string, system bool, hash []byte, admitted []time.Time) int {
@@ -341,15 +346,17 @@ func resumeInputIndex(items []proto.Item, rawID string, system bool, hash []byte
 		if it.Role != "user" || it.ToolUseID != "" || it.Kind != proto.KindText || it.ClientMsgID != "" {
 			continue
 		}
-		if !system && (it.Wake || it.From != "" || it.Injected != nil || prompts.ItemSource(it) != nil || prompts.ParseInjected(it.Text) != nil) {
+		if !system && automatedResumeInput(it) {
 			continue
 		}
 		if !earliest.IsZero() && !it.TS.IsZero() && it.TS.Before(earliest) {
 			continue
 		}
+		// Earlier clipped history cannot veto a complete later request.
+		// A newer clip could itself be the pending delivery, so ask the
+		// caller to hydrate it before acting on an older text match.
 		if it.FullSize > 0 {
-			// Hydrate before choosing between possible matches.
-			if !earliest.IsZero() {
+			if match >= 0 {
 				return -1
 			}
 			continue
@@ -385,9 +392,16 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 		return out, TurnResumeNoOwner
 	}
 	owner := items[ownerIndex]
+	// Clock tolerance lets work resume on a slow node. It cannot prove that
+	// a withdrawn or already answered repeat belongs to a new pending input.
+	uncertain := !systemTurn && owner.ClientMsgID == "" && checkpointSeq == 0 &&
+		len(admitted) > 0 && owner.TS.Before(admitted[0])
 	// Queued transcript items were absorbed into a running turn. The owner's
 	// latest delivery can be one of them, while a system turn needs its own opening.
 	if owner.Withdrawn {
+		if uncertain {
+			return out, TurnResumeNoOwner
+		}
 		return out, TurnResumeStopped
 	}
 	if systemTurn && owner.Queued {
@@ -639,6 +653,9 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 		}
 	}
 	if ownerAnswered || previousAnswered || continuationAnswered || silentFinish {
+		if uncertain {
+			return TurnResumeBoundary{}, TurnResumeNoOwner
+		}
 		out.hasFinalAnswer = true
 		return out, TurnResumeAlreadyAnswered
 	}
@@ -737,6 +754,29 @@ func cutOffResult(result proto.Item, cause proto.StopCause) bool {
 		return true // only the cut-off markers of a runtime say so without an outcome
 	}
 	return cause == proto.StopRestart && o.Status != proto.OutcomeTimedOut && o.Status != proto.OutcomeBackground
+}
+
+// AnsweredRewordedInput preserves the fallback for a runtime that rewrote
+// one input after admission. An unbound reply or an ambiguous repeat must
+// never silence the restart notice for a missing input.
+func AnsweredRewordedInput(items []proto.Item, since time.Time, hash []byte) bool {
+	candidate := -1
+	for i, it := range items {
+		if it.Role != "user" || it.ToolUseID != "" || it.Kind != proto.KindText || automatedResumeInput(it) {
+			continue
+		}
+		if matchesTurnTextHash(it.Text, hash) {
+			return false
+		}
+		if !it.TS.After(since) {
+			continue
+		}
+		if candidate >= 0 || it.ClientMsgID != "" || it.Withdrawn || it.FullSize > 0 {
+			return false
+		}
+		candidate = i
+	}
+	return candidate >= 0 && AnsweredSince(items[candidate:], items[candidate].TS)
 }
 
 // AnsweredSince reports whether the transcript ends its work after since with a finished
