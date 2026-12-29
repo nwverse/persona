@@ -1890,22 +1890,56 @@ func EntryMayClaim(st *store.State, e *entry.Entry, lang string) bool {
 	return ok
 }
 
-// ResolveQuoteEvidence matches a displayed portrait quote through the same cleaning,
-// 180-rune clipping, direct/member traversal and deduplication used to generate it.
+// ResolveQuoteEvidence finds all evidence behind a claim without the generator's
+// owner filtering or deduplication. Ref and cleaned quote text must both match.
 func ResolveQuoteEvidence(st *store.State, cl PortraitClaim, q PortraitQuote) (entry.Evidence, bool) {
-	want := norm.Q(cleanLine(clipRunes(q.Text, 180)))
-	if want == "" {
+	if st == nil {
 		return entry.Evidence{}, false
 	}
-	for _, pq := range hydrateQuotesForClaim(st, claimLookupIDs(cl), 1_000_000) {
-		if norm.Q(pq.Text) != want || (q.Ref != "" && pq.Ref != q.Ref) {
+	want := cleanLine(clipRunes(q.Text, 180))
+	type node struct {
+		id    string
+		depth int
+	}
+	var queue []node
+	seen := map[string]bool{}
+	enqueue := func(raw string, depth int) {
+		id := baseEntryID(raw)
+		if id == "" || seen[id] || st.Entries[id] == nil {
+			return
+		}
+		seen[id] = true
+		queue = append(queue, node{id, depth})
+	}
+	for _, id := range claimLookupIDs(cl) {
+		enqueue(id, 0)
+	}
+	var match entry.Evidence
+	found := false
+	var class entry.OwnerQuoteClass
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		e := st.Entries[cur.id]
+		if e == nil {
 			continue
 		}
-		ev := pq.Evidence
-		if ev.Ref == "" {
-			ev = entry.Evidence{Source: pq.Source, Ref: pq.Ref, Day: pq.Day, Role: "unverified"}
+		for _, ev := range st.EntryEvidence(e) {
+			if ev.Ref != q.Ref || cleanLine(clipRunes(st.QuoteOf(ev), 180)) != want {
+				continue
+			}
+			cls := entry.ClassifyOwnerQuote(ev, st.QuoteHint(ev.Ref), entry.ProfileStrict)
+			if found && cls != class {
+				return entry.Evidence{}, false
+			}
+			if !found {
+				match, class, found = ev, cls, true
+			}
 		}
-		return ev, true
+		if cur.depth < 3 {
+			for _, mid := range e.Members {
+				enqueue(mid, cur.depth+1)
+			}
+		}
 	}
-	return entry.Evidence{}, false
+	return match, found
 }

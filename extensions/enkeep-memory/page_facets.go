@@ -98,7 +98,7 @@ func entryBadge(t tr, e *entry.Entry) *wire.Badge {
 	if e.Deleted {
 		return &wire.Badge{Text: t.s("已删", "deleted")}
 	}
-	if m := lastMark(e.Verdicts); m == "wrong" || m == "unsupported" {
+	if markedWrong(lastMark(e.Verdicts)) {
 		return &wire.Badge{Text: t.s("判了不对", "marked wrong"), Tone: wire.ToneDanger}
 	}
 	if e.Pinned {
@@ -297,7 +297,7 @@ func sortEntries(es []*entry.Entry) {
 }
 
 func browsingRank(e *entry.Entry) int {
-	if e.ValidTo != "" || e.Status == entry.Retired || lastMark(e.Verdicts) == "wrong" {
+	if e.ValidTo != "" || e.Status == entry.Retired || markedWrong(lastMark(e.Verdicts)) {
 		return 5
 	}
 	switch {
@@ -571,9 +571,6 @@ func evidenceSections(t tr, st *store.State, ev []entry.Evidence, sub, title str
 			source = t.s("消息来源 · 知识库消息存档", "Messages · knowledge-base archive")
 		}
 		meta := strings.Join(nonEmpty(source, x.Day, who), " · ")
-		if x.Reported {
-			meta += t.s(" · 转述（别人说起的）", " · reported (someone else speaking of them)")
-		}
 		target := evidenceOpenTarget(x.Ref)
 		linkLabel := ""
 		if target != "" {
@@ -927,7 +924,7 @@ func (a *app) peopleTab(t tr, st *store.State, s page) ([]wire.Section, *wire.Se
 	head := []wire.Component{
 		text(statusLine),
 		secondary(t.s(
-			"客观事实与承诺供通用召回；人物综合画像与原话评价通过 relationships 私密通道严格按场景隔离，绝不外泄到对外草稿、派活或锁屏。",
+			"客观事实与承诺供通用召回；人物综合画像与原话评价通过 私人维度私密通道严格按场景隔离，绝不外泄到对外草稿、派活或锁屏。",
 			"Objective facts and commitments serve general recall; comprehensive portraits and your words use the relationships scene-gated channel and never leak into outbound drafts, dispatch, or lockscreen.")),
 		button(t.s("立即同步人物页", "Sync person pages now"), "people:sync", ""),
 		{Type: wire.ComponentButton, Title: t.s("添加人物 / 绑定别名", "Add person / bind alias"),
@@ -1126,7 +1123,7 @@ func (a *app) peopleTab(t tr, st *store.State, s page) ([]wire.Section, *wire.Se
 	if strings.TrimSpace(s.Query) != "" {
 		var unmatched []*entry.Entry
 		for _, e := range st.Entries {
-			if e.Facet == entry.People && e.Person != "" && !people.On(st.Contacts, e.Person) && browsableHotEntry(e) && entryMatchesQuery(e, s.Query) {
+			if e.Facet == entry.People && !people.On(st.Contacts, e.Person) && browsableHotEntry(e) && entryMatchesQuery(e, s.Query) {
 				unmatched = append(unmatched, e)
 			}
 		}
@@ -1208,12 +1205,8 @@ func formatReportedAttribution(t tr, st *store.State, e *entry.Entry) string {
 		if sp != "" && !slices.Contains(speakers, sp) {
 			speakers = append(speakers, sp)
 		}
-		if src == "" {
-			if strings.TrimSpace(ev.Ref) != "" {
-				src = strings.TrimSpace(ev.Ref)
-			} else if ev.Source != "" {
-				src = t.sourceLabel(ev.Source, "")
-			}
+		if src == "" && ev.Source != "" {
+			src = t.sourceLabel(ev.Source, "")
 		}
 		if day == "" && strings.TrimSpace(ev.Day) != "" {
 			day = strings.TrimSpace(ev.Day)
@@ -1394,14 +1387,14 @@ func (a *app) cardPage(t tr, st *store.State, s page, who string) *wire.View {
 	}
 	v.Sections = append(v.Sections, wire.Section{
 		Title: t.s("综合画像总览（仅供参考）", "Portrait summary (for reference only)"),
-		Footer: t.s("仅在插件页与 relationships 私有通道可见，不直接写入对外草稿。",
+		Footer: t.s("仅在插件页与 私人维度私有通道可见，不直接写入对外草稿。",
 			"Visible only here and via the relationships scene-gated channel; never pasted into outbound drafts."),
 		Items: sumItems,
 	})
 
 	var list []*entry.Entry
-	for _, e := range cardLines(st, persons) {
-		if browsableHotEntry(e) && cardPartMatches(e, s.PartFilter) && entryMatchesQuery(e, s.Query) {
+	for _, e := range st.Entries {
+		if e.Facet == entry.People && slices.Contains(persons, e.Person) && browsableHotEntry(e) && cardPartMatches(e, s.PartFilter) && entryMatchesQuery(e, s.Query) {
 			list = append(list, e)
 		}
 	}
@@ -1421,7 +1414,6 @@ func (a *app) cardPage(t tr, st *store.State, s page, who string) *wire.View {
 			r.Subtitle = dim + " · " + r.Subtitle
 		}
 		if e.ReportedOnly {
-			r.Badge = &wire.Badge{Text: t.s("他人转述", "Reported"), Tone: wire.ToneCaution}
 			r.Subtitle = short(formatReportedAttribution(t, st, e)+" · "+r.Subtitle, 1000)
 		}
 		if e.Part == entry.PartInferred {
@@ -1438,8 +1430,8 @@ func (a *app) cardPage(t tr, st *store.State, s page, who string) *wire.View {
 				dir = t.s("对方答应我", "they owe you")
 			}
 			r.Subtitle = dir + " · " + r.Subtitle
-			if slices.Contains(e.Flags, curate.PossiblyOverdue) || (e.Commitment.Done == "" && e.Commitment.Due != "" && today != "" && e.Commitment.Due < today) {
-				r.Badge = &wire.Badge{Text: t.s("可能逾期", "Possibly overdue"), Tone: wire.ToneDanger}
+			if !markedWrong(lastMark(e.Verdicts)) && e.ValidTo == "" && e.Status != entry.Retired && (slices.Contains(e.Flags, curate.PossiblyOverdue) || (e.Commitment.Done == "" && e.Commitment.Due != "" && today != "" && e.Commitment.Due < today)) {
+				r.Subtitle += t.s(" · 可能逾期", " · possibly overdue")
 			}
 		}
 	})

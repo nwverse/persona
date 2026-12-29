@@ -104,6 +104,8 @@ func lastMark(vs []entry.Verdict) string {
 	return ""
 }
 
+func markedWrong(mark string) bool { return mark == "wrong" || mark == "unsupported" }
+
 // verdictSeg is one entry's right / wrong / not sure control on the check page (a segmented choice acts at once).
 // F1 adds "not in the source".
 func verdictSeg(t tr, name, cur string, f1 bool) wire.Component {
@@ -112,7 +114,7 @@ func verdictSeg(t tr, name, cur string, f1 bool) wire.Component {
 	}
 	choices := []wire.Choice{{Value: "none", Title: t.s("未判", "Unmarked")}, {Value: "right", Title: t.markLabel("right")},
 		{Value: "wrong", Title: t.markLabel("wrong")}}
-	if f1 {
+	if f1 || cur == "unsupported" {
 		choices = append(choices, wire.Choice{Value: "unsupported", Title: t.s("出处不支持", "Unsupported")})
 	}
 	choices = append(choices, wire.Choice{Value: "unsure", Title: t.markLabel("unsure")})
