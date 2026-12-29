@@ -230,11 +230,27 @@ func TestPhoneOwnWordsRankFirstInSamePager(t *testing.T) {
 	t.Fatal("no memory row rendered")
 }
 
+func TestPhoneCheckSelectionStillUsesScoreOrder(t *testing.T) {
+	a := v4App(t)
+	a.c.St.Lock()
+	a.c.St.S.Entries["e-normal"] = &entry.Entry{ID: "e-normal", Facet: entry.Interaction, Text: "synthetic normal", Status: entry.Stable, Count: 100}
+	a.c.St.S.Entries["e-own"] = &entry.Entry{ID: "e-own", Facet: entry.Interaction, Text: "synthetic own", Status: entry.Stable, Count: 1, Origin: entry.FromOnboarding}
+	a.c.St.Unlock()
+	got := pickFacet(a.c.St.S, entry.Interaction)
+	if len(got) != 2 || got[0].ID != "e-normal" || got[1].ID != "e-own" {
+		ids := []string{}
+		for _, e := range got {
+			ids = append(ids, e.ID)
+		}
+		t.Fatalf("check selection changed from score order: %v", ids)
+	}
+}
+
 func TestPhoneEvidenceOrderSelfThenOthersThenNotes(t *testing.T) {
 	a := v4App(t)
 	ev := []entry.Evidence{
 		{Source: entry.SrcAssistant, Who: entry.WhoSelf, Day: "2026-01-01", Quote: "self-old"},
-		{Source: entry.SrcMemory, Day: "2026-12-31", Quote: "memory-new"},
+		{Source: entry.SrcMemory, Who: entry.WhoSelf, Day: "2026-12-31", Quote: "memory-new"},
 		{Source: entry.SrcChat, Who: "person:other", Day: "2026-12-01", Quote: "other"},
 		{Source: entry.SrcAssistant, Who: entry.WhoSelf, Day: "2026-02-01", Quote: "self-new"},
 	}

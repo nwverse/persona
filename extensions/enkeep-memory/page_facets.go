@@ -222,6 +222,7 @@ func entryMatchesQuery(e *entry.Entry, q string) bool {
 
 func pagedEntrySections(t tr, list []*entry.Entry, s page, back page, exits map[string][]string, title, scope string, size int) []wire.Section {
 	sortEntries(list)
+	sort.SliceStable(list, func(i, j int) bool { return browsingRank(list[i]) < browsingRank(list[j]) })
 	w := newPager(parseOffset(s.Sub), len(list), size)
 	items := []wire.Component{}
 	if len(list) == 0 {
@@ -265,13 +266,9 @@ func (a *app) coldEntryCount() int {
 	return m.Counts.Entries
 }
 
-// sortEntries keeps the user's own words and assistant notes first, then grain; the old score orders each group.
+// sortEntries orders as the exits and EntriesOf do: count × kinds of source, then the latest, then id.
 func sortEntries(es []*entry.Entry) {
 	sort.SliceStable(es, func(i, j int) bool {
-		ri, rj := browsingRank(es[i]), browsingRank(es[j])
-		if ri != rj {
-			return ri < rj
-		}
 		wi, wj := es[i].Count*max(1, len(es[i].Kinds)), es[j].Count*max(1, len(es[j].Kinds))
 		if wi != wj {
 			return wi > wj
@@ -601,11 +598,11 @@ func evidenceSections(t tr, st *store.State, ev []entry.Evidence, sub, title str
 }
 
 func evidenceRank(x entry.Evidence) int {
-	if x.Who == entry.WhoSelf {
-		return 0
-	}
 	if x.Source == entry.SrcMemory {
 		return 2
+	}
+	if x.Who == entry.WhoSelf {
+		return 0
 	}
 	return 1
 }
