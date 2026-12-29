@@ -454,22 +454,14 @@ func (b shellBuffer) hasPendingInput() bool {
 	return b.currentLine != "" || b.continuationPrefix != "" || b.heredocActive
 }
 
-func isLineEditingKey(key string) bool {
-	switch strings.ToLower(strings.TrimSpace(key)) {
-	case "return", "enter", "kp_enter", "backspace", "delete":
-		return true
-	}
-	return false
-}
-
 func (s *safetySessionState) advance(update func(*shellBuffer, string) []string, input string) []string {
 	candidates, _ := s.advanceGuarded(update, input, false)
 	return candidates
 }
 
 // advanceGuarded applies a shell-buffer update across tracked histories. When preservePending is true
-// (an unknown-target backspace/delete/newline), any buffer with pending input is also retained unmodified
-// so an edit directed at another application cannot erase an in-progress terminal command.
+// (any unknown-target text or key mutation), any buffer with pending input is also retained unmodified
+// so input directed at another application cannot erase or corrupt an in-progress terminal command.
 func (s *safetySessionState) advanceGuarded(update func(*shellBuffer, string) []string, input string, preservePending bool) ([]string, bool) {
 	if len(s.buffers) == 0 {
 		s.buffers = []shellBuffer{{}}
