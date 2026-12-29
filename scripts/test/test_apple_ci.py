@@ -1158,6 +1158,7 @@ class MacOSDeploymentFloorTests(unittest.TestCase):
     AFFECTED_PACKAGES = {
         "BeautifulUI": [".iOS(.v18)", ".visionOS(.v26)"],
         "PersonaAppCore": [".iOS(.v18)", ".visionOS(.v26)"],
+        "PersonaAssistant": [".iOS(.v18)", ".visionOS(.v26)"],
         "PersonaChat": [".iOS(.v18)", ".visionOS(.v26)"],
         "PersonaClientInfo": [".iOS(.v18)", ".visionOS(.v26)", ".watchOS(.v10)"],
         "PersonaCore": [".iOS(.v18)"],
@@ -1215,6 +1216,7 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
         "PersonaAppCore unit tests",
         "PersonaSettings unit tests",
         "PersonaChat unit tests",
+        "PersonaAssistant unit tests",
         "PersonaKit unit tests",
         "PersonaScreenCore unit tests",
         "PersonaScreenKit unit tests",
@@ -1779,6 +1781,7 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
             "PersonaAppCore unit tests",
             "PersonaSettings unit tests",
             "PersonaChat unit tests",
+            "PersonaAssistant unit tests",
             "PersonaKit unit tests",
             "Blocking calls on the main actor (isolation lint)",
             "Resolve Swift packages (Persona)",
@@ -1936,8 +1939,7 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
                 elif lane == "packages":
                     self.assertIn("PersonaSSH native tunnel integration tests", labels)
                     self.assertIn("PersonaClientInfo unit tests", labels)
-                    self.assertIn("PersonaAppCore unit tests", labels)
-                    for package in ("PersonaSettings", "PersonaChat"):
+                    for package in ("PersonaAppCore", "PersonaSettings", "PersonaChat", "PersonaAssistant"):
                         with self.subTest(package=package):
                             label = f"{package} unit tests"
                             self.assertEqual(labels.count(label), 1)
