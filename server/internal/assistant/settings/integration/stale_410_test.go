@@ -22,10 +22,22 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// skipWithoutLarkLayer guards the Feishu card-callback assertions: in the persona_core_only build the lark module is
+// compiled out and the assistant serves larkhost.None, so those callbacks cannot exist. The same cases run fully in
+// the normal build.
+func skipWithoutLarkLayer(t *testing.T) {
+	t.Helper()
+	if !larkhost.InBuild(moduleswitch.Set{}) {
+		t.Skip("lark module is not in this build")
+	}
+}
 
 type stale410Outcome struct {
 	status string
@@ -368,6 +380,7 @@ func TestStaleResolveHTTP410ConcurrentDoubleClickAndPostFinish(t *testing.T) {
 }
 
 func TestStaleResolveChannelCallbackAndPostFinishSecondClick(t *testing.T) {
+	skipWithoutLarkLayer(t)
 	st := newStale410Store(t)
 	env := newStale410BusEnv(t, st)
 	card, done := env.pendingMenu(t, t.Context(), menuSet)
@@ -443,22 +456,25 @@ func TestCallerGoneOutcomePreservesReasonAndNoCheckmark(t *testing.T) {
 	code, body := env.httpResolve(t, card.ID, "zh-Hans", `{"allow":true}`)
 	assertGone410Body(t, "late caller_gone HTTP", code, body, "approval_cancelled", "caller_gone", "未执行（发起方已停止等待）")
 
-	// A late channel callback also surfaces caller_gone warning without checkmark.
-	ev, _ := json.Marshal(map[string]any{
-		"action":  map[string]any{"value": map[string]any{"a": "ix", "id": card.ID, "allow": "1"}},
-		"context": map[string]any{"open_message_id": "om_cg_cb", "open_chat_id": "oc_cg"},
+	t.Run("late channel callback after caller gone", func(t *testing.T) {
+		skipWithoutLarkLayer(t)
+		// A late channel callback also surfaces caller_gone warning without checkmark.
+		ev, _ := json.Marshal(map[string]any{
+			"action":  map[string]any{"value": map[string]any{"a": "ix", "id": card.ID, "allow": "1"}},
+			"context": map[string]any{"open_message_id": "om_cg_cb", "open_chat_id": "oc_cg"},
+		})
+		resp, err := env.svc.FeishuAction(t.Context(), assistant.FeishuAction{Event: ev, Action: "owner_cg"})
+		if err != nil || resp == nil || resp.Toast == nil || resp.Card == nil {
+			t.Fatalf("FeishuAction caller_gone = (%+v, %v)", resp, err)
+		}
+		if resp.Toast.Type != "warning" || resp.Toast.Content != "Not applied (caller stopped waiting)" {
+			t.Fatalf("caller_gone toast = %+v", resp.Toast)
+		}
+		rawCard, _ := json.Marshal(resp.Card.Data)
+		if cs := string(rawCard); strings.Contains(cs, "✓") || strings.Contains(cs, "Dismissed") || !strings.Contains(cs, "Not applied (caller stopped waiting)") {
+			t.Fatalf("caller_gone card = %s", cs)
+		}
 	})
-	resp, err := env.svc.FeishuAction(t.Context(), assistant.FeishuAction{Event: ev, Action: "owner_cg"})
-	if err != nil || resp == nil || resp.Toast == nil || resp.Card == nil {
-		t.Fatalf("FeishuAction caller_gone = (%+v, %v)", resp, err)
-	}
-	if resp.Toast.Type != "warning" || resp.Toast.Content != "Not applied (caller stopped waiting)" {
-		t.Fatalf("caller_gone toast = %+v", resp.Toast)
-	}
-	rawCard, _ := json.Marshal(resp.Card.Data)
-	if cs := string(rawCard); strings.Contains(cs, "✓") || strings.Contains(cs, "Dismissed") || !strings.Contains(cs, "Not applied (caller stopped waiting)") {
-		t.Fatalf("caller_gone card = %s", cs)
-	}
 }
 
 func TestConcurrentDoubleClickSuccessReturnsIdempotent200(t *testing.T) {
