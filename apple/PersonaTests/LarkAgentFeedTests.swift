@@ -531,7 +531,7 @@ import PersonaWire
     }
 
     @Test func codingAgentsPreferenceDefaultsToOff() {
-        let key = LarkHomePreference.codingAgentsKey
+        let key = MessagesPreference.codingAgentsKey
         let previous = UserDefaults.standard.object(forKey: key)
         defer {
             if let previous { UserDefaults.standard.set(previous, forKey: key) }
