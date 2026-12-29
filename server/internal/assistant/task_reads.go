@@ -8,7 +8,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
-	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -39,8 +38,8 @@ func (s *Service) taskManagerID() assistantwire.TaskManagerID {
 	return assistantwire.TaskManagerID(cmp.Or(s.id, assistantwire.AssistantID))
 }
 
-func (s *Service) readTaskListProjection(ctx context.Context, cfg Settings) ([]listedTodo, todoProjection, error) {
-	rows, err := s.collectTodoReadRows(ctx, false, false, nil, zoneOf(cfg.Timezone))
+func (s *Service) readTaskListProjection(ctx context.Context, cfg Settings, planning bool) ([]listedTodo, todoProjection, error) {
+	rows, err := s.collectTodoReadRows(ctx, planning, false, nil, zoneOf(cfg.Timezone))
 	if err != nil {
 		return nil, todoProjection{}, err
 	}
@@ -73,23 +72,18 @@ func taskConversationFields(row listedTodo) (string, string, string, string, str
 }
 
 func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
-	page, err := assistantwire.ReadTaskPage(r.URL.Query())
-	if err != nil {
-		apierr.WriteCode(w, http.StatusBadRequest, assistantwire.TaskPageErrorCode(err), err)
+	page, ok := routes.ReadListPage(w, r)
+	if !ok {
 		return
 	}
-	ctx, role := ownerReadCloseCtx(assistantwire.WithOwnerRows(r.Context(), page.OwnerRows()), r), r.Header.Get(RoleHeader)
-	ctx = todolist.WithTaskListDigest(ctx)
-	ext, wantCards := role == roleExtension, fullRole(r) && page.Cards()
+	ctx := routes.ListContext(ownerReadCloseCtx(r.Context(), r), page)
+	ext, wantCards := r.Header.Get(RoleHeader) == roleExtension, fullRole(r) && page.Cards()
 	var partial bool
 	moves := s.viewBook.Moves() // before the kept list is checked: a build is given the runs that the check has read
 	build := func(ctx context.Context) (routes.ListSnapshot, error) {
 		cfg := s.todoListSettings(ctx)
 		gen, writes := s.viewBook.Gen(), s.revision.Writes()
-		if !page.NeedsColdDetails() {
-			ctx = records.WithHeaderOnly(ctx)
-		}
-		rows, p, err := s.readTaskListProjection(ctx, cfg)
+		rows, p, err := s.readTaskListProjection(ctx, cfg, page.Planning())
 		if err != nil {
 			return routes.ListSnapshot{}, err
 		}
@@ -109,41 +103,46 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 				observeTodoListInput(ctx, revision, func(ctx context.Context) string { return s.currentTaskRevision(ctx, cfg, moves) })
 			}
 		}
-		related := map[string]bool(nil)
-		if conversation := page.RelatedConversationID(); conversation != "" {
-			related = todolist.RelatedConversationIDs(rows, conversation, taskConversationFields)
-		}
 		s.todos.mu.RLock()
 		hasCold := s.todos.window.Enabled() || s.todos.history.HasCold()
 		s.todos.mu.RUnlock()
 		shown, cardCtx := taskview.ShownTo(ext, rows, func(row listedTodo) string { return row.ID }), context.WithoutCancel(ctx)
+		var related map[string]bool
+		if conversation := page.RelatedConversationID(); conversation != "" {
+			related = todolist.RelatedConversationIDs(rows, conversation, taskConversationFields)
+		}
 		return routes.BuildSnapshot(rows, revision, page.NeedsColdDetails() || !hasCold, fullRole(r), wantCards,
 			func(row listedTodo) bool { return related == nil || related[row.ID] },
 			func(row listedTodo) (assistantwire.TaskSummary, string, string) {
-				return shown(*row.taskSummary), row.Title, row.Notes
-			},
-			taskview.Count,
+				task := *row.taskSummary
+				if page.Planning() {
+					p := taskview.Planning(row.Notes, row.After, row.PrerequisiteBlockers, row.RequireAcceptedAfter)
+					p.StartError, p.Stage, p.StageKind = assistantwire.TaskStartError(row.StartError), row.Stage, assistantwire.TaskStageKind(row.StageKind)
+					p.PrURL, p.DueDate = row.PRURL, row.DueDate
+					if row.Thread != nil {
+						p.Thread = &assistantwire.TaskPlanningThread{Channel: row.Thread.Channel, ChatID: assistantwire.TaskChatID(row.Thread.ChatID)}
+					}
+					for _, a := range row.Agents {
+						p.Agents = append(p.Agents, taskview.PlanningAgent(a.MachineID, a.SessionID, a.Title, a.Cwd, a.LinkedAt, a.ReleasedAt, a.DismissedAt, a.StartError))
+					}
+					for _, l := range row.Lineage {
+						p.Lineage = append(p.Lineage, taskview.PlanningLink(l.TodoID, l.Continues, l.SupersededBy))
+					}
+					task.Planning = p
+				}
+				return shown(task), row.Title, row.Notes
+			}, taskview.Count,
 			func(row listedTodo) (any, any) { return s.waitingCard(cardCtx, row) },
 		), nil
 	}
-	var snapshot routes.ListSnapshot
-	pinnedToken, pin := "", (func(routes.ListSnapshot) string)(nil)
-	if role != "" && role != roleFull {
-		snapshot, err = build(ctx)
-	} else {
-		snapshot, pinnedToken, pin, err = s.todoListResponses.tasks.ReadOrCursor(ctx, s.todoListSource(ctx).WithTaskChanges(s.revision.Writes(), moves), page.CursorSnapshot(), page.BaseCacheKey(),
-			func(snap routes.ListSnapshot) bool { return !page.NeedsColdDetails() || snap.HasFullNotes() },
-			routes.ListSnapshot.DedupKey, routes.ListSnapshot.SizeBytes, build)
-	}
-	if err != nil {
-		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+	if fullRole(r) {
+		routes.ServeCachedList(w, r.WithContext(ctx), page, &s.todoListResponses.tasks, s.todoListSource(ctx).WithTaskChanges(s.revision.Writes(), moves), build, errTodosUnavailable)
 		return
 	}
-	if partial {
-		taskRefusal().Refuse(w, false, true, nil)
-		return
+	snapshot, err := build(ctx)
+	if !taskRefusal().Refuse(w, false, partial || err != nil, err) {
+		routes.ServeListPage(w, r, page, snapshot)
 	}
-	routes.ServeListPageWithPin(w, r, page, snapshot, pinnedToken, pin)
 }
 
 // currentTaskRevision is the revision of the task list as last worked out. A change of the runs that waits to be looked at

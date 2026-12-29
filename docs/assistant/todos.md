@@ -365,6 +365,32 @@ Core reads report saved execution gates even when `todos_v2` is disabled.
 | `GET /api/v1/tasks/{id}/rounds` | The task's conversation grouped into rounds, paged exactly like `GET /api/v1/todos/{id}/timeline`: `?before=<round id>&limit=<n>` (20 by default, at most 100) returns `{rounds,more}` oldest-first; an unknown cursor is `409 round_not_found` and an unknown task is `404 task_not_found`. Managers that serve it name `tasks_rounds_v1` (#34745). This is the round history the Web reads; `/timeline` stays the lifecycle event stream. |
 | `GET /api/v1/tasks/{id}/images/{image}` | Private image bytes for full and answer devices. |
 
+**Planning fields (#34278).** Extensions with `todos.read` can request
+`GET /api/v1/tasks?include=owner_rows,planning&limit=200`. The two options are independent. `owner_rows` adds standalone
+concerns and questions and sets `X-Persona-Tasks-Owner-Rows: 1`. `planning` adds a `planning` object to every returned
+summary, including closed history, without changing which rows qualify. Ordinary lists omit that object.
+Unknown include values return `400 invalid_task_include`. Keep the same includes on every cursor read.
+
+| Fields inside `planning` | Meaning |
+| --- | --- |
+| `notes`, `after`, `agents`, `prerequisite_blockers` | Required text and arrays. Empty values are `""` and `[]`. Blockers come from the manager's prerequisite checks, including acceptance requirements. |
+| `require_accepted_after`, `dependencies_complete` | Required booleans, including explicit `false`. A reader with incomplete dependencies must refrain from starting dependent work or replacing the prerequisite list. |
+| `start_error`, `stage`, `stage_kind`, `pr_url`, `due_date` | Present when recorded. Only a previously stored date without a time supplies `due_date`. |
+| `thread`, `lineage` | A bound thread contains only `channel` and `chat_id`. Each continuation step carries `todo_id` and the applicable `continues` and `superseded_by` links. |
+
+Each agent contains `machine_id`, `session_id`, `title`, `cwd`, `linked_at` and, when present, `released_at`, `dismissed_at`
+and `start_error`. The same history and session permissions as the to-do list apply. Unresolved visibility returns
+`503`. The manager checks references against the reader's entire visible set before filtering or paging. A hidden
+prerequisite leaves `after`, a hidden blocker stays as `""` and either makes `dependencies_complete` false. A prerequisite
+on another page remains visible. Keep using the summary's `part_of`, `done_by`, `done_reason` and `state_revision`.
+
+Planning pages stop at the requested limit (maximum 200) or 3 MiB of encoded rows, whichever comes first. A single
+oversized row fails the read with `413 too_large`. The hub applies the same budget after merging and stops at the
+earliest last row of any manager with more results. Continue from the last returned row using `next_cursor`.
+A summary and its planning data come from one projection. Extension reads rebuild it on each page. Before replacing
+dependencies, reread the task and send its revision as `expected_version`. A separate personal checklist read has
+its own consistency boundary.
+
 **Waiting tasks' cards (#39368).** A summary says too little to draw a "Needs you" or "To verify" card. A full device
 that asks with `cards=waiting` gets, beside `tasks`, `cards: [{id, manager, version, task}]`: one for each task of the
 page in `needs_you` or `pending_review`, or with `ask_pending`, and for no other. `task` is the detail's `task` with its
