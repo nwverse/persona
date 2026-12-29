@@ -177,19 +177,6 @@ extension ChatView {
     }
 
 
-    @inline(never) func applyChatModeConfirmAlert(_ base: AnyView) -> AnyView {
-        base
-            // Here, not on the header: a pick from the composer's model menu asks too, and the folded header leaves the tree.
-            .alert(modeConfirm.map(modeConfirmTitle) ?? "", isPresented: Binding(get: { modeConfirm != nil }, set: { if !$0 { modeConfirm = nil } }),
-                   presenting: modeConfirm) { c in
-                Button(modeConfirmAction(c), role: .destructive) { applyMode(c.mode) }
-                Button("Cancel", role: .cancel) {}
-            } message: { c in
-                Text(modeConfirmMessage(c))
-            }
-            .stackSegment()
-    }
-
     @inline(never) func applyChatMessageSheets(_ base: AnyView) -> AnyView {
         base
         .sheet(item: $menu.sharing) { m in MessageShareSheet(message: m) }
@@ -207,18 +194,6 @@ extension ChatView {
             }
         }
         #endif
-        .accessibleConfirmationDialog("This Reply", isPresented: Binding(get: { menu.more != nil }, set: { if !$0 { menu.more = nil } })) {
-            if let id = menu.more {
-                // A new conversation with what was said up to here (#2137). Opened once the dialog is gone: a navigation
-                // made while it is still going away is dropped, and the chat stayed on the original.
-                Button("Branch to New Chat") {
-                    Task {
-                        try? await Task.sleep(for: .milliseconds(400))
-                        menu.fork?(id)
-                    }
-                }
-            }
-        }
         .rewindDialogs(menu: menu)
         .sheet(item: $menu.rewindPoint) { start in RewindPointSheet(key: start.key, start: start.id, menu: menu) }
         .stackSegment()

@@ -269,10 +269,9 @@ struct HorizontalPrimitivesConsolidationTests {
         #expect(!moshiFaceBody.contains("PersonaDot("))
         #expect(topBarSource.contains("#if !os(iOS)\n    private var compactClassicBar:"))
 
-        let chatSource = try Self.read("Persona/Views/Chat/ChatChromeModifiers.swift")
+        let chatSource = try Self.read("Persona/Views/Chat/ChatView.swift")
         let agentFaceStart = try #require(chatSource.range(of: "private struct AgentCapsuleDrawerFace"))
-        let backdropStart = try #require(chatSource.range(of: "private struct ChromeBackdrop"))
-        let agentFaceBody = String(chatSource[agentFaceStart.lowerBound..<backdropStart.lowerBound])
+        let agentFaceBody = String(chatSource[agentFaceStart.lowerBound...])
         #expect(agentFaceBody.contains("ShellPersonaButton.capsule("))
         #expect(!agentFaceBody.contains("PersonaDot("))
 
