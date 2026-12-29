@@ -46,6 +46,7 @@ type agentWaitState struct {
 }
 
 const (
+	agentWaitFallbackPrefix       = "The watched condition ended, but the waiting Agent could not be resumed: "
 	defaultAgentWait              = unobservedExternalWait
 	agentWaitOutcomeHit           = "hit"
 	agentWaitOutcomeTimeout       = "timeout"
@@ -780,37 +781,32 @@ func (s *Service) notifyLinkedAgentWait(t Todo, r *TaskReview, outcome string, n
 }
 
 func (s *Service) agentWaitSupervisorFallback(ctx context.Context, id string, at time.Time, wakeErr error) {
-	_, changed, err := s.updateAgentWait(ctx, id, at, func(p *TaskReview) bool {
-		if p.AgentWait.Fallback {
+	g := superviseSignal{Todo: id}
+	_, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+		p := agentWaitReviewAt(Todo{Supervision: v}, at)
+		if p == nil || p.AgentWait.Fallback {
 			return false
 		}
-		p.AgentWait.Fallback = true
-		return true
-	})
-	if err != nil || !changed {
-		return
-	}
-	timeoutWake := false
-	_, _, _ = s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		latest := v.parking()
-		timeoutWake = latest != nil && latest.At.Equal(at) && latest.AgentWait != nil && latest.AgentWait.Outcome == agentWaitOutcomeTimeout
-		if timeoutWake {
-			v.State = reviewParked // keep parked_due and its bounded reminders for the supervisor
+		w := p.AgentWait
+		w.Fallback, w.LastError = true, clip(wakeErr.Error(), 500)
+		// A review registered during the send owns its own state and reminders.
+		if p != &v.Reviews[len(v.Reviews)-1] || (v.State != reviewParked && v.State != reviewPending) {
 			return true
 		}
-		if v.State != reviewParked && v.State != reviewPending {
-			return false
+		g.Detail = agentWaitFallbackPrefix + w.LastError
+		if w.Outcome == agentWaitOutcomeTimeout && v.State == reviewParked {
+			if p.DueAt.IsZero() { // queued reminders recheck the ledger before delivery
+				g.Kind, g.Key = sigParkedDue, parkDueKey(p)
+			}
+		} else {
+			v.State, v.PendingSince = reviewPending, nil
+			g.Kind, g.Key = sigReview, "wait-until-fallback@"+at.UTC().Format(time.RFC3339Nano)
 		}
-		v.State = reviewPending
-		v.PendingSince = nil
 		return true
 	})
-	signalKind := sigReview
-	if timeoutWake {
-		signalKind = sigParkedDue
+	if err == nil && changed && g.Kind != "" {
+		s.signal(g)
 	}
-	s.signal(superviseSignal{Todo: id, Kind: signalKind, Key: "wait-until-fallback@" + at.UTC().Format(time.RFC3339Nano),
-		Detail: "The watched condition ended, but the waiting Agent could not be resumed: " + clip(wakeErr.Error(), 500)})
 }
 
 func agentWaitConditionMet(t Todo, r *TaskReview) bool {
