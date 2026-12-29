@@ -216,7 +216,7 @@ struct SharedChromeConsolidationTests {
         #expect(shellSource.contains("struct NewConversationHome<"))
         #expect(shellSource.contains("StartErrorNote(text: error)"))
 
-        let assistantSource = try String(contentsOf: Self.appleRoot.appending(path: "Persona/Views/Assistant/AssistantView.swift"), encoding: .utf8)
+        let assistantSource = try String(contentsOf: Self.appleRoot.appending(path: "Persona/Views/Assistant/AssistantHomeViews.swift"), encoding: .utf8)
         let homeStart = try #require(assistantSource.range(of: "struct AssistantHome: View"))
         let welcomeStart = try #require(assistantSource.range(of: "struct AssistantWelcome: View"))
         let homeBody = String(assistantSource[homeStart.lowerBound..<welcomeStart.lowerBound])
@@ -245,10 +245,12 @@ struct SharedChromeConsolidationTests {
         #expect(!directionSource.contains("DuoSplitMasterHeader("))
 
         let chatsSource = try String(contentsOf: Self.appleRoot.appending(path: "Persona/Views/Chats/ChatsView.swift"), encoding: .utf8)
+        let agentsListSource = try String(contentsOf: Self.appleRoot.appending(path: "Persona/Views/Chats/AgentsListView.swift"), encoding: .utf8)
         let splitPlaceholderCount = chatsSource.components(separatedBy: "SplitPlaceholder(").count - 1
         #expect(splitPlaceholderCount == 1, "ChatsView should define SplitPlaceholder once via agentsSplitPlaceholder, found \(splitPlaceholderCount)")
-        #expect(chatsSource.contains("SearchCapsuleField("))
+        #expect(agentsListSource.contains("SearchCapsuleField("))
         #expect(!chatsSource.contains(".textFieldStyle(.roundedBorder)"))
+        #expect(!agentsListSource.contains(".textFieldStyle(.roundedBorder)"))
     }
 
     @MainActor @Test func knowledgeAndInboxConsolidateLoadableContentDuoSplitRowAndActionSheets() throws {

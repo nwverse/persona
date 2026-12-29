@@ -81,7 +81,7 @@ func DecideGoalRecovery(in GoalRecoveryInput) string {
 	if in.screen.View != screen.CodexComposer || in.screen.Draft == "" {
 		return GoalActionNone
 	}
-	if !codexstart.BoxShows(in.screen.Draft, in.typedText) {
+	if !codexstart.FirstPromptShown(in.screen.Draft, in.typedText) {
 		return GoalActionNone
 	}
 	if !in.submitRecovered {
