@@ -3,6 +3,7 @@ package ledger
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -42,7 +43,7 @@ func supInvSnap(r *LedgerRule) supInvSnapshot {
 
 func supInvAssertSnap(t *testing.T, r *LedgerRule, want supInvSnapshot, context string) {
 	t.Helper()
-	if got := supInvSnap(r); got != want {
+	if got := supInvSnap(r); !reflect.DeepEqual(got, want) {
 		t.Fatalf("%s changed supervisor decision: got %+v want %+v", context, got, want)
 	}
 }

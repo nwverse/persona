@@ -1177,7 +1177,7 @@ func EvaluateCounters(r *LedgerRule, activeDays []string, asOfDay string) (demot
 			Kind:   PropRuleReconcile,
 			RuleID: r.ID,
 			Title:  title,
-			Detail: fmt.Sprintf("近 %d 活跃日内出现 %d 条反例（占比 %.0f%%），硬规则不会自动退场；过期默认维持生效。",
+			Detail: fmt.Sprintf("近 %d 活跃日内出现 %d 条反例（占比 %.0f%%），硬规则和主管决定的规矩不会自动降级；过期默认维持生效。",
 				CounterDemoteWindowDays, recentCounters, float64(recentCounters)*100/float64(total)),
 			Day: asOfDay,
 		}
@@ -1780,7 +1780,7 @@ func sameExecutorAllowlist(a, b []string) bool {
 	return true
 }
 
-func resolveMergeDrops(s *State, keep *LedgerRule, dropIDs []string, supervisor, namedHard bool) []*LedgerRule {
+func resolveMergeDrops(s *State, keep *LedgerRule, dropIDs []string, automatic, namedHard bool) []*LedgerRule {
 	seen := map[string]bool{}
 	var out []*LedgerRule
 	for _, did := range dropIDs {
@@ -1790,7 +1790,7 @@ func resolveMergeDrops(s *State, keep *LedgerRule, dropIDs []string, supervisor,
 			continue
 		}
 		if d == nil || d.ID == keep.ID || d.Status == StatusRetired || d.UserEdited ||
-			(!supervisor && isSupervisorOwned(d)) || seen[d.ID] {
+			(automatic && isSupervisorOwned(d)) || seen[d.ID] {
 			continue
 		}
 		seen[d.ID] = true
@@ -1819,12 +1819,13 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 		opt = opts[0]
 	}
 	supervisor := opt.Actor == ConfirmedBySupervisor
+	automatic := opt.Actor == ""
 	keepOldText, keepOldUser := keep.Text, supervisorPriorUser(keep)
 	keepOldStatus := keep.Status
-	if !supervisor && isSupervisorOwned(keep) {
+	if automatic && isSupervisorOwned(keep) {
 		return nil
 	}
-	drops := resolveMergeDrops(s, keep, dropIDs, supervisor, opt.NamedHard)
+	drops := resolveMergeDrops(s, keep, dropIDs, automatic, opt.NamedHard)
 	for _, d := range drops {
 		if !sameExecutorAllowlist(keep.Executors, d.Executors) {
 			return fmt.Errorf("merge: rules %s and %s have different who limits; set them to the same value with who first", keep.ID, d.ID)
@@ -1907,6 +1908,9 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 	if mergedCount == 0 {
 		return nil
 	}
+	if opt.Actor == "user" {
+		keep.SupervisorDecidedAt = ""
+	}
 	if len(inheritedSuperseded) > 0 || len(keep.AllSupersededRuleIDs()) > 0 {
 		combined := make([]string, 0, len(keep.AllSupersededRuleIDs())+len(inheritedSuperseded))
 		for _, tid := range keep.AllSupersededRuleIDs() {
@@ -1933,8 +1937,9 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 	keep.CounterCount = max(keep.CounterCount, len(keep.CounterIDs))
 	keep.RecentViol14d = CountRecentViolations(keep, asOfDay, RecentViolationDays)
 	if !keep.UserEdited && (keep.Status != StatusHard || supervisor) {
-		if t := strings.TrimSpace(mergedText); t != "" {
+		if t := strings.TrimSpace(mergedText); t != "" && t != keep.Text {
 			keep.Text = t
+			keep.CompactText = t
 		}
 		if ct := strings.TrimSpace(compactText); ct != "" {
 			keep.CompactText = ct
