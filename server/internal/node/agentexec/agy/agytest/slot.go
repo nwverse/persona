@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
@@ -43,23 +42,32 @@ func (d detached) Prepare(t *testing.T, mode string) func() {
 	case "missing", "rollbackLostReceipt":
 		check(t, os.Remove(d.Record))
 	case "oldFormat", "corrupt", "rollbackExpired", "rollbackWrongChild":
-		var rec resident.CompanionRecord
+		var rec map[string]json.RawMessage
 		b, err := os.ReadFile(d.Record)
 		check(t, err)
 		check(t, json.Unmarshal(b, &rec))
 		switch mode {
-		case "oldFormat":
-			rec.Slot.Version++
-		case "rollbackExpired":
-			rec.Slot.At = time.Now().Add(-time.Minute)
+		case "oldFormat", "rollbackExpired":
+			var slot map[string]json.RawMessage
+			check(t, json.Unmarshal(rec["slot"], &slot))
+			if mode == "oldFormat" {
+				var version int
+				check(t, json.Unmarshal(slot["Version"], &version))
+				slot["Version"], err = json.Marshal(version + 1)
+			} else {
+				slot["At"], err = json.Marshal(time.Now().Add(-time.Minute))
+			}
+			check(t, err)
+			rec["slot"], err = json.Marshal(slot)
+			check(t, err)
 		case "rollbackWrongChild":
-			rec.ChildPID = 0
+			delete(rec, "child_pid")
 		case "corrupt":
-			rec.State = json.RawMessage(`{"schema":"unknown"}`)
+			rec["state"] = json.RawMessage(`{"schema":"unknown"}`)
 		}
 		b, err = json.Marshal(rec)
 		check(t, err)
-		check(t, resident.WritePrivateFile(d.Record, b))
+		check(t, os.WriteFile(d.Record, b, 0600))
 	}
 	return nil
 }
@@ -94,7 +102,7 @@ func (d detached) breakIdentity(t *testing.T, mode string) func() {
 			m.ChildPID = 0
 			b, err := json.Marshal(m)
 			check(t, err)
-			check(t, resident.WritePrivateFile(path, b))
+			check(t, os.WriteFile(path, b, 0600))
 		}
 	}
 	return func() {
