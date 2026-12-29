@@ -8,7 +8,7 @@ import { getCachedTaskDetail, type TaskSummary } from "../../features/tasks";
 import { t } from "../../i18n";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { ONE_PANE, useMedia } from "../../lib/viewport";
-import { projectTasksBoardToolbar } from "../../views/tasks/tasks-board-toolbar-placements";
+import { projectTasksBoardToolbar, TASKS_PANORAMA } from "../../views/tasks/tasks-board-toolbar-placements";
 import { parseTodoBoardSectionKey, type TodoBoardProjection } from "../../lib/todo-board-wire";
 import { Button, cx, IconButton, PageLoading } from "../../ui/atoms";
 import { Empty } from "../../ui/Empty";
@@ -193,7 +193,7 @@ export function TaskWorkspaceCanvas({
   const placements = usePublicUIPlacements();
   const compact = useMedia(ONE_PANE);
   const canShowPanorama = projectTasksBoardToolbar(placements, compact ? "compact" : "regular")
-    .visible.some(id => String(id) === "module/task-workspace/panorama");
+    .visible.includes(TASKS_PANORAMA);
   const overviewMode = (preference === "panorama" && !canShowPanorama) || (preference === "board" && isDirectionScoped)
     ? "summary" : preference;
   const [kanbanNestingMode, setKanbanNestingMode] = useState<DirectionKanbanNestingMode>(readKanbanNestingModePref);

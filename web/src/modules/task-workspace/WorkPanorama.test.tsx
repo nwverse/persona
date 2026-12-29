@@ -6,6 +6,9 @@ import { taskID, taskManagerID, type TaskSummary } from "../../features/tasks";
 import { t } from "../../i18n";
 import { todoID } from "../../lib/ids-wire";
 import { fetchTodoJourney, type TodoJourney } from "../../lib/task-story-journey";
+import * as placements from "../../lib/ui-placements-client";
+import { uIPlacementID, uIPlacementRegionID, uIPlacementScope, uIPlacementManagerID, uIPlacementRevision } from "../../lib/ui-placements-wire";
+import { TaskWorkspaceCanvas } from "./TaskWorkspaceCanvas";
 import { todoReadsChanged } from "../../lib/todo-read-changes";
 import WorkPanorama from "./WorkPanorama";
 import type { WorkspaceSidebarTask } from "./workspace-tree";
@@ -104,4 +107,43 @@ it("keeps sparse records honest and never presents an unrelated story", async ()
   await act(async () => rows()[1].click());
   expect(host.textContent).toContain(t("task-workspace.story_unavailable"));
   expect(host.textContent).not.toContain("Route confirmed");
+});
+
+it("requires a visible toolbar placement even for a remembered panorama", async () => {
+  const view = vi.spyOn(placements, "usePublicUIPlacements").mockReturnValue(undefined);
+  const key = "persona.task-workspace.overview-mode";
+  const noop = () => {};
+  const canvas = () => act(async () => root.render(<TaskWorkspaceCanvas
+    manager="team" owner="owner" canWrite={false} loading={false} board={null} directionHistory={null} onShowDirectionHistory={noop}
+    activeTab="overview" onSelectTab={noop} directionFilter="" onSelectDirection={noop} scopedTaskIds={null}
+    scopedConflicts={[]} conflictsLoading={false} conflictsError={null} pendingDecisionCount={0} mergeTrainCount={0}
+    refreshTick={0} openTaskById={props.tasks} taskById={props.summaries} hydratedTitles={{}} directionByTask={new Map()}
+    directionOptions={[]} workspaceTaskOptions={[]} resolveTitle={id => id} onSelectTask={noop} onRefresh={noop}
+    onRefreshConflicts={noop} onDecisionCountChange={noop} onMergeTrainCountChange={noop} />));
+  const switcher = () => host.querySelector('[data-testid="tw-overview-mode-panorama"]');
+  try {
+    localStorage.setItem(key, "panorama");
+    await canvas();
+    expect(switcher()).toBeNull();
+    expect(load).not.toHaveBeenCalled();
+    view.mockReturnValue({
+      layout: { owner: { kind: "hub_public", hub_scope: "test", manager_id: uIPlacementManagerID("team") },
+        revision: uIPlacementRevision("r"), baseline: [], overrides: [] },
+      recommendation: { digest: "test", baseline: [] },
+      resolved: ["web:regular", "web:compact"].map(scope => ({
+        scope: uIPlacementScope(scope), region_id: uIPlacementRegionID("core/tasks.board-toolbar"), count_rule: "none",
+        entries: [{ id: uIPlacementID("module/task-workspace/panorama"), visibility: "pinned", source: "override" }],
+      })),
+    });
+    await canvas();
+    expect(switcher()?.getAttribute("aria-checked")).toBe("true");
+    expect(rows()).toHaveLength(2);
+    view.mockReturnValue(undefined);
+    await canvas();
+    expect(switcher()).toBeNull();
+    expect(rows()).toHaveLength(0);
+  } finally {
+    view.mockRestore();
+    localStorage.removeItem(key);
+  }
 });
