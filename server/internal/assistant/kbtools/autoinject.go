@@ -16,6 +16,7 @@ import (
 // entry content or internal source ids. Logs stay free of user content.
 const (
 	// Query and scene preflight.
+	injectSystemMessage     = "system_message"
 	injectQueryFiltered     = "query_filtered"
 	injectCallerDenied      = "caller_denied"
 	injectRecentUnavailable = "recent_subject_unavailable"
@@ -203,6 +204,16 @@ func NoteEmpty(ctx context.Context, reason string, entries []memoryapp.Entry) []
 		noteInjectReason(ctx, reason)
 	}
 	return entries
+}
+
+// AutoInjectQuery keeps machine-generated turns out of both entity and main
+// fact retrieval. Older nodes omit the kind and keep their existing behavior.
+func AutoInjectQuery(query, kind string, logf func(string, ...any)) string {
+	if query != "" && (kind == proto.SourceSupervision || kind == proto.SourceNotice) {
+		emitAutoInject(logf, injectSystemMessage, 0)
+		return ""
+	}
+	return query
 }
 
 // AutoInjectExhausted reports and logs a turn whose earlier context sections
