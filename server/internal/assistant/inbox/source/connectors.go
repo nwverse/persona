@@ -79,7 +79,12 @@ func (b *Pass) ApplyConnector(id, name string, things []connector.InboxThing, no
 		}
 		return it.Connector.Thread, true
 	}, nil)
-	for _, t := range things {
+	// A reply can precede its request within one collection. Revisit unmatched
+	// dated replies once after the remaining moves, without changing the input.
+	initial := len(things)
+	things = slices.Clip(things)
+	for i := 0; i < len(things); i++ {
+		t := things[i]
 		// Explicit migration can re-present an already persisted move under a new thread. Keep its original member.
 		migratedDuplicate := false
 		if t.ReleaseEntity.Key() != "" {
@@ -150,6 +155,15 @@ func (b *Pass) ApplyConnector(id, name string, things []connector.InboxThing, no
 		}
 		filtered := command && t.Done == connector.DoneRead && open == nil
 		if t.Done != "" && !filtered {
+			if t.Done == connector.DoneReplied {
+				if open == nil && !scoped && i+1 < initial && !t.At.IsZero() && t.Last != "" {
+					things = append(things, t)
+					continue
+				}
+				if open != nil && !replyApplies(open, t) {
+					continue
+				}
+			}
 			if open != nil {
 				// The user's reply is evidence for the settle pass, not a filing (inbox_owner_response.go).
 				if deferred, moved := b.deferOwnerReply(open, t, now); deferred {
@@ -177,7 +191,10 @@ func (b *Pass) ApplyConnector(id, name string, things []connector.InboxThing, no
 		if open != nil {
 			// A thing older than the item's newest move is an earlier move read again (a connector restarted, or
 			// several notifications of one thread): not a new move, and it never winds the item back.
-			if !open.HoldsLast(t.Last) && (t.At.IsZero() || !t.At.Before(open.UpdatedAt)) {
+			if !open.HoldsLast(t.Last) {
+				if !moveApplies(open, t) {
+					continue
+				}
 				prev := SeenOf(open)
 				b.RoundWrite(open)
 				open.Count += inboxview.MoveCount(t)
@@ -242,7 +259,7 @@ func (b *Pass) ApplyConnector(id, name string, things []connector.InboxThing, no
 			continue
 		}
 		// Nothing open: only a move not yet seen, unread, recent, starts an item.
-		if t.Read || now.Sub(t.At) > Window || done != nil && (done.HoldsLast(t.Last) || !t.At.After(done.UpdatedAt)) {
+		if t.Read || (!t.At.IsZero() && now.Sub(t.At) > Window) || done != nil && (done.HoldsLast(t.Last) || !t.At.After(done.UpdatedAt)) {
 			continue
 		}
 		itemID := ItemID(id, t.Thread, t.Last)
@@ -285,6 +302,31 @@ func (b *Pass) ApplyConnector(id, name string, things []connector.InboxThing, no
 		changed = b.EndEntitiesOf(changed, nil, now, true, rc)
 	}
 	return b.CorrelateReleases(changed, now)
+}
+
+// A positionless, undated thread status and an exact receipt describe the
+// current move. Independent replies need evidence that they came later.
+func replyApplies(open *record.InboxItem, t connector.InboxThing) bool {
+	at := t.At
+	if r := t.OwnerResponse; r != nil && !r.At.IsZero() {
+		at = r.At
+	}
+	if at.IsZero() {
+		return t.Last == ""
+	}
+	if open.UpdatedAt.IsZero() {
+		return false
+	}
+	return at.After(open.UpdatedAt) || at.Equal(open.UpdatedAt) && t.Last != "" && open.HoldsLast(t.Last)
+}
+
+// Compare distinct moves only. When their order is unknown, keep a request
+// over a lower tier and leave equal-priority activity to normal collection.
+func moveApplies(open *record.InboxItem, t connector.InboxThing) bool {
+	if !t.At.IsZero() && !open.UpdatedAt.IsZero() && !t.At.Equal(open.UpdatedAt) {
+		return t.At.After(open.UpdatedAt)
+	}
+	return open.Tier != record.TierAction || t.Tier == connector.TierAction
 }
 
 func (b *Pass) applyConnectorTerminalEntityLocked(rc EntityStates, id string, open, done *record.InboxItem, t connector.InboxThing, now time.Time, changed []*record.InboxItem) []*record.InboxItem {
