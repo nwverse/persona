@@ -196,7 +196,7 @@ nonisolated enum WatchDayCommandOrder {
     static let freshness: TimeInterval = 600
     /// Watch side: the stamp of the last command acted on. Kept in defaults, since user info waits for the app's next
     /// launch; written once per command acted on.
-    static let lastKey = "recording.dayCommandAt"
+    static let lastKey = PrefKey.watchDayCommandAt.name
 
     /// Phone side: the stamps handed out, so a message that failed can tell whether a newer command went out since.
     nonisolated final class Stamps: Sendable {
@@ -217,8 +217,8 @@ nonisolated enum WatchDayCommandOrder {
     /// Watch side: whether to act on a command stamped `sentAt`; one acted on becomes the newest.
     static func accept(sentAt: Double, now: Date = .now, defaults: UserDefaults = .standard) -> Bool {
         guard sentAt.isFinite, now.timeIntervalSince1970 - sentAt <= freshness,
-              sentAt > defaults.double(forKey: lastKey) else { return false }
-        defaults.set(sentAt, forKey: lastKey)
+              sentAt > defaults.pref(.watchDayCommandAt) else { return false }
+        defaults.setPref(sentAt, for: .watchDayCommandAt)
         return true
     }
 }
@@ -841,7 +841,8 @@ final class WatchSync: NSObject, WCSessionDelegate {
         #if os(watchOS)
         let failed = error != nil
         if let header = RecordingDayHeader(userInfo: fileTransfer.file.metadata) {
-            Task { @MainActor in WatchDayTransfer.shared.finished(header, failed: failed) }
+            let attempt = fileTransfer.file.metadata?[RecordingDayContract.fileAttemptKey] as? Double ?? 0
+            Task { @MainActor in WatchDayTransfer.shared.finished(header, failed: failed, attempt: attempt) }
             return
         }
         guard let transfer = RecordingTransfer(dictionary: fileTransfer.file.metadata) else { return }

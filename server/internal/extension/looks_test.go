@@ -2,12 +2,15 @@ package extension
 
 import (
 	"bytes"
+	"encoding/json"
 	"image"
 	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 func examplePackage() string {
@@ -144,6 +147,82 @@ func TestCheckLookFiles(t *testing.T) {
 	}
 }
 
+func TestCustomLooksManifestAndFiles(t *testing.T) {
+	dir := filepath.Join("..", "..", "..", "extensions", "custom-looks")
+	raw, err := os.ReadFile(filepath.Join(dir, ManifestFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	looks := m.Looks()
+	if len(looks) != 7 {
+		t.Fatalf("custom-looks has %d looks, want 7", len(looks))
+	}
+	var sawNW bool
+	for _, l := range looks {
+		files, err := ReadLookPackageFiles(l, dir)
+		if err != nil {
+			t.Fatalf("look %s: %v", l.ID, err)
+		}
+		if l.ID == "nwverse" {
+			sawNW = true
+			for _, want := range []string{"persona.json", "tiers/cosmic/persona.json", "tiers/cosmic/avatar/256.png", "pet/pet.json", "pet/idle.png"} {
+				if _, ok := files[want]; !ok {
+					t.Fatalf("nwverse missing %s", want)
+				}
+			}
+		}
+	}
+	if !sawNW {
+		t.Fatal("custom-looks missing nwverse")
+	}
+}
+
+func TestCheckLookOptionalExtrasRejectTraversalAndSymlinks(t *testing.T) {
+	newLook := func(t *testing.T) (string, LookItem) {
+		t.Helper()
+		dir := t.TempDir()
+		writePNG(t, filepath.Join(dir, "looks", "frog", "a.png"), 64, 64)
+		return dir, LookItem{ID: "frog", Name: "Frog", AppIconFallback: "persona", Avatar: LookAvatar{Sizes: map[string]string{"64": "looks/frog/a.png"}}}
+	}
+	t.Run("tier traversal", func(t *testing.T) {
+		dir, l := newLook(t)
+		_ = os.WriteFile(filepath.Join(dir, "looks", "frog", "persona.json"), []byte(`{
+			"format":1,"id":"frog","name":"Frog",
+			"avatar":{"sizes":{"64":"tiers/a/64.png"}},
+			"dot":{"size":64,"states":{"idle":{"file":"tiers/a/i.png"}}},
+			"tiers":{"source":{"kind":"nwverse-board","url":"https://board.example/b.json"},"default":"a","levels":[{"key":"a","manifest":"../escape.json"}]}
+		}`), 0o644)
+		if err := CheckLookFiles(l, dir); err == nil {
+			t.Fatal("accepted tier manifest path traversal")
+		}
+	})
+	t.Run("pet symlink escape", func(t *testing.T) {
+		dir, l := newLook(t)
+		outside := filepath.Join(t.TempDir(), "idle.png")
+		writePNG(t, outside, 288, 288)
+		petDir := filepath.Join(dir, "looks", "frog", "pet")
+		_ = os.MkdirAll(petDir, 0o755)
+		_ = os.WriteFile(filepath.Join(petDir, "pet.json"), []byte(`{"format":1,"size":288,"clips":{"idle":{"file":"pet/idle.png"}},"faces":{}}`), 0o644)
+		_ = os.Symlink(outside, filepath.Join(petDir, "idle.png"))
+		if err := CheckLookFiles(l, dir); err == nil {
+			t.Fatal("accepted pet symlink escaping package")
+		}
+	})
+	t.Run("pet nested path", func(t *testing.T) {
+		dir, l := newLook(t)
+		petDir := filepath.Join(dir, "looks", "frog", "pet")
+		writePNG(t, filepath.Join(petDir, "sub", "idle.png"), 288, 288)
+		_ = os.WriteFile(filepath.Join(petDir, "pet.json"), []byte(`{"format":1,"size":288,"clips":{"idle":{"file":"pet/sub/idle.png"}},"faces":{}}`), 0o644)
+		if err := CheckLookFiles(l, dir); err == nil {
+			t.Fatal("accepted nested pet/ path")
+		}
+	})
+}
+
 func TestCleanSVG(t *testing.T) {
 	dirty := `<?xml version="1.0"?>
 <!DOCTYPE svg>
@@ -191,5 +270,115 @@ func TestCleanSVG(t *testing.T) {
 		if _, err := CleanSVG([]byte(svg)); err == nil {
 			t.Errorf("%s: cleaned", name)
 		}
+	}
+}
+
+func TestLookPackageDigestDeterministic(t *testing.T) {
+	a := LookPackageDigest(map[string][]byte{
+		"looks/aurora/avatar.svg":     []byte("<svg/>"),
+		"looks/aurora/avatar-128.png": []byte("png-bytes"),
+	})
+	b := LookPackageDigest(map[string][]byte{
+		"looks/aurora/avatar-128.png": []byte("png-bytes"),
+		"looks/aurora/avatar.svg":     []byte("<svg/>"),
+	})
+	if a == "" || a != b {
+		t.Fatalf("digest mismatch: %q vs %q", a, b)
+	}
+	c := LookPackageDigest(map[string][]byte{
+		"looks/aurora/avatar.svg":     []byte("<svg/>"),
+		"looks/aurora/avatar-128.png": []byte("png-bytes-2"),
+	})
+	if c == a {
+		t.Fatalf("changed content produced identical digest %q", c)
+	}
+	d := LookPackageDigest(map[string][]byte{
+		"looks/aurora/avatar.svg":     []byte("<svg/>"),
+		"looks/aurora/avatar-256.png": []byte("png-bytes"),
+	})
+	if d == a {
+		t.Fatalf("changed filename produced identical digest %q", d)
+	}
+}
+
+func TestLookRefCacheDetectsOnDiskChanges(t *testing.T) {
+	dir := t.TempDir()
+	writePNG(t, filepath.Join(dir, "looks", "a", "64.png"), 64, 64)
+	svgPath := filepath.Join(dir, "looks", "a", "a.svg")
+	if err := os.WriteFile(svgPath, []byte(`<svg viewBox="0 0 10 10"></svg>`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l := LookItem{
+		ID:              "a",
+		Name:            "A",
+		AppIconFallback: DefaultLook,
+		Avatar:          LookAvatar{Sizes: map[string]string{"64": "looks/a/64.png"}, SVG: "looks/a/a.svg"},
+	}
+	var cache LookRefCache
+	d1, tiered1, err := cache.ReadRef("k", dir, l)
+	if err != nil || d1 == "" || tiered1 {
+		t.Fatalf("first ReadRef: d=%q tiered=%v err=%v", d1, tiered1, err)
+	}
+	if err := os.WriteFile(svgPath, []byte(`<svg viewBox="0 0 10 10"><circle r="1"/></svg>`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d2, _, err := cache.ReadRef("k", dir, l)
+	if err != nil || d2 == "" || d2 == d1 {
+		t.Fatalf("edited SVG did not change cached digest: d1=%q d2=%q err=%v", d1, d2, err)
+	}
+}
+
+func TestBuildLookRefsAndReadLookBundle(t *testing.T) {
+	exDir := t.TempDir()
+	if err := os.CopyFS(exDir, os.DirFS(filepath.Join("..", "..", "..", "schema", "extension", "examples", "example-looks"))); err != nil {
+		t.Fatal(err)
+	}
+	customDir := filepath.Join("..", "..", "..", "extensions", "custom-looks")
+	load := func(dir string) *Extension {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, ManifestFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &Extension{Dir: dir, Record: Record{ID: m.ID, Version: m.Version}, Full: m, Manifest: m}
+	}
+	exExt, customExt := load(exDir), load(customDir)
+	var cache LookRefCache
+	refs := append(cache.BuildLookRefs(exExt, nil), cache.BuildLookRefs(customExt, nil)...)
+	if len(refs) != 9 {
+		t.Fatalf("BuildLookRefs = %d, want 9", len(refs))
+	}
+	raw, err := json.Marshal(refs)
+	if err != nil || len(raw) >= 64<<10 {
+		t.Fatalf("LookRefs payload = %d bytes (err=%v), want < 64 KiB", len(raw), err)
+	}
+	byID := map[string]extwire.LookRef{}
+	for _, r := range refs {
+		var item struct{ ID string }
+		_ = json.Unmarshal(r.Item, &item)
+		byID[item.ID] = r
+	}
+	if !byID["nwverse"].Tiered || byID["aurora"].Tiered {
+		t.Fatalf("unexpected Tiered flags: nwverse=%v aurora=%v", byID["nwverse"].Tiered, byID["aurora"].Tiered)
+	}
+	svgPath := filepath.Join(exDir, "looks", "aurora", "avatar.svg")
+	origSVG, err := os.ReadFile(svgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(svgPath, []byte(strings.Replace(string(origSVG), "<title>", `<script>void 0</script><title>`, 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bAurora, ok := ReadLookBundle(exExt, "aurora", nil)
+	if !ok || bAurora.Digest != byID["aurora"].Digest || strings.Contains(string(bAurora.Files["looks/aurora/avatar.svg"]), "script") {
+		t.Fatalf("aurora bundle: ok=%v digest=%q want=%q", ok, bAurora.Digest, byID["aurora"].Digest)
+	}
+	bNW, ok := ReadLookBundle(customExt, "nwverse", nil)
+	if !ok || bNW.Digest != byID["nwverse"].Digest || len(bNW.Files["tiers/cosmic/persona.json"]) == 0 || len(bNW.Files["pet/idle.png"]) == 0 {
+		t.Fatalf("nwverse bundle: ok=%v digest=%q want=%q", ok, bNW.Digest, byID["nwverse"].Digest)
 	}
 }

@@ -104,6 +104,9 @@ func (s *IMAP) GetConn(ctx context.Context, a *MailAccount) (*imapclient.Client,
 }
 
 func (s *IMAP) getConnGrant(ctx context.Context, a *MailAccount) (*imapclient.Client, *Grant, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	g, err := s.host.Grant(a)
 	if err != nil {
 		return nil, g, err
@@ -148,6 +151,9 @@ func (s *IMAP) getConnGrant(ctx context.Context, a *MailAccount) (*imapclient.Cl
 		if err := g.Check(); err != nil {
 			return nil, g, err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, g, err
 	}
 	type result struct {
 		c   *imapclient.Client
@@ -316,26 +322,39 @@ func (s *IMAP) withConnTimeoutRetry(ctx context.Context, a *MailAccount, op stri
 				return nil
 			}
 			step = ""
-			// A try past its time or given up on closed the connection itself: that is no news about the server.
-			// Intentional size-limit aborts (not requesting a fallback reconnect), size-probe protocol anomalies,
-			// and deterministic UIDVALIDITY conflicts also must not retry or mask the error as UnreachableError.
-			var fallback *reconnectForFallback
-			isFallback := errors.As(err, &fallback)
-			if errors.Is(err, ErrUIDValidityChanged) || errors.Is(err, ErrUnexpectedFetchResponse) {
+			var responseTooLarge *ResponseTooLargeError
+			if errors.As(err, &responseTooLarge) || isResponseBudgetError(err) {
 				if ConnEnded(c, err) {
 					why = s.Discard(a.ID.String(), c)
 				}
-			} else if !errors.Is(err, ErrTimedOut) && (!errors.Is(err, ErrMessageTooLarge) || isFallback) && ctx.Err() == nil && ConnEnded(c, err) {
-				why = s.Discard(a.ID.String(), c)
-				retryable = true
-				lost = !errors.Is(err, ErrMessageTooLarge)
-				if isFallback && maxTries < maxFallbackTries {
-					maxTries++
+				err = &ResponseTooLargeError{}
+			} else {
+				// A try past its time or given up on closed the connection itself: that is no news about the server.
+				// Intentional size-limit aborts (not requesting a fallback reconnect), size-probe protocol anomalies,
+				// and deterministic UIDVALIDITY conflicts also must not retry or mask the error as UnreachableError.
+				var fallback *reconnectForFallback
+				isFallback := errors.As(err, &fallback)
+				if errors.Is(err, ErrUIDValidityChanged) || errors.Is(err, ErrUnexpectedFetchResponse) || errors.Is(err, ErrMissingFetchUID) {
+					if ConnEnded(c, err) {
+						why = s.Discard(a.ID.String(), c)
+					}
+				} else if !errors.Is(err, ErrTimedOut) && (!errors.Is(err, ErrMessageTooLarge) || isFallback) && ctx.Err() == nil && ConnEnded(c, err) {
+					why = s.Discard(a.ID.String(), c)
+					retryable = true
+					lost = !errors.Is(err, ErrMessageTooLarge)
+					if isFallback && maxTries < maxFallbackTries {
+						maxTries++
+					}
 				}
 			}
 		} else {
-			retryable = IsConnError(err)
-			lost = retryable && NetworkError(err)
+			var responseTooLarge *ResponseTooLargeError
+			if errors.As(err, &responseTooLarge) || isResponseBudgetError(err) {
+				err = &ResponseTooLargeError{}
+			} else {
+				retryable = IsConnError(err)
+				lost = retryable && NetworkError(err)
+			}
 		}
 		retry := retryable && try < maxTries && opCtx.Err() == nil && (canRetry == nil || canRetry())
 		// A refused login is logged when it starts or its answer changes, not again on every round.
@@ -444,12 +463,19 @@ func IsConnError(err error) bool {
 	if err == nil {
 		return false
 	}
+	var responseTooLarge *ResponseTooLargeError
+	if errors.As(err, &responseTooLarge) || isResponseBudgetError(err) {
+		return false
+	}
 	var ie *imap.Error
 	if errors.As(err, &ie) {
 		// A tagged NO/BAD is a protocol answer, not a broken connection.
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrRetired) {
+		return false
+	}
+	if LoginRefused(err) || IsUserError(err) {
 		return false
 	}
 	return true

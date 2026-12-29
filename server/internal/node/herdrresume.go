@@ -9,6 +9,7 @@ import (
 
 	classicherdr "github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	herdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
@@ -147,7 +148,9 @@ func (n *Node) backfillResume(agents []host.Agent) {
 	if !ok || h.Client() == nil {
 		return
 	}
-	herdr.Backfill(resumeBuildDeps{n: n}, agents, h, cursor.EIsCursorSessionID)
+	herdr.Backfill(resumeBuildDeps{n: n}, agents, h, cursor.EIsCursorSessionID, func(id, launcher, recordedCwd, paneCwd string) (string, string) {
+		return claude.DriftResumeInfo(n.claudeTranscript(id, true), n.home, launcher, recordedCwd, paneCwd, n.isAssistantSession(id), n.transcriptMeta, n.claudePinsOtherProfile, claudeProjectName, sameScopePath)
+	})
 }
 
 // backfillMode wraps the core mode decider with the sessionState shape; the
@@ -221,7 +224,7 @@ func (d resumeBuildDeps) VisitorAllowedTools() string {
 func (d resumeBuildDeps) VisitorClaudeSettings(id, cwd, configDir, settings string, personaHooks bool) (string, error) {
 	return d.n.visitorSettingsFile(id, cwd, configDir, settings, personaHooks)
 }
-func (d resumeBuildDeps) ReadonlyHooksPlugin() string { return d.n.readonlyHooksPlugin() }
+func (d resumeBuildDeps) ReadonlyHooksPlugin(hooksDir string) string { return d.n.readonlyHooksPlugin(hooksDir) }
 func (d resumeBuildDeps) MCPSuffix(spec herdr.Launch, q func(string) string) string {
 	return d.n.agentMCPCommandSuffix(spec, q)
 }

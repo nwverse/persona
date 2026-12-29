@@ -140,6 +140,9 @@ func (s *Service) isOutageCausedInterrupted(ctx context.Context, t Todo, g super
 		return models.OutageCausedText(g.Detail)
 	}
 	agents := s.taskAgents(ctx, t)
+	if g.Session != "" {
+		return sessionOutageCaused(supervisequeue.SessionForNotice(agents, g.Machine, g.Session, s.canonical, true))
+	}
 	for _, c := range currentTaskAgents(agents, supersededAgents(t, agents)) {
 		if sessionOutageCaused(c) {
 			return true

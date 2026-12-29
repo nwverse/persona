@@ -76,6 +76,7 @@ func (s *Service) loadModules(mods []modapi.Module, off []string) {
 				ext.SyncModules(s.moduleRuntime.Current().Switch())
 			}
 			if toolsChanged {
+				s.phoneKept.Invalidate()
 				s.mcpChanges.Notify()
 			}
 			if !slices.Equal(before.Kernel().Modules(), s.moduleRuntime.Current().Kernel().Modules()) {
@@ -140,12 +141,12 @@ func (s *Service) moduleFeatures() []string {
 }
 
 func (s *Service) moduleTools(ctx context.Context) []proto.Tool {
-	out := toolscope.ModuleTools(ctx, s.moduleKernel(ctx), false)
+	out := toolscope.ModuleTools(ctx, s.moduleKernel(ctx))
 	return append(out, s.origins.publishing.Tools(ctx)...)
 }
 
 func (s *Service) runModuleTool(ctx context.Context, machine, self, name string, args json.RawMessage) (string, error, bool) {
-	return toolscope.RunModuleTool(ctx, s.moduleKernel(ctx), s.origins.publishing, false, machine, self, name, args, s.reactions().Tool)
+	return toolscope.RunModuleTool(ctx, s.moduleKernel(ctx), s.origins.publishing, machine, self, name, args, s.reactions().Tool)
 }
 
 type moduleValue = settings.ModuleValue

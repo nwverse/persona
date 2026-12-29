@@ -67,12 +67,7 @@ nonisolated enum Theme {
         static let handleHitWidth: CGFloat = 28
         static let handleHitHeight: CGFloat = 64
         static let handleCornerRadius: CGFloat = 2
-        /// Resizable sidebar width bounds and collapse threshold on unfolded iPhone Duo (phone idiom) and iPad.
-        static let phoneWidthMin: CGFloat = 220
-        static let phoneWidthMax: CGFloat = 340
         static let phoneCollapseThreshold: CGFloat = 180
-        static let padWidthMin: CGFloat = 280
-        static let padWidthMax: CGFloat = 460
         static let padCollapseThreshold: CGFloat = 210
     }
 
@@ -647,9 +642,7 @@ nonisolated enum Theme {
         static let workflowShare: CGFloat = 0.38
         /// The smallest thing a finger should hit.
         static let tapTarget: CGFloat = 44
-        /// The widest a To-dos row's "OK: ‹option›" is drawn (#10465; DESIGN_SYSTEM 2.5): past it, at the text size in use,
-        /// it says "OK" alone, since line 2 already names the recommendation and a button's words are never cut. Not
-        /// scaled: the label's length and the text size decide (`TodoRowAnswers.okTitle`).
+        /// Maximum height for compact answer/draft preview containers (DESIGN_SYSTEM 2.5).
         static let todoAnswerMax: CGFloat = 260
         /// A search field's band under a navigation bar, as the system's drawer draws it (`AgentsHeader`).
         static let searchBand: CGFloat = 54
@@ -708,10 +701,7 @@ nonisolated enum Theme {
         static let headerTitle: CGFloat = 480
         /// The list column of a split on iPad: wide enough for the agents' cards and the inbox rows.
         static let sidebarMin: CGFloat = 340
-        /// The open iPhone Duo's default list column width: compact enough to maximize reading width in landscape
-        /// (leaving ~687 pt for the chat beside it) while keeping Chinese titles and footer controls unclipped;
-        /// user-resizable via the divider drag handle (`Theme.Split.phoneWidthMin...phoneWidthMax`).
-        static let sidebarPhone: CGFloat = 264
+        static let sidebarPhone: CGFloat = 320
         /// Minimum detail-pane width on unfolded iPhone Duo to keep side-by-side split (so 669 pt portrait stays in
         /// overlay/collapsed-rail posture while 951 pt landscape stays side-by-side with the 264 pt sidebar).
         static let splitPageMinPhone: CGFloat = 440

@@ -134,6 +134,22 @@ the owner configured there. The setting is per assistant, independent of the mod
 retries (including waiting or older saved plans). It does not restart or change running Agents. Ordinary explicit plan
 starts and helpers preserving their caller's permissions are unchanged.
 
+The setting never loosens an Agent that takes over after a message to a stopped task, or a timed-out one that resumes in
+its own session (#46122). Either works on instructions alone only if the launch record says that the Agent before it did,
+the setting is still `prompt` (`FollowReadonlyMode`) and nobody approved the task on a card (below); one that takes over
+then gets the first-message constraint too. A session resumed with protection is recorded as protected, so switching back
+to `prompt` later does not loosen the next Agent. Without a launch record a new Agent is enforced when the stopped one
+reported `plan`, as every protected session does, and a resumed session keeps what its node remembers.
+
+An owner's card is a limit (#46122). It names one permission, `plan` for read-only work, and an Agent on instructions alone
+may run in a wider one. Once the owner started a task from its card, handed it over or granted its launch, every Agent that
+goes on with it is therefore enforced under either setting: one that takes over, a session that resumes and a read-only
+pipeline stage (`permconfirm.FollowupReadonlyMode`). The task's own first Agent still follows the setting and starts in the `plan`
+its card named. A plan that cannot be read counts as approved.
+
+A task dispatched again with `continues` is a start of its own and follows the setting of the moment, and so does a child
+from `task_spawn`. Read-only pipeline stages follow it as each one starts ([collaboration roles](collaboration-roles.md)).
+
 `persona_settings` list/get/set exposes the effective value. `GET /api/v1/assistant` returns `readonly_mode` as `sandbox`
 or `prompt`, including the default when unset; `PUT /api/v1/assistant` accepts the same values. Writes require a full-role
 caller and an explicit matching manager header or query parameter, as for `default_permission_mode`; other values and
@@ -163,9 +179,17 @@ promise that the runtime writes no session metadata or plan files, and it does n
 change by the user.
 
 Health-space plans and mixed plans still wait for Start. Clients show the Read-only requested label on a waiting plan and
-collapse a started plan to "Started N tasks". The saved task's `permission` is the actual launch mode:
+collapse a started plan to "Started N tasks". The saved task's `permission` is the launch mode the task asks for:
 `bypassPermissions` for Claude and an Auto Accept provider, and, by default, `plan` for Codex read-only tasks
 (`default` in `prompt` mode).
+
+What runs can differ: in `sandbox` mode a node starts a read-only Claude Code task in `default` mode behind its
+read-only hook. Antigravity runs in `default` in its own sandbox. Any other runtime that guards itself, such as Pi's RPC
+companion, runs in `plan` when its launcher lists that mode and in `default` otherwise. The `task_plan` receipt
+therefore names both facts for a read-only task (#46122): `readonly_mode`, which is `sandbox` when writes are blocked
+and `prompt` when only the instruction asks not to write, and the `permission_mode` the Agent runs in. A task that also
+names `capability: "full"` or `permission: "bypassPermissions"` is still read-only; the receipt says so and points to
+`readonly: false` (`server/internal/assistant/dispatchcap/readonly_receipt.go`).
 
 ## Data model
 
@@ -340,6 +364,35 @@ Core reads report saved execution gates even when `todos_v2` is disabled.
 | `GET /api/v1/tasks/{id}/timeline` | Retained lifecycle facts in chronological order. An event can carry a `cause_ref` when its source is recorded. |
 | `GET /api/v1/tasks/{id}/rounds` | The task's conversation grouped into rounds, paged exactly like `GET /api/v1/todos/{id}/timeline`: `?before=<round id>&limit=<n>` (20 by default, at most 100) returns `{rounds,more}` oldest-first; an unknown cursor is `409 round_not_found` and an unknown task is `404 task_not_found`. Managers that serve it name `tasks_rounds_v1` (#34745). This is the round history the Web reads; `/timeline` stays the lifecycle event stream. |
 | `GET /api/v1/tasks/{id}/images/{image}` | Private image bytes for full and answer devices. |
+
+**Planning fields (#34278).** Extensions with `todos.read` can request
+`GET /api/v1/tasks?include=owner_rows,planning&limit=200`. The two options are independent. `owner_rows` adds standalone
+concerns and questions and sets `X-Persona-Tasks-Owner-Rows: 1`. `planning` adds a `planning` object to every returned
+summary, including closed history, without changing which rows qualify. Ordinary lists omit that object.
+Unknown include values return `400 invalid_task_include`. Keep the same includes on every cursor read.
+
+| Fields inside `planning` | Meaning |
+| --- | --- |
+| `notes`, `agents` | Required text and array. Empty values are `""` and `[]`. |
+| `after` | Required array of prerequisites that PATCH replaces, in stable order. It includes satisfied prerequisites so they can block again if reopened. Cancelled dependencies and separate explicit waits are excluded. An empty list is `[]`. |
+| `prerequisite_blockers` | Required array of prerequisites that still block work, including unmet acceptance requirements. An empty list is `[]`. |
+| `require_accepted_after`, `dependencies_complete` | Required booleans, including explicit `false`. A reader with incomplete dependencies must refrain from starting dependent work or replacing the prerequisite list. |
+| `start_error`, `stage`, `stage_kind`, `pr_url`, `due_date` | Present when recorded. Only a previously stored date without a time supplies `due_date`. |
+| `thread`, `lineage` | A bound thread contains only `channel` and `chat_id`. Each continuation step carries `todo_id` and the applicable `continues` and `superseded_by` links. |
+
+Each agent contains `machine_id`, `session_id`, `title`, `cwd`, `linked_at` and, when present, `released_at`, `dismissed_at`
+and `start_error`. The same history and session permissions as the to-do list apply. Unresolved visibility returns
+`503`. The manager checks references against the reader's entire visible set before filtering or paging. A hidden
+prerequisite leaves `after` even if already satisfied. A hidden blocker stays as `""`. Either case or a failed dependency
+read makes `dependencies_complete` false. A prerequisite on another page remains visible. Keep using the summary's
+`part_of`, `done_by`, `done_reason` and `state_revision`.
+
+Planning pages stop at the requested limit (maximum 200) or 3 MiB of encoded rows, whichever comes first. A single
+oversized row fails the read with `413 too_large`. The hub applies the same budget after merging and stops at the
+earliest last row of any manager with more results. Continue from the last returned row using `next_cursor`.
+A summary and its planning data come from one projection. Extension reads rebuild it on each page. Before replacing
+dependencies, reread the task and send its revision as `expected_version`. A separate personal checklist read has
+its own consistency boundary.
 
 **Waiting tasks' cards (#39368).** A summary says too little to draw a "Needs you" or "To verify" card. A full device
 that asks with `cards=waiting` gets, beside `tasks`, `cards: [{id, manager, version, task}]`: one for each task of the
@@ -590,6 +643,7 @@ write envelopes.
 | GET | `/api/v1/todos/{id}/decisions` | Decision list → `{"decisions": [...]}`, chronological; effective only by default, `?all=1` includes superseded decisions (with `superseded_by`); `[]` when none; missing 404, and so is a to-do an extension's token is not shown (#10941, `docs/extensions/extensions.md` "Never shown to extensions") |
 | POST | `/api/v1/todos/{id}/decisions` | Record manually `{"question", "choice", "reason"?, "supersedes_id"?}` → `{"decision": Decision}`; empty question/choice 400, `supersedes_id` not an earlier decision in this to-do 400; read-only role 403 |
 | POST | `/api/v1/todos/{id}/decisions` (extension, `todos.write`) | An extension's outcome `{"question", "choice", "reason"?, "ref"?}` (e.g. a scheduler's acceptance evidence) → `{"decision": Decision, "inserted"}`; `source` is always `outcome` (`manual` or another source 400), `source_machine` is `extension:<id>`; `ref` (at most 200 characters, no `#`) becomes `source_message` `ext:<id>:<ref>`, so a replay with the same ref and question writes nothing and answers `inserted: false`; `supersedes_id` 400. A full device may also pass `"source": "outcome"`; `ref` is the extension's only |
+| POST | `/api/v1/todos/{id}/decisions` (`"owner_cancel_intent": true`) | Mint a server-authenticated cancellation decision on a received investigation follow-up when no cancellation card exists: `{"owner_cancel_intent": true, "expected_version"?, "idempotency_key"?, "supersedes_id"?, "question"?, "choice"?, "reason"?}` -> `{"decision": Decision, "inserted": bool}`. Requires one of the owner's signed-in full devices (403 otherwise); missing to-do returns 404 before body decode; `expected_version` enforces optimistic CAS (400 if negative, 409 `version_conflict` on mismatch) without advancing `state_revision` while strictly advancing `updated_at`. Omitted `question`/`choice` store language-neutral audit tokens (`owner_cancel_intent` / `cancel_follow_up`). The server snapshots the follow-up's current source findings and `binding_version`s in `source_message`; exact retries reuse the active decision (`inserted: false`), while replacing an active intent requires passing its id in `supersedes_id` so a late retry cannot overwrite another device's newer intent. Non-follow-ups, completed tasks (including legacy reviewed/auto-done rows with leftover `start_error`), stale `idempotency_key`s, and scope mismatches fail closed with 409. |
 | POST | `/api/v1/todos/{id}/decisions` (`"source": "reported"`) | Report a concern's outcome by hand `{"choice", "source": "reported"}` (`choice`: what the owner was told; the question is the concern's title) → `{"todo": Todo, "closed"}`: writes the `reported` decision and closes the concern in one write; already closed: the report is kept and `closed` is false; not a concern or empty `choice` 400; an extension 400; missing 404; read-only role 403 ("Concerns") |
 | PATCH | `/api/v1/todos/{id}/decisions/{did}` | Mark supersession after the fact `{"supersedes_id"}` (empty string undoes) → `{"decision": Decision}`; same rules; missing 404; read-only role 403 |
 | POST | `/api/v1/sessions` | Create session, optional `todo_id`: after successful creation, automatically link within the same request; missing to-do 404, completed 409, read-only role 403 |
@@ -959,7 +1013,7 @@ The completion judge no longer completes anything. Its `done` verdict records th
 - **Not recovered**: a turn of a task nobody supervises (it keeps the working → stopped edge), and a turn of a closed task (a turn found in a transcript does not reopen it). A turn that ended before the ledger was first kept, before its Agent was linked or before the to-do was reopened is recorded as seen and nothing is made of it. A turn whose transcript never gets an end record (an older runtime, a runtime that died before writing it) has no key: it is handled from the edge alone, as before.
 - **A turn handled before it had a name**: the node can say an Agent stopped before the runtime has written the turn's end record (Claude Code writes it after its Stop hook; Codex in a pane is listed from the screen, not from the rollout), and the read at the end can fail. Such a turn is kept with the item that opens it (its prompt) and whether its receipt went out. Found later with its end record, it is that turn (the same opening item; where none was read, it began before the row was taken): it gets its name, and no second receipt, judgment or message.
 - **Size and writers**: the setting holds one row per open task that had a turn; rows of closed tasks are taken off on each tick. A row is small (under 1 KiB usually, about 11 KiB at most: the judge's reason is 40 characters, a task has at most 6 criteria of 200 characters with 300 characters of evidence each, an error is cut at 300), and nothing caps the number of open tasks. The document is read once by a manager process and rewritten whole on a change, as the to-do stages are: a manager is one process at a time (a planned stop or switch waits for it to exit; its own service holds a lock). Where two overlap for a moment (a hub that was killed leaves its child running until it sees its input closed), an update of one can be lost to the other. The receipt is still written once (its id); the turn can be judged a second time, and its message is then held back by the 30-minute deduplication when the Agent's last words are the same.
-- **What the supervisor dealt with, by Agent** (#48903, `server/internal/assistant/supervisequeue/turn_directive.go`): a message the supervisor sends one Agent deals with what that Agent said before its computer took the message: its waiting report and stop are retired, in memory, in the supervisor's queue and in the stored outbox, and a late copy of them is not told. The ledger keeps that moment per Agent (`agent_directives`, by computer and session) beside the task-wide one (`directives`), which a verdict of `task_review` sets and which is all an older ledger has: it is read as before, so an upgrade neither tells an old batch again nor loses a new one, and an older manager ignores the new field. A task with one Agent keeps using the task-wide moment. Nothing another Agent of the task said is retired or held back by it. The moment is when the computer answered the send, not when the bookkeeping of that answer was done, so a report the Agent's next turn makes meanwhile is told. Trade-offs, each on the side of telling once more: a signal that names no session (a task's stop) belongs to the Agent whose turn the ledger keeps, and when the ledger cannot place it in a task with several Agents, no Agent's message retires it and it is no sibling of any Agent's handled signal; a start still takes back a stop nobody could place, as every start did, but leaves one known to be another Agent's; what a queued message told besides the retired signal is gathered again and told in full, since nobody got that message.
+- **What the supervisor dealt with, by Agent** (#48903, `server/internal/assistant/supervisequeue/turn_directive.go`): a message the supervisor sends one Agent deals with what that Agent said before its computer took the message: its waiting report and stop are retired, in memory, in the supervisor's queue and in the stored outbox, and a late copy of them is not told. The ledger keeps that moment per Agent (`agent_directives`, by computer and session) beside the task-wide one (`directives`), which a verdict of `task_review` sets and which is all an older ledger has: it is read as before, so an upgrade neither tells an old batch again nor loses a new one, and an older manager ignores the new field. A task with one Agent keeps using the task-wide moment. Nothing another Agent of the task said is retired or held back by it. The moment is when the computer answered the send, not when the bookkeeping of that answer was done, so a report the Agent's next turn makes meanwhile is told. Trade-offs, each on the side of telling once more: a signal that names no session (a task's stop) belongs to the Agent whose turn the ledger keeps, and when the ledger cannot place it in a task with several Agents, no Agent's message retires it and it is no sibling of any Agent's handled signal; a start still takes back a stop nobody could place, as every start did, but leaves one known to be another Agent's; what a queued message told besides the retired signal is gathered again and told in full, since nobody got that message. That holds for what it told of any task, whatever kind of signal it is (#49047). The same goes for the rule that a report and a stop of one turn are told once: what was last told of a turn is kept per Agent in the deduplication history (`supervisequeue.TurnSiblingKey`), a marker without an Agent (kept before, or of a task with one Agent) is read as before, and a stop nobody can place is no Agent's sibling. The moment of a message is the computer's answer on every path the words take: a send, the send that follows a resume when the context is compacted first, and the start that resumes a stopped Agent with the words as its first prompt. Where no answer was heard and the message was found delivered another way, it is the moment the send was noted, before it went.
 - **Locks**: the ledger's mutex is held across its database reads and writes, so it is never taken while the task lock (`s.tasks.mu`, used all over the manager: starting tasks, routing messages, cards, stages) is held, nor the other way round. The one thing both sides need, the mark that a turn's end is being handled right now, is in memory under a small lock of its own that is held across nothing. A ledger write that does not come back (a full pool, a Postgres restart) therefore keeps the ledger's own callers waiting, up to that write's deadline, and nothing else (`turnsState` in `server/internal/assistant/task_turns.go`; `task_turns_lock_test.go`).
 - **A dropped link at the wrong moment**: the stretch's receipt is reserved before the task's Agents are asked a second time whether they stopped. When that second look fails (the node does not answer, or one works again), the reservation is given back and the turn end is looked at once more 30 seconds later, so a link that dropped for a moment no longer leaves the stretch without a receipt and a judgment.
 
@@ -1702,6 +1756,15 @@ entries do not authorize abandonment. Each source finding retains its original f
 owner decision snapshot in `owner_abandoned_follow_ups`; `todo_get` exposes these source records even when the receiver
 has no investigation report of its own. This is abandonment, never completion evidence or a met criterion. Source
 records are saved before cancellation: a later close failure leaves an auditable record and an open, retryable task.
+When a received investigation follow-up has no cancellation card, one of the owner's signed-in full devices can mint a
+scope-bound cancellation decision via `POST /api/v1/{todos,tasks}/{id}/decisions` with `"owner_cancel_intent": true`
+(and optional `expected_version`, `idempotency_key`, and `supersedes_id` when intentionally replacing an active intent)
+and pass the returned decision ID as `owner_cancel_decision_id` to `POST /cancel`, `PATCH {done: true}`, `DELETE`, or
+`task_review(verdict="cancelled")`. Both direct HTTP execution and `task_review` verify that the follow-up's bound
+source findings and `binding_version`s still match the snapshotted scope, and a newer `owner_cancel_intent` invalidates
+an earlier unconsumed cancellation card consistently across both paths. Once recorded on a cancelled follow-up, an
+ordinary non-superseding manual decision does not revoke the recorded abandonment credential; only reopening, explicit
+supersession, or a source finding change invalidates it.
 Ordinary tasks keep their existing workflow.
 
 ### Verified owner chat cancellation
@@ -2141,10 +2204,10 @@ mistakes came back, what background the owner had to add, which steps wasted tim
 go better. The answers become lessons that new tasks of the same project get by themselves, so nobody has to remember
 them.
 
-- **Switch**: "Learn from finished tasks" (Settings › Persona; `task_lessons` in `GET/PUT /api/v1/assistant`;
-  `persona_settings` key `assistant.task_lessons`, approved on the phone), **off by default**. Off, nothing here runs: no
-  model call, no lesson written, and every first prompt is byte for byte what it was. Lessons learned before stay on
-  their projects' pages, where they can still be edited or deleted.
+- **Switch**: "Learn from finished tasks" (Settings › Memory; `task_lessons` in `GET/PUT /api/v1/assistant`;
+  `persona_settings` key `assistant.task_lessons`, approved on the phone), **on by default**. Turning it off stops future
+  retrospectives and prompt injection: no model call, no lesson written, and every first prompt omits learned lessons.
+  Lessons learned before stay on their projects' pages, where they can still be edited or deleted.
 - **When**: a supervised task (one with a supervision ledger) is accepted (`task_review` `accepted`, in `reviewDoneTodo`
   beside the outcome and the learned estimate). It runs in the background, so the acceptance answer never waits for it.
   A rework round triggers nothing by itself: its review is read when the task is accepted. Cancelled tasks, failed

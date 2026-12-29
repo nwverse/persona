@@ -1353,6 +1353,10 @@ private fun ChatPage(inputs: ChatPageInputs) {
         onRevealWithheld = actions.onRevealWithheldTimeline,
         onJumpToRow = onQuestionReadJump,
         onExpandFold = actions.onExpand,
+        projectedSnapshot = pageProjection.projectedSnapshot,
+        projectedCurrent = flags.projectedFrom.value === viewSnapshot.items,
+        viewingHistory = rewindEdit.branchView.viewingHistory,
+        engineWindows = windows,
     )
     ChatPageBodyHost(ctx)
 }
@@ -2008,7 +2012,13 @@ private fun ChatPageBottomBar(
             }
             val stoppedSession = ctx.pageCloseout.switchSession ?: session
             val stoppedOnline = (ctx.connection == null || ctx.connection == ConnectionState.Online) && !ctx.pageSession.managerOffline
-            val canConfigureStopped = !ctx.readOnly && stoppedSession.stoppedClaudeModes
+            val permissionModeShown = currentConversationShell().composer.shown(ComposerFixedSlot.PermissionMode)
+            val (canModel, canEffort) = AgentModelPanel.switches(stoppedSession)
+            // A stopped Claude session always has a control when this is true: the permission/effort entry or the
+            // model/effort pill. After the permission entry is hidden, omit the whole "next start" block only when
+            // the model/effort pill cannot be shown either (#45619).
+            val canConfigureStopped = !ctx.readOnly && stoppedSession.stoppedClaudeModes &&
+                ((permissionModeShown && stoppedSession.canConfigureStoppedClaudeModes) || canModel || canEffort)
             ChatStoppedNote(
                 ctx.pageFolds.agentTerminal,
                 ctx.pageFolds.resumeInTerminal?.takeIf { terminalResume(session, machine) == TerminalResume.Available },
@@ -2021,7 +2031,6 @@ private fun ChatPageBottomBar(
                             onOverlay = actions.onModeOverlay,
                         )
                     }
-                    val (canModel, canEffort) = AgentModelPanel.switches(stoppedSession)
                     if (canModel || canEffort) {
                         AgentModelPill(
                             stoppedSession,
@@ -2221,10 +2230,11 @@ private fun ChatPageActiveFooter(
         val taskKeys = ctx.pageRequests.taskKeys
         val mainConversation by host.tasks.mainConversation.collectAsStateWithLifecycle()
         val isMainConversation = mainConversation != null && mainConversation == ctx.key.sessionId
-        val trayRequests = remember(allRequests, taps, ctx.key, taskKeys, host.sessions, owner, managerChoice.defaultId, isMainConversation) {
+        val passedUpFrom = ctx.pageRequests.passedUpFrom
+        val trayRequests = remember(allRequests, taps, ctx.key, taskKeys, host.sessions, owner, managerChoice.defaultId, isMainConversation, passedUpFrom) {
             persona.core.domain.tasks.trayRequests(
                 ctx.key, taps.shown(allRequests), host.sessions, taskKeys, owner, managerChoice.defaultId,
-                includeSessionlessOwnerCards = isMainConversation,
+                includeSessionlessOwnerCards = isMainConversation, passedUpFrom = passedUpFrom,
             )
         }
         val inboxDrafts = pageTrays.inboxDrafts.value
@@ -2233,6 +2243,7 @@ private fun ChatPageActiveFooter(
         }
         AssistantTrays(
             host, assistantTrays, trayRequests, trayInboxDrafts,
+            passedUpFrom = passedUpFrom,
             maximumHeight = footerMeasure.trayMax,
             busy = pageTrays.trayApproving.value || pageTrays.traySending.value || taps.busy,
             enabled = ctx.canSend,

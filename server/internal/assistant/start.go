@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
@@ -714,7 +715,7 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 		s.models().KeepStartRoutePick(ctx, &sess, p.Runtime, p.Channel, p.Model, p.Effort)
 	}
 	if role, ok := s.supervisionPolicyOf().AcceptedStartRole(ctx.Value(supervisionStartup{}), params); ok && sess.SessionID != "" {
-		if err := s.recordAcceptedSupervisionRole(context.WithoutCancel(ctx), machine, sess.SessionID, role); err != nil {
+		if err := s.directions().RecordAcceptedRole(context.WithoutCancel(ctx), machine, sess.SessionID, role); err != nil {
 			s.logf("record accepted assistant supervision role: %v", err)
 		}
 	}
@@ -916,6 +917,14 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	// Its space, for when no computer lists it (conversation_space.go).
 	s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: sess.MachineID, SessionID: sess.SessionID, Space: p.Space}})
 	s.setConversationOriginDevice(sess.SessionID, string(p.OriginDeviceID))
+	// A partial snapshot can skip the machine diff even after the start is visible.
+	if mid := sess.MachineID; mid != "" && sess.SessionID != "" && s.fleetOn() {
+		s.fleet.followUp(func() {
+			if s.runCtx().Err() == nil && s.fleetOn() {
+				s.sessionsChanged(mid)
+			}
+		})
+	}
 	return sess, nil
 }
 
@@ -1579,7 +1588,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 		if main {
 			left = s.mainConversation().FirstMessage(ctx, p.SessionID, agent, text)
 		} else {
-			left = s.directions.handoffs.ConsumeForAgent(ctx, directionHandoffHost{s}, p.SessionID, agent, text)
+			left = s.directions().Handoffs().ConsumeForAgent(ctx, directionHandoffHost{s}, p.SessionID, agent, text)
 		}
 		own = own && left == text
 		text = left
@@ -1815,7 +1824,7 @@ func (s *Service) Rename(ctx context.Context, p RenameParams) (json.RawMessage, 
 	}
 	switch {
 	case directionTitle:
-		if err := s.setDirectionName(ctx, p.SessionID, title, directionByUser); err != nil {
+		if err := s.setDirectionName(ctx, p.SessionID, title, directionowner.ByUser); err != nil {
 			return nil, err
 		}
 	case strings.TrimSpace(title) == "":

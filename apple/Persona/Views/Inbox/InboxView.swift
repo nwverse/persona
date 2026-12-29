@@ -48,7 +48,7 @@ struct InboxView: View {
         SplitNavigation(path: $path, destinations: InboxDestinations(accounts: accountState.accounts)) {
             InboxPage(path: $path, accountState: accountState)
         } empty: {
-            SplitPlaceholder(symbol: Theme.Icon.inbox, title: String(localized: "Pick an Item"), message: String(localized: "Tap an item in the list on the left to see its details here."))
+            InboxSplitPlaceholder.view
         }
         .environment(\.feishuOpen) { path.append($0) }
         .feishuHandlesLinks { path.append($0) }
@@ -119,13 +119,22 @@ private struct InboxViewSwitch: View {
     }
 }
 
-/// Split-pane selection and task-linking modal holder for `InboxPage` on Duo/wide screens (kept as a single reference
-/// pointer to stay within `InboxPage`'s stack budget).
+/// Shared empty detail placeholder for both `InboxView` (`SplitNavigation`) and `InboxPage` (`DuoMasterDetail`).
+private enum InboxSplitPlaceholder {
+    @MainActor static var view: some View {
+        SplitPlaceholder(
+            symbol: Theme.Icon.inbox,
+            title: String(localized: "Pick an Item"),
+            message: String(localized: "Tap an item in the list on the left to see its details here.")
+        )
+    }
+}
+
+/// Split-pane selection and stale-cleanup confirmation holder for `InboxPage` on Duo/wide screens (kept as a single
+/// reference pointer to stay within `InboxPage`'s stack budget).
 @Observable @MainActor
 private final class DuoInboxSplitState {
     var selected: InboxItem?
-    var linkingItems: [InboxItem]?
-    var creatingTaskItems: [InboxItem]?
     var confirmingStaleCleanup = false
     init() {}
 }
@@ -161,16 +170,19 @@ private struct InboxSplitRowLink<Content: View>: View {
 
     var body: some View {
         if inSplit {
-            let active = split.selected?.key == item.key
-            Button {
-                Haptics.tap()
-                split.selected = item
-            } label: {
-                content()
+            DuoSplitRowLink(
+                isSelected: split.selected?.key == item.key,
+                highlight: .roundedBackground
+            ) {
+                Button {
+                    Haptics.tap()
+                    split.selected = item
+                } label: {
+                    content()
+                }
+            } compact: {
+                EmptyView()
             }
-            .buttonStyle(.plain)
-            .background(active ? Theme.accentTint : Color.clear,
-                        in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         } else {
             content()
                 .background { NavigationLink(value: item) { EmptyView() }.opacity(0) }
@@ -191,9 +203,9 @@ struct InboxPage: View {
     @ObservedObject var accountState: InboxAccountState
     var embedded = false
     @State private var duoSplit = DuoInboxSplitState()
-    @StoredValue("inbox.source") private var storedSource = ""
-    @StoredValue("inbox.kind") private var storedKind = ""     // "" all, agent, dm, mention, group, mail
-    @StoredValue("inbox.folder") private var storedFolder = "" // "" all folders, "/" unfiled, or a folder path
+    @StoredValue(.inboxSource) private var storedSource
+    @StoredValue(.inboxKind) private var storedKind         // "" all, agent, dm, mention, group, mail
+    @StoredValue(.inboxFolder) private var storedFolder     // "" all folders, "/" unfiled, or a folder path
     @State private var query = ""
     @State private var searchPresented = false
     @State private var itemMemo = InboxProjectionMemo()
@@ -216,10 +228,10 @@ struct InboxPage: View {
     /// The record a link named, for History to land on.
     @State private var historyFocus: String?
     /// Needs You, FYI and Collapsed by source or by time (#2059), kept on this device; Done is always by time.
-    @StoredValue("inbox.grouping") private var grouping = "" // "" by source, "time"
+    @StoredValue(.inboxGrouping) private var grouping // "" by source, "time"
     /// The groups opened or closed by hand, kept on this device: JSON of "|<section>|<group>" → open (the leading bar is
     /// where a manager's id was while the list had one group per manager).
-    @StoredValue("inbox.folds") private var groupFoldsJSON = ""
+    @StoredValue(.inboxFolds) private var groupFoldsJSON
     /// A title to scroll to (Done's, for the DEBUG `-showInboxDone`).
     @State private var scrollTarget: String?
     /// Done groups that loaded their first page by themselves on opening (#2969): once while the page is up.
@@ -234,11 +246,9 @@ struct InboxPage: View {
     @State private var showingMutes = false     // Muted
     @State private var showingRules = false     // Rules
     @State private var showingFolders = false   // Folders settings
-    @State private var movingFolder: InboxItem? // Move to folder… sheet
     @State private var showingSubscriptions = false  // source subscriptions (#2041)
     @State private var showingBackgroundActivity = false
-    @State private var ruling: InboxPolicyTarget? // a row's Rule for This Chat / Sender / Repository…
-    @State private var todoRequest: InboxTodoRequest? // rows waiting for their to-do's due time (#6480)
+    @State private var actionSheets = InboxActionSheetsState()
     @State private var confirming = false // Clear All over many items asks first
     @State private var groupClearing: InboxGroupClear? // a group title's Mark All Seen / Clear All: its choices, asked by the page
     @State private var listGeneration = 0 // the list's identity: a new one after each batch and each time it empties (`batch`)
@@ -357,7 +367,7 @@ struct InboxPage: View {
     private var hasActiveInboxModal: Bool {
         showingMutes || showingRules || showingFolders || showingSubscriptions || showingBackgroundActivity
             || composing != nil || editingDraft != nil || searchPresented || !query.isEmpty
-            || duoSplit.linkingItems != nil || duoSplit.creatingTaskItems != nil || duoSplit.confirmingStaleCleanup
+            || actionSheets.hasActiveSheet || duoSplit.confirmingStaleCleanup
             || picked != nil
     }
     #endif
@@ -417,9 +427,7 @@ struct InboxPage: View {
                 .onAppear { InboxBarLanding.shared.appeared(item) }
                 .onDisappear { InboxBarLanding.shared.disappeared(item) }
         } placeholder: {
-            SplitPlaceholder(symbol: Theme.Icon.inbox,
-                             title: String(localized: "Pick an Item"),
-                             message: String(localized: "Tap an item in the list on the left to see its details here."))
+            InboxSplitPlaceholder.view
         }
         .background {
             if !hasActiveInboxModal {
@@ -521,9 +529,15 @@ struct InboxPage: View {
                     list(waitingAgents)
                         .safeAreaInset(edge: .top, spacing: Theme.Space.flush) {
                             if searchPresented {
-                                TextField("Search Titles, Senders, and Content", text: $query)
-                                    .textFieldStyle(.roundedBorder)
-                                    .padding(.horizontal, Theme.Space.page)
+                                SearchCapsuleField(
+                                    prompt: String(localized: "Search Titles, Senders, and Content"),
+                                    text: $query,
+                                    surface: .chip(height: Theme.Size.wellL),
+                                    font: Theme.Font.secondary,
+                                    iconFont: Theme.Font.secondaryMedium
+                                )
+                                .padding(.horizontal, Theme.Space.page)
+                                .padding(.vertical, Theme.Space.xs)
                             }
                         }
                 } else if layout.choice(.search) == .hidden {
@@ -571,30 +585,16 @@ struct InboxPage: View {
                 .sheet(isPresented: $showingMutes) { InboxMutesView() }
                 .sheet(isPresented: $showingRules) { InboxRulesView() }
                 .sheet(isPresented: $showingFolders) { InboxFolderSettingsSheet() }
-                .sheet(item: $movingFolder) { InboxMoveFolderSheet(item: $0, knownFolders: itemProjection.knownFolders) }
                 .sheet(isPresented: $showingSubscriptions) { SubscriptionsSheet() }
                 .sheet(isPresented: $showingBackgroundActivity) {
                     if let key = model.assistantMain { BackgroundActivitySheet(key: key) }
                 }
-                .sheet(item: $ruling) { InboxPolicySheet(target: $0) }
-                .sheet(item: $todoRequest) { InboxDueSheet(request: $0) }
+                .inboxActionSheets(
+                    actionSheets,
+                    knownFolders: { itemProjection.knownFolders },
+                    onTaskSheetCompleted: { picked = nil }
+                )
                 #if os(iOS)
-                .sheet(isPresented: Binding(get: { duoSplit.linkingItems != nil }, set: { if !$0 { duoSplit.linkingItems = nil } })) {
-                    if let targetItems = duoSplit.linkingItems {
-                        InboxLinkTaskSheet(items: targetItems) {
-                            duoSplit.linkingItems = nil
-                            picked = nil
-                        }
-                    }
-                }
-                .sheet(isPresented: Binding(get: { duoSplit.creatingTaskItems != nil }, set: { if !$0 { duoSplit.creatingTaskItems = nil } })) {
-                    if let targetItems = duoSplit.creatingTaskItems {
-                        InboxCreateTaskSheet(items: targetItems) {
-                            duoSplit.creatingTaskItems = nil
-                            picked = nil
-                        }
-                    }
-                }
                 .accessibleConfirmationDialog(
                     String(localized: "Clean Up Stale Items?"),
                     isPresented: Binding(get: { duoSplit.confirmingStaleCleanup }, set: { duoSplit.confirmingStaleCleanup = $0 }),
@@ -663,8 +663,7 @@ struct InboxPage: View {
                     showingRules = false
                     showingFolders = false
                     showingBackgroundActivity = false
-                    movingFolder = nil
-                    ruling = nil
+                    actionSheets.resetForScopeChange()
                     editingDraft = nil
                     duoSplit.selected = nil
                     if !embedded, !path.isEmpty { path = NavigationPath() }
@@ -704,8 +703,8 @@ struct InboxPage: View {
                     #if DEBUG
                     if let choice = Self.debugChoice() { bar.pick(choice) }
                     // `-showInboxHistory YES` (`-inboxHistoryFocus <id>`): the History tab, at that record (screenshots).
-                    if UserDefaults.standard.bool(forKey: "showInboxHistory") {
-                        historyFocus = UserDefaults.standard.string(forKey: "inboxHistoryFocus")
+                    if UserDefaults.standard.pref(.debugShowInboxHistory) {
+                        historyFocus = UserDefaults.standard.pref(.debugInboxHistoryFocus)
                         history = true
                     }
                     #endif
@@ -726,63 +725,64 @@ struct InboxPage: View {
                        !connectorSources.contains(where: { $0.id == source }) { source = "" }
                     #if DEBUG
                     // `-showInboxMutes YES`: the Muted list (screenshots).
-                    if UserDefaults.standard.bool(forKey: "showInboxMutes") { showingMutes = true }
+                    if UserDefaults.standard.pref(.debugShowInboxMutes) { showingMutes = true }
                     // `-showInboxRules YES`: the Rules list. `-openInboxRule chat|sender|repo`: the rule sheet of the first open
                     // item with one, as its menu opens it; `edit`: Rules, then Edit on the newest rule (screenshots).
-                    if UserDefaults.standard.bool(forKey: "showInboxRules") || UserDefaults.standard.string(forKey: "openInboxRule") == "edit" {
+                    if UserDefaults.standard.pref(.debugShowInboxRules) || UserDefaults.standard.pref(.debugOpenInboxRule) == "edit" {
                         showingRules = true
-                    } else if let tag = UserDefaults.standard.string(forKey: "openInboxRule") {
+                    } else if let tag = UserDefaults.standard.pref(.debugOpenInboxRule) {
                         for _ in 0..<20 where store.open.isEmpty { try? await Task.sleep(for: .milliseconds(500)) }
                         for it in openItems {
-                            if let m = it.mutes?.first(where: { $0.tag == tag }) { ruling = InboxPolicyTarget(item: it, option: m); break }
+                            if let m = it.mutes?.first(where: { $0.tag == tag }) { actionSheets.ruling = InboxPolicyTarget(item: it, option: m); break }
                         }
                     }
                     // `-openInboxFirst YES`: open the first open item (detail screenshots).
-                    if UserDefaults.standard.bool(forKey: "openInboxFirst") {
+                    if UserDefaults.standard.pref(.debugOpenInboxFirst) {
                         for _ in 0..<20 where store.open.isEmpty { try? await Task.sleep(for: .milliseconds(500)) }
                         if let first = openItems.first { land(on: first); path = NavigationPath([first]) }
                     }
                     // `-openInboxItem <id>`: open that item (a kind's detail, e.g. a Moments one).
-                    if let id = UserDefaults.standard.string(forKey: "openInboxItem") {
+                    if let id = UserDefaults.standard.pref(.debugOpenInboxItem) {
                         for _ in 0..<20 where !store.items.contains(where: { $0.id == id }) { try? await Task.sleep(for: .milliseconds(500)) }
                         if let it = store.items.first(where: { $0.id == id }) { land(on: it); path = NavigationPath([it]) }
                     }
                     // `-showInboxPicked <n>`: Select with the first n items in sight picked (#2059 screenshots; 0: none);
                     // `-showInboxPickedDone YES` then marks them done (the toast with Undo).
-                    if UserDefaults.standard.object(forKey: "showInboxPicked") != nil {
+                    if let pickedCount = UserDefaults.standard.pref(.debugShowInboxPicked) {
                         for _ in 0..<20 where store.open.isEmpty { try? await Task.sleep(for: .milliseconds(500)) }
-                        picked = Set(pickable.prefix(UserDefaults.standard.integer(forKey: "showInboxPicked")).map(\.key))
-                        if UserDefaults.standard.bool(forKey: "showInboxPickedDone") {
+                        picked = Set(pickable.prefix(pickedCount).map(\.key))
+                        if UserDefaults.standard.pref(.debugShowInboxPickedDone) {
                             try? await Task.sleep(for: .milliseconds(800))
                             store.setDone(chosen(picked ?? []), true)
                             picked = nil
                             // where they went: Done, unless the bar's choice was given
-                            if UserDefaults.standard.string(forKey: "showInboxSection") == nil { bar.pick(.done) }
+                            if UserDefaults.standard.pref(.debugShowInboxSection) == nil { bar.pick(.done) }
                         }
                     }
                     // `-showInboxDue YES` / `-showInboxMerge YES` / `-showInboxTodo YES`: Select with the first two rows picked and the
                     // due sheet open / those two merged / those two added to to-dos for today (#6480 screenshots).
-                    let actionKeys = ["showInboxDue", "showInboxMerge", "showInboxTodo"].filter { UserDefaults.standard.bool(forKey: $0) }
+                    let actionKeys: [PrefKey<Bool>] = [.debugShowInboxDue, .debugShowInboxMerge, .debugShowInboxTodo]
+                        .filter { UserDefaults.standard.pref($0) }
                     if let action = actionKeys.first {
                         for _ in 0..<20 where store.open.isEmpty { try? await Task.sleep(for: .milliseconds(500)) }
                         picked = Set(pickable.prefix(2).map(\.key))
                         try? await Task.sleep(for: .milliseconds(800))
                         let two = chosen(picked ?? [])
-                        switch action {
-                        case "showInboxDue": todoRequest = InboxTodoRequest(items: two) { picked = nil }
-                        case "showInboxMerge": store.merge(two) { picked = nil }
+                        switch action.name {
+                        case PrefKey.debugShowInboxDue.name: actionSheets.todoRequest = InboxTodoRequest(items: two) { picked = nil }
+                        case PrefKey.debugShowInboxMerge.name: store.merge(two) { picked = nil }
                         default: store.addTodos(two, due: .today) { picked = nil }
                         }
                     }
                     // `-showInboxDone YES`: the first group's Done open and scrolled to, its groups' titles sticking (#2059 screenshots).
-                    if UserDefaults.standard.bool(forKey: "showInboxDone") {
+                    if UserDefaults.standard.pref(.debugShowInboxDone) {
                         for _ in 0..<20 where store.items.isEmpty || store.history.isEmpty && store.doneDays == nil { try? await Task.sleep(for: .milliseconds(500)) }
                         let share = share
                         if bar.chosen == .all && !folds.isOpen("done") { folds.toggle("done") }
                         let done = doneAll(itemProjection.sortedDoneItems)
                         // its newest group open (only Just Now and Today start open), then scrolled to its first row:
                         // Done's title and the group's stick above it
-                        if UserDefaults.standard.bool(forKey: "showInboxDoneFolded"),
+                        if UserDefaults.standard.pref(.debugShowInboxDoneFolded),
                            let last = InboxGroups.done(done, now: AppClock.now).filter({ groupOpen("done", $0.key) }).last?.items.last {
                             // `-showInboxDoneFolded YES`: the groups as they start (Just Now and Today open), the last
                             // open row at the top so the folded ones with their counts follow it (#2969 screenshots)
@@ -802,7 +802,7 @@ struct InboxPage: View {
                     }
                     // `-showInboxJump <group>` ("week", "month", "d:2026-11-06"…): Done open and jumped to that group, its first
                     // page loaded from the hub's history (#2969 screenshots: exact counts on groups not loaded before).
-                    if let key = UserDefaults.standard.string(forKey: "showInboxJump"), !key.isEmpty {
+                    if let key = UserDefaults.standard.pref(.debugShowInboxJump), !key.isEmpty {
                         for _ in 0..<20 where store.items.isEmpty || store.doneDays == nil { try? await Task.sleep(for: .milliseconds(500)) }
                         if bar.chosen == .all && !folds.isOpen("done") { folds.toggle("done") }
                         setGroupOpen("done", key, true)
@@ -814,19 +814,19 @@ struct InboxPage: View {
                             .max { ($0.doneAt ?? .distantPast) < ($1.doneAt ?? .distantPast) }?.key
                     }
                     // `-showInboxPickGroups YES`: Select with the mail group folded and picked whole and the Lark group picked.
-                    if UserDefaults.standard.bool(forKey: "showInboxPickGroups") {
+                    if UserDefaults.standard.pref(.debugShowInboxPickGroups) {
                         for _ in 0..<20 where store.open.isEmpty { try? await Task.sleep(for: .milliseconds(500)) }
                         let groups = groupsOf(share.byTier[.action] ?? [])
                         if let mail = groups.first(where: { $0.key.hasPrefix("mail:") }) { setGroupOpen("action", mail.key, false) }
                         picked = Set(groups.filter { $0.key == "lark" || $0.key.hasPrefix("mail:") }.flatMap(\.items).map(\.key))
-                        if UserDefaults.standard.bool(forKey: "showInboxPickedDone") {
+                        if UserDefaults.standard.pref(.debugShowInboxPickedDone) {
                             try? await Task.sleep(for: .milliseconds(800))
                             store.setDone(chosen(picked ?? []), true)
                             picked = nil
                         }
                     }
                     // `-openInboxAsk <id>`: open that waiting agent's row as a tap does (a sessionless card in its sheet, #4059).
-                    if let id = UserDefaults.standard.string(forKey: "openInboxAsk") {
+                    if let id = UserDefaults.standard.pref(.debugOpenInboxAsk) {
                         for _ in 0..<20 where !model.pendingInteractions.contains(where: { $0.id == id }) { try? await Task.sleep(for: .milliseconds(500)) }
                         if let ix = model.pendingInteractions.first(where: { $0.id == id }) { open(ix) }
                     }
@@ -1282,16 +1282,16 @@ struct InboxPage: View {
             Menu {
                 #if os(iOS)
                 if horizontalSizeClass == .regular {
-                    Button { duoSplit.linkingItems = chosen } label: {
+                    Button { actionSheets.linkingItems = chosen } label: {
                         Label(String(localized: "Link to Existing Task…"), systemImage: Theme.Icon.link)
                     }
-                    Button { duoSplit.creatingTaskItems = chosen } label: {
+                    Button { actionSheets.creatingTaskItems = chosen } label: {
                         Label(String(localized: "Create Core Task…"), systemImage: Theme.Icon.goal)
                     }
                     Divider()
                 }
                 #endif
-                InboxDueButtons(add: { due in addTodos(chosen, due) }, pick: { todoRequest = InboxTodoRequest(items: chosen) { batch { self.picked = nil } } })
+                InboxDueButtons(add: { due in addTodos(chosen, due) }, pick: { actionSheets.todoRequest = InboxTodoRequest(items: chosen) { batch { self.picked = nil } } })
             } label: {
                 if words {
                     Text("Add to To-Dos")
@@ -1733,9 +1733,9 @@ struct InboxPage: View {
     /// (`-showInboxDone`, `-showInboxJump`) choose Done and `-showInboxPickGroups` the whole page.
     private static func debugChoice() -> InboxChoice? {
         let defaults = UserDefaults.standard
-        if let choice = defaults.string(forKey: "showInboxSection").flatMap(InboxChoice.init(rawValue:)) { return choice }
-        if defaults.bool(forKey: "showInboxDone") || !(defaults.string(forKey: "showInboxJump") ?? "").isEmpty { return .done }
-        if defaults.bool(forKey: "showInboxPickGroups") { return .all }
+        if let choice = defaults.pref(.debugShowInboxSection).flatMap(InboxChoice.init(rawValue:)) { return choice }
+        if defaults.pref(.debugShowInboxDone) || !(defaults.pref(.debugShowInboxJump) ?? "").isEmpty { return .done }
+        if defaults.pref(.debugShowInboxPickGroups) { return .all }
         return nil
     }
     #endif
@@ -1859,7 +1859,7 @@ struct InboxPage: View {
     /// for a UI test to act while it waits (#6661): XCUITest's taps and drags each take seconds on a busy machine.
     private static var jumpWaitTries: Int {
         #if DEBUG
-        if UserDefaults.standard.object(forKey: "inboxJumpWait") != nil { return Int(UserDefaults.standard.double(forKey: "inboxJumpWait") * 10) }
+        if let wait = UserDefaults.standard.pref(.debugInboxJumpWait) { return Int(wait * 10) }
         #endif
         return 50
     }
@@ -1972,21 +1972,21 @@ struct InboxPage: View {
             Button { store.setDone(it, true) } label: { Label("Done [Inbox View 59f6c8]", systemImage: Theme.Icon.done) }
             #if os(iOS)
             if horizontalSizeClass == .regular {
-                Button { duoSplit.linkingItems = [it] } label: {
+                Button { actionSheets.linkingItems = [it] } label: {
                     Label(String(localized: "Link to Task…"), systemImage: Theme.Icon.link)
                 }
-                Button { duoSplit.creatingTaskItems = [it] } label: {
+                Button { actionSheets.creatingTaskItems = [it] } label: {
                     Label(String(localized: "Create Task…"), systemImage: Theme.Icon.goal)
                 }
             }
             #endif
             Menu {
-                InboxDueButtons(add: { store.addTodos([it], due: $0) }, pick: { todoRequest = InboxTodoRequest(items: [it]) })
+                InboxDueButtons(add: { store.addTodos([it], due: $0) }, pick: { actionSheets.todoRequest = InboxTodoRequest(items: [it]) })
             } label: { Label("Add to To-Dos", systemImage: Theme.Icon.todo) }
         }
         if foldersStore.supported {
             Section {
-                Button { movingFolder = it } label: {
+                Button { actionSheets.movingFolder = it } label: {
                     Label("Move to folder…", systemImage: Theme.Icon.folder)
                     if let folder = it.folder, !folder.isEmpty { Text(verbatim: folder) }
                 }
@@ -2002,7 +2002,7 @@ struct InboxPage: View {
                     }
                 }
             }
-            Section { InboxRuleButtons(item: it) { ruling = $0 } }
+            Section { InboxRuleButtons(item: it) { actionSheets.ruling = $0 } }
         }
     }
 
@@ -2215,8 +2215,8 @@ struct InboxRow: View {
     var send: ((String) -> Void)?
     var edit: (() -> Void)?
 
-    @StoredValue(TranslationPrefs.targetKey) private var translateTarget = TranslationPrefs.defaultTarget
-    @StoredValue(TranslationPrefs.enabledKey) private var translating = false
+    @StoredValue(.translationTarget) private var translateTarget
+    @StoredValue(.translationEnabled) private var translating
 
     /// Settings › Translation: the hub's translation of foreign mail, done as it came in (subject and preview).
     private var translated: InboxItem.Translated? { translating && TranslationPrefs.mail ? item.translated(translateTarget) : nil }
@@ -2568,11 +2568,7 @@ struct InboxDetailView: View {
     @State private var drafting = false
     @State private var handingOff = false
     @State private var sameMatter = false
-    @State private var movingFolder = false
-    @State private var linkingTask = false
-    @State private var creatingTask = false
-    @State private var ruling: InboxPolicyTarget?
-    @State private var todoRequest: InboxTodoRequest?
+    @State private var actionSheets = InboxActionSheetsState()
     @State private var slot: InboxItemSlotModel
     #if os(iOS)
     /// The expanded item's key; nil keeps every newly opened or reused detail collapsed.
@@ -2607,15 +2603,10 @@ struct InboxDetailView: View {
             }
             .sheet(isPresented: $handingOff) { InboxHandOffSheet(item: current) }
             .sheet(isPresented: $sameMatter) { InboxSameMatterPicker(item: current, tree: nil) }
-            .sheet(isPresented: $movingFolder) {
-                InboxMoveFolderSheet(item: current, knownFolders: InboxFolders.knownFolders(items: InboxStore.shared.scopedItems.map(\.folderFields)))
-            }
-            .sheet(item: $ruling) { InboxPolicySheet(target: $0) }
-            .sheet(item: $todoRequest) { InboxDueSheet(request: $0) }
-            #if os(iOS)
-            .sheet(isPresented: $linkingTask) { InboxLinkTaskSheet(items: [current]) }
-            .sheet(isPresented: $creatingTask) { InboxCreateTaskSheet(items: [current]) }
-            #endif
+            .inboxActionSheets(
+                actionSheets,
+                knownFolders: { InboxFolders.knownFolders(items: InboxStore.shared.scopedItems.map(\.folderFields)) }
+            )
             #if os(iOS)
             .onChange(of: Self.identity(for: item)) { oldKey, newKey in
                 expandedSourceKey = nil
@@ -2627,7 +2618,7 @@ struct InboxDetailView: View {
             #if DEBUG
             // `-showInboxAction draft|handoff`: open that sheet (screenshots).
             .task {
-                switch UserDefaults.standard.string(forKey: "showInboxAction") {
+                switch UserDefaults.standard.pref(.debugShowInboxAction) {
                 case "draft": drafting = true
                 case "handoff": handingOff = true
                 default: break
@@ -2668,25 +2659,25 @@ struct InboxDetailView: View {
         Menu {
             detailLayoutItems
             if InboxFoldersStore.shared.supported {
-                Button { movingFolder = true } label: {
+                Button { actionSheets.movingFolder = current } label: {
                     Label("Move to folder…", systemImage: Theme.Icon.folder)
                     if let folder = current.folder, !folder.isEmpty { Text(verbatim: folder) }
                 }
                 .accessibilityIdentifier("inbox.detail.moveFolder")
             }
             if let mutes = current.mutes, !mutes.isEmpty {
-                InboxRuleButtons(item: current) { ruling = $0 }
+                InboxRuleButtons(item: current) { actionSheets.ruling = $0 }
             }
             Button { sameMatter = true } label: { Label("Same matter as…", systemImage: Theme.Icon.link) }
                 .accessibilityIdentifier("inbox.detail.sameMatter")
             #if os(iOS)
             if horizontalSizeClass == .regular {
                 Divider()
-                Button { linkingTask = true } label: {
+                Button { actionSheets.linkingItems = [current] } label: {
                     Label(String(localized: "Link to Task…"), systemImage: Theme.Icon.goal)
                 }
                 .accessibilityIdentifier("inbox.detail.linkTask")
-                Button { creatingTask = true } label: {
+                Button { actionSheets.creatingTaskItems = [current] } label: {
                     Label(String(localized: "Create Task…"), systemImage: Theme.Icon.add)
                 }
                 .accessibilityIdentifier("inbox.detail.createTask")
@@ -2751,7 +2742,7 @@ struct InboxDetailView: View {
     private func createTodoMenu(glass: Bool) -> some View {
         Menu {
             InboxDueButtons(add: { InboxStore.shared.addTodos([current], due: $0) { dismiss() } },
-                            pick: { todoRequest = InboxTodoRequest(items: [current]) { dismiss() } })
+                            pick: { actionSheets.todoRequest = InboxTodoRequest(items: [current]) { dismiss() } })
         } label: {
             #if os(iOS)
             if glass {

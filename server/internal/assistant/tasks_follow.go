@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -206,19 +207,16 @@ func (s *Service) taskWorking(ctx context.Context, mid, sid string, row startRow
 func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReportedWait bool, recoveredEndAt time.Time, reserved ...time.Time) {
 	keepAuto := !recoveredEndAt.IsZero()
 	if !keepAuto {
+		mid, sid := codereview.TurnStartSourceFrom(ctx)
+		if !todolist.StartTodoWork(ctx, s.store(), t.ID, mid, sid, s.canonical, func(e error) bool { return errors.Is(e, db.ErrTodoAgentNotLinked) }, s.logf) {
+			return
+		}
 		_ = s.reopenTodo(ctx, t.ID) // #28527 a new turn leaves user_check; no-op otherwise
 		// A new turn means the terminal/session may have been reopened: lift any terminal goal-sync
 		// suppression so the next wait sync can probe the restored session instead of staying muted.
 		for _, a := range t.Agents {
 			if a.SessionID != "" {
 				s.goalSync.terminal.Clear(ctx, s.store(), s.logf, codexgoal.Key(s.canonical(a.MachineID), a.SessionID))
-			}
-		}
-		if st, ok := s.store().(interface {
-			StartTodoWork(context.Context, string) error
-		}); ok {
-			if err := st.StartTodoWork(ctx, t.ID); err != nil {
-				s.logf("task %s: record Agent work: %v", t.ID, err)
 			}
 		}
 	}
@@ -965,7 +963,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 			if providerFailure {
 				body.Summary += " " + workT(s.lang(cctx), "rate_limit_recovery")
 			}
-			s.taskInterruptedNotice(cctx, t, name, body, launcherRecovery || providerFailure)
+			s.taskInterruptedNotice(cctx, t, where, body, launcherRecovery || providerFailure)
 		}
 		if !providerFailure {
 			s.taskReport(t, reportInterrupted, name, where, body.Error, nil)
@@ -1070,7 +1068,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		if s.taskInboxTurnEnded(cctx, t, last, items, true) {
 			return settleTaken
 		}
-		s.taskNotice(cctx, t, name, "interrupted", "", body.Error)
+		s.taskInterruptedNotice(cctx, t, where, body, false)
 		s.taskReport(t, reportInterrupted, name, where, body.Error, nil)
 		return settleTaken
 	}
@@ -1144,7 +1142,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		reconcileBudget()
 	}
 	handledDecision := read && !stopped && answer != "" && s.decisionReplyTurnEnded(cctx, t, last, items, text)
-	cctx = feedwindow.WithTurnAnchor(cctx, turn.Key, cmp.Or(turn.Open, turnOpen(items)))
+	cctx = feedwindow.WithTurnAnchor(cctx, last.SessionID, turn.Key, cmp.Or(turn.Open, turnOpen(items)))
 	switch id := receiptID(t.ID, turn); {
 	case again && turn.Receipt:
 		// Taken up before it had a name, and its receipt went out then (under an id of its own): no second one.
@@ -1184,7 +1182,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		skipZero = true
 	}
 	s.observeTaskSoftFail(cctx, t, last, items, false, skipZero)
-	s.taskNoticeOfStart(cctx, t, name, "done", "", clipMarkdown(text, 1500), 0, files, nil, false, "")
+	s.taskNoticeOfStart(cctx, t, name, "done", "", clipMarkdown(text, 1500), taskNoticeOptions{files: files})
 	if s.advanceTaskReplyAt(cctx, t, last.MachineID, last.SessionID, text, replyAt) {
 		s.tasks.turns.judging.Go(ctx, t.ID, func(ctx context.Context) { s.askAcceptance(ctx, t, last.MachineID, last.SessionID, text) }) // verified, by the supervising assistant or the user (acceptance.go)
 	}
@@ -1258,7 +1256,7 @@ func (s *Service) emitNativeInterruptedTurn(ctx context.Context, t Todo, last pr
 	if s.closedWhileRead(t.ID) || read && turnread.Silent(items) && s.taskInboxTurnEnded(ctx, t, last, items, true) {
 		return
 	}
-	s.taskInterruptedNotice(ctx, t, machineName, body, false)
+	s.taskInterruptedNotice(ctx, t, where, body, false)
 	s.taskReport(t, reportInterrupted, machineName, where, summary, nil)
 }
 

@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -1150,8 +1149,7 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 				return p.RuntimeAwayError(ctx, label)
 			}
 			if !isGuest && mode != "" && p.IsDispatchReadonly(id) {
-				return p.RefuseI18n(ctx, "modes_unsupported", "rpc-errors.session_modes_unavailable",
-					rawJSON(refusalData{Delivered: "none", Reason: "session_modes_unavailable"}))
+				return ReadonlyModesRefused(ctx, p)
 			}
 			if h != nil {
 				if isGuest && !p.RuntimeSupportsGuest(h) {
@@ -1247,9 +1245,8 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 					// An unchanged reply confirms the lock. Never cache it as a new mode.
 					p.ClearPendingPlan(h, id)
 					p.SetRuntimeModeAck(id, h, "")
-					if !secgate.ReadonlyModesReplyAllowed(requestedMode, permMode, enforcedMode) {
-						return p.RefuseI18n(ctx, "modes_unsupported", "rpc-errors.session_modes_unavailable",
-							rawJSON(refusalData{Delivered: "none", Reason: "session_modes_unavailable"}))
+					if !ReadonlyModesReplyAllowed(requestedMode, permMode, enforcedMode) {
+						return ReadonlyModesRefused(ctx, p)
 					}
 					mode = ""
 				} else if err == nil {
@@ -1263,8 +1260,7 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 				}
 			}
 			if !isGuest && (requestedMode != "" || (mode != "" && mode != proto.ModeDefault)) && p.IsDispatchReadonly(id) {
-				return p.RefuseI18n(ctx, "modes_unsupported", "rpc-errors.session_modes_unavailable",
-					rawJSON(refusalData{Delivered: "none", Reason: "session_modes_unavailable"}))
+				return ReadonlyModesRefused(ctx, p)
 			}
 		}
 		p.PreservePlanThen(id, prevMode, mode)
@@ -1285,12 +1281,11 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 	if err := p.ValidModes(mode, effort); err != nil {
 		return err
 	}
+	if mode != "" && p.IsDispatchReadonly(id) {
+		return ReadonlyModesRefused(ctx, p)
+	}
 	if p.HasCodexPath(id) || p.HasTraexPath(id) { // not driven through an app-server: no way to set either
 		return p.Refuse("modes_unsupported", "Codex / TRAE CLI 的会话不支持在手机上改权限模式和思考强度", rawJSON(refusalData{Delivered: "none"}))
-	}
-	if mode != "" && p.IsDispatchReadonly(id) {
-		return p.RefuseI18n(ctx, "modes_unsupported", "rpc-errors.session_modes_unavailable",
-			rawJSON(refusalData{Delivered: "none", Reason: "session_modes_unavailable"}))
 	}
 	if queued == nil && mode == "" && effort != "" {
 		if handled, err := p.CcPluginSetSettings(ctx, id, "", effort); handled {

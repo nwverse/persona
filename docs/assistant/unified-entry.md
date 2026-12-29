@@ -162,12 +162,22 @@ rule below. Native clients keep their existing two-entry presentation until they
   for a decision that is the owner's (an `ask` on an open task; `needs_user` on an open task; on Apple also a
   `pending_review` that is overdue, next bullet), one whose turn broke off on a model error (`interrupted`) or whose start failed while it is
   still the user's to retry; in the main chat, an Agent opened by hand (no task) that asks something; a plan waiting
-  for Start (one row per plan); a message card waiting for Send; the conversation's own cards. A finished task is never
+  for Start (one row per plan); a message card waiting for Send; the conversation's own cards; in the main chat, a card
+  passed up to the owner from another Persona conversation (next bullet). A finished task is never
   here, whatever `ask` it still carries (a supervisor's accepting review can leave its "please verify" behind): the
   To-dos page files it with the finished ones and the tray has nothing to answer, so until #12974 such rows kept the
   badge up for good while the list the owner opened showed none of them. On the web, a task review's current owner
   decision is answerable in the supervising conversation's tray and in the main tray, where a direction's decision is
   grouped under its supervisor. A quiet task's decision can appear there while the global To-dos badge still skips it.
+- **A card passed up from another conversation is in the main chat too (web, Android).** A card a direction's lead or
+  another Persona conversation raised, or an Agent folded under one, keeps that session when its reviewer passes it up
+  with `ask_escalate`. By its session alone it would be listed only there, while the main chat was told "The user is
+  asked now". So the main chat lists it with its own cards, counts it and answers it in place. The rule is the
+  hand-over: the card is no longer `delegating` and carries the `delegate` words. One still held by its reviewer is
+  nobody's row, and a question asked of the owner directly in that conversation stays there. The asking conversation
+  keeps the card, and the Agents tab never lists it. On the web the sidebar counts it on the asking conversation's row
+  while that row is shown, else on the main chat's. `spec/fixtures/passed-up-cards` pins it. iOS and HarmonyOS do not
+  follow it yet.
 - **A supervisor's review is not the owner's.** A supervised task judged finished waits in `pending_review` for its
   supervisor (the background supervisor, a leader, or the conversation that handed it out; "Supervision" and
   "Background supervisor" below), who closes it with `task_review`. That review is Persona's to do, so the Needs you
@@ -338,6 +348,15 @@ a limit, a stop reason) stay on the line as before. A parent row says how many o
 displayed subtasks are complete. Its open steps include nested subtasks and link to each task and its live worker.
 Steps: `buildRowSteps` in
 `web/src/lib/assistant-overview.ts`; the opened part: `web/src/views/assistant/RowSteps.tsx`.
+Task detail can show the same checklist (web, #49376): **Agent steps** (`core/tasks.agent-steps` in Settings › Interface
+layout, under Advanced options, hidden by default) adds a Steps section under the glance card, above the brief and the tabs.
+It draws the plan of the session that Open goes to (`leadPlanSteps`; the rows, shared with the tray, are in `PlanStepRows.tsx`),
+and nothing when that session is gone or reports no checklist. Only that session's own interruption, or a failed start of the
+task, stops the step under way. A node sends at most 12 steps: for a longer checklist the heading counts all of it and says how
+many are shown. A long step wraps here, where the tray cuts it to one line.
+The section has one place. Interface layout shows or hides it, and none of the editor's moves names it: not a drag, a step, a
+copy to another size, an undo or a restore (`unordered` in `interface-layout-catalog.ts`). The hub knows no such exception: a
+move of any control stores the region's whole order, with this entry in it.
 iOS does the same since #25668 (`RowSteps` / `RowStepsView` in `apple/Persona/Views/Assistant/Tasks/`, drawn by
 `AssistantActionBar`): the line leads with "Step n/m" from the Agent's latest progress report (the owner's 7c, 2026-12-07),
 else from its checklist, or "Subtasks n/m", then the hub's `activity_summary`; a row with subtasks, a checklist or an
@@ -1469,7 +1488,7 @@ permissions and questions go to its supervising conversation (the main conversat
   handed to the owner with `ask_escalate`. Cards raised after an escalation go to the supervisor again rather than
   joining the escalated push.
 
-**Directions and reports up (#3484, #3485).** Each leader has a record, `assistant.directions` (`directions.go`): the kb
+**Directions and reports up (#3484, #3485).** Each leader has a record, `assistant.directions` (`conversation/direction`): the kb
 project it is filed under, who filed it, since when, and when it ended (it left `assistant.leaders`; nothing is
 deleted). Extensions granted `leaders.read` are told each change once (`leader.changed`), and the hub reports from the
 task ledger, with no model call (`leader_reports.go`, `leader.report`): `reached` when a review accepts a leader's task,

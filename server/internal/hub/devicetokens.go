@@ -381,7 +381,7 @@ func answerMayResolve(r proto.Resolution) bool {
 // none: the node would open the field and press enter on nothing (#1185). Checked before the card is claimed, so a
 // refused answer leaves it pending.
 func (h *Hub) picksFreeText(id string, r proto.Resolution) bool {
-	ix, ok := h.pendingInteraction(id) // as the manager told it (fleet_link.go)
+	ix, ok := h.reported.cards.Find(id) // as the manager told it (fleet_link.go)
 	if !ok || ix.Dialog == nil {
 		return false
 	}
@@ -622,6 +622,8 @@ func (h *Hub) revoked(id string) {
 		}
 	}
 	h.mu.Unlock()
+	h.phoneToolsChanged()
+	h.devicesChanged()
 	h.wakePhoneWrites() // writes queued for a primary device that was this one may go to another now (phone_primary.go)
 	for _, c := range gone {
 		h.stopClientTerminalOutputs(c)

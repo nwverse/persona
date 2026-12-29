@@ -454,8 +454,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		ModulesOff: modulesOff,
 		KB:         &knowledge.Options{Dir: o.KBDir, KeyDir: o.HandlesDir}, SecretKey: o.SecretKey,
 		Trust: devs, AgentDirs: devs, HerdrSessions: devs, OrcaChats: devs, ID: o.ID, Build: version, RepositoryConfig: o.ConfigFile,
-		RemoteImageCache: filepath.Join(home, "cache", "remote-images"),
-		HealthCatalogDir: filepath.Join(home, "health-assets", "catalog")})
+		RemoteImageCache: filepath.Join(home, "cache", "remote-images")})
 	// Bind document delivery before exposing the service to requests or reconnects.
 	svc.initSpaceDocs(ctx)
 	_ = stopLossCtrl(svc)
@@ -696,7 +695,7 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 		return nil, err
 	}
 	for key := range special {
-		if d := s.directionOf(key[1]); d != nil && d.Outside != nil {
+		if d := s.directions().Of(key[1]); d != nil && d.Outside != nil {
 			delete(special, key) // registered for workers, no leader conversation
 		}
 	}

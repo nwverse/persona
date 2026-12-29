@@ -23,6 +23,30 @@ class ManifestTest(unittest.TestCase):
         requirement = int(self.manifest["engines"]["persona"][2:])
         self.assertGreaterEqual(requirement, 202612281734)
 
+    def test_agent_tools_is_an_explicit_read_only_allowlist(self):
+        connectors = self.manifest["contributes"]["connectors"]
+        tools = connectors[0]["agent_tools"]
+        self.assertEqual(
+            tools,
+            [
+                "larkx_status",
+                "larkx_chats",
+                "larkx_messages",
+                "larkx_pinned",
+                "larkx_history",
+                "larkx_context",
+                "larkx_search_messages",
+                "larkx_message_emotions",
+                "larkx_members",
+                "larkx_search_docs",
+                "larkx_read_doc",
+                "larkx_thread",
+                "larkx_search",
+            ],
+        )
+        self.assertNotIn("*", tools)
+        self.assertFalse(any("*" in name for name in tools))
+
     def test_every_configuration_property_has_the_expected_section(self):
         properties = self.manifest["configuration"]["properties"]
         actual = {name: field.get("section") for name, field in properties.items()}
@@ -71,6 +95,9 @@ class ManifestTest(unittest.TestCase):
             "guest_dm_question_max_chars": "advanced",
             "guest_dm_max_answer_chars": "advanced",
             "guest_dm_conversation_idle_hours": "advanced",
+            "guest_reply_delay_seconds": "advanced",
+            "guest_owner_takeover_cooldown_seconds": "advanced",
+            "guest_followup_debounce_seconds": "advanced",
             "agent_group_topics": "channel",
             "agent_reply_in_thread": "channel",
             "agent_quoted_reply_target": "channel",
@@ -80,6 +107,7 @@ class ManifestTest(unittest.TestCase):
             "command_hook_context": "advanced",
             "command_hook_quote": "advanced",
             "message_retention_days": "advanced",
+            "keep_recalled_messages": "advanced",
             "perspective_enabled": "advanced",
             "perspective_mode": "advanced",
             "perspective_profile_file": "advanced",
@@ -242,6 +270,36 @@ class ManifestTest(unittest.TestCase):
                 self.assertTrue(labels["description"])
                 self.assertEqual(set(labels["properties"]), set(props))
                 self.assertTrue(all(item["title"] for item in labels["properties"].values()))
+
+    def test_guest_pacing_is_off_by_default_bounded_and_localized(self):
+        from larkx_persona import guest_pace
+        properties = self.manifest["configuration"]["properties"]
+        for name, default, maximum in (
+                ("guest_reply_delay_seconds", 0, guest_pace.DELAY_MOST),
+                ("guest_owner_takeover_cooldown_seconds", guest_pace.COOLDOWN_SECONDS, guest_pace.COOLDOWN_MOST),
+                ("guest_followup_debounce_seconds", 0, guest_pace.DEBOUNCE_MOST)):
+            with self.subTest(name=name):
+                field = properties[name]
+                self.assertEqual((field["type"], field["minimum"], field["default"], field["maximum"]),
+                                 ("integer", 0, default, maximum))
+                for language in ("en", "zh-Hans", "ja"):
+                    path = Path(__file__).resolve().parents[1] / "l10n" / (language + ".json")
+                    labels = json.loads(path.read_text(encoding="utf-8"))["configuration"][name]
+                    self.assertTrue(labels["title"] and labels["description"])
+                    if language == "zh-Hans":
+                        self.assertEqual(labels, {key: field[key] for key in ("title", "description")})
+
+    def test_keep_recalled_messages_is_default_off_advanced_and_localized(self):
+        field = self.manifest["configuration"]["properties"]["keep_recalled_messages"]
+        self.assertEqual(field["type"], "boolean")
+        self.assertEqual(field["section"], "advanced")
+        self.assertIs(field["default"], False)
+        for language in ("en", "zh-Hans", "ja"):
+            with self.subTest(language=language):
+                path = Path(__file__).resolve().parents[1] / "l10n" / (language + ".json")
+                labels = json.loads(path.read_text(encoding="utf-8"))["configuration"]["keep_recalled_messages"]
+                self.assertTrue(labels["title"])
+                self.assertTrue(labels["description"])
 
     def test_perspective_options_are_default_off_bounded_and_localized(self):
         props = self.manifest["configuration"]["properties"]

@@ -90,6 +90,16 @@ export interface Machine {
   /** Switching this ssh computer to Persona Link (#10662): set by a manager that can, for its ssh computers and for an
    *  hour after a switch ended; absent from older hubs, which then offer nothing. */
   link_switch?: MachineLinkSwitch;
+  /** File transfer switch (docs/protocol/file-transfer.md): off until the user turns it on; `inbox` is its receive
+   *  folder while on. Absent from older managers, which clients read as off. */
+  file_transfer?: MachineFileTransfer;
+}
+
+/** A computer's file transfer switch (`proto.MachineFileTransfer`): off until turned on; `inbox` is its receive
+ *  folder while enabled. */
+export interface MachineFileTransfer {
+  enabled?: boolean;
+  inbox?: string;
 }
 
 /** `Machine.orca_chat_starts` (#17650, `proto.OrcaChatStarts`): a closed set; a later value reads as absent. */
@@ -622,6 +632,8 @@ export interface Session {
   archive_source?: ArchiveSource;
   /** Manager-owned visibility policy; recording and direct session access remain available. */
   hidden_by_directory?: boolean;
+  /** Individually hidden from default lists without archiving or closing (feature agent_session_visibility). */
+  session_hidden?: boolean;
   /** The user-defined labels of an assistant conversation (docs/assistant/assistant.md "Conversation tags"), newest
    *  write first's provenance aside; omitted when it carries none. An older hub never sends it. */
   tags?: string[];
@@ -1500,6 +1512,8 @@ export interface Interaction {
   /** Session.folded_as of the card's session (#5180): `"worker"` when a lead's worker asks, `"side"` when a side
    *  session does (#7944). */
   folded_as?: "worker" | "side";
+  /** Set by this page, never by the hub: Main chat's copy of a card another Persona conversation asked (lib/main-chat-cards.ts). */
+  from_conversation?: true;
   /** Session.folded_side of the card's session (#7944): the side session whose chat the card is answered in. */
   folded_side?: string;
   elicitation?: Elicitation;

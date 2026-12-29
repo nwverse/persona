@@ -1686,6 +1686,18 @@ that starts an Agent readies its start with the same steps as the others (`agent
 `server/internal/assistant/start_host.go`), refuses what it can before anything is recorded, and keeps a definite
 refusal's reason; only an outcome that is really unknown says it is unknown.
 
+Task successors, continued timeouts and pipeline stages missed the setting (#46122). The protection was always on there:
+none of them recorded `ReadonlyMode` on the launch, and an empty value means enforced, so
+`assistant.readonly_mode=prompt` had no effect and nothing said so. A path that starts read-only work for a task records
+it with `WithReadonlyMode`, or with `FollowReadonlyMode` when the Agent continues another one's work
+(`server/internal/assistantwire/launch_resolve.go`). Three things go with it. Loosen only work that is told to be
+read-only: a role merely limited to `plan` is not. Loosen nobody past a card the owner approved
+(`followupReadonlyMode`): while every such start was enforced, the paths of a later Agent had no reason to look at the
+card, and did not. And name the mode of a start on instructions alone (`dispatchcap.PromptOnlyReadonlyMode`): a start
+without one falls back to `plan`, which is harmless behind the guard, but without it Claude Code really plans and waits
+for an approval. A timed-out session also resumes while its launcher is unusable. Nothing is resolved then, so the
+resume names no capability, and the guard went missing with it: `FollowReadonlyMode` now takes it from the prior launch.
+
 Companion placement needs the node's launcher advertisement for the selected name (#24373). A shell wrapper can
 advertise Assistant support through a separate channel and still start its Agent session in a terminal. Check the
 node's list before layering managed launchers or machine overrides onto it, since a shell wrapper can shadow a
@@ -2238,6 +2250,12 @@ kept by task alone lets a message to one Agent take away another's question.
   anything.
 - Test with two Agents and every place a signal waits (gathering, queued, stored), across a restart, and with a hook
   that holds the bookkeeping. A property test over both Agents found the second-order cases here.
+- Look for every key that is the task alone (#49047). The cutoff was one; the marker that tells a turn's report and
+  stop once was a second, in another store, and the review found it after the merge. List them before the PR.
+- List every path the words can take to the Agent, not only the send: a resume carries them with the start of the
+  session. A fallback moment must be the earliest one possible, never the clock after the work is done.
+- A property model finds only what its alphabet can say. Every report of the first model was made "now", so none
+  was older than what had been told, and no late sibling could appear.
 
 ## The cards have a lock of their own, before the session list's (#43445)
 
@@ -2254,3 +2272,14 @@ kept by task alone lets a message to one Agent take away another's question.
   compiled, and one of the four had no test. Delete the old value in the same change.
 - **A node's answer gets the card as the node listed it.** What was decided about the card since (its decision class) is
   part of the burst pattern: read from the live card, a hand-back reset another pattern and the next ask was not pushed.
+
+## Handing a card to the owner does not move it to where the owner looks
+
+`ask_escalate` cleared `delegating` and told the main chat "The user is asked now", but the card kept the session that
+asked it. Each tray filed cards by session, so a direction lead's card with no to-do reached no tray but the lead's own.
+Earlier fixes each admitted one kind of asker: a task's Agent, the background supervisor, a card with no session.
+
+- Decide where a card is listed by whose turn it is, not by who asked. When a new kind of asker or a new hand-over is
+  added, check every Needs you surface, on every client, for at least one place that lists it.
+- Compare a tray with the hub's count for the same thing. `persona_cards` already counted this card, so Android drew a
+  number on the tab over an empty tray.

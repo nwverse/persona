@@ -9,12 +9,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/assistant/larkagentmodel"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/swarmboard"
@@ -612,14 +614,9 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				return err
 			}
 		}
-		var activeCarry *notesCarry
+		var activeCarry *directionowner.NotesCarry
 		if method == assistantwire.DeviceAssistantAnswerAgain || logicalSendMethod(method) {
-			if c, _ := ctx.Value(notesCarryKey{}).(*notesCarry); c != nil {
-				activeCarry = c
-			} else if found := s.notesInFlightCarry(ctx, id, notesCarryMsg(p)); found != nil {
-				activeCarry = found
-				ctx = context.WithValue(ctx, notesCarryKey{}, found)
-			}
+			ctx, activeCarry = s.directions().ResumeNotes(ctx, id, directionowner.NotesMessage(p))
 		}
 		if method == assistantwire.DeviceAssistantAnswerAgain || method == assistantwire.DeviceAssistantResumeTurn {
 			if current.Switch != nil && (method != assistantwire.DeviceAssistantResumeTurn || current.Switch.Phase != "active") {
@@ -669,7 +666,8 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				p["client_msg_id"] = client
 			}
 			if client != "" {
-				body, e := marshalLogicalInput(ctx, method, p)
+				resolved := memoryapp.ResolveDispatchPreview(ctx, p).(map[string]any)
+				body, e := marshalLogicalInput(ctx, method, resolved)
 				if e != nil {
 					return e
 				}
@@ -679,7 +677,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				}
 				if seen != "" || needsQueue {
 					if seen == "" {
-						payload, e := marshalQueuedInput(ctx, method, logicalhistory.QueuedInputParams(p), false)
+						payload, e := marshalQueuedInput(ctx, method, logicalhistory.QueuedInputParams(resolved), false)
 						if e != nil {
 							return e
 						}
@@ -688,7 +686,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 							return logicalhistory.InputReceiptError("", e)
 						}
 					}
-					s.notesSendOutcome(ctx, activeCarry, false)
+					s.directions().SettleNotes(ctx, activeCarry, false)
 					reply := logicalhistory.LogicalQueuedReply{OK: true, Queued: seen != "accepted" && seen != "rejected", Duplicate: seen != "", SessionID: wireids.SessionID(id), ClientMsgID: wireids.ClientMsgID(client)}
 					if reply.Queued {
 						reply.QueuedDurable = true // EnqueueConversationInput succeeded or the store found the pending receipt.
@@ -722,7 +720,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		physical := cloneLogicalParams(p, active)
 		if withDiagnostic && active.MachineID == machine && active.SessionID == id {
 			// This delivery neither queues nor changes the verified recipient, under the same execution lease.
-			physical["text"] = diagnostic.block + diagnostic.plain
+			physical["text"] = diagnostic.block + p["text"].(string)
 		}
 		for _, key := range []string{"at_item_id", "answer_again_after"} {
 			if ref, _ := physical[key].(string); ref != "" {
@@ -778,7 +776,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 					return err
 				}
 				if applied {
-					s.notesSendOutcome(ctx, activeCarry, false)
+					s.directions().SettleNotes(ctx, activeCarry, false)
 					directPolicyStore = switches
 				}
 			}

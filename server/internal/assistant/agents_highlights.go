@@ -135,7 +135,7 @@ func (s *Service) agentsHighlightsAt(ctx context.Context, nowTime time.Time, now
 				PinSession:        pinSessions[pinKey],
 				PinSpace:          sess.SpaceName != "" && pinSpaces[m.ID+"/"+sess.SpaceName],
 				Folded:            sess.FoldedUnder() != "" || sess.IsSubagent || sess.IsCodexSubagent(),
-				HiddenByDirectory: sess.HiddenByDirectory() || s.hiddenByDirectory(m.ID, sess),
+				HiddenByDirectory: sess.IsHidden() || s.hiddenByDirectory(m.ID, sess),
 				ShowBotmux:        showBotmux,
 				TodoOpen:          todoOpen,
 				TodoUrgent:        todoUrgent,
@@ -213,16 +213,11 @@ func (s *Service) highlightsDirectionSessions(ctx context.Context, cfg Settings,
 			}
 		}
 	}
-	b := &s.directions
-	b.mu.Lock()
-	if s.directionsLocked(ctx) {
-		for id, d := range b.m {
-			if d != nil && d.EndedAt == nil && d.Outside != nil && currentDir(id) &&
-				d.Outside.MachineID != "" && d.Outside.SessionID != "" {
-				out[[2]string{d.Outside.MachineID, d.Outside.SessionID}] = id
-			}
+	records, _ := s.directions().All(ctx)
+	for id, d := range records {
+		if d.EndedAt == nil && d.Outside != nil && currentDir(id) && d.Outside.MachineID != "" && d.Outside.SessionID != "" {
+			out[[2]string{d.Outside.MachineID, d.Outside.SessionID}] = id
 		}
 	}
-	b.mu.Unlock()
 	return out
 }

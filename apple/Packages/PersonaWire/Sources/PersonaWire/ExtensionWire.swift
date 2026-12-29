@@ -5,13 +5,16 @@ import Foundation
 
 // Open objects keep dictionary keys verbatim, independent of the caller's key-conversion strategy.
 private nonisolated enum ExtensionWireJSON {
+    private static let decoder = JSONDecoder()
+    private static let encoder = JSONEncoder()
+
     static func decode<T: Decodable>(_ type: T.Type, from value: JSONValue?) -> T? {
         guard let value else { return nil }
-        return try? JSONDecoder().decode(type, from: JSONEncoder().encode(value))
+        return try? decoder.decode(type, from: encoder.encode(value))
     }
 
     static func encode<T: Encodable>(_ value: T) throws -> JSONValue {
-        try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(value))
+        try decoder.decode(JSONValue.self, from: encoder.encode(value))
     }
 }
 
@@ -74,12 +77,9 @@ public nonisolated struct ExtensionManifest: Codable, Hashable, Sendable {
     /// manifest.
     public var tools: [ExtensionToolSpec]?
     public var auth: ExtensionAuthSpec?
-    /// Configured host CLI integrations the program may use through a bounded, read-only typed RPC. IDs never name an
-    /// executable; writes and arbitrary command lines are not part of this contract.
-    public var hostIntegrations: [ExtensionHostIntegrationSpec]?
     public var upgrade: ExtensionUpgradeSpec?
 
-    public init(manifestVersion: Int = 0, id: String = "", name: String = "", version: String = "", description: String? = nil, publisher: String? = nil, homepage: String? = nil, icon: String? = nil, categories: [String]? = nil, tags: [String]? = nil, clients: [String]? = nil, engines: ExtensionEngines? = nil, runtime: ExtensionRuntime? = nil, node: ExtensionNodeRuntime? = nil, activationEvents: [String]? = nil, contributes: ExtensionContributes? = nil, conversationScopes: [ExtensionConversationScope]? = nil, offByDefault: [String]? = nil, depends: [ExtensionDependency]? = nil, exports: ExtensionExports? = nil, extensionPack: [ExtensionPackMember]? = nil, configuration: JSONValue? = nil, secrets: [ExtensionSecretSpec]? = nil, setupGuide: ExtensionSetupGuideSpec? = nil, settingsCheck: Bool? = nil, permissions: ExtensionPermissions? = nil, tools: [ExtensionToolSpec]? = nil, auth: ExtensionAuthSpec? = nil, hostIntegrations: [ExtensionHostIntegrationSpec]? = nil, upgrade: ExtensionUpgradeSpec? = nil) {
+    public init(manifestVersion: Int = 0, id: String = "", name: String = "", version: String = "", description: String? = nil, publisher: String? = nil, homepage: String? = nil, icon: String? = nil, categories: [String]? = nil, tags: [String]? = nil, clients: [String]? = nil, engines: ExtensionEngines? = nil, runtime: ExtensionRuntime? = nil, node: ExtensionNodeRuntime? = nil, activationEvents: [String]? = nil, contributes: ExtensionContributes? = nil, conversationScopes: [ExtensionConversationScope]? = nil, offByDefault: [String]? = nil, depends: [ExtensionDependency]? = nil, exports: ExtensionExports? = nil, extensionPack: [ExtensionPackMember]? = nil, configuration: JSONValue? = nil, secrets: [ExtensionSecretSpec]? = nil, setupGuide: ExtensionSetupGuideSpec? = nil, settingsCheck: Bool? = nil, permissions: ExtensionPermissions? = nil, tools: [ExtensionToolSpec]? = nil, auth: ExtensionAuthSpec? = nil, upgrade: ExtensionUpgradeSpec? = nil) {
         self.manifestVersion = manifestVersion
         self.id = id
         self.name = name
@@ -108,7 +108,6 @@ public nonisolated struct ExtensionManifest: Codable, Hashable, Sendable {
         self.permissions = permissions
         self.tools = tools
         self.auth = auth
-        self.hostIntegrations = hostIntegrations
         self.upgrade = upgrade
     }
 
@@ -141,7 +140,6 @@ public nonisolated struct ExtensionManifest: Codable, Hashable, Sendable {
         case permissions
         case tools
         case auth
-        case hostIntegrations = "host_integrations"
         case upgrade
     }
 
@@ -175,30 +173,7 @@ public nonisolated struct ExtensionManifest: Codable, Hashable, Sendable {
         self.permissions = try? c.decodeIfPresent(ExtensionPermissions.self, forKey: .permissions)
         self.tools = try? c.decodeIfPresent([ExtensionToolSpec].self, forKey: .tools)
         self.auth = try? c.decodeIfPresent(ExtensionAuthSpec.self, forKey: .auth)
-        self.hostIntegrations = try? c.decodeIfPresent([ExtensionHostIntegrationSpec].self, forKey: .hostIntegrations)
         self.upgrade = try? c.decodeIfPresent(ExtensionUpgradeSpec.self, forKey: .upgrade)
-    }
-}
-
-/// A configured CLI integration, selected by a closed ID rather than by an extension-provided executable.
-public nonisolated struct ExtensionHostIntegrationSpec: Codable, Hashable, Sendable {
-    public var id: String
-    public var version: String
-
-    public init(id: String = "", version: String = "") {
-        self.id = id
-        self.version = version
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case version
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
-        self.version = (try? c.decodeIfPresent(String.self, forKey: .version)) ?? ""
     }
 }
 
@@ -2748,17 +2723,25 @@ public nonisolated struct ExtensionOutboundItem: Codable, Hashable, Sendable {
     /// The outbound surfaces this hook handles: message and/or document. The authoritative wire enum is
     /// OutboundSurface in outbound.schema.json.
     public var surfaces: [String]
+    /// Optional binding of this provider's stable annotation codes (the codes it returns in outbound.prepare) to the
+    /// neutral card hint categories Core renders. The hint is only attached when a prepare result for a declared
+    /// surface returns that code; Core never derives it from the provider response. A code omitted here carries no
+    /// card suggestion. The message categories require the message surface and the document category requires the
+    /// document surface.
+    public var annotationHints: [ExtensionOutboundAnnotationHint]?
 
-    public init(id: String = "", name: String? = nil, surfaces: [String] = []) {
+    public init(id: String = "", name: String? = nil, surfaces: [String] = [], annotationHints: [ExtensionOutboundAnnotationHint]? = nil) {
         self.id = id
         self.name = name
         self.surfaces = surfaces
+        self.annotationHints = annotationHints
     }
 
     enum CodingKeys: String, CodingKey {
         case id
         case name
         case surfaces
+        case annotationHints = "annotation_hints"
     }
 
     public init(from decoder: Decoder) throws {
@@ -2766,6 +2749,34 @@ public nonisolated struct ExtensionOutboundItem: Codable, Hashable, Sendable {
         self.id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
         self.name = try? c.decodeIfPresent(String.self, forKey: .name)
         self.surfaces = (try? c.decodeIfPresent([String].self, forKey: .surfaces)) ?? []
+        self.annotationHints = try? c.decodeIfPresent([ExtensionOutboundAnnotationHint].self, forKey: .annotationHints)
+    }
+}
+
+/// One provider annotation code bound to a neutral card hint category for one outbound surface. Codes are
+/// provider-owned machine identifiers; the category is Core's fixed presentation vocabulary. The hub rejects a hint
+/// whose surface mismatch with the declaring item and duplicate codes for the same surface.
+public nonisolated struct ExtensionOutboundAnnotationHint: Codable, Hashable, Sendable {
+    /// The annotation code this extension returns in outbound.prepare results.
+    public var code: String
+    /// Neutral card category: missing_decision_ask and dialect_residual bind to the message surface,
+    /// referenced_doc_stale to the document surface.
+    public var hint: String
+
+    public init(code: String = "", hint: String = "") {
+        self.code = code
+        self.hint = hint
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case code
+        case hint
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.code = (try? c.decodeIfPresent(String.self, forKey: .code)) ?? ""
+        self.hint = (try? c.decodeIfPresent(String.self, forKey: .hint)) ?? ""
     }
 }
 
