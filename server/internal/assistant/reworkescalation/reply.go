@@ -1,6 +1,20 @@
 package reworkescalation
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+
+	"github.com/nwverse/persona/server/internal/i18n"
+)
+
+// DeliveryError distinguishes a refused send from a missing receipt after recording a round.
+func DeliveryError(lang i18n.Lang, round int, err error, unknown bool) error {
+	args := i18n.Args{"round": round, "reason": err.Error()}
+	if unknown {
+		return errors.New(i18n.T(lang, "assistant-tasks.rework_delivery_unknown", args))
+	}
+	return errors.New(i18n.T(lang, "assistant-tasks.rework_delivery_failed", args))
+}
 
 // ReviewAgainNote ends every rework reply: the supervisor is told where its next look comes from. It is moved out of
 // the assistant root package so the root's OnlyShrinks line budget stays neutral while the ladder wiring lands.

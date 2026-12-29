@@ -1639,7 +1639,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	sent, err := s.sendReviewRework(retryCtx, t, text)
 	if err != nil {
-		return "", fmt.Errorf("recorded rework round %d, but sending it to the agent failed: %v (send it with agent_send)", v.Round, err)
+		return "", reworkescalation.DeliveryError(s.lang(ctx), v.Round, err, sendUnknown(err))
 	}
 	stalled := v.stalledReworkRounds()
 	return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, sent, a.ReworkKind, stalled, modelLed), nil
@@ -2071,11 +2071,10 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 // agentpick component so the root package only shrinks.
 func pickTaskAgent(agents []proto.Session) proto.Session { return agentpick.Pick(agents) }
 
-// sendToTask sends text to task t's agent (pickTaskAgent) and keeps it in the conversation's feed as Persona's
-// (routedFromAssistant); an agent closed after a stretch of work is resumed first (that can take minutes: it goes on in
-// the background). What it says about it: "sent to the agent" or "being sent".
+// Keep the review turn until the node answers, including when it must resume the Agent.
+// A detached send could otherwise outlive acceptance of the same task.
 func (s *Service) sendToTask(ctx context.Context, t Todo, text string) (string, error) {
-	return s.sendTaskInput(ctx, t, text, false, nil, true, nil)
+	return s.sendTaskInput(ctx, t, text, true, nil, true, nil)
 }
 
 // sendToTaskAs is sendToTask; with wait, a closed agent's resume and send is waited for too (up to 5 minutes), so the
@@ -2175,38 +2174,34 @@ func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, 
 		}
 		return err
 	}
-	if beforeSend != nil {
-		// A bounded source sweep must keep its deadline even if the session needs to resume.
-		if err := send(ctx); err != nil {
-			return "", err
-		}
-		return "sent to the agent", nil
-	}
-	if c.Status == proto.StatusOffline && wait {
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
-		defer cancel()
-		if err := send(sctx); err != nil {
-			return "", err
-		}
-		return "sent to the agent after resuming it", nil
-	}
-	if c.Status == proto.StatusOffline {
-		go func() {
-			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
-			defer cancel()
-			if err := send(sctx); err != nil {
-				s.logf("task %s: rework: %v", t.ID, err)
-				codereview.NotifyReworkSendFailed(sctx, c, err)
+	receipt := "sent to the agent"
+	// Source sweeps already carry their own deadline. Relays can outlive their caller,
+	// but a manual offline rework must stop waiting when the review is cancelled.
+	if beforeSend == nil {
+		parent, budget := context.WithoutCancel(ctx), 90*time.Second
+		if c.Status == proto.StatusOffline {
+			budget, receipt = 5*time.Minute, "sent to the agent after resuming it"
+			if rework {
+				parent = ctx
+			} else if !wait {
+				go func() {
+					sctx, cancel := context.WithTimeout(parent, budget)
+					defer cancel()
+					if err := send(sctx); err != nil {
+						s.logf("task %s: relay: %v", t.ID, err)
+					}
+				}()
+				return "being sent: its agent was closed and is resuming first", nil
 			}
-		}()
-		return "being sent: its agent was closed and is resuming first", nil
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(parent, budget)
+		defer cancel()
 	}
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
-	defer cancel()
-	if err := send(sctx); err != nil {
+	if err := send(ctx); err != nil {
 		return "", err
 	}
-	return "sent to the agent", nil
+	return receipt, nil
 }
 
 // resumeStoppedTaskAgent resumes only an explicit rework of a recorded herdr leader task. The ordinary guarded

@@ -831,6 +831,11 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	if err := codereview.NormalizeAutoReviewWaiver(a.Verdict, a.AutoReviewWaiver); err != nil {
 		return "", err
 	}
+	// Share the supervisor's per-task turn across the ledger write and worker delivery.
+	if a.Verdict == reviewRework || a.Verdict == reviewAccepted || a.Verdict == reviewCancelled {
+		turn := s.accept.BeginTurn(strings.TrimSpace(a.TodoID))
+		defer turn.End()
+	}
 	t, ok := s.todoNow(strings.TrimSpace(a.TodoID))
 	if !ok {
 		return "", fmt.Errorf("no task %q", a.TodoID)
@@ -1140,7 +1145,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	}
 	sent, err := s.sendReviewRework(retryCtx, t, text)
 	if err != nil {
-		return "", fmt.Errorf("recorded rework round %d, but sending it to the worker failed: %v", v.Round, err)
+		return "", reworkescalation.DeliveryError(s.lang(ctx), v.Round, err, sendUnknown(err))
 	}
 	stalled := v.stalledReworkRounds()
 	return reworkescalation.LeaderReply(v.Round, reworkCap, maxTotalReworkRounds, sent, a.ReworkKind, stalled, modelLed), nil

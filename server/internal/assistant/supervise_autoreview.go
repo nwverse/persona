@@ -960,11 +960,6 @@ func (s *Service) sendReviewRework(ctx context.Context, t Todo, text string) (st
 	isRework := func(v *Supervision, a *AutoReview) bool {
 		return v.State == reviewRework && v.Round > a.Round && (a.State == autoBlocking || a.State == autoFailed)
 	}
-	cleanup := func(cctx context.Context, machine, session string) {
-		s.updateReviewRework(cctx, t.ID, func(v *Supervision, a *AutoReview) bool {
-			return codereview.CancelReworkDispatchAttempt(&a.ReworkState, token, a.ID, a.Round, machine, session)
-		})
-	}
 	sendCtx := codereview.WithReworkTargetBound(ctx, func(bctx context.Context, machine, session string) error {
 		boundMachine, boundSession = machine, session
 		var reject error
@@ -988,10 +983,13 @@ func (s *Service) sendReviewRework(ctx context.Context, t Todo, text string) (st
 			return isRework(v, a) && codereview.ConfirmReworkDispatch(&a.ReworkState, time.Now().UTC(), token, a.ID, a.Round, c.MachineID, c.SessionID)
 		})
 	})
-	sendCtx = codereview.WithReworkSendFailed(sendCtx, func(cctx context.Context, c proto.Session, _ error) { cleanup(cctx, c.MachineID, c.SessionID) })
 	sent, err := s.sendToTask(sendCtx, t, text)
 	if err != nil {
-		cleanup(ctx, boundMachine, boundSession)
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		s.updateReviewRework(cctx, t.ID, func(v *Supervision, a *AutoReview) bool {
+			return codereview.CancelReworkDispatchAttempt(&a.ReworkState, token, a.ID, a.Round, boundMachine, boundSession)
+		})
 	}
 	return sent, err
 }
