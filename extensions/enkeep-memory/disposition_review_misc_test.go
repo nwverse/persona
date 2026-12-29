@@ -64,6 +64,26 @@ func TestDispositionReasonAndLandedValidation(t *testing.T) {
 	}
 }
 
+func TestOriginalCorrectionQuoteUsesVerifiedOwnerSourceLayer(t *testing.T) {
+	e := dispEntry("entry-a", "2026-12-28")
+	e.Evidence = []entry.Evidence{{
+		Source: entry.SrcAsk, Ref: "asks/synthetic-card", Day: "2026-12-28",
+		Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfCorrection,
+		SessionClass: entry.SessionDirectHuman, Quote: "Synthetic confirmed wording",
+	}}
+	a, st := newDispositionApp(t, map[string]*entry.Entry{e.ID: e})
+	_ = a
+	quote, ok := originalCorrectionQuote(st.S, e)
+	if !ok || quote != "Synthetic confirmed wording" {
+		t.Fatalf("verified owner quote ok=%v quote=%q", ok, quote)
+	}
+	e.Evidence[0].Who = ""
+	if _, ok := originalCorrectionQuote(st.S, e); ok {
+		t.Fatal("unverified speaker was returned as the owner quote")
+	}
+	_ = a
+}
+
 func TestSupervisorActiveOriginLineWhenTextUnchanged(t *testing.T) {
 	translate := tr{en: true}
 	r := dispRule("rule-r1", ledger.StatusActive)
