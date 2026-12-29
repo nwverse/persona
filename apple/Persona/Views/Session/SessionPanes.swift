@@ -63,8 +63,6 @@ struct TerminalPanel: View {
     @AppStorage(TerminalPrefs.autoHide) private var autoHideKeys = false
     @AppStorage(TerminalPrefs.inputMode) private var inputMode = "direct"
     @AppStorage(TerminalPrefs.tipsSeen) private var tipsSeen = false
-    /// The first-use tips are about touch (double-tap to paste, two-finger swipe, the keyboard button).
-    private static let touchTips = true
     @AppStorage(TerminalPrefs.size) private var sizeMode = "phone"
     #if os(iOS)
     @StoredValue(TerminalPrefs.nativeVT) private var nativeVT = false
@@ -466,7 +464,7 @@ struct TerminalPanel: View {
             }
             .padding(Theme.Space.m)
             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-        } else if Self.touchTips, !tipsSeen {
+        } else if !tipsSeen {
             TerminalTips(direct: direct, openSettings: layout.choice(.settings) == .hidden ? nil : { tipsSeen = true; showSettings = true }) {
                 withAnimation(reduceMotion ? Theme.Motion.tabFade : Theme.Motion.standard) { tipsSeen = true }
             }
