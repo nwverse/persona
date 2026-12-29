@@ -1067,8 +1067,8 @@ final class AppModel {
         #endif
         personas = store ?? PersonaStore()
         appearance = AppearanceStore(
-            style: AppStyle.current,
-            onStyleChange: { AppStyle.current = $0 }
+            style: StyleDispatch.currentStyle,
+            onStyleChange: { StyleDispatch.currentStyle = $0 }
         )
         RetiredPreferences.clear(from: .standard)
         Task.detached(priority: .utility) { LarkAttachment.staging.sweep() }
@@ -1477,11 +1477,6 @@ final class AppModel {
     /// The agents waiting for the user at each assistant of each hub group, by group then manager id
     /// (`AssistantBadges.waiting`): counted with the tab badges, set only when a number changes.
     var assistantWaitingByGroup: [String: [String: Int]] = [:]
-    /// The agents waiting for the user at each assistant of the hub-level group's hub, by manager id.
-    var assistantWaiting: [String: Int] {
-        guard let group = hub?.group else { return [:] }
-        return assistantWaitingByGroup[group] ?? [:]
-    }
     /// The hub-level hub's sessions in Needs You, every assistant's, as last read from a hub with bounded lists
     /// (`readNeedsYou`); nil until read, or where the app's own lists are whole.
     @ObservationIgnored var needsYou: (group: String, rows: [Session])?

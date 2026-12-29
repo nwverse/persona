@@ -154,11 +154,11 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 			s.clearDeliveryFollowupTurn(sess.SessionID)
 			s.turnEndSeen(endCtx, machine, sess, now, after)
 			s.applyReplyWakes(nil, s.tasks.replyWaits.Observe(machine, sess, now, s.logf))
-		case (sess.Status == proto.StatusDone || sess.Status == proto.StatusIdle) &&
-			(sess.Status != prev || sess.Rev != was.Rev || sess.LastText != was.LastText || !sess.UpdatedAt.Equal(was.UpdatedAt)) &&
-			s.takeTaskAnswerRetry(machine, sess.SessionID):
-			ref := SessionRef{MachineID: machine, SessionID: sess.SessionID}
-			after(func() { s.scheduleTaskTurnSettle(context.Background(), ref.MachineID, ref.SessionID) })
+		case sess.Status == proto.StatusDone || sess.Status == proto.StatusIdle:
+			s.suggestNext().ObserveSession(machine, sess)
+			if (sess.Status != prev || sess.Rev != was.Rev || sess.LastText != was.LastText || !sess.UpdatedAt.Equal(was.UpdatedAt)) && s.takeTaskAnswerRetry(machine, sess.SessionID) {
+				after(func() { s.scheduleTaskTurnSettle(context.Background(), machine, sess.SessionID) })
+			}
 		}
 		s.autonomyEngine().NoteExternalDataQueue(s.canonical(machine), sess.SessionID, sess.Status, len(sess.Queued)-int(sess.QueuedRelayed)) // autonomy/taint
 		if !wasWorking && prev != "" && fleetstate.TurnEnded(&sess) && !was.LateRecovery && lateRecovery {
@@ -557,7 +557,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 		return nil, false, false
 	}
 	admitted = true
-	archivedOK := !apart || delivery.TellArchived(archived, hide, s.attachArchivedViews, s.hub.Tell)
+	archivedOK := !apart || delivery.TellArchivedPatch(archived, hide, hello.ArchivedPatch, s.attachArchivedViews, s.hub.Tell)
 	settleDue := s.attachViews(machine, list) // Session.view (fleet_views.go)
 	justFinishedDur := justFinishedFor(s.triageCfg(context.Background()))
 	due := fleetinventory.EarliestDue(fleetstate.FinishedDue(list, justFinishedDur), settleDue)
