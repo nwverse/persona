@@ -396,8 +396,8 @@ func canonicalBinary(token string) string {
 		return ""
 	}
 	// POSIX shells drop a backslash escape (/usr/bin/pers\onad runs personad); Windows paths
-	// use it as the separator (C:\Persona\personad.exe). Prefer whichever names a command we
-	// care about.
+	// use it as the separator (C:\Persona\personad.exe, .\python3.exe). Prefer whichever names
+	// a command we care about, normalizing Windows .exe suffixes on known commands.
 	posix := filepath.Base(strings.ReplaceAll(lower, "\\", ""))
 	windows := filepath.Base(strings.ReplaceAll(lower, "\\", "/"))
 	for _, name := range []string{posix, windows} {
@@ -405,14 +405,25 @@ func canonicalBinary(token string) string {
 			return name
 		}
 	}
-	if knownExecutable(posix) {
-		return posix
+	for _, name := range []string{posix, windows} {
+		stem := strings.TrimSuffix(name, ".exe")
+		if knownExecutable(stem) {
+			return stem
+		}
 	}
 	return windows
 }
 
 func knownExecutable(name string) bool {
-	return shellCommands[name] || personadWrapperCommands[name] || socketClients[name] || name == "eval"
+	return shellCommands[name] || personadWrapperCommands[name] || socketClients[name] ||
+		name == "eval" || name == "echo" || name == "printf"
+}
+
+func isGuardKnownCommand(name string) bool {
+	if personadNames[name] {
+		return true
+	}
+	return knownExecutable(strings.TrimSuffix(name, ".exe"))
 }
 
 func wordTexts(words []*syntax.Word) []string {
@@ -454,13 +465,10 @@ func wordText(word *syntax.Word) string {
 	return out.String()
 }
 
-// unescapePOSIXLit drops unquoted POSIX backslash escapes while preserving Windows paths to Persona binaries.
+// unescapePOSIXLit drops unquoted POSIX backslash escapes while preserving Windows paths
+// (drive-letter, UNC, and relative paths targeting guard-known executables).
 func unescapePOSIXLit(raw string) string {
 	if !strings.ContainsRune(raw, '\\') {
-		return raw
-	}
-	windowsBase := filepath.Base(strings.ReplaceAll(strings.ToLower(raw), `\`, "/"))
-	if personadNames[windowsBase] {
 		return raw
 	}
 	if len(raw) >= 3 && ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) && raw[1] == ':' && raw[2] == '\\' {
@@ -468,6 +476,12 @@ func unescapePOSIXLit(raw string) string {
 	}
 	if strings.HasPrefix(raw, `\\`) {
 		return raw
+	}
+	if raw[0] != '-' && strings.IndexByte(raw, '\\') > 0 && !strings.HasSuffix(raw, `\`) {
+		windowsBase := filepath.Base(strings.ReplaceAll(strings.ToLower(raw), `\`, "/"))
+		if isGuardKnownCommand(windowsBase) {
+			return raw
+		}
 	}
 	var b strings.Builder
 	b.Grow(len(raw))
