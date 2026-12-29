@@ -275,6 +275,9 @@ func (a *app) validateDispositions(ls *ledger.State, st *store.State, ds []dispo
 				return errors.New("route landed is required and must be 1..300 characters")
 			}
 		case "discard":
+			if d.RuleID != "" {
+				return errors.New("discard registers only the correction and cannot target a rule_id")
+			}
 			if len(d.CorrectionIDs) == 0 || strings.TrimSpace(d.Reason) == "" {
 				return errors.New("discard requires correction_ids and reason")
 			}
@@ -411,7 +414,7 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 			if r == nil {
 				return false, errors.New("rule disappeared during batch")
 			}
-			if d.Action == "merge" || d.Action == "harden" || d.Action == "catalog" || d.Action == "rewrite" {
+			if d.Action == "merge" || d.Action == "harden" || d.Action == "catalog" || d.Action == "rewrite" || d.Action == "route" {
 				if err := attachCorrectionsToTarget(ls, st, r, d, day); err != nil {
 					return false, err
 				}
@@ -433,9 +436,6 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 			} else if d.Action == "harden" || d.Action == "catalog" {
 				if strings.TrimSpace(d.Text) != "" && !ls.EditRuleText(r.ID, d.Text, day, ledger.ConfirmedBySupervisor) {
 					return false, errors.New("wording update failed")
-				}
-				if d.Action == "catalog" && r.Status == ledger.StatusHard {
-					r.Status = ledger.StatusActive
 				}
 				if !ls.ConfirmRule(r.ID, ledger.ConfirmedBySupervisor, day, d.Action == "harden") {
 					return false, errors.New("confirmation failed")
@@ -474,6 +474,7 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 		ls.FinishDisposition(&op, before, allCorrectionIDs(in.Decisions))
 		op.Disposition.Events = append(op.Disposition.Events, whoEvents...)
 		op.Disposition.LedgerRefs = originalRefs
+		op.Disposition.LedgerRefWrites = links
 		return true, nil
 	})
 	if err != nil {
@@ -574,8 +575,10 @@ func (a *app) undoDispositionLocked(h *ledger.Holder, id string) (string, error)
 			kept = append(kept, v)
 		}
 		e.Verdicts = kept
-		if ref, ok := op.Disposition.LedgerRefs[cid]; ok {
-			e.LedgerRef = ref
+		if written, ok := op.Disposition.LedgerRefWrites[cid]; ok && e.LedgerRef == written {
+			if previous, ok := op.Disposition.LedgerRefs[cid]; ok {
+				e.LedgerRef = previous
+			}
 		}
 		if !hadFast && pendingDay != "" {
 			entry.SetFastHot(e, pendingDay)

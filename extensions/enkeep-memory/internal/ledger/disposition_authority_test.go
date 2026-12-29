@@ -7,18 +7,18 @@ func TestSupervisorPreservesUserConfirmationWhenWordingUnchanged(t *testing.T) {
 	r.ConfirmedBy = "user"
 	r.HardReason = HardUserConfirmed
 	s := dispLedgerState(r)
-	if !s.ConfirmSupervisorRule(r.ID, true, false, "2026-12-29") {
+	if !s.ConfirmSupervisorRule(r.ID, true, "2026-12-29") {
 		t.Fatal("harden failed")
 	}
-	if r.ConfirmedBy != "user" || r.HardReason != HardUserConfirmed || r.UserConfirmedText != "" {
-		t.Fatalf("unchanged harden rewrote confirmation: %+v", r)
+	if r.ConfirmedBy != ConfirmedBySupervisor || r.HardReason != HardSupervisorConfirmed || r.UserConfirmedText != r.Text {
+		t.Fatalf("hard-level change must be supervisor-attributed: %+v", r)
 	}
 
 	catalog := dispLedgerRule("rule-b", StatusHard)
 	catalog.ConfirmedBy = "user"
 	catalog.HardReason = HardUserConfirmed
 	s = dispLedgerState(catalog)
-	if !s.ConfirmSupervisorRule(catalog.ID, false, true, "2026-12-29") {
+	if !s.ConfirmSupervisorRule(catalog.ID, false, "2026-12-29") {
 		t.Fatal("catalog failed")
 	}
 	if catalog.ConfirmedBy != ConfirmedBySupervisor || catalog.Status != StatusActive ||

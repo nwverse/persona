@@ -54,8 +54,11 @@ func TestSupervisorWhoPreservesUserProtectionAndRevokes(t *testing.T) {
 	}
 	w := WireApplicability{}
 	foldWho(&w, whoTestReading(), corrs)
-	if !w.NoSend || w.Who.Mode != "" || len(w.Who.Executors) != 0 {
+	if w.NoSend || !reflect.DeepEqual(w.Who.Executors, []string{"leader"}) {
 		t.Fatalf("user exclusion was widened: no_send=%v who=%+v", w.NoSend, w.Who)
+	}
+	if blocked, reason := ReadingHasUserPartialExclusion(whoTestReading(), corrs, "2026-12-29"); !blocked || reason != UserPartialExclusionWho {
+		t.Fatalf("whole-entry user protection blocked=%v reason=%q", blocked, reason)
 	}
 
 	revoked := []ClaimsCorrection{

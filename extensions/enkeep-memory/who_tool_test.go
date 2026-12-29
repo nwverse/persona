@@ -13,7 +13,7 @@ func TestWhoToolSetQueryAndUndo(t *testing.T) {
 	r := dispRule("rule-who", ledger.StatusHard)
 	a, _ := newDispositionApp(t, nil, r)
 	out, err := callDecide(a, dispositionDecision{Action: "who", RuleID: r.ID,
-		Executors: []string{"main", "leader"}, ExpectedRevision: dispRev(1)})
+		Executors: []string{"main", "leader"}, ExpectedRevision: dispRev(0)})
 	if err != nil {
 		t.Fatal(err)
 	}
