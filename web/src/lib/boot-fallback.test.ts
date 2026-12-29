@@ -126,6 +126,11 @@ afterEach(() => {
 });
 
 describe("index.html zero-dependency boot guard", () => {
+  it("keeps optional chaining, arrow functions and for-of out of the classic boot guard", () => {
+    expect(bootScript).toBeDefined();
+    expect(bootScript).not.toMatch(/\?\.|=>|\bfor\s*\([^)]*\bof\b/);
+  });
+
   it("auto-recovers once when an entry /assets/ module script fails to load, then shows fallback instead of looping", async () => {
     const first = installBootGuard({
       href: "/persona/c1?token=jd_secret123456#token=should_stay_out",

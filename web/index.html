@@ -509,7 +509,10 @@
           clearTimeout(timer);
           if (observer) observer.disconnect();
           document.removeEventListener("visibilitychange", visibilityChanged);
-          try { navigator.serviceWorker?.removeEventListener?.("message", download); } catch (_) {}
+          try {
+            var sw = navigator.serviceWorker;
+            if (sw && sw.removeEventListener) sw.removeEventListener("message", download);
+          } catch (_) {}
         }
 
         var remaining = WATCHDOG_MS;
@@ -558,11 +561,14 @@
         document.addEventListener("visibilitychange", visibilityChanged);
         arm();
         try {
-          navigator.serviceWorker?.addEventListener?.("message", download);
+          var sw = navigator.serviceWorker;
+          if (sw && sw.addEventListener) sw.addEventListener("message", download);
         } catch (_) {}
         try {
           observer = new PerformanceObserver(function (list) {
-            for (var entry of list.getEntries()) {
+            var entries = list.getEntries();
+            for (var i = 0; i < entries.length; i++) {
+              var entry = entries[i];
               var url = new URL(entry.name);
               if (url.origin !== location.origin || !/\/assets\/[^/]+\.(js|css)$/.test(url.pathname)) continue;
               var kind = /\/(main|app-first|entry-first|entry-shared|first-screen|client-startup)-/.exec(url.pathname);
@@ -703,7 +709,7 @@
     </div>
     <script>
       if (window.__personaRecovery) window.__personaRecovery();
-      else window.__personaBootProgress("static-shell");
+      else if (window.__personaBootProgress) window.__personaBootProgress("static-shell");
     </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
