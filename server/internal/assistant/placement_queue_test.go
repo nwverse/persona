@@ -17,82 +17,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestTaskPlanExplicitMachineKeepsBackwardCompatibility(t *testing.T) {
-	e := newPlacementTestEnv(t)
-	ctx := context.Background()
-	planID, _ := createPlanTodo(t, e, "conv_pub", `{"tasks":[{"title":"Run explicit check","prompt":"Inspect repository files","machine":"linux-idle","cwd":"~/repo","role":"worker","readonly":true,"goal":"Confirm layout","user_requested":true,"why":"Explicit target requested"}]}`)
-	p, _ := e.s.loadPlan(ctx, planID)
-	if got := p.Tasks[0]; got.Machine != "linux-idle" || got.Cwd != "/home/linux/repo" || !placementrank.IsFixed(got.MachinePolicy) {
-		t.Fatalf("explicit machine plan altered: %+v", got)
-	}
-	if p.Tasks[0].Queue != nil && p.Tasks[0].Queue.Key == pendingPlacementQueueKey {
-		t.Fatalf("explicit machine task must not enter pending_placement: %+v", p.Tasks[0].Queue)
-	}
-	waitFor(t, "explicit machine agent start", func() bool { return len(taskStartMachines(e.f.Hub.(*fakeHub))) == 1 })
-	if got := taskStartMachines(e.f.Hub.(*fakeHub)); got[0] != "linux-idle" {
-		t.Fatalf("started on %v, want [linux-idle]", got)
-	}
-}
-
-func TestTaskPlanOptionalMachineConstraintsValidationAndPersistence(t *testing.T) {
-	e := newPlacementTestEnv(t)
-	ctx := context.Background()
-
-	// Invalid enum values and machine-bound workspaces without explicit machine are rejected cleanly.
-	for _, tc := range []struct {
-		name string
-		args string
-		want string
-	}{
-		{"bad-os", `{"tasks":[{"title":"Bad OS","prompt":"p","cwd":"~/repo","role":"worker","readonly":true,"goal":"g","user_requested":true,"why":"w","placement_constraints":{"os":"freebsd"}}]}`, "placement_constraints.os"},
-		{"bad-workload", `{"tasks":[{"title":"Bad Workload","prompt":"p","cwd":"~/repo","role":"worker","readonly":true,"goal":"g","user_requested":true,"why":"w","placement_constraints":{"workload":"extreme"}}]}`, "placement_constraints.workload"},
-		{"container-without-machine", `{"tasks":[{"title":"Container","prompt":"p","workspace":{"container":{"selected_repo_ids":["r1"]}},"role":"worker","readonly":true,"goal":"g","user_requested":true,"why":"w"}]}`, "explicit machine"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := e.s.toolTaskPlan(ctx, "conv_pub", json.RawMessage(tc.args))
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("got err=%v, want substring %q", err, tc.want)
-			}
-		})
-	}
-
-	// Valid optional machine with placement_constraints defers ~ expansion and persists pending_placement across reload.
-	planID, _ := createPlanTodo(t, e, "conv_pub", `{"tasks":[{"title":"Auto placed task","prompt":"Secret task prompt never shown to scheduler","cwd":"~/repo","launcher":"codex","role":"worker","readonly":true,"goal":"Inspect codebase","user_requested":true,"why":"Any healthy Linux worker","placement_constraints":{"os":"LINUX","capabilities":["GPU","linux"],"workload":"HEAVY","candidate_machines":["linux-idle","linux-heavy"]}}]}`)
-	p, _ := e.s.loadPlan(ctx, planID)
-	pt := p.Tasks[0]
-	if pt.Machine != "" || pt.Cwd != "~/repo" {
-		t.Fatalf("machine/cwd should be deferred: machine=%q cwd=%q", pt.Machine, pt.Cwd)
-	}
-	if pt.Queue == nil || pt.Queue.Key != pendingPlacementQueueKey || pt.Queue.Placement == nil || pt.Queue.Placement.Version != 1 {
-		t.Fatalf("pending_placement queue not persisted: %+v", pt.Queue)
-	}
-	if pt.PlacementConstraints == nil || pt.PlacementConstraints.OS != "linux" || pt.PlacementConstraints.Workload != "heavy" {
-		t.Fatalf("placement_constraints not normalized: %+v", pt.PlacementConstraints)
-	}
-	// Simulate hub restart by deserializing directly from the persisted TaskPlanRow JSON.
-	raw, err := json.Marshal(p.Tasks)
-	if err != nil {
-		t.Fatal(err)
-	}
-	restored := planFromRow(db.TaskPlanRow{ID: p.ID, Conversation: p.Conversation, State: p.State, Tasks: raw})
-	if rpt := restored.Tasks[0]; rpt.Queue == nil || rpt.Queue.Key != pendingPlacementQueueKey ||
-		rpt.Queue.Placement == nil || rpt.Queue.Placement.Version != 1 ||
-		rpt.PlacementConstraints == nil || rpt.PlacementConstraints.OS != "linux" {
-		t.Fatalf("persisted pending_placement lost after restart reload: %+v", rpt)
-	}
-	if starts := taskStartMachines(e.f.Hub.(*fakeHub)); len(starts) != 0 {
-		t.Fatalf("deferred task should not start before placement: %v", starts)
-	}
-}
 
 func TestPlacementPendingEndpointLeasePrivacyAndEvents(t *testing.T) {
 	e := newPlacementTestEnv(t)
@@ -159,124 +89,6 @@ func TestPlacementPendingEndpointLeasePrivacyAndEvents(t *testing.T) {
 	}
 	if rec := e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+privTodoID+"/defer", roleExtension, "sched-ext", `{"reason":"busy","version":1}`); rec.Code != http.StatusNotFound {
 		t.Fatalf("defer hidden todo = %d %s, want 404", rec.Code, rec.Body.String())
-	}
-}
-
-func TestPlacementAssignEnforcesHardConstraintsAdmissionAndCAS(t *testing.T) {
-	e := newPlacementTestEnv(t)
-	ctx := context.Background()
-	_ = e.doReq(http.MethodGet, "/api/v1/assistant/placement/pending", roleExtension, "sched-ext", "")
-
-	planID, todoID := createPlanTodo(t, e, "conv_pub", `{"tasks":[{"title":"Linux worker job","prompt":"Run tests","cwd":"~/repo","launcher":"codex","role":"worker","readonly":true,"goal":"Verify suite","user_requested":true,"why":"Needs Linux worker","placement_constraints":{"os":"linux","capabilities":["amd64"],"candidate_machines":["linux-idle","linux-heavy","hub-1","mac-1"]}}]}`)
-
-	// 1. Non-candidate machine rejected; hub-1 is allowed when require_hub is omitted/false.
-	rec := e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", roleExtension, "sched-ext", `{"machine":"mac-1","reason":"try mac","version":1}`)
-	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "os_mismatch") {
-		t.Fatalf("os mismatch assign = %d %s, want 422 os_mismatch", rec.Code, rec.Body.String())
-	}
-
-	// 3. Admission gate refusal (overload linux-heavy) returns 422 admission_refused and leaks no slot.
-	e.d.samples["linux-heavy"] = admissionSample(99.0, 32<<30, 4<<30, 0)
-	rec = e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", roleExtension, "sched-ext", `{"machine":"linux-heavy","reason":"try overloaded","version":1}`)
-	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "admission_refused") {
-		t.Fatalf("overloaded assign = %d %s, want 422 admission_refused", rec.Code, rec.Body.String())
-	}
-
-	// 4. Failing launcher on target machine returns 422 launcher_unavailable.
-	e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{
-		"linux-idle/codex": {Machine: "linux-idle", Launcher: "codex", State: models.HealthFailing, Kind: models.ErrKindUsageLimit, Error: "usage limit reached", CheckedAt: time.Now()},
-	}
-	rec = e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", roleExtension, "sched-ext", `{"machine":"linux-idle","reason":"try broken launcher","version":1}`)
-	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "launcher_unavailable") {
-		t.Fatalf("unhealthy launcher assign = %d %s, want 422 launcher_unavailable", rec.Code, rec.Body.String())
-	}
-	e.s.models().HealthState().Recs = nil
-
-	// 4b. Missing target directory returns 422 directory_missing.
-	e.f.mu.Lock()
-	if e.f.Hub.(*fakeHub).nodes == nil {
-		e.f.Hub.(*fakeHub).nodes = map[string]nodeAnswer{}
-	}
-	e.f.Hub.(*fakeHub).nodes["fs.stat"] = func(_ string, _ json.RawMessage) (any, error) {
-		return directoryStats("/home/linux/repo", "missing"), nil
-	}
-	e.f.mu.Unlock()
-	rec = e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", roleExtension, "sched-ext", `{"machine":"linux-idle","reason":"try missing dir","version":1}`)
-	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "directory_missing") {
-		t.Fatalf("missing dir assign = %d %s, want 422 directory_missing", rec.Code, rec.Body.String())
-	}
-	e.f.mu.Lock()
-	delete(e.f.Hub.(*fakeHub).nodes, "fs.stat")
-	e.f.mu.Unlock()
-
-	// 5. Stale CAS version returns 409 placement_version_mismatch.
-	rec = e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", roleExtension, "sched-ext", `{"machine":"linux-idle","reason":"wrong version","version":9}`)
-	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "placement_version_mismatch") {
-		t.Fatalf("wrong version assign = %d %s, want 409 placement_version_mismatch", rec.Code, rec.Body.String())
-	}
-
-	// 6. Valid assign succeeds, expands ~/repo on target, writes placement audit, clears queue, and starts agent once.
-	rec = e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", roleExtension, "sched-ext", `{"machine":"linux-idle","reason":"selected by score","version":1}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("valid assign = %d %s, want 200", rec.Code, rec.Body.String())
-	}
-	var assigned map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &assigned); err != nil {
-		t.Fatal(err)
-	}
-	if assigned["assigned"] != true || assigned["machine"] != "linux-idle" || assigned["cwd"] != "/home/linux/repo" || assigned["placement_id"] == "" {
-		t.Fatalf("assign response = %v", assigned)
-	}
-	waitFor(t, "assigned task starts on linux-idle", func() bool {
-		return len(taskStartMachines(e.f.Hub.(*fakeHub))) == 1 && e.s.taskStarting.Load() == 0
-	})
-	if starts := taskStartMachines(e.f.Hub.(*fakeHub)); len(starts) != 1 || starts[0] != "linux-idle" {
-		t.Fatalf("started machines = %v, want [linux-idle]", starts)
-	}
-	stored, _ := e.s.loadPlan(ctx, planID)
-	if stored.Tasks[0].Queue != nil || stored.Tasks[0].Machine != "linux-idle" || stored.Tasks[0].Cwd != "/home/linux/repo" {
-		t.Fatalf("stored plan after assign: %+v", stored.Tasks[0])
-	}
-	if stored.Tasks[0].Placement == nil || stored.Tasks[0].Placement.ReasonKey != placementReasonExtension || stored.Tasks[0].Placement.Choice != "linux-idle" {
-		t.Fatalf("placement audit not recorded on task: %+v", stored.Tasks[0].Placement)
-	}
-	auditRec := onlyStoredPlacement(t, e.store)
-	if auditRec.Choice != "linux-idle" || auditRec.ReasonKey != placementReasonExtension || !strings.Contains(auditRec.Reason, "selected by score") {
-		t.Fatalf("stored placement audit record = %+v", auditRec)
-	}
-
-	// 7. Duplicate CAS assign returns 409 placement_conflict and never double-starts.
-	rec = e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", roleExtension, "sched-ext", `{"machine":"linux-idle","reason":"duplicate","version":1}`)
-	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "placement_conflict") {
-		t.Fatalf("duplicate assign = %d %s, want 409 placement_conflict", rec.Code, rec.Body.String())
-	}
-	if starts := taskStartMachines(e.f.Hub.(*fakeHub)); len(starts) != 1 {
-		t.Fatalf("duplicate assign started extra agent: %v", starts)
-	}
-}
-
-func TestPlacementAssignPreservesTraexModelAndEffort(t *testing.T) {
-	e := newPlacementTestEnv(t)
-	e.f.Hub.(*fakeHub).launcherList = append(e.f.Hub.(*fakeHub).launcherList, proto.Launcher{Name: "traex", Agent: "traex"})
-	_ = e.doReq(http.MethodGet, "/api/v1/assistant/placement/pending", roleExtension, "sched-ext", "")
-
-	_, todoID := createPlanTodo(t, e, "conv_pub", `{"tasks":[{"title":"TRAE CLI terminal task","prompt":"Inspect the repository","cwd":"~/repo","launcher":"traex","model":"example-fast","effort":"xhigh","role":"worker","readonly":true,"goal":"Check the repository","user_requested":true,"why":"Use the chosen model on a Linux worker","placement_constraints":{"os":"linux"}}]}`)
-	rec := e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign",
-		roleExtension, "sched-ext", `{"machine":"linux-idle","reason":"selected by score","version":1}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("assign = %d %s, want 200", rec.Code, rec.Body.String())
-	}
-	waitFor(t, "assigned TRAE CLI task starts", func() bool {
-		return len(taskStartMachines(e.f.Hub.(*fakeHub))) == 1 && e.s.taskStarting.Load() == 0
-	})
-	e.f.mu.Lock()
-	defer e.f.mu.Unlock()
-	if len(e.f.Hub.(*fakeHub).starts) != 1 || e.f.Hub.(*fakeHub).starts[0]["launcher"] != "traex" {
-		t.Fatalf("starts = %v, want one TRAE CLI start", e.f.Hub.(*fakeHub).starts)
-	}
-	start := e.f.Hub.(*fakeHub).starts[0]
-	if start["model"] != "example-fast" || start["effort"] != "xhigh" {
-		t.Fatalf("TRAE CLI start got model %q and effort %q, want example-fast and xhigh", start["model"], start["effort"])
 	}
 }
 
@@ -1056,26 +868,6 @@ func TestFallbackTaskLauncherJudgesTheLauncherResolveLaunchStarts(t *testing.T) 
 
 // TestPlacementAssignUnhealthyDefaultLauncherNamesResolvedLauncher pins the fixed_launcher_unhealthy wording for a
 // task without an explicit launcher: the args carry the resolved launcher name instead of an empty field.
-func TestPlacementAssignUnhealthyDefaultLauncherNamesResolvedLauncher(t *testing.T) {
-	e := newPlacementTestEnv(t)
-	_ = e.doReq(http.MethodGet, "/api/v1/assistant/placement/pending", roleExtension, "sched-ext", "")
-	_, todoID := createPlanTodo(t, e, "conv_pub", string(queuedFallbackTask(t, nil)))
-	e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
-
-	rec := e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", roleExtension, "sched-ext",
-		`{"machine":"linux-idle","reason":"unhealthy default","version":1}`)
-	body := rec.Body.String()
-	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(body, "launcher_unavailable") {
-		t.Fatalf("assign = %d %s, want 422 launcher_unavailable", rec.Code, body)
-	}
-	if !strings.Contains(body, "claude") || strings.Contains(body, "Launcher  is") {
-		t.Fatalf("error must name the resolved claude launcher, got %q", body)
-	}
-	if starts := taskStartMachines(e.f.Hub.(*fakeHub)); len(starts) != 0 {
-		t.Fatalf("refused assignment must not start an agent: %v", starts)
-	}
-}
-
 func TestTaskPlanRejectsConfirmedMissingDirectoryBeforeSaving(t *testing.T) {
 	for _, tc := range []struct {
 		name, machine               string

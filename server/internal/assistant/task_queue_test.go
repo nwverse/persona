@@ -23,11 +23,6 @@ import (
 )
 
 // busyStale reports metrics older than the freshness window: an unknown-state line that keeps the queue bound.
-func busyStale(d *resourceDevs) {
-	busyOverloaded(d)
-	d.samples["busy"].T = time.Now().Add(-admissionSampleFresh - time.Minute).Unix()
-}
-
 // An admission-gate refusal parks the task: it is not failed, gets no failure receipt, and the plan carries the queue.
 func TestAdmissionQueueParksInsteadOfFailing(t *testing.T) {
 	s, f, d := admissionHub(t)
@@ -598,16 +593,6 @@ func directionFullQueued(t *testing.T, s *Service, d *resourceDevs) *TaskPlan {
 		t.Fatal("precondition: NextAt is in the future")
 	}
 	return p
-}
-
-// loadedQueue reads plan id's single task's queue record back from the service.
-func loadedQueue(t *testing.T, s *Service, id string) *TaskQueue {
-	t.Helper()
-	loaded, err := s.loadPlan(context.Background(), id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return loaded.Tasks[0].Queue
 }
 
 // admissionHubWithStore builds an admissionHub backed by st so tests that need stored model profiles or todo-run hooks
