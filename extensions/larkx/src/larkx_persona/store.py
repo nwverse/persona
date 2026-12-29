@@ -17,11 +17,13 @@ CREATE TABLE IF NOT EXISTS messages (
   type TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', at REAL NOT NULL DEFAULT 0,
   root TEXT NOT NULL DEFAULT '', parent TEXT NOT NULL DEFAULT '', at_me INTEGER NOT NULL DEFAULT 0,
   media TEXT NOT NULL DEFAULT '[]', mentions TEXT NOT NULL DEFAULT '[]', markdown TEXT NOT NULL DEFAULT '',
-  in_topic INTEGER NOT NULL DEFAULT 0);
+  parts TEXT NOT NULL DEFAULT '[]', in_topic INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat, position);
 CREATE INDEX IF NOT EXISTS messages_topic ON messages (chat, root) WHERE root NOT IN ('', '0');
 CREATE TABLE IF NOT EXISTS names (id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sends (key TEXT PRIMARY KEY, result TEXT, account TEXT, owner TEXT);
+CREATE TABLE IF NOT EXISTS pending_reactions (
+  account TEXT NOT NULL, request TEXT NOT NULL, receipt TEXT NOT NULL UNIQUE, PRIMARY KEY (account, request));
 CREATE TABLE IF NOT EXISTS guest_requests (
   id TEXT PRIMARY KEY, chat TEXT NOT NULL, sender TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0,
   created_at REAL NOT NULL DEFAULT 0);
@@ -127,6 +129,9 @@ class Store:
         # Older messages have no verified safe Markdown representation and keep their original plain-text display.
         if "markdown" not in columns:
             self._db.execute("ALTER TABLE messages ADD COLUMN markdown TEXT NOT NULL DEFAULT ''")
+        # Older messages carry no structured Persona Message parts and keep their plain-text display.
+        if "parts" not in columns:
+            self._db.execute("ALTER TABLE messages ADD COLUMN parts TEXT NOT NULL DEFAULT '[]'")
         # Older messages have no explicit thread-membership signal; treat them as non-topic unless normalized with one.
         if "in_topic" not in columns:
             self._db.execute("ALTER TABLE messages ADD COLUMN in_topic INTEGER NOT NULL DEFAULT 0")
@@ -187,13 +192,14 @@ class Store:
         deleted = 1 if m.get("deleted") else 0
         inserted = self._do(
             "INSERT OR IGNORE INTO messages (id, chat, position, sender, sender_name, mine, type, text, at, root, parent,"
-            " at_me, at_all, sender_type, recalled, deleted, media, mentions, markdown, in_topic, history_only)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " at_me, at_all, sender_type, recalled, deleted, media, mentions, markdown, parts, in_topic, history_only)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             m["id"], m["chat"], m.get("position") or 0, m.get("sender") or "", sender_name, 1 if mine else 0,
             m.get("type") or "", m.get("text") or "", m.get("at") or 0, m.get("root") or "", m.get("parent") or "",
             1 if m.get("at_me") else 0, 1 if m.get("at_all") else 0, m.get("sender_type") or "",
             recalled, deleted, json.dumps(m.get("media") or [], ensure_ascii=False),
             json.dumps(m.get("mentions") or [], ensure_ascii=False), m.get("markdown") or "",
+            json.dumps(m.get("parts") or [], ensure_ascii=False),
             1 if m.get("in_topic") else 0, int(history_only)) > 0
         if not inserted and (recalled or deleted):
             self._do("UPDATE messages SET recalled = MAX(recalled, ?), deleted = MAX(deleted, ?) WHERE id = ?",
@@ -207,7 +213,8 @@ class Store:
         self._do("UPDATE messages SET deleted = 1 WHERE id = ?", str(msg_id))
 
     def update_message_text(self, msg_id, text):
-        self._do("UPDATE messages SET text = ? WHERE id = ?", str(text), str(msg_id))
+        # Edited text no longer matches parsed POST parts or its Markdown rendering; rebuild from text.
+        self._do("UPDATE messages SET text = ?, markdown = '', parts = '[]' WHERE id = ?", str(text), str(msg_id))
 
     def repair_card(self, m, previous):
         self._do("UPDATE messages SET text=? WHERE chat=? AND id=? AND position=? AND type='CARD' AND text=?",
@@ -469,6 +476,7 @@ class Store:
                 cur = self._db.execute("DELETE FROM messages WHERE at < ? AND (history_only = 1 OR seq <= ?)", (before_at, upto_seq))
             gone = cur.rowcount
             self._db.execute("DELETE FROM reactions WHERE id NOT IN (SELECT id FROM messages)")
+            self._db.execute("DELETE FROM pending_reactions WHERE request NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM guest_requests WHERE id NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM trusted_requests WHERE id NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM meta WHERE key GLOB 'route:*' AND substr(key, 7) NOT IN (SELECT id FROM messages)")
@@ -545,6 +553,21 @@ class Store:
         """True when key was taken for a send, whatever that send ended with."""
         return self._one("SELECT 1 FROM sends WHERE key = ? AND (account IS NULL OR owner IS NOT NULL)", key) is not None
 
+    def defer_reaction(self, account, request, receipt):
+        """Retries and split replies share one receipt for this account and request."""
+        with self._lock, self._db:
+            self._db.execute("INSERT OR IGNORE INTO pending_reactions VALUES (?, ?, ?)", (account, request, receipt))
+            return self._db.execute("SELECT receipt FROM pending_reactions WHERE account = ? AND request = ?",
+                                    (account, request)).fetchone()["receipt"]
+
+    def pending_reaction(self, account, receipt):
+        """An absent row is settled. Hide the request when its account is signed out."""
+        return self._one("SELECT CASE WHEN account = ? THEN request END AS request "
+                         "FROM pending_reactions WHERE receipt = ?", account, receipt)
+
+    def clear_reaction(self, account, request):
+        self._do("DELETE FROM pending_reactions WHERE account = ? AND request = ?", account, request)
+
     def register_guest_request(self, msg_id, chat, sender, created_at):
         """Records a request handed to the hub. The row is durable so a later answer can be checked after a restart."""
         self._do(
@@ -598,6 +621,11 @@ def _message(row):
     row = dict(row)
     row["media"] = json.loads(row.get("media") or "[]")
     row["mentions"] = json.loads(row.get("mentions") or "[]")
+    try:
+        parts = json.loads(row.get("parts") or "[]")
+    except (TypeError, ValueError):
+        parts = []
+    row["parts"] = parts if isinstance(parts, list) else []
     row["mine"] = bool(row.get("mine"))
     row["at_me"] = bool(row.get("at_me"))
     row["at_all"] = bool(row.get("at_all"))
