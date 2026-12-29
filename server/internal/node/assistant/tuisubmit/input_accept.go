@@ -287,3 +287,17 @@ func RecoverSession(ctx context.Context, path string) (waiting, settled, quarant
 	retry, outcomes, err := j.Recover(ctx)
 	return len(retry) != 0, len(outcomes) != 0, j.Quarantined(), err == nil
 }
+
+// AcceptUserLine attaches the owner metadata to a prepared input. Only
+// use this line when the journal accepted it.
+func AcceptUserLine(path string, message map[string]any, owner string, at, hubAt time.Time) ([]byte, error) {
+	message["client_msg_id"], message["sent_at"] = owner, at
+	if !hubAt.IsZero() {
+		message["hub_input_at"] = hubAt
+	}
+	owned, err := json.Marshal(message)
+	if err != nil {
+		return nil, err
+	}
+	return owned, AcceptInput(path, owned)
+}

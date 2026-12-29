@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"slices"
@@ -33,13 +34,14 @@ func init() { nodeRPC("assistant.cancel_supervision", (*Node).assistantCancelSup
 // assistantInput is one user message written to claude: its id, what the user wrote and the message's content
 // (the live snapshot, any images, the words) to write it again.
 type assistantInput struct {
-	hubAt   time.Time // Original hub receipt, unchanged across process starts and queue rewrites.
-	id      string
-	text    string
-	images  []proto.Image
-	content []map[string]any
-	queued  bool      // Claude Code said it queued it, and has not started it yet
-	at      time.Time // when it was written
+	deliveryID string    // Stable across fresh CLI lifecycle IDs.
+	hubAt      time.Time // Original hub receipt, unchanged across process starts and queue rewrites.
+	id         string
+	text       string
+	images     []proto.Image
+	content    []map[string]any
+	queued     bool      // Claude Code said it queued it, and has not started it yet
+	at         time.Time // when it was written
 	// supervision: the message came from the manager as a supervision message (its structured message source, not its
 	// words), so the manager can take it back while it has not started (assistantCancelSupervision).
 	supervision bool
@@ -60,6 +62,7 @@ type assistantInput struct {
 func (p *assistantProc) writeInput(in assistantInput) error {
 	in.queued, in.at = false, time.Now()
 	in.id, in.turn = in.turn.MessageID(newUUID())
+	in.deliveryID = cmp.Or(in.deliveryID, in.id)
 	if in.beforeWrite != nil {
 		if err := in.beforeWrite(); err != nil {
 			return err
@@ -69,14 +72,9 @@ func (p *assistantProc) writeInput(in assistantInput) error {
 		"message": map[string]any{"role": "user", "content": in.content}}
 	line, _ := json.Marshal(message)
 	if p.inputJournal != "" && in.recoverID != "" {
-		message["client_msg_id"], message["sent_at"] = in.recoverID, in.at
-		if !in.hubAt.IsZero() {
-			message["hub_input_at"] = in.hubAt
-		}
-		owned, _ := json.Marshal(message)
-		if err := tuisubmit.AcceptInput(p.inputJournal, owned); err == nil {
+		if owned, err := tuisubmit.AcceptUserLine(p.inputJournal, message, in.recoverID, in.at, in.hubAt); err == nil {
 			line = owned
-		} // else it goes in untracked, and its receipt stays unconfirmed
+		}
 	}
 	p.mu.Lock()
 	p.written = slices.DeleteFunc(p.written, func(w assistantInput) bool { return !w.queued && time.Since(w.at) > nodeassistant.InputKeep })
@@ -216,17 +214,11 @@ func (n *Node) assistantWithdraw(ctx context.Context, id, clientMsgID string) (p
 // cancelQueued drops a waiting message from claude's queue: false when it was not waiting any more.
 func (p *assistantProc) cancelQueued(ctx context.Context, id string) (bool, error) {
 	raw, err := p.controlAnswer(ctx, map[string]any{"subtype": "cancel_async_message", "message_uuid": id})
-	if err != nil {
-		return false, err
+	cancelled, err := nodeassistant.CancellationResult(raw, err)
+	if cancelled {
+		p.commandLifecycle(id, "cancelled")
 	}
-	var a struct {
-		Cancelled bool `json:"cancelled"`
-	}
-	_ = json.Unmarshal(raw, &a)
-	if a.Cancelled {
-		p.commandLifecycle(id, "cancelled") // its own line follows; the list should not show it meanwhile
-	}
-	return a.Cancelled, nil
+	return cancelled, err
 }
 
 // writeQueuedAgain writes a cancelled message again, at the end of the queue. The turn may have ended meanwhile: it
@@ -356,7 +348,7 @@ func (d w122QueueDeps) W122WriteAgain(ctx context.Context, process any, item nod
 	return d.n.writeQueuedAgain(p, w)
 }
 func (d w122QueueDeps) W122NotifySessions()                    { d.n.notifySessions() }
-func (d w122QueueDeps) W122Logf(format string, args ...any)    { d.n.logf(format, args...) }
+func (d w122QueueDeps) W122JournalPath(id string) string       { return d.n.tuiInputPath(id) }
 func (d w122QueueDeps) W122Refusal(code, message string) error { return refusal(code, message, nil) }
 
 type w122QueueProcAdapter struct{ p *assistantProc }
@@ -395,7 +387,7 @@ func (a w122QueueProcAdapter) WriteUrgent(ctx context.Context, raw any) error {
 func w122QueueItems(inputs []assistantInput) []nodeassistant.W122QueueItem {
 	out := make([]nodeassistant.W122QueueItem, 0, len(inputs))
 	for _, w := range inputs {
-		out = append(out, nodeassistant.NewW122QueueItem(w.id, w.text, w.images, w.urgent, w))
+		out = append(out, nodeassistant.NewW122QueueItem(w.id, w.text, w.images, w.urgent, w).WithDeliveryID(w.deliveryID))
 	}
 	return out
 }

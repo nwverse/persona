@@ -2170,7 +2170,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		content = append(content, map[string]any{"type": "text", "text": wireText})
 	}
 	skillOwner, _ := ctx.Value(skillOwnerKey{}).(string)
-	in := assistantInput{text: text, images: images, content: content, supervision: ctx.Value(supervisionDeliveryKey{}) == true, skillOwner: skillOwner, beforeWrite: turnresume.BeforeWriteHook(ctx, n, id), turn: runtimeextras.InputOf(ctx, clientMsgIDFrom(ctx))}
+	in := assistantInput{deliveryID: clientMsgIDFrom(ctx), text: text, images: images, content: content, supervision: ctx.Value(supervisionDeliveryKey{}) == true, skillOwner: skillOwner, beforeWrite: turnresume.BeforeWriteHook(ctx, n, id), turn: runtimeextras.InputOf(ctx, clientMsgIDFrom(ctx))}
 	n.dropNativeSuggestion(id)
 	noteAssistantTurnBackground(p, text, in.supervision)
 	in.recoverID = n.tuiOwnerInput(ctx, p, text)
@@ -2280,6 +2280,13 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			sentAt := time.Now()
 			if a2aOpt.urgent() && wasBusy {
 				werr = n.writeUrgentInput(ctx, p, in)
+				if werr != nil {
+					n.scheduleTUIInputReports(id)
+					if !nodeassistant.UrgentAccepted(werr) {
+						return "", werr
+					}
+					werr = nil
+				}
 			} else {
 				werr = p.writeInput(in) // a new id each attempt: a process that died may have written the last one down
 			}

@@ -31,16 +31,16 @@ func W122QueueTexts[T W122QueueText](q []T) []string {
 // W122QueueItem is the portable projection of one queued input. Raw carries
 // the root assistantInput for writes that must preserve its full content.
 type W122QueueItem struct {
-	id     string
-	text   string
-	images []proto.Image
-	urgent bool
-	raw    any
+	id, delivery string
+	text         string
+	images       []proto.Image
+	urgent       bool
+	raw          any
 }
 
 // NewW122QueueItem builds a queue-item projection.
 func NewW122QueueItem(id, text string, images []proto.Image, urgent bool, raw any) W122QueueItem {
-	return W122QueueItem{id: id, text: text, images: images, urgent: urgent, raw: raw}
+	return W122QueueItem{id: id, delivery: id, text: text, images: images, urgent: urgent, raw: raw}
 }
 
 // ID returns the message id.
@@ -81,7 +81,7 @@ type W122QueueDeps interface {
 	W122CodexEdit(ctx context.Context, process any, keep []int, expected []string) (proto.QueueEdit, error)
 	W122WriteAgain(ctx context.Context, process any, item W122QueueItem) error
 	W122NotifySessions()
-	W122Logf(format string, args ...any)
+	W122JournalPath(id string) string
 	W122Refusal(code, message string) error
 }
 
@@ -168,6 +168,13 @@ func W122QueueEdit(d W122QueueDeps, ctx context.Context, id string, keep []int, 
 		}
 		again = keep[same:]
 	}
+	var change *queueChange
+	if len(again) > 0 {
+		change, err = stageChange(ctx, d, id, queue[same:])
+		if err != nil {
+			return answer, err
+		}
+	}
 	cancelled := map[int]bool{}
 	taken := false
 	mutated := false
@@ -180,10 +187,16 @@ func W122QueueEdit(d W122QueueDeps, ctx context.Context, id string, keep []int, 
 	for _, i := range drop {
 		ok, err := p.Cancel(ctx, queue[i].ID())
 		if err != nil {
+			if change != nil {
+				change.pending[queue[i].id] = true
+			}
 			cancelErr = err
 			break
 		}
 		cancelled[i] = ok
+		if change != nil && ok && seen[i] {
+			change.pending[queue[i].id] = true
+		}
 		if ok {
 			mutated = true
 		} else if !seen[i] {
@@ -198,13 +211,18 @@ func W122QueueEdit(d W122QueueDeps, ctx context.Context, id string, keep []int, 
 			writeErr = err
 			break
 		}
+		if cancelErr == nil {
+			delete(change.pending, queue[i].id)
+		}
 		mutated = true
+	}
+	if change != nil {
+		if err := change.settle(false, cancelErr, writeErr); err != nil {
+			return answer, err
+		}
 	}
 	if cancelErr != nil {
 		return answer, cancelErr
-	}
-	if writeErr != nil {
-		return answer, writeErr
 	}
 	if taken {
 		return answer, d.W122Refusal("queue_taken", "Persona has taken that message in already")
@@ -257,31 +275,5 @@ func W122QueueWriteUrgent(d W122QueueDeps, ctx context.Context, q W122QueueProc,
 	if firstNormal < 0 {
 		return q.WriteUrgent(ctx, in)
 	}
-	var displaced []W122QueueItem
-	for i := firstNormal; i < len(queue); i++ {
-		ok, err := q.Cancel(ctx, queue[i].ID())
-		if err != nil {
-			// Best-effort restore any already cancelled inputs before reporting the error.
-			for _, w := range displaced {
-				_ = d.W122WriteAgain(ctx, q.Raw(), w)
-			}
-			return err
-		}
-		if ok {
-			displaced = append(displaced, queue[i])
-		}
-	}
-	if err := q.WriteUrgent(ctx, in); err != nil {
-		for _, w := range displaced {
-			_ = d.W122WriteAgain(ctx, q.Raw(), w)
-		}
-		return err
-	}
-	for _, w := range displaced {
-		if err := d.W122WriteAgain(ctx, q.Raw(), w); err != nil {
-			d.W122Logf("assistant %s: re-queue displaced normal input: %v", q.ShortID(), err)
-		}
-	}
-	d.W122NotifySessions()
-	return nil
+	return insertUrgent(d, ctx, q, in, queue[firstNormal:])
 }
