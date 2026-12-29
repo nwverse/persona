@@ -8,7 +8,7 @@
 import { bounded, cachedAsset, fetchAsset, openCache } from "./lib/sw-assets";
 import { clickNotification, type ClickClients } from "./lib/sw-click";
 import { pushedNotification } from "./lib/sw-push";
-import { ASSET_CACHE, ASSET_LIMIT, assetsIn, SHELL_CACHE, SHELL_TIMEOUT_MS, strategy } from "./lib/sw-routes";
+import { afterPaintIn, ASSET_CACHE, ASSET_LIMIT, assetsIn, SHELL_CACHE, SHELL_TIMEOUT_MS, strategy } from "./lib/sw-routes";
 import { dropShellIfMissingAsset, isCacheableAsset, keepCompleteShell, onKeepShellMessage, pageFirst, shellKeeper, shellResponse, trimAssetCache, verifiedCachedShell, type CacheLike } from "./lib/sw-shell";
 
 // The tsconfig has the DOM's types, not the worker's: the few this file uses.
@@ -49,11 +49,11 @@ const downloading = new Map<string, Promise<unknown>>();
 let askedAt = 0;
 const pageRequests = { pending: (url: string) => downloading.get(url), lastAsked: () => askedAt };
 
-// Keeps a fresh shell only after all startup assets it references are cached in ASSET_CACHE.
+// Startup assets are required. Keep the after-paint files on a best-effort basis for offline visits.
 async function keepShell(res: Response) {
   const [shells, assets] = await Promise.all([openCache(SHELL_CACHE), openCache(ASSET_CACHE)]);
   const download = pageFirst(assets, 2000, fetchAsset, [], pageRequests);
-  return bounded(keepCompleteShell(res, shells, assets, download, ASSET_LIMIT, assetsIn), 25_000);
+  return bounded(keepCompleteShell(res, shells, assets, download, ASSET_LIMIT, assetsIn, afterPaintIn), 25_000);
 }
 
 // Give the hub the same response budget as a navigation so a stalled fetch cannot block later messages.
@@ -80,9 +80,13 @@ async function trim(cache: CacheLike) {
   let keep: Set<string> | undefined;
   try {
     const saved = await (await openCache(SHELL_CACHE)).match("/", { ignoreVary: true });
-    if (saved) keep = new Set(assetsIn(await saved.clone().text()));
+    if (saved) {
+      const html = await bounded(saved.clone().text());
+      keep = new Set([...assetsIn(html), ...afterPaintIn(html)]);
+    }
   } catch {
-    // trim without protection if shell cache cannot be read
+    // A cache timeout gives no evidence that the saved shell is disposable.
+    return;
   }
   await trimAssetCache(cache, ASSET_LIMIT, keep);
 }
