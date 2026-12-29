@@ -197,12 +197,12 @@ final class WorkoutReports {
             if let cap = activeHub.surfaceCapabilitiesConfig, cap != activeHub.config { return nil }
             // Only fall back to durable eligibility while awaiting a handshake (suspended/cold wake).
             guard activeHub.isAwaitingHello else { return nil }
-            guard let durable = eligibility.activeEligibleScope, durable.group == activeHub.group else { return nil }
+            guard let durable = eligibility.activeHealthModuleScope, durable.group == activeHub.group else { return nil }
             let scope = HubScope(group: durable.group, hubID: durable.hubID)
             return serverState(for: scope)?.enabledAt != nil ? scope : nil
         }
         // Cold launch before AppModel.start() populates links.
-        guard let durable = eligibility.activeEligibleScope else { return nil }
+        guard let durable = eligibility.activeHealthModuleScope else { return nil }
         let scope = HubScope(group: durable.group, hubID: durable.hubID)
         return serverState(for: scope)?.enabledAt != nil ? scope : nil
     }
@@ -255,9 +255,7 @@ final class WorkoutReports {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSON.encoder.encode(next).write(to: file, options: [.atomic, .completeFileProtection])
         state = next
-        if UserDefaults.standard.bool(forKey: resetKey) {
-            UserDefaults.standard.removeObject(forKey: resetKey)
-        }
+        UserDefaults.standard.removePref(PrefKey<Bool>(resetKey, default: false))
     }
 
     func setEnabled(_ enabled: Bool, model: AppModel) async {
@@ -343,7 +341,7 @@ final class WorkoutReports {
             try save(next)
             loadError = nil
         } catch {
-            UserDefaults.standard.set(true, forKey: resetKey)
+            UserDefaults.standard.setPref(true, for: PrefKey<Bool>(resetKey, default: false))
             loadError = String(localized: "Couldn't read workout report settings. Turn the feature on again to start fresh.")
         }
     }

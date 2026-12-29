@@ -268,7 +268,7 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 | Kernel slots (`settings`, `feature`, `hub_routes`, `mcp_tools`, `background_jobs`, `record_collections`, module schedules) | every module | Not loaded: no setting, route, tool, job, schedule registration or record access, and its `module.<id>` flag is gone from the hello |
 | `server/internal/builtinext` (`RegisterStandard`, `ProvideVoice`) | `volc`, `voice` | The built-in extension is not registered or started; no meeting transcribes with it |
 | `server/internal/builtinext` (`AddProgram`) | `volc`, `voice` | The extension host starts no `personad volc` / `personad voice`, a `hub.json` entry's included (`ProgramOff`: it fails as the unknown subcommand would). The subcommand stays in the binary |
-| `server/internal/builtinext` (`RegisterBuiltinProgramModulePresent`) | `computer-use`, `phone-extra` | The extension manager withdraws the programs the module owns (`ego` and `cua`; `iphone`, whose stored consents can still be withdrawn): their tools and surfaces go, as in a build without the module, where the tag-free ownership finds no provider present |
+| `server/internal/builtinext` (`RegisterBuiltinProgramModulePresent`) | `computer-use`, `phone-extra` | The extension manager withdraws the programs the module owns (`ego` and `cua`; `iphone`, whose stored consents can still be withdrawn): their tools and surfaces go, as in a build without the module, where the tag-free ownership finds no provider present. The module registers its programs' manifests here (`internal/modules/<id>/programs/<program>`), so switched off they stay listed with their settings, and a build without the module lists no such extension and leaves the saved row unread and unchanged |
 | `server/internal/botport` | `lark` | No bot client is made: the bot cannot be bound, registered or started |
 | `server/internal/botport` (`MeetingService.MeetingProvider`, the core's `meetingwire.Provider` seam) | `lark` | No meeting provider: the meetings routes (`/api/v1/meetings/`) answer `meetings_off`, `meetings_join` is gone from the hello, and the kept bookings stay untouched until the module returns |
 | `server/internal/cliport` | `lark` | `lark.cli` is not read (logged at start), the extension host's lark-cli integration is off and the knowledge base's Lark import (`kb.lark_minutes`) logs that and skips its runs |
@@ -866,7 +866,10 @@ and explicitly claimed by the owner (X5-A).
   and Health capabilities are not announced, Health tools are absent, and no Health reminders run
   (`server/internal/assistant/health_module_test.go`). The phone's own health and workout tools are not part of the
   extension: they follow the owner's Health switch alone, which the manager reports to the hub as the `phone_health`
-  capability, claimed or not (`server/internal/hub/taskcaps/phone_tool_policy.go`). Existing data stays untouched in PostgreSQL and remains
+  capability, claimed or not (`server/internal/hub/taskcaps/phone_tool_policy.go`), and the hub advertises `phone_health`
+  to clients as a manager-only feature (`server/internal/assistantwire/manager_features.go`) so phones can show the
+  Apple Health toggle and register `phone_health_*` / `phone_workout*` / `phone_medications` tools without announcing
+  `module.health`. Existing data stays untouched in PostgreSQL and remains
   permanently readable and exportable through the host-owned history routes below; owners can install
   `extensions/health/` and run the X5-A explicit claim migration at any time.
 - **Claiming turns Health on**: a committed claim switches the `health` module on and reports `module.health` and the
