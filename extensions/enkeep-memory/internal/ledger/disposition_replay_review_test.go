@@ -29,11 +29,12 @@ func TestUndoReplayCrossDayViolationMatchesDirectAccounting(t *testing.T) {
 	}
 	op := RetirementOperation{}
 	s.FinishDisposition(&op, before, nil)
-	e := replayReviewEntry("entry-cross-day", "chats/synth-cross-day", "2026-12-27", "2026-12-29")
+	e := replayReviewEntry("entry-cross-day", "chats/synth-cross-day", "2026-12-27", "2026-12-27")
 	st := &store.State{Entries: map[string]*entry.Entry{e.ID: e}}
 	AccountFromEntryWithPolicy(s, st, e, RelViolation, "2026-12-29", DefaultPolicy())
 	want := before.Clone()
 	AccountFromEntryWithPolicy(want, st, e, RelViolation, "2026-12-29", DefaultPolicy())
+	e.Last = "2026-12-29"
 	if _, err := s.UndoDisposition(op.ID, "2026-12-29T12:00:00Z", st); err != nil {
 		t.Fatalf("undo cross-day violation: %v", err)
 	}

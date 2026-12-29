@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -151,7 +152,18 @@ type replayEvidence struct {
 	quote        string
 	rel          string
 	day          string
+	storedID     string
 	targetRuleID string
+}
+
+func parseSightingRef(id string) string {
+	base := BaseEntryID(id)
+	rest := strings.TrimPrefix(strings.TrimSpace(id), base)
+	rest = strings.TrimPrefix(rest, "@")
+	if day := parseSightingDay(id); day != "" {
+		rest = strings.TrimSuffix(rest, "@"+day)
+	}
+	return strings.TrimSpace(rest)
 }
 
 func resolveReplayEvidence(st *store.State, id, rel string) (replayEvidence, error) {
@@ -165,15 +177,12 @@ func resolveReplayEvidence(st *store.State, id, rel string) (replayEvidence, err
 	if id == e.ID {
 		return replayEvidence{entry: e, rel: rel}, nil
 	}
-	for _, ev := range st.EntryEvidence(e) {
-		ref := strings.TrimSpace(ev.Ref)
-		if CanonicalSightingID(e.ID, dayPrefix(e.Last), ref) == id ||
-			CanonicalSightingID(e.ID, dayPrefix(ev.Day), ref) == id {
-			cp := ev
-			return replayEvidence{entry: e, ev: &cp, quote: st.QuoteOf(ev), rel: rel}, nil
-		}
+	ref, day := parseSightingRef(id), parseSightingDay(id)
+	ev, quote, matched := SelectObservationEvidence(st, e, ref, day)
+	if (ref != "" || day != "") && !matched {
+		return replayEvidence{}, fmt.Errorf("backing evidence row for %s at ref %q day %q not found", id, ref, day)
 	}
-	return replayEvidence{}, fmt.Errorf("backing evidence row for %s not found", id)
+	return replayEvidence{entry: e, ev: &ev, quote: quote, rel: rel, day: day}, nil
 }
 
 func dispositionSet(values []string) map[string]struct{} {
@@ -289,30 +298,8 @@ func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error
 			if err != nil {
 				return nil, err
 			}
-			if item.ev != nil {
-				scene := strings.TrimSpace(item.ev.Ref)
-				if scene == "" && entryScopeString(item.entry) != "global" {
-					scene = entryScopeString(item.entry)
-				}
-				lastDay := dayPrefix(item.entry.Last)
-				evidenceDay := dayPrefix(item.ev.Day)
-				candidates := []struct{ day, id string }{
-					{lastDay, CanonicalSightingID(item.entry.ID, lastDay, scene)},
-					{evidenceDay, CanonicalSightingID(item.entry.ID, evidenceDay, scene)},
-				}
-				matched := false
-				for _, candidate := range candidates {
-					if candidate.id != "" && candidate.id == id.id {
-						item.day = candidate.day
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					return nil, fmt.Errorf("undo blocked: evidence id mismatch on rule %s: stored %s has no matching entry/evidence day", obj.ID, id.id)
-				}
-			}
 			item.targetRuleID = obj.ID
+			item.storedID = id.id
 			if ref := strings.TrimSpace(item.entry.LedgerRef); ref != "" {
 				if target := futureRule(ref); target != nil && target.Status != StatusRetired && target.MergedInto == "" {
 					item.targetRuleID = target.ID
@@ -325,27 +312,46 @@ func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error
 		}
 		replays = append(replays, rp)
 	}
+	trial := s.Clone()
 	var restored []string
 	for _, obj := range op.Disposition.Rules {
 		if obj.Before == nil {
-			delete(s.Rules, obj.ID)
+			delete(trial.Rules, obj.ID)
 		} else {
-			s.Rules[obj.ID] = cloneDispositionRule(obj.Before)
+			trial.Rules[obj.ID] = cloneDispositionRule(obj.Before)
 		}
 		restored = append(restored, obj.ID)
 	}
 	for _, rp := range replays {
 		for _, item := range rp.items {
 			if item.ev == nil {
-				AccountEntryToRuleWithPolicy(s, st, item.entry, item.rel, at, DefaultPolicy(), item.targetRuleID)
+				AccountEntryToRuleWithPolicy(trial, st, item.entry, item.rel, at, DefaultPolicy(), item.targetRuleID)
 			} else {
-				accountFromEntryWithPolicyOpts(s, st, item.entry, item.rel, at, DefaultPolicy(), true,
+				accountFromEntryWithPolicyOpts(trial, st, item.entry, item.rel, at, DefaultPolicy(), true,
 					entryObservationOverride{evidence: item.ev, quote: item.quote, ruleID: item.targetRuleID, day: item.day})
+			}
+			target := trial.Rules[item.targetRuleID]
+			if target == nil {
+				return nil, fmt.Errorf("undo blocked: replay target rule %s is missing", item.targetRuleID)
+			}
+			var ids []string
+			switch item.rel {
+			case RelViolation:
+				ids = target.ViolationIDs
+			case RelCounter:
+				ids = target.CounterIDs
+			default:
+				ids = target.EvidenceIDs
+			}
+			if !slices.Contains(ids, item.storedID) {
+				return nil, fmt.Errorf("undo blocked: replay id %s was not reproduced on rule %s", item.storedID, item.targetRuleID)
 			}
 		}
 	}
-	op.LedgerUndoneAt = at
-	op.UndoneAt = at
-	op.UndoResult = &UndoSummary{OperationID: op.ID, UndoneAt: at, RestoredRules: restored}
+	trialOp := &trial.RetirementOps[idx]
+	trialOp.LedgerUndoneAt = at
+	trialOp.UndoneAt = at
+	trialOp.UndoResult = &UndoSummary{OperationID: op.ID, UndoneAt: at, RestoredRules: restored}
+	*s = *trial
 	return restored, nil
 }

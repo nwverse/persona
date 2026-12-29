@@ -1338,8 +1338,6 @@ func accountFromEntryWithPolicyOpts(s *State, st *store.State, e *entry.Entry, r
 	day := dayPrefix(e.Last)
 	if override.day != "" {
 		day = override.day
-	} else if override.evidence != nil && dayPrefix(latestEv.Day) != "" {
-		day = dayPrefix(latestEv.Day)
 	} else if day == "" {
 		day = dayPrefix(latestEv.Day)
 	}
