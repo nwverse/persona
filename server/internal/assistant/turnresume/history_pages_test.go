@@ -25,7 +25,7 @@ func TestSweepEmptyFirstPage(t *testing.T) {
 			}
 			h.sweepTwice(t, now)
 			h.expect(t, db.TurnPending, 0, 0)
-			time.Sleep(turnResumeInputGrace + time.Minute)
+			<-time.After(turnResumeInputGrace + time.Minute)
 			h.sweepTwice(t, time.Now())
 			t.Logf("empty=%v", empty)
 			h.expect(t, db.TurnNeedsManual, 0, 1)
