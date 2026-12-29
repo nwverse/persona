@@ -116,7 +116,7 @@ func dispositionContent(r *LedgerRule) map[string]any {
 	return map[string]any{
 		"text": r.Text, "compact_text": r.CompactText, "status": r.Status,
 		"confirmed_by": r.ConfirmedBy, "scope": r.Scope, "merged_into": r.MergedInto,
-		"user_edited": r.UserEdited,
+		"user_edited": r.UserEdited, "supervisor_decided_at": r.SupervisorDecidedAt,
 	}
 }
 
@@ -278,10 +278,23 @@ func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error
 		}
 	}
 	futureRule := func(id string) *LedgerRule {
-		if before, ok := beforeByID[id]; ok {
-			return before
+		cur := id
+		for i := 0; i < 5; i++ {
+			var r *LedgerRule
+			if before, ok := beforeByID[cur]; ok {
+				r = before
+			} else {
+				r = s.Rules[cur]
+			}
+			if r == nil {
+				return nil
+			}
+			if r.MergedInto == "" || r.MergedInto == cur {
+				return r
+			}
+			cur = r.MergedInto
 		}
-		return s.Rules[id]
+		return nil
 	}
 	var replays []replay
 	for _, obj := range op.Disposition.Rules {

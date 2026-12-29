@@ -171,7 +171,8 @@ func TestDispositionUndoReplayUsesRestoredRef(t *testing.T) {
 			d := dispositionDecision{Action: "harden", RuleID: r2.ID, CorrectionIDs: []string{e.ID},
 				ExpectedRevision: dispRev(a.ledgerSnapshot().Rules[r2.ID].Revision)}
 			if original == r1.ID {
-				d.DropIDs = []string{r1.ID}
+				d = dispositionDecision{Action: "merge", KeepID: r2.ID, DropIDs: []string{r1.ID}, CorrectionIDs: []string{e.ID},
+					ExpectedRevisions: map[string]uint64{r1.ID: a.ledgerSnapshot().Rules[r1.ID].Revision, r2.ID: a.ledgerSnapshot().Rules[r2.ID].Revision}}
 			}
 			out, err := callDecide(a, d)
 			if err != nil {

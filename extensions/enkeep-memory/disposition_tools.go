@@ -233,10 +233,19 @@ func (a *app) validateDispositions(ls *ledger.State, st *store.State, ds []dispo
 		if d.Action == "merge" {
 			rid = d.KeepID
 		}
+		if d.Action != "merge" && len(d.DropIDs) > 0 {
+			return errors.New("drop_ids are only allowed for merge")
+		}
+		if d.Action == "route" && rid == "" && len(d.CorrectionIDs) == 0 {
+			return errors.New("route requires rule_id or correction_ids")
+		}
 		if rid != "" {
 			r, err := dispositionNamedRule(ls, rid)
 			if err != nil {
 				return err
+			}
+			if (d.Action == "rewrite" || d.Action == "merge") && r.Status != ledger.StatusActive && r.Status != ledger.StatusHard {
+				return fmt.Errorf("rule %s must be active or hard before %s; use catalog or harden first", r.ID, d.Action)
 			}
 			if r.UserEdited {
 				return fmt.Errorf("rule %s was personally edited by the user", r.ID)
@@ -469,6 +478,9 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 				}
 			}
 			r = ls.Resolve(r.ID)
+			if rid != "" {
+				r.SupervisorDecidedAt = now
+			}
 			for _, cid := range d.CorrectionIDs {
 				links[correctionEntryID(cid)] = r.ID
 			}

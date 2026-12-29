@@ -1069,6 +1069,7 @@ func (s *State) RestoreRetiredRule(id string, targetStatus RuleStatus, by, at st
 	restoredAt := strings.TrimSpace(at)
 
 	r.Status = targetStatus
+	r.SupervisorDecidedAt = ""
 	if targetStatus == StatusHard {
 		r.HardReason = HardUserConfirmed
 	} else {

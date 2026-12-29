@@ -215,13 +215,14 @@ type LedgerRule struct {
 	Poles       []Pole   `json:"poles,omitempty"`
 
 	// Authority and confirmation state.
-	Status          RuleStatus `json:"status"`
-	Origin          string     `json:"origin"`                     // extracted | seed_confirmed | seed_hypothesis | user_authored | corroborated_clue
-	ConfirmedBy     string     `json:"confirmed_by,omitempty"`     // user | seed | evidence_auto
-	ConfirmedAt     string     `json:"confirmed_at,omitempty"`     // YYYY-MM-DD or RFC 3339
-	HardReason      string     `json:"hard_reason,omitempty"`      // user_confirmed | violation_promoted | seed_hard
-	GuardrailExempt bool       `json:"guardrail_exempt,omitempty"` // true only for pure interaction guardrails
-	MergedInto      string     `json:"merged_into,omitempty"`
+	Status              RuleStatus `json:"status"`
+	Origin              string     `json:"origin"`                 // extracted | seed_confirmed | seed_hypothesis | user_authored | corroborated_clue
+	ConfirmedBy         string     `json:"confirmed_by,omitempty"` // user | seed | evidence_auto
+	ConfirmedAt         string     `json:"confirmed_at,omitempty"` // YYYY-MM-DD or RFC 3339
+	SupervisorDecidedAt string     `json:"supervisor_decided_at,omitempty"`
+	HardReason          string     `json:"hard_reason,omitempty"`      // user_confirmed | violation_promoted | seed_hard
+	GuardrailExempt     bool       `json:"guardrail_exempt,omitempty"` // true only for pure interaction guardrails
+	MergedInto          string     `json:"merged_into,omitempty"`
 
 	// Deterministic stateful accumulators (always maintained by Go code).
 	EvidenceIDs     []string        `json:"evidence_ids,omitempty"`
