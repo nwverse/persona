@@ -92,7 +92,7 @@ func (o *Owner) Sync(ctx context.Context, at time.Time, main string, leaders []s
 			d.ConversationOnly, changed = false, true
 		}
 		if d.Project == "" && d.By == ByAssistant && projects[id] != "" { // never one the owner filed
-			d.Project, changed = projects[id], true
+			d.Project, d.ProjectSince, changed = projects[id], at, true
 		}
 	}
 	var notices []assistantwire.LeaderChangedEvent

@@ -4,6 +4,7 @@
 package memoryhost
 
 import (
+	"context"
 	"sync/atomic"
 
 	"github.com/nwverse/persona/server/internal/extension"
@@ -26,6 +27,7 @@ type Signals struct {
 
 // Sources binds the shared tracker to the current extension registry.
 type Sources struct {
+	Evidence     func(context.Context, map[string]string) (map[string][]string, func(string) bool)
 	sameRevision func(*extension.Extension, *extension.Extension) bool
 	tracker      *Tracker
 	registry     *extension.Registry

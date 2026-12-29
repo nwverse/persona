@@ -633,6 +633,7 @@ const memoryFailuresBeforeBackoff = 2
 type memorySceneRead struct {
 	wire.MemoryEntriesParams
 	includeAssistantOnly bool
+	evidence             map[string][]string
 }
 
 // MemorySourceReads reads the active unfiltered v1 pools, ordered by extension id. When
@@ -852,7 +853,25 @@ func (ps *Sources) readMemorySource(ctx context.Context, b MemoryReadBounds, sce
 	tried := false
 	switch {
 	case binding != nil:
-		tried = readMemoryEngine(readCtx, caller, capabilities, b, *binding, *scene, r)
+		request := *scene
+		var allowed func(string) bool
+		if archiveWriter(cfg) != nil && cfg.Primary.Extension == binding.Extension && cfg.Primary.Contribution == binding.Contribution && cfg.Primary.Dataset == binding.Dataset && binding.ShareQuery && ps.Evidence != nil {
+			if selected := conversationSelection(p, binding.Contribution); len(selected) > 0 {
+				request.evidence, allowed = ps.Evidence(readCtx, selected)
+				if allowed == nil {
+					r.Err = ErrReadNotGranted
+					return out
+				}
+			}
+		}
+		tried = readMemoryEngine(readCtx, caller, capabilities, b, *binding, request, r)
+		if allowed != nil {
+			for i := range r.Pages {
+				r.Pages[i].Entries = slices.DeleteFunc(r.Pages[i].Entries, func(entry wire.MemoryEntry) bool {
+					return !allowed(entry.SourceRef) || slices.ContainsFunc(entry.SourceRefs, func(ref string) bool { return !allowed(ref) })
+				})
+			}
+		}
 	case scene != nil && out.hp != nil && ps.tracker.readScene(readCtx, out.hp, gen, caller, b, scene.MemoryEntriesParams, r):
 		tried = true
 	case lease.reuse:

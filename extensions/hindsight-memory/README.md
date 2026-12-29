@@ -22,6 +22,22 @@ Install the extension and configure it in the host settings form.
 
 Use dedicated banks and one authorized writer per dataset. The bank ID is derived from the configured prefix and the owner, space and dataset coordinates. Scope and visibility are separate strict tag filters inside each bank. The privileged host must supply coordinates from its authenticated scene and data-processing grant. Unrelated service records, untagged records, and observations without verifiable source lineage are excluded from the adapter's recall.
 
+## Conversation history trial
+
+This advanced option is for operators who want Hindsight to extract facts from owner conversations. An empty `conversation_sources` setting keeps the trial off. Upgrade the manager and update the existing extension installation in place to 0.1.24. Keep its ledger, endpoint, dataset and owner grant. The manager needs a private primary writer and query sharing. An older extension does not advertise the experimental source capability.
+
+Before opting in, verify that the existing bank has a strategy named `conversation` with `retain_extraction_mode` set to `concise` and `retain_chunk_size` set to 12000. Set its retain mission to preserve the subject, speaker, answer time and final conclusion, treating earlier conflicting choices as history. The adapter reads the configuration and leaves a batch pending if the strategy is missing or incompatible. It never patches the bank.
+
+Set `conversation_sources` to `<project-slug>=<logical-session-id>` in the extension settings. Separate multiple pairs with commas. Each direction must still lead the selected project. Main has no reliable project boundary. Add `~=<main-session-id>` separately only if the entire main history is appropriate for this bank. Never use that entry for a project-only pilot.
+
+The first scan includes available history since the current direction binding, or all available main history. Earlier bindings without recorded change times use the direction start. Verified device answers to supported owner questions include each question, the selected text, the server resolution timestamp and the matter. Missing receipts, delegated answers, incomplete previews and private cards are omitted. The server timestamp records acceptance and can differ from the physical tap.
+
+The background lane checks about once a minute. It freezes up to ten messages at a time or flushes after two quiet minutes. Each batch has its own immutable document under one conversation source. This preserves the adapter's exact replacement readback and retry semantics. A scan can reread history locally, but sends only unseen batches for extraction. Cross-document observations require source grouping. Current project summary and accepted decision digests exclude older timeline entries during the trial. Free-form corrections across batches still depend on provider extraction.
+
+For planning, five segments of one day's traffic cost about USD 1.20–1.30 for one extraction pass in a separate evaluation. At similar volume this suggests USD 36–39 for 30 days before consolidation, retries, initial history and extra calls from smaller batches. Measure the selected projects separately.
+
+To roll back, clear `conversation_sources` on the same installation. Normal summary routing resumes and trial conversations leave recall. This does not delete provider documents, undo accepted requests or replay summary events skipped during the trial. Re-enabling can process unseen history from the disabled period. Keep the upgraded package until pending writes are settled.
+
 ## Process protocol
 
 Version `0.1.19` gives this source the globally unique contribution ID `hindsight-memory`. Installations pinned to the earlier `memory` ID need an explicit binding update when upgrading. Keep the same owner, dataset and bank prefix to preserve access to existing data. The RPC namespace remains `memory`.

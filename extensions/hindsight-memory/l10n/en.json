@@ -11,6 +11,7 @@
     "bank_prefix": {"title": "Bank prefix", "description": "At most 24 lowercase letters, digits, or hyphens."},
     "document_only_observations": {"title": "Limit observations to one document", "description": "Group new observations by document and hide observations spanning multiple documents. Existing records and access permissions stay unchanged."},
     "recall_rerank_prune": {"title": "Filter irrelevant memories", "description": "On by default. When a decision model is available, it removes memories that do not help answer the query."},
+    "conversation_sources": {"title": "Conversation history trial", "description": "Enter project=session pairs separated by commas. Select the main conversation separately with ~=session. Leave blank to disable."},
     "recall_min_score": {"title": "Minimum recall score (optional)", "description": "Keep memories at or above this final score. Scores vary by model. Leave blank for no minimum."},
     "timeout_seconds": {"title": "Operation timeout (seconds)", "description": "Maximum wait for one asynchronous attempt. A timeout preserves a pending receipt."}
   },

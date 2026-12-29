@@ -375,6 +375,7 @@ type Manager struct {
 
 	// memorySourcesChangedCb notifies downstream memory caches of live memory.changed events (memory_sources.go).
 	memorySourcesChangedCb atomic.Pointer[func(context.Context)]
+	conversationEvidence   atomic.Pointer[func(context.Context, map[string]string) (map[string][]string, func(string) bool)]
 	purgeMu                sync.Mutex
 	purgeOnce              sync.Once
 	purgeWake              chan struct{}

@@ -43,6 +43,8 @@ type MemoryEntry struct {
 // Scope and IncludeAssistantOnly are compatibility hints for earlier v2 peers.
 type MemoryEntriesParams struct {
 	wire.MemoryEntriesParams
+	ExperimentalEvidence map[string][]string `json:"experimental_evidence,omitempty"`
+
 	ContractVersion      int    `json:"contract_version"`
 	Dataset              string `json:"dataset_id"`
 	Project              string `json:"project,omitempty"`

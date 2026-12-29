@@ -275,6 +275,7 @@ func (s bankState) observationFilter(a access, tags []string) any {
 
 func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, error) {
 	result := recallResult{Candidates: []candidate{}}
+	p.trial = ext.ExperimentalConversationSources(e.currentConfig().ConversationSources)
 	if err := p.access.validate(); err != nil {
 		return result, err
 	}
@@ -420,6 +421,7 @@ type inspectResult struct {
 
 func (e *engine) inspect(ctx context.Context, p inspectRequest) (inspectResult, error) {
 	var out inspectResult
+	p.trial = ext.ExperimentalConversationSources(e.currentConfig().ConversationSources)
 	if err := p.access.validate(); err != nil {
 		return out, err
 	}
@@ -446,7 +448,7 @@ func (e *engine) inspect(ctx context.Context, p inspectRequest) (inspectResult, 
 	switch p.Kind {
 	case "document":
 		d, ok := b.state.Documents[p.ID]
-		if !ok || d.Purged || !p.access.permits(d.Scope, d.Visibility) {
+		if !ok || d.Purged || !p.access.permits(d.Scope, d.Visibility) || !p.trialAllows(d) {
 			return out, errDenied
 		}
 		if d.Uncommitted {
@@ -595,6 +597,8 @@ const entriesInteractiveTimeout = 2500 * time.Millisecond
 // opt-in v2 contract fields. They ride the same RPC and stay private to the
 // trusted host experiment; older hosts never send them.
 type entriesEnvelope struct {
+	ExperimentalEvidence map[string][]string `json:"experimental_evidence,omitempty"`
+
 	Project    string   `json:"project,omitempty"`
 	Visibility audience `json:"visibility,omitempty"`
 	Scope      audience `json:"scope,omitempty"`
@@ -684,6 +688,9 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		}
 	}
 	a, err := e.entriesAccess(env)
+	if v2 {
+		a.evidence = env.ExperimentalEvidence
+	}
 	if err != nil {
 		return out, err
 	}

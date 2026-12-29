@@ -53,6 +53,9 @@ func (h *Manager) memoryService() *memoryhost.Service {
 	var sources *memoryhost.Sources
 	if h.startedNow() {
 		sources = h.extensions.memoryHost()
+		if fn := h.conversationEvidence.Load(); sources != nil && fn != nil {
+			sources.Evidence = *fn
+		}
 	}
 	return memoryhost.New(sources, h.store, h.isMember, h.startedNow, cfg)
 }
@@ -196,4 +199,12 @@ func (h *Manager) MemoryTensionBrief(ctx context.Context, provider string, param
 
 func (h *Manager) MemoryLedgerFeedback(ctx context.Context, provider string, params wire.MemoryLedgerFeedbackParams) (wire.MemoryLedgerFeedbackResult, error) {
 	return h.memoryService().MemoryLedgerFeedback(ctx, provider, params)
+}
+
+func (h *Manager) ConversationSources(consumer kbwire.EventConsumer) map[string]string {
+	return h.memoryService().ConversationSources(consumer)
+}
+
+func (h *Manager) BindConversationEvidence(fn func(context.Context, map[string]string) (map[string][]string, func(string) bool)) {
+	h.conversationEvidence.Store(&fn)
 }

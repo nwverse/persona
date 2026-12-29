@@ -61,6 +61,9 @@ func canonicalVisibility(v string) string {
 }
 
 type access struct {
+	trial    map[string]string
+	evidence map[string][]string
+
 	projects   []string
 	separate   bool
 	globalOnly bool

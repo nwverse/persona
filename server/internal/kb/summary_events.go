@@ -467,3 +467,24 @@ func (s *Store) hiddenSummaryLink(kind, id string) bool {
 	sensitive, category, exists, err := (&Engine{Store: s}).entitySensitivityStrict(kind, id)
 	return err != nil || !exists || DocSensitive(sensitive, category)
 }
+
+// CurrentProjectDigests distinguishes the live summary and accepted decisions
+// from historical timeline entries that share the same project source ID.
+func (s *Store) CurrentProjectDigests(slug string) []string {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if !s.ConversationProjectAllowed(slug) {
+		return nil
+	}
+	var out []string
+	if m, err := s.readSummaryLocked("project:" + slug); err == nil && m.Ref.Digest != "" {
+		out = append(out, m.Ref.Digest)
+	}
+	if err := s.visitDecisionsLocked(slug, func(_ string, m kbwire.RetainMaterial) error {
+		out = append(out, m.Ref.Digest)
+		return nil
+	}); err != nil {
+		return nil
+	}
+	return out
+}

@@ -142,6 +142,9 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 }
 
 func searchSourceMatches(ref, kind, space string, messages bool) bool {
+	if digest, ok := strings.CutPrefix(ref, "conversation:"); ok {
+		return kind == "" && space == "" && messages && isHexDigest(digest)
+	}
 	if sourceKind, _, ok := kb.SummarySourceEntity(ref); ok {
 		return space == "" && (kind == "" || kind == sourceKind)
 	}
@@ -254,6 +257,11 @@ func searchEntityVisible(e *kb.Engine, kind, id string) bool {
 
 // visibleRecallEntry applies the same chat noise and source checks to search and automatic facts.
 func visibleRecallEntry(ctx context.Context, e *kb.Engine, ref, text string, chats *map[kbwire.SourceID]string) bool {
+	// The private v2 read checks the live conversation binding and project
+	// before the plugin can include a conversation or any derived observation.
+	if digest, ok := strings.CutPrefix(ref, "conversation:"); ok {
+		return isHexDigest(digest) && guestPartition(ctx) == "" && memoryPersonal(ctx) && safeMemoryText(text)
+	}
 	// Incremental messages use a digest. Older archive imports can name
 	// the same chat by entity or by path. Keep curated summaries separate.
 	if isHexDigest(ref) {

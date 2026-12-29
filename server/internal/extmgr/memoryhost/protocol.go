@@ -83,6 +83,7 @@ type memoryV2Caller struct {
 	dataset              string
 	answerMost           int
 	includeAssistantOnly bool
+	evidence             map[string][]string
 }
 
 func (c memoryV2Caller) Call(ctx context.Context, method string, params, out any) error {
@@ -99,7 +100,7 @@ func (c memoryV2Caller) Call(ctx context.Context, method string, params, out any
 	err := c.Caller.Call(ctx, method, EntriesV2{
 		Scope: memoryAudience(p.Space, private), Project: project, Visibility: visibility,
 		MemoryEntriesParams: p, ContractVersion: ContractVersion, Dataset: c.dataset,
-		IncludeAssistantOnly: private,
+		IncludeAssistantOnly: private, ExperimentalEvidence: c.evidence,
 	}, out)
 	if err != nil {
 		return err
@@ -138,7 +139,7 @@ func readMemoryEngine(ctx context.Context, caller Caller, capabilities negotiati
 	if !binding.ShareQuery {
 		p.Query, p.Projects = "", nil
 	}
-	v2 := memoryV2Caller{Caller: caller, dataset: binding.Dataset, answerMost: b.AnswerMost, includeAssistantOnly: scene.includeAssistantOnly}
+	v2 := memoryV2Caller{Caller: caller, dataset: binding.Dataset, answerMost: b.AnswerMost, includeAssistantOnly: scene.includeAssistantOnly, evidence: scene.evidence}
 	r.Pages, r.Err = readMemoryQuery(ctx, v2, &p, b, &r.Drops)
 	r.SceneMatched = r.Err == nil && strings.TrimSpace(p.Query) != ""
 	return true

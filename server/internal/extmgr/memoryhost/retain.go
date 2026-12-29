@@ -440,3 +440,32 @@ func (h *Service) ArchiveTarget() (assistantwire.PurgeTarget, bool) {
 	g, ok := h.retainGrant()
 	return g.target, ok
 }
+
+// ConversationSources is restricted to the selected installation. A different
+// primary writer must never inherit access to assistant transcripts.
+func (h *Service) ConversationSources(consumer kbwire.EventConsumer) map[string]string {
+	g, ok := h.retainGrant()
+	if !ok || g.consumer != consumer {
+		return nil
+	}
+	p, epoch := h.sources.registry.SnapshotExactWithSettingsEpoch(g.binding.Extension)
+	if p == nil || epoch != g.epoch {
+		return nil
+	}
+	return conversationSelection(p, g.binding.Contribution)
+}
+
+func conversationSelection(p *extension.Extension, contribution string) map[string]string {
+	if p.Manifest == nil || !slices.ContainsFunc(p.Manifest.MemorySources(), func(source extension.MemorySourceItem) bool {
+		return source.ID == contribution && slices.Contains(source.Methods, "experimental_conversation")
+	}) {
+		return nil
+	}
+	var settings struct {
+		Selection string `json:"conversation_sources"`
+	}
+	if json.Unmarshal(p.Record.Config, &settings) != nil {
+		return nil
+	}
+	return ext.ExperimentalConversationSources(settings.Selection)
+}
