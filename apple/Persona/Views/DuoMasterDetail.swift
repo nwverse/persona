@@ -1,4 +1,3 @@
-#if os(iOS)
 import SwiftUI
 
 extension EnvironmentValues {
@@ -17,6 +16,110 @@ extension EnvironmentValues {
     /// `NavigationSplitView` sidebar column whose local `horizontalSizeClass` reads `.compact`.
     @Entry var duoRegularWindow = false
 }
+
+/// Selection highlight treatment for active rows inside a `DuoMasterDetail` master column.
+enum DuoSplitRowHighlight: Equatable, Sendable {
+    /// Applies `.listRowBackground(DuoSplitRowStyle.selectionTint)` inside a grouped `List`.
+    case listRow
+    /// Applies a rounded-control `DuoSplitRowStyle.selectionTint` backdrop behind row content.
+    case roundedBackground
+}
+
+/// Canonical styling tokens for `DuoMasterDetail` master-column rows.
+enum DuoSplitRowStyle {
+    /// Unified selection tint (`Theme.accentTint`) shared across all split master-column rows.
+    static var selectionTint: Color { Theme.accentTint }
+}
+
+extension View {
+    /// Highlights an active master-column row using `DuoSplitRowStyle.selectionTint` (`Theme.accentTint`).
+    @ViewBuilder func duoSplitRowSelected(_ isSelected: Bool, style: DuoSplitRowHighlight = .listRow) -> some View {
+        switch style {
+        case .listRow:
+            self.listRowBackground(isSelected ? DuoSplitRowStyle.selectionTint : nil)
+        case .roundedBackground:
+            self.background(
+                isSelected ? DuoSplitRowStyle.selectionTint : Color.clear,
+                in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+            )
+        }
+    }
+}
+
+/// Wraps row content with an invisible `NavigationLink(value:)` for compact rows that omit a system disclosure chevron.
+struct DuoHiddenValueNavigationLink<Value: Hashable, Label: View>: View {
+    var value: Value
+    @ViewBuilder var label: () -> Label
+
+    var body: some View {
+        label()
+            .background { NavigationLink(value: value) { EmptyView() }.opacity(0) }
+    }
+}
+
+/// Bridges a master-column row between side-by-side `DuoMasterDetail` split mode (haptic tap + `Theme.accentTint`
+/// selection highlight) and compact navigation (`compact` builder, typically a `NavigationLink`).
+struct DuoSplitRowLink<Label: View, Compact: View>: View {
+    @Environment(\.inDuoSplitMaster) private var inSplit
+    var isSelected: Bool
+    var highlight: DuoSplitRowHighlight = .listRow
+    var onSelect: (() -> Void)?
+    @ViewBuilder var label: () -> Label
+    @ViewBuilder var compact: (Label) -> Compact
+
+    var body: some View {
+        if inSplit, let onSelect {
+            Button {
+                Haptics.tap()
+                onSelect()
+            } label: {
+                label()
+            }
+            .buttonStyle(.plain)
+            .duoSplitRowSelected(isSelected, style: highlight)
+        } else {
+            compact(label())
+        }
+    }
+}
+
+extension DuoSplitRowLink {
+    /// Convenience initializer for rows that push a `Hashable` route via a hidden `NavigationLink(value:)` on compact screens.
+    init<Value: Hashable>(
+        value: Value,
+        isSelected: Bool,
+        highlight: DuoSplitRowHighlight = .roundedBackground,
+        onSelect: (() -> Void)?,
+        @ViewBuilder label: @escaping () -> Label
+    ) where Compact == DuoHiddenValueNavigationLink<Value, Label> {
+        self.isSelected = isSelected
+        self.highlight = highlight
+        self.onSelect = onSelect
+        self.label = label
+        self.compact = { content in
+            DuoHiddenValueNavigationLink(value: value) { content }
+        }
+    }
+
+    /// Convenience initializer for rows that push a destination view via `NavigationLink` on compact screens.
+    init<Destination: View>(
+        isSelected: Bool,
+        highlight: DuoSplitRowHighlight = .listRow,
+        onSelect: (() -> Void)?,
+        @ViewBuilder destination: @escaping () -> Destination,
+        @ViewBuilder label: @escaping () -> Label
+    ) where Compact == NavigationLink<Label, Destination> {
+        self.isSelected = isSelected
+        self.highlight = highlight
+        self.onSelect = onSelect
+        self.label = label
+        self.compact = { content in
+            NavigationLink(destination: destination) { content }
+        }
+    }
+}
+
+#if os(iOS)
 
 /// Reusable adaptive two-column master-detail container for iPhone Duo (and iPad) wide screens, modeled on
 /// `KnowledgeMapView` (`GeometryReader` width threshold instead of nested `NavigationSplitView`).
@@ -359,6 +462,23 @@ struct DuoSplitSearchHandle {
     var tint: Color? { isActive ? Theme.accent : nil }
 }
 
+/// Column-scoped non-searchable master container for Duo split pages without inline column search (e.g. `DirectionPage`).
+/// Owns `DuoSplitMasterHeader` and the column surface backdrop.
+struct DuoMasterColumn<Leading: View, Trailing: View, Content: View>: View {
+    var surfaceColor: Color = Theme.groupedPage
+    @ViewBuilder var leading: () -> Leading
+    @ViewBuilder var trailing: () -> Trailing
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        VStack(spacing: Theme.Space.flush) {
+            DuoSplitMasterHeader(surfaceColor: surfaceColor, leading: leading, trailing: trailing)
+            content()
+        }
+        .background { surfaceColor.ignoresSafeArea() }
+    }
+}
+
 /// Column-scoped searchable master container shared by `CoreTasksListView`, `PersonalTodosView`, `KnowledgeView`,
 /// and `InboxView`. Owns the split header, animated search toggle state machine, inline `DuoColumnSearchField`,
 /// and surface backdrop.
@@ -382,10 +502,9 @@ struct DuoSearchableMasterColumn<Leading: View, Trailing: View, Content: View>: 
     }
 
     var body: some View {
-        VStack(spacing: Theme.Space.flush) {
-            DuoSplitMasterHeader(surfaceColor: surfaceColor, leading: leading) {
-                trailing(searchHandle)
-            }
+        DuoMasterColumn(surfaceColor: surfaceColor, leading: leading, trailing: {
+            trailing(searchHandle)
+        }) {
             if DuoSplitChromeLogic.showsSearchField(showsSearch: showsSearch, isOpen: searchOpen, query: query) {
                 DuoColumnSearchField(prompt: searchPrompt, text: $query) {
                     withAnimation(Theme.Motion.state) { searchOpen = false }
@@ -393,11 +512,10 @@ struct DuoSearchableMasterColumn<Leading: View, Trailing: View, Content: View>: 
             }
             content()
         }
-        .background { surfaceColor.ignoresSafeArea() }
     }
 }
 
-/// Standard single-line title heading for `DuoSplitMasterHeader` and `DuoSearchableMasterColumn`.
+/// Standard single-line title heading for `DuoSplitMasterHeader`, `DuoMasterColumn`, and `DuoSearchableMasterColumn`.
 struct DuoSplitMasterTitle: View {
     let text: String
 
@@ -407,6 +525,20 @@ struct DuoSplitMasterTitle: View {
             .foregroundStyle(Color.primary)
             .lineLimit(1)
             .truncationMode(.tail)
+    }
+}
+
+extension DuoMasterColumn where Leading == DuoSplitMasterTitle {
+    init(
+        title: String,
+        surfaceColor: Color = Theme.groupedPage,
+        @ViewBuilder trailing: @escaping () -> Trailing,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.surfaceColor = surfaceColor
+        self.leading = { DuoSplitMasterTitle(text: title) }
+        self.trailing = trailing
+        self.content = content
     }
 }
 
