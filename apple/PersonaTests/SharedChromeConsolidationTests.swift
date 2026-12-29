@@ -190,5 +190,40 @@ struct SharedChromeConsolidationTests {
         let listMatches = directionSource.components(separatedBy: "List {").count - 1
         #expect(listMatches == 1, "DirectionPage should declare a single unified List, found \(listMatches)")
     }
+
+    @Test func newConversationHomeLayoutUnifiesShellAndAssistantHomes() throws {
+        let shell = NewConversationHomeLayout.shell
+        #expect(shell.isShell)
+        #expect(shell.welcomeCardRows == 2)
+        #expect(shell.welcomeHorizontalPadding == Theme.Space.l)
+        #expect(shell.welcomeBottomPadding == 0)
+        #expect(shell.showsTabBarNotice)
+        #expect(shell.showsNeedsYou)
+        #expect(shell.showsErrorBeforePending)
+        #expect(shell.tracksMentionAndNeedsRoom)
+
+        let assistant = NewConversationHomeLayout.assistant
+        #expect(!assistant.isShell)
+        #expect(assistant.welcomeCardRows == nil)
+        #expect(assistant.welcomeHorizontalPadding == Theme.Space.xl)
+        #expect(assistant.welcomeBottomPadding == Theme.Space.xl)
+        #expect(!assistant.showsTabBarNotice)
+        #expect(!assistant.showsNeedsYou)
+        #expect(!assistant.showsErrorBeforePending)
+        #expect(!assistant.tracksMentionAndNeedsRoom)
+
+        let shellSource = try String(contentsOf: Self.appleRoot.appending(path: "Persona/Views/Shell/ShellHome.swift"), encoding: .utf8)
+        #expect(shellSource.contains("struct NewConversationHome<"))
+        #expect(shellSource.contains("StartErrorNote(text: error)"))
+
+        let assistantSource = try String(contentsOf: Self.appleRoot.appending(path: "Persona/Views/Assistant/AssistantView.swift"), encoding: .utf8)
+        let homeStart = try #require(assistantSource.range(of: "struct AssistantHome: View"))
+        let welcomeStart = try #require(assistantSource.range(of: "struct AssistantWelcome: View"))
+        let homeBody = String(assistantSource[homeStart.lowerBound..<welcomeStart.lowerBound])
+        #expect(homeBody.contains("NewConversationHome("))
+        #expect(homeBody.contains("layout: .assistant"))
+        #expect(!homeBody.contains("FirstMessagePending("))
+        #expect(!homeBody.contains("ReadinessHomeCard("))
+    }
 }
 #endif
