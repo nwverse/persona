@@ -3,6 +3,7 @@ package integration_test
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -12,12 +13,16 @@ import (
 
 // approval leaves the result of an approval the owner gave, final and not yet handed to conversation side, as a manager
 // saves it before it delivers anything.
-func (r *rig) approval(mark string) {
+func (r *rig) approval(mark string) { r.approvalOf(mark, nil) }
+
+func (r *rig) approvalOf(mark string, more map[string]any) {
 	at := r.clock.Now().UTC().Add(-time.Minute)
-	r.seed("assistant.approval_clarifications", []map[string]any{{
+	entry := map[string]any{
 		"id": "ix_1", "machine_id": "server", "session_id": "side", "created_at": at.Add(-time.Minute), "kind": "permission", "summary": "Terminal",
 		"status": "approved", "result": "The owner approved it. " + mark, "finalized": true, "updated_at": at,
-	}})
+	}
+	maps.Copy(entry, more)
+	r.seed("assistant.approval_clarifications", []map[string]any{entry})
 }
 
 func (r *rig) journal() (left int) {
@@ -84,6 +89,21 @@ func TestQueuedAnswerLost(t *testing.T) {
 					r.node.restart()
 				}
 				r.start()
+				if tc.unread {
+					// Even after receipt expiry, an unreadable transcript cannot authorize a retry.
+					for range 40 {
+						r.pass(time.Minute)
+					}
+					if q := r.queued("side"); len(q) != 1 || r.node.arrived("side", "MSG-A") != 1 {
+						t.Fatalf("expected one pending delivery while unreadable, queue %v", q)
+					}
+					r.node.set(func() { r.node.unread = false })
+					r.recover("side", 5*time.Minute)
+					if len(r.queued("side")) != 0 || r.node.arrived("side", "MSG-A") != 1 {
+						t.Fatal("restored transcript did not settle the original send exactly once")
+					}
+					return
+				}
 				took := r.recover("side", 40*time.Minute)
 				report(t, r, "MSG-A", took)
 			})

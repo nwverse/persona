@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"net/http"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/organization"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -72,9 +75,9 @@ func (s *Service) organizationSnapshot(ctx context.Context, now time.Time) (orgS
 	}
 	now = now.UTC()
 	tb, cfg, names := s.directionTreeParts(ctx, now)
-	titles, _ := s.conversationTitles()
-	briefs := s.briefLinksNow()
-	h := &orgHost{s: s, ctx: ctx, now: now, cfg: cfg, tb: tb, names: names, titles: titles, briefs: briefs}
+	titles, _ := s.titles.Snapshot()
+	links := s.briefLinksWith(nil)
+	h := &orgHost{s: s, ctx: ctx, now: now, cfg: cfg, tb: tb, names: names, titles: titles, briefs: links}
 	return organization.Build(ctx, h, now), nil
 }
 
@@ -159,7 +162,7 @@ func (t orgTask) OwnerDecision() (string, time.Time, bool) {
 	if v != nil && v.state(t.t.Todo) == reviewNeedsUser && !ownerDecisionReturned(v) {
 		return "current_needs_user_review", v.UpdatedAt, true
 	}
-	if t.t.Ask != nil && (t.t.Ask.Outcome == outcomeDecide || len(t.t.Ask.Questions) > 0) {
+	if t.t.Ask != nil && (t.t.Ask.Outcome == acceptance.OutcomeDecide || len(t.t.Ask.Questions) > 0) {
 		return "open_acceptance_decision", t.t.Ask.AskedAt, true
 	}
 	return "", time.Time{}, false
@@ -205,7 +208,7 @@ func unwrapOrgTask(task organization.Task) *orgTask {
 	return nil
 }
 
-type orgBriefLink struct{ link taskBriefLink }
+type orgBriefLink struct{ link briefs.TaskBriefLink }
 
 func (l orgBriefLink) Brief() string     { return l.link.Brief }
 func (l orgBriefLink) Continues() string { return l.link.Continues }
@@ -218,7 +221,7 @@ func (a orgAcceptance) Machine() string    { return a.round.machine }
 func (a orgAcceptance) Session() string    { return a.round.session }
 func (a orgAcceptance) AskedAt() time.Time { return a.round.ask.AskedAt }
 func (a orgAcceptance) P0() bool {
-	return decideAsk(&a.round.ask) && decisionPushLevel(a.round.ask.WhyOwner) == "P0"
+	return a.round.ask.IsDecision() && decisionPushLevel(a.round.ask.WhyOwner) == "P0"
 }
 
 type orgHost struct {
@@ -228,7 +231,7 @@ type orgHost struct {
 	cfg    Settings
 	tb     *treeBuild
 	names  map[string]string
-	titles map[string]shownTitle
+	titles map[string]titlebook.View
 	briefs briefLinks
 }
 
@@ -240,18 +243,18 @@ func (h *orgHost) Location() *time.Location { return h.s.location(h.ctx) }
 func (h *orgHost) WebBase() string          { return h.s.webBase(h.ctx) }
 func (h *orgHost) Conversation(id string) (string, string) {
 	title := h.titles[id]
-	return title.title, title.machine
+	return title.Title(), title.MachineID()
 }
 func (h *orgHost) DirectionNames() map[string]string { return h.names }
 func (h *orgHost) BriefLinks() (map[string]string, map[string]map[string]organization.BriefLink) {
-	on := make(map[string]map[string]organization.BriefLink, len(h.briefs.On))
-	for brief, links := range h.briefs.On { // the root DTO exposes these fields to its tests
+	on := make(map[string]map[string]organization.BriefLink, len(h.briefs.On()))
+	for brief, links := range h.briefs.On() {
 		on[brief] = make(map[string]organization.BriefLink, len(links))
 		for id, link := range links {
 			on[brief][id] = orgBriefLink{link}
 		}
 	}
-	return h.briefs.Of, on
+	return h.briefs.Of(), on
 }
 func (h *orgHost) Sessions() map[[2]string]proto.Session {
 	out := map[[2]string]proto.Session{}
@@ -341,7 +344,7 @@ func (h *orgHost) ResolveTaskScope(task organization.Task) (scope, raw, status, 
 
 func (h *orgHost) Direction(id string) (current bool, machine, project string, at time.Time) {
 	current = (*organizationBuild)(h).currentDirection(id)
-	if d := h.s.directionOf(id); d != nil {
+	if d := h.s.directions().Of(id); d != nil {
 		return current, d.MachineID, d.Project, d.At
 	}
 	return current, "", "", time.Time{}
@@ -365,9 +368,7 @@ func (h *orgHost) ListInteractions() ([]proto.Interaction, error) {
 }
 func (h *orgHost) Admission() (assistantwire.AdmissionSettings, map[string]int, map[string]int, bool) {
 	cfg := h.s.admissionSettings(h.ctx)
-	h.s.accept.mu.Lock()
-	loaded := h.s.accept.loaded
-	h.s.accept.mu.Unlock()
+	loaded := h.s.accept.Loaded()
 	h.s.admission.mu.Lock()
 	defer h.s.admission.mu.Unlock()
 	machines := make(map[string]int, len(h.s.admission.machineClaims))
@@ -406,7 +407,7 @@ func (h *orgHost) MachineLimit(machine string, cfg AdmissionSettings) int {
 }
 func (h *orgHost) RemoteSessionListComplete() bool { return h.s.devs == nil }
 func (h *orgHost) BriefCriteria(id string) ([]string, bool) {
-	brief, ok := h.s.briefOfTodo(id)
+	brief, ok := h.s.tbriefs.OfTodo(h.s, id)
 	return brief.Criteria, ok
 }
 func (h *orgHost) StorePlanPresets(ctx context.Context, ids []string) map[string]string {

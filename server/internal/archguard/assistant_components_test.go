@@ -122,6 +122,9 @@ var componentHooks = []struct {
 	{"internal/assistant/entrysources/hooks.go", 2},
 	// the root's finished-push tests: a followed turn's generation and start (#33595)
 	{"internal/assistant/donealert/hooks.go", 2},
+	// the root's list, count, board, later and direction tree tests: the views' clock; the database fixtures' cleanup:
+	// the wait for its timers (#43445)
+	{"internal/assistant/task/revision/hooks.go", 2},
 }
 
 const componentHooksHint = "move the test that needs it into the component's own package and delete the hook " +
@@ -405,17 +408,6 @@ var componentAliases = []struct {
 	names []string
 }{
 	{"internal/assistant/aliases_platform.go", []string{"Store"}}, // the platform base (#22547)
-	// the Inbox's item record (#43790; the plan's D4)
-	{"internal/assistant/aliases_inbox.go", []string{
-		"InboxAgent", "InboxChainEntry", "InboxChainLink", "InboxItem", "InboxMail", "InboxParent",
-		"InboxRelated", "InboxReplyPolicySnapshot", "InboxSuggestion", "InboxSuggestionAttempt",
-		"InboxTodoForward", "MuteOption", "inboxAutoAgentNotify", "inboxMailTarget", "inboxNote",
-		"inboxReplyApproval", "inboxTaskEventMark", "AgentDrafted", "AgentQueued", "AgentRunning", "AgentSkipped",
-		"ChainConcluded", "ChainDone", "ChainReceived", "ChainSelfReplied", "ChainTriaged", "FolderByModel",
-		"HandlingAgent", "HandlingDone", "HandlingLooking", "HandlingOwner", "HandlingWaiting", "KindMail",
-		"LinkSource", "NowFolded", "ParentTodo", "StatusNoise", "SuggestReply", "TierAction", "TierFYI",
-		"ViaAssistant", "mergeCtxMax", "suggestionSending", "suggestionUnknown",
-	}},
 }
 
 // TestComponentAliasesOnlyShrink fails when an alias file declares a name its row does not, and reports a row with a

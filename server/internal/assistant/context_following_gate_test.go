@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -20,10 +21,10 @@ func followingGateSnapshot(t *testing.T, h *inboxHub) string {
 	done := make(chan struct{})
 	h.Service.takeSnapshot(done)
 	<-done
-	if h.Service.live.snap == nil {
+	if liveSnap(h.Service) == nil {
 		t.Fatal("takeSnapshot did not store a snapshot")
 	}
-	return fitSnapshot(*h.Service.live.snap)
+	return fitSnapshot(*liveSnap(h.Service))
 }
 
 func TestTakeSnapshotReadsInboxBeforeKnowledge(t *testing.T) {
@@ -34,7 +35,7 @@ func TestTakeSnapshotReadsInboxBeforeKnowledge(t *testing.T) {
 	h.enableTwin()
 
 	text := followingGateSnapshot(t, h)
-	if !strings.Contains(h.Service.live.snap.KB, "Sample project") {
+	if !strings.Contains(liveSnap(h.Service).KB, "Sample project") {
 		t.Fatal("knowledge read before inbox")
 	}
 	const want = "- 在跟的事：没有"
@@ -53,7 +54,7 @@ func TestSnapshotFollowingDisabledOmitsSectionAndItemTitles(t *testing.T) {
 	h := newInboxHub(t)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = false })
 	waiting := followingReviewItem("gate-disabled", &InboxFollow{Who: "对方", Next: "再问一次"},
-		&InboxHandling{State: HandlingWaiting}, TierAction)
+		&InboxHandling{State: record.HandlingWaiting}, record.TierAction)
 	h.putItems(waiting)
 
 	text := followingGateSnapshot(t, h)
@@ -113,7 +114,7 @@ func TestTakeSnapshotSlowKnowledge(t *testing.T) {
 			return i18n.ZhHans
 		}
 		followingGateSnapshot(t, h)
-		if !entered || !h.Service.live.snap.FollowingEnabled || h.Service.live.snap.KB != "" {
+		if !entered || !liveSnap(h.Service).FollowingEnabled || liveSnap(h.Service).KB != "" {
 			t.Fatal("slow knowledge lost following context or published a late digest")
 		}
 	})

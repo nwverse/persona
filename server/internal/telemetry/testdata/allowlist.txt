@@ -9,7 +9,7 @@ service.instance.id id
 
 [attributes]
 db.collection.name token
-db.operation.name enum delete|insert|other|select|update|with
+db.operation.name enum begin|commit|copy|delete|insert|lock|other|pragma|rollback|savepoint|select|set|truncate|update|with
 db.response.returned_rows int
 http.response.status_code int
 http.route route
@@ -32,6 +32,18 @@ persona.node.t.agent_resolved int
 persona.node.t.auth_checked int
 persona.node.t.catalog_checked int
 persona.node.t.checkpoint_waited int
+persona.node.t.codex_handshake int
+persona.node.t.codex_initialized int
+persona.node.t.codex_input_accepted int
+persona.node.t.codex_list_wait int
+persona.node.t.codex_list_wait_done int
+persona.node.t.codex_registered int
+persona.node.t.codex_runner_requested int
+persona.node.t.codex_runner_started int
+persona.node.t.codex_spawn_ready int
+persona.node.t.codex_thread_opened int
+persona.node.t.codex_thread_requested int
+persona.node.t.codex_turn_sent int
 persona.node.t.context_received int
 persona.node.t.files_selected int
 persona.node.t.input_written int
@@ -168,6 +180,7 @@ list.lock
 list.lookup
 list.project
 list.settings
+machine.herdr
 message.admission
 message.deliver
 message.execute
@@ -176,6 +189,8 @@ message.prepare
 message.processing
 message.send
 relayed.unmatched
+session.info
+session.items
 
 [web spans]
 http <METHOD> <route>

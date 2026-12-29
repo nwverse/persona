@@ -5,12 +5,15 @@ package assistant
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/proto"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A source is counted with its kind, a push no source was named for as untagged (none of the six); the pushes
@@ -149,13 +152,7 @@ func seedDecisionForLedgerTest(s *Service, id, whyOwner string) {
 	}
 	s.todos.todos[id] = &Todo{ID: id, Title: "Decision " + id, Origin: "lead1", CreatedAt: now}
 	s.todos.mu.Unlock()
-	s.accept.mu.Lock()
-	s.accept.loaded = true
-	if s.accept.asks == nil {
-		s.accept.asks = map[string]*acceptAsk{}
-	}
-	s.accept.asks[id] = &acceptAsk{Conclusion: true, Outcome: outcomeDecide, Reason: "Choose the next step", Recommend: "Option A", WhyOwner: whyOwner, AskedAt: now}
-	s.accept.mu.Unlock()
+	acceptancetest.Put(s.accept, id, acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "Choose the next step", Recommend: "Option A", WhyOwner: whyOwner, AskedAt: now})
 }
 
 // Pushes count only after NotifyRequest succeeds: held (Held==true) raise the separate Held tally, not totals/Bugs; failed count in neither; legacy zero-value result (Held==false) counts as pushed.
@@ -173,8 +170,8 @@ func TestCardLedgerSkipsHeldPushes(t *testing.T) {
 	}
 	s.deliverCard(cardAgentDone, Notification{Kind: assistantwire.NotifyDone, Title: "done held", SessionID: "sess1"})
 	waitFor(t, "deliverCard held recorded", func() bool { return cardsToday(t, s)[cardAgentDone].Held == 1 })
-	if sent, err := s.pushDecisionErr(ctx, "todo_held"); err != nil || !sent {
-		t.Fatalf("pushDecisionAbout held: sent=%v err=%v", sent, err)
+	if receipt, err := s.pushDecisionErr(ctx, "todo_held"); err != nil || receipt == nil || !receipt.Held {
+		t.Fatalf("pushDecisionAbout held: receipt=%v err=%v", receipt, err)
 	}
 	if err := s.remindReply("mac", proto.Session{SessionID: "sess_reply", Title: "Agent", Asks: "ready?", UpdatedAt: time.Now().UTC()}); err != nil {
 		t.Fatalf("remindReply held: %v", err)
@@ -276,8 +273,8 @@ func TestDecisionAndEscalatedCategorizedByWhyOwner(t *testing.T) {
 	for i, tc := range cases {
 		todoID := "todo_why_" + strconv.Itoa(i)
 		seedDecisionForLedgerTest(s, todoID, tc.why)
-		if sent, err := s.pushDecisionErr(ctx, todoID); err != nil || !sent {
-			t.Fatalf("why=%q pushDecisionAbout: sent=%v err=%v", tc.why, sent, err)
+		if receipt, err := s.pushDecisionErr(ctx, todoID); err != nil || receipt == nil {
+			t.Fatalf("why=%q pushDecisionAbout: receipt=%v err=%v", tc.why, receipt, err)
 		}
 		if got := decisionCardSource(tc.why); got != tc.wantDecisionSrc {
 			t.Errorf("decisionCardSource(%q) = %q, want %q", tc.why, got, tc.wantDecisionSrc)

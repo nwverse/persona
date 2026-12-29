@@ -1,4 +1,10 @@
-import { HEALTH_MODULE_FEATURE, isOptInHubModuleAllowed, RECORDING_MODULE_FEATURE, WEEKLY_REVIEW_MODULE_FEATURE } from './HubModules.ts';
+import {
+  hasExtensionManagerFeature,
+  HEALTH_MODULE_FEATURE,
+  isOptInHubModuleAllowed,
+  RECORDING_MODULE_FEATURE,
+  WEEKLY_REVIEW_MODULE_FEATURE
+} from './HubModules.ts';
 
 /**
  * Pure TypeScript Settings v2 taxonomy, gating, routing, search, Hub status, and modified detection.
@@ -61,9 +67,11 @@ export interface SettingsV2EntryMeta {
   titleKey: string;
   assistantScoped: boolean;
   requiresPairedHub: boolean;
+  requiresExtensionManager?: boolean;
   requiresRecordingModule?: boolean;
   requiresHealthModule?: boolean;
   requiresWeeklyReviewModule?: boolean;
+  requiresBrowserQrMatch?: boolean;
   requiresScreenSharing?: boolean;
   requiresAlarms?: boolean;
   /** Direct native navigation page identifier (normally same as `id`). */
@@ -79,6 +87,8 @@ export interface SettingsV2VisibilityContext {
   /** Whether the paired hub currently has an active live connection; omitted defaults to `pairedHub`. */
   connected?: boolean;
   features: string[];
+  hasExtensionManager?: boolean;
+  isDemo?: boolean;
   hasScreenSharing: boolean;
   hasAlarms: boolean;
   advanced?: boolean;
@@ -140,6 +150,7 @@ export interface SettingsV2DeviceState {
   alerts?: boolean;
   sshEnabled?: boolean;
   composerSettingsActive?: boolean;
+  phoneChatsEnabled?: boolean;
 }
 
 export interface SettingsV2HubUpdatePayload {
@@ -201,7 +212,7 @@ function categoryMultilingualTerms(id: SettingsV2CategoryId): string[] {
     case 'assistant': return ['assistant', '助手', 'アシスタント', 'profile', 'avatar', '头像', 'アバター', 'managers', '多助手'];
     case 'memory': return ['memory', '记忆', 'メモリ', 'about me', 'notes', '关于我', '私について', 'weekly review', '每周回顾'];
     case 'knowledge': return ['knowledge', '知识库', 'ナレッジ', 'topics', 'documents', '主题'];
-    case 'automation': return ['automation', '自动化', '自動化', 'schedules', 'routines', '定时任务', 'triage', 'watches', 'follow-up', 'orchestration', 'autonomous', '自主', 'done close', 'idle close', 'inbox automation', 'command source', 'run-script', 'zero-token', 'unread quiet', '已完成自动关闭', '空闲关闭', '收件箱自动化', '命令源', '脚本自动化', '未读折叠', '完了後停止', 'コマンドソース', 'スクリプト自動化', '未読折りたたみ'];
+    case 'automation': return ['automation', '自动化', '自動化', 'schedules', 'routines', '定时任务', 'triage', 'watches', 'follow-up', 'orchestration', 'autonomous', '自主', 'done close', 'idle close', 'inbox automation', 'inbox ai twin', 'ai twin', 'ai twin computer', 'command source', 'run-script', 'zero-token', 'unread quiet', '已完成自动关闭', '空闲关闭', '收件箱自动化', '收件箱 AI 分身', 'AI 分身', '运行电脑', '命令源', '脚本自动化', '未读折叠', '完了後停止', '受信トレイの AI 分身', 'コマンドソース', 'スクリプト自動化', '未読折りたたみ'];
     case 'safety': return ['safety', 'permissions', '安全', '权限', '権限', 'approval', 'privacy', '隐私', 'ledger', 'authorizations'];
     case 'models': return ['models', '模型', 'モデル', 'launchers', 'providers', '启动器', 'ランチャー'];
     case 'agents': return ['agents', 'agent', 'エージェント', 'claude', 'codex', 'agy', 'antigravity', 'folders', 'cli', 'template', 'templates', 'agent console', '模板', '控制台', 'テンプレート', 'コンソール'];
@@ -279,6 +290,8 @@ const ENTRIES: SettingsV2EntryMeta[] = [
     searchTerms: ['follow-up', 'followup', 'orchestration', 'autonomous', 'manual mark as read', 'command watches', 'park watch', 'auto approve', 'landing check', 'structured handoff', 'cursor', 'cursor-agent', 'discovered tools', 'stop completed agents', 'done close', 'idle close', 'completed idle', 'unread quiet', 'background unread', 'routine task unread', 'auto-settle unread', 'title prefix', 'inbox automation', 'command source', 'run-script', 'zero-token', '跟进', '编排', '全自主', '手动标为已读', '命令监控', '免审批', '验收落地', '结构化交接', '发现的工具', '已完成自动关闭', '空闲关闭', '未读折叠', '后台未读', '定时任务未读', '自动归拢', '收件箱自动化', '命令源', '脚本自动化', 'フォローアップ', 'オーケストレーション', 'コマンド監視', '引き継ぎ', '検出されたツール', '完了したAgentを自動停止', '完了後停止', '未読折りたたみ', 'バックグラウンド未読', 'コマンドソース', 'スクリプト自動化'] },
   { id: 'assistant_watches', category: 'automation', titleKey: 'assistant_watches_title', assistantScoped: true, requiresPairedHub: true,
     searchTerms: ['watches', 'watching for you', '盯事', '持续关注', '監視'] },
+  { id: 'inbox_twin', category: 'automation', titleKey: 'inbox_twin_title', assistantScoped: true, requiresPairedHub: true, requiresExtensionManager: true,
+    searchTerms: ['inbox ai twin', 'ai twin', 'ai twin computer', 'auto-start agent', '收件箱 AI 分身', 'AI 分身', '运行电脑', '受信トレイの AI 分身', 'AI 分身を実行するパソコン'] },
 
   // Intelligence > Safety
   { id: 'phone_default_permissions', category: 'safety', titleKey: 'phone_default_permissions', assistantScoped: true, requiresPairedHub: true,
@@ -341,6 +354,8 @@ const ENTRIES: SettingsV2EntryMeta[] = [
     searchTerms: ['xiaoyi', '小艺', 'lockscreen'] },
 
   // System > Devices
+  { id: 'scan_web_signin', category: 'devices', titleKey: 'browser_qr_scan', assistantScoped: false, requiresPairedHub: true, requiresBrowserQrMatch: true, searchOnly: true,
+    searchTerms: ['scan to sign in on the web', 'scan browser sign-in code', 'web login', 'qr', 'browser', '扫码登录网页', '扫描网页登录码', '网页登录', '二维码', 'Webログインをスキャン', 'ブラウザのログインコードをスキャン', 'ログイン'] },
   { id: 'machines', category: 'devices', titleKey: 'phone_machines', assistantScoped: false, requiresPairedHub: true,
     searchTerms: ['computers', 'machines', '电脑', '计算机', 'コンピュータ'] },
   { id: 'devices', category: 'devices', titleKey: 'devices', assistantScoped: false, requiresPairedHub: true,
@@ -368,7 +383,7 @@ const ENTRIES: SettingsV2EntryMeta[] = [
 
   // System > Labs (single-entry category routing directly to 'labs')
   { id: 'labs', category: 'labs', titleKey: 'labs_title', assistantScoped: false, requiresPairedHub: true,
-    searchTerms: ['labs', 'experimental', 'settings preview', '实验室', '实验', 'ラボ'] }
+    searchTerms: ['labs', 'experimental', 'settings preview', 'chats first', '对话优先', 'チャットを優先', '实验室', '实验', 'ラボ'] }
 ];
 
 function identityTranslator(key: string): string {
@@ -491,6 +506,13 @@ export function formatSettingsV2CategoryPage(category: SettingsV2CategoryId): st
 
 function entryVisible(entry: SettingsV2EntryMeta, ctx: SettingsV2VisibilityContext): boolean {
   if (entry.requiresPairedHub && !ctx.pairedHub) return false;
+  if (entry.requiresExtensionManager) {
+    if (ctx.isDemo === true) return false;
+    const hasExtMgr: boolean = ctx.hasExtensionManager !== undefined
+      ? ctx.hasExtensionManager === true
+      : hasExtensionManagerFeature(ctx.features);
+    if (!hasExtMgr) return false;
+  }
   const liveConnected = ctx.connected ?? ctx.pairedHub;
   if (entry.requiresRecordingModule) {
     if (!isOptInHubModuleAllowed(RECORDING_MODULE_FEATURE, ctx.features, liveConnected)) return false;
@@ -500,6 +522,9 @@ function entryVisible(entry: SettingsV2EntryMeta, ctx: SettingsV2VisibilityConte
   }
   if (entry.requiresWeeklyReviewModule) {
     if (!isOptInHubModuleAllowed(WEEKLY_REVIEW_MODULE_FEATURE, ctx.features, liveConnected)) return false;
+  }
+  if (entry.requiresBrowserQrMatch) {
+    if (ctx.isDemo === true || !ctx.features.includes('browser_qr_match')) return false;
   }
   if (entry.requiresScreenSharing && !ctx.hasScreenSharing) return false;
   if (entry.requiresAlarms && !ctx.hasAlarms) return false;
@@ -715,7 +740,8 @@ export function modifiedSettingsV2Categories(
   if (ast.agents_highlights === true ||
       ast.timeline_highlights === true ||
       ast.intelligent_ui_v1 === true ||
-      ast.owner_words_triage_enabled === true) {
+      ast.owner_words_triage_enabled === true ||
+      dev.phoneChatsEnabled === true) {
     result.add('labs');
   }
 

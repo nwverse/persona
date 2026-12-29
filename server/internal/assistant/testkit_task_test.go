@@ -20,10 +20,15 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -624,7 +629,7 @@ func snapshotStatesForTest(s *Service, ctx context.Context) map[string]struct{ S
 	return out
 }
 
-func startEstimateTask(t *testing.T, st Store, over map[string]any) (*Service, *fakeHub, Todo, TaskBrief) {
+func startEstimateTask(t *testing.T, st Store, over map[string]any) (*Service, *fakeHub, Todo, briefs.TaskBrief) {
 	t.Helper()
 	s, f, _ := briefServiceOn(t, st, "please fix the login crash before Friday")
 	if got, isErr := tool(t, s, "task_plan", briefTask(over)); isErr {
@@ -632,7 +637,7 @@ func startEstimateTask(t *testing.T, st Store, over map[string]any) (*Service, *
 	}
 	waitFor(t, "the agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	todo := onlyTodo(s)
-	brief, ok := s.briefOfTodo(todo.ID)
+	brief, ok := s.tbriefs.OfTodo(s, todo.ID)
 	if !ok {
 		t.Fatal("the started task has no brief")
 	}
@@ -1168,17 +1173,12 @@ func newDecisionAnswerServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Tod
 	return s, f, onlyTodo(s)
 }
 
-func assertAnswerDismissal(t *testing.T, s *Service, st Store, id string, want taskReviewDismissal) {
+// assertAnswerDismissal: the store has want of task id, and the service reads it so.
+func assertAnswerDismissal(t *testing.T, s *Service, id string, want acceptancetest.Dismissal) {
 	t.Helper()
-	s.reviewDismissals.mu.Lock()
-	got := s.reviewDismissals.byTodo[id]
-	s.reviewDismissals.mu.Unlock()
-	var saved map[string]taskReviewDismissal
-	if _, err := st.Setting(context.Background(), taskReviewDismissalsKey, &saved); err != nil {
-		t.Fatal(err)
-	}
-	if got != want || saved[id] != want {
-		t.Fatalf("dismissal changed: memory %+v, stored %+v; want %+v", got, saved[id], want)
+	hidden, err := s.dismissals.Dismissed(context.Background(), id, &want.DecisionReview)
+	if saved := acceptancetest.StoredDismissal(t, s.store(), id); err != nil || saved != want || hidden == want.Undone {
+		t.Fatalf("dismissal changed: hidden %v (%v), stored %+v; want %+v", hidden, err, saved, want)
 	}
 }
 
@@ -1190,10 +1190,9 @@ func dismissalEnv(t *testing.T, st Store, at time.Time, ask bool) *todoEnv {
 		State: reviewNeedsUser, Reviews: []TaskReview{{At: at, Verdict: reviewNeedsUser, Note: "Original explanation"}},
 	}}}
 	if ask {
-		e.s.accept.loaded = true
-		e.s.accept.asks = map[string]*acceptAsk{"task": {AskedAt: at.Add(time.Second), Conclusion: true, Outcome: outcomeDecide,
+		acceptancetest.PutAll(e.s.accept, map[string]*acceptance.Ask{"task": {AskedAt: at.Add(time.Second), Conclusion: true, Outcome: acceptance.OutcomeDecide,
 			Reason: "Which option?", Recommend: "Option A", Options: []DecisionOption{{Label: "Option A"}, {Label: "Option B"}},
-			Deadline: at.Add(-time.Minute), Reversible: true}}
+			Deadline: at.Add(-time.Minute), Reversible: true}})
 	}
 	return e
 }
@@ -1203,10 +1202,10 @@ func dismissalBody(at time.Time, receipt string) string {
 	return string(b)
 }
 
-func dismissReview(t *testing.T, e *todoEnv, at time.Time) decisionReview {
+func dismissReview(t *testing.T, e *todoEnv, at time.Time) projection.DecisionReview {
 	t.Helper()
 	w := e.must("POST", "/api/v1/todos/task/decision-dismiss", dismissalBody(at, ""))
-	var state decisionReview
+	var state projection.DecisionReview
 	if err := json.Unmarshal(w.Body.Bytes(), &state); err != nil || state.DismissalID == "" || !state.ReviewAt.Equal(at) {
 		t.Fatalf("dismissal receipt: %s (%v)", w.Body, err)
 	}
@@ -1239,7 +1238,7 @@ func agePendingReview(t *testing.T, s *Service, id string) {
 }
 
 func briefLogLen(s *Service, id string) int {
-	brief, ok := s.briefOfTodo(id)
+	brief, ok := s.tbriefs.OfTodo(s, id)
 	if !ok {
 		return 0
 	}
@@ -2279,7 +2278,7 @@ func existingInboxCall(t *testing.T, s *Service, name string, args map[string]an
 func assertExistingInboxLink(t *testing.T, s *Service, id string, todo Todo) {
 	t.Helper()
 	raw, ok := s.InboxItemJSON(t.Context(), id)
-	var item InboxItem
+	var item record.InboxItem
 	if !ok || json.Unmarshal(raw, &item) != nil {
 		t.Fatal("Inbox detail is unavailable", string(raw))
 	}
@@ -2288,7 +2287,7 @@ func assertExistingInboxLink(t *testing.T, s *Service, id string, todo Todo) {
 	}
 	agentLinks := 0
 	for _, entry := range item.Chain {
-		if entry.Kind == ChainAgent && inboxChainSession(entry, todo.Agents[0].MachineID, todo.Agents[0].SessionID) {
+		if entry.Kind == ChainAgent && entry.LinksTo(todo.Agents[0].MachineID, todo.Agents[0].SessionID) {
 			agentLinks++
 		}
 	}
@@ -2297,18 +2296,18 @@ func assertExistingInboxLink(t *testing.T, s *Service, id string, todo Todo) {
 	}
 }
 
-func taskInboxItem(t *testing.T, s *Service, id, machine, conversation string) *InboxItem {
+func taskInboxItem(t *testing.T, s *Service, id, machine, conversation string) *record.InboxItem {
 	t.Helper()
 	ctx := context.Background()
 	if err := s.inboxReady(ctx); err != nil {
 		t.Fatal(err)
 	}
-	it := &InboxItem{ID: id, Source: "example", Kind: KindDM, Title: "Investigate a report", Tier: TierAction, Last: "1"}
+	it := &record.InboxItem{ID: id, Source: "example", Kind: KindDM, Title: "Investigate a report", Tier: record.TierAction, Last: "1"}
 	s.inbox.Hold()
 	s.inbox.look().Items()[id] = it
 	s.inbox.noteHandoff(it, SessionRef{MachineID: machine, SessionID: conversation}, namedClientID(id), time.Now())
 	s.inbox.Release()
-	if s.saveInbox(ctx, []*InboxItem{it})[id] {
+	if s.inbox.Save(ctx, []*record.InboxItem{it})[id] {
 		t.Fatal("save handed item")
 	}
 	return it

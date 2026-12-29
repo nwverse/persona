@@ -114,21 +114,24 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 	return out, nil
 }
 
+// stopBaseClear checks the non-list guards shared by stopInventoryClear and workspace release.
+func (n *Node) stopBaseClear(ctx context.Context, id string, allowStartWindow bool) bool {
+	if !n.recordsLoaded() || n.isAssistantSession(id) || n.runtimeAssistant(id) || n.desktopSession(id) ||
+		n.restarting(id) || n.uncertainResumes.settling(id, time.Now()) || n.startingSessionHoldAfter(id, 0) ||
+		n.codexLoaded(id) || !allowStartWindow && n.withinStartWindowAfter(id, 0) ||
+		n.freshFork(id) || n.resolveAlias(id) != id || n.codexBlocked(id) ||
+		n.runtimes.transcriptOf(id) != "" || n.runtimes.unlistedTranscripts()[id] || n.resumePending(id) {
+		return false
+	}
+	_, _, known := n.runtimes.belongs(id)
+	return !known && ctx.Err() == nil
+}
+
 // Recheck after the slow host, process and app-server reads.
 func (n *Node) stopInventoryClear(ctx context.Context, id string, archived bool) bool {
 	incomplete := n.sessionListIncomplete(nil, false)
-	if !n.recordsLoaded() || !n.canPublishSessionList() || n.sessionScope != nil ||
-		incomplete && !archived || n.runtimes.hasPreHelloConn() ||
-		n.isAssistantSession(id) || n.runtimeAssistant(id) || n.desktopSession(id) ||
-		n.restarting(id) || n.uncertainResumes.settling(id, time.Now()) || n.startingSession(id) ||
-		n.freshFork(id) || n.paneFromMetadata(id) != "" || n.resolveAlias(id) != id || n.codexBlocked(id) ||
-		n.runtimes.transcriptOf(id) != "" || n.runtimes.unlistedTranscripts()[id] {
-		return false
-	}
-	if _, _, known := n.runtimes.belongs(id); known {
-		return false
-	}
-	if n.resumePending(id) {
+	if !n.stopBaseClear(ctx, id, false) || !n.canPublishSessionList() || n.sessionScope != nil ||
+		incomplete && !archived || n.runtimes.hasPreHelloConn() || n.paneFromMetadata(id) != "" {
 		return false
 	}
 	// Check freshness and positive evidence from the same publication.
@@ -147,9 +150,7 @@ func (n *Node) resumePending(id string) bool {
 	share.mu.Lock()
 	resuming := share.resumes[id] > 0
 	share.mu.Unlock()
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return resuming || n.panes.Claimed(id)
+	return resuming || n.panes.View().Claimed(id)
 }
 
 // knownSession reports whether the node knows session id, including headless, live, registered, and Persona sessions.
@@ -170,27 +171,28 @@ func (n *Node) knownSession(id string) bool {
 // A missing transcript reads as empty during a live start, a first-message wait,
 // a recent failure's display window or the initial start window (#11388, #11450).
 func (n *Node) startingSession(id string) bool {
-	held, recent := n.startingSessionAfter(id, 0)
-	return held || recent
+	return n.startingSessionHoldAfter(id, 0) || n.codexLoaded(id) || n.withinStartWindowAfter(id, 0)
 }
 
-// Keep the original start timestamp separate from live holds and subsequent resumes.
-func (n *Node) startingSessionAfter(id string, stoppedAt int64) (held, recent bool) {
+// startingSessionHoldAfter excludes the passive initial start window and shared Codex daemon cache.
+func (n *Node) startingSessionHoldAfter(id string, stoppedAt int64) bool {
 	n.mu.Lock()
 	proc := n.processes.Has(id)
 	n.mu.Unlock()
-	if proc || n.externalStarts.has(id) || n.codexLoaded(id) {
-		return true, false
+	if _, live := n.agent(id); proc || live || n.externalStarts.has(id) || n.starts.get(id) != nil ||
+		n.startsBegun.Within(id, time.Now(), n.startWait(), stoppedAt) {
+		return true
 	}
-	if _, live := n.agent(id); live || n.starts.get(id) != nil || n.startsBegun.Within(id, time.Now(), n.startWait(), stoppedAt) {
-		return true, false
-	}
-	st, ok := n.state.get(id)
-	if ok && (st.AwaitingFirstMessage || isCodexWaitID(id) && st.Pane != "") {
-		return true, false
+	if st, ok := n.state.get(id); ok && (st.AwaitingFirstMessage || isCodexWaitID(id) && st.Pane != "") {
+		return true
 	}
 	_, live := n.outsideClaude(id)
-	return live, ok && !st.StartedAt.IsZero() && st.StartedAt.UnixNano() >= stoppedAt && time.Since(st.StartedAt) < n.startWait()
+	return live
+}
+
+func (n *Node) withinStartWindowAfter(id string, stoppedAt int64) bool {
+	st, ok := n.state.get(id)
+	return ok && !st.StartedAt.IsZero() && st.StartedAt.UnixNano() >= stoppedAt && time.Since(st.StartedAt) < n.startWait()
 }
 
 // startsBegun is when the latest start of each session that startLog does not hold began: a synchronous start, and a
@@ -397,9 +399,7 @@ func isClaudeTranscript(path, id string) bool {
 // rolloutAgent is the kind of a live agent whose conversation is a rollout (Codex, the compatible CLI), "" for any
 // other: such an agent never has a Claude transcript to look for.
 func (n *Node) rolloutAgent(id string) string {
-	n.mu.Lock()
-	a, ok := n.panes.AgentOK(id)
-	n.mu.Unlock()
+	a, ok := n.panes.View().AgentOK(id)
 	if ok && (a.Agent == "codex" || a.Agent == traexAgent) {
 		return a.Agent
 	}
@@ -508,12 +508,11 @@ func (n *Node) warmTranscripts(ctx context.Context) {
 		return
 	case <-time.After(5 * time.Second): // the first herdr snapshot is in
 	}
-	n.mu.Lock()
-	ids := make([]string, 0, n.panes.AgentCount())
-	for id := range n.panes.Agents() {
+	v := n.panes.View()
+	ids := make([]string, 0, v.AgentCount())
+	for id := range v.Agents() {
 		ids = append(ids, id)
 	}
-	n.mu.Unlock()
 	for _, id := range ids {
 		if ctx.Err() != nil {
 			return
@@ -556,7 +555,7 @@ func (n *Node) evictFiles() {
 	var idle []string
 	for id := range n.files {
 		_, watched := n.watches[id]
-		_, live := n.panes.AgentOK(id)
+		_, live := n.panes.View().AgentOK(id)
 		if p := n.processes.Session(id); !watched && !live && (p == nil || !p.alive()) {
 			idle = append(idle, id)
 		}

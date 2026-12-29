@@ -536,7 +536,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			}
 		}
 		t.TodoID = todo.ID
-		t.TodoWriteSeq = s.trevision.writes.Load()
+		t.TodoWriteSeq = s.revision.Writes()
 		s.setTodoDispatchIsolation(todo.ID, t.PlacementConstraints, t.ToolEnv)
 		// A plan that asked for a collaboration-role pipeline creates its durable document as part of the same start.
 		// A newly launched Stage 0 uses that stage's prompt, runtime and model as the Agent's first message; a reused,
@@ -817,7 +817,7 @@ func (s *Service) supervisePlanTask(ctx context.Context, id, supervisor string, 
 			v.Supervisor, v.DoneWhen, v.ExpectMinutes = supervisor, cleanDoneWhen(t.DoneWhen), t.ExpectMinutes
 			return true
 		}
-		brief, ok := s.briefOfTodo(t.Continues)
+		brief, ok := s.tbriefs.OfTodo(s, t.Continues)
 		if !ok {
 			return false
 		}
@@ -1847,10 +1847,29 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 }
 
 var (
+	errRemedyStarting   = errors.New("it is starting again already")
 	errTaskNotRetryable = i18n.Err("assistant-tasks.not_retryable")
 	errTaskNotInPlan    = i18n.Err("assistant-tasks.not_in_plan")
 	errMachineOffline   = errors.New("machine offline") // matched with errors.Is; the text is machineOffline's
 )
+
+func (s *Service) taskDevice(ctx context.Context, id string) (Device, error) {
+	d, ok, err := s.deviceWithErr(ctx, id)
+	if err != nil {
+		return Device{}, startfailure.BeforeDispatch(err)
+	}
+	if !ok {
+		return Device{}, i18n.Err("http-status.unavailable")
+	}
+	if !d.Reachable {
+		return Device{}, machineUnavailable(d)
+	}
+	return d, nil
+}
+
+func machineUnavailable(d Device) error {
+	return startfailure.Unavailable(d, machineOffline)
+}
 
 // machineOffline is errMachineOffline for machine name, said in the request's language.
 func machineOffline(name string) error {
@@ -1993,24 +2012,14 @@ func (s *Service) findPlanAssignment(ctx context.Context, todo Todo, history fun
 		history, planHistoryLimit, s.planAssignmentCandidates, planIsStarted, eachPlanTaskTodoID, errTaskNotInPlan)
 }
 
-// retryTask starts again the agent of a task that did not start (#1396): the same task as its plan has it (machine,
-// directory, prompt, launcher, model, permission, title), in the same todo — reopened, its error and the plan's
-// cleared — so the task shows as starting where it was, not as a second one. A task already
-// starting again, or started since, is answered as it is: a double tap starts one agent. A machine that is offline is
-// refused before anything changes. A task that is open is not started again: one whose agent the model service cut
-// off is told to go on (continueTask).
-// The todo it answers is as the apps get it.
+// retryTask reopens a failed start on its existing task and plan (#1396). Offline machines leave it unchanged.
+// A repeated tap returns the current task. An open task may instead continue a cut-off agent (continueTask).
 func (s *Service) retryTask(ctx context.Context, todoID string) (json.RawMessage, error) {
 	return s.retryTaskWith(ctx, todoID, retryWith{})
 }
 
-// retryTaskWith is retryTask, on another launcher of the same computer when with names one (retryOn, #10365): checked
-// before the to-do is reopened, a refusal changes nothing. The same launcher goes back to the tab its last start
-// stopped in while the computer keeps it (keptTabOf), so a shell question answered there meanwhile does not stop it
-// again in a new tab; another launcher opens a new one. With an answer, that answer is typed into the tab first
-// (answerKeptTab), and only a failed start whose question it answers starts again: refused, nothing changes. So with a
-// launcher: when another start of the task is on its way (a Retry, task_retry, a plan taking the to-do over) or it
-// started since, nothing starts on the launcher asked for, and that is refused rather than answered as if it had.
+// retryTaskWith validates a launcher switch (#10365) before reopening. A switch needs a new tab and must
+// actually start. A same-launcher retry can reuse the kept tab, including after an explicit answer (answerKeptTab).
 func (s *Service) retryTaskWith(ctx context.Context, todoID string, with retryWith) (json.RawMessage, error) {
 	view, started, err := s.retryTaskStart(ctx, todoID, with)
 	if err == nil && !started && with.launcher != "" {
@@ -2042,8 +2051,28 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	}
 	if cur.DoneAt == nil {
 		if with.answer == "" && with.launcher == "" && with.model == "" && !todoHasActiveAgent(cur) {
-			if p, i, err := s.currentPlanAssignment(ctx, cur); err == nil && p.Tasks[i].reconnectQueued() {
-				return s.retryReconnectStart(ctx, p, i)
+			if p, i, err := s.currentPlanAssignment(ctx, cur); err == nil {
+				pt := p.Tasks[i]
+				if pt.reconnectQueued() {
+					return s.retryReconnectStart(ctx, p, i)
+				}
+				if with.by == "user" && pt.Start != nil && pt.Start.State == remedying && pt.Start.Pane != "" && s.independentFollowup(s.settings(ctx), superviseSignal{Kind: sigFailed, Todo: todoID, Remedying: true}) {
+					if m, ok := s.machineByName(ctx, pt.Machine); pt.Machine == "" || !ok || !s.sameMachine(pt.Start.Machine, m.ID) ||
+						s.todoStages(ctx)[todoID].Readonly && !pt.Readonly && pt.Continues != todoID {
+						return nil, false, permconfirm.ErrExecutionPermissionChanged
+					} else if !m.Reachable {
+						return nil, false, machineUnavailable(m)
+					}
+					if err = s.checkRetryPermissions(ctx, pt); err != nil {
+						return nil, false, err
+					}
+					_, retryErr := s.retryRemedy(ctx, cur, p, i, with, "")
+					if retryErr != nil && !errors.Is(retryErr, errRemedyStarting) {
+						return nil, false, retryErr
+					}
+					view, err := s.todoView(ctx, todoID)
+					return view, retryErr == nil, err
+				}
 			}
 		}
 		if with.answer != "" { // open: started again, or remedied by the assistant
@@ -2162,7 +2191,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 		return nil, false, i18n.Err("assistant-tasks.no_machine", i18n.Args{"machine": strconv.Quote(t.Machine)})
 	}
 	if !m.Reachable {
-		return nil, false, machineOffline(m.Name)
+		return nil, false, machineUnavailable(m)
 	}
 	launcher, model, from := t.Launcher, t.Model, s.ranLauncher(ctx, t)
 	now := time.Now()
@@ -2432,13 +2461,8 @@ func (s *Service) continueTask(ctx context.Context, cur Todo) (json.RawMessage, 
 		return nil, i18n.Err("assistant-agents_work.conversation_invalid")
 	}
 	at := s.cutRow(cut) // the turn picked, by the identity it shows by: every check below goes by it
-	m, ok := s.device(ctx, cut.MachineID)
-	if !ok || !m.Reachable {
-		name := cut.MachineID
-		if ok {
-			name = m.Name
-		}
-		return nil, machineOffline(name)
+	if _, lookupErr := s.taskDevice(ctx, cut.MachineID); lookupErr != nil {
+		return nil, lookupErr
 	}
 	st, claimed := s.tasks.starts.Claim(cur.ID)
 	if !claimed {
@@ -2551,45 +2575,19 @@ var (
 // conversation, reason, tasks (their titles).
 const taskPlanWithdrawnEvent = "task_plan_withdrawn"
 
-// withoutWithdrawn is plans less those their own conversation withdrew (task_plan_withdrawn in events): dismissed as
-// the owner's Dismiss leaves them, but the owner did not answer them, so they say nothing about which kinds of task the
-// owner starts or turns down (rulePlanRuns, the setup suggestions).
+// Exclude proposals withdrawn without an owner decision. A partial withdrawal keeps earlier owner starts.
 func withoutWithdrawn(plans []*TaskPlan, events []db.WorkEvent) []*TaskPlan {
-	withdrawn := map[string]bool{}
-	for _, e := range events {
-		if id, _ := e.Detail["plan"].(string); e.Kind == taskPlanWithdrawnEvent && id != "" {
-			withdrawn[id] = true
-		}
-	}
-	out := make([]*TaskPlan, 0, len(plans))
-	for _, p := range plans {
-		if !withdrawn[p.ID] && p.Resolution != planResolutionCovered {
-			out = append(out, p)
-		}
-	}
-	return out
+	withdrawn := permconfirm.WithdrawnPlans(events, taskPlanWithdrawnEvent)
+	return slices.DeleteFunc(slices.Clone(plans), func(p *TaskPlan) bool {
+		return p.Resolution == planResolutionCovered || p.State != planStarted && withdrawn[p.ID]
+	})
 }
 
-// toolTaskPlanWithdraw is task_plan_withdraw: the conversation that put up plan card plan_id takes it down while nothing
-// of it has started, as the owner's Dismiss does (dismissPlan), its reason kept as a task_plan_withdrawn work event
-// (#6739). A card whose work was done elsewhere, or that the owner dropped, otherwise waited for "Start" in every list
-// of what is the owner's to handle until they dismissed it themselves. Another conversation's plan, and one that
-// started or was dismissed, are refused, and nothing changes.
+// A conversation can withdraw only its own outstanding work. Keep the started tasks in owner history.
 func (s *Service) toolTaskPlanWithdraw(ctx context.Context, self string, args json.RawMessage) (string, error) {
-	var a struct {
-		PlanID string `json:"plan_id"`
-		Reason string `json:"reason"`
-	}
-	if err := json.Unmarshal(args, &a); err != nil {
-		return "", err
-	}
-	reason, err := startfailure.RemedyReason(a.Reason)
+	id, reason, err := startfailure.Withdrawal(args)
 	if err != nil {
 		return "", err
-	}
-	id := strings.TrimSpace(a.PlanID)
-	if id == "" {
-		return "", errors.New("plan_id is required: the plan's id, as task_plan's answer or the snapshot's plans waiting to start give it")
 	}
 	p, err := s.loadPlan(ctx, id)
 	if err != nil {
@@ -2598,19 +2596,13 @@ func (s *Service) toolTaskPlanWithdraw(ctx context.Context, self string, args js
 	if p.Conversation != self {
 		return "", fmt.Errorf("plan %s was put up by another conversation: only that one withdraws it (or the user dismisses it); nothing was changed", id)
 	}
-	if p.State != planOpen {
-		return "", fmt.Errorf("plan %s is %s, no longer waiting for Start: nothing was withdrawn", id, p.State)
-	}
-	if p, err = s.dismissPlan(ctx, id); err != nil {
+	titles, err := s.dismissPending(ctx, p, nil)
+	if err != nil {
 		return "", fmt.Errorf("plan %s: %w; nothing was withdrawn", id, err)
-	}
-	titles := make([]string, 0, len(p.Tasks))
-	for _, t := range p.Tasks {
-		titles = append(titles, t.Title)
 	}
 	s.workEvent("", self, taskPlanWithdrawnEvent, map[string]any{"plan": id, "conversation": self, "reason": reason, "tasks": titles})
 	s.logf("plan %s: withdrawn by its conversation %s: %s", id, short(self), reason)
-	return fmt.Sprintf("Withdrew plan %s (%d task(s): %s): its card no longer waits for Start. Reason kept: %s", id, len(titles),
+	return fmt.Sprintf("Withdrew pending work from plan %s (%d task(s): %s). Reason kept: %s", id, len(titles),
 		strings.Join(titles, "; "), reason), nil
 }
 
@@ -2619,19 +2611,47 @@ func (s *Service) dismissPlan(ctx context.Context, id string) (*TaskPlan, error)
 	if err != nil {
 		return nil, err
 	}
-	if p.State != planOpen {
+	_, err = s.dismissPending(ctx, p, nil)
+	return p, err
+}
+
+// dismissPending dismisses an open plan, or skips a started plan's deferred rows: every one, or only those in covered.
+// Started siblings keep saving progress, so it writes over the current save and refuses once a row it skips changed.
+func (s *Service) dismissPending(ctx context.Context, p *TaskPlan, covered map[int]*assistantwire.PlanTaskCoveredBy) ([]string, error) {
+	from := p.State
+	rows, titles := permconfirm.PickPending(p.Tasks, func(i int, t PlanTask) (string, bool) {
+		return t.Title, from == planOpen || t.PermissionDeferred && (covered == nil || covered[i] != nil)
+	})
+	if from != planOpen && (from != planStarted || len(titles) == 0) {
 		return nil, errPlanNotOpen
 	}
-	p.State = planDismissed
-	ok, err := s.movePlanVersion(ctx, p, planOpen, nil)
+	saved := context.WithoutCancel(ctx) // a client that left must not lose the broadcast or the outcome of a saved plan
+	err := s.tasks.planBook.Settle(ctx, s.store(), p.ID, from, func(row db.TaskPlanRow) (db.TaskPlanRow, bool) {
+		cur := planFromRow(row)
+		if from == planOpen {
+			cur.State = planDismissed
+			return cur.storedRow(), true
+		}
+		ok := rows.Settle(cur.Tasks, marshalPlanTasks, func(i int, t *PlanTask) {
+			t.PermissionDeferred, t.Skipped, t.CoveredBy = false, true, covered[i]
+		})
+		return cur.storedRow(), ok
+	}, func(row db.TaskPlanRow) {
+		*p = *planFromRow(row)
+		s.snapshotStale()
+		s.clearPlanOverlapCache(p.ID)
+		s.publishTaskPlan(saved, p)
+	}, errPlanNotOpen)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return nil, errPlanNotOpen
+	if !planPending(p) {
+		s.resolveCard(p.ID)
 	}
-	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, p)})
-	return p, nil
+	if from == planStarted && !planPending(p) {
+		s.recordSecondOpinionPlanOutcome(saved, p, assistantwire.SecondOpinionActionEdited)
+	}
+	return titles, nil
 }
 
 // failedStart is whether a start's error counts against its candidate: a start that waits in a queue (admission, a
@@ -2651,6 +2671,7 @@ func (s *Service) prepareRolePlanStart(ctx context.Context, t *PlanTask, stage a
 	t.callerPick, t.Resolved = nil, nil
 	if stage.ReadOnly {
 		t.Readonly, t.Permission, t.Capability, t.CallerPermission = true, "plan", "readonly", nil
+		_ = s.enforceReadonlyRole(ctx, t, map[string]rolePolicyLookup{}) // it refuses only writable work
 	}
 	if stage.Worktree && !t.usesPreparedWorkspace() && (t.Workspace == nil || t.Workspace.Mode != workspaceNew) {
 		t.Workspace = &TaskWorkspace{Mode: workspaceNew}

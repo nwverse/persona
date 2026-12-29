@@ -296,68 +296,63 @@ func (n *Node) registerCodexAssistant(home, thread, path string) string {
 	if !rolloutUUID(thread) || path != "" && !codexhome.AssistantRolloutIn(home, path) {
 		return ""
 	}
-	id := n.registerCanonicalCodex(home, thread, path)
-	if id == "" {
-		return ""
-	}
-	r := n.codices
-	r.mu.Lock()
-	discovered := !slices.Contains(r.config.Homes, home)
-	if discovered {
-		r.config.Homes = append(r.config.Homes, home)
-		r.autoHomes[home] = r.autoHomes[home] || !r.configuredHomes[home]
-	}
-	r.mu.Unlock()
-	if discovered {
-		n.rememberCodex()
-	}
-	return id
+	return n.registerCodexPath(home, thread, path, true, os.Stat)
 }
 
 // registerCanonicalCodex is registerCodex for a home canonicalCodexHome already resolved: the loops that register every
 // rollout of a home resolve it once, not once per rollout (each resolution walks the home's path with a stat per part).
 func (n *Node) registerCanonicalCodex(home, thread, path string) string {
+	return n.registerCodexPath(home, thread, path, false, os.Stat)
+}
+
+func (n *Node) registerCodexPath(home, thread, path string, assistant bool, stat func(string) (os.FileInfo, error)) string {
 	r := n.codices
 	if r == nil || !validID(thread) {
 		return ""
 	}
-	home = stripWinExtendedPath(home)
-	path = stripWinExtendedPath(path)
-	if n.sessionScope != nil && !sameScopePath(home, n.sessionScope.codex) {
+	home, path = stripWinExtendedPath(home), stripWinExtendedPath(path)
+	if home == "" || n.sessionScope != nil && !sameScopePath(home, n.sessionScope.codex) {
 		return ""
 	}
-	if home == "" || !n.scopedTranscript(path) && path != "" {
+	if path != "" && !n.scopedTranscript(path) {
 		return ""
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if n.codexDirBlockedLocked(home) || n.codexTemporaryHome(home) {
-		return ""
-	}
-	id := codexSourceID(home, thread, r.config.LegacyHome)
-	old := r.threads[id]
-	oldPath := stripWinExtendedPath(old.path)
-	if path == "" {
-		path = oldPath
-	} else if oldPath != "" && oldPath != path {
-		// The merge decision is the codexhome path rule (W9-A5a); the node
-		// supplies the two Stat facts.
-		oldFact := codexhome.PathStat{}
-		if previous, err := os.Stat(oldPath); err == nil {
-			oldFact.OK = true
-			oldFact.ModTime = previous.ModTime().UnixNano()
+	// A stale rollout can live on a slow mount. Never make a different
+	// conversation wait for path resolution or Stat under the registry lock.
+	for {
+		r.mu.Lock()
+		legacy, patterns := r.config.LegacyHome, slices.Clone(r.blockedDirs)
+		id := codexSourceID(home, thread, legacy)
+		old, known := r.threads[id]
+		r.mu.Unlock()
+		if n.codexDirBlockedWith(home, legacy, patterns, nil) || n.codexTemporaryHome(home) {
+			return ""
 		}
-		newFact := codexhome.PathStat{}
-		if next, err := os.Stat(path); err == nil {
-			newFact.OK = true
-			newFact.ModTime = next.ModTime().UnixNano()
-		} else if errors.Is(err, os.ErrNotExist) {
-			newFact.Missing = true
+		chosen := codexhome.ResolveRolloutPath(stripWinExtendedPath(old.path), path, stat)
+		r.mu.Lock()
+		current, found := r.threads[id]
+		if known && !found { // The home was pruned during the lookup.
+			r.mu.Unlock()
+			return ""
 		}
-		path = codexhome.MergeRolloutPath(oldPath, path, oldFact, newFact)
+		if current != old || known != found || legacy != r.config.LegacyHome || !slices.Equal(patterns, r.blockedDirs) {
+			r.mu.Unlock()
+			continue
+		}
+		// Publish an assistant's discovered home in the same critical section.
+		// A concurrent directory update can then prune both or neither.
+		r.threads[id] = codexSource{home, thread, chosen}
+		discovered := assistant && !slices.Contains(r.config.Homes, home)
+		if discovered {
+			r.config.Homes = append(r.config.Homes, home)
+			r.autoHomes[home] = r.autoHomes[home] || !r.configuredHomes[home]
+		}
+		r.mu.Unlock()
+		if discovered {
+			n.rememberCodex()
+		}
+		return id
 	}
-	r.threads[id] = codexSource{home, thread, path}
-	return id
 }
 
 // cacheCodexSourcePath updates a thread's cached rollout path when it still matches oldPath, so resolved
@@ -884,9 +879,10 @@ type codexListPass struct {
 	agyTitleBooks map[string]*agyTitleBook
 	// liveClaudes holds a single liveClaudes() scan for the whole pass so decorateIn and claudeSessions
 	// do not re-glob and re-stat every sessions/<pid>.json for each row in the list (#19312).
-	liveClaudesSet bool
-	liveClaudes    []claudeProc
-	liveClaudeByID map[string]claudeProc
+	liveClaudesSet      bool
+	liveClaudesComplete bool
+	liveClaudes         []claudeProc
+	liveClaudeByID      map[string]claudeProc
 	// claudeProjectDirs pins Node.projectDirs for one list rebuild. Every row's
 	// transcript lookup otherwise re-runs existingClaudeDirs discovery (expiry
 	// probes + resolution) even though the root set is fixed for the pass; with
@@ -1616,6 +1612,12 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			n.codexEffortRow(id, &s.Efforts, &s.Effort, m) // codex_effort.go
 			n.codexSpeedRow(&s)
 			n.codexRewindRow(id, &s)
+			if s.Suggestion == "" && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) && t.failure == "" && !t.interrupted && t.parent == "" {
+				s.Suggestion = n.suggests.Text(id)
+				if s.Suggestion == "" && n.suggests.Pending(id) {
+					s.SetNativeSuggestionPending(true)
+				}
+			}
 		} else if err != errCodexNoOwner {
 			ownerAmbiguous = true
 			if err == errCodexMultipleOwners {

@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
@@ -17,6 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -103,15 +104,17 @@ func (c claudeSend) deliver(ctx context.Context, pane string) error {
 	// at the computer, or one sent with it whose arrival was not confirmed) or that it works without is dropped instead:
 	// put in front again, it would come twice or after the conversation went on.
 	text := c.msg.Text
-	var handoff *pendingHandoff
-	if st, ok := n.state.get(id); ok && st.PendingHandoff != nil {
-		handoff = st.PendingHandoff
+	var handoff recordwire.Handoff
+	var handoffClaim handoffClaim
+	hasHandoff := false
+	if held, claim, ok := n.state.pendingHandoff(id); ok {
+		handoff, handoffClaim, hasHandoff = held, claim, true
 		if a, _ := n.agent(id); a.AgentStatus == proto.StatusWorking || n.promptedSince(id, handoff.At) {
 			n.logf("session %s: its pending handoff is dropped: the session got a message since", id)
-			n.dropHandoff(id, handoff)
-			handoff = nil
+			n.state.consumeHandoff(id, &handoffClaim)
+			hasHandoff = false
 		} else {
-			text = handoff.message(text)
+			text = modelswitch.HandoffMessage(handoff.Text, handoff.From, handoff.To, handoff.Model, handoff.Resumed, text)
 		}
 	}
 	text, err := n.withSkillsAndImages(ctx, id, text, c.msg, c.skills)
@@ -142,8 +145,8 @@ func (c claudeSend) deliver(ctx context.Context, pane string) error {
 			owner.as, owner.reason = deliveredUserInput, "" // typed and confirmed in the outside Claude's tmux pane (#5965)
 		}
 	}
-	if handoff != nil && err == nil {
-		n.dropHandoff(id, handoff) // in with this message (not when that is not known: promptedSince tells then)
+	if hasHandoff && err == nil {
+		n.state.consumeHandoff(id, &handoffClaim) // in with this message (not when that is not known: promptedSince tells then)
 	}
 	telemetry.NodeSendOf(ctx).Confirmed(confirmed, err)
 	return err
@@ -152,7 +155,12 @@ func (c claudeSend) deliver(ctx context.Context, pane string) error {
 // claudePane is what the Claude driver may do in a pane, and see of the transcript through watch (nil: none to watch).
 func (n *Node) claudePane(watch *promptWatch) claude.PaneSendPorts {
 	return claude.PaneSendPorts{
-		Prompt: n.prompt,
+		Prompt: func(ctx context.Context, pane, text string) error {
+			if n.typesInto(pane) && n.waitsForInput(n.paneCaller(pane)) { // a question that came up while the screen was read
+				return refusal(screen.DialogOpen, dialogMessage, nil)
+			}
+			return n.prompt(ctx, pane, text)
+		},
 		ReadPlainScreen: func(ctx context.Context, pane string) (string, error) {
 			return n.readPane(ctx, pane, "visible", 60)
 		},
@@ -168,8 +176,11 @@ func (n *Node) claudePane(watch *promptWatch) claude.PaneSendPorts {
 			}
 			return s, err
 		},
-		SendKeys:  n.sendKeys,
-		Stuck:     pendingPrompt,
+		SendKeys: n.sendKeys,
+		Stuck: func(box, prompted string) bool {
+			watch.noteBox(box, prompted)
+			return claude.PendingPrompt(box, prompted)
+		},
 		WatchTook: watch.took, WatchUsable: watch.usable,
 		Logf: n.logf,
 	}
@@ -194,14 +205,18 @@ const guideTries = 2
 // the final watch, including a guide retry's, saw the prompt. A missing pane requires an echo, as do routes that
 // require proof of user input (#5965).
 func (n *Node) afterPrompt(ctx context.Context, id, pane, text string, typedAt time.Time, watch *promptWatch) (bool, error) {
-	// A partial echo can confirm delivery. Only a new, exact enqueue that still
-	// waits in this transcript earns a queue receipt, even on an outside tmux pane.
+	// A partial echo can confirm delivery. Only this watch's enqueue, still live
+	// in the same transcript, earns a queue receipt.
 	confirmed := func(w *promptWatch) bool {
 		if !w.took() {
 			return false
 		}
-		if w.enqueued != "" && w.enqueued == transcript.StripAutomaticPromptContext(strings.TrimSpace(text)) && n.transcriptPath(id) == w.path {
-			if st, err := os.Stat(w.path); err == nil && slices.Contains(n.metaNow(w.path, st).queue, w.enqueued) {
+		if !w.lost && w.enqueued != "" && n.transcriptPath(id) == w.path {
+			anchor := peer.TranscriptAnchor{Path: w.path, Offset: w.start, Identity: w.identity}
+			obs := peer.ObserveTranscriptFile(anchor, func(offset int64, content string) bool {
+				return offset == w.enqueueOff && content == w.enqueueRaw
+			}, nil)
+			if claude.VerifyTerminalEnqueueLive(obs, text, w.ownedBox.Box()) {
 				markSendQueued(ctx)
 			}
 		}
@@ -300,15 +315,21 @@ const (
 // the typing, so nothing written earlier counts (the previous message, a notification), and with no tail limit (a
 // prompt with images is megabytes of base64 on one line: the tail a quick read takes never holds it whole, #6428).
 type promptWatch struct {
-	path     string
-	off      int64
-	rest     []byte // the start of a line not written whole yet
-	want     []rune // the prompt's words (echoWords)
-	seen     bool
-	enqueued string // projected text of the matching enqueue, empty for a user line
+	path       string
+	off        int64
+	start      int64
+	identity   os.FileInfo
+	rest       []byte // the start of a line not written whole yet
+	want       []rune // the prompt's words (echoWords)
+	prompt     string
+	seen       bool
+	enqueued   string // projected text of the matching enqueue, empty for a user line
+	enqueueRaw string
+	enqueueOff int64
+	ownedBox   claude.FoldedDraftOwner
 	// after filters rows when startup must attach after the transcript file appears; older matching prompts are not delivery.
 	after time.Time
-	lost  bool // the file shrank: written anew, its lines are no longer what came after the typing
+	lost  bool // the file shrank or was replaced: its lines are no longer what came after the typing
 }
 
 // usable: the watch can still tell (not nil, its file not written anew).
@@ -327,7 +348,15 @@ func (n *Node) watchPrompt(id, text string) *promptWatch {
 	if err != nil {
 		return nil
 	}
-	return &promptWatch{path: p, off: st.Size(), want: echoWords(text)}
+	return &promptWatch{path: p, off: st.Size(), start: st.Size(), identity: st, want: echoWords(text), prompt: text}
+}
+
+// noteBox pins a draft observed for this send before a recovery Enter. A later
+// folded enqueue must carry the same placeholder identities to use this proof.
+func (w *promptWatch) noteBox(box, prompted string) {
+	if w != nil && w.prompt == prompted {
+		w.ownedBox.Note(box, prompted)
+	}
 }
 
 // took reports whether a line written since the watch began is the prompt: a message to the agent, or input queued
@@ -337,21 +366,21 @@ func (w *promptWatch) took() bool {
 	if w == nil || w.lost {
 		return w != nil && w.seen
 	}
-	if w.seen {
-		return true
-	}
 	f, err := os.Open(w.path)
 	if err != nil {
-		return false
+		return w.seen
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return false
+		return w.seen
 	}
-	if st.Size() < w.off { // written anew: what it holds now may be lines from before the typing
-		w.lost = true
-		return false
+	if w.identity != nil && !os.SameFile(w.identity, st) || st.Size() < w.off {
+		w.lost = true // replaced or written anew: its lines may predate the typing
+		return w.seen
+	}
+	if w.seen {
+		return true
 	}
 	if st.Size() == w.off {
 		return false
@@ -360,12 +389,14 @@ func (w *promptWatch) took() bool {
 	got, _ := f.ReadAt(buf, w.off)
 	w.off += int64(got)
 	lines := bytes.Split(append(w.rest, buf[:got]...), []byte("\n"))
+	lineOff := w.off - int64(got) - int64(len(w.rest))
 	w.rest = append([]byte(nil), lines[len(lines)-1]...)
 	for _, line := range lines[:len(lines)-1] {
-		if w.isPrompt(line) {
+		if w.isPrompt(line, lineOff) {
 			w.seen = true
 			return true
 		}
+		lineOff += int64(len(line) + 1)
 	}
 	return false
 }
@@ -374,7 +405,7 @@ func (w *promptWatch) took() bool {
 // few enough for the line's own form of a long one.
 const promptWords = 24
 
-func (w *promptWatch) isPrompt(line []byte) bool {
+func (w *promptWatch) isPrompt(line []byte, lineOff int64) bool {
 	var e struct {
 		Type      string          `json:"type"`
 		Timestamp json.RawMessage `json:"timestamp"`
@@ -392,6 +423,7 @@ func (w *promptWatch) isPrompt(line []byte) bool {
 	}
 	var words []rune
 	image := false
+	raw := ""
 	switch e.Type {
 	case "queue-operation":
 		var content string
@@ -399,6 +431,7 @@ func (w *promptWatch) isPrompt(line []byte) bool {
 			return false
 		}
 		words, image = echoWords(content), imageChip.MatchString(content)
+		raw = content
 	case "user":
 		var meta transcript.Meta
 		for _, it := range transcript.ParseLine(0, line, &meta) {
@@ -414,11 +447,14 @@ func (w *promptWatch) isPrompt(line []byte) bool {
 	}
 	k := min(len(w.want), promptWords)
 	match := k == 0 && image || k > 0 && len(words) >= k && string(words[:k]) == string(w.want[:k])
+	if !match && e.Type == "queue-operation" {
+		match = claude.FoldedPromptOwned(raw, w.prompt, w.ownedBox.Box())
+	}
 	if match && e.Type == "queue-operation" {
 		var meta transcript.Meta
 		transcript.ParseLine(0, line, &meta)
 		if len(meta.Queue) == 1 {
-			w.enqueued = meta.Queue[0]
+			w.enqueued, w.enqueueRaw, w.enqueueOff = meta.Queue[0], raw, lineOff
 		}
 	}
 	return match
@@ -447,73 +483,6 @@ func (n *Node) declineGuide(ctx context.Context, pane string) error {
 }
 
 var (
-	boxChips     = lazyre.New(`\[(Image|Pasted text) #\d+[^\]]*\]`)
 	imageChip    = lazyre.New(`\[Image #\d+\]`)
 	attachedNote = lazyre.New(`(?s)<attached_images>.*?</attached_images>`)
 )
-
-// longPaste: text Claude may show in its box as a `[Pasted text #n …]` placeholder (several lines, or long), so a
-// placeholder there after it was typed is likely it; for a short text the placeholder is someone else's paste.
-// Claude takes the pictures' bare path lines out of the paste and keeps their `path:` lines (keepImagePaths): words
-// with such a block are always more than the two line breaks Claude Code (2.1.316) shows in its box.
-func longPaste(text string) bool {
-	t := strings.TrimSpace(attachedNote.ReplaceAllString(text, ""))
-	if t != "" && strings.Contains(attachedNote.FindString(text), "\n"+imagePathLine) {
-		return true
-	}
-	return strings.Count(t, "\n") >= 2 || len([]rune(t)) >= 800
-}
-
-// pendingPrompt matches our just-pasted input, including text hidden behind Claude's paste placeholder.
-// Callers must hold the input turn and stop checking once delivery is confirmed; a placeholder alone is not
-// ownership of an arbitrary draft. A short prompt cannot own a long-paste placeholder.
-func pendingPrompt(box, prompted string) bool {
-	return stillPrompted(box, prompted) || longPaste(prompted) && pastePlaceholder.MatchString(box) &&
-		strings.TrimSpace(boxChips.ReplaceAllString(box, "")) == "" || ownPictures(box, prompted)
-}
-
-// ownPictures: a prompt of pictures only (no words outside its <attached_images> block) still in the box (#10179). It
-// has no words to compare, but Claude Code (2.1.316 and later) keeps each photo's path: line in the box
-// (keepImagePaths), and that path is the upload the send just saved under a fresh random name, which nobody else
-// types. So the box is the prompt's when, chips left out, it starts with the block and shows one of those path: lines.
-// A chip alone is still nothing to tell by: Claude Code before 2.1.316 drops the path: lines, and that box is not
-// covered.
-func ownPictures(box, prompted string) bool {
-	block := attachedNote.FindString(prompted)
-	if block == "" || strings.TrimSpace(attachedNote.ReplaceAllString(prompted, "")) != "" {
-		return false
-	}
-	squash := func(s string) string { return strings.Join(strings.Fields(s), "") }
-	b := squash(boxChips.ReplaceAllString(box, ""))
-	if !strings.HasPrefix(b, "<attached_images>") {
-		return false
-	}
-	for _, l := range strings.Split(block, "\n") {
-		p, ok := strings.CutPrefix(strings.TrimSpace(l), imagePathLine)
-		if ok && strings.TrimSpace(p) != "" && strings.Contains(b, imagePathLine+squash(p)) {
-			return true
-		}
-	}
-	return false
-}
-
-// stillPrompted: the input box shows the start of what was prompted. Claude turns an image path into an `[Image #n]`
-// chip and a long paste into `[Pasted text #n …]`, so chips are dropped and only the first words (of the first line
-// with any, the note of attached images left out) are compared.
-func stillPrompted(box, prompted string) bool {
-	squash := func(s string) []rune {
-		return []rune(strings.Join(strings.Fields(boxChips.ReplaceAllString(s, "")), ""))
-	}
-	first := ""
-	for _, l := range strings.Split(attachedNote.ReplaceAllString(prompted, ""), "\n") {
-		if strings.TrimSpace(l) != "" {
-			first = l
-			break
-		}
-	}
-	b, p := squash(box), squash(first)
-	if len(p) > 12 {
-		p = p[:12]
-	}
-	return len(p) > 0 && len(b) >= len(p) && string(b[:len(p)]) == string(p)
-}

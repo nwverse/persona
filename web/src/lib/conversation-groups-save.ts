@@ -7,11 +7,11 @@ import { isConversationPinned } from "./assistant-conversation-pins";
 import { setConversationPinned } from "./assistant-conversation-pin-actions";
 import { isBackgroundSupervisor } from "./background-supervisor";
 import { availableConversation } from "./conversation-deleted";
-import { conversationGroups, groupPreview, groupsSupported, nextGroupColor, previewGroupWrite, sameGroups, sameTags, type GroupTagChange } from "./conversation-groups";
+import { conversationGroups, derivedChatTab, groupPreview, groupsSupported, nextGroupColor, previewGroupWrite, sameGroups, sameTags, type GroupTagChange } from "./conversation-groups";
 import { movedTags, parseDropTarget, type SidebarDropTarget } from "./conversation-group-actions";
 import { groupHoldText } from "./conversation-group-hold";
 import { captureGroupWrite, groupHold, groupWriteCurrent, sameGroupChat, scopeCurrent, structuralGroupHold, type GroupHold, type GroupWriteContext, type GroupWriteScope, type SidebarGroupHoldOptions } from "./conversation-groups-scope";
-import { autoOrigin, isAside, isContinuation } from "./conversation-origin-reads";
+import { isAside } from "./conversation-origin-reads";
 import { MANAGER_HEADER, sameManager } from "./manager-choice";
 import { isNetworkFailure } from "./network-failure";
 import { apiOp } from "./ops";
@@ -184,6 +184,7 @@ export function resolveMenuGroupAction(
   if (!profile) return { hold: "loading" };
 
   const storeAhead = liveProfile !== null && liveProfile !== now.profile;
+  const currentGroups = storeAhead ? conversationGroups(profile) : now.groups;
   let liveChat = now.chats.find((c) => sameGroupChat(c, chat, now.profile));
   let target: Session = liveChat ?? chat;
   if (storeAhead) {
@@ -191,12 +192,10 @@ export function resolveMenuGroupAction(
     const listedBefore = Boolean(now.profile?.conversations.some((c) => sameGroupChat(c, chat, now.profile)));
     const candidate = freshRow ?? (!listedBefore && liveProfile.conversations === now.profile?.conversations ? liveChat : undefined);
     const isLeader = Boolean(liveProfile.leaders?.includes(candidate?.session_id ?? ""));
-    const derivedNonMine = Boolean(
-      now.holdOptions?.derived
-      && candidate
-      && ((!isLeader && autoOrigin(candidate, liveProfile.background_supervisor, now.holdOptions.taskChats) !== undefined)
-        || isContinuation(candidate)),
-    );
+    const derivedNonMine = now.holdOptions?.derived && candidate && derivedChatTab(
+      candidate, isLeader, liveProfile.background_supervisor, now.holdOptions.taskChats,
+      now.holdOptions.showTagGroups === false ? undefined : currentGroups,
+    ) !== "mine";
     if (
       !candidate
       || !availableConversation(candidate)
@@ -234,13 +233,30 @@ export function resolveMenuGroupAction(
   if (structuralHold) return { hold: structuralHold };
   if (!liveChat) return { hold: "changed" };
 
-  const currentGroups = storeAhead ? conversationGroups(profile) : now.groups;
   const currentContext = groupWriteCurrent(action)
     ? action
     : captureGroupWrite(profile, currentGroups, scope);
   if (!currentContext) return { hold: groupHold(profile) ?? "changed" };
   if (requiredTag && !currentContext.expected.some((g) => g.tag === requiredTag)) return { hold: "changed" };
   return { context: currentContext, chat: liveChat };
+}
+
+export function resolveGroupListAction(
+  action: GroupWriteContext,
+  requiredTag?: string,
+): { context: GroupWriteContext } | { hold: GroupHold } {
+  const { scope } = action;
+  if (!scopeCurrent(scope)) return { hold: "changed" };
+  const profile = liveAssistantProfile(scope.owner);
+  const hold = groupHold(profile);
+  if (hold) return { hold };
+  if (!profile) return { hold: "loading" };
+  const currentContext = groupWriteCurrent(action)
+    ? action
+    : captureGroupWrite(profile, conversationGroups(profile), scope);
+  if (!currentContext) return { hold: groupHold(profile) ?? "changed" };
+  if (requiredTag && !currentContext.expected.some((g) => g.tag === requiredTag)) return { hold: "changed" };
+  return { context: currentContext };
 }
 
 export function moveChatFromMenu(

@@ -36,7 +36,7 @@ func needsUserWakeEligible(t Todo) bool {
 // needsUserRoundKey returns a stable identifier for t's currently open needs_user round, truncated to microsecond
 // precision so keys stay identical across Postgres round-trips and restarts.
 func (s *Service) needsUserRoundKey(t Todo) string {
-	if a, ok := s.askCopy(t.ID); ok && decideAsk(&a) && a.AcceptedAt.IsZero() && !a.AskedAt.IsZero() && !acceptAskStale(&a, t) {
+	if a, ok := s.accept.Ask(t.ID); ok && a.IsDecision() && a.AcceptedAt.IsZero() && !a.AskedAt.IsZero() && !a.Stale(taskFacts(t)) {
 		return a.AskedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 	}
 	if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == reviewNeedsUser && !r.At.IsZero() {
@@ -53,7 +53,7 @@ func (s *Service) needsUserRoundKey(t Todo) string {
 
 // pendingNeedsUserSummary returns a concise read-only summary (question, recommendation) of t's open needs_user ask.
 func (s *Service) pendingNeedsUserSummary(t Todo) (question, recommend string) {
-	if a, ok := s.askCopy(t.ID); ok && decideAsk(&a) && a.AcceptedAt.IsZero() && !acceptAskStale(&a, t) {
+	if a, ok := s.accept.Ask(t.ID); ok && a.IsDecision() && a.AcceptedAt.IsZero() && !a.Stale(taskFacts(t)) {
 		question = clip(oneLine(cmp.Or(a.Reason, a.Changed)), 240)
 		recommend = clip(oneLine(a.Recommend), 120)
 	}
@@ -140,7 +140,7 @@ func (s *Service) needsUserExternalInfoStillHolds(ctx context.Context, t Todo, g
 		delivers, err = s.stageDelivery(ctx, t.ID, g.PRURL)
 	}
 	if foreign := false; delivers && g.Inbox != nil {
-		foreign, err = s.inboxForeignPRChecked(ctx, t, g.Inbox.Item, s.inboxItemLinksNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...))
+		foreign, err = s.inboxForeignPRChecked(ctx, t, g.Inbox.Item, s.inboxLinks().PRsNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...))
 		delivers = !foreign && err == nil
 	}
 	if round := "@round:" + s.needsUserRoundKey(t); !delivers || g.PREventID == "" {
@@ -165,8 +165,8 @@ func (s *Service) needsUserExternalInfoEntry(ctx context.Context, t Todo, source
 
 // hasOpenNeedsUserAsk reports whether t currently has an unanswered owner decision card.
 func (s *Service) hasOpenNeedsUserAsk(t Todo) bool {
-	a, ok := s.askCopy(t.ID)
-	return ok && decideAsk(&a) && a.AcceptedAt.IsZero() && !acceptAskStale(&a, t)
+	a, ok := s.accept.Ask(t.ID)
+	return ok && a.IsDecision() && a.AcceptedAt.IsZero() && !a.Stale(taskFacts(t))
 }
 
 // maybeWakeNeedsUserForPR checks newly observed PR status facts for an open task in reviewNeedsUser and emits

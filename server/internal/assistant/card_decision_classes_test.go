@@ -267,10 +267,8 @@ func TestAskEscalateWhyOwnerSplitsLedgerCategories(t *testing.T) {
 			ix := askQuestion("ix_esc_"+tc.whyOwner, "worker-1")
 			done := e.raise(ix)
 			waitFor(t, "routed to supervisor", func() bool {
-				e.s.fleet.mu.Lock()
-				defer e.s.fleet.mu.Unlock()
-				p := e.s.fleet.interactions[ix.ID]
-				return p != nil && p.route != nil
+				v, _ := e.s.fleet.cards.View(ix.ID)
+				return v.Routed()
 			})
 			raw, _ := json.Marshal(map[string]any{
 				"todo_id":        e.todo.ID,
@@ -479,8 +477,7 @@ func (m *outboundSettingsMem) FinishSettingInteraction(context.Context, string, 
 // every outward-message settings card (scope, identity, privacy) so none fall back to category-0 settings_change.
 func TestOutboundSettingsApprovalStampsDecisionClass(t *testing.T) {
 	s, _ := newTaskServiceOn(t, &outboundSettingsMem{fleetMem: newFleetMem()})
-	s.titles.loaded = false
-	_ = s.store().PutSetting(t.Context(), titlesKey, map[string]*convTitle{"conv_known": {MachineID: "server", Title: "Project review"}})
+	s.titleSet("server", "conv_known", "Project review", titleByUser)
 	cases := []struct {
 		name      string
 		body      string

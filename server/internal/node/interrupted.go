@@ -18,6 +18,7 @@ func (n *Node) markInterrupted(rows []proto.Session, live map[string]bool) {
 
 func (n *Node) markInterruptedIn(rows []proto.Session, live map[string]bool, pass *codexListPass) {
 	var open map[string]bool
+	var scanComplete bool
 	for i := range rows {
 		s := &rows[i]
 		if s.Status != proto.StatusOffline || live[s.SessionID] {
@@ -36,12 +37,15 @@ func (n *Node) markInterruptedIn(rows []proto.Session, live map[string]bool, pas
 			continue
 		}
 		if open == nil {
-			open = n.openClaudeSessions(pass)
+			open, scanComplete = n.openClaudeSessions(pass)
 		}
 		if open[s.SessionID] {
 			continue
 		}
 		s.Status = proto.StatusInterrupted
+		if scanComplete && s.State == "" {
+			s.SetRestartGone(true)
+		}
 		if recordRestart {
 			n.state.stopped(s.SessionID, proto.StopRestart)
 			n.logf("session %s: stopped by the restart (last seen running %s before it)", short(s.SessionID),
@@ -70,18 +74,17 @@ func (n *Node) paneHostAnswered(pane string) bool {
 	if n.sessionScope != nil || n.hosts.Get(kind) == nil {
 		return true
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	answered := n.hostBook.HostAnswered(kind)
+	answered := n.panes.View().HostAnswered(kind)
 	return answered
 }
 
-func (n *Node) openClaudeSessions(pass *codexListPass) map[string]bool {
+func (n *Node) openClaudeSessions(pass *codexListPass) (map[string]bool, bool) {
+	procs, complete := n.liveClaudesCheckedIn(pass)
 	open := map[string]bool{}
-	for _, c := range n.liveClaudesIn(pass) {
+	for _, c := range procs {
 		if !c.Spare && c.SessionID != "" {
 			open[c.SessionID] = true
 		}
 	}
-	return open
+	return open, complete
 }

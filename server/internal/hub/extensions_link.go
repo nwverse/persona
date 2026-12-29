@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/federation/voice"
+	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -75,6 +76,9 @@ type extLink struct {
 	// relays are the relay streams kept open to each manager between requests (extensions_relays.go).
 	relays               relayPools
 	webBundleOwnerProofs sync.Map // proof -> webBundleOwnerAdmission
+	looks                personas.LookCache[*personaPackage]
+	// Hub.mu serializes this event with phone registration and disconnect.
+	phoneReady taskcaps.PhoneReadiness[*client]
 }
 type keptAnswer struct {
 	header http.Header
@@ -111,7 +115,7 @@ func init() {
 		if old == nil || !slices.Equal(before.Features, after.Features) || !machineExtrasEqual(before.Machines, after.Machines) {
 			h.broadcastMachines()
 		}
-		h.looksReported(before.Looks, after.Looks) // the extensions' looks (looks.go)
+		h.looksReported(before, after) // the extensions' looks (looks.go)
 		if r.PushGradingDeclared {
 			h.reconcilePushGradingLayer(from, r.PushGradingExtensions)
 		}
@@ -139,6 +143,7 @@ const extReportStoreTimeout = deviceStoreTimeout
 // made in the bus loop. While a write is out, every report replaces the one pending behind it: N reports make at most
 // that write and one trailing write. A failure is logged and dropped, not retried in a loop; the next report tries.
 func (h *Hub) queueExtReportSave(r extwire.Report) {
+	r = personas.StripExtReportLooksForStore(r)
 	h.ext.saveMu.Lock()
 	h.ext.savePending = &r
 	if h.ext.saveRunning {
@@ -175,7 +180,7 @@ func (h *Hub) saveExtReports() {
 				return
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), extReportStoreTimeout)
-			err := h.store.PutSetting(ctx, extReportKey, *r)
+			err := h.store.PutSetting(ctx, extReportKey, personas.StripExtReportLooksForStore(*r))
 			cancel()
 			h.quiesce.end()
 			if err != nil {
@@ -273,11 +278,9 @@ func (h *Hub) features() []string {
 		out = append(out, assistantwire.UIPlacementCapabilities(capabilities)...)
 	}
 	out = h.appendDefaultManagerFeatures(out)
-	if h.defaultManagerNames(assistantwire.CapabilityHealthIntake) {
-		out = append(out, assistantwire.CapabilityHealthIntake)
-	}
+	_, defaultManager, defaultOnline, _ := h.defaultManagerFeaturesState()
+	out = append(out, assistantwire.ManagerFeatures(defaultOnline, defaultManager.Capabilities)...)
 	for _, capability := range []string{
-		assistantwire.CapabilityHealthTell, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthItems,
 		assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityAssistantTimelineV1,
 		assistantwire.CapabilityExecutionPools, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityQuickActions,
 		assistantwire.CapabilityEntityLinks, assistantwire.CapabilityConversationOrganize, assistantwire.CapabilityDirectionSessions,
@@ -307,6 +310,9 @@ func (h *Hub) features() []string {
 		if isModuleFeature(f) {
 			continue // only the default manager's hello and its approved providers (reportedModules) publish module presence
 		}
+		if assistantwire.ManagerOnlyFeature(f) {
+			continue // declared in assistantwire: only the default manager's hello can promise these
+		}
 		if assistantwire.IsUIPlacementCapability(f) {
 			continue // only the public owner's current Manager capability enables the Hub contract
 		}
@@ -316,7 +322,7 @@ func (h *Hub) features() []string {
 		case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityNavigationSidebarVisibilityV2, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTaskSummaryV2, assistantwire.CapabilityTaskConversationFilter, assistantwire.CapabilityTaskRounds, assistantwire.CapabilityTaskWriteAckV2, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAssistantTimelineV1, assistantwire.CapabilityQuickActions:
 			continue // reserved for negotiation with the live managers
 		case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks,
-			assistantwire.CapabilityHealthTell, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, featureAgentSessionArchives, featureAgentSessionArchiveClose, featureAgentSessionIdleArchive, featureAgentAutoname, featureMeetingAttendance, featureMeetingConversation,
+			assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, featureAgentSessionArchives, featureAgentSessionArchiveClose, featureAgentSessionIdleArchive, featureAgentAutoname, featureMeetingAttendance, featureMeetingConversation,
 			featureMeetingPhotos, featureMeetingLiveView, featureMeetingHighlights, featureMeetingNotes, featureMeetingEcho, featureMeetingTranscription, featureMeetingSpeakers, featureRecordingDay,
 			assistantwire.CapabilityTaskInput, featureAssistantSearch, featureConversationTopics, featureAssistantPages, featureDirectionSessions, featureQuietExternalMessages, featureAssistantStartServiceTier, featureSessionsSideFold, featureSessionsSpaceOrder, featureRemoteImages, featureTodoView, featureTodoRevision, featureTodoPlaces, featureTodoAsks, featureTodoTimeline, featurePreviewOrigin, featureSandboxOrigin:
 			continue // only manager hello can promise fleet archives, requested names, meetings, all-day recordings, chat search, dashboards, direction sessions, start speed, the side-session fold, the space order, remote images, the To-dos view, its answers and its history
@@ -336,10 +342,7 @@ func replaceModuleFeatures(current, modules []string) []string {
 
 // appendDefaultManagerFeatures keeps forwarding the live default manager's hello features to older clients.
 func (h *Hub) appendDefaultManagerFeatures(out []string) []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	id := h.defaultOwner(ctx)
-	manager, online, held := h.defaultManagerFeaturesState(id)
+	id, manager, online, held := h.defaultManagerFeaturesState()
 	if !online {
 		if len(held) == 0 {
 			return out
@@ -447,6 +450,25 @@ func callExtensionManager(ctx context.Context, c buswire.Caller, method string, 
 		return err
 	}
 	return json.Unmarshal(reply, out)
+}
+
+// phoneReadyLocked runs on registration and on a late hello. Only the live
+// socket matters here. Storage and manager writes stay off the socket reader.
+func (h *Hub) phoneReadyLocked(c *client, platform string) {
+	physical := c.phonePhysical && !clientClosed(c) && !h.socketUnavailableLocked(c)
+	if event := h.ext.phoneReady.Register(c, c.device, c.osName(), platform, physical, c.phoneToolNames, time.Now(), randomHex); event != nil {
+		go h.emitPhoneToolsReady(event)
+	}
+}
+
+func (h *Hub) emitPhoneToolsReady(event map[string]string) {
+	for _, peer := range h.busRoster() {
+		if r := h.extReportOf(peer.ID); peer.Role == bus.RoleManager && r != nil && r.PhoneToolsReady {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			h.emitToExtensionsContext(ctx, peer.ID, "phone.tools.ready", event)
+			cancel()
+		}
+	}
 }
 
 // emitToExtensions tells manager owner's extensions something the hub saw about one of its sessions (agent.finished,
@@ -974,7 +996,7 @@ func (h *Hub) pushPayloadAllowed(from string, payload map[string]any) error {
 	if !h.ownsRef(from, machine, session) {
 		return &rpc.Error{Code: devicewire.CodeNoDevice, Message: "a push about another manager's machine or session"}
 	}
-	if card, ok := h.pendingInteraction(ix); ix != "" && (!ok || cmp.Or(card.Manager, assistantwire.AssistantID) != from) {
+	if card, ok := h.reported.cards.Find(ix); ix != "" && (!ok || cmp.Or(card.Manager, assistantwire.AssistantID) != from) {
 		return &rpc.Error{Code: devicewire.CodeNoDevice, Message: "a push about another manager's card"}
 	}
 	return nil

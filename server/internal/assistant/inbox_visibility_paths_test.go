@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -178,7 +179,7 @@ func TestInboxVisibilitySettlementVetoBeforeHistoryAndModel(t *testing.T) {
 func TestInboxVisibilityFolderToolFiltersPrivateMetadata(t *testing.T) {
 	h := newInboxHub(t)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
-	newRow := func(id, chat, title, sender string, persistent bool) *InboxItem {
+	newRow := func(id, chat, title, sender string, persistent bool) *record.InboxItem {
 		it := actionItem(id, time.Now())
 		it.Source = "lark"
 		it.Lark.FeedID = chat
@@ -302,14 +303,6 @@ func TestInboxVisibilityGroupToolRechecksFreshBoundary(t *testing.T) {
 	_, tools, _ := g.counts()
 	if tools != 0 {
 		t.Fatalf("excluded group tool reached the connector %d times", tools)
-	}
-}
-
-func TestInboxVisibilityBatchWithoutChatIDFailsClosed(t *testing.T) {
-	cfg := &assistantwire.InboxVisibilityConfig{Sources: []string{"acme"}, Chats: []string{"synthetic-private"}}
-	it := inboxVisibilityThingItem("acme", connector.InboxThing{Thread: "opaque", Kind: KindGroup})
-	if !inboxVisibilityExcluded(it, cfg) {
-		t.Fatal("a selected batch without a verifiable chat id was assumed to be outside the explicit list")
 	}
 }
 

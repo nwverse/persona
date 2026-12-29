@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
@@ -25,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
@@ -254,11 +256,11 @@ type PlanTask struct {
 	HandoffID                   string                     `json:"handoff_id,omitempty"`
 	HandoffOperationID          string                     `json:"handoff_operation_id,omitempty"`
 	ScopeRevision               string                     `json:"scope_revision,omitempty"`
-	DistinctFrom                []TaskDistinctFrom         `json:"distinct_from,omitempty"`
+	DistinctFrom                []briefs.TaskDistinctFrom  `json:"distinct_from,omitempty"`
 	RepositoryDuplicateWarnings []string                   `json:"-"`
 	// StartedWhy: why the assistant starts this on its own, when the owner did not just ask for it.
-	StartedWhy string     `json:"started_why,omitempty"`
-	Brief      *TaskBrief `json:"brief,omitempty"`
+	StartedWhy string            `json:"started_why,omitempty"`
+	Brief      *briefs.TaskBrief `json:"brief,omitempty"`
 	// Supervisor: optional initial direction lead chosen by main. Otherwise a planning lead supervises its own
 	// work and ordinary conversations use main. The durable task ledger takes precedence after a transfer.
 	Supervisor string `json:"supervisor,omitempty"`
@@ -425,7 +427,7 @@ func (t *PlanTask) normalizeReadonlyPermission(mode string) {
 		t.Capability = "readonly"
 	}
 	if t.Readonly && !t.preservePermission {
-		t.Permission = taskapp.ReadonlyPermission(mode == readonlyPrompt, t.CallerPermission)
+		t.Permission = taskapp.ReadonlyPermission(t.startReadonlyMode(mode) == readonlyPrompt, t.CallerPermission)
 	}
 }
 
@@ -506,11 +508,12 @@ type tasksState struct {
 	timings       struct {
 		ReportDelay, ReportRetry, AcceptTick, DeployTick, CloseEvery, CloseIdle, QuietMarkKeep time.Duration
 	}
-	budget         atomic.Pointer[workflowbudget.Controller]
-	stopLoss       atomic.Pointer[stoploss.Controller]
-	replyWaits     agentwait.ReplyWaits
-	mu             sync.Mutex
-	closedTurnLogs []closedTurnLog // least recently seen first, protected by mu
+	budget          atomic.Pointer[workflowbudget.Controller]
+	stopLoss        atomic.Pointer[stoploss.Controller]
+	replyWaits      agentwait.ReplyWaits
+	compactFailures agentdelivery.CompactDeliveryBook
+	mu              sync.Mutex
+	closedTurnLogs  []closedTurnLog // least recently seen first, protected by mu
 	// recoverBefore excludes starts admitted by this service before its background loops begin.
 	recoverBefore time.Time
 	// completionMu serializes a resumed turn with committing an earlier judgment.
@@ -531,6 +534,8 @@ type tasksState struct {
 	// at service construction so in-flight rechecks never read package globals mutated by another test.
 	limitLooks map[SessionRef]time.Time
 	rechecks   taskapp.TimerGroup
+	// replyImages keeps the images sent with the owner's answers where the store takes none.
+	replyImages taskapp.ReplyImageCache
 	// settle tracks each session's pending task-turn settlement timer (scheduleTaskTurnSettle).
 	settle        taskapp.SettleTimers[SessionRef]
 	reachAttempts int
@@ -546,6 +551,7 @@ type tasksState struct {
 	// retrySendsOut is writing them again. sendsRetryAfter: retrySendsOut's first wait (sendsRetryEvery as the
 	// service was made: a retry still running from an earlier service never reads what a test sets).
 	sendsOut                               map[[2]string]*sendsOut
+	sendsTaken                             taskapp.TakenSends // when the node took each noted send that is out (agentSendNote.sent)
 	sendsSaving                            sync.Mutex
 	sendsLoaded, sendsDirty, sendsRetrying bool
 	sendsRetryAfter                        time.Duration
@@ -610,14 +616,7 @@ func newTasksState() tasksState {
 // ---- plans and the feed: storage ----
 
 func (p *TaskPlan) storedRow() db.TaskPlanRow {
-	return db.TaskPlanRow{
-		ID:           p.ID,
-		Conversation: p.Conversation,
-		Tasks:        marshalPlanTasks(p.Tasks),
-		State:        p.State,
-		CreatedAt:    p.CreatedAt,
-		UpdatedAt:    p.UpdatedAt,
-	}
+	return db.TaskPlanRow{ID: p.ID, Conversation: p.Conversation, Tasks: marshalPlanTasks(p.Tasks), State: p.State, CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt}
 }
 
 func (s *Service) savePlan(ctx context.Context, p *TaskPlan) error {
@@ -883,7 +882,7 @@ func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conv
 	}
 	it = FeedItem{ID: id, Conversation: conversation, At: at.UTC(), Kind: kind, Ref: ref}
 	if kind == feedTask || kind == feedPlan {
-		it.TodoWriteSeq = s.trevision.writes.Load()
+		it.TodoWriteSeq = s.revision.Writes()
 	}
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -920,16 +919,22 @@ func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conv
 }
 
 // broadcastFeedItem tells the apps of a feed item, unless its conversation is deleted (as event does). The message is a
-// literal with its event type, so the hub's TestBroadcastTypes reads it.
+// literal with its event type, so the hub's TestBroadcastTypes reads it. A plan or task item also carries the same
+// source-authoritative timeline projection a feed read reports, so live clients share the settled-dispatch verdict.
 func (s *Service) broadcastFeedItem(ctx context.Context, conversation string, item FeedItem) {
 	if s.conversationIDAvailable(ctx, conversation) != nil {
 		return
 	}
-	s.broadcastEvent(ctx, assistantwire.FeedEvent{
-		Conversation: conversation,
-		Item:         item,
-		Type:         assistantwire.FeedItemChanged,
-	})
+	ev := assistantwire.FeedEvent{Conversation: conversation, Item: item, Type: assistantwire.FeedItemChanged}
+	if item.Kind == feedPlan || item.Kind == feedTask {
+		plans := s.feedPlans(ctx, []FeedItem{item})
+		cards, err := s.taskCards(records.OptionalInventory(ctx), []FeedItem{item}, plans)
+		if err != nil {
+			cards = nil
+		}
+		ev.TimelineEntries = feed.LiveTimelineEntries(item, plans, cards)
+	}
+	s.broadcastEvent(ctx, ev)
 }
 
 const feedPage = 500
@@ -1424,11 +1429,11 @@ func (s *Service) taskRoutes() {
 			return
 		}
 		p, err := s.dismissPlan(r.Context(), r.PathValue("id"))
-		// Don't Start on a card already started, dismissed or withdrawn elsewhere (another device, the conversation's
-		// task_plan_withdraw) while no event reached this client: answer with the plan as it is, so the client's card
-		// shows what happened instead of a 409 the user can only tap again (an iOS app held such a card until restarted).
-		if errors.Is(err, errPlanNotOpen) {
-			if cur, lerr := s.loadPlan(r.Context(), r.PathValue("id")); lerr == nil && cur.State != planOpen {
+		if err == nil && p.State == planDismissed {
+			s.recordSecondOpinionPlanOutcome(r.Context(), p, assistantwire.SecondOpinionActionRejected)
+		} else if err == nil || errors.Is(err, errPlanNotOpen) {
+			// A stale tap succeeds only if no decision remains on the card. A sibling can have saved progress since.
+			if cur, lerr := s.loadPlan(r.Context(), r.PathValue("id")); lerr == nil && !planPending(cur) {
 				p, err = cur, nil
 			}
 		}
@@ -1436,7 +1441,6 @@ func (s *Service) taskRoutes() {
 			planErr(w, err)
 			return
 		}
-		s.recordSecondOpinionPlanOutcome(r.Context(), p, assistantwire.SecondOpinionActionRejected)
 		apierr.WriteJSON(w, map[string]any{"plan": s.planWithSpace(r.Context(), p)})
 	})
 	s.handleTodoAndTask("POST /api/v1/todos/{id}/retry", assistantwire.RouteTaskRetry, func(w http.ResponseWriter, r *http.Request) {
@@ -1465,6 +1469,10 @@ func (s *Service) taskRoutes() {
 			apierr.Write(w, http.StatusNotFound, err)
 		case errors.Is(err, permconfirm.ErrExecutionPermissionChanged):
 			writeTypedNothing(w, http.StatusConflict, "execution_permission_changed", err)
+		case apierr.WriteStartUnavailable(w, err):
+			return
+		case errors.Is(err, errAnswerTabGone), errors.Is(err, errAnswerNotWaiting):
+			apierr.Call(w, err)
 		case errors.Is(err, errTaskNotRetryable), errors.Is(err, errTaskNotInPlan), errors.Is(err, errMachineOffline), errors.As(err, &refused):
 			apierr.Write(w, http.StatusConflict, err)
 		default:
@@ -1527,18 +1535,20 @@ func (s *Service) taskRoutes() {
 			apierr.Write(w, status, err)
 			return
 		}
-		plans := s.feedPlans(ctx, items, tail.PlanIDs()...)
+		var pending []*TaskPlan
 		var pendingIDs []string
 		if main && (!read.Tail() || tail.IncludesPending()) {
-			pending, readErr := s.feedMainPendingPlans(ctx, read.Tail(), tail.OpenPlanIDs())
-			if readErr != nil {
-				apierr.Write(w, http.StatusServiceUnavailable, readErr)
+			// Read before the plans: it can settle one, and an older copy here would bring the card back.
+			if pending, err = s.feedMainPendingPlans(ctx, read.Tail(), tail.OpenPlanIDs()); err != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, err)
 				return
 			}
 			pendingIDs = make([]string, 0, len(pending))
-			for _, p := range pending {
+		}
+		plans := s.feedPlans(ctx, items, tail.PlanIDs()...)
+		for _, p := range pending {
+			if plans[p.ID] = cmp.Or(plans[p.ID], p); planPending(plans[p.ID]) {
 				pendingIDs = append(pendingIDs, p.ID)
-				plans[p.ID] = p
 			}
 		}
 
@@ -1582,8 +1592,9 @@ func (s *Service) taskRoutes() {
 			items = []FeedItem{}
 		}
 		var cards []TaskCard
+		projectionPlans := maps.Clone(plans)
 		if cardErr == nil {
-			cards, cardErr = s.taskCards(cardCtx, items, plans, tail.TodoIDs()...)
+			cards, cardErr = s.taskCards(cardCtx, items, projectionPlans, tail.TodoIDs()...)
 		}
 		if cardErr != nil && !errors.Is(cardErr, records.ErrInventoryBusy) {
 			s.logf("feed: task card projection: %v", cardErr)
@@ -1593,7 +1604,7 @@ func (s *Service) taskRoutes() {
 		}
 		out := map[string]any{"items": items, "plans": plans, "task_cards": cards}
 		if query.Get(feed.TimelineMetaQuery) == "1" {
-			out["timeline_entries"] = feed.TimelineEntries(items, plans, cards)
+			out["timeline_entries"] = feed.TimelineEntries(items, projectionPlans, cards)
 		}
 		if tray, known := s.fleet.live.trays.Of(wireids.ConversationID(id)); known && !ext {
 			out["tray"] = tray // the conversation's tray as the last live round sorted it (#25810)

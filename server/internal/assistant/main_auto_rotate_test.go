@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/mainchat"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -56,7 +57,7 @@ func TestIdleAutoRotateSettingsTool(t *testing.T) {
 			t.Fatalf("approval not shown for %s", key)
 		}
 		before, after := tc.before, tc.value
-		if tc.key == idleAutoRotateKey {
+		if tc.key == mainchat.RotateKey {
 			before = i18n.T("en", "assistant-settings_tool.off")
 			after = i18n.T("en", "assistant-settings_tool.on")
 		}
@@ -79,7 +80,7 @@ func idleRotationFixture(t *testing.T, s *Service, f *fakeHub, now time.Time) pr
 	t.Helper()
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MainMachineID = "conv1", "server"
-		v.IdleAutoRotate = new(true)
+		v.Rotation.Turn(true)
 	})
 	row := proto.Session{MachineID: "server", SessionID: "conv1", Assistant: true, Status: proto.StatusIdle, Rev: 42, UpdatedAt: now.Add(-4 * time.Hour)}
 	row.SetStartedAt(now.Add(-2 * 24 * time.Hour))
@@ -107,7 +108,7 @@ func TestMainAutoRotateGates(t *testing.T) {
 		}, want: true},
 		{name: "below both volume and age", turns: 99},
 		{name: "disabled", turns: 100, setup: func(t *testing.T, s *Service, _ *proto.Session, _ time.Time) {
-			setSettings(t, s, func(v *Settings) { v.IdleAutoRotate = nil })
+			setSettings(t, s, func(v *Settings) { v.Rotation = mainchat.RotationSettings{} })
 		}},
 		{name: "one second short", turns: 100, setup: func(_ *testing.T, _ *Service, row *proto.Session, _ time.Time) {
 			row.UpdatedAt = row.UpdatedAt.Add(time.Second)
@@ -134,11 +135,7 @@ func TestMainAutoRotateGates(t *testing.T) {
 				row.MachineID: {{SessionID: row.SessionID}}, "side-machine": {child},
 			}, nil)
 			s.fleet.foldMu.Unlock()
-			s.fleet.mu.Lock()
-			s.fleet.interactions = map[string]*pending{
-				"approval": {ix: proto.Interaction{ID: "approval", Kind: proto.IxPermission, MachineID: "side-machine", SessionID: "side"}},
-			}
-			s.fleet.mu.Unlock()
+			pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "approval", Kind: proto.IxPermission, MachineID: "side-machine", SessionID: "side"}})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -41,7 +42,7 @@ func orcaWaiting(t *testing.T, pid int) (*Node, *orcarttest.Fake, *fakeProcs, st
 	o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "claude"))
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 		orcarttest.Agent("tab1:leaf1", "claude", "waiting")))
-	procs.set("tab1:leaf1", orcaProc{pid: pid, agent: "claude"})
+	procs.set("tab1:leaf1", orca.NewProc(pid, "claude", "", time.Time{}, ""))
 	return n, o, procs, home
 }
 
@@ -54,7 +55,7 @@ func TestOrcaForkAndResumeStayOnTheProcessSession(t *testing.T) {
 	stubOrcaPaneEnv(t, pid, "tab1:leaf1")
 	writeTranscript(t, home, orcaCwd, sidB, time.Now(), `{"type":"custom-title","customTitle":"parent"}`)
 	n.mu.Lock()
-	n.panes.Bind(n.paneGrantsLocked(), pane, sidB) // the start/hook binding still names the parent
+	n.panes.Bind(n.paneGrants(), pane, sidB) // the start/hook binding still names the parent
 	n.mu.Unlock()
 
 	listed := byID(listSessions(t, n))
@@ -103,10 +104,10 @@ func TestOrcaSendTypesIntoTheDrivenPane(t *testing.T) {
 	// The list no longer has the session, and a refresh cannot learn it from the process table. The process file
 	// and the pane variable still name this terminal.
 	n.mu.Lock()
-	seedLiveAgentsLocked(n, map[string]host.Agent{})
-	n.hostBook.AcceptAnswer(host.Orca, 1, nil, nil)
+	seedLiveAgents(n, map[string]host.Agent{})
+	seedHostAnswer(n, host.Orca, 1, nil, nil)
 	n.processSessions = nil
-	n.panes.Bind(n.paneGrantsLocked(), pane, sidB)
+	n.panes.Bind(n.paneGrants(), pane, sidB)
 	n.panePIDs[pane] = panePID{pid: 0, checked: time.Now()}
 	n.mu.Unlock()
 

@@ -302,6 +302,8 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     modifier: Modifier = Modifier,
     backgroundRecords: Boolean = false, onBackground: (() -> Unit)? = null,
     onPlan: (TaskPlan) -> Unit = {},
+    /** The other Persona conversations whose cards, once passed up to the owner, are listed with this one's own. */
+    passedUpFrom: Set<String> = emptySet(),
     /** The main conversation folds background rounds (#4314): Needs you groups its rows by supervising conversation. */
     groupByOrigin: Boolean = false,
     /** To Decide shares the footer bar but keeps its card count separate from the tray's rows. */
@@ -515,10 +517,10 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     )
     // "Later" is only a local, card-scoped choice; it never hides a newer draft for the same source item.
     // The rows, their order and their count come from the shared projection the home-screen widget reads too (#23995).
-    val needs = remember(entries, requests, inbox, host.conversation, groupByOrigin, main) {
+    val needs = remember(entries, requests, inbox, host.conversation, groupByOrigin, main, passedUpFrom) {
         trayNeedsYou(
             host.conversation, entries, requests, inbox, groupByOrigin,
-            includeSessionlessOwnerCards = main == host.conversation,
+            includeSessionlessOwnerCards = main == host.conversation, passedUpFrom = passedUpFrom,
         )
     }
     val own = needs.own
@@ -730,8 +732,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                                         Box(Modifier.testTag("assistant-draft-${draft.id}").padding(horizontal = Tokens.Space.s)) {
                                             MessageCard(draft.item, host, todos, enabled && !busy)
                                         }
-                                    } else TrayDecisionRow(draft.title, draft.text, R.string.chat_tray_send, "assistant-draft-${draft.id}",
-                                        enabled && !busy && draftPlaceholder(draft.text) == null) { onSend(draft) }
+                                    } else TrayInboxDraftRow(draft as TrayDraft.Inbox, enabled && !busy && draftPlaceholder(draft.text) == null, "assistant-draft-${draft.id}") { onSend(draft) }
                                 }
                             }
                         }
@@ -1485,6 +1486,65 @@ private fun TrayGroupHeader(title: String, first: Boolean, modifier: Modifier = 
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+/** The full-body tray draft row (U1-V1/V2): the body is readable and expandable here, never a clipped one-line row. */
+@Composable
+private fun TrayInboxDraftRow(draft: TrayDraft.Inbox, enabled: Boolean, tag: String, onSend: () -> Unit) {
+    val palette = PersonaTheme.palette
+    val type = PersonaTheme.type
+    val shape = PersonaTheme.shapes.controlShape
+    var expanded by remember(draft.id, draft.text) { mutableStateOf(false) }
+    var overflows by remember(draft.text) { mutableStateOf(false) }
+    val toggleExpanded: () -> Unit = { expanded = !expanded }
+    val canExpand = draft.text.lines().size > 2 || draft.text.length > 120
+    Column(
+        Modifier.fillMaxWidth()
+            .clip(shape)
+            .stableAlpha(if (enabled) 1f else 0.45f)
+            .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s)
+            .testTag("assistant-draft-row-${draft.id}"),
+        verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+            Box(Modifier.size(Tokens.Size.iconXS), contentAlignment = Alignment.Center) {
+                AssistantTrayMark(AssistantTrayTone.Pending)
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
+                Text(
+                    draft.title,
+                    style = type.callout.copy(fontWeight = FontWeight.Medium),
+                    color = palette.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    draft.text,
+                    style = type.caption,
+                    color = palette.ink2,
+                    maxLines = if (expanded) Int.MAX_VALUE else 2,
+                    overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { layout -> if (!expanded && layout.hasVisualOverflow) overflows = true },
+                    modifier = Modifier.testTag("assistant-draft-preview-${draft.id}"),
+                )
+                if (canExpand || overflows || expanded) {
+                    JTextButton(
+                        text = stringResource(if (expanded) R.string.chat_tray_row_show_less else R.string.chat_tray_row_show_full),
+                        onClick = toggleExpanded,
+                        modifier = Modifier.testTag("assistant-draft-expand-${draft.id}"),
+                    )
+                }
+            }
+            JButton(
+                text = stringResource(R.string.chat_tray_send),
+                onClick = onSend,
+                modifier = Modifier.testTag(tag),
+                kind = JButtonKind.Secondary,
+                size = JButtonSize.Small,
+                enabled = enabled,
+            )
+        }
     }
 }
 

@@ -5,12 +5,13 @@
 import { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { useTasksSlotSurface } from "../../core/tasks-slot-surface";
 import { formatDate, t } from "../../i18n";
-import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
+import { credentialOwner, errorText, isRestartGapError, subscribeCredentialOwner } from "../../lib/api";
 import { currentCountsHub, todosNeedsYouCount } from "../../lib/counts-view";
 import { ago } from "../../lib/format";
 import { defaultManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { multiManager, useRoster } from "../../lib/managers";
 import { ListReadRetry } from "../../lib/read-backoff";
+import { RestartReadRetry } from "../../lib/restart-read-retry";
 import { navigate } from "../../lib/router";
 import { composing } from "../../lib/send-history";
 import { useStore } from "../../lib/store";
@@ -67,6 +68,8 @@ import { clearShownTaskAgents, useTaskPaneLayout } from "./tasks-session-layout"
 import { prefetchTaskDetail, taskRowHover, TaskRowHoverHost } from "./TaskRowHover";
 import { TasksViewSwitcher, type TasksViewMode } from "./TasksViewSwitcher";
 import { projectTasksBoardToolbar, TASKS_BOARD_FIND } from "./tasks-board-toolbar-placements";
+import { NAVIGATION_PIN_TO_SIDEBAR, projectPagePin } from "../page-pin-placements";
+import { PinPageButton } from "../PinPageButton";
 import "./tasks-core.css";
 
 export interface TasksBasicPageProps {
@@ -119,6 +122,10 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   const publicPlacements = usePublicUIPlacements();
   const boardPlacement = useMemo(
     () => projectTasksBoardToolbar(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
+  const pagePinPlacement = useMemo(
+    () => projectPagePin(publicPlacements, narrow ? "compact" : "regular"),
     [publicPlacements, narrow],
   );
   const isMultiManager = multiManager(roster);
@@ -175,6 +182,10 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   const [loading, setLoading] = useState(!cachedList);
   const [loadingMore, setLoadingMore] = useState(false);
   const [scopedListError, setScopedListError] = useState<{ scope: string; error: unknown } | null>(null);
+  /** A restart-gap read is being retried automatically: first load keeps the loading line, a held list shows the
+   *  recovering strip. Cleared on success or when the bounded retry gives up. */
+  const [gapRetrying, setGapRetrying] = useState(false);
+  const [gapFailed, setGapFailed] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<unknown>(null);
   const [emptyAutoPages, setEmptyAutoPages] = useState(0);
   const [continueEmptyPaging, setContinueEmptyPaging] = useState(false);
@@ -182,7 +193,21 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   const listError = scopedListError?.scope === requestScope ? scopedListError.error : null;
   const kernelUnavailable = isTasksContractsUnavailableError(listError);
   const managerOffline = isTaskManagerOfflineError(listError);
-  const isInitialLoading = !cachedList && !listError && (loading || settledScope !== requestScope);
+  // With a held list, a restart-gap refusal is not published as an error: the original list/error branches stay
+  // untouched and a standalone status line above the list reports recovery (#restart-keep-lists).
+  const recoveringWithRows = gapRetrying && Boolean(cachedList);
+  const gapFailedWithRows = gapFailed && Boolean(cachedList);
+  const isInitialLoading = !cachedList && !listError && (loading || gapRetrying || settledScope !== requestScope);
+  const markedReady = useRef(false);
+  useEffect(() => {
+    try { performance.mark("persona.tasks.mounted"); } catch {}
+  }, []);
+  useEffect(() => {
+    if (!isInitialLoading && !markedReady.current) {
+      markedReady.current = true;
+      try { performance.mark("persona.tasks.ready"); } catch {}
+    }
+  }, [isInitialLoading]);
 
   const [quickTitle, setQuickTitle] = useState("");
   const [quickCreating, setQuickCreating] = useState(false);
@@ -254,13 +279,16 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
 
     const ac = new AbortController();
     setScopedListError(null);
+    setGapRetrying(false);
+    setGapFailed(false);
 
     // An active page slot also shows the owner list's Requests total.
     const followChanges = showBasic || includeOwnerRows;
     const retry = new ListReadRetry();
+    const gapRetry = new RestartReadRetry();
     let dirty = false;
     const flush = () => {
-      if (!dirty || readingList.current || loadingMoreRef.current || retry.waiting ||
+      if (!dirty || readingList.current || loadingMoreRef.current || retry.waiting || gapRetry.waiting ||
         document.visibilityState === "hidden" || ac.signal.aborted || credentialOwner() !== owner) return;
       void load();
     };
@@ -325,6 +353,9 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
           );
         }
         retry.reset();
+        gapRetry.reset();
+        setGapRetrying(false);
+        setGapFailed(false);
         setScopedListError(null);
         setSettledScope(requestScope);
       } catch (err) {
@@ -334,10 +365,26 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
           setSearchRefused(true);
           return;
         }
-        setScopedListError({ scope: requestScope, error: err });
+        const heldBeforeFailure = getCachedTaskList(listManager, filter, search, includeOwnerRows);
+        const restartGap = isRestartGapError(err);
+        if (restartGap) {
+          // Keep the original list and its rendering unchanged: never publish a temporary 409 as an error while rows
+          // are held; a standalone status line above the list reports recovery or the capped failure.
+          const scheduled = gapRetry.failed(err, changed);
+          setGapRetrying(scheduled);
+          setGapFailed(!scheduled);
+          // An offline manager is published at once even while the retry runs: a brief reconnect answers the same code,
+          // but only the error says why nothing loads and closes creation. Held rows stay on screen either way.
+          const publish = isTaskManagerOfflineError(err) || (!scheduled && !heldBeforeFailure);
+          setScopedListError(publish ? { scope: requestScope, error: err } : null);
+        } else {
+          setScopedListError({ scope: requestScope, error: err });
+          setGapRetrying(false);
+          setGapFailed(false);
+          if (followChanges) retry.failed(err, changed);
+        }
         // A failed read did not cover this hint. Revalidate once on return, even for a non-retryable response.
         if (coveringHint && document.visibilityState === "hidden") dirty = true;
-        else if (followChanges) retry.failed(err, changed);
         setSettledScope(requestScope);
       } finally {
         if (!ac.signal.aborted) {
@@ -359,6 +406,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
       refreshPending.current = undefined;
       readingList.current = false;
       retry.reset();
+      gapRetry.reset();
       ac.abort();
       loadMoreAbortRef.current?.abort();
       loadMoreAbortRef.current = null;
@@ -735,13 +783,16 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
               // keeps the sidebar reachable on narrow Tasks screens
               <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
             )}
-            <h1 className="truncate text-card-title font-semibold tracking-[-0.01em] text-ink">
+            <h1 elementtiming="persona-tasks-heading" className="truncate text-card-title font-semibold tracking-[-0.01em] text-ink">
               {t("tasks-core.title")}
             </h1>
           </div>
           <div className="flex shrink-0 items-center gap-1">
             {hasWorkspaceSlot && !kernelUnavailable && (
               <TasksViewSwitcher mode="basic" onChange={chooseViewMode} />
+            )}
+            {pagePinPlacement.showPin && (
+              <PinPageButton pageKey="tasks" size={26} iconSize={14} data-ui-placement={NAVIGATION_PIN_TO_SIDEBAR} />
             )}
             {/* refreshes the Core tasks list */}
             <IconButton icon="retry" size={26} iconSize={14} label={t("tasks-core.refresh")} onClick={refreshList} />
@@ -854,6 +905,17 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
               </div>
             )}
 
+            {recoveringWithRows && (
+              <div role="status" data-testid="tasks-list-recovering" className="flex items-center gap-2 px-4 py-2 text-meta text-ink-2">
+                <Spinner size={12} />
+                <span>{t("tasks-core.recovering")}</span>
+              </div>
+            )}
+            {gapFailedWithRows && (
+              <p role="alert" data-testid="tasks-list-recovery-failed" className="px-4 py-2 text-xs text-orange">
+                {t("tasks-core.recovery_failed")}
+              </p>
+            )}
             <div ref={scrollRef} className="tasks-core-scroll">
               {isInitialLoading ? (
                 <div className="flex h-48 items-center justify-center">

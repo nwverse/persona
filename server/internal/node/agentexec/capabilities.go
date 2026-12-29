@@ -54,6 +54,8 @@ const (
 	InterruptCancelling
 	// InterruptSettled: the turn has ended.
 	InterruptSettled
+	// InterruptNotRunning: no turn was running, so the owner did nothing.
+	InterruptNotRunning
 )
 
 // InterruptRequest says who asked for an interrupt. The zero value is a program that gives no source or reason.
@@ -78,12 +80,16 @@ type HistoryReader interface {
 	ReadHistory(context.Context, proto.ItemsWindowRequest) (proto.ItemsWindow, error)
 }
 
-type ModelCatalog interface {
-	Models(context.Context, LaunchPlan) (proto.LauncherModels, error)
-}
-
 type UsageReader interface {
 	ReadUsage(context.Context, proto.Launcher) ([]proto.UsageNodeAccount, error)
+}
+
+// ProfileDirSource answers the profile directory that owns a local terminal session's usage-limit
+// quota. The source itself decides which reported agent names it accepts; the common quota flow
+// only iterates sources and never branches on an agent name. known is false for agents and
+// sessions the source does not own. The returned agent key and directory feed the opaque scope key.
+type ProfileDirSource interface {
+	ProfileDir(sessionID, agent string) (agentKey, dir string, known bool)
 }
 
 type HookInstaller interface {

@@ -289,6 +289,21 @@
       }
     },
     {
+      "region": "core/conversation.nav-rail-bucket",
+      "tier": "core-high-density",
+      "pinned_budget": {
+        "web:compact": 2,
+        "web:regular": 2,
+        "ios:compact": 0,
+        "ios:regular": 0,
+        "android:compact": 0,
+        "android:regular": 0,
+        "harmony:compact": 0,
+        "harmony:regular": 0,
+        "macos:regular": 0
+      }
+    },
+    {
       "region": "core/conversation.task-tray",
       "tier": "core-high-density",
       "pinned_budget": {
@@ -556,6 +571,21 @@
     {
       "region": "core/navigation.mobile-tab-bar",
       "tier": "core-high-density",
+      "pinned_budget": {
+        "web:compact": 1,
+        "web:regular": 1,
+        "ios:compact": 0,
+        "ios:regular": 0,
+        "android:compact": 0,
+        "android:regular": 0,
+        "harmony:compact": 0,
+        "harmony:regular": 0,
+        "macos:regular": 0
+      }
+    },
+    {
+      "region": "core/navigation.page-pin",
+      "tier": "standalone-low-density",
       "pinned_budget": {
         "web:compact": 1,
         "web:regular": 1,

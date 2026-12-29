@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -82,6 +83,22 @@ func (s *Service) dispatched(ctx context.Context) []dispatchTask {
 	return slices.Clone(b.tasks)
 }
 
+// dispatchSettingReader reads one settings row. The dispatch book is the only writer of dispatchSettingKey; the
+// read-only weekly report reads the same record through storedDispatched rather than naming the key itself.
+type dispatchSettingReader interface {
+	Setting(ctx context.Context, key string, dst any) (bool, error)
+}
+
+// storedDispatched decodes the persisted dispatch records straight from a store, without the process book's
+// in-memory additions. It is the query the weekly readout uses for the stored history.
+func storedDispatched(ctx context.Context, st dispatchSettingReader) ([]dispatchTask, error) {
+	var saved []dispatchTask
+	if _, err := st.Setting(ctx, dispatchSettingKey, &saved); err != nil {
+		return nil, err
+	}
+	return saved, nil
+}
+
 // loadDispatched reads the saved tasks once, before those this process added; the book's lock is held.
 func (s *Service) loadDispatched(ctx context.Context) {
 	b := &s.dispatch
@@ -89,8 +106,8 @@ func (s *Service) loadDispatched(ctx context.Context) {
 	if b.loaded || st == nil {
 		return
 	}
-	var saved []dispatchTask
-	if _, err := st.Setting(ctx, dispatchSettingKey, &saved); err != nil {
+	saved, err := storedDispatched(ctx, st)
+	if err != nil {
 		s.logf("dispatch: the saved tasks could not be read: %v", err)
 		return
 	}
@@ -195,9 +212,13 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		a.Machine = alt.ID
 		a.Cwd = proto.ExpandHome(s.rerouteCwd(ctx, task, from, alt), alt.Home)
 	}
-	am, ok := s.machineByName(ctx, a.Machine)
+	inventory, readErr := s.deviceInventoryWithErr(ctx)
+	if readErr != nil {
+		return "", startfailure.BeforeDispatch(readErr)
+	}
+	am, ok := machineNamed(inventory.Devices, a.Machine)
 	if !ok {
-		return "", fmt.Errorf("unknown computer %q (computers: %s); nothing was started", a.Machine, s.machineIDs(ctx))
+		return "", fmt.Errorf("unknown computer %q (computers: %s); nothing was started", a.Machine, assistantwire.MachineIDs(inventory.Devices))
 	}
 	if s.canonical(am.ID) == machine {
 		return "", errors.New("that is the computer you run on: use your own in-session subagents for work here; nothing was started")
@@ -372,6 +393,8 @@ func (s *Service) dispatchState(ctx context.Context, t dispatchTask, now time.Ti
 		return "computer removed"
 	case standingComputerOffline:
 		return "computer offline"
+	case standingListUnknown:
+		return "not read"
 	}
 	c, found, err := s.sessionNow(ctx, t.Machine, t.Session)
 	switch {
@@ -488,11 +511,15 @@ func (s *Service) dispatchRead(ctx context.Context, machine, session string, arg
 func (s *Service) dispatchOverview(ctx context.Context, machine string, mine []dispatchTask) string {
 	var b strings.Builder
 	b.WriteString("Computers a task can go to:\n")
-	n := 0
+	inventory, readErr := s.deviceInventoryWithErr(ctx)
 	_, durableErr := s.a2aStore()
 	cfg := s.a2aConfig(ctx)
 	var targets, online []Device
-	for _, m := range s.devices(ctx) {
+	if readErr != nil {
+		b.WriteString("- computer status unavailable; retry the check later\n")
+		inventory.Devices = nil
+	}
+	for _, m := range inventory.Devices {
 		if s.canonical(m.ID) == machine ||
 			durableErr == nil && !s.a2aMachineAllowed(ctx, cfg, s.canonical(m.ID)) {
 			continue
@@ -504,19 +531,10 @@ func (s *Service) dispatchOverview(ctx context.Context, machine string, mine []d
 	}
 	presets := s.models().PresetsOn(ctx, online)
 	for _, m := range targets {
-		state := "offline"
-		if m.Online || m.Reachable {
-			state = "online"
-		}
-		home := m.Home
-		if home == "" {
-			home = "home not reported"
-		}
-		fmt.Fprintf(&b, "- %s (id %s): %s, %s\n", m.Name, m.ID, state, home)
+		fmt.Fprintf(&b, "- %s (id %s): %s, %s\n", m.Name, m.ID, assistantwire.ConnectionState(m), cmp.Or(m.Home, "home not reported"))
 		models.WritePresets(&b, presets, m.ID)
-		n++
 	}
-	if n == 0 {
+	if readErr == nil && len(targets) == 0 {
 		b.WriteString("- none: no other computer is connected\n")
 	}
 	b.WriteString("\nTasks you dispatched:\n")

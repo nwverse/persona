@@ -96,6 +96,7 @@ func trimCut(s string, maxRunes int) string {
 
 type vaultApp struct {
 	mu         sync.Mutex
+	gen        uint64
 	dataDir    string
 	vaultKey   string
 	hub        *ext.Hub
@@ -130,28 +131,54 @@ func (app *vaultApp) lockTimeout() time.Duration {
 
 func (app *vaultApp) configure(ctx context.Context, dataDir, vaultKey, locale string, hub *ext.Hub) {
 	app.mu.Lock()
-	defer app.mu.Unlock()
 	app.dataDir = dataDir
 	app.vaultKey = vaultKey
 	app.hub = hub
 	app.locale = locale
-	app.reloadLocked(ctx)
+	gen := app.beginReloadLocked()
+	app.mu.Unlock()
+	app.finishReload(ctx, gen, dataDir, vaultKey, hub)
 }
 
 func (app *vaultApp) reload(ctx context.Context) openResult {
+	if ctx.Err() != nil {
+		st, _ := app.snapshot()
+		return st
+	}
 	app.mu.Lock()
-	defer app.mu.Unlock()
-	return app.reloadLocked(ctx)
+	gen := app.beginReloadLocked()
+	dataDir, vaultKey, hub := app.dataDir, app.vaultKey, app.hub
+	app.mu.Unlock()
+	return app.finishReload(ctx, gen, dataDir, vaultKey, hub)
 }
 
-func (app *vaultApp) reloadLocked(ctx context.Context) openResult {
+func (app *vaultApp) beginReloadLocked() uint64 {
 	if app.state.store != nil {
 		app.state.store.Lock()
 	}
+	app.state = openResult{status: vaultIOError}
 	app.lastActive = time.Time{}
 	app.autoLocked = false
-	app.state = openVault(ctx, app.dataDir, app.vaultKey, app.hub)
+	app.gen++
+	return app.gen
+}
+
+func (app *vaultApp) finishReload(ctx context.Context, gen uint64, dataDir, vaultKey string, hub *ext.Hub) openResult {
+	opened := openVault(ctx, dataDir, vaultKey, hub)
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if app.gen != gen {
+		if opened.store != nil {
+			opened.store.Lock()
+		}
+		return app.state
+	}
+	app.state = opened
 	return app.state
+}
+
+func (app *vaultApp) sessionExpiredLocked() bool {
+	return !app.lastActive.IsZero() && app.currentTime().Sub(app.lastActive) >= app.lockTimeout()
 }
 
 func (app *vaultApp) snapshot() (openResult, string) {
@@ -160,7 +187,7 @@ func (app *vaultApp) snapshot() (openResult, string) {
 	if app.state.status == vaultReady && app.state.store != nil && app.state.store.KeyMode() == store.KeyModePassphrase {
 		if app.state.store.IsLocked() {
 			app.endSessionLocked(false)
-		} else if !app.lastActive.IsZero() && app.currentTime().Sub(app.lastActive) >= app.lockTimeout() {
+		} else if app.sessionExpiredLocked() {
 			app.endSessionLocked(true)
 		}
 	}
@@ -170,10 +197,14 @@ func (app *vaultApp) snapshot() (openResult, string) {
 func (app *vaultApp) touchActivity(open openResult) bool {
 	app.mu.Lock()
 	defer app.mu.Unlock()
-	if app.state.service != open.service || open.store != nil && open.store.IsLocked() {
+	if open.service == nil || app.state.status != vaultReady || app.state.service != open.service || (open.store != nil && open.store.IsLocked()) {
 		return false
 	}
 	if open.store != nil && open.store.KeyMode() == store.KeyModePassphrase {
+		if app.sessionExpiredLocked() {
+			app.endSessionLocked(true)
+			return false
+		}
 		app.lastActive = app.currentTime()
 	}
 	return true
@@ -246,27 +277,60 @@ func (app *vaultApp) changePassphrase(curPass, newPass string) error {
 	if app.state.status != vaultReady || app.state.store == nil || app.state.store.KeyMode() != store.KeyModePassphrase || app.state.store.IsLocked() {
 		return store.ErrLocked
 	}
+	if app.sessionExpiredLocked() {
+		app.endSessionLocked(true)
+		return store.ErrLocked
+	}
 	_, err := app.state.store.ChangePassphrase(curPass, newPass)
 	return app.finishRotationLocked(err)
 }
 
 func (app *vaultApp) disablePassphrase(ctx context.Context, curPass string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	app.mu.Lock()
-	defer app.mu.Unlock()
 	if app.state.status != vaultReady || app.state.store == nil || app.state.store.KeyMode() != store.KeyModePassphrase || app.state.store.IsLocked() {
+		app.mu.Unlock()
 		return store.ErrLocked
 	}
-	key := resolveKey(ctx, app.vaultKey, app.hub, true)
+	if app.sessionExpiredLocked() {
+		app.endSessionLocked(true)
+		app.mu.Unlock()
+		return store.ErrLocked
+	}
+	st := app.state.store
+	manualKey := app.vaultKey
+	hub := app.hub
+	app.mu.Unlock()
+
+	key := resolveKey(ctx, manualKey, hub, true)
 	if checkKey(key) != keyReady {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return errVaultKeyNotConfigured
 	}
-	_, err := app.state.store.DisablePassphrase(curPass, key)
+
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if app.state.store != st || app.state.status != vaultReady || st.KeyMode() != store.KeyModePassphrase || st.IsLocked() {
+		return store.ErrLocked
+	}
+	if app.sessionExpiredLocked() {
+		app.endSessionLocked(true)
+		return store.ErrLocked
+	}
+	_, err := st.DisablePassphrase(curPass, key)
 	return app.finishRotationLocked(err)
 }
 
 func (app *vaultApp) finishRotationLocked(err error) error {
 	if err != nil && !errors.Is(err, store.ErrDirSync) {
 		return err
+	}
+	if app.state.service != nil {
+		app.state.service.ClearPendingDrafts()
 	}
 	if app.state.store.KeyMode() == store.KeyModePassphrase {
 		app.lastActive = app.currentTime()
@@ -277,7 +341,10 @@ func (app *vaultApp) finishRotationLocked(err error) error {
 	return err
 }
 
-func (app *vaultApp) render(_ context.Context, request *ext.UIRequest) (*wire.View, error) {
+func (app *vaultApp) render(ctx context.Context, request *ext.UIRequest) (*wire.View, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	open, defaultLocale := app.snapshot()
 	l := langFor(cmp.Or(request.Locale, defaultLocale, "zh-Hans"))
 	var st pageState
@@ -289,6 +356,9 @@ func (app *vaultApp) render(_ context.Context, request *ext.UIRequest) (*wire.Vi
 }
 
 func (app *vaultApp) action(ctx context.Context, request *ext.UIRequest) (*wire.ActionResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	open, defaultLocale := app.snapshot()
 	l := langFor(cmp.Or(request.Locale, defaultLocale, "zh-Hans"))
 
@@ -471,10 +541,16 @@ func (app *vaultApp) action(ctx context.Context, request *ext.UIRequest) (*wire.
 	}
 
 	if request.UIVersion >= 18 && (verb == "nav" || verb == "side") && (st.Screen == screenMyCardEdit || st.Screen == screenRecordForm) {
+		if !app.touchActivity(open) {
+			return &wire.ActionResult{View: renderPassphraseUnlockView("", "", app.wasAutoLocked(), l)}, nil
+		}
 		st.Sheet = true
 		return &wire.ActionResult{Push: &wire.Push{UI: "declarative", Presentation: wire.PushPresentationSheet, State: ext.EncodeState(st)}}, nil
 	}
 	if st.Sheet && (verb == "save_record" || verb == "save_mycard") && toast != "" {
+		if !app.touchActivity(open) {
+			return &wire.ActionResult{View: renderPassphraseUnlockView("", "", app.wasAutoLocked(), l)}, nil
+		}
 		return &wire.ActionResult{Pop: true, Toast: toast}, nil
 	}
 	view := app.renderState(open, request, st, l)
@@ -1275,6 +1351,9 @@ func calmRecordSubtitle(r vault.RecordInfo, customTypes []vault.CustomType, aler
 	}
 	maskedByKey := make(map[string]string, len(r.Fields))
 	for _, f := range r.Fields {
+		if f.EffectiveSensitivity == vault.L3 && f.Type == vault.Phone {
+			continue
+		}
 		maskedByKey[f.Key] = f.MaskedValue
 	}
 	switch r.TemplateID {
@@ -1540,6 +1619,9 @@ func expiryAlertsSection(owner vault.OwnerState, alerts []vault.ExpiryAlert, l u
 		if title == "" {
 			recTitle := strings.TrimSpace(recTitles[a.RecordID])
 			alertTitle := strings.TrimSpace(a.Title)
+			if a.TemplateID != "document" {
+				alertTitle = l.fieldLabelFor(a.TemplateID, a.FieldKey, alertTitle)
+			}
 			switch {
 			case a.TemplateID == "document":
 				title = l.t("个人证件", "Personal Document")

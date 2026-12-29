@@ -40,7 +40,7 @@ func TestInboxReplyPolicyReplacementReclassifiesChangedTextLegacySchema(t *testi
 		t.Fatalf("first instructed replacement was not published: %v", err)
 	}
 	const restricted = "Changed replacement that requests approval permission"
-	if _, err := suggestTool(t, h, `{"kind":"reply","text":"`+restricted+`"}`); !errors.Is(err, errReplyPolicyDenied) {
+	if _, err := suggestTool(t, h, `{"kind":"reply","text":"`+restricted+`"}`); !errors.Is(err, record.ErrReplyPolicyDenied) {
 		t.Errorf("changed replacement reused the previous text's generated-text authorization: %v", err)
 	}
 	got := calls()
@@ -83,12 +83,12 @@ func TestInboxReplyPolicyUnknownAttemptOutranksPolicyFailureLegacySchema(t *test
 	}
 	restarted.inbox.Hold()
 	loaded := restarted.inbox.look().Items()[it.ID]
-	var persisted *InboxSuggestionAttempt
+	var persisted *record.InboxSuggestionAttempt
 	if loaded != nil {
 		persisted = record.SuggestionAttempt(loaded, 1)
 	}
 	restarted.inbox.Release()
-	if persisted == nil || persisted.Status != suggestionUnknown {
+	if persisted == nil || persisted.Status != record.SuggestionUnknown {
 		t.Fatalf("uncertain outcome was not persisted through reload: %+v", persisted)
 	}
 	c.answer(nil)
@@ -235,7 +235,7 @@ func TestInboxReplyPolicyFailedDraftCannotSendAfterStoreRecovery(t *testing.T) {
 }
 
 func checkFailedDraftCannotSendAfterStoreRecovery(t *testing.T, v replyPolicySchema) {
-	newFailedDraft := func(t *testing.T) (*inboxHub, *extensionLark, *InboxItem) {
+	newFailedDraft := func(t *testing.T) (*inboxHub, *extensionLark, *record.InboxItem) {
 		t.Helper()
 		h, lark, it := handledHub(t)
 		v.ordinary(h, it)
@@ -268,7 +268,7 @@ func checkFailedDraftCannotSendAfterStoreRecovery(t *testing.T, v replyPolicySch
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, lark, it := newFailedDraft(t)
-			g := mirroredLegacyReply(it)
+			g := record.MirroredLegacyReply(it)
 			if g == nil {
 				t.Fatal("test setup did not retain the unpublished mirror")
 			}
@@ -319,7 +319,7 @@ func TestInboxReplyPolicyFailedDraftReplacementIsFreshAuthorizationLegacySchema(
 	if text, err := h.Service.draftReply(t.Context(), it.ID, ""); err == nil || text != "" {
 		t.Fatalf("failed publication returned text: text=%q err=%v", text, err)
 	}
-	if g := mirroredLegacyReply(it); g == nil || !g.ReplyPublicationFailed {
+	if g := record.MirroredLegacyReply(it); g == nil || !g.ReplyPublicationFailed {
 		t.Fatalf("test setup did not retain the failed-publication tombstone: %+v", g)
 	}
 	if len(lark.got) != 0 {
@@ -385,7 +385,7 @@ func TestInboxReplyPolicyOmittedSourcesCoverAllStagesLegacySchema(t *testing.T) 
 		it.Source = "lark"
 		it.ReplyCategory, it.ReplyMode = "approval_permission", "owner_only"
 		it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
-		it.Agent = &InboxAgent{State: AgentQueued}
+		it.Agent = &record.InboxAgent{State: record.AgentQueued}
 		h.Service.inbox.look().Items()[it.ID] = it
 		before := len(conversationStarts(h.f))
 		h.Service.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
@@ -399,7 +399,7 @@ func TestInboxReplyPolicyOmittedSourcesCoverAllStagesLegacySchema(t *testing.T) 
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = policy() })
 		it.ReplyCategory, it.ReplyMode = "approval_permission", "owner_only"
 		it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
-		if _, err := suggestTool(t, h, `{"kind":"reply","text":"Restricted draft with omitted policy sources"}`); !errors.Is(err, errReplyPolicyDenied) {
+		if _, err := suggestTool(t, h, `{"kind":"reply","text":"Restricted draft with omitted policy sources"}`); !errors.Is(err, record.ErrReplyPolicyDenied) {
 			t.Errorf("omitted sources disabled suggestion authorization: %v", err)
 		}
 		if record.CurrentSuggestion(it) != nil {
@@ -412,7 +412,7 @@ func TestInboxReplyPolicyOmittedSourcesCoverAllStagesLegacySchema(t *testing.T) 
 		it.ReplyCategory, it.ReplyMode = "approval_permission", "owner_only"
 		it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 		g := finalReviewInstallMirror(h, it, "Restricted mirror with omitted policy sources")
-		if _, err := h.Service.replyInboxChecked(t.Context(), it.ID, g.Text, recoveryFreshID, false, nil, nil); !errors.Is(err, errReplyPolicyDenied) {
+		if _, err := h.Service.replyInboxChecked(t.Context(), it.ID, g.Text, recoveryFreshID, false, nil, nil); !errors.Is(err, record.ErrReplyPolicyDenied) {
 			t.Errorf("omitted sources disabled final-send authorization: %v", err)
 		}
 		if len(lark.got) != 0 {
@@ -483,12 +483,12 @@ func TestInboxReplyPolicyUnknownAttemptOutranksPolicyFailure(t *testing.T) {
 	}
 	restarted.inbox.Hold()
 	loaded := restarted.inbox.look().Items()[it.ID]
-	var persisted *InboxSuggestionAttempt
+	var persisted *record.InboxSuggestionAttempt
 	if loaded != nil {
 		persisted = record.SuggestionAttempt(loaded, 1)
 	}
 	restarted.inbox.Release()
-	if persisted == nil || persisted.Status != suggestionUnknown {
+	if persisted == nil || persisted.Status != record.SuggestionUnknown {
 		t.Fatalf("uncertain outcome was not persisted through reload: %+v", persisted)
 	}
 	c.answer(nil)
@@ -581,7 +581,7 @@ func TestInboxReplyPolicyFailedDraftReplacementIsFreshAuthorization(t *testing.T
 	if text, err := h.Service.draftReply(t.Context(), it.ID, ""); err == nil || text != "" {
 		t.Fatalf("failed publication returned text: text=%q err=%v", text, err)
 	}
-	if g := mirroredLegacyReply(it); g == nil || !g.ReplyPublicationFailed {
+	if g := record.MirroredLegacyReply(it); g == nil || !g.ReplyPublicationFailed {
 		t.Fatalf("test setup did not retain the failed-publication tombstone: %+v", g)
 	}
 	if len(lark.got) != 0 {
@@ -646,7 +646,7 @@ func TestInboxReplyPolicyOmittedSourcesCoverAllStages(t *testing.T) {
 		it := actionItem("lark:omitted-sources-queue", time.Now())
 		it.Source = "lark"
 		replyPolicyTestClassify(it, "approval_permission", "owner_only", "test-v1")
-		it.Agent = &InboxAgent{State: AgentQueued}
+		it.Agent = &record.InboxAgent{State: record.AgentQueued}
 		h.Service.inbox.look().Items()[it.ID] = it
 		before := len(conversationStarts(h.f))
 		h.Service.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})

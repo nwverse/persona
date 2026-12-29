@@ -88,6 +88,10 @@ archives), and give each value the App cannot work without a release check that 
   the hash, so `native/app-core/scripts/build-apple.sh`'s input hash held each worktree's root and no worktree could use
   another's build. Hash `< <file>`, name each file by its path in the checkout, and add what the environment changes
   about the output (SDKs, `RUSTFLAGS`, deployment targets) before sharing the result.
+- **Sharing a compiler cache does not make absolute paths interchangeable.** Xcode can show the checkout under
+  `/tmp` while a local Swift package reaches the scanner under `/private/tmp`. Map the real worktree path for both
+  Swift and Clang, and map external build and package directories too. Check hits from a second clean worktree, not
+  from reusing DerivedData (`docs/operations/testing.md`, "Shared Xcode compilation cache", #48777).
 - **A slice-only framework in the worktree breaks the next build for another platform.** After `sim.sh` asked for the
   Rust core's simulator slice only, Xcode building for a phone or "My Mac (Designed for iPad)" stopped with "no library
   for this platform was found in PersonaCoreC.xcframework", which reads like a broken build. Every way the builder leaves
@@ -2643,6 +2647,7 @@ avoidance moves; the points on `Keyboard.dismiss()` and XCUITest's `typeText` be
   - Package defaults `nonisolated`, app MainActor; existing `nonisolated` value types move unchanged.
   - Before moving `apple/Shared` files (batch 2 `Links`), check watch / widgets / notification extensions (`grep -rn '\bLinks\b' Shared PersonaWatch PersonaWidgets LiveActivity`); they do not depend on the package and would fail.
   - Name grep for imports also finds comment-only mentions; import only actual code users (8 unnecessary batch 2 imports were removed).
+  - A shared leaf can have two kinds of membership (#48778): a directory glob in apps and share extensions, but an explicit file list in each widget. Replace both with product dependencies. Mirror the offline host graph and the lean build warning, and leave device-only adapters out of the headless package.
   - Extract pure functions from views (`StreamChunks`, `ZoomMath`) with preceding `///` documentation and exclusive private helpers (`ConversationTitle`'s `Character.isASCIIDigit`). Keep moved helpers internal, not `public`; app never exposed them.
   - For one or two pure methods in a type (`AgentSync` `heldUntil` / `workingGap`), extract a pure `enum` (`AgentSyncPacing`), delegate original methods, leaving app callers unchanged. Move view `static` helpers to their value type (`ConnectorSignInSteps.cannotDrawNote`→`ConnectorPrompt.cannotDrawNote`).
   - Inspect app `JSON.decoder` first: it only adds date strategy, so dateless package types decode identically with `JSONDecoder()`.

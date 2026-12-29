@@ -422,6 +422,133 @@ test('Workspace follows the selected Manager when the task contract changes', as
   assert.equal(workspace.source, 'core_tasks');
 });
 
+test('Workspace writes try /tasks first when capabilities are unknown and stay /todos for a known old peer', async () => {
+  // Offline target entry: contract cannot be proven, so reads stay on the legacy list but
+  // writes address the canonical item route; HubRepository owns the absence-only retry.
+  const offline = await opened({
+    managers: [ResourceRow.from({ id: 'work', online: false }, 'manager')],
+    todos: [todo('todo_old')]
+  });
+  assert.equal(offline.workspace.source, 'legacy');
+  assert.equal(await offline.workspace.setDone(offline.workspace.items[0], true, true), true, offline.workspace.error);
+  const firstWrite = offline.state.calls.find(call => call.method === 'PATCH');
+  assert.equal(firstWrite.path, '/api/v1/tasks/todo_old?manager=work');
+
+  // An online peer that explicitly omits the contract is a known older server: direct /todos.
+  const oldPeer = await opened({
+    managers: [ResourceRow.from({ id: 'work', online: true }, 'manager')],
+    todos: [todo('todo_old')]
+  });
+  assert.equal(oldPeer.workspace.source, 'legacy');
+  assert.equal(await oldPeer.workspace.setDone(oldPeer.workspace.items[0], true, true), true, oldPeer.workspace.error);
+  const legacyWrite = oldPeer.state.calls.find(call => call.method === 'PATCH');
+  assert.equal(legacyWrite.path, '/api/v1/todos/todo_old?manager=work');
+});
+
+test('unknown-capability schedule writes stay on /todos; title writes and personal items use /tasks', async () => {
+  const dayId = 'day-task';
+  const personalId = 'personal-one';
+  const rows = [
+    todo(dayId, {due_date: '2026-12-01'}),
+    todo(personalId, {item_type: 'personal', due_date: '2026-12-01'})
+  ];
+  const postCalls = [];
+  const {workspace, state} = await opened({
+    managers: [ResourceRow.from({id: 'work', online: false}, 'manager')],
+    todos: rows,
+    request(call) {
+      const path = call.path.split('?')[0];
+      if (path === '/api/v1/todos' && call.method === 'GET') return {todos: rows};
+      if (path === '/api/v1/todos' && call.method === 'POST') {
+        postCalls.push(call);
+        const created = todo('created-day', {...call.body});
+        rows.push(created);
+        return {todo: created};
+      }
+      if (path === '/api/v1/tasks' && call.method === 'POST') {
+        postCalls.push(call);
+        const created = todo('created-task', {...call.body});
+        rows.push(created);
+        return {task: narrowTaskWritten(created)};
+      }
+      if (path.startsWith('/api/v1/todos/') && call.method === 'GET') {
+        const id = decodeURIComponent(path.split('/')[4]);
+        return {todo: rows.find(row => row.id === id)};
+      }
+      if ((path.startsWith('/api/v1/todos/') || path.startsWith('/api/v1/tasks/')) && call.method === 'PATCH') {
+        const id = decodeURIComponent(path.split('/')[4]);
+        const row = rows.find(item => item.id === id);
+        Object.assign(row, call.body, {updated_at: '2026-12-05T08:01:00Z'});
+        if (call.body.done === true) row.done_at = row.done_at || '2026-12-05T08:01:00Z';
+        if (call.body.done === false) row.done_at = '';
+        // Mirror the server's due_at/due_date exclusivity and clear semantics.
+        if (Object.hasOwn(call.body, 'due_at')) {
+          row.due_at = call.body.due_at || '';
+          if (call.body.due_at) row.due_date = '';
+        }
+        if (Object.hasOwn(call.body, 'due_date')) {
+          row.due_date = call.body.due_date || '';
+          if (call.body.due_date) row.due_at = '';
+        }
+        return path.startsWith('/api/v1/tasks/') ? {task: narrowTaskWritten(row)} : {todo: row};
+      }
+      if ((path.startsWith('/api/v1/todos/') || path.startsWith('/api/v1/tasks/')) && call.method === 'DELETE') {
+        const id = decodeURIComponent(path.split('/')[4]);
+        const index = rows.findIndex(item => item.id === id);
+        if (index >= 0) rows.splice(index, 1);
+        return path.startsWith('/api/v1/tasks/') ? {ok: true} : {todo: {}};
+      }
+      return {ok: true};
+    }
+  });
+  const item = id => workspace.items.find(row => row.id === id);
+  const patchFor = id => state.calls.filter(call =>
+    call.method === 'PATCH' && call.path.split('?')[0].endsWith('/' + id));
+
+  // All-day date edit: due_date is a Core-rejected personal field -> legacy prefix.
+  assert.equal(await workspace.reschedule(item(dayId), {day: '2026-12-20', at: ''}), true, workspace.error);
+  assert.equal(patchFor(dayId).at(-1).path.split('?')[0], '/api/v1/todos/' + dayId);
+  assert.ok(Object.hasOwn(patchFor(dayId).at(-1).body, 'due_date'));
+
+  // Instant time also keeps the legacy route while capability is unknown: the TaskWritten ack
+  // omits the schedule scalars the legacy due validation reads.
+  assert.equal(await workspace.reschedule(item(dayId), {at: '2026-12-20T18:00:00Z', day: ''}), true, workspace.error);
+  assert.equal(patchFor(dayId).at(-1).path.split('?')[0], '/api/v1/todos/' + dayId);
+
+  // Clearing sends due_at:null (accepted by Core) and still succeeds.
+  assert.equal(await workspace.reschedule(item(dayId), {clear: true}), true, workspace.error);
+
+  // Reminder is Core-rejected -> legacy prefix.
+  await workspace.openRow(item(dayId));
+  assert.equal(await workspace.updateInlineDetail(workspace.selected, {remind_at: '2026-12-09T16:00:00Z'}), true, workspace.error);
+  assert.equal(patchFor(dayId).at(-1).path.split('?')[0], '/api/v1/todos/' + dayId);
+
+  // Title-only edit has no personal schedule field -> canonical prefix.
+  await workspace.openRow(item(dayId));
+  assert.equal(await workspace.updateInlineDetail(workspace.selected, {title: 'Renamed'}), true, workspace.error);
+  assert.equal(patchFor(dayId).at(-1).path.split('?')[0], '/api/v1/tasks/' + dayId);
+
+  // A known personal id is still served by the shared task edit/delete handlers (no 404).
+  assert.equal(await workspace.setDone(item(personalId), true, true), true, workspace.error);
+  assert.equal(patchFor(personalId).at(-1).path.split('?')[0], '/api/v1/tasks/' + personalId);
+  assert.equal(await workspace.remove(item(personalId), true), true, workspace.error);
+  assert.equal(workspace.items.some(row => row.id === personalId), false);
+  const deleteCall = state.calls.filter(call => call.method === 'DELETE').at(-1);
+  assert.equal(deleteCall.path.split('?')[0], '/api/v1/tasks/' + personalId);
+
+  // Each create issues exactly one POST; the date-bearing create keeps the legacy prefix.
+  const beforeTitle = postCalls.length;
+  const createdTask = await workspace.createQuick('Quick title');
+  assert.ok(createdTask);
+  assert.equal(postCalls.length - beforeTitle, 1);
+  assert.equal(postCalls.at(-1).path.split('?')[0], '/api/v1/tasks');
+  const beforeDate = postCalls.length;
+  const createdDay = await workspace.createQuick('Quick day', '2026-12-20');
+  assert.ok(createdDay);
+  assert.equal(postCalls.length - beforeDate, 1);
+  assert.equal(postCalls.at(-1).path.split('?')[0], '/api/v1/todos');
+});
+
 test('Workspace keeps a module failure on that source and refuses a captured deletion after capability loss', async () => {
   const { workspace, state } = await opened({
     managers: [coreManager], features: personalFeatures,
@@ -845,7 +972,7 @@ test('same-key Todo group bindings replace immutable values and deferred row act
   assert.equal(openedTitle, 'Renamed latest');
 
   const page = readFileSync(new URL('../entry/src/main/ets/components/TodoWorkspacePage.ets', import.meta.url), 'utf8');
-  assert.match(page, /ForEach\(section\.rows, \(binding: BoundRow<TodoWorkspaceGroup>\) => this\.todoRow\(binding,section\),\s*\(binding: BoundRow<TodoWorkspaceGroup>\) => binding\.key\)/);
+  assert.match(page, /LazyForEach\(section\.rowsDataSource, \(binding: BoundRow<TodoWorkspaceGroup>\) => this\.todoRow\(binding, section\),\s*\(binding: BoundRow<TodoWorkspaceGroup>\) => binding\.key\)/);
   assert.match(page, /this\.openTodoAt\(binding\.value\.lead,binding\.value\.phone\.canFileSeen,event\)/);
   assert.match(page, /this\.onOpenResource\(this\.workspace\.todoResource\(todo\)\)/);
   assert.match(page, /ForEach\(this\.lineageRowBindings/);

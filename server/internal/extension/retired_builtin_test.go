@@ -7,8 +7,12 @@ import (
 	"pgregory.net/rapid"
 )
 
-func setRetiredBuiltinsForTest(in map[string]json.RawMessage) {
-	SetRetiredBuiltinManifests(in)
+func saveRetiredBuiltins(t *testing.T) {
+	t.Helper()
+	retiredBuiltinsMu.RLock()
+	old, hasProgram := retiredBuiltins, retiredHasProgram
+	retiredBuiltinsMu.RUnlock()
+	t.Cleanup(func() { SetRetiredBuiltins(old, hasProgram) })
 }
 
 // TestRetiredBackfillDecisionTable pins every acceptance stop condition for the
@@ -81,13 +85,18 @@ func TestRetiredBackfillDecisionRapid(t *testing.T) {
 // TestRetiredBuiltinManifestsAccess checks the composition list hands back a
 // copy the caller cannot mutate and that a later set replaces the list.
 func TestRetiredBuiltinManifestsAccess(t *testing.T) {
-	old := retiredBuiltins
-	t.Cleanup(func() { setRetiredBuiltinsForTest(old) })
+	saveRetiredBuiltins(t)
 
-	SetRetiredBuiltinManifests(map[string]json.RawMessage{
-		"alpha": []byte(`{"id":"alpha","version":"1.0.0"}`),
-		"beta":  []byte(`{"id":"beta","version":"2.0.0"}`),
-	})
+	receipt := []RetiredEvidence{NewRetiredEvidence(RetiredEvidenceDefaultOnReceipt, "")}
+	var compiled string
+	SetRetiredBuiltins(map[string]RetiredBuiltin{
+		"alpha": NewRetiredBuiltin(json.RawMessage(`{"id":"alpha","version":"1.0.0"}`), receipt...),
+		"beta":  NewRetiredBuiltin(json.RawMessage(`{"id":"beta","version":"2.0.0"}`), receipt...),
+	}, func(id string) bool { return id == compiled })
+	compiled = "alpha"
+	if !hasBuiltinProgram("alpha") || hasBuiltinProgram("beta") {
+		t.Fatal("program lookup missed a later registration")
+	}
 	ids := RetiredBuiltinIDs()
 	if len(ids) != 2 || ids[0] != "alpha" || ids[1] != "beta" {
 		t.Fatalf("ids = %v, want sorted [alpha beta]", ids)
@@ -100,10 +109,21 @@ func TestRetiredBuiltinManifestsAccess(t *testing.T) {
 	if again, _ := RetiredBuiltinManifest("alpha"); again[0] == 'X' {
 		t.Fatal("RetiredBuiltinManifest returned mutable backing storage")
 	}
+	evidence, ok := RetiredBuiltinEvidence("alpha")
+	if !ok || len(evidence) != 1 || evidence[0].Kind() != RetiredEvidenceDefaultOnReceipt {
+		t.Fatalf("alpha evidence = %+v ok=%v", evidence, ok)
+	}
+	evidence[0] = NewRetiredEvidence(RetiredEvidenceSettingKey, "x")
+	if again, _ := RetiredBuiltinEvidence("alpha"); again[0].Kind() != RetiredEvidenceDefaultOnReceipt {
+		t.Fatal("RetiredBuiltinEvidence returned mutable backing storage")
+	}
 
-	SetRetiredBuiltinManifests(map[string]json.RawMessage{
-		"alpha": []byte(`{"id":"alpha","version":"1.0.1"}`),
-	})
+	SetRetiredBuiltins(map[string]RetiredBuiltin{
+		"alpha": NewRetiredBuiltin(json.RawMessage(`{"id":"alpha","version":"1.0.1"}`), receipt...),
+	}, func(string) bool { return false })
+	if hasBuiltinProgram("alpha") {
+		t.Fatal("replacement kept the previous program lookup")
+	}
 	if ids := RetiredBuiltinIDs(); len(ids) != 1 || ids[0] != "alpha" {
 		t.Fatalf("replacement ids = %v, want only alpha", ids)
 	}

@@ -362,6 +362,17 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	if err := attributeChat(c, src); err != nil {
 		return 0, err
 	}
+	// A history page can commit while the live source downloads. Recheck
+	// the refreshed archive receipts before publishing any prepared line.
+	batchSeen = nil
+	n := 0
+	for i, m := range kept {
+		if _, seen := receiptLive(m.ID); !seen {
+			kept[n], lines[n] = m, lines[i]
+			n++
+		}
+	}
+	kept, lines = kept[:n], lines[:n]
 	entries := messageReceiptEntries{IDs: dups}
 	for i, m := range kept {
 		if m.ID != "" {
@@ -372,7 +383,11 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 				entries.Lines = map[string]messageReceiptLine{}
 			}
 			entries.IDs[m.ID] = m.At
-			entries.Lines[m.ID] = messageReceiptLine{Hash: receiptLineHash(lines[i].Line), Mine: m.Mine}
+			entries.Lines[m.ID] = messageReceiptLine{
+				Hash:       receiptLineHash(lines[i].Line),
+				Mine:       m.Mine,
+				AuthorType: sourceArchivedAuthorType(m.AuthorType),
+			}
 			if allowRefAdd {
 				if keys := ownerReactionKeys(m); len(keys) > 0 {
 					ref := reactionRefFromLine(m.ID, m.At, lines[i].Line.Sender, lines[i].Line.Text, keys)
@@ -440,6 +455,9 @@ func mergeWindowReactionMessage(base, incoming SourceMessage) SourceMessage {
 	}
 	if incoming.SenderType != "" {
 		merged.SenderType = incoming.SenderType
+	}
+	if incoming.AuthorType != "" {
+		merged.AuthorType = incoming.AuthorType
 	}
 	if incoming.Type != "" {
 		merged.Type = incoming.Type
@@ -814,9 +832,10 @@ func (e *Engine) applyUserFields(kind, id string, uu UserUpdate) (string, error)
 		err = e.writeTree(out, tree)
 	}
 	if err == nil && profile != nil && uu.OpID == "" {
-		_, err = e.putProfile(out, UserWriter, profile)
-	} else if err == nil && kind == KindPerson {
-		err = e.writePersonSummary(out)
+		_, err = e.Store.putProfile(out, UserWriter, profile, time.Now())
+	}
+	if err == nil && kind == KindPerson {
+		err = e.savePersonSummary(out, uu.retainSummary)
 	}
 	return out, err
 }
@@ -828,7 +847,7 @@ func (e *Engine) putProfile(pid, writer string, p *PersonProfile) (*PersonProfil
 	if err != nil {
 		return before, err
 	}
-	return before, e.writePersonSummary(pid)
+	return before, e.savePersonSummary(pid, false)
 }
 
 func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer string) (string, error) {
@@ -1348,7 +1367,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			if err != nil {
 				return "", err
 			}
-			if err := e.Store.writeTopicSummary(t, f.Points); err != nil {
+			if err := e.Store.saveTopicSummary(t, f.Points); err != nil {
 				return "", err
 			}
 		}

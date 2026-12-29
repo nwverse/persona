@@ -2,6 +2,7 @@
 import Foundation
 import Observation
 import os
+import PersonaClientInfo
 import PersonaIntegrations
 import PersonaWire
 
@@ -12,7 +13,6 @@ nonisolated struct IntegrationsHubScope: Equatable, Sendable {
     var group: String
     var config: ServerConfig
     var routedBaseURL: URL
-    var usesExtensionRoutes: Bool
     var isDemo: Bool
 
     /// Canonical hub base for building Integration API requests.
@@ -48,7 +48,6 @@ nonisolated struct IntegrationsHubScope: Equatable, Sendable {
             group: api.group,
             config: api.config,
             routedBaseURL: routedBaseURL(for: api.config),
-            usesExtensionRoutes: api.extensionsAPI,
             isDemo: api.config.isDemo
         )
     }
@@ -61,8 +60,8 @@ nonisolated struct IntegrationsHubScope: Equatable, Sendable {
 
 /// Keeps redirects disabled so device credentials and manager headers are never forwarded to another host,
 /// and the response always comes from the requested route (`docs/apple/integrations.md`).
-nonisolated final class IntegrationsNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    static let shared = IntegrationsNoRedirectDelegate()
+nonisolated enum IntegrationsNoRedirectDelegate {
+    static let shared: HubRedirectPolicyDelegate = .blockAll
 
     static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -72,20 +71,6 @@ nonisolated final class IntegrationsNoRedirectDelegate: NSObject, URLSessionTask
         configuration.timeoutIntervalForResource = 60
         return URLSession(configuration: configuration)
     }()
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
-        HubRedirects.finished?(task, metrics)
-    }
 }
 
 /// Builds the authenticated, no-redirect transport handed to `IntegrationsClient`.
@@ -291,7 +276,6 @@ final class IntegrationsHost {
                 let transport = IntegrationsTransport.make(scope: newScope, activeConfig: activeConfig, localTransport: localTransport)
                 let client = IntegrationsClient(
                     baseURL: newScope.routedBaseURL,
-                    usesExtensionRoutes: newScope.usesExtensionRoutes,
                     language: { LanguageStore.shared.launched },
                     transport: transport
                 )

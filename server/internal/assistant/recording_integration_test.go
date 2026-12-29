@@ -533,7 +533,7 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	const key = "mac/s1"
 	check := func() { // the delayed check of the latest end
 		t.Helper()
-		gen, ok := donealert.TurnGen(ft.s.turnsBook(), key)
+		gen, ok := donealert.TurnGen(&ft.s.fleet.done, key)
 		if !ok {
 			t.Fatal("no turn tracked")
 		}
@@ -562,7 +562,7 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	if got := ft.pushesOf(assistantwire.NotifyDone, 1, 0); len(got) != 0 {
 		t.Fatalf("the Just me work's end was pushed: %+v", got)
 	}
-	if !ft.s.turnsBook().StartOf(key).IsZero() {
+	if !ft.s.fleet.done.StartOf(key).IsZero() {
 		t.Fatal("the Just me turn stays tracked: the next turn would take its start and its hold")
 	}
 	advance(time.Minute)
@@ -765,14 +765,14 @@ func TestMeetingRoomCountedAsAssistant(t *testing.T) {
 		State:     proto.StateWorking,
 	}
 
-	m := fleetMachine{ID: "server", Home: "/home/me", manager: ""}
+	m := fleetMachine{ID: "server", Home: "/home/me", Manager: ""}
 
 	// Path 1: isAssistantSession recognition.
-	if !m.isAssistant(roomSess) {
-		t.Errorf("m.isAssistant(roomSess) = false for meeting room cwd %s, want true", roomCwd)
+	if !fleetIsAssistant(m, roomSess) {
+		t.Errorf("fleetIsAssistant(m, roomSess) = false for meeting room cwd %s, want true", roomCwd)
 	}
-	if m.isAssistant(normalAgent) {
-		t.Errorf("m.isAssistant(normalAgent) = true for %s, want false", normalCwd)
+	if fleetIsAssistant(m, normalAgent) {
+		t.Errorf("fleetIsAssistant(m, normalAgent) = true for %s, want false", normalCwd)
 	}
 
 	// Path 2: Auto-naming must never run on meeting room sessions.
@@ -992,7 +992,7 @@ func TestMeetingRoomRowSaysItsOrigin(t *testing.T) {
 	machine, _ := ft.s.fleetMachine("mac")
 	sid := meetingSessionID(meetingRec, partRoom)
 	room := proto.Session{SessionID: sid, Agent: "claude", Status: proto.StatusIdle, Title: "The meeting is starting.",
-		Cwd: path.Join(path.Dir(machine.assistantCwd()), "guest-meeting", meetingRec)}
+		Cwd: path.Join(path.Dir(machine.AssistantCwd()), "guest-meeting", meetingRec)}
 	agent := proto.Session{SessionID: "agent", Agent: "claude", Cwd: "/home/u/src", PaneID: "p1", Status: proto.StatusIdle, Title: "Fix the build"}
 	ft.d.setSessions("mac", []proto.Session{room, agent})
 	ctx := context.Background()

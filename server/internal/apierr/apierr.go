@@ -233,7 +233,7 @@ func Body(status int, code string, err error) map[string]any {
 		body["retryable"], body["delivered"] = true, "none"
 	case proto.CodeCodexNotLoggedIn, proto.CodeCodexInvalidConfigModel, "codex_default_model_unavailable": // refused before anything was typed; fixing Codex auth, config.toml, or launcher catalog/model clears it
 		body["retryable"], body["delivered"] = false, "none"
-	case proto.CodeClaudeNotLoggedIn: // the pre-start `claude auth status` gate refused before a tab or first message (#22966)
+	case proto.CodeClaudeNotLoggedIn, proto.CodeClaudeMissing: // the pre-start `claude auth status` gate or missing CLI refused before anything ran (#22966)
 		body["retryable"], body["delivered"] = false, "none"
 	case proto.CodeAgyNotLoggedIn: // Antigravity refused start or session/resume before execution because sign-in is required (#33481)
 		body["retryable"], body["delivered"] = false, "none"
@@ -294,6 +294,9 @@ func NodeCode(err error) string {
 		errors.As(err, &ne):
 		return "node_unreachable"
 	case errors.As(err, &re):
+		if re.Code == "deadline" || re.Code == "timeout" || re.Code == "node_rpc_timeout" {
+			return "timeout"
+		}
 		// RPC loses the Go error type; recognize canonical transport messages from older hops.
 		switch re.Message {
 		case context.DeadlineExceeded.Error():
@@ -510,6 +513,20 @@ func NodeSendError(w http.ResponseWriter, err error) (int, map[string]any) {
 	}
 }
 
+// WriteStartUnavailable handles a reconnect or a timeout proven to precede dispatch.
+// An unanswered in-flight start must keep its own delivery outcome.
+func WriteStartUnavailable(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, ErrReconnecting) && !(errors.Is(err, rpc.ErrNotSent) && NodeCode(err) == "timeout") {
+		return false
+	}
+	if HasInDoubtEvidence(err) {
+		return false
+	}
+	status, body := NodeSendError(w, err)
+	WriteBody(w, status, body)
+	return true
+}
+
 // CallStatus writes err, a node call's error, as Call does but with status: for a route whose clients already read
 // Call's status as something else (a to-do's accept, where every app takes a 409 for "already handled", #7343).
 func CallStatus(w http.ResponseWriter, status int, err error) {
@@ -646,6 +663,9 @@ func callUserMessage(l i18n.Lang, status int, code string, err error, body map[s
 		if key := modesMachineUserKeys[code]; key != "" {
 			return i18n.T(l, key, i18n.Args{"machine": machine})
 		}
+	}
+	if key := readonlyModesKey(code, body); key != "" { // the phone apps drop any other text of a 409
+		return i18n.T(l, key)
 	}
 	if status < 500 {
 		return ""
@@ -1060,10 +1080,22 @@ var codexWrapperKeys = map[string]string{
 	"wrapper_hook":        "node-codex-start.wrapper_hook",
 }
 
+// readonlyModesKey words the refusal of a permission change of a session dispatched read-only (#46122); "" for any other.
+// A partial change says first what did change.
+func readonlyModesKey(code string, data map[string]any) string {
+	if code != proto.CodeModesUnsupported || data["dispatch_readonly"] != true || data["partial"] == true {
+		return ""
+	}
+	return "rpc-errors.session_modes_readonly"
+}
+
 // reasonKey is the key reasonKeys words a refusal by, its code and data reason; "" for any other. A stopped Agent's
 // terminal that holds something else names it (occupant: agent, command or shell, node/close_occupant.go, #22965).
 func reasonKey(code string, data map[string]any) string {
 	reason, _ := data["reason"].(string)
+	if key := readonlyModesKey(code, data); key != "" {
+		return key
+	}
 	if code == "agent_busy" && reason == "terminal_changed" {
 		switch occupant, _ := data["occupant"].(string); occupant {
 		case "agent":

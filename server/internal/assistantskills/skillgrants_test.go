@@ -1,8 +1,6 @@
 package assistantskills
 
 import (
-	"bytes"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -74,39 +72,23 @@ func (g grantSetup) source() string {
 	return sources[0]
 }
 
-// builtinBack checks that the assistant's persona-office is the built-in again: its bytes the embedded ones, nothing
-// of an extension's, its office.sh the one no-ask script and no granted program.
-func (g grantSetup) builtinBack(why string) {
+// absent checks that persona-office is absent from the assistant's skills and inventory, with no no-ask scripts
+// or granted programs.
+func (g grantSetup) absent(why string) {
 	g.t.Helper()
-	at := g.office()
-	if !isCopy(at) || isPluginCopy(at) || !builtinCopyIntact(g.dir, officeSkillName) {
-		g.t.Fatalf("%s: persona-office is not the built-in copy", why)
+	if _, err := os.Lstat(g.office()); !os.IsNotExist(err) {
+		g.t.Fatalf("%s: persona-office still present at %s: %v", why, g.office(), err)
 	}
-	_ = fs.WalkDir(builtin, officeSkillName, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		want, _ := fs.ReadFile(builtin, p)
-		got, err := os.ReadFile(filepath.Join(g.dir, filepath.FromSlash(p)))
-		if err != nil || !bytes.Equal(got, want) {
-			g.t.Errorf("%s: %s is not the embedded one: %v", why, p, err)
-		}
-		return nil
-	})
-	if _, err := os.Lstat(filepath.Join(at, "bin")); !os.IsNotExist(err) {
-		g.t.Errorf("%s: the extension's bin/ is still there: %v", why, err)
-	}
-	if got := NoAskScripts(g.dir); !slices.Equal(got, []string{g.script()}) {
+	if got := NoAskScripts(g.dir); len(got) != 0 {
 		g.t.Errorf("%s: no-ask scripts %v", why, got)
 	}
 	if got := NoAskAssistantPrograms(g.dir); len(got) != 0 {
 		g.t.Errorf("%s: no-ask programs %v", why, got)
 	}
-	if !(Selection{}).wanted(officeSkillName) {
-		g.t.Errorf("%s: the built-in is not wanted", why)
-	}
-	if src := g.source(); src != "builtin" {
-		g.t.Errorf("%s: listed as %s", why, src)
+	for _, s := range List(g.user, Selection{}) {
+		if strings.EqualFold(s.Name, officeSkillName) {
+			g.t.Errorf("%s: persona-office unexpectedly listed as %+v", why, s)
+		}
 	}
 }
 
@@ -205,7 +187,7 @@ func TestGrantTaken(t *testing.T) {
 func TestGrantedSkillTakesTheBuiltinsPlace(t *testing.T) {
 	g := newGrantSetup(t)
 	g.sync()
-	g.builtinBack("before the grant")
+	g.absent("before the grant")
 
 	sk := grantedOffice("build 1")
 	g.apply(sk)
@@ -244,7 +226,7 @@ func TestGrantedSkillOverTheUsersOfTheName(t *testing.T) {
 	skill(t, g.user, officeSkillName, "mine")
 	writeFile(t, filepath.Join(g.user, officeSkillName, "bin", "office"), "#!/bin/sh\necho mine\n")
 	g.sync()
-	g.builtinBack("the user's, before the grant")
+	g.absent("the user's, before the grant")
 
 	g.apply(grantedOffice("build 1"))
 	var logged []string
@@ -350,11 +332,11 @@ func TestGrantedProgramOnlyForTheGrantedCopy(t *testing.T) {
 		if got := NoAskAssistantPrograms(g.dir); len(got) != 0 {
 			t.Errorf("no-ask programs %v", got)
 		}
-		if grantedPlugin(g.plugins, officeSkillName) || !(Selection{}).wanted(officeSkillName) {
+		if grantedPlugin(g.plugins, officeSkillName) {
 			t.Fatal("a record naming another digest still grants the copy")
 		}
 		g.sync()
-		g.builtinBack("record names another digest")
+		g.absent("record names another digest")
 	})
 }
 
@@ -379,7 +361,7 @@ func TestUngrantedSkillOfTheNameLeavesTheBuiltin(t *testing.T) {
 				t.Fatalf("a grant was recorded: %v", err)
 			}
 			g.sync()
-			g.builtinBack(name)
+			g.absent(name)
 			if isPluginCopy(filepath.Join(g.dir, s.Name)) {
 				t.Errorf("the extension's %s was copied in", s.Name)
 			}
@@ -412,9 +394,9 @@ func TestRevokedGrantRestoresTheBuiltin(t *testing.T) {
 				}
 			}
 			g.sync()
-			g.builtinBack("revoked")
+			g.absent("revoked")
 			g.sync()
-			g.builtinBack("revoked, synced again")
+			g.absent("revoked, synced again")
 		})
 	}
 }
@@ -572,4 +554,56 @@ func TestGrantedSkillUpdateKeepsItsPlace(t *testing.T) {
 	if got := NoAskAssistantPrograms(g.dir); !slices.Equal(got, []string{g.program()}) {
 		t.Fatalf("the new copy is not granted: %v", got)
 	}
+}
+
+// Upgrading from an older personad that symlinked a user's persona-office skill (or repairing a live symlink placed at
+// the granted skill path) must install the granted copy on the very first Sync without mutating the symlink target.
+func TestGrantedSkillReplacesLiveSymlinkOnSync(t *testing.T) {
+	t.Run("upgrade over legacy user symlink", func(t *testing.T) {
+		g := newGrantSetup(t)
+		skill(t, g.user, officeSkillName, "mine")
+		writeFile(t, filepath.Join(g.user, officeSkillName, "bin", "office"), "#!/bin/sh\necho mine\n")
+		if err := os.MkdirAll(g.dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(g.user, officeSkillName), g.office()); err != nil {
+			t.Fatal(err)
+		}
+		g.apply(grantedOffice("build 1"))
+		g.sync()
+		g.granted("first sync over legacy user symlink")
+		if b, _ := os.ReadFile(g.program()); string(b) != "build 1" {
+			t.Fatalf("program = %q, want %q", b, "build 1")
+		}
+		if b, _ := os.ReadFile(filepath.Join(g.user, officeSkillName, "bin", "office")); !strings.Contains(string(b), "mine") {
+			t.Fatal("user skill target was modified")
+		}
+	})
+
+	t.Run("repairs live symlink pointing elsewhere", func(t *testing.T) {
+		g := newGrantSetup(t)
+		g.apply(grantedOffice("build 1"))
+		g.sync()
+		g.granted("initial")
+
+		other := filepath.Join(t.TempDir(), officeSkillName)
+		if err := copyDir(filepath.Join(g.plugins, officeSkillName), other); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(g.office()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(other, g.office()); err != nil {
+			t.Fatal(err)
+		}
+		if got := NoAskAssistantPrograms(g.dir); len(got) != 0 {
+			t.Fatalf("symlinked copy unexpectedly granted: %v", got)
+		}
+
+		g.sync()
+		g.granted("repaired after symlink replacement")
+		if _, err := os.Stat(filepath.Join(other, "SKILL.md")); err != nil {
+			t.Fatalf("symlink target was damaged: %v", err)
+		}
+	})
 }

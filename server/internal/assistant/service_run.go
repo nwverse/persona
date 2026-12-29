@@ -52,6 +52,7 @@ func (s *Service) Run(ctx context.Context) {
 	s.recoverManagerApprovalJournals()
 	s.recoverIdleArchiveAudit(recoverCtx)
 	s.recoverHeldTodoWork(recoverCtx)
+	s.convswitch().Warm(recoverCtx)
 	cancel()
 	unsubSendFacts := s.approvalDurable().SubscribeSendFacts(s.handleSettledSendFact)
 	defer unsubSendFacts()
@@ -130,8 +131,8 @@ func stopTasks(s *Service) {
 // shutdown is the end of Run and of Close alike: the To-dos view's timers (todo_view_push.go), the idle archive
 // audit's retry, and the drain of the work under way.
 func shutdown(s *Service, budget time.Duration) {
-	s.todoViewsStop()
-	s.directionsStop()
+	s.viewBook.Stop()
+	s.directions().Stop()
 	s.directionTreeStop()
 	s.stopIdleArchiveAuditRetry()
 	ctx, cancel := context.WithTimeout(context.Background(), budget)

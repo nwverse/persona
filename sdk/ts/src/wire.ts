@@ -70,20 +70,7 @@ export interface Manifest {
    */
   tools?: ToolSpec[];
   auth?: AuthSpec;
-  /**
-   * Configured host CLI integrations the program may use through a bounded, read-only typed RPC. IDs never name an
-   * executable; writes and arbitrary command lines are not part of this contract.
-   */
-  host_integrations?: HostIntegrationSpec[];
   upgrade?: UpgradeSpec;
-}
-
-/**
- * A configured CLI integration, selected by a closed ID rather than by an extension-provided executable.
- */
-export interface HostIntegrationSpec {
-  id: string;
-  version: string;
 }
 
 /**
@@ -1392,6 +1379,12 @@ export interface ConnectorItem {
   agent_tools?: string[];
   unlisted?: string[];
   confirm_always?: string[];
+  /**
+   * Action argument names holding an absolute path on the hub machine (for example "image" or "file"). When the
+   * connector runs in the extension sandbox, the hub validates that host file and relays only it into the extension
+   * data directory, which the sandbox mounts at the same path. At most 4 flat argument names.
+   */
+  local_file_args?: string[];
   /**
    * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
    * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
@@ -6799,6 +6792,12 @@ export interface ConnectorManifest {
   unlisted?: string[];
   confirm_always?: string[];
   /**
+   * Action argument names holding an absolute path on the hub machine (for example "image" or "file"). When the
+   * connector runs in the extension sandbox, the hub validates that host file and relays only it into the extension
+   * data directory, which the sandbox mounts at the same path. At most 4 flat argument names.
+   */
+  local_file_args?: string[];
+  /**
    * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
    * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
    * same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
@@ -7119,6 +7118,8 @@ export interface ConnectorAction {
    * Empty or any other value: the text as written.
    */
   format?: string;
+  /** Optional canonical outbound message preview for the approval card. */
+  preview?: ApprovalMessagePreview;
 }
 
 /**
@@ -7128,11 +7129,74 @@ export interface ConnectorAction {
 export interface ConnectorDescribeResult {
   action: ConnectorAction;
   summary: string;
+  /** Optional canonical outbound message preview for the approval card. */
+  preview?: ApprovalMessagePreview;
   /**
    * Optional short-lived single-use credential returned only when approval_protocol was negotiated and the
    * extension's own guard checks passed. Ignored unless the hub also authorizes guarded auto-confirm for this call.
    */
   auto_confirm?: ConnectorAutoConfirm;
+}
+
+/**
+ * Canonical preview of the message an outward write sends; all fields are optional and an older hub ignores them.
+ */
+export interface ApprovalMessagePreview {
+  channel?: string;
+  operation?: string;
+  /** Resolved chat, group or DM name when available. */
+  target_name?: string;
+  target_id?: ApprovalMessageTargetID;
+  target_kind?: ApprovalMessageTargetKind;
+  subject?: string;
+  reply_to?: string;
+  reply_preview?: string;
+  mentions?: string[];
+  /** Attachment names when present. */
+  attachments?: string[];
+  sender_key?: string;
+  sender_label?: string;
+  sender_identity?: string;
+  body_format?: string;
+  /** Message body preserving newlines. */
+  body?: string;
+  body_sha256?: string;
+  editable?: boolean;
+  /** True only if body exceeded the transport cap. */
+  truncated?: boolean;
+  truncation_reason?: string;
+  original_runes?: number;
+}
+
+/**
+ * The chat an outward approval message goes to: a conversation_id or a receive_id.
+ */
+export type ApprovalMessageTargetID = string & { readonly __brand: "ApprovalMessageTargetID" };
+/** A ApprovalMessageTargetID from its raw string. */
+export function approvalMessageTargetID(raw: string): ApprovalMessageTargetID {
+  return raw as ApprovalMessageTargetID;
+}
+
+/**
+ * What kind of chat an outward approval message goes to. Empty or unrecognized values decode as unknown and never
+ * reject the whole preview.
+ */
+export type ApprovalMessageTargetKind = "group" | "dm" | "topic";
+export const APPROVAL_MESSAGE_TARGET_KINDS: readonly ApprovalMessageTargetKind[] = ["group", "dm", "topic"];
+
+/** A ApprovalMessageTargetKind this app does not know, kept as it came. */
+export interface UnknownApprovalMessageTargetKind {
+  unknown: string;
+}
+
+/** A raw ApprovalMessageTargetKind: one this app knows, or UnknownApprovalMessageTargetKind with the raw value. */
+export function parseApprovalMessageTargetKind(raw: string): ApprovalMessageTargetKind | UnknownApprovalMessageTargetKind {
+  const known = APPROVAL_MESSAGE_TARGET_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownApprovalMessageTargetKind = { unknown: raw };
+  return unknown;
 }
 
 /**
@@ -8194,6 +8258,13 @@ export interface ConnectorArchiveMessage {
   sender_type?: ConnectorArchiveSenderType;
   mine?: boolean;
   /**
+   * Verified author class reported by the archive source (for example GitHub): "human", "bot", "app", or
+   * "agent_on_behalf". "human" identifies a human account, not necessarily the owner (in shared threads, issues, or
+   * PRs it may be another person). Omit when not known for certain; never default to "human". "agent_on_behalf" is
+   * reserved for the platform's own sent-as-user ledger.
+   */
+  author_type?: ConnectorArchiveAuthorType;
+  /**
    * The owner is mentioned by name in it (an @-mention of the owner, or the owner's display names): the program
    * decides, on archive.changes batches and history pages alike. An @all alone is mentioned_all.
    */
@@ -8271,6 +8342,14 @@ export function parseConnectorArchiveSenderType(raw: string): ConnectorArchiveSe
   const unknown: UnknownConnectorArchiveSenderType = { unknown: raw };
   return unknown;
 }
+
+/**
+ * Verified author class of an archived comment, review, or message: "human", "bot", "app", or "agent_on_behalf".
+ * "human" identifies a human account, not necessarily the owner (in shared threads, issues, or PRs it may be another
+ * person). Omitted when unknown.
+ */
+export type ConnectorArchiveAuthorType = "human" | "bot" | "app" | "agent_on_behalf" | (string & {});
+export const CONNECTOR_ARCHIVE_AUTHOR_TYPES = ["human", "bot", "app", "agent_on_behalf"] as const;
 
 /**
  * history.chats: the conversations the connector can import the history of. Read-only.
@@ -9621,6 +9700,8 @@ export interface KBDetail {
   project_mode?: string;
   freshness?: KBProjectFreshness;
   sources?: KBProjectSource[];
+  /** How project summaries update; omitted when they update automatically. */
+  summary_policy?: string;
 }
 
 /**
@@ -10181,7 +10262,24 @@ export interface KBDayMessage {
   tone_card?: string;
   /** That tone card's version, when its ledger row knows it. */
   tone_card_version?: number;
+  /**
+   * Verified author class of the archived record (for example GitHub comments and reviews): "human", "bot", "app", or
+   * "agent_on_behalf". "human" identifies a human account, not necessarily the owner (in shared threads, issues, or
+   * PRs it may be another person). "agent_on_behalf" is set only when the platform's own sent-as-user ledger recorded
+   * the action. When sent_origin is not "available", owner-account records cannot exclude "agent_on_behalf" and omit
+   * author_type rather than claiming "human" (callers needing verified owner-account author_type must read with
+   * sent.read). Omitted when not known for certain; never default to "human".
+   */
+  author_type?: KBAuthorType;
 }
+
+/**
+ * Verified author class of an archived record: "human", "bot", "app", or "agent_on_behalf". "human" identifies a
+ * human account, not necessarily the owner (in shared threads, issues, or PRs it may be another person). Omitted when
+ * unknown.
+ */
+export type KBAuthorType = "human" | "bot" | "app" | "agent_on_behalf" | (string & {});
+export const KBAUTHOR_TYPES = ["human", "bot", "app", "agent_on_behalf"] as const;
 
 /**
  * kb.search: lines that match, messages too unless messages is false.
@@ -11671,6 +11769,21 @@ export interface AssistantMessage {
   pasted?: AssistantPastedKind[];
   /** With pasted: the message without the pasted parts; absent when nothing else is left. */
   own_text?: string;
+  /**
+   * Where the message actually came from as recorded by the hub when accepted: human_direct (owner-direct input
+   * verified by durable hub receipts, including hub-authenticated channel owner sends), channel_human (a human sender
+   * on an external chat channel, which in a group chat may be someone other than the owner and must not be equated
+   * with human_direct), channel_bot, assistant_event, alert, a2a_relay, system_snapshot, or cron. Omitted when not
+   * known for certain; readers must treat an omitted value as unverified rather than defaulting to human_direct. When
+   * a human message carries an injected context block, origin describes the message itself while the injected block
+   * remains separated from text.
+   */
+  origin?: AssistantMessageOrigin;
+  /**
+   * Who produced the message: human, bot, agent, or system. Omitted when not known for certain; readers must never
+   * default an omitted value to human.
+   */
+  sender_kind?: AssistantMessageSenderKind;
 }
 
 export type AssistantRole = "user" | "assistant" | (string & {});
@@ -11678,6 +11791,12 @@ export const ASSISTANT_ROLES = ["user", "assistant"] as const;
 
 export type AssistantMessageVia = "voice" | (string & {});
 export const ASSISTANT_MESSAGE_VIAS = ["voice"] as const;
+
+export type AssistantMessageOrigin = "human_direct" | "channel_human" | "channel_bot" | "assistant_event" | "alert" | "a2a_relay" | "system_snapshot" | "cron" | (string & {});
+export const ASSISTANT_MESSAGE_ORIGINS = ["human_direct", "channel_human", "channel_bot", "assistant_event", "alert", "a2a_relay", "system_snapshot", "cron"] as const;
+
+export type AssistantMessageSenderKind = "human" | "bot" | "agent" | "system" | (string & {});
+export const ASSISTANT_MESSAGE_SENDER_KINDS = ["human", "bot", "agent", "system"] as const;
 
 export type AssistantPastedKind = "code" | "quote" | "log" | "forward" | (string & {});
 export const ASSISTANT_PASTED_KINDS = ["code", "quote", "log", "forward"] as const;
@@ -12568,6 +12687,32 @@ export interface MachinesExecResult {
   duration_ms: number;
   timed_out?: boolean;
   cancelled?: boolean;
+}
+
+/**
+ * error.code the hub or computer node answers for nodes.call besides the base ErrorCode (permission_denied,
+ * unsupported): offline (the target computer is not connected) and not_running (the extension's program is not
+ * running on that computer).
+ */
+export type NodesErrorCode = "offline" | "not_running" | (string & {});
+export const NODES_ERROR_CODES = ["offline", "not_running"] as const;
+
+/**
+ * Opaque JSON parameters forwarded verbatim by the hub to the extension's program on the target computer. Opaque
+ * JSON: Node program call parameters are defined by each extension's own node protocol and forwarded verbatim by the
+ * hub.
+ */
+export type NodesCallPayload = unknown;
+
+/**
+ * nodes.call (requires a node section in the manifest, no extra permissions.hub scope): call one extension-protocol
+ * method on this extension's program running on an enabled computer.
+ */
+export interface NodesCallParams {
+  machine: HubMachineID;
+  /** The extension-protocol method answered by the computer's program. */
+  method: string;
+  params?: NodesCallPayload;
 }
 
 /**
@@ -14122,7 +14267,8 @@ export interface MemoryWhere {
  * explicitly names when mode is limited: main (the owner's main conversation), leader (a direction or supervisor
  * conversation), worker (an agent dispatched on a task), background (background processing). With the opt-in
  * applicability assembly switch on, the hub maps the receiving conversation and dispatch path to these roles and
- * applies a limited list; unknown roles fail open. Off or absent, the block never filters.
+ * applies a limited list; when the list names roles, an empty or unknown receiving role fails closed, while an empty
+ * list still fails open. Off or absent, the block never filters.
  */
 export interface MemoryWho {
   mode: MemoryApplicabilityMode;
@@ -17175,6 +17321,7 @@ export const CALLS: Record<string, Call> = {
   "machines.status": { from: "program", params: "MachinesStatusParams", result: "MachinesStatusResult" },
   "machines.usage_snapshot": { from: "program", params: "MachineUsageParams", result: "MachineUsageSnapshot" },
   "machines.exec": { from: "program", params: "MachinesExecParams", result: "MachinesExecResult" },
+  "nodes.call": { from: "program", params: "NodesCallParams" },
   "browser.machines": { from: "program", params: "BrowserMachinesParams", result: "BrowserMachinesResult" },
   "browser.run": { from: "program", params: "BrowserRunParams", result: "BrowserRunResult" },
   "device.relay.devices": { from: "program", params: "DeviceRelayDevicesParams", result: "DeviceRelayDevicesResult" },

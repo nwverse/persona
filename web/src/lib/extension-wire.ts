@@ -70,20 +70,7 @@ export interface Manifest {
    */
   tools?: ToolSpec[];
   auth?: AuthSpec;
-  /**
-   * Configured host CLI integrations the program may use through a bounded, read-only typed RPC. IDs never name an
-   * executable; writes and arbitrary command lines are not part of this contract.
-   */
-  host_integrations?: HostIntegrationSpec[];
   upgrade?: UpgradeSpec;
-}
-
-/**
- * A configured CLI integration, selected by a closed ID rather than by an extension-provided executable.
- */
-export interface HostIntegrationSpec {
-  id: string;
-  version: string;
 }
 
 /**
@@ -1385,6 +1372,12 @@ export interface ConnectorItem {
   agent_tools?: string[];
   unlisted?: string[];
   confirm_always?: string[];
+  /**
+   * Action argument names holding an absolute path on the hub machine (for example "image" or "file"). When the
+   * connector runs in the extension sandbox, the hub validates that host file and relays only it into the extension
+   * data directory, which the sandbox mounts at the same path. At most 4 flat argument names.
+   */
+  local_file_args?: string[];
   /**
    * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
    * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the

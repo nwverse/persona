@@ -135,7 +135,7 @@ func (s *Service) toolVisibilityRole(ctx context.Context, machine, session strin
 			}
 			return assistantwire.ToolRoleOrdinary, true
 		}
-		direction, _, loaded := s.directionSnapshot(ctx, session)
+		direction, _, loaded := s.directions().Snapshot(ctx, session)
 		if !loaded {
 			return "", false
 		}
@@ -157,7 +157,8 @@ func (s *Service) toolVisibilityRefusal(ctx context.Context, machine, session, n
 	if toolfold.SOTAAuthority(name) != name && (!scene.SupportsSOTASurface() || !s.sotaToolSurfaceOn(ctx)) {
 		return scene, i18n.Err("assistant-tool_visibility.refused")
 	}
-	if key := foldadapt.S2RefusalKey(s.ToolFoldingOn(ctx), scene, s.ToolFoldingSensitiveMode(ctx), name, s.ext, decision.Allowlist); key != "" {
+	prefs := s.ToolSettings(ctx)
+	if key := foldadapt.S2RefusalKey(prefs.Folds(), scene, prefs.SensitiveMode(), name, s.ext, decision.Allowlist); key != "" {
 		return scene, i18n.Err(key)
 	}
 	return scene, nil

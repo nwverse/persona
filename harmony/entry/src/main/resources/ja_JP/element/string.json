@@ -9105,6 +9105,10 @@
       "value": "先に Persona のヘルスケアで水分トラッキングを有効にしてください。"
     },
     {
+      "name": "personal_todos_module_off",
+      "value": "このサーバーでは個人の To-Do がオフになっています。"
+    },
+    {
       "name": "xiaoyi_recording_module_off",
       "value": "このhubでは会議の録音がオフです。"
     },
@@ -12474,7 +12478,7 @@
     },
     {
       "name": "browser_qr_scan",
-      "value": "ブラウザのログインコードをスキャン"
+      "value": "Webログインをスキャン"
     },
     {
       "name": "browser_qr_scan_web",
@@ -14995,6 +14999,10 @@
     {
       "name": "chat_standard_width",
       "value": "標準幅"
+    },
+    {
+      "name": "mail_detail_unavailable",
+      "value": "メールの詳細を読み込めませんでした。"
     }
   ]
 }

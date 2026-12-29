@@ -352,7 +352,7 @@ func (n *Node) firstDraftFor(id, prompt string) *firstDraft {
 }
 
 func (d *firstDraft) matches(box, prompt string) bool {
-	if !pendingPrompt(box, prompt) {
+	if !claude.PendingPrompt(box, prompt) {
 		return false
 	}
 	if pastePlaceholder.MatchString(box) {
@@ -463,7 +463,7 @@ func (n *Node) lostFirstPrompt(id, status string) string {
 	}
 	if status == proto.StatusWorking || n.promptedSince(id, p.at) {
 		n.lostFirst.clear(id)
-		n.dropHandoff(id, nil) // a switch's handoff waiting for this message (engine_switch.go) missed it
+		n.state.consumeHandoff(id, nil) // a switch's handoff waiting for this message (engine_switch.go) missed it
 		return ""
 	}
 	return p.why

@@ -79,10 +79,6 @@
           "type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/ToolSpec"}
         },
         "auth": {"$ref": "#/$defs/AuthSpec"},
-        "host_integrations": {
-          "description": "Configured host CLI integrations the program may use through a bounded, read-only typed RPC. IDs never name an executable; writes and arbitrary command lines are not part of this contract.",
-          "type": "array", "maxItems": 1, "items": {"$ref": "#/$defs/HostIntegrationSpec"}
-        },
         "upgrade": {"$ref": "#/$defs/UpgradeSpec"}
       },
       "required": ["manifest_version", "id", "name", "version"],
@@ -104,15 +100,6 @@
         {"not": {"anyOf": [{"required": ["runtime"]}, {"required": ["node"]}]}},
         {"required": ["engines"], "properties": {"engines": {"anyOf": [{"required": ["extension_protocol"]}, {"required": ["plugin_protocol"]}]}}}
       ]
-    },
-    "HostIntegrationSpec": {
-      "description": "A configured CLI integration, selected by a closed ID rather than by an extension-provided executable.",
-      "type": "object", "additionalProperties": false,
-      "properties": {
-        "id": {"type": "string", "enum": ["lark-cli"]},
-        "version": {"$ref": "#/$defs/VersionRange"}
-      },
-      "required": ["id", "version"]
     },
     "ToolSpec": {
       "description": "One command-line program. Exactly one of archive and npm.",
@@ -1262,6 +1249,7 @@
         "agent_tools": {"type": "array", "items": {"type": "string"}},
         "unlisted": {"type": "array", "items": {"type": "string"}},
         "confirm_always": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "local_file_args": {"type": "array", "maxItems": 4, "uniqueItems": true, "description": "Action argument names holding an absolute path on the hub machine (for example \"image\" or \"file\"). When the connector runs in the extension sandbox, the hub validates that host file and relays only it into the extension data directory, which the sandbox mounts at the same path. At most 4 flat argument names.", "items": {"type": "string", "minLength": 1, "maxLength": 48, "pattern": "^[a-z][a-z0-9_]{0,47}$"}},
         "write_policies": {"type": "array", "maxItems": 64, "description": "Promises about some write actions (docs/extensions/connectors.md \"Write policies\"): each exact action at most once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the same resource in one conversation for a short while; resource_arg: the top-level string argument naming that resource; ledger \"rulebook\": its only effect is the managed rulebook named by resource_arg, written through assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a conversation among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still win, and an action whose name sends, pays, deletes or touches credentials is refused.", "items": {"$ref": "#/$defs/ConnectorWritePolicy"}},
         "visible_writes": {"type": "array", "maxItems": 64, "description": "Visible-write audience, format and field metadata for exact write actions of this connector (each exact action at most once).", "items": {"$ref": "#/$defs/ConnectorVisibleWrite"}},
         "handle_prefixes": {
@@ -1751,7 +1739,7 @@
       "additionalProperties": false,
       "properties": {
         "id": {"$ref": "#/$defs/ID"},
-        "subscribe": {"type": "array", "minItems": 1, "items": {"type": "string", "enum": ["assistant.entries.changed", "kb.changed", "kb.forgotten", "inbox.changed", "agent.needs_you", "agent.finished", "agent.changed", "todo.changed", "todo.decision", "leader.changed", "leader.report", "placement.pending", "lark.messages"]}}
+        "subscribe": {"type": "array", "minItems": 1, "items": {"type": "string", "enum": ["assistant.entries.changed", "kb.changed", "kb.forgotten", "inbox.changed", "agent.needs_you", "agent.finished", "agent.changed", "todo.changed", "todo.decision", "leader.changed", "leader.report", "phone.tools.ready", "placement.pending", "lark.messages"]}}
       },
       "required": ["id", "subscribe"]
     },

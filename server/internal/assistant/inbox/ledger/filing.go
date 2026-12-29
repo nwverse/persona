@@ -72,7 +72,7 @@ func (b *Book) BeginFiling(it *record.InboxItem, now time.Time, why string) *Fil
 	if pending := b.filing[it.ID]; pending != nil && b.holdsFiling(pending) {
 		w.previousWrite = pending
 	} else {
-		b.ObserveCardFiling(it)
+		b.observeCardFiling(it)
 	}
 	return w
 }
@@ -92,6 +92,12 @@ func (b *Book) SettleFiling(w *Filing) {
 func (b *Book) holdsFiling(w *Filing) bool {
 	it := w.it
 	return b.items[it.ID] == it && b.filing[it.ID] == w && it.DoneAt == w.applied.DoneAt && it.DoneBy == w.applied.DoneBy
+}
+
+// filingHoldsIDLocked reports whether a pending filing's optimistic mark still owns the item. The caller holds mu.
+func (b *Book) filingHoldsIDLocked(id string) bool {
+	w := b.filing[id]
+	return w != nil && b.holdsFiling(w)
 }
 
 // filingSnapshot removes optimistic changes belonging to other pending requests. An unrelated save (such as a
@@ -282,7 +288,7 @@ func (b *Book) SaveFilings(ctx context.Context, ws []*Filing) map[string]bool {
 	})
 	for _, it := range tell {
 		go func() {
-			b.LockAfterClosure(it)
+			b.lockAfterClosure(it)
 			b.mu.Unlock()
 			b.after.Deliver(context.WithoutCancel(ctx), it)
 		}()
@@ -335,8 +341,8 @@ func (b *Book) CloseHandling(it *record.InboxItem, why string, now time.Time) bo
 	return true
 }
 
-// LockAfterClosure takes b.mu once no write that ends the item's conversation is under way.
-func (b *Book) LockAfterClosure(it *record.InboxItem) {
+// lockAfterClosure takes b.mu once no write that ends the item's conversation is under way.
+func (b *Book) lockAfterClosure(it *record.InboxItem) {
 	b.mu.Lock()
 	// A failed filing or merge still owns the conversation. Wait without the book lock.
 	for b.items[it.ID] == it {
@@ -375,4 +381,19 @@ func (b *Book) StageDone(id string, done, dismiss bool, now time.Time) (*Filing,
 	}
 	b.SettleFiling(w)
 	return w, nil
+}
+
+// reopenPendingLocked says whether a filed item may come back open once the requests under way settle: one of them
+// reopens it, or its stored row is still open. The caller holds mu.
+func (b *Book) reopenPendingLocked(it *record.InboxItem) bool {
+	if !b.filingHoldsIDLocked(it.ID) {
+		return false
+	}
+	for w := b.filing[it.ID]; w != nil && (!w.settled || w.failed); w = w.previousWrite {
+		if !w.settled && w.applied.DoneAt == nil {
+			return true
+		}
+	}
+	committed, _ := b.filingSnapshot(it, nil)
+	return committed.Open()
 }

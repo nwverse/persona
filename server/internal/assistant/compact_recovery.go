@@ -64,7 +64,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 			lead = id
 		}
 	}
-	if d := s.directionOf(lead); d != nil && d.EndedAt == nil {
+	if d := s.directions().Of(lead); d != nil && d.EndedAt == nil {
 		for _, line := range strings.Split(d.Notes, "\n") {
 			out.Rules = append(out.Rules, prompts.RecoveryEntry{Source: "direction/" + lead + "/notes", Text: line})
 		}
@@ -271,13 +271,10 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		refs[a2aRef{h.machine, h.sid}] = []string{h.sid}
 	}
 	cfg := s.settings(ctx)
-	s.accept.mu.Lock()
-	if !s.loadAcceptLocked(ctx) {
-		s.accept.mu.Unlock()
+	if !s.accept.Ready(ctx) {
 		p.Missing("acceptance")
 		return
 	}
-	s.accept.mu.Unlock()
 	var queued map[string]*PlanTask
 	if slices.ContainsFunc(h.todos, func(t Todo) bool { return t.DoneAt == nil && t.CancelledAt == nil }) {
 		var err error
@@ -292,10 +289,10 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		if t.CancelledAt != nil {
 			continue
 		}
-		if a, readable, ok := s.askCopyReadable(t.ID); !readable {
+		if a, readable, ok := s.accept.Read(t.ID); !readable {
 			p.Missing("acceptance")
-		} else if ok && a.AcceptedAt.IsZero() && acceptRoundWaits(&a, t, false, cfg.OrchestrationPolicy) {
-			p.Acceptance(t.ID, decideAsk(&a), heldForBriefing(&a))
+		} else if ok && a.AcceptedAt.IsZero() && a.Waits(taskFacts(t), cfg.OrchestrationPolicy, false) {
+			p.Acceptance(t.ID, a.IsDecision(), a.Held())
 		}
 		if t.DoneAt != nil {
 			continue

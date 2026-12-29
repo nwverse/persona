@@ -440,7 +440,9 @@ the existing settings approval, main/direction scope and durable relay, and fina
 `GET/PUT /api/v1/assistant` also reads and saves `default_permission_mode` in this manager’s settings. Reads identify the answering manager with `manager`. New non-guest conversations without an explicit `permission_mode` inherit it, including new main chats, scheduled new conversations and side chats. A stopped Claude Code process resumes with the current default unless the conversation has an explicit mode; a live process keeps its current mode. An explicit session mode, including `default`, always wins over the manager default. Legacy Claude state and transcript modes without that explicit marker are inherited values, not a pin. Non-Claude launchers keep their legacy `AppMode` / in-memory / transcript precedence and do not receive the manager's resume default, even when their declared modes include it. An unset preference selects the built-in `bypassPermissions` default. Web Settings › Persona and Android's native Assistant settings expose the control; on the web, Direction notes links to the same control and Settings search finds it by either the permission or direction name.
 
 The same endpoint exposes `readonly_mode`, also available in Web Settings and `persona_settings` as
-`assistant.readonly_mode`. It applies when a read-only task starts or retries.
+`assistant.readonly_mode`. It applies when a read-only task starts, retries or is continued, and to each read-only stage of
+a pipeline. Work that began with protection keeps it until the assistant dispatches it again, and whoever goes on with a
+task the owner started from its card is always protected ([to-dos](todos.md), "Read-only planned tasks").
 
 - `sandbox` (default) enforces read-only access on supported launchers. Codex uses a read-only sandbox, Claude Code uses
   read-only hooks, and Antigravity uses a sandbox where supported.
@@ -450,10 +452,13 @@ The same endpoint exposes `readonly_mode`, also available in Web Settings and `p
 Both modes refuse launchers that cannot enforce read-only access. To change the setting, the request must name a matching
 manager and have the full role. Agent-initiated changes require owner confirmation. See `docs/assistant/todos.md` for rollback.
 
-Operators can register verified read-only CLI queries in `manager.json` under `assistant.command_gate.readonly_cli_prefixes`.
-The list starts empty. A matching query can pass both the execution hook and the permission check in a read-only dispatch,
-subject to the shell, credential-path and write-flag checks. See [manager configuration](../operations/config.md#managerjson)
-for limits and how to clear the list.
+With no operator configuration, read-only dispatch includes two built-in CLI rules. They allow `yct-developer review`
+and `post --skip-exec --no-state`. Both flags on `post` are required. Operators can add verified queries under
+`assistant.command_gate.readonly_cli_prefixes` or `assistant.command_gate.readonly_cli_rules` in `manager.json`.
+The execution hook and permission check accept a bare name or the exact path the node finds on `PATH`.
+By default, `env` accepts only `LANG`, standard `LC_*` locale variables, `TZ`, `NO_COLOR` and `TERM`.
+A structured rule can allow specific global flags and additional environment selectors. Shell, credential-path
+and write-flag checks still apply. See [manager configuration](../operations/config.md#managerjson) for details.
 
 It also exposes a two-tier `orchestration_policy`: `guided` (Default) and opt-in `autonomous` (full autonomy), available in Web Settings › Automation, Android Settings (Glass, Brief, and Board styles) and the iOS Agent Follow-Up page, and readable/writable via `persona_settings` as `assistant.orchestration_policy`. `guided` keeps the step-by-step workflow instructions and strict ceremony checks; a trusted caller still makes strictly internal, reversible changes there without a card, each recorded first: the settings, model presets, and plan starts listed under `assistant.internal_fleet_autonomy` in `docs/operations/config.md`, a plain `todo_reopen` (`docs/assistant/todos.md`), and an extension's declared scalar settings (`docs/extensions/extensions.md`). `autonomous` keeps every safety, approval, ownership, delivery-gate, and anti-runaway guardrail intact while replacing tactical supervision scripts with concise principles, turning non-safety plan/review ceremony refusals into structured advisories, surfacing open unstarted backlog and direction capacity on task closeout, and attaching a bounded read-only `<persona-work-queue>` block to scheduled rounds. Enabling `autonomous` always requires explicit owner confirmation: either `confirm_autonomous: true` on authenticated full-role `PUT`/`PATCH /api/v1/assistant` with an explicit matching manager (returning HTTP `400` with code `autonomous_confirmation_required` when omitted or false), or an explicit owner-only confirmation card (`DecisionInPerson`, `Tier3HardRedLine`) via `persona_settings` (single `set` or `batch`). No AI or MCP tool — including `persona_settings` (single or batch), an assistant already in `autonomous` mode, or audit rollback — can cardlessly self-escalate `orchestration_policy` to `autonomous`. Stepping down to `guided` via REST succeeds immediately without confirmation. `assistant.autopull_idle_directions` and `assistant.autopull_replenish_idle_directions` stay opt-in switches that take effect only under `autonomous`; their stored values are never rewritten. Details: `docs/assistant/todos.md`.
 
@@ -1035,22 +1040,25 @@ The strip over an empty composer (#2978) reads `Session.suggestion`. Click or Ta
 
 - **Claude Code in a terminal** keeps the suggestion Claude Code draws in its own input box, read off the screen by the node
   (`server/internal/node/suggestion.go`). The manager never calls a model for such a session.
-- **Every other chat** (Persona's own conversations, Codex and the other runtimes, a Claude session with no terminal) gets one from the
-  `suggest.next` model purpose (Model configuration, under information processing; it follows that category's model, like chat titles),
-  while the switch is on.
+- **Every other chat** (Persona's own conversations, Codex and the other runtimes, a Claude session with no terminal) uses a native
+  cache-reusing engine prediction when available, or falls back to the `suggest.next` model purpose (Model configuration, under
+  information processing; it follows that category's model, like chat titles), while the switch is on.
 
-Rules for the hub-made one:
+Rules for next-message suggestions:
 
 - **Switch**: `next_suggestions` in the assistant's settings (`GET/PUT /api/v1/assistant`, Settings › Persona on the web and Settings ›
-  Assistant on iOS/iPadOS and Android), **off by default**. A native client keeps the value nil and hides the row when an older hub omits the field.
-  Default in one sentence: no chat gets a model-made suggestion until you turn it on. Claude Code's own suggestion
-  (`promptSuggestionEnabled`) is untouched by it.
-- **When**: once per turn, when a turn ends well (working to done or idle in the node's list) and an app has the chat open at that moment
-  (the hub watches the session for it: `Devices.Watched`). Every app with the chat open shows the same one. A new turn or a message going
-  in drops it and cancels a call still on its way. Failed turns (a turn error), interrupted turns and subagents get none.
-- **What the model reads**: at most the last 8 visible user and assistant text messages, 12,000 characters in all, oldest first
-  (`prompts/tools/next_message_input.md`). No tool calls or results, no thinking, no images, no messages Persona wrote for the model. The
-  call is a plain completion with no tools, MCP or memory.
+  Assistant on iOS/iPadOS and Android), **on by default** (unset/`nil` evaluates to `true`; explicit `false` turns suggestions off). A
+  native client keeps the value nil and hides the row when an older hub omits the field.
+  Default in one sentence: watched chats get next-message suggestions after completed human turns until you turn the switch off. Claude
+  Code's own terminal suggestion (`promptSuggestionEnabled`) is untouched by it.
+- **When**: once per turn, when a human-initiated turn ends well (working to done or idle in the node's list) and an app has the chat open
+  at that moment (the hub watches the session for it: `Devices.Watched`). Every app with the chat open shows the same one. A new turn or a
+  message going in drops it and cancels a call still on its way. Failed turns (a turn error), interrupted turns, subagents, scheduled runs,
+  and background wake / supervision / relay rounds get none.
+- **What the fallback model reads**: at most the last 8 visible human/assistant text messages (stripping `<persona-context>` snapshots and
+  background rounds), 12,000 characters in all, oldest first, plus concise sanitized latest-turn work signals (changed file names, failed
+  command/tool error lines, and remaining unfinished plan items; `prompts/tools/next_message_input.md`). No raw logs, thinking, images, or
+  background wake notices. The call is a plain completion with no tools, MCP or memory.
 - **Nothing sensible, nothing shown**: `NONE`, an empty answer, more than one line or more than 200 characters shows nothing; there is no
   stand-in and no retry.
 - **Risky suggestions** (all sources): one that names a command, a path, a link, a secret-looking string or one of the risky actions
@@ -1532,14 +1540,23 @@ The node checks Persona-managed Antigravity sessions (`server/internal/node/agy_
 and before delivering a new message. Compaction requires both a large enough context and enough idle time. A turn,
 background work, a queued message, a question, or an attached terminal can keep the session from being idle.
 
-| Session | Switch | Idle time | Context |
-| --- | --- | --- | --- |
-| Task agent | `assistant.agy_idle_auto_compact` | `assistant.agy_idle_auto_compact_minutes`, 10 by default | `assistant.agy_idle_auto_compact_tokens`, 200,000 by default |
-| Assistant conversation (main, leader, scheduled or other chats) | `assistant.agy_idle_auto_compact` and `assistant.idle_auto_compact` | `assistant.idle_auto_compact_minutes`, 30 by default | `assistant.idle_auto_compact_tokens`, 300,000 by default |
+By default, every Persona-managed Antigravity session (both assistant conversations and task agents) follows the single
+unified idle compaction configuration:
 
-The prior defaults could compact the main chat during an ordinary pause after the prompt cache had already expired
-(#17260). Turning off `assistant.agy_idle_auto_compact` stops both groups. The node records which chats it runs as
-assistant conversations so that a restart preserves their policy even when they run from a project directory.
+| Setting | Default | Role |
+| --- | --- | --- |
+| `assistant.idle_auto_compact` | `true` | Switch for idle auto-compaction |
+| `assistant.idle_auto_compact_minutes` | `30` | Minimum idle minutes before compaction |
+| `assistant.idle_auto_compact_tokens` | `300,000` | Minimum context tokens before compaction |
+
+For backward compatibility with older clients and nodes, `GET/PUT /api/v1/assistant` and `persona_settings` still accept
+and return the legacy `assistant.agy_idle_auto_compact`, `assistant.agy_idle_auto_compact_minutes`, and
+`assistant.agy_idle_auto_compact_tokens` fields. When unset, they resolve to the unified `assistant.idle_auto_compact*`
+values; updating a unified field without explicitly sending its legacy `agy_idle_auto_compact*` counterpart clears any
+stale legacy override so the unified setting takes effect immediately. An explicit legacy override still takes effect
+for task agents (and `agy_idle_auto_compact: false` still stops both groups) until cleared by a unified update. The node
+records which chats it runs as assistant conversations so that a restart preserves their policy even when they run from
+a project directory.
 
 Proactive sweeps also enforce a maximum idle age of 24 hours (or `idle_minutes + 1h` when `idle_minutes` is near the
 1440-minute maximum) and skip rows with a missing or future `updated_at`. Lowering a token threshold or restarting the
@@ -2791,7 +2808,7 @@ operation then read as accepted and the bubble waited for the transcript and wen
   nothing do not go on telling each other. The hour and the day count refusals without a pause of more than three hours,
   as nothing is refused while the conversation is at work. What was told, and since when, is kept in
   `relayState.SetupNotified`: a restart neither repeats it nor, once the refusals have lasted five minutes, starts them
-  again. After a day without a refusal it no longer counts. What can't leave the queue (an approval result, an answer in
+  again. After a day without a refusal it no longer counts. What can't leave the queue (a protected approval result, an answer in
   the main conversation) goes on at the same pace after its day.
 
   The gap ends early when the default, the conversation's launcher or its pin is chosen again (`choiceChanged`), when a switch of the
@@ -2809,9 +2826,10 @@ operation then read as accepted and the bubble waited for the transcript and wen
   | --- | --- |
   | Supervision message | One try, then the owner's push. With `assistant_supervision_runtime` it asks for a Claude Code or Codex supervisor. An Orchestrator model conflict explains how to correct the settings. Other refusals say the follow-up was refused. The task stays open with its assigned reviewer. Routing to the main conversation remains decision 2 of #11393. |
   | The owner's answer to a card | It moves to the main conversation, as it does when the conversation that asked is gone (`askTarget`), and a turn the main conversation holds with its own question lets go for it, as for any message queued there. One the main conversation refuses as well stays queued there. |
-  | Approval result | A refusal is no doubt, so the limit of two sends does not apply. It stays queued for the conversation the approval came from: approval results have no fallback. One refused with `assistant_supervision_runtime` ends with the owner's push instead, as it did before. |
+  | Approval result | A refusal does not count toward the two sends allowed for uncertain delivery. The result stays with the conversation that asked. The owner is notified and the result leaves the queue on `assistant_supervision_runtime`, or when an ordinary Agent has stopped or its terminal has refused input continuously for 24 hours. If the same-ID retry for an ordinary Agent returns `channel_send_in_doubt`, the result leaves the queue and the owner is notified to check that conversation, even when there is no main conversation. The result, its marker and permission to retry stay with the original conversation. |
   | Persona's notices: a task's notice or end, a spawned conversation's notice, a chat's reply, the line to a sender | They leave the queue. A quiet task's "needs you" notice sends the push of the card it stood for (`relayMsg.Card`), a "failed" one the failed start's push. Every other one sends the owner one push saying the conversation refused an update (with `assistant_supervision_runtime`, the push that code always had). A chat's reply refused for good counts as gone for the gap between the chat's batches, so later batches wait and merge into one, and its push is sent once per conversation until a chat reply goes into it again or the day-long reply window ends. |
   | A message from another conversation (`conversation_send`, `conversation_new`) | It leaves the queue. The sending conversation gets one line saying the message was not delivered and will not be retried (`prompts/assistant/relay_refused.md`). The line is saved in the sender's queue before the message leaves this one (#44214); while that save fails the message stays and is tried again. A hand-over of the owner's words it was becomes `not_delivered` with the refusal's code (`docs/assistant/unified-entry.md`, "Across a relay"); the line is still the only thing the sender is told. |
+  | A card handed to a conversation, by itself or named in a supervision message | The message ends as above for its kind and the card moves on by itself. The conversation that raised the card gets one line saying which conversation did not get it and why (#44214). It is the same line as a sender's, worded for a card, and goes in with the next message there, so it starts no turn. |
 
   **Returning a task result.** A task enters pending review before the reviewer receives its result. When an
   Orchestrator model conflict prevents the send, Persona records the outcome on the judged turn before retiring
@@ -3448,6 +3466,12 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
 | `conversation_new` | Start a chat with an opening message, return id immediately without waiting; normal auto-title after first turn, excluding opening source context; optional `tags` apply the same limits and are saved with the new chat before the answer, an invalid set refusing the whole call |
 | `conversation_send` | Send to another chat, not itself |
 
+For `agent_read` and `conversation_read`, a truncated `summary` with tool errors keeps the count in the
+truncation notice (#48740). A later retry may have succeeded. To inspect the last non-empty error excerpt,
+repeat the same read with the suggested byte offset while the transcript is unchanged. The offset remains
+valid when redaction changes only later text. If it changes the excerpt or anything before it, the reader
+omits the offset. Use `offset=0` to page from the start.
+
 - **Archive only hides**: hub settings `assistant.archived` (session id → machine, time, actor), session list `archived: true`;
   `GET /api/v1/assistant` excludes by default, includes with `?archived=1`. No transcript deletion / hard delete. Main chat can't archive (API 400, tool error); replace through "New main chat" ("Compaction" above).
   - **Archive itself**: allowed ("We're done, archive this" in a side chat is natural). Finish the turn normally; an open chat on iOS, Android or the web stays open and is only hidden from lists;
@@ -3512,7 +3536,9 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
   - **An approval result in doubt (#44214).** Every approval result goes through the saved queue, for an idle
     conversation too, so a manager that stops during the send leaves the mark of the try behind. A result goes in as
     soon as the conversation is idle; it does not wait for a turn the owner has just started. When the checks find no
-    match it is sent once more under the same `once_id`, and never a third time
+    match after three complete scans, the manager tries once more with the same relay ID. For an ordinary Agent,
+    `session.send_once` uses that ID as `client_msg_id`. If the hub still reports `channel_send_in_doubt`, it
+    does not write to the terminal again. Other conversations keep the same `once_id` on `assistant.send`
     (`server/internal/assistant/approvaldurable/result_repeat.go`):
     - An instruction to retry a call becomes a notice without one. It says that the first message may have arrived,
       and asks the receiver to check whether the call ran and to tell the owner if it did not. With Always allow the
@@ -3520,6 +3546,11 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
     - Any other result keeps its text, with a note that it may be a second copy.
     - When the second send is in doubt too, the result leaves the queue. The log names the message and the reason, and
       the owner is notified to look at the conversation.
+    - While the transcript can't be read, nothing is known, so the result waits and is not sent again. Once three reads in
+      a row failed and ten minutes are over since the first send, the owner is told once that it is not confirmed and still
+      looked for (`approval_unreadable_…`, noted on the queued message as `unreadable_told`). A computer that is offline, a
+      conversation that is not started and a scan that is not finished do not count. When it can be read again, the rules
+      above apply, and the notice of a result that leaves unconfirmed has its own id and key, so it still shows.
     - The owner's own words are only looked for, never sent again ("A try in doubt is never sent again by itself"
       above). A result can't do the same: it has no Retry and Delete, and one that the computer never got would be lost.
 - **The user's own queue** (#4342): a message the user sends while a chat works goes to its headless Claude at once and waits in Claude Code's
@@ -3831,7 +3862,7 @@ link. If the note changed while the form was open, saving keeps the newer copy a
 
 ## Memory dreaming
 
-Memory dreaming is off by default. Turn it on in Settings (`Settings › Assistant › Memory` on iOS and Android, or `Settings › Assistant › Memory & repositories` on the web below **About you** / **Memory**; `memory_dreaming` on `GET`/`PUT /api/v1/assistant`, requiring an explicit manager target on `PUT`), through `persona_settings` (`assistant.memory_dreaming`, confirmed on the phone), or by setting `"assistant": {"memory_dreaming": true}` in the assistant manager's `manager.json` as its default. An explicit app/API setting takes effect from the next idle check and overrides `manager.json` without restarting; older hubs omit `memory_dreaming` and keep the control hidden. Inspired by [pi-memory-dreaming](https://github.com/yukukotani/pi-memory-dreaming), every five minutes the manager checks whether the main chat on the selected personal computer is idle. It makes at most one attempt per day when it finds new user-authored text in the latest eight turns. It sends those messages, the memory index and the previous dreaming note to Persona's configured Information processing model. The pass excludes Health, other conversations, tool output and automated messages.
+Memory dreaming is on by default. Turn it off or back on in Settings (`Settings › Assistant › Memory` on iOS and Android, or `Settings › Memory` on the web; `memory_dreaming` on `GET`/`PUT /api/v1/assistant`, requiring an explicit manager target on `PUT`), through `persona_settings` (`assistant.memory_dreaming`, confirmed on the phone), or by setting `"assistant": {"memory_dreaming": false}` in the assistant manager's `manager.json` as its default. An explicit app/API setting takes effect from the next idle check and overrides `manager.json` without restarting; older hubs omit `memory_dreaming` and keep the control hidden. Inspired by [pi-memory-dreaming](https://github.com/yukukotani/pi-memory-dreaming), every five minutes the manager checks whether the main chat on the selected personal computer is idle. It makes at most one attempt per day when it finds new user-authored text in the latest eight turns. It sends those messages, the memory index and the previous dreaming note to Persona's configured Information processing model. The pass excludes Health, other conversations, tool output and automated messages.
 It reads eligible messages from oldest to newest, up to 12,000 bytes of user text per pass. Long messages are sent as
 marked excerpts of up to 3,000 bytes. A message that does not fit in the remaining batch waits for the next pass
 while it is within the latest eight turns.

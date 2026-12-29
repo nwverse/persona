@@ -8,7 +8,7 @@ import PersonaWire
 @MainActor @Observable final class UnifiedSidebar {
     /// Which part of the one sidebar a column shows (#4206): the whole of it (the Sidebar layout), or in the Separate
     /// layout at regular width each tab its own part, in the same column (header, width, color, slide, foot).
-    enum Part {
+    nonisolated enum Part: Equatable, Sendable {
         /// The main conversation, the pages, Persona's chats and the Agents list (Merged).
         case whole
         /// The Persona tab's: the main conversation, the pages and Persona's chats.
@@ -170,18 +170,43 @@ extension EnvironmentValues {
     @Entry var unifiedPath: Binding<NavigationPath>? = nil
 }
 
-/// How many Agents need the user, on the Sidebar layout's sidebar button while the column is folded away (#6332): the
-/// count the Separate layout's switch and tabs show (`agentsWaiting`), in the same badge. Its own view, so only it is
-/// drawn again as the count changes.
+/// Displays pending "Needs You" attention state on sidebar/drawer triggers in either numeric badge or compact dot form
+/// (scoped observation, P5).
 struct SidebarWaitingBadge: View {
+    enum Style: Equatable, Sendable {
+        /// Numeric `CountBadge` offset at the top-trailing corner of a standard sidebar or drawer trigger.
+        case count
+        /// Minimalist ringed dot tucked inside a compact floating glass capsule trigger.
+        case dot
+    }
+
     @Environment(AppModel.self) private var model
+    var style: Style = .count
+
+    /// Convenience factory for the compact floating attention dot variant.
+    static func dot() -> Self {
+        Self(style: .dot)
+    }
 
     var body: some View {
         if let waiting = model.agentsWaiting, waiting > 0 {
-            CountBadge(count: waiting, look: .needs, label: StateName.count(.needsYou, waiting))
-                .offset(x: Theme.Space.xs, y: -Theme.Space.xs)
-                .allowsHitTesting(false)
-                .accessibilityIdentifier("sidebar-button-needs")
+            Group {
+                switch style {
+                case .count:
+                    CountBadge(count: waiting, look: .needs, label: StateName.count(.needsYou, waiting))
+                        .offset(x: Theme.Space.xs, y: -Theme.Space.xs)
+                case .dot:
+                    Circle()
+                        .fill(Theme.tabBarBadge)
+                        .scaledFrame(width: Theme.Size.dot, height: Theme.Size.dot)
+                        .overlay(Circle().strokeBorder(Theme.pageBackground, lineWidth: Theme.Size.line))
+                        .padding(.top, Theme.Space.xs)
+                        .padding(.trailing, Theme.Space.xs)
+                        .accessibilityLabel(StateName.count(.needsYou, waiting))
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityIdentifier("sidebar-button-needs")
         }
     }
 }
@@ -225,9 +250,16 @@ struct UnifiedSidebarColumn<Agents: View>: View {
     @Environment(\.splitDetail) private var split
     @Environment(\.splitShowList) private var showList
     @Environment(\.duoExpandedSafeBottom) private var duoExpandedSafeBottom
+    @Environment(\.duoTrailingActionRailShown) private var duoTrailingActionRailShown
     private var inDrawer: Bool { split?.drawer == true }
     private var isRegularColumn: Bool { duoRegularWindow && !inDrawer }
     private var usesDuoExpandedBottom: Bool { isRegularColumn && duoExpandedSafeBottom != nil }
+    private var hidesFooterForTrailingRail: Bool {
+        DuoTrailingActionRailLayout.hidesSidebarFooter(
+            isRegularColumn: isRegularColumn,
+            trailingActionRailShown: duoTrailingActionRailShown
+        )
+    }
     let state: UnifiedSidebar
     /// The Agents list, given the Persona rows to hold above its own (none for the Agents tab's part).
     @ViewBuilder var list: (AssistantSidebar?) -> Agents
@@ -265,10 +297,17 @@ struct UnifiedSidebarColumn<Agents: View>: View {
                 SidebarNeedsJump(state: state)
             }
             SidebarUsageStrip { show(.machines) }
-            persona(.footer)
-                .fixedSize(horizontal: false, vertical: true)
-                .layoutPriority(1)
+            if !hidesFooterForTrailingRail {
+                persona(.footer)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
+            }
         }
+        .padding(.bottom, hidesFooterForTrailingRail
+            ? DuoExpandedBottomLayout.sidebarBottomPaddingWithoutFooter(
+                duoLandscapeSafeBottom: usesDuoExpandedBottom ? duoExpandedSafeBottom : nil
+            )
+            : Theme.Space.flush)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .coordinateSpace(.named(UnifiedSidebar.columnSpace))
         // Typing in the page beside it brings the keyboard up under both: the column stays where it is, its foot

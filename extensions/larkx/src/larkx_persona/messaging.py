@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import docs, outbound
-from .connector import ARCHIVE_MEDIA_MOST, _title, rfc3339
+from .connector import ARCHIVE_MEDIA_MOST, _title, media_mime, rfc3339
 
 PREFIX = "/api/v1/messaging/larkx/"
 LARK_PREFIX = "/api/v1/lark/"
@@ -22,6 +22,13 @@ EMOJI = {
     "CAKE": "🎂", "FIRE": "🔥", "HUG": "🤗", "THANKS": "🙏", "WAVE": "👋", "SURPRISED": "😮",
 }
 MARKER = re.compile(r"\[表情:([a-zA-Z0-9_+-]{1,64})\]")
+EMOJI_KEY = re.compile(r"[a-zA-Z0-9_+-]{1,64}")
+# Human-facing recalled notice in the hub language (hub.locale at startup), shown when retained text is hidden.
+RECALLED_NOTICES = {
+    "zh-Hans": "消息已撤回",
+    "en": "Message recalled",
+    "ja": "メッセージは取り消されました",
+}
 
 
 class Problem(Exception):
@@ -35,36 +42,171 @@ def number(value):
     return int(value)
 
 
+def _positive_int(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _media_part(row, index, media):
+    """One protocol Part for an inbound media entry, or None for a kind this protocol does not draw."""
+    path = "messages/%s/media/%d" % (quote(row["id"], safe=""), index)
+    kind = media.get("kind")
+    if kind in ("image", "sticker"):
+        return {"kind": kind, "media": path}
+    if kind == "file":
+        name = media.get("name")
+        name = name.strip()[:500] if isinstance(name, str) and name.strip() else "file"
+        part = {"kind": "file", "name": name, "media": path}
+        size = media.get("size")
+        if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+            part["size"] = size
+        if "." in name:
+            ext = name.rsplit(".", 1)[-1].strip().lower()
+            if 0 < len(ext) <= 20:
+                part["ext"] = ext
+        return part
+    if kind in ("voice", "audio"):
+        part = {"kind": "audio", "media": path}
+        duration = _positive_int(media.get("duration_ms"))
+        if duration:
+            part["duration_ms"] = duration
+        return part
+    if kind == "video":
+        part = {"kind": "video", "media": path}
+        duration = _positive_int(media.get("duration_ms"))
+        if duration:
+            part["duration_ms"] = duration
+        if media.get("cover"):
+            poster = {"media": path + "?cover=1"}
+            width, height = _positive_int(media.get("cover_width")), _positive_int(media.get("cover_height"))
+            if width and height:
+                poster["width"], poster["height"] = width, height
+            part["poster"] = poster
+        return part
+    return None
+
+
+def _keep_recalled(c):
+    """Whether recalled messages keep their retained body (advanced setting keep_recalled_messages)."""
+    return getattr(c, "keep_recalled_messages", False) is True
+
+
+def _recalled_notice(c):
+    return RECALLED_NOTICES.get(getattr(c, "locale", None), RECALLED_NOTICES["zh-Hans"])
+
+
+def _preview(c, row):
+    if row.get("recalled") and not _keep_recalled(c):
+        return _recalled_notice(c)
+    return (row.get("text") or "").replace("\n", " ")[:200]
+
+
+def emoji_text(key):
+    """The static glyph for a message emoji marker, else the bracketed key. Localized labels stay in the picker."""
+    return EMOJI.get(key, "[%s]" % key)
+
+
+def quick_reactions(c):
+    """The account's most-used reaction keys, falling back to the static list."""
+    lookup = getattr(c.backend, "quick_reactions", None)
+    if callable(lookup):
+        try:
+            keys = lookup()
+        except Exception:
+            keys = None
+        out = []
+        for key in keys if isinstance(keys, (list, tuple)) else []:
+            if isinstance(key, str) and EMOJI_KEY.fullmatch(key) and key not in out:
+                out.append(key)
+                if len(out) >= 12:
+                    break
+        if out:
+            return {"keys": out}
+    return {"keys": list(EMOJI)[:6]}
+
+
+def emoji_catalogue(c):
+    """The account's emoji catalogue with groups, falling back to the static map."""
+    lookup = getattr(c.backend, "emoji_catalogue", None)
+    if callable(lookup):
+        try:
+            data = lookup()
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            emojis = {}
+            raw = data.get("emojis")
+            for key, item in list(raw.items())[:500] if isinstance(raw, dict) else []:
+                if not isinstance(key, str) or not EMOJI_KEY.fullmatch(key):
+                    continue
+                label = item.get("label") if isinstance(item, dict) else None
+                emojis[key] = {"label": label if isinstance(label, str) and label else key}
+            groups = []
+            raw_groups = data.get("groups")
+            for group in raw_groups[:30] if isinstance(raw_groups, list) else []:
+                if not isinstance(group, dict):
+                    continue
+                title = group.get("title")
+                entries = group.get("keys")
+                keys = []
+                for key in entries if isinstance(entries, list) else []:
+                    if isinstance(key, str) and key in emojis and key not in keys:
+                        keys.append(key)
+                        if len(keys) >= 200:
+                            break
+                if keys and isinstance(title, str) and title:
+                    groups.append({"title": title[:80], "keys": keys})
+            if emojis and groups:
+                return {"emojis": emojis, "groups": groups}
+    return {"emojis": {k: {"label": v} for k, v in EMOJI.items()},
+            "groups": [{"title": "常用表情", "keys": list(EMOJI)}]}
+
+
 def message(c, row, extra):
-    text = row["text"]
-    if extra.get("inline") and text.count("[表情]") == len(extra["inline"]):
-        keys = iter(extra["inline"])
-        text = re.sub(r"\[表情\]", lambda _: "[表情:%s]" % next(keys), text)
-    plain = MARKER.sub(lambda m: EMOJI.get(m[1], "[%s]" % m[1]), text)
-    parts, offset = [], 0
-    for match in MARKER.finditer(text):
-        if len(parts) >= 400:
-            break
-        if offset < match.start():
-            parts.append({"kind": "text", "text": text[offset:match.start()]})
-        parts.append({"kind": "emoji", "key": match[1], "text": EMOJI.get(match[1], "[%s]" % match[1])})
-        offset = match.end()
-    if offset < len(text):
-        parts.append({"kind": "text", "text": text[offset:]})
-    for i, media in enumerate(row["media"][:90]):
-        if media.get("key") and media.get("kind") in ("image", "sticker"):
-            parts.append({"kind": media["kind"], "media": "messages/%s/media/%d" % (quote(row["id"], safe=""), i)})
+    recalled = bool(row.get("recalled"))
+    keep = _keep_recalled(c)
+    parts, plain = [], ""
+    if not recalled or keep:
+        text = row["text"]
+        if extra.get("inline") and text.count("[表情]") == len(extra["inline"]):
+            keys = iter(extra["inline"])
+            text = re.sub(r"\[表情\]", lambda _: "[表情:%s]" % next(keys), text)
+        plain = MARKER.sub(lambda m: emoji_text(m[1]), text)
+        offset = 0
+        for match in MARKER.finditer(text):
+            if len(parts) >= 400:
+                break
+            if offset < match.start():
+                parts.append({"kind": "text", "text": text[offset:match.start()]})
+            parts.append({"kind": "emoji", "key": match[1], "text": emoji_text(match[1])})
+            offset = match.end()
+        if offset < len(text):
+            parts.append({"kind": "text", "text": text[offset:]})
+        for i, media in enumerate(row["media"][:90]):
+            if media.get("key"):
+                part = _media_part(row, i, media)
+                if part:
+                    parts.append(part)
     system = row["type"] == "SYSTEM"
     result = {"id": row["id"], "position": str(max(0, row["position"])), "created_at": rfc3339(row["at"]),
               "sender": {"name": row["sender_name"][:200], "id": row["sender"], "kind": "system" if system else "user"},
               "text": plain, "parts": parts, "mine": row["mine"], "can_reply": not system, "can_react": not system}
+    if recalled:
+        result["recalled"] = True
     if extra.get("reactions"):
         result["reactions"] = [{"key": k, "count": n, "mine": k in extra.get("mine", [])}
                                for k, n in list(extra["reactions"].items())[:100]]
     parent = c._same_chat_message(row["chat"], row["parent"] or row["root"])
     if parent and parent["id"] != row["id"]:
-        result["reply_to"] = {"id": parent["id"], "sender_name": parent["sender_name"][:200],
-                              "summary": parent["text"].replace("\n", " ")[:200]}
+        quoted = {"id": parent["id"], "sender_name": parent["sender_name"][:200]}
+        retained = (parent.get("text") or "").replace("\n", " ")[:200]
+        if parent.get("recalled"):
+            if keep and retained:
+                quoted.update({"summary": retained, "recalled": True})
+            else:
+                quoted["summary"] = _recalled_notice(c)
+        else:
+            quoted["summary"] = retained
+        result["reply_to"] = quoted
     return result
 
 
@@ -78,7 +220,7 @@ def conversations(c, q):
         last = latest[0] if latest else {}
         out["conversations"].append({
             "id": chat["id"], "name": _title(chat)[:200], "kind": "direct" if chat["kind"] == "dm" else "group",
-            "preview": (last.get("text") or "").replace("\n", " ")[:200], "preview_mine": bool(last.get("mine")),
+            "preview": _preview(c, last), "preview_mine": bool(last.get("mine")),
             "updated_at": rfc3339(chat["last_at"]), "unread": max(0, int(chat.get("unread") or 0)),
             "muted": chat["mute"] == "muted"})
     if len(rows) > limit:
@@ -132,13 +274,25 @@ def send(c, chat, params, data=None):
         raise Problem()
     if params.get("expect_user") and params["expect_user"] != c._account_id:
         raise Problem(409, "account_changed")
-    if any(params.get(k) for k in ("thread", "mode", "prepared", "mentions")):
+    if any(params.get(k) for k in ("mode", "prepared", "mentions")):
         raise Problem(501, "unsupported")
+    thread = False
+    if data is None:
+        if params.get("thread"):
+            raise Problem(501, "unsupported")
+    elif params.get("thread"):
+        value = params["thread"].lower()
+        if value in ("1", "true"):
+            thread = True
+        elif value not in ("0", "false"):
+            raise Problem()
     parent = params.get("reply_to") or None
     if parent:
         target = c._same_chat_message(chat, parent)
-        if data is not None or not target or target["type"] == "SYSTEM" or target["id"] != parent:
+        if not target or target["type"] == "SYSTEM" or target["id"] != parent:
             raise Problem()
+    elif thread:
+        raise Problem()
     text = params.get("text")
     if data is None and (not isinstance(text, str) or not text.strip() or len(text) > 4000 or "\0" in text):
         raise Problem()
@@ -155,7 +309,10 @@ def send(c, chat, params, data=None):
         return {"message_id": saved["id"]}
     try:
         if item:
-            mid = c.backend.send_media(chat, c.backend.upload(item), None)
+            uploaded = c.backend.upload(item)
+            # Attachments quote the target in the main chat stream unless thread=true puts them in its thread.
+            mid = (c.backend.send_media(chat, uploaded, parent, reply_in_thread=thread)
+                   if parent else c.backend.send_media(chat, uploaded, None))
         else:
             mid = c.backend.send(chat, text, parent, reply_in_thread=False, plain_reply_to=parent)
     except Exception:
@@ -180,10 +337,9 @@ def dispatch(c, method, path, q, body):
         if path == "conversations":
             return conversations(c, q)
         if path == "reactions/quick":
-            return {"keys": list(EMOJI)[:6]}
+            return quick_reactions(c)
         if path == "emojis":
-            return {"emojis": {k: {"label": v} for k, v in EMOJI.items()},
-                    "groups": [{"title": "常用表情", "keys": list(EMOJI)}]}
+            return emoji_catalogue(c)
         if path == "documents":
             raw_url = q.get("url") or ""
             if not raw_url:
@@ -214,13 +370,28 @@ def dispatch(c, method, path, q, body):
             meta = c._message_emotions(row["chat"], [mid], True)
             return {"account": "", "message": message(c, row, meta.get(mid, {}))}
         if method == "GET" and index is not None:
+            if row.get("recalled") and not _keep_recalled(c):
+                raise Problem(404, "not_found")
             i = number(index)
             if i >= len(row["media"]) or not row["media"][i].get("key"):
                 raise Problem(404, "not_found")
-            mime, data = c.backend.download(mid, row["chat"], row["media"][i]["key"], ARCHIVE_MEDIA_MOST)
-            if not outbound.image_type(data):
-                raise Problem(415, "unsupported")
-            return outbound.image_type(data)[0], data
+            media = row["media"][i]
+            if q.get("cover") == "1":
+                key = media.get("cover")
+                if not key:
+                    raise Problem(404, "not_found")
+                _, data = c.backend.download(mid, row["chat"], key, ARCHIVE_MEDIA_MOST)
+                found = outbound.image_type(data)
+                if not found:
+                    raise Problem(415, "unsupported")
+                return found[0], data
+            mime, data = c.backend.download(mid, row["chat"], media["key"], ARCHIVE_MEDIA_MOST)
+            if media.get("kind") in ("image", "sticker"):
+                found = outbound.image_type(data)
+                if not found:
+                    raise Problem(415, "unsupported")
+                return found[0], data
+            return media_mime(media.get("kind") or "", data, media.get("mime") or "", mime), data
         if method == "POST" and op == "reactions":
             change = payload(body)
             if type(change.get("remove", False)) is not bool or not isinstance(change.get("key"), str):

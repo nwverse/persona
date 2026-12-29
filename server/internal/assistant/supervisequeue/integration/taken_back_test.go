@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -37,6 +38,8 @@ type stopWorld struct {
 	end  func()    // ends the manager now running
 	// held, while set, keeps a message for the supervisor from arriving: its send is under way until held is closed.
 	held chan struct{}
+	// with, while set, changes what a manager of this world is started with (directive_scope_test.go).
+	with func(assistant.Options) assistant.Options
 }
 
 // keptStore keeps what a manager writes of a task's supervision, so that the next manager finds it: the mark that a
@@ -110,8 +113,12 @@ func (h stopHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (jso
 }
 
 func (w *stopWorld) manager() *assistant.Service {
-	return assistant.New(assistant.Options{Hub: stopHub{failingHub{w.hub, w.off, w.left, w.part}, w.held},
-		Store: func() assistant.Store { return keptStore{failingStore{w.st, w.fails, w.links}} }})
+	opts := assistant.Options{Hub: stopHub{failingHub{w.hub, w.off, w.left, w.part}, w.held},
+		Store: func() assistant.Store { return keptStore{failingStore{w.st, w.fails, w.links}} }}
+	if w.with != nil {
+		opts = w.with(opts)
+	}
+	return assistant.New(opts)
 }
 
 // begin starts a manager on the world's store and gives it its first look at everything; w.end ends it.
@@ -150,13 +157,18 @@ func (w *stopWorld) spend(d time.Duration) {
 func (w *stopWorld) lists(svc *assistant.Service, n int) {
 	w.t.Helper()
 	for range n {
-		svc.SessionsChanged(w.t.Context(), assistant.DeviceSessions{MachineID: "server", Sessions: w.hub.sessions})
+		w.hub.mu.Lock()
+		rows := slices.Clone(w.hub.sessions)
+		w.hub.mu.Unlock()
+		svc.SessionsChanged(w.t.Context(), assistant.DeviceSessions{MachineID: "server", Sessions: rows})
 		w.spend(stopStep)
 	}
 }
 
 // listed is how the agent's computer lists it from now on.
 func (w *stopWorld) listed(status string, rev int64) {
+	w.hub.mu.Lock()
+	defer w.hub.mu.Unlock()
 	for i := range w.hub.sessions {
 		if s := &w.hub.sessions[i]; s.SessionID == stopAgent {
 			s.Status, s.State, s.Rev, s.UpdatedAt = status, status, rev, time.Now().UTC()

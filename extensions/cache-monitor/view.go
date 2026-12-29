@@ -124,14 +124,14 @@ func view(params wire.UIParams, data *wire.MachineUsageSnapshot, problem string)
 }
 
 func summary(words labels, m metrics) wire.Section {
-	hit, hasInput := m.hit()
+	_, hasInput := m.hit()
 	label := words["hit"]
 	value := wire.Component{Type: wire.ComponentMetric, Label: label, Value: percent(m)}
 	steps := wire.Component{Type: wire.ComponentText, Style: wire.TextStyleSecondary, Text: words.format("summary", "{steps}", count(m.steps), "{cold}", count(m.cold))}
 	items := []wire.Component{value, steps}
 	if hasInput {
 		badge, tone := words["at_target"], wire.TonePositive
-		if hit < 0.9 {
+		if !m.atTarget() {
 			badge, tone = words["below_target"], wire.ToneDanger
 		}
 		items[0].Tone = tone
@@ -165,7 +165,7 @@ func progress(words labels, label string, m metrics) wire.Component {
 		return wire.Component{Type: wire.ComponentMetric, Label: label, Value: "—", Detail: detail}
 	}
 	tone := wire.TonePositive
-	if ratio < 0.9 {
+	if !m.atTarget() {
 		tone = wire.ToneDanger
 	}
 	detail = words.format("progress", "{hit}", percent(m), "{steps}", count(m.steps))
@@ -248,9 +248,9 @@ func engines(words labels, s sample, budget int) ([]wire.Section, bool) {
 		total := s.engines[engine].total
 		display := engineLabel(engine)
 		chartLabel := truncateRunes(display, chartLabelMost)
-		for i, value := range [...]int64{total.input, total.write, total.read} {
+		for i, value := range [...]u128{total.input, total.write, total.read} {
 			series := &chart.Series[i]
-			series.Points = append(series.Points, wire.ChartPoint{Label: chartLabel, Value: float64(value), Display: tokenCount(value)})
+			series.Points = append(series.Points, wire.ChartPoint{Label: chartLabel, Value: value.float64(), Display: tokenCountU128(value)})
 		}
 		out[0].Items = append(out[0].Items, progress(words, truncateRunes(display, wire.StringMost), total))
 		if n := take[engine]; n > 0 {
@@ -294,15 +294,14 @@ func details(words labels, s sample) ([]wire.Section, bool) {
 		{Title: words["engine"]}, {Title: words["model"]},
 		{Title: words["cold_wakes"]}, {Title: words["fresh_input"]},
 	}}
-	for _, g := range sortedGroups(s) {
-		if m := s.groups[g]; m.cold > 0 {
-			cold.Rows = append(cold.Rows, []string{
-				truncateRunes(engineLabel(g.engine), wire.StringMost),
-				truncateRunes(modelLabel(words, g), wire.StringMost),
-				count(m.cold),
-				tokenCount(m.coldInput),
-			})
-		}
+	for _, g := range sortedColdGroups(s) {
+		m := s.groups[g]
+		cold.Rows = append(cold.Rows, []string{
+			truncateRunes(engineLabel(g.engine), wire.StringMost),
+			truncateRunes(modelLabel(words, g), wire.StringMost),
+			count(m.cold),
+			tokenCountU128(m.coldInput),
+		})
 	}
 	// The protocol limits each table to 8 columns and 100 rows, and each view to wire.ItemsMost items.
 	coldRowChunks := slices.Collect(slices.Chunk(cold.Rows, maxTableRows))

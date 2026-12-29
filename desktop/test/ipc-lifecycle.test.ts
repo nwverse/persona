@@ -608,16 +608,18 @@ test("foreground gating preserves authorized background Hub traffic and follows 
   cleanup();
 });
 
-test("desktop-background cancels dictation and preserves meeting transcription without clearing live, rings, routes or htmlSandbox", async t => {
+test("desktop-background settles active dictation once for the originating view and preserves meeting transcription without clearing live, rings, routes or htmlSandbox", async t => {
   const { state, installDesktopIPC, DesktopNotifications } = await loadIPCWithStubs(t);
   const hubUrl = "https://hub.example/";
   const win = createFakeWindow(hubUrl);
+  const otherWin = createFakeWindow("https://other-hub.example/");
   const live: unknown[] = [];
   const rings: unknown[] = [];
   const openedRoutes: string[] = [];
   const routes = new PageRoutes(route => openedRoutes.push(route));
   let sandboxClosed = 0;
   let foreground = true;
+  let otherForeground = false;
   const cleanup = installDesktopIPC(win as unknown as BrowserWindow, {
     ...makeDeps(hubUrl, new DesktopNotifications(() => {}), live, rings),
     routes,
@@ -630,18 +632,52 @@ test("desktop-background cancels dictation and preserves meeting transcription w
       closeAll: () => { sandboxClosed++; },
     },
   });
+  const cleanupOther = installDesktopIPC(otherWin as unknown as BrowserWindow, {
+    ...makeDeps("https://other-hub.example/", new DesktopNotifications(() => {})),
+    foreground: () => otherForeground,
+  });
+  t.after(() => cleanupOther());
 
   routes.open("/s/pending");
   assert.deepEqual(await invoke(state, win, "desktop:dictation-start", { lang: "en-US" }), { ok: true });
   assert.deepEqual(await invoke(state, win, "desktop:meeting-transcribe-start", { lang: "en-US" }), { ok: true });
   assert.equal(state.children.length, 2);
   const [dictationChild, meetingChild] = state.children;
+  dictationChild!.stdout.write(JSON.stringify({ type: "ready" }) + "\n");
+  dictationChild!.stdout.write(JSON.stringify({ type: "transcript", text: "draft words", final: false }) + "\n");
+  await new Promise(resolve => setTimeout(resolve, 20));
   sendSync(state, win, "desktop:live", { call: { name: "Persona", muted: false } });
   sendSync(state, win, "desktop:ring", { id: "r1", title: "Call", body: "x", answer: "A", decline: "D" });
 
   foreground = false;
+  otherForeground = true;
   win.emit("desktop-background");
-  assert.equal(dictationChild!.killed, true, "desktop-background must cancel active dictation");
+  assert.equal(dictationChild!.killed, true, "desktop-background must stop active dictation");
+  assert.equal(dictationChild!.killedSignal, "SIGKILL");
+  assert.deepEqual(
+    win.webContents.sent.filter(entry => entry.channel === "desktop:dictation-event"),
+    [
+      { channel: "desktop:dictation-event", payload: { type: "ready" } },
+      { channel: "desktop:dictation-event", payload: { type: "transcript", text: "draft words", final: false } },
+      { channel: "desktop:dictation-event", payload: { type: "done", text: "" } },
+    ],
+    "desktop-background must deliver a single terminal done event to the originating view",
+  );
+  assert.deepEqual(otherWin.webContents.sent, [], "newly active Hub view must never receive dictation events from the backgrounded view");
+
+  // Duplicate desktop-background and late events from the retired helper must not emit another terminal event.
+  win.emit("desktop-background");
+  dictationChild!.stdout.write(JSON.stringify({ type: "transcript", text: "late", final: true }) + "\n");
+  dictationChild!.stdout.write(JSON.stringify({ type: "done", text: "late" }) + "\n");
+  dictationChild!.emit("exit", 0, null);
+  dictationChild!.emit("close", 0, null);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(
+    win.webContents.sent.filter(entry => entry.channel === "desktop:dictation-event" && (entry.payload as { type?: string })?.type === "done").length,
+    1,
+    "dictation done event must remain single-shot across repeated backgrounding and late helper output",
+  );
+
   assert.equal(meetingChild!.killed, false);
   assert.deepEqual(await invoke(state, win, "desktop:meeting-transcribe-start"), { ok: false, error: "unavailable" });
   const commands: string[] = [];
@@ -664,6 +700,145 @@ test("desktop-background cancels dictation and preserves meeting transcription w
   assert.equal(win.listenerCount("desktop-background"), 1);
   cleanup();
   assert.equal(win.listenerCount("desktop-background"), 0, "cleanup must remove desktop-background listener");
+});
+
+test("desktop-background dictation settle ignores idle views, tolerates destroyed webContents, and isolates rapid A->B->A restarts", async t => {
+  const { state, installDesktopIPC, DesktopNotifications } = await loadIPCWithStubs(t);
+  const hubA = "https://hub-a.example/";
+  const hubB = "https://hub-b.example/";
+  const winA = createFakeWindow(hubA);
+  const winB = createFakeWindow(hubB);
+  let foregroundA = true;
+  let foregroundB = false;
+  const cleanupA = installDesktopIPC(winA as unknown as BrowserWindow, {
+    ...makeDeps(hubA, new DesktopNotifications(() => {})),
+    foreground: () => foregroundA,
+  });
+  const cleanupB = installDesktopIPC(winB as unknown as BrowserWindow, {
+    ...makeDeps(hubB, new DesktopNotifications(() => {})),
+    foreground: () => foregroundB,
+  });
+  t.after(() => { cleanupA(); cleanupB(); });
+
+  // 1. Backgrounding while idle must emit nothing.
+  foregroundA = false;
+  foregroundB = true;
+  winA.emit("desktop-background");
+  assert.equal(winA.webContents.sent.length, 0, "idle view must not receive a dictation done event on desktop-background");
+  assert.equal(winB.webContents.sent.length, 0);
+
+  // 2. Active dictation in A -> switch to B -> return to A -> start second dictation; late helper-1 events stay isolated.
+  foregroundA = true;
+  foregroundB = false;
+  assert.deepEqual(await invoke(state, winA, "desktop:dictation-start", { lang: "en-US" }), { ok: true });
+  const firstChild = state.children[0]!;
+  firstChild.stdout.write(JSON.stringify({ type: "ready" }) + "\n");
+  firstChild.stdout.write(JSON.stringify({ type: "transcript", text: "first draft", final: false }) + "\n");
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  // Switch A -> B: A gets one done event, B gets none, and background A cannot start dictation.
+  foregroundA = false;
+  foregroundB = true;
+  winA.emit("desktop-background");
+  assert.equal(firstChild.killed, true);
+  assert.deepEqual(
+    winA.webContents.sent.map(entry => entry.payload),
+    [
+      { type: "ready" },
+      { type: "transcript", text: "first draft", final: false },
+      { type: "done", text: "" },
+    ],
+  );
+  assert.deepEqual(winB.webContents.sent, []);
+  assert.deepEqual(await invoke(state, winA, "desktop:dictation-start", { lang: "en-US" }), { ok: false, error: "unavailable" });
+
+  // Switch B -> A and start a fresh dictation session.
+  foregroundB = false;
+  foregroundA = true;
+  assert.deepEqual(await invoke(state, winA, "desktop:dictation-start", { lang: "en-US" }), { ok: true });
+  const secondChild = state.children[1]!;
+  // Stale events from firstChild must never disrupt secondChild or leak into winA.
+  firstChild.stdout.write(JSON.stringify({ type: "done", text: "stale" }) + "\n");
+  firstChild.emit("close", 1, null);
+  secondChild.stdout.write(JSON.stringify({ type: "ready" }) + "\n");
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(secondChild.killed, false);
+  assert.deepEqual(winA.webContents.sent.at(-1), { channel: "desktop:dictation-event", payload: { type: "ready" } });
+
+  // 3. Switching away while stop() is already pending settles immediately with one done and cancels the fallback timer.
+  sendSync(state, winA, "desktop:dictation-stop");
+  foregroundA = false;
+  foregroundB = true;
+  winA.emit("desktop-background");
+  assert.equal(secondChild.killed, true);
+  const doneCountAfterInterrupt = winA.webContents.sent.filter(
+    entry => entry.channel === "desktop:dictation-event" && (entry.payload as { type?: string })?.type === "done",
+  ).length;
+  assert.equal(doneCountAfterInterrupt, 2);
+
+  // 4. Duplicate start while active preserves the originating sender so desktop-background still settles once.
+  foregroundA = true;
+  foregroundB = false;
+  assert.deepEqual(await invoke(state, winA, "desktop:dictation-start", { lang: "en-US" }), { ok: true });
+  const thirdChild = state.children[2]!;
+  assert.deepEqual(await invoke(state, winA, "desktop:dictation-start", { lang: "en-US" }), { ok: false, error: "unavailable" });
+  foregroundA = false;
+  foregroundB = true;
+  winA.emit("desktop-background");
+  assert.equal(thirdChild.killed, true);
+  assert.equal(
+    winA.webContents.sent.filter(
+      entry => entry.channel === "desktop:dictation-event" && (entry.payload as { type?: string })?.type === "done",
+    ).length,
+    3,
+    "failed duplicate start must preserve originating sender for background settle",
+  );
+
+  // 5. Explicit cancel and cross-document navigation stay silent and prevent later background done.
+  foregroundA = true;
+  foregroundB = false;
+  assert.deepEqual(await invoke(state, winA, "desktop:dictation-start", { lang: "en-US" }), { ok: true });
+  const fourthChild = state.children[3]!;
+  sendSync(state, winA, "desktop:dictation-cancel");
+  assert.equal(fourthChild.killed, true);
+  const sentAfterExplicitCancel = winA.webContents.sent.length;
+  foregroundA = false;
+  foregroundB = true;
+  winA.emit("desktop-background");
+  assert.equal(winA.webContents.sent.length, sentAfterExplicitCancel, "explicitly cancelled dictation must not emit done on subsequent desktop-background");
+
+  foregroundA = true;
+  foregroundB = false;
+  assert.deepEqual(await invoke(state, winA, "desktop:dictation-start", { lang: "en-US" }), { ok: true });
+  const fifthChild = state.children[4]!;
+  winA.webContents.emit("did-start-navigation", { url: hubA, isMainFrame: true, isSameDocument: false });
+  assert.equal(fifthChild.killed, true);
+  assert.equal(winA.webContents.sent.length, sentAfterExplicitCancel, "cross-document navigation must cancel dictation silently");
+  foregroundA = false;
+  foregroundB = true;
+  winA.emit("desktop-background");
+  assert.equal(winA.webContents.sent.length, sentAfterExplicitCancel);
+
+  // 6. Destroyed BrowserWindow (even while webContents has not flipped yet) or destroyed webContents on desktop-background must kill the helper without throwing or sending.
+  foregroundA = true;
+  foregroundB = false;
+  assert.deepEqual(await invoke(state, winA, "desktop:dictation-start", { lang: "en-US" }), { ok: true });
+  const sixthChild = state.children[5]!;
+  const sentBeforeWinDestroy = winA.webContents.sent.length;
+  winA.destroyed = true;
+  assert.doesNotThrow(() => winA.emit("desktop-background"));
+  assert.equal(sixthChild.killed, true);
+  assert.equal(winA.webContents.sent.length, sentBeforeWinDestroy, "destroyed BrowserWindow must not receive dictation events");
+  winA.destroyed = false;
+
+  assert.deepEqual(await invoke(state, winA, "desktop:dictation-start", { lang: "en-US" }), { ok: true });
+  const seventhChild = state.children[6]!;
+  const sentBeforeDestroy = winA.webContents.sent.length;
+  winA.webContents.destroyed = true;
+  assert.doesNotThrow(() => winA.emit("desktop-background"));
+  assert.equal(seventhChild.killed, true);
+  assert.equal(winA.webContents.sent.length, sentBeforeDestroy, "destroyed webContents must not receive dictation events");
+  assert.deepEqual(winB.webContents.sent, []);
 });
 
 test("concurrent Hub views keep all bridge channels isolated through cleanup", async t => {
@@ -806,4 +981,83 @@ test("destroyed BrowserWindow and webContents.ipc do not abort cleanup before re
   assert.equal(sandboxClosed, 1);
   assert.equal(win.webContents.ipc.listeners.size, 1, "remaining IPC listeners must still be removed after one throws");
   assert.equal(win.webContents.ipc.handlers.size, 1, "remaining IPC handlers must still be removed after one throws");
+});
+
+test("did-start-navigation honors WebContentsDidStartNavigationEventParams without legacy positional arguments", async t => {
+  const { state, installDesktopIPC, DesktopNotifications } = await loadIPCWithStubs(t);
+  const hubUrl = "https://hub.example/";
+  const win = createFakeWindow(hubUrl);
+  const live: unknown[] = [];
+  const rings: unknown[] = [];
+  let sandboxClosed = 0;
+  const cleanup = installDesktopIPC(win as unknown as BrowserWindow, {
+    ...makeDeps(hubUrl, new DesktopNotifications(() => {}), live, rings),
+    htmlSandbox: {
+      status: () => ({ mode: "electron-webrequest", verified: true, frameMarker: "m", partition: "persona-assistant-html" }),
+      openDetached: async () => ({ ok: true }),
+      updateDetached: async () => ({ ok: true }),
+      closeDetached: async () => {},
+      closeAll: () => { sandboxClosed++; },
+    },
+  });
+  t.after(cleanup);
+
+  assert.deepEqual(await invoke(state, win, "desktop:dictation-start", { lang: "en-US" }), { ok: true });
+  assert.deepEqual(await invoke(state, win, "desktop:meeting-transcribe-start", { lang: "en-US" }), { ok: true });
+  const [dictationChild, meetingChild] = state.children;
+
+  // Same-document and subframe navigations must NOT clear active page state.
+  win.webContents.emit("did-start-navigation", { url: hubUrl, isMainFrame: true, isSameDocument: true });
+  win.webContents.emit("did-start-navigation", { url: "https://other.example/", isMainFrame: false, isSameDocument: false });
+  assert.equal(dictationChild!.killed, false);
+  assert.equal(meetingChild!.killed, false);
+  assert.equal(live.length, 0);
+  assert.equal(rings.length, 0);
+  assert.equal(sandboxClosed, 0);
+
+  // Cross-document main-frame navigation with modern Electron details object only must clean everything up.
+  win.webContents.emit("did-start-navigation", { url: hubUrl, isMainFrame: true, isSameDocument: false });
+  assert.equal(dictationChild!.killed, true, "modern did-start-navigation details must cancel dictation");
+  assert.equal(meetingChild!.killed, true, "modern did-start-navigation details must cancel meeting transcription");
+  assert.equal(live.at(-1), "cleared");
+  assert.equal(rings.at(-1), "stop all");
+  assert.equal(sandboxClosed, 1);
+});
+
+test("throwing senderFrame accessors and throwing webContents.send fail closed during IPC and helper events", async t => {
+  const { state, installDesktopIPC, DesktopNotifications } = await loadIPCWithStubs(t);
+  const hubUrl = "https://hub.example/";
+  const win = createFakeWindow(hubUrl);
+  const cleanup = installDesktopIPC(win as unknown as BrowserWindow, makeDeps(hubUrl, new DesktopNotifications(() => {})));
+  t.after(cleanup);
+
+  // Event whose senderFrame getter throws (frame destroyed mid-dispatch in Electron).
+  const throwingFrameEvent: { sender: FakeWindow["webContents"]; returnValue?: unknown } = { sender: win.webContents };
+  Object.defineProperty(throwingFrameEvent, "senderFrame", {
+    get() { throw new TypeError("Render frame was disposed before WebFrameMain could be accessed"); },
+  });
+  for (const fn of win.webContents.ipc.listeners.get("desktop:presence") ?? []) fn(throwingFrameEvent);
+  assert.deepEqual(throwingFrameEvent.returnValue, { active: false, notifies: false });
+  assert.deepEqual(
+    await win.webContents.ipc.handlers.get("desktop:dictation-start")!(throwingFrameEvent, { lang: "en-US" }),
+    { ok: false, error: "unavailable" },
+  );
+
+  // Event whose senderFrame.detached getter throws.
+  const dyingFrame = {} as FakeFrame;
+  Object.defineProperty(dyingFrame, "detached", { get() { throw new TypeError("Object has been destroyed"); } });
+  const dyingEvent: { sender: FakeWindow["webContents"]; senderFrame: FakeFrame; returnValue?: unknown } = {
+    sender: win.webContents,
+    senderFrame: dyingFrame,
+  };
+  for (const fn of win.webContents.ipc.listeners.get("desktop:notify") ?? []) fn(dyingEvent, { title: "A", body: "b", tag: "t", route: "/s/1" });
+  assert.equal(dyingEvent.returnValue, false);
+
+  // Helper stdout event arriving while webContents.send throws (teardown race) must not throw out of readline.
+  assert.deepEqual(await invoke(state, win, "desktop:dictation-start", { lang: "en-US" }), { ok: true });
+  const child = state.children[0]!;
+  win.webContents.send = () => { throw new TypeError("Object has been destroyed"); };
+  assert.doesNotThrow(() => {
+    child.stdout.write(JSON.stringify({ type: "ready" }) + "\n");
+  });
 });
