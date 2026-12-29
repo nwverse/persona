@@ -662,7 +662,7 @@ func (h *resumeHarness) restartAfterSteps(ctx context.Context, lateEnd bool) {
 		h.comp.SettleLedger(ctx, "m1", proto.Session{SessionID: "s1", Status: proto.StatusIdle})
 	}
 	for range 2 {
-		New(h.host).Sweep(ctx, time.Now())
+		New(h.host, WithFinishRestart(h.fh.FinishRestart)).Sweep(ctx, time.Now())
 	}
 }
 
@@ -696,7 +696,102 @@ func TestRapidReviewAfterHandoff(t *testing.T) {
 		if h.row().State != want || h.sends() != sends || h.fs.claimCalls != sends {
 			t.Fatalf("%s after %+v: want state=%s sends=%d, got state=%s sends=%d claims=%d", end, steps, want, sends, h.row().State, h.sends(), h.fs.claimCalls)
 		}
+		if want != db.TurnResuming {
+			return
+		}
+		// Then the next continuation is interrupted too, behind what an earlier one still wrote.
+		parts := rapid.SliceOfN(rapid.SampledFrom([]string{"answer", "work", "narration", "thinking", "placeholder", "end"}), 0, 5).Draw(t, "earlier continuation")
+		if rapid.Bool().Draw(t, "killed command") {
+			parts = append(parts, "killed command")
+		}
+		wantState, wantSends := earlierContinuationVerdict(parts)
+		h.interruptAgainAfter(context.Background(), parts)
+		if h.row().State != wantState || h.sends() != wantSends {
+			t.Fatalf("earlier continuation %v: want state=%s sends=%d, got state=%s sends=%d", parts, wantState, wantSends, h.row().State, h.sends())
+		}
+		if wantState == db.TurnResuming {
+			deliveredContinuation(h)
+			h.restartAfterSteps(context.Background(), false)
+			if h.row().State != db.TurnNeedsManual || h.sends() != 3 {
+				t.Fatalf("attempt limit after %v: state=%s sends=%d", parts, h.row().State, h.sends())
+			}
+		}
 	})
+}
+
+// earlierContinuationVerdict says what an earlier continuation that wrote parts leaves of the turn: its answer
+// or its end counts unless it went on to new work.
+func earlierContinuationVerdict(parts []string) (string, int) {
+	answered, ended := false, false
+	for _, part := range parts {
+		switch part {
+		case "answer":
+			answered = true
+		case "end":
+			ended = true
+		case "work", "narration":
+			answered, ended = false, false
+		}
+	}
+	switch {
+	case answered:
+		return db.TurnDone, 2
+	case ended:
+		return db.TurnNeedsManual, 2
+	}
+	return db.TurnResuming, 3
+}
+
+// continuationItems are the transcript lines of one part of a continuation.
+func continuationItems(part string) []proto.Item {
+	assistant := proto.Item{Role: "assistant", Kind: proto.KindText}
+	switch part {
+	case "answer":
+		assistant.Text = "Everything is complete."
+	case "narration":
+		assistant.Text, assistant.Narration = "Checking the rest.", true
+	case "thinking":
+		assistant.Kind = proto.KindThinking
+	case "placeholder":
+		assistant.Text, assistant.RuntimePlaceholder = "No response requested.", true
+	case "end":
+		return []proto.Item{{Role: "system", Kind: "turn_duration"}}
+	case "work", "killed command":
+		tool := []proto.Item{
+			{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash"},
+			{Role: "user", Kind: proto.KindToolResult, Text: "ok"},
+		}
+		if part == "work" {
+			return tool
+		}
+		// A runtime can record a command that the restart killed only behind the interruption.
+		return append([]proto.Item{{Role: "system", Kind: proto.KindNotice, Text: transcript.InterruptedNotice}}, tool...)
+	}
+	return []proto.Item{assistant}
+}
+
+func (h *resumeHarness) addContinuationParts(parts []string) {
+	for _, part := range parts {
+		call := fmt.Sprintf("call-%d", h.fh.items[len(h.fh.items)-1].Seq+1)
+		for _, it := range continuationItems(part) {
+			it.Seq = h.fh.items[len(h.fh.items)-1].Seq + 1
+			it.ID = fmt.Sprintf("part-%d", it.Seq)
+			if it.Kind == proto.KindToolUse || it.Kind == proto.KindToolResult {
+				it.ToolUseID = call
+			}
+			h.fh.items = append(h.fh.items, it)
+		}
+	}
+}
+
+// interruptAgainAfter restarts during the first continuation, lets it write parts late, and restarts during the second.
+func (h *resumeHarness) interruptAgainAfter(ctx context.Context, parts []string) {
+	h.fh.execution.StopCause = proto.StopRestart
+	deliveredContinuation(h)
+	h.restartAfterSteps(ctx, false)
+	h.addContinuationParts(parts)
+	deliveredContinuation(h)
+	h.restartAfterSteps(ctx, false)
 }
 
 // TestReviewAfterHandoff keeps the minimized failures of TestRapidReviewAfterHandoff.
@@ -740,6 +835,67 @@ func TestReviewAfterHandoff(t *testing.T) {
 		h.restartAfterSteps(t.Context(), false)
 		if h.row().State != db.TurnDone || h.sends() != 0 {
 			t.Fatalf("a turn that ended after telling the owner was continued: state=%s sends=%d", h.row().State, h.sends())
+		}
+	})
+}
+
+// TestEarlierContinuationAnswer keeps the minimized failures of the repeated restart in TestRapidReviewAfterHandoff.
+func TestEarlierContinuationAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		parts []string
+		state string
+		sends int
+	}{
+		{[]string{"answer", "work"}, db.TurnResuming, 3},
+		{[]string{"answer", "narration"}, db.TurnResuming, 3},
+		{[]string{"answer", "end", "work"}, db.TurnResuming, 3},
+		{[]string{"answer", "end"}, db.TurnDone, 2},
+		{[]string{"answer", "placeholder"}, db.TurnDone, 2},
+		{[]string{"answer", "thinking"}, db.TurnDone, 2},
+		{[]string{"answer", "killed command"}, db.TurnDone, 2},
+		{[]string{"answer", "work", "answer"}, db.TurnDone, 2},
+		{[]string{"work", "end"}, db.TurnNeedsManual, 2},
+	} {
+		t.Run(strings.Join(tc.parts, " then "), func(t *testing.T) {
+			h := newResumeHarness()
+			h.restartAfterSteps(t.Context(), false)
+			h.interruptAgainAfter(t.Context(), tc.parts)
+			if h.row().State != tc.state || h.sends() != tc.sends {
+				t.Fatalf("want state=%s sends=%d, got state=%s sends=%d", tc.state, tc.sends, h.row().State, h.sends())
+			}
+		})
+	}
+	t.Run("resumed for the same work before", func(t *testing.T) {
+		h := newResumeHarness()
+		h.fh.execution.StopCause = proto.StopRestart
+		h.restartAfterSteps(t.Context(), false)
+		deliveredContinuation(h)
+		h.addContinuationParts([]string{"answer", "work"})
+		h.restartAfterSteps(t.Context(), false)
+		if h.sends() != 2 {
+			t.Fatalf("work after the answer was not continued: state=%s sends=%d", h.row().State, h.sends())
+		}
+		deliveredContinuation(h)
+		h.restartAfterSteps(t.Context(), false)
+		if h.row().State != db.TurnResuming || h.sends() != 3 {
+			t.Fatalf("the old answer settled the turn: state=%s sends=%d", h.row().State, h.sends())
+		}
+	})
+	t.Run("late answer before another continuation worked", func(t *testing.T) {
+		h := newResumeHarness()
+		h.restartAfterSteps(t.Context(), false)
+		h.interruptAgainAfter(t.Context(), nil)
+		// The answer of the first continuation is written behind its own prompt, before the second one.
+		at := slices.IndexFunc(h.fh.items, func(it proto.Item) bool { return it.ClientMsgID == h.fh.sentParams[1]["client_msg_id"] })
+		for i := at; i < len(h.fh.items); i++ {
+			h.fh.items[i].Seq++
+		}
+		h.fh.items = slices.Insert(h.fh.items, at, proto.Item{ID: "late", Seq: h.fh.items[at].Seq - 1, Role: "assistant", Kind: proto.KindText, Text: "Everything is complete."})
+		h.addContinuationParts([]string{"work"})
+		deliveredContinuation(h)
+		h.restartAfterSteps(t.Context(), false)
+		if h.row().State != db.TurnDone || h.sends() != 3 {
+			t.Fatalf("the late answer was lost: state=%s sends=%d", h.row().State, h.sends())
 		}
 	})
 }

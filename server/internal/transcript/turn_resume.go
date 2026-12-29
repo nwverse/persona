@@ -413,6 +413,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 	continuationPrompts := 0
 	currentIdentified := false
 	previousAnswered, previousEnded := false, false
+	answeredBefore, endedBefore, previousCut := false, false, false // of the earlier continuation being read
 	anonymous := false
 	ownerAnswered := false
 	answerEnded := false
@@ -489,6 +490,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 					// turn. Never borrow the answer of an unrelated inserted round.
 					anonymous = anonymous || it.ClientMsgID == ""
 					phase = phasePrevious
+					answeredBefore, endedBefore, previousCut = previousAnswered, previousEnded, false
 					continue
 				}
 				continuationPrompts++
@@ -591,6 +593,10 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 				ownerAnswered, answerEnded, out.failedAfterAnswer = true, false, false
 			}
 		case phasePrevious:
+			previousCut = previousCut || it.Kind == proto.KindNotice && it.Text == InterruptedNotice
+			if !previousCut && startsNewWork(it) {
+				previousAnswered, previousEnded = answeredBefore, endedBefore
+			}
 			if isFinalResumeAnswer(it) {
 				previousAnswered = true
 			}
@@ -795,6 +801,12 @@ func awaitingOwnerDecision(items []proto.Item) bool {
 func resumePlaceholder(it proto.Item) bool {
 	return it.RuntimePlaceholder && it.Role == "assistant" && !it.IsError &&
 		(it.Kind == proto.KindText || it.Kind == proto.KindThinking) && ReplyPlaceholder(it.Text)
+}
+
+// startsNewWork reports that an earlier continuation went on after what it had answered. Its late lines are
+// read after the fact, so thinking, an error or a result alone does not take a delivered answer back.
+func startsNewWork(it proto.Item) bool {
+	return it.Kind == proto.KindToolUse || it.Role == "assistant" && it.Kind == proto.KindText && it.Narration && !it.IsError
 }
 
 func clearsResumeAnswer(it proto.Item) bool {
