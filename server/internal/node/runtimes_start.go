@@ -260,6 +260,18 @@ func (n *Node) readonlyStartIDsBlocked(h *runtimeConn, protected bool, ids ...st
 	})
 }
 
+// Enforced sessions use the launcher's advertised plan mode for every turn.
+// Antigravity and launchers without plan enforce through a separate gate in default mode.
+func (h *runtimeConn) enforcedReadonlyMode(launcher string) string {
+	if h.agent() != agyAgent {
+		l, _ := h.launcherNamed(cmp.Or(launcher, h.helloLauncher()))
+		if l.PermissionModes.Has(proto.ModePlan) {
+			return proto.ModePlan
+		}
+	}
+	return proto.ModeDefault
+}
+
 // runtimeStartOn starts a session in runtime h (session.start): the directory, the first message, the launcher picked
 // and what the form chose with it (model, permission mode, effort), the kind of agent a launcher it does not have
 // starts (agent_type, caps.same_kind), the session to continue. Fields are sent only when set: a runtime that knows
@@ -312,7 +324,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		return nil, nil, readonlyStartUnsupported()
 	}
 	if enforceRO {
-		p.EnforceReadonly, p.PermissionMode = true, proto.ModeDefault
+		p.EnforceReadonly, p.PermissionMode = true, h.enforcedReadonlyMode(p.Launcher)
 	}
 	if wantEnforceRO && isEngineRuntime && !h.isDaemon() {
 		p.PermissionMode, p.EnforceReadonly = proto.ModePlan, true
@@ -519,7 +531,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 			return nil, nil, readonlyStartUnsupported()
 		}
 	}
-	if enforceRO && !h.isDaemon() && s.PermissionMode != "" && s.PermissionMode != proto.ModeDefault {
+	if enforceRO && !h.isDaemon() && s.PermissionMode != "" && s.PermissionMode != p.PermissionMode {
 		return nil, nil, n.refusedAnswer(ctx, h, p, s.SessionID, beforeOwned, readonlyStartUnsupported())
 	}
 	acceptedTranscript := runtimeextras.StartTranscriptPath(s.SessionID, row.Transcript, namesTranscript, n.transcriptPath)

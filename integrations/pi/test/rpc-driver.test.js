@@ -3564,6 +3564,7 @@ test('readonly + explicit writable mode is unsupported with zero spawns', async 
   const cases = [
     { session_id: 'readonly-writable-conflict-a', readonly: true, permission_mode: 'default' },
     { session_id: 'readonly-writable-conflict-b', enforce_readonly: true, permission_mode: 'bypassPermissions' },
+    { session_id: 'readonly-writable-conflict-c', enforce_readonly: true, permission_mode: 'default' },
   ]
   for (const params of cases) {
     const h = await harness(t)
@@ -3576,6 +3577,27 @@ test('readonly + explicit writable mode is unsupported with zero spawns', async 
     assert.equal(h.companion.getLive(params.session_id), null)
     assert.equal(h.companion.store.has(params.session_id), false)
   }
+})
+
+test('enforced plan start and resume use one session and never permit a writable override', async (t) => {
+  const h = await harness(t)
+  const id = 'enforced-plan'
+  const start = { cwd: h.dir, permission_mode: 'plan', enforce_readonly: true }
+  const call = (params) => h.n.peer.call('session.start', { ...start, ...params })
+  const first = await call({ session_id: id })
+  assert.equal(first.session.permission_mode, 'plan')
+  assert.equal(first.session.enforce_readonly, true)
+  const resumed = await call({ resume: id })
+  assert.equal(resumed.session.session_id, id)
+  assert.equal(resumed.session.permission_mode, 'plan')
+  assert.equal(resumed.session.enforce_readonly, true)
+  for (const permission_mode of ['default', 'bypassPermissions', 'unknown']) {
+    await assert.rejects(call({ resume: id, permission_mode }), { code: 'unsupported' })
+  }
+  await assert.rejects(call({ resume: 'missing' }), { code: 'not_found' })
+  await assert.rejects(call({ resume: id, session_id: 'other' }), { code: 'bad_request' })
+  assert.equal(h.clients.length, 1)
+  assert.equal(h.companion.store.get(id).permissionMode, 'plan')
 })
 
 test('readonly start is forced to plan and a mode-less restart keeps plan', async (t) => {

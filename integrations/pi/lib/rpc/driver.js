@@ -1592,7 +1592,14 @@ export function createPiCompanion(config = {}, deps = {}) {
 
     // Derive and validate the id BEFORE any directory/chmod/token/mount side
     // effect.
-    const id = typeof params.session_id === 'string' && params.session_id ? params.session_id : randomId()
+    // The node sends resume instead of session_id when continuing an existing
+    // session. Lock that row so its permission and sandbox bindings still apply.
+    const resuming = params.resume !== undefined
+    if (resuming && params.session_id && params.session_id !== params.resume) {
+      throw new RpcError('resume and session_id disagree', 'bad_request')
+    }
+    const id = resuming ? params.resume
+      : (typeof params.session_id === 'string' && params.session_id ? params.session_id : randomId())
     assertValidSessionId(id)
 
     return withSessionLock(id, async () => {
@@ -1656,6 +1663,7 @@ export function createPiCompanion(config = {}, deps = {}) {
       }
 
       const existing = store.get(id)
+      if (resuming && !existing) throw new RpcError('session not found', 'not_found')
       if (existing?.closed) {
         throw new RpcError('conversation retired; start a new session', 'conversation_retired')
       }

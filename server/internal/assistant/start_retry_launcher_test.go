@@ -244,6 +244,36 @@ func TestToolTaskRetryWithLauncher(t *testing.T) {
 	}
 }
 
+func TestTaskRetryReadonlyPiStartsOnce(t *testing.T) {
+	s, f := launcherRetryHub(t)
+	f.mu.Lock()
+	f.launcherList = append(f.launcherList, proto.Launcher{
+		Name: "pi-companion", Agent: "pi", Source: "pi-companion", EnforceReadonly: true,
+		PermissionModes: proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan, proto.ModeBypass),
+	})
+	f.mu.Unlock()
+	todo, _ := failOnWork(t, s, f, terminalRefusal(proto.CodeLauncherMissing, "work"))
+	if len(todo.Agents) != 0 {
+		t.Fatal("failed launch attached an Agent")
+	}
+	path := "/api/v1/todos/" + todo.ID + "/retry"
+	const retry = `{"launcher":"pi-companion"}`
+	if status, body := serveJSON(t, s, "POST", path, "en", retry); status != 200 {
+		t.Fatalf("retry: %d %v", status, body)
+	}
+	waitFor(t, "one Agent on the original task", func() bool {
+		return len(todoNow(s, todo.ID).Agents) == 1 && s.taskStarting.Load() == 0
+	})
+	if status, body := serveJSON(t, s, "POST", path, "en", retry); status != 409 {
+		t.Fatalf("duplicate retry: %d %v", status, body)
+	}
+	starts := f.started()
+	if len(starts) != 2 || starts[1]["launcher"] != "pi-companion" || starts[1]["permission_mode"] != proto.ModePlan ||
+		starts[1]["enforce_readonly"] != true || starts[1]["cwd"] != starts[0]["cwd"] || todoCount(s) != 1 {
+		t.Fatalf("want one failed start and one enforced retry on the same task, got %v", starts)
+	}
+}
+
 func TestRetryOnSwitchClearsStaleLauncherChoices(t *testing.T) {
 	s, _ := launcherRetryHub(t)
 	m := Device{ID: "box", Name: "box", Reachable: true, ClaudeVersion: "2.1.300"}
