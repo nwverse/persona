@@ -18,3 +18,17 @@ func TestComputeRulePrivacyTierUsesSupervisorDecisionOwnership(t *testing.T) {
 		t.Fatalf("supervisor decision did not use user-owned privacy mode: tier=%v reason=%q", tier, reason)
 	}
 }
+
+func TestEvaluateCountersOnlyProposesForSupervisorDecision(t *testing.T) {
+	r := dispLedgerRule("rule-counter", StatusActive)
+	r.SupervisorDecidedAt = "2026-12-30T00:00:00Z"
+	r.CounterCount = 3
+	r.CounterDays = []string{"2026-12-29"}
+	for i := 0; i < 3; i++ {
+		r.CounterEvents = append(r.CounterEvents, SightingEvent{ID: "counter-" + string(rune('a'+i)), Day: "2026-12-29"})
+	}
+	demoted, proposal := EvaluateCounters(r, []string{"2026-12-29"}, "2026-12-30")
+	if demoted || r.Status != StatusActive || proposal == nil || proposal.Kind != PropRuleReconcile {
+		t.Fatalf("supervisor counters demoted rule: demoted=%v status=%s proposal=%+v", demoted, r.Status, proposal)
+	}
+}
