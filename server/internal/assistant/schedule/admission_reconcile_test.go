@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -75,7 +76,9 @@ func admissionFixture(t *testing.T, count int) (*Component, *busyScheduleHost, *
 		Enabled: true, ArmedAt: due.Add(-time.Hour), MachineID: "mac", SessionID: "chat-a", CreatedBy: "assistant"}
 	cron := daily
 	cron.ID, cron.Repeat, cron.Time, cron.Cron, cron.SessionID = "cron", RepeatCron, "", "0 * * * *", "chat-b"
-	if err := store.PutSetting(t.Context(), TasksKey, []Task{daily, cron}[:count]); err != nil {
+	tasks := []Task{daily, cron}[:count]
+	host.models = models.New(kernelTaskModels{&busyModelsHost{store: base.MemStore()}, tasks})
+	if err := store.PutSetting(t.Context(), TasksKey, tasks); err != nil {
 		t.Fatal(err)
 	}
 	c.sched.Loaded = false
@@ -134,7 +137,7 @@ func TestAdmissionCommitDeadline(t *testing.T) {
 			sent[call.params["session_id"]]++
 		}
 		if sent["chat-a"] != 1 || sent["chat-b"] != 1 || host.sendCount() != 2 {
-			t.Fatalf("sends = %v", sent)
+			t.Fatalf("sends = %v, runs = %+v", sent, c.sched.Runs)
 		}
 	})
 }
