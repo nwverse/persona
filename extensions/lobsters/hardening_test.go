@@ -881,10 +881,22 @@ func TestRedactNetworkErrorCompositeAndEscapedJSON(t *testing.T) {
 			mustKeep: []string{"Authorization: [REDACTED]\r\nHost:example.com\r\nX-Keep: ok"},
 		},
 		{
-			name:     "unclosed quoted auth followed by compact quoted ETag header preserves header",
-			in:       "Authorization: Bearer \"unfinished\r\nETag:\"v1\"\r\nX-Keep:ok",
+			name:     "unclosed quoted auth followed by spaced quoted ETag header preserves header",
+			in:       "Authorization: Bearer \"unfinished\r\nETag: \"v1\"\r\nX-Keep:ok",
 			forbid:   []string{"unfinished"},
-			mustKeep: []string{"Authorization: [REDACTED]\r\nETag:\"v1\"\r\nX-Keep:ok"},
+			mustKeep: []string{"Authorization: [REDACTED]\r\nETag: \"v1\"\r\nX-Keep:ok"},
+		},
+		{
+			name:     "malformed unclosed multiline Basic auth with compact quoted credential continuation stays redacted",
+			in:       "Authorization: Basic \"alice\nuser:\"secret_tok_99\"\r\nX-Keep: ok",
+			forbid:   []string{"alice", "secret_tok_99"},
+			mustKeep: []string{"Authorization: [REDACTED]\r\nX-Keep: ok"},
+		},
+		{
+			name:     "unclosed quoted auth followed by compact Host and later compact quoted ETag preserves Host",
+			in:       "Authorization: Bearer \"unfinished\r\nHost:example.com\r\nETag:\"v1\"\r\nX-Keep: ok",
+			forbid:   []string{"unfinished"},
+			mustKeep: []string{"Authorization: [REDACTED]\r\nHost:example.com\r\nETag:\"v1\"\r\nX-Keep: ok"},
 		},
 		{
 			name:     "multiline quoted auth containing colon-delimited secret closing quote stays redacted",
@@ -974,7 +986,7 @@ func TestRedactNetworkErrorRapid(t *testing.T) {
 			`\"Proxy-Authorization\":`,
 			`\\\"Authorization\\\":`,
 		}).Draw(rt, "hdr")
-		hdrFormat := rapid.IntRange(0, 7).Draw(rt, "hdrFormat")
+		hdrFormat := rapid.IntRange(0, 8).Draw(rt, "hdrFormat")
 		withURL := rapid.Bool().Draw(rt, "withURL")
 		urlFormat := rapid.IntRange(0, 5).Draw(rt, "urlFormat")
 		withHdr := rapid.Bool().Draw(rt, "withHdr")
@@ -1022,6 +1034,9 @@ func TestRedactNetworkErrorRapid(t *testing.T) {
 			case 7:
 				// Multiline quoted Basic value with colon-delimited secret and standalone closing quote before compact header.
 				parts = append(parts, fmt.Sprintf("Authorization: Basic \"%s\nuser:%s\n\"\r\nHost:example.com\r\nX-Keep: ok", secretUser, secretTok))
+			case 8:
+				// Malformed unclosed multiline Basic value with compact quoted credential continuation (user:"secret").
+				parts = append(parts, fmt.Sprintf("Authorization: Basic \"%s\nuser:\"%s\"\r\nX-Keep: ok", secretUser, secretTok))
 			}
 		}
 		msg := strings.Join(parts, " ")
@@ -1052,10 +1067,10 @@ func TestRedactNetworkErrorRapid(t *testing.T) {
 			}
 		}
 		if withHdr {
-			if strings.Contains(got, secretTok) || ((hdrFormat == 2 || hdrFormat == 3 || hdrFormat == 5 || hdrFormat == 6 || hdrFormat == 7) && strings.Contains(got, secretUser)) {
+			if strings.Contains(got, secretTok) || ((hdrFormat == 2 || hdrFormat == 3 || hdrFormat == 5 || hdrFormat == 6 || hdrFormat == 7 || hdrFormat == 8) && strings.Contains(got, secretUser)) {
 				rt.Fatalf("auth header secret leaked: in=%q out=%q", msg, got)
 			}
-			if (hdrFormat == 3 || hdrFormat == 4 || hdrFormat == 6 || hdrFormat == 7) && !strings.Contains(got, "\r\nX-Keep: ok") {
+			if (hdrFormat == 3 || hdrFormat == 4 || hdrFormat == 6 || hdrFormat == 7 || hdrFormat == 8) && !strings.Contains(got, "\r\nX-Keep: ok") {
 				rt.Fatalf("following header line lost: in=%q out=%q", msg, got)
 			}
 			if hdrFormat == 7 && !strings.Contains(got, "\r\nHost:example.com") {

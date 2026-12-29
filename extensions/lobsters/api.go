@@ -647,7 +647,7 @@ func hasUnmatchedClosingQuoteAhead(s string, pos int, openQuote byte) bool {
 				quotes++
 			}
 		}
-		if quotes%2 != 0 {
+		if (lineStart == pos && quotes > 0) || quotes%2 != 0 {
 			return true
 		}
 		if j >= len(s) {
