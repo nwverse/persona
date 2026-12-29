@@ -134,6 +134,22 @@ the owner configured there. The setting is per assistant, independent of the mod
 retries (including waiting or older saved plans). It does not restart or change running Agents. Ordinary explicit plan
 starts and helpers preserving their caller's permissions are unchanged.
 
+The setting never loosens an Agent that takes over after a message to a stopped task, or a timed-out one that resumes in
+its own session (#46122). Either works on instructions alone only if the launch record says that the Agent before it did,
+the setting is still `prompt` (`FollowReadonlyMode`) and nobody approved the task on a card (below); one that takes over
+then gets the first-message constraint too. A session resumed with protection is recorded as protected, so switching back
+to `prompt` later does not loosen the next Agent. Without a launch record a new Agent is enforced when the stopped one
+reported `plan`, as every protected session does, and a resumed session keeps what its node remembers.
+
+An owner's card is a limit (#46122). It names one permission, `plan` for read-only work, and an Agent on instructions alone
+may run in a wider one. Once the owner started a task from its card, handed it over or granted its launch, every Agent that
+goes on with it is therefore enforced under either setting: one that takes over, a session that resumes and a read-only
+pipeline stage (`permconfirm.FollowupReadonlyMode`). The task's own first Agent still follows the setting and starts in the `plan`
+its card named. A plan that cannot be read counts as approved.
+
+A task dispatched again with `continues` is a start of its own and follows the setting of the moment, and so does a child
+from `task_spawn`. Read-only pipeline stages follow it as each one starts ([collaboration roles](collaboration-roles.md)).
+
 `persona_settings` list/get/set exposes the effective value. `GET /api/v1/assistant` returns `readonly_mode` as `sandbox`
 or `prompt`, including the default when unset; `PUT /api/v1/assistant` accepts the same values. Writes require a full-role
 caller and an explicit matching manager header or query parameter, as for `default_permission_mode`; other values and
@@ -163,9 +179,17 @@ promise that the runtime writes no session metadata or plan files, and it does n
 change by the user.
 
 Health-space plans and mixed plans still wait for Start. Clients show the Read-only requested label on a waiting plan and
-collapse a started plan to "Started N tasks". The saved task's `permission` is the actual launch mode:
+collapse a started plan to "Started N tasks". The saved task's `permission` is the launch mode the task asks for:
 `bypassPermissions` for Claude and an Auto Accept provider, and, by default, `plan` for Codex read-only tasks
 (`default` in `prompt` mode).
+
+What runs can differ: in `sandbox` mode a node starts a read-only Claude Code task in `default` mode behind its
+read-only hook. Antigravity runs in `default` in its own sandbox. Any other runtime that guards itself, such as Pi's RPC
+companion, runs in `plan` when its launcher lists that mode and in `default` otherwise. The `task_plan` receipt
+therefore names both facts for a read-only task (#46122): `readonly_mode`, which is `sandbox` when writes are blocked
+and `prompt` when only the instruction asks not to write, and the `permission_mode` the Agent runs in. A task that also
+names `capability: "full"` or `permission: "bypassPermissions"` is still read-only; the receipt says so and points to
+`readonly: false` (`server/internal/assistant/dispatchcap/readonly_receipt.go`).
 
 ## Data model
 
@@ -2151,10 +2175,10 @@ mistakes came back, what background the owner had to add, which steps wasted tim
 go better. The answers become lessons that new tasks of the same project get by themselves, so nobody has to remember
 them.
 
-- **Switch**: "Learn from finished tasks" (Settings › Persona; `task_lessons` in `GET/PUT /api/v1/assistant`;
-  `persona_settings` key `assistant.task_lessons`, approved on the phone), **off by default**. Off, nothing here runs: no
-  model call, no lesson written, and every first prompt is byte for byte what it was. Lessons learned before stay on
-  their projects' pages, where they can still be edited or deleted.
+- **Switch**: "Learn from finished tasks" (Settings › Memory; `task_lessons` in `GET/PUT /api/v1/assistant`;
+  `persona_settings` key `assistant.task_lessons`, approved on the phone), **on by default**. Turning it off stops future
+  retrospectives and prompt injection: no model call, no lesson written, and every first prompt omits learned lessons.
+  Lessons learned before stay on their projects' pages, where they can still be edited or deleted.
 - **When**: a supervised task (one with a supervision ledger) is accepted (`task_review` `accepted`, in `reviewDoneTodo`
   beside the outcome and the learned estimate). It runs in the background, so the acceptance answer never waits for it.
   A rework round triggers nothing by itself: its review is read when the task is accepted. Cancelled tasks, failed
