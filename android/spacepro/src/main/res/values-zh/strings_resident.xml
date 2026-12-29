@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="spacepro_voice_error_muted">麦克风已静音，取消静音后再说。</string>
+    <string name="spacepro_voice_error_off_head">戴上头显后才能说话。</string>
+    <string name="spacepro_voice_error_meeting">正在开会，语音已停用，请用捏合操作。</string>
+    <string name="spacepro_voice_error_window_hidden">只有看得到 Persona 窗口时才能用语音。</string>
+    <string name="spacepro_voice_error_streaming">串流时语音已停用，因为之前打断过电脑的声音。</string>
+    <string name="spacepro_voice_error_occupied">麦克风正被其他应用占用，刚才没有听到声音。请重新按住再试。</string>
+    <string name="spacepro_resident_service_channel">头显助手</string>
+    <string name="spacepro_resident_service_channel_description">戴着头显时保持 Persona 连接</string>
+    <string name="spacepro_resident_service_starting">正在启动</string>
+    <string name="spacepro_resident_service_ready">已连接，提醒会出现在这里。</string>
+    <string name="spacepro_resident_service_syncing">正在检查连接</string>
+    <string name="spacepro_resident_service_removing">头显刚摘下</string>
+    <string name="spacepro_resident_service_off_head">头显未佩戴，提醒会发到手机。</string>
+    <string name="spacepro_resident_mic_busy">麦克风正用于听写，请先结束听写。</string>
+    <string name="spacepro_resident_not_heard">没有识别到内容，请按住再说一次。</string>
+    <string name="spacepro_resident_undone">已撤回，没有发送。</string>
+    <string name="spacepro_resident_sending">3 秒后发送：%1$s</string>
+    <string name="spacepro_resident_sent">已发给 Persona。</string>
+    <string name="spacepro_resident_not_sent">没有发出，Persona 未连接。</string>
+    <string name="spacepro_resident_pinch_to_approve">语音不能批准，请在卡片上捏合“同意”。</string>
+    <string name="spacepro_resident_denied">已拒绝。</string>
+    <string name="spacepro_resident_put_aside">先放一边了，这件事仍在等你处理。</string>
+    <string name="spacepro_resident_card_over">这张卡片已经失效。</string>
+    <string name="spacepro_resident_approval_sent">已提交同意；如果没有生效，卡片会再次出现。</string>
+    <string name="spacepro_resident_local_done">已完成：%1$s</string>
+    <string name="spacepro_resident_local_value">%1$s：当前 %2$s</string>
+    <string name="spacepro_resident_local_unverified">已请求，但无法确认结果：%1$s</string>
+    <string name="spacepro_resident_local_failed">头显无法完成：%1$s</string>
+    <string name="spacepro_resident_undo">撤回</string>
+    <string name="spacepro_resident_expand">打开</string>
+    <string name="spacepro_resident_waiting_for_mic">正在等待麦克风</string>
+    <string name="spacepro_resident_listening">正在听</string>
+    <string name="spacepro_resident_listening_shared">正在听，其他应用也在使用麦克风。</string>
+    <string name="spacepro_resident_recognizing">正在识别</string>
+    <string name="spacepro_resident_checking">正在确认是否仍待处理</string>
+    <string name="spacepro_resident_pinch_only">语音可以拒绝，批准只能捏合。</string>
+    <string name="spacepro_resident_open_to_answer">打开后再处理。</string>
+    <string name="spacepro_resident_later">稍后</string>
+    <string name="spacepro_resident_open">查看</string>
+    <string name="spacepro_resident_deny">拒绝</string>
+    <string name="spacepro_resident_approve">同意</string>
+    <string name="spacepro_resident_secret_title">请在电脑上确认</string>
+    <string name="spacepro_resident_secret_body">涉及密码或登录，这里不显示具体内容。</string>
+    <string name="spacepro_resident_backlog_body">都是没戴头显时收到的。</string>
+    <string name="spacepro_resident_anchor_setting">侧边微锚点</string>
+    <string name="spacepro_resident_anchor_setting_hint">窗口旁的小条：按住说话，轻捏打开概览。</string>
+    <string name="spacepro_resident_tools_setting">允许 Persona 控制这台头显</string>
+    <string name="spacepro_resident_tools_setting_hint">默认关闭。开启后，Persona 也只能使用你在下面打开的操作。</string>
+    <string name="spacepro_resident_tool_status">读取电量、音量和网络</string>
+    <string name="spacepro_resident_tool_volume">调节音量</string>
+    <string name="spacepro_resident_tool_brightness">调节亮度</string>
+    <string name="spacepro_resident_tool_app">打开应用</string>
+    <string name="spacepro_resident_tool_media">控制播放</string>
+    <string name="spacepro_resident_tool_timer">启动定时器</string>
+    <string name="spacepro_resident_tool_screenshot">读取最新截图</string>
+    <string name="spacepro_resident_tool_settings">打开系统设置页面</string>
+    <plurals name="spacepro_resident_anchor_description">
+        <item quantity="other">Persona 微锚点，%1$d 项等你处理</item>
+    </plurals>
+    <plurals name="spacepro_resident_backlog_title">
+        <item quantity="other">有 %1$d 项等你处理</item>
+    </plurals>
+</resources>

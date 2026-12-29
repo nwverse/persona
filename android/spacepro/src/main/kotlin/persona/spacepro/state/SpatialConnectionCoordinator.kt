@@ -122,6 +122,8 @@ internal class SpatialConnectionCoordinator(
     private val onFinalizeCancelVoice: (Long) -> Unit,
     private val onEnsureTerminalPreview: (SessionKey, Long?, Boolean) -> Unit,
     private val onRefreshSessionReview: (SessionKey) -> Unit,
+    /** The headset link of one hub connection; null in tests that do not exercise the resident assistant. */
+    private val residentLink: SpatialResidentHubLink? = null,
 ) {
     private val pairing = PairingJobs(runtime.hubStorageLock)
     private var pendingExternalPairing: ParsedPairingInput? = null
@@ -274,6 +276,25 @@ internal class SpatialConnectionCoordinator(
     internal fun advanceLifecycleGenForTest(): Long = synchronized(runtime.hubStorageLock) {
         runtime.lifecycleGen += 1L
         runtime.lifecycleGen
+    }
+
+    /** One small read over the existing connection: proves it still works and brings the pending cards up to date. */
+    suspend fun fetchPendingInteractions(expectedHubGen: Long): List<Interaction>? {
+        val transport = synchronized(runtime.hubStorageLock) {
+            runtime.activeChatTransport.takeIf { runtime.lifecycleGen == expectedHubGen }
+        } ?: return null
+        val pending = try {
+            transport.interactions()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return null
+        }
+        synchronized(runtime.hubStorageLock) {
+            if (runtime.lifecycleGen != expectedHubGen) return null
+            state.update { it.withPendingInteractions(pending) }
+        }
+        return pending
     }
 
     fun requestLiveSnapshotRefresh(
@@ -1116,6 +1137,8 @@ internal class SpatialConnectionCoordinator(
             systemOrigins = systemOrigins,
             deviceId = deviceId,
             tunnels = sshTunnel.tunnelsFor(hubId, activeAddress),
+            clientFeatures = setOf(SpatialResidentFrames.PRESENCE_FEATURE),
+            deviceFormFactor = SpatialResidentFrames.FORM_FACTOR,
         )
         lateinit var chatTransport: HubChatTransport
         lateinit var messageTransport: HttpMessageTransport
@@ -1125,6 +1148,7 @@ internal class SpatialConnectionCoordinator(
             config = config,
             initialNetwork = lastKnownNetwork,
             onReady = { conn ->
+                residentLink?.onSocketReady(conn, hubGen)
                 // Reset any stale prior-socket grants ONCE while preserving terminals already subscribed on this
                 // exact socket generation, and immediately resubscribe remaining tracked terminals BEFORE HTTP
                 // hydration starts so slow HTTP calls or the 8s onReady timeout never strand terminal streams.
@@ -1142,7 +1166,7 @@ internal class SpatialConnectionCoordinator(
                     )
                 }
                 swarmBoardCoordinator.onHubReconnected(hubGen)
-                refreshLiveSnapshot(
+                val refreshed = refreshLiveSnapshot(
                     hubGen = hubGen,
                     connection = conn,
                     hubScope = hubScope,
@@ -1152,10 +1176,12 @@ internal class SpatialConnectionCoordinator(
                     terminalTransport = terminalTransport,
                     inboxTransport = inboxTransport,
                 )
+                if (refreshed) residentLink?.onSnapshotReady(hubGen)
             },
             connectOnCreation = false,
             ways = sshTunnel.ways,
         )
+        residentLink?.onConnectionCreated(connection, deviceId, hubGen, childScope)
         chatTransport = HubChatTransport(connection)
         messageTransport = HttpMessageTransport(hubScope, connection, childScope)
         terminalTransport = HubTerminalTransport(connection)

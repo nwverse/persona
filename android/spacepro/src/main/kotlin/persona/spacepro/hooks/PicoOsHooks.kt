@@ -350,10 +350,10 @@ object PicoOsHooks {
             )
             return opened
         }
-        val bundle = focusEpoch?.takeIf { it >= 0L }?.let { epoch ->
-            Bundle().apply { putLong(EXTRA_FOCUS_EPOCH, epoch) }
-        }
         val result: Any? = try {
+            val bundle = focusEpoch?.takeIf { it >= 0L }?.let { epoch ->
+                Bundle().apply { putLong(EXTRA_FOCUS_EPOCH, epoch) }
+            }
             if (bundle != null) {
                 context.openWindowContainer(id = OVERVIEW_WINDOW_ID, tag = OVERVIEW_WINDOW_TAG, bundle = bundle)
             } else {

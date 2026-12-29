@@ -365,7 +365,8 @@ class SpaceProWave33ExtensionsManagerTest {
             coordinator.requestSetEnabled("feishu-connector", enabled = false, cascade = true, expectedHubGen = 1L)
             awaitCondition { !state.value.extensions.mutatingExtension && state.value.extensions.selectedDetail?.extension?.enabled == false }
             assertEquals(SpatialExtensionNoticeKind.CascadeDisabled, state.value.extensions.feedback?.noticeKind)
-            assertEquals(1, refreshListCalls.get())
+            // The refresh is requested after the state is published, outside the lock.
+            awaitCondition { refreshListCalls.get() == 1 }
             assertEquals("disabled", state.value.hubParity.extensions.first { it.id == "feishu-connector" }.status)
 
             // 3. Per-extension auto-upgrade & contribution switch preserve unsaved config draft!

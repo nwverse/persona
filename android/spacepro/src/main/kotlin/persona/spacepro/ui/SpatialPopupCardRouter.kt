@@ -4,8 +4,6 @@ import java.util.Locale
 import persona.core.contracts.Interaction
 import persona.core.contracts.NotifyEvent
 import persona.core.contracts.parseTime
-import persona.core.domain.answer.ApprovalImpact
-import persona.core.domain.answer.approvalImpact
 import persona.spacepro.state.PopupSuppression
 
 /** Where a resident card appears in space. */
@@ -62,8 +60,17 @@ data class PopupItem(
     val secret: Boolean = false,
     val blocking: Boolean = false,
     val createdAtMs: Long,
+    /** The hub's own `created_at` text, echoed unchanged in receipts: the alert lease is matched on the exact instant. */
+    val createdAt: String? = null,
+    /** Whether a single pinch can answer it. Everything else opens the full card instead. */
+    val approvable: Boolean = false,
 ) {
     val requiresPinch: Boolean get() = l2
+
+    /** Whether the hub can hold an alert for this card, so that showing it is worth a receipt. */
+    val acceptsReceipt: Boolean
+        get() = source == PopupSource.Interaction || kind == "interaction" ||
+            id.startsWith(SpatialPopupCardRouter.TODO_ASK_CARD_PREFIX)
 
     /** Only a blocking approval (urgent, no timeout, not secret) auto-reopens once after 20 s. */
     val autoReopenEligible: Boolean get() = priority == PopupPriority.Urgent && timeoutMs == null && !secret
@@ -178,6 +185,9 @@ class SpatialPopupCardRouter(
         if (kind == "interaction") {
             val interactionId = event.interactionId?.trim().orEmpty()
             val interaction = pendingInteractions.firstOrNull { it.id == interactionId }
+            // The hub broadcasts the interaction first and opens the alert lease with this event. A receipt sent for a
+            // card that was already on screen arrived before the lease existed, so it is repeated here.
+            repeatReceiptIfShown(interactionId)
             if (interaction != null) {
                 val item = popupItemFromInteraction(interaction, nowMs)
                     ?: return PopupDecision.Ignored("filtered_interaction")
@@ -225,7 +235,8 @@ class SpatialPopupCardRouter(
             }
             return enqueue(replacement, nowMs, suppression)
         }
-        val id = event.id?.trim()?.takeIf { it.isNotEmpty() } ?: deliveryId ?: nextSyntheticId(kind)
+        val todoCardId = event.todoId?.trim()?.takeIf { it.isNotEmpty() }?.let { TODO_ASK_CARD_PREFIX + it }
+        val id = todoCardId ?: event.id?.trim()?.takeIf { it.isNotEmpty() } ?: deliveryId ?: nextSyntheticId(kind)
         if (state.pendingItems.any { it.id == id }) return PopupDecision.Duplicate(id)
         val item = PopupItem(
             id = id,
@@ -250,7 +261,13 @@ class SpatialPopupCardRouter(
         suppression: PopupSuppression = state.suppression,
     ): PopupDecision {
         val item = popupItemFromInteraction(interaction, nowMs) ?: return PopupDecision.Ignored("filtered_interaction")
-        if (state.pendingItems.any { it.id == item.id }) return PopupDecision.Duplicate(item.id)
+        val existing = state.pendingItems.firstOrNull { it.id == item.id }
+        if (existing != null) {
+            // A notify frame can overtake the interaction; its placeholder has no actions, so the full card replaces it.
+            if (existing.source == PopupSource.Interaction) return PopupDecision.Duplicate(item.id)
+            replacePending(item.id, item)
+            return PopupDecision.Replaced(item)
+        }
         return enqueue(item, nowMs, suppression)
     }
 
@@ -270,6 +287,41 @@ class SpatialPopupCardRouter(
         publish(state.copy(activeCard = updated))
         onFirstFrameShownReceipt(updated.item)
         return true
+    }
+
+    /** Drops cards the hub no longer lists as pending, e.g. answered elsewhere while this socket was down. */
+    @Synchronized
+    fun reconcile(pendingIds: Set<String>, nowMs: Long): Int {
+        val gone = state.pendingItems.filter { it.source == PopupSource.Interaction && it.id !in pendingIds }
+        return gone.count { removeItem(it.id, PopupHideReason.Resolved, nowMs) }
+    }
+
+    /** One card that stands for the whole backlog collected while the headset was off. */
+    @Synchronized
+    fun showBacklogSummary(count: Int, nowMs: Long): PopupDecision {
+        val _ = removeItem(BACKLOG_SUMMARY_ID, PopupHideReason.Resolved, nowMs)
+        return enqueue(
+            PopupItem(
+                id = BACKLOG_SUMMARY_ID,
+                source = PopupSource.Notify,
+                kind = BACKLOG_SUMMARY_KIND,
+                machineId = "",
+                sessionId = "",
+                title = count.toString(),
+                body = "",
+                priority = PopupPriority.Normal,
+                placement = PopupPlacement.BelowGaze,
+                timeoutMs = NORMAL_CARD_TIMEOUT_MS,
+                createdAtMs = nowMs,
+            ),
+            nowMs,
+            state.suppression,
+        )
+    }
+
+    private fun repeatReceiptIfShown(itemId: String) {
+        val card = state.activeCard ?: return
+        if (card.item.id == itemId && card.firstFrameShownAtMs != null) onFirstFrameShownReceipt(card.item)
     }
 
     /** Gaze hover only highlights the card; it never triggers an action. */
@@ -650,6 +702,10 @@ class SpatialPopupCardRouter(
         const val URGENT_REOPEN_AFTER_MS = 20_000L
         const val MAX_AUTO_REOPEN = 1
         const val RECENT_USER_ACTION_MS = 5_000L
+        /** The hub's card id for a to-do decision (`assistantwire.TodoAskCardID`); receipts must name it. */
+        const val TODO_ASK_CARD_PREFIX = "todo-ask:"
+        const val BACKLOG_SUMMARY_ID = "resident-backlog-summary"
+        const val BACKLOG_SUMMARY_KIND = "backlog_summary"
 
         private val APPROVE_PHRASES = setOf(
             "同意", "允许", "批准", "确认", "确认同意", "可以", "好", "好的", "approve", "allow", "yes", "ok",
@@ -732,30 +788,29 @@ internal fun popupItemFromInteraction(interaction: Interaction, nowMs: Long): Po
         secret = secret,
         blocking = priority == PopupPriority.Urgent && timeoutMs == null,
         createdAtMs = parseTime(interaction.createdAt)?.toEpochMilli() ?: nowMs,
+        createdAt = interaction.createdAt?.takeIf(String::isNotBlank),
+        approvable = kind == "permission" && !secret &&
+            interaction.editableText.isNullOrEmpty() && interaction.senderOptions.isNullOrEmpty(),
     )
 }
 
 /**
- * L2 classification for approvals: plans, outward sends / editable drafts / sender options, decision classes the hub marks
- * outward, money, irreversible or in-person, and anything the conservative domain impact classifier flags above local.
+ * Whether [interaction] may only be approved with a pinch. This mirrors the hub's `voiceInteractionIsL2`
+ * (`server/internal/hub/headset_presence.go`) so both gates refuse the same cards: every permission, plan and screen
+ * card, anything outward, secret or irreversible, and any decision class this build does not know.
  */
 internal fun isL2Interaction(interaction: Interaction): Boolean {
-    if (interaction.kind == "plan") return true
-    if (interaction.kind != "permission" && interaction.kind != "screen") return false
-    if (interaction.outwardWrite == true) return true
-    if (!interaction.editableText.isNullOrEmpty()) return true
-    if (!interaction.senderOptions.isNullOrEmpty()) return true
-    if (interaction.decisionClass in setOf("outward", "money", "irreversible", "in_person")) return true
-    return when (approvalImpact(interaction)) {
-        ApprovalImpact.Send,
-        ApprovalImpact.External,
-        ApprovalImpact.Push,
-        ApprovalImpact.Publish,
-        ApprovalImpact.Deploy,
-        ApprovalImpact.Money,
-        ApprovalImpact.Irreversible,
-        ApprovalImpact.InPerson,
-        -> true
-        else -> false
-    }
+    if (interaction.kind in L2_KINDS) return true
+    if (interaction.outwardWrite == true || interaction.secret == true || interaction.ownerProposal == true) return true
+    if (interaction.isSecretRun || interaction.isSecretHandoff) return true
+    if (interaction.reversible == false) return true
+    if (!interaction.editableText.isNullOrEmpty() || !interaction.senderOptions.isNullOrEmpty()) return true
+    val decisionClass = interaction.decisionClass
+    if (!decisionClass.isNullOrEmpty() && decisionClass !in LOCAL_DECISION_CLASSES) return true
+    return interaction.toolName?.lowercase(Locale.ROOT) in GESTURE_ONLY_TOOLS
 }
+
+private val L2_KINDS = setOf("permission", "plan", "screen")
+private val LOCAL_DECISION_CLASSES = setOf("direction", "owner_knows")
+private val GESTURE_ONLY_TOOLS =
+    setOf("secret_run", "secret_handoff", "command_input", "secret_store", "personal_unlock", "auth_relay", "ui_confirm")

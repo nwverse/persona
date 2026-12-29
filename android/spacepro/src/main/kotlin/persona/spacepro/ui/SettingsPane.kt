@@ -77,6 +77,7 @@ fun SettingsPane(
     serverSettingsActions: ServerSettingsActions? = null,
     prepareWebViewSession: suspend (hubUrl: String, fallbackToken: String, forceRefresh: Boolean) -> HubWebViewAuth.WebViewAuthSession? =
         { _, token, _ -> HubWebViewAuth.WebViewAuthSession(token = token, tokenId = null, isDedicatedWebToken = false) },
+    residentSection: @Composable () -> Unit = {},
 ) {
     val palette = LocalSpatialPalette.current
     Column(
@@ -155,6 +156,7 @@ fun SettingsPane(
                     SettingsSection.About -> AboutAndSpatialCard(
                         onLaunchSystemQr = onLaunchSystemQr,
                         onOpenVoiceOrb = onOpenVoiceOrb,
+                        residentSection = residentSection,
                     )
                 }
             }
@@ -524,6 +526,7 @@ private fun LanguageAndAppearanceSettingsCard(
 private fun AboutAndSpatialCard(
     onLaunchSystemQr: () -> Unit,
     onOpenVoiceOrb: () -> Unit,
+    residentSection: @Composable () -> Unit,
 ) {
     val palette = LocalSpatialPalette.current
     LazyColumn(
@@ -583,6 +586,7 @@ private fun AboutAndSpatialCard(
                 color = PicoTheme.colorScheme.labelPrimary,
             )
         }
+        item(key = "resident-assistant") { residentSection() }
         item(key = "app-functions-status") { AppFunctionsStatusLine() }
         items(PicoOsHooks.declaredFunctions, key = { it.id }) { spec ->
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {

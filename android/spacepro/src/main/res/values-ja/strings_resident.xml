@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="spacepro_voice_error_muted">マイクがミュートされています。解除してから話してください。</string>
+    <string name="spacepro_voice_error_off_head">ヘッドセットを装着してから話してください。</string>
+    <string name="spacepro_voice_error_meeting">会議中のため音声は使えません。ピンチで操作してください。</string>
+    <string name="spacepro_voice_error_window_hidden">Persona のウィンドウが見えているときだけ音声を使えます。</string>
+    <string name="spacepro_voice_error_streaming">以前パソコンの音声を中断したため、ストリーミング中は音声を使えません。</string>
+    <string name="spacepro_voice_error_occupied">他のアプリがマイクを使っているため、音声を聞き取れませんでした。もう一度長押ししてください。</string>
+    <string name="spacepro_resident_service_channel">ヘッドセットアシスタント</string>
+    <string name="spacepro_resident_service_channel_description">ヘッドセットの装着中に Persona の接続を保ちます</string>
+    <string name="spacepro_resident_service_starting">起動中</string>
+    <string name="spacepro_resident_service_ready">接続済みです。通知はここに表示されます。</string>
+    <string name="spacepro_resident_service_syncing">接続を確認中</string>
+    <string name="spacepro_resident_service_removing">ヘッドセットを外しました</string>
+    <string name="spacepro_resident_service_off_head">未装着です。通知はスマートフォンに届きます。</string>
+    <string name="spacepro_resident_mic_busy">マイクは音声入力で使用中です。先に終了してください。</string>
+    <string name="spacepro_resident_not_heard">聞き取れませんでした。長押ししてもう一度話してください。</string>
+    <string name="spacepro_resident_undone">取り消しました。送信していません。</string>
+    <string name="spacepro_resident_sending">3 秒後に送信します: %1$s</string>
+    <string name="spacepro_resident_sent">Persona に送信しました。</string>
+    <string name="spacepro_resident_not_sent">送信できませんでした。Persona に接続されていません。</string>
+    <string name="spacepro_resident_pinch_to_approve">音声では承認できません。カードの「承認」をピンチしてください。</string>
+    <string name="spacepro_resident_denied">拒否しました。</string>
+    <string name="spacepro_resident_put_aside">後回しにしました。対応待ちのままです。</string>
+    <string name="spacepro_resident_card_over">このカードはすでに無効です。</string>
+    <string name="spacepro_resident_approval_sent">承認を送信しました。反映されなければカードを再表示します。</string>
+    <string name="spacepro_resident_local_done">完了: %1$s</string>
+    <string name="spacepro_resident_local_value">%1$s: 現在 %2$s</string>
+    <string name="spacepro_resident_local_unverified">要求しましたが、結果を確認できません: %1$s</string>
+    <string name="spacepro_resident_local_failed">ヘッドセットで実行できませんでした: %1$s</string>
+    <string name="spacepro_resident_undo">取り消す</string>
+    <string name="spacepro_resident_expand">開く</string>
+    <string name="spacepro_resident_waiting_for_mic">マイクを待っています</string>
+    <string name="spacepro_resident_listening">聞いています</string>
+    <string name="spacepro_resident_listening_shared">聞いています。他のアプリもマイクを使用中です。</string>
+    <string name="spacepro_resident_recognizing">認識中</string>
+    <string name="spacepro_resident_checking">まだ対応待ちか確認中</string>
+    <string name="spacepro_resident_pinch_only">音声で拒否できますが、承認はピンチのみです。</string>
+    <string name="spacepro_resident_open_to_answer">開いて対応してください。</string>
+    <string name="spacepro_resident_later">後で</string>
+    <string name="spacepro_resident_open">表示</string>
+    <string name="spacepro_resident_deny">拒否</string>
+    <string name="spacepro_resident_approve">承認</string>
+    <string name="spacepro_resident_secret_title">パソコンで確認してください</string>
+    <string name="spacepro_resident_secret_body">パスワードまたはサインインに関するため、ここには詳細を表示しません。</string>
+    <string name="spacepro_resident_backlog_body">ヘッドセットを外している間に届きました。</string>
+    <string name="spacepro_resident_anchor_setting">サイドアンカー</string>
+    <string name="spacepro_resident_anchor_setting_hint">ウィンドウ横の小さなバーです。長押しで話し、ピンチで概要を開きます。</string>
+    <string name="spacepro_resident_tools_setting">Persona にこのヘッドセットの操作を許可</string>
+    <string name="spacepro_resident_tools_setting_hint">初期設定はオフです。オンにしても、下で有効にした操作だけを使えます。</string>
+    <string name="spacepro_resident_tool_status">バッテリー、音量、ネットワークの確認</string>
+    <string name="spacepro_resident_tool_volume">音量の変更</string>
+    <string name="spacepro_resident_tool_brightness">明るさの変更</string>
+    <string name="spacepro_resident_tool_app">アプリを開く</string>
+    <string name="spacepro_resident_tool_media">再生の操作</string>
+    <string name="spacepro_resident_tool_timer">タイマーの開始</string>
+    <string name="spacepro_resident_tool_screenshot">最新のスクリーンショットの読み取り</string>
+    <string name="spacepro_resident_tool_settings">システム設定画面を開く</string>
+    <plurals name="spacepro_resident_anchor_description">
+        <item quantity="other">Persona アンカー、対応待ち %1$d 件</item>
+    </plurals>
+    <plurals name="spacepro_resident_backlog_title">
+        <item quantity="other">対応待ちが %1$d 件あります</item>
+    </plurals>
+</resources>

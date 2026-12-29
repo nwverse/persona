@@ -260,6 +260,10 @@ data class VoiceOrbState(
     val inputRouteLabel: String = "",
     val captureToken: Long = 0L,
     val stateSeq: Long = 0L,
+    /** True once this capture delivered a real, non-zero frame; the UI must not claim to hear anything before that. */
+    val audibleFrameReceived: Boolean = false,
+    /** Another recording, such as a streamed computer's call, uses the microphone at the same time. */
+    val micShared: Boolean = false,
 ) {
     val activeTranscript: String
         get() = listOf(finalTranscript.trim(), partialTranscript.trim())

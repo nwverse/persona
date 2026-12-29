@@ -140,6 +140,8 @@ internal data class HeadsetActionResult(
     val speech: String,
     val verified: Boolean,
     val isError: Boolean = false,
+    /** The value read back from the device after the action, for the on-screen confirmation in the user's language. */
+    val readback: String? = null,
 ) {
     fun toPhoneToolResult(): PhoneToolResult = PhoneToolResult.text(speech, isError)
 }
@@ -328,7 +330,7 @@ internal class HeadsetLocalActionRegistry(
                 speech = "Requested volume $target%; could not read back the current level.",
                 verified = false,
             )
-            actual == target -> HeadsetActionResult("Volume set to $actual%.", verified = true)
+            actual == target -> HeadsetActionResult("Volume set to $actual%.", verified = true, readback = "$actual%")
             else -> HeadsetActionResult(
                 speech = "Requested volume $target%; current level reads $actual%.",
                 verified = false,
@@ -354,7 +356,7 @@ internal class HeadsetLocalActionRegistry(
                 speech = "Requested brightness $target%; could not read back the current level.",
                 verified = false,
             )
-            actual == target -> HeadsetActionResult("Brightness set to $actual%.", verified = true)
+            actual == target -> HeadsetActionResult("Brightness set to $actual%.", verified = true, readback = "$actual%")
             else -> HeadsetActionResult(
                 speech = "Requested brightness $target%; current level reads $actual%.",
                 verified = false,
@@ -380,14 +382,14 @@ internal class HeadsetLocalActionRegistry(
             false -> ", not charging"
             null -> ""
         }
-        return HeadsetActionResult("Battery is $battery%$charging.", verified = true)
+        return HeadsetActionResult("Battery is $battery%$charging.", verified = true, readback = "$battery%")
     }
 
     private suspend fun queryNetwork(): HeadsetActionResult {
         val status = backend.readStatus()
         val network = status.networkType?.takeIf(String::isNotBlank)
             ?: return HeadsetActionResult("Could not read the current network type.", verified = false, isError = true)
-        return HeadsetActionResult("Network is $network.", verified = true)
+        return HeadsetActionResult("Network is $network.", verified = true, readback = network)
     }
 
     private suspend fun openApp(target: HeadsetAppTarget): HeadsetActionResult {

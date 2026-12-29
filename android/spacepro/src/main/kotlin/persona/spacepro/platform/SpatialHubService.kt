@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import persona.core.contracts.api.ConnectionState
 import persona.spacepro.R
+import persona.spacepro.i18n.SpatialLocale
 import persona.spacepro.state.SpatialAppController
 import persona.spacepro.state.WorkspaceMode
 
@@ -90,6 +91,7 @@ class SpatialHubService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        active = this
         ensureChannel()
         machine = SpatialWearLifecycleStateMachine { SystemClock.elapsedRealtime() }
         val powerManager = getSystemService(PowerManager::class.java)
@@ -115,7 +117,7 @@ class SpatialHubService : Service() {
         }.getOrDefault(false)
         submit(WearEvent.ConnectionChanged(connected))
         connectionJob = scope.launch {
-            runCatching {
+            val _ = runCatching {
                 SpatialAppController.shared.state
                     .map { state -> isConnectionOnline(state.workspaceMode) }
                     .distinctUntilChanged()
@@ -145,31 +147,20 @@ class SpatialHubService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        if (active === this) active = null
         mainHandler.removeCallbacksAndMessages(null)
         connectionJob?.cancel()
         scope.cancel()
         if (screenReceiverRegistered) {
-            runCatching { unregisterReceiver(screenReceiver) }
+            val _ = runCatching { unregisterReceiver(screenReceiver) }
             screenReceiverRegistered = false
         }
         if (powerReceiverRegistered) {
-            runCatching { unregisterReceiver(powerReceiver) }
+            val _ = runCatching { unregisterReceiver(powerReceiver) }
             powerReceiverRegistered = false
         }
         releaseWakeLock()
         super.onDestroy()
-    }
-
-    internal fun onProbeSucceeded(cards: List<HeadsetPendingCard>) {
-        submit(WearEvent.CardsAligned(cards))
-    }
-
-    internal fun onProbeFailed() {
-        submit(WearEvent.ProbeFailed)
-    }
-
-    internal fun onPendingCardsFetched(cards: List<HeadsetPendingCard>) {
-        submit(WearEvent.PendingCardsFetched(cards))
     }
 
     private fun submit(event: WearEvent) {
@@ -223,7 +214,7 @@ class SpatialHubService : Service() {
         val lease = timeoutMs.coerceIn(1L, SpatialWearLifecycleStateMachine.SHORT_WAKE_LOCK_MS)
         releaseWakeLock()
         val powerManager = getSystemService(PowerManager::class.java) ?: return
-        runCatching {
+        val _ = runCatching {
             wakeLock = powerManager
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
                 .apply {
@@ -236,7 +227,9 @@ class SpatialHubService : Service() {
     private fun releaseWakeLock() {
         val held = wakeLock
         wakeLock = null
-        if (held != null) runCatching { if (held.isHeld) held.release() }
+        if (held != null) {
+            val _ = runCatching { if (held.isHeld) held.release() }
+        }
     }
 
     private fun readCharging(): Boolean = runCatching {
@@ -255,10 +248,10 @@ class SpatialHubService : Service() {
         val manager = getSystemService(NotificationManager::class.java) ?: return
         val channel = NotificationChannel(
             NOTIFICATION_CHANNEL_ID,
-            "Persona headset service",
+            localized(R.string.spacepro_resident_service_channel),
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "Keeps the Persona hub connection ready while the headset is worn"
+            description = localized(R.string.spacepro_resident_service_channel_description)
             setShowBadge(false)
             setSound(null, null)
             enableVibration(false)
@@ -271,16 +264,21 @@ class SpatialHubService : Service() {
         if (text == lastNotificationText) return
         lastNotificationText = text
         val manager = getSystemService(NotificationManager::class.java) ?: return
-        runCatching { manager.notify(NOTIFICATION_ID, buildNotification(text)) }
+        val _ = runCatching { manager.notify(NOTIFICATION_ID, buildNotification(text)) }
     }
 
-    private fun statusText(): String = when (machine.phase) {
-        WearPhase.Starting -> "Starting"
-        WearPhase.WearingOnline -> "On head - ready"
-        WearPhase.ReconnectingSync -> "On head - syncing"
-        WearPhase.JustRemoved -> "Removing"
-        WearPhase.ScreenOffSleep -> "Off head - phone takes over"
-    }
+    private fun statusText(): String = localized(
+        when (machine.phase) {
+            WearPhase.Starting -> R.string.spacepro_resident_service_starting
+            WearPhase.WearingOnline -> R.string.spacepro_resident_service_ready
+            WearPhase.ReconnectingSync -> R.string.spacepro_resident_service_syncing
+            WearPhase.JustRemoved -> R.string.spacepro_resident_service_removing
+            WearPhase.ScreenOffSleep -> R.string.spacepro_resident_service_off_head
+        },
+    )
+
+    /** The language chosen in the app, not the system's: this text sits next to Persona's own windows. */
+    private fun localized(id: Int): String = SpatialLocale.wrapBaseContext(this).getString(id)
 
     private fun buildNotification(text: String): Notification {
         val labelRes = applicationInfo.labelRes
@@ -306,6 +304,21 @@ class SpatialHubService : Service() {
 
         @Volatile
         internal var listener: SpatialHubListener? = null
+
+        @Volatile
+        private var active: SpatialHubService? = null
+
+        /** The hub answered with the current pending cards: leaves the "checking" state. A no-op when not running. */
+        internal fun cardsAligned(cards: List<HeadsetPendingCard>) = deliver(WearEvent.CardsAligned(cards))
+
+        internal fun pendingCardsFetched(cards: List<HeadsetPendingCard>) = deliver(WearEvent.PendingCardsFetched(cards))
+
+        internal fun probeFailed() = deliver(WearEvent.ProbeFailed)
+
+        private fun deliver(event: WearEvent) {
+            val service = active ?: return
+            val _ = service.mainHandler.post { if (active === service) service.submit(event) }
+        }
 
         fun start(context: Context) {
             val app = context.applicationContext

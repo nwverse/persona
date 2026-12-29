@@ -5,13 +5,10 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
-import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Bundle
@@ -141,36 +138,17 @@ object VoiceAudioRouteDiagnostics {
 
 /** Injectable AudioFocusRequest lifecycle bridge for PICO headset audio politeness and deterministic JVM testing. */
 internal interface VoiceAudioFocusBridge {
-    fun requestExclusiveVoiceFocus(context: Context, onFocusLost: () -> Unit): Any?
+    fun requestDuckingVoiceFocus(context: Context, onFocusLost: () -> Unit): Any?
     fun abandonFocus(context: Context, token: Any)
     fun detectPrimaryInputRoute(context: Context): String
 }
 
 private object AndroidVoiceAudioFocusBridge : VoiceAudioFocusBridge {
-    override fun requestExclusiveVoiceFocus(context: Context, onFocusLost: () -> Unit): Any? {
-        val manager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
-        val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build()
-        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
-            .setAudioAttributes(attrs)
-            .setAcceptsDelayedFocusGain(false)
-            .setOnAudioFocusChangeListener { change ->
-                if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-                    onFocusLost()
-                }
-            }
-            .build()
-        val granted = runCatching { manager.requestAudioFocus(request) }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
-        return if (granted == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) request else null
-    }
+    override fun requestDuckingVoiceFocus(context: Context, onFocusLost: () -> Unit): Any? =
+        AndroidMicDuckingFocusBridge(context).requestDuckingFocus(onFocusLost)
 
-    override fun abandonFocus(context: Context, token: Any) {
-        val manager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        val request = token as? AudioFocusRequest ?: return
-        val _ = runCatching { manager.abandonAudioFocusRequest(request) }
-    }
+    override fun abandonFocus(context: Context, token: Any) =
+        AndroidMicDuckingFocusBridge(context).abandonFocus(token)
 
     override fun detectPrimaryInputRoute(context: Context): String {
         val manager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return ""
@@ -191,8 +169,11 @@ private object AndroidVoiceAudioFocusBridge : VoiceAudioFocusBridge {
  * Provider-agnostic spatial voice capture & speech dictation engine for Persona Space Pro:
  * - Honors Persona Hub's `dictation_transcription_mode` (`auto` | `hub` | `device`): uses `/api/v1/assistant/dictation`
  *   when Hub dictation is ready, falls back seamlessly to standard Android `SpeechRecognizer` (`onDevice` -> default),
- *   and keeps real 16 kHz mono PCM `AudioRecord` + hardware AEC/NS running even if no STT service exists.
- * - Acquires explicit `AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE` focus during active capture and abandons it cleanly
+ *   and keeps real 16 kHz mono PCM `AudioRecord` running even if no STT service exists.
+ * - Asks [MicPlanScheduler] for a [MicPlan] before touching the microphone. While the Mac is streamed or another app
+ *   records, capture uses the shared `VOICE_RECOGNITION` source and never falls back to `VOICE_COMMUNICATION`.
+ * - Stops at once when the system reports the recording as silenced, and never auto-sends what was heard before that.
+ * - Acquires `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK` focus during active capture and abandons it cleanly
  *   on stop, cancel, error, or teardown, yielding immediately on focus loss without losing transcribed words.
  * - Emits high-frequency (~30 Hz) audio levels on [onMeterChanged] (never mutating root `SpatialUiState` at 30 Hz).
  * - Invokes all external callbacks strictly outside [lock] to prevent lock-order inversions.
@@ -206,6 +187,9 @@ class SpaceProVoiceEngine internal constructor(
     private val allowDeviceFallbackProvider: () -> Boolean = { true },
     private val audioFocusBridge: VoiceAudioFocusBridge,
     private val onAutoSendWithToken: ((String, Long) -> Unit)? = null,
+    private val micScheduler: MicPlanScheduler = MicPlanScheduler(),
+    private val micSituationProvider: (Context) -> MicSituation = ::defaultMicSituation,
+    private val bargeIn: BargeInController? = null,
 ) {
     constructor(
         scope: CoroutineScope,
@@ -215,6 +199,9 @@ class SpaceProVoiceEngine internal constructor(
         hubDictationProvider: () -> HubDictationConfig? = { null },
         allowDeviceFallbackProvider: () -> Boolean = { true },
         onAutoSendWithToken: ((String, Long) -> Unit)? = null,
+        micScheduler: MicPlanScheduler = MicPlanScheduler(),
+        micSituationProvider: (Context) -> MicSituation = ::defaultMicSituation,
+        bargeIn: BargeInController? = null,
     ) : this(
         scope = scope,
         onStateChanged = onStateChanged,
@@ -224,6 +211,9 @@ class SpaceProVoiceEngine internal constructor(
         allowDeviceFallbackProvider = allowDeviceFallbackProvider,
         audioFocusBridge = AndroidVoiceAudioFocusBridge,
         onAutoSendWithToken = onAutoSendWithToken,
+        micScheduler = micScheduler,
+        micSituationProvider = micSituationProvider,
+        bargeIn = bargeIn,
     )
 
     private val lock = Any()
@@ -267,6 +257,7 @@ class SpaceProVoiceEngine internal constructor(
     private var autoSendWhenFinished: Boolean = false
     private var fallenBackToSystemRecognizer: Boolean = false
     private var fallenBackFromPipe: Boolean = false
+    private var activeMicPlan: MicPlan? = null
     private var currentState: VoiceOrbState = VoiceOrbState()
 
     fun hasRecordAudioPermission(context: Context): Boolean =
@@ -330,6 +321,7 @@ class SpaceProVoiceEngine internal constructor(
             autoSendWhenFinished = false
             fallenBackToSystemRecognizer = false
             fallenBackFromPipe = false
+            activeMicPlan = null
         }
         abandonFocusOffLock(priorFocus)
         if (!isStillValid() || !isCurrentGen(gen)) {
@@ -337,8 +329,18 @@ class SpaceProVoiceEngine internal constructor(
             return
         }
 
+        // Every start is an explicit user action, so it is also the only retry that may clear the silence fuse.
+        micScheduler.clearSilenceFuse()
+        val plan = micScheduler.plan(micSituationProvider(appContext))
+        if (!plan.captureAllowed) {
+            publishStateIfGen(gen) { blockedVoiceState(plan.blockReason) }
+            onMeterChanged(VoiceMeterFrame.Silent)
+            return
+        }
+        synchronized(lock) { if (sessionGen == gen) activeMicPlan = plan }
+
         val focusToken = runCatching {
-            audioFocusBridge.requestExclusiveVoiceFocus(appContext) {
+            audioFocusBridge.requestDuckingVoiceFocus(appContext) {
                 if (isCurrentGen(gen)) stop(autoSend = false, expectedToken = captureToken.takeIf { it > 0L })
             }
         }.getOrNull()
@@ -383,6 +385,7 @@ class SpaceProVoiceEngine internal constructor(
                 finalTranscript = "",
                 errorMessage = null,
                 inputRouteLabel = initialRoute,
+                micShared = !plan.hardwareAec,
             )
         }
         onMeterChanged(VoiceMeterFrame.Silent)
@@ -417,7 +420,10 @@ class SpaceProVoiceEngine internal constructor(
             if (expectedToken != null && activeCaptureToken != expectedToken) return
             if (!currentState.isListening && currentState.status != VoiceCaptureStatus.Processing) {
                 focusToAbandon = detachFocusLocked()
-                if (autoSend && currentState.activeTranscript.isNotBlank()) {
+                // Releasing the button after the microphone was silenced must not send the half sentence it left behind.
+                val haltedMidSentence = currentState.status == VoiceCaptureStatus.Error &&
+                    currentState.errorMessage?.startsWith(MIC_BLOCKED_PREFIX) == true
+                if (autoSend && !haltedMidSentence && currentState.activeTranscript.isNotBlank()) {
                     immediateSend = currentState.activeTranscript to activeCaptureToken
                     statePublishSeq += 1L
                     currentState = currentState.copy(partialTranscript = "", finalTranscript = "", stateSeq = statePublishSeq)
@@ -685,7 +691,8 @@ class SpaceProVoiceEngine internal constructor(
                 return@launch
             }
 
-            val audioRecord = createAudioRecord()
+            val plan = synchronized(lock) { activeMicPlan.takeIf { sessionGen == gen } } ?: return@launch
+            val audioRecord = createAudioRecord(plan)
             if (audioRecord == null) {
                 var focusToAbandon: Pair<Context, Any>? = null
                 val emitted = synchronized(lock) {
@@ -714,8 +721,12 @@ class SpaceProVoiceEngine internal constructor(
             var aec: AcousticEchoCanceler? = null
             var ns: NoiseSuppressor? = null
             var aecEnabled = false
+            val silenceMonitor = AndroidMicSilenceMonitor(audioRecord, micScheduler) { decision ->
+                haltSilencedCapture(gen, decision.reason)
+            }
             try {
-                if (AcousticEchoCanceler.isAvailable()) {
+                micScheduler.beginCaptureAttempt()
+                if (plan.hardwareAec && AcousticEchoCanceler.isAvailable()) {
                     aec = runCatching {
                         AcousticEchoCanceler.create(audioRecord.audioSessionId)?.apply { enabled = true }
                     }.getOrNull()
@@ -729,6 +740,7 @@ class SpaceProVoiceEngine internal constructor(
                 publishStateIfGen(gen) { it.copy(aecAttached = aecEnabled) }
                 if (!isListeningForGen(gen)) return@launch
                 audioRecord.startRecording()
+                silenceMonitor.start()
                 val routedLabel = runCatching {
                     audioRecord.routedDevice?.let { dev ->
                         VoiceAudioRouteDiagnostics.formatRouteLabel(dev.type, dev.productName)
@@ -744,12 +756,26 @@ class SpaceProVoiceEngine internal constructor(
                 var ringWrite = 0
                 var smoothedRms = 0f
                 var lastUiPublishNs = 0L
+                var audiblePublished = false
 
                 while (isActive && isListeningForGen(gen)) {
                     val read = audioRecord.read(pcmShorts, 0, pcmShorts.size)
                     if (read <= 0) {
                         if (read == AudioRecord.ERROR_INVALID_OPERATION || read == AudioRecord.ERROR_BAD_VALUE) break
                         continue
+                    }
+
+                    val frame = micScheduler.onPcmFrame(
+                        clientSilenced = false,
+                        audible = (0 until read).any { pcmShorts[it] != 0.toShort() },
+                    )
+                    if (frame.stopCapture) {
+                        haltSilencedCapture(gen, frame.reason)
+                        break
+                    }
+                    if (frame.showListening && !audiblePublished) {
+                        audiblePublished = true
+                        publishStateIfGen(gen) { it.copy(audibleFrameReceived = true) }
                     }
 
                     var pipeOut: OutputStream? = null
@@ -784,6 +810,7 @@ class SpaceProVoiceEngine internal constructor(
 
                     val frameRms = VoiceRmsMath.computeNormalizedRms(pcmShorts, read)
                     smoothedRms = VoiceRmsMath.smoothEnvelope(smoothedRms, frameRms)
+                    val _ = bargeIn?.onVoiceFrame(VoiceRmsMath.isSpeechEnergy(frameRms))
 
                     val nowNs = System.nanoTime()
                     if (nowNs - lastUiPublishNs >= UI_PUBLISH_INTERVAL_NS) {
@@ -825,6 +852,8 @@ class SpaceProVoiceEngine internal constructor(
                     }
                 }
             } finally {
+                silenceMonitor.stop()
+                micScheduler.endCaptureAttempt()
                 ignoreError { audioRecord.stop() }
                 ignoreError { aec?.release() }
                 ignoreError { ns?.release() }
@@ -837,19 +866,41 @@ class SpaceProVoiceEngine internal constructor(
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun createAudioRecord(): AudioRecord? {
+    /**
+     * Opens only the source [plan] chose. A quiet headset may drop to the shared source when the call source is busy;
+     * a shared plan has no fallback at all, because the call source can mute the Mac being streamed.
+     */
+    private fun createAudioRecord(plan: MicPlan): AudioRecord? {
         val minBytes = AudioRecord.getMinBufferSize(SAMPLE_RATE_HZ, CHANNEL_CONFIG, AUDIO_ENCODING)
         val bufferBytes = maxOf(if (minBytes > 0) minBytes * 2 else FRAME_SAMPLES * 4, FRAME_SAMPLES * 8)
-        for (source in AUDIO_SOURCES) {
-            val candidate = runCatching {
-                AudioRecord(source, SAMPLE_RATE_HZ, CHANNEL_CONFIG, AUDIO_ENCODING, bufferBytes)
-            }.getOrNull()
-            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) return candidate
-            ignoreError { candidate?.release() }
+        return micCaptureCandidates(plan).firstNotNullOfOrNull { candidate ->
+            AndroidMicCaptureFactory.createAudioRecord(candidate, bufferBytes, SAMPLE_RATE_HZ)
         }
-        return null
     }
+
+    /** Ends a silenced recording with a visible reason. Text heard so far stays on screen but is never auto-sent. */
+    private fun haltSilencedCapture(gen: Long, reason: MicBlockReason?) {
+        var focusToAbandon: Pair<Context, Any>? = null
+        val emitted = synchronized(lock) {
+            if (sessionGen != gen) return
+            sessionGen += 1
+            autoSendWhenFinished = false
+            focusToAbandon = teardownLocked(destroyRecognizer = true)
+            statePublishSeq += 1L
+            currentState = blockedVoiceState(reason ?: MicBlockReason.CLIENT_SILENCED).copy(
+                finalTranscript = currentState.activeTranscript,
+                captureToken = activeCaptureToken,
+                stateSeq = statePublishSeq,
+            )
+            currentState
+        }
+        abandonFocusOffLock(focusToAbandon)
+        onMeterChanged(VoiceMeterFrame.Silent)
+        onStateChanged(emitted)
+    }
+
+    internal fun haltSilencedCaptureForTest(reason: MicBlockReason?) =
+        haltSilencedCapture(synchronized(lock) { sessionGen }, reason)
 
     private fun startHubDictation(context: Context, gen: Long, config: HubDictationConfig, languageTag: String) {
         val bcp47 = SpatialLocale.toBcp47SpeechTag(languageTag)
@@ -1092,7 +1143,12 @@ class SpaceProVoiceEngine internal constructor(
             return
         }
         val (retryUnpiped, useOnDeviceNext) = synchronized(lock) {
-            if (sessionGen == gen && currentState.isListening && usingPipe && !fallenBackFromPipe && isAnyRecognizerAvailable(context)) {
+            // Without the pipe the system recognizer opens its own microphone, outside the plan. That is not allowed
+            // while the microphone is shared with the streamed Mac or another recording.
+            val mayOpenOwnMic = activeMicPlan?.hardwareAec != false
+            if (mayOpenOwnMic && sessionGen == gen && currentState.isListening && usingPipe &&
+                !fallenBackFromPipe && isAnyRecognizerAvailable(context)
+            ) {
                 fallenBackFromPipe = true
                 closePipeLocked()
                 captureJob?.cancel()
@@ -1286,10 +1342,21 @@ class SpaceProVoiceEngine internal constructor(
         private const val FINISH_GRACE_MS = 1_800L
         private const val HUB_READY_TIMEOUT_MS = 8_000L
         private const val EXTRA_UNSTABLE_TEXT = "android.speech.extra.UNSTABLE_TEXT"
-        private val AUDIO_SOURCES = listOf(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.MIC,
-        )
     }
 }
+
+/** The plans tried in order for one capture; only a plan that owns the call source may fall back to the shared one. */
+internal fun micCaptureCandidates(plan: MicPlan): List<MicPlan> = when (plan.source) {
+    null -> emptyList()
+    MicAudioSource.VOICE_RECOGNITION -> listOf(plan)
+    MicAudioSource.VOICE_COMMUNICATION -> listOf(plan, plan.copy(source = MicAudioSource.VOICE_RECOGNITION))
+}
+
+internal fun defaultMicSituation(context: Context): MicSituation =
+    MicSituation(otherVoipCapture = MicSituationProbe.concurrentCapture(context))
+
+private fun blockedVoiceState(reason: MicBlockReason?): VoiceOrbState = VoiceOrbState(
+    status = VoiceCaptureStatus.Error,
+    isListening = false,
+    errorMessage = micBlockErrorCode(reason),
+)

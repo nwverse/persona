@@ -22,7 +22,6 @@ import persona.core.contracts.Session
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.DeviceNotificationPreferences
 import persona.core.contracts.api.QuietHours
-import persona.core.domain.answer.ApprovalImpact
 import persona.spacepro.hooks.PicoOsHooks
 import persona.spacepro.state.MicroAnchorAgentState
 import persona.spacepro.state.MicroAnchorMicState
@@ -475,8 +474,15 @@ class SpatialResidentPopupTest {
         assertTrue(isL2Interaction(Interaction(id = "opt", machineId = "m1", sessionId = "s1", kind = "permission", senderOptions = listOf(persona.core.contracts.SenderOption(key = "me", label = "Me")))))
         assertTrue(isL2Interaction(Interaction(id = "plan", machineId = "m1", sessionId = "s1", kind = "plan", plan = "do it")))
         assertFalse(isL2Interaction(question("q")))
-        assertFalse(isL2Interaction(Interaction(id = "local", machineId = "m1", sessionId = "s1", kind = "permission", toolName = "Read", toolInput = null)))
-        assertEquals(ApprovalImpact.External, persona.core.domain.answer.approvalImpact(Interaction(id = "mail", machineId = "m1", sessionId = "s1", kind = "permission", toolName = "Bash", decisionClass = "outward")))
+        // The hub's `voiceInteractionIsL2` treats every permission and screen card as L2, whatever the tool.
+        assertTrue(isL2Interaction(Interaction(id = "local", machineId = "m1", sessionId = "s1", kind = "permission", toolName = "Read", toolInput = null)))
+        assertTrue(isL2Interaction(Interaction(id = "screen", machineId = "m1", sessionId = "s1", kind = "screen")))
+        assertTrue(isL2Interaction(question("money").copy(decisionClass = "money")))
+        assertTrue("an unknown class fails closed", isL2Interaction(question("future").copy(decisionClass = "class_from_a_newer_hub")))
+        assertTrue(isL2Interaction(question("once").copy(reversible = false)))
+        assertTrue(isL2Interaction(question("owner").copy(ownerProposal = true)))
+        assertTrue(isL2Interaction(question("secret").copy(toolName = "Secret_Run")))
+        assertFalse(isL2Interaction(question("direction").copy(decisionClass = "direction")))
     }
 
     @Test

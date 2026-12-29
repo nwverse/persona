@@ -288,6 +288,45 @@ func TestXRShownReceiptHoldsPhoneAndMutesMac(t *testing.T) {
 	_ = ix
 }
 
+// The Space Pro client's own frames, byte for byte as SpatialResidentAssistantTest expects them: a wearing headset that
+// reports the first drawn frame holds the phone for exactly that occurrence.
+func TestXRKotlinFramesHoldThePhone(t *testing.T) {
+	const (
+		wearing = `{"type":"wearing_state","state":"on_head","can_present":true,"seq":1800000000000,"ttl_ms":45000,"source":"screen"}`
+		shown   = `{"type":"interaction_seen","interaction_id":"card-1","created_at":"2026-12-29T08:00:00.123456789Z","surface":"headset_card","engagement":"shown"}`
+	)
+	a := newXRArena(t)
+	xrTestWearing(t, a.h, a.headset, xrStateOffHead, false, 2, 45000)
+	if xrTestActiveHeadset(a.h) != nil {
+		t.Fatal("headset still active after off_head")
+	}
+	a.h.onClientMessage(context.Background(), a.headset, []byte(wearing))
+	if xrTestActiveHeadset(a.h) == nil {
+		t.Fatal("the client's wearing_state frame did not make the headset active")
+	}
+
+	created, err := time.Parse(time.RFC3339Nano, "2026-12-29T08:00:00.123456789Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.h.xr.shownWait = 300 * time.Millisecond
+	ix := proto.Interaction{ID: "card-1", MachineID: "box", SessionID: "s1", Kind: proto.IxPermission,
+		ToolName: "Bash", Summary: "run a command", CreatedAt: created, ExpiresAt: time.Now().Add(5 * time.Minute)}
+	a.h.notifyInteractionFor(assistantwire.AssistantID, "", ix, "box", false, "", "", "", "", "")
+	xrTestFrame(t, a.headset, time.Second, func(m map[string]any) bool { return m["type"] == "notify" })
+
+	a.h.onClientMessage(context.Background(), a.headset, []byte(shown))
+	lease := xrTestFrame(t, a.mac, time.Second, func(m map[string]any) bool { return m["type"] == "alert_lease" })
+	if lease["phase"] != xrLeaseHeld || lease["interaction_id"] != "card-1" {
+		t.Fatalf("Mac lease = %v", lease)
+	}
+	// Longer than the receipt wait: the phone stays quiet only because the receipt matched.
+	xrTestNoNotify(t, a.phone, 400*time.Millisecond)
+	if n := xrTestAPNsCount(a.f); n != 0 {
+		t.Fatalf("phone APNs sent while lease held: %d", n)
+	}
+}
+
 // No display receipt within 2s: push the phone immediately and never mute the Mac.
 func TestXRShownTimeoutPushesPhone(t *testing.T) {
 	a := newXRArena(t)

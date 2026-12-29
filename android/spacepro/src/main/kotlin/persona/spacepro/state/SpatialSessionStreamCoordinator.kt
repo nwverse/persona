@@ -29,6 +29,7 @@ import persona.core.hub.HttpInboxAssistantTransport
 import persona.core.hub.HttpMessageTransport
 import persona.core.hub.OkHttpHubConnection
 import persona.spacepro.hooks.PicoOsHooks
+import persona.spacepro.ui.SpatialPopupCardRouter
 
 internal data class SubscriptionWireDelta(
     val hubGen: Long,
@@ -81,6 +82,8 @@ internal class SpatialSessionStreamCoordinator(
     private val onStopInlineDictationForSession: (SessionKey, Long) -> Unit = { _, _ -> },
     private val onMessageDeliveredOrKeptLocked: (SessionKey, String) -> Unit = { _, _ -> },
     private val currentLayoutVersionLocked: () -> Long = { 0L },
+    /** The resident card router, shared with the windows that draw it. */
+    popupRouter: SpatialPopupCardRouter = SpatialPopupCardRouter(),
 ) {
     private data class DetachedAttachment(
         val id: Long,
@@ -127,6 +130,7 @@ internal class SpatialSessionStreamCoordinator(
     private val fullItemJobs = HashMap<Pair<SessionKey, String>, Job>()
     private val fullItemSeqs = HashMap<Pair<SessionKey, String>, Long>()
     internal val eventDispatcher: SpatialServerEventDispatcher = SpatialServerEventDispatcher(
+        popupRouter = popupRouter,
         runtime = runtime,
         state = state,
         defaultScope = defaultScope,

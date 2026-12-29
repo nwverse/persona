@@ -148,6 +148,7 @@ fun SpatialCommandBar(
     onUndo: () -> Unit,
     modifier: Modifier = Modifier,
     onAutoCollapse: () -> Unit = {},
+    phaseLabel: String = "",
     expandLabel: String = "Expand",
     undoLabel: String = "Undo",
 ) {
@@ -184,7 +185,7 @@ fun SpatialCommandBar(
             horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text(
-                text = state.phase.name,
+                text = phaseLabel,
                 style = spatialMetaStyle(),
                 color = palette.secondaryInk,
                 maxLines = 1,
