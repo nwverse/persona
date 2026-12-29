@@ -199,14 +199,21 @@ export function sidebarLayoutRows(
 ): SidebarLayoutRows {
   const omitted = readSidebarOmitted(mask);
   const enabledKeys = readSidebarEnabled(enabled as Object);
-  const enabledSet = new Set(normalizeNavigationOrderList(v2OptIn ? enabledKeys : catalogKeys));
-  const omittedSet = new Set(normalizeNavigationOrderList(omitted));
+  const enabledSet = projectHealthVisibilitySet(
+    catalogKeys,
+    new Set(normalizeNavigationOrderList(v2OptIn ? enabledKeys : catalogKeys))
+  );
+  const omittedSet = projectHealthVisibilitySet(
+    catalogKeys,
+    new Set(normalizeNavigationOrderList(omitted))
+  );
   const hiddenSet = new Set(normalizeNavigationOrderList(config.hidden));
   const orderedBuiltIns = orderNavigationKeys(catalogKeys, normalizeNavigationOrderList(config.order));
   const pages = orderedBuiltIns.filter((key: string) =>
     enabledSet.has(key) && !omittedSet.has(key) && !hiddenSet.has(key)
   );
   const visibleSet = new Set(pages);
+  const hasNativeHealthOnly = catalogKeys.includes('health') && !catalogKeys.includes(HEALTH_EXTENSION_PAGE_KEY);
   const hiddenRows: string[] = [];
   if (v2OptIn) {
     for (const key of orderedBuiltIns) {
@@ -214,6 +221,7 @@ export function sidebarLayoutRows(
     }
     for (const key of omitted) {
       const canon = canonicalSidebarPageKey(key);
+      if (hasNativeHealthOnly && canon === HEALTH_EXTENSION_PAGE_KEY) continue;
       if (canon && !visibleSet.has(canon) && !hiddenRows.includes(key)) hiddenRows.push(key);
     }
   } else {
@@ -610,6 +618,24 @@ export function isCanonicalPageHidden(
  *   from legacy `pages.shown`).
  * - On pre-v2 hubs (`v2OptIn = false`), built-in and extension pages stay visible unless omitted.
  */
+export const HEALTH_EXTENSION_PAGE_KEY = 'p:health/home';
+
+function projectHealthVisibilitySet(availableKeys: readonly string[], keys: Set<string>): Set<string> {
+  const hasNativeHealth = availableKeys.includes('health');
+  const hasExtensionHealth = availableKeys.includes(HEALTH_EXTENSION_PAGE_KEY);
+  if (hasNativeHealth && !hasExtensionHealth && keys.has(HEALTH_EXTENSION_PAGE_KEY)) {
+    const next = new Set<string>(keys);
+    next.add('health');
+    return next;
+  }
+  if (hasExtensionHealth && !hasNativeHealth && keys.has('health')) {
+    const next = new Set<string>(keys);
+    next.add(HEALTH_EXTENSION_PAGE_KEY);
+    return next;
+  }
+  return keys;
+}
+
 export function arrangeHarmonyNavigationPages(
   availableSpaces: readonly string[],
   pages: SidebarPagesConfig | undefined,
@@ -628,11 +654,17 @@ export function arrangeHarmonyNavigationPages(
     }
   }
   const canonicalOrder = (pages?.order || []).map((k: string) => canonicalSidebarPageKey(k));
-  const omitted = new Set<string>(readSidebarOmitted(sidebarOmitted as Object).map(canonicalSidebarPageKey));
-  const enabled = new Set<string>(
-    v2OptIn
-      ? readSidebarEnabled(sidebarEnabled as Object).map(canonicalSidebarPageKey)
-      : defaultCanon
+  const omitted = projectHealthVisibilitySet(
+    defaultCanon,
+    new Set<string>(readSidebarOmitted(sidebarOmitted as Object).map(canonicalSidebarPageKey))
+  );
+  const enabled = projectHealthVisibilitySet(
+    defaultCanon,
+    new Set<string>(
+      v2OptIn
+        ? readSidebarEnabled(sidebarEnabled as Object).map(canonicalSidebarPageKey)
+        : defaultCanon
+    )
   );
   const orderedCanon = orderNavigationKeys(defaultCanon, canonicalOrder)
     .filter((key: string) => !omitted.has(key) && enabled.has(key));
@@ -687,7 +719,6 @@ export function arrangeSidebarCatalog(
   v2OptIn: boolean = true
 ): ArrangedSidebarCatalog {
   const pages = record.pages ? readSidebarPages(record.pages as Object) : undefined;
-  const omitted = new Set<string>(readSidebarOmitted(record.sidebar_omitted as Object).map(canonicalSidebarPageKey));
   const defaultKeys: string[] = [];
   const byKey = new Map<string, SidebarCatalogPage>();
   for (const entry of catalog) {
@@ -696,10 +727,17 @@ export function arrangeSidebarCatalog(
     byKey.set(key, entry);
     defaultKeys.push(key);
   }
-  const enabled = new Set<string>(
-    v2OptIn
-      ? readSidebarEnabled(record.sidebar_enabled as Object).map(canonicalSidebarPageKey)
-      : defaultKeys
+  const omitted = projectHealthVisibilitySet(
+    defaultKeys,
+    new Set<string>(readSidebarOmitted(record.sidebar_omitted as Object).map(canonicalSidebarPageKey))
+  );
+  const enabled = projectHealthVisibilitySet(
+    defaultKeys,
+    new Set<string>(
+      v2OptIn
+        ? readSidebarEnabled(record.sidebar_enabled as Object).map(canonicalSidebarPageKey)
+        : defaultKeys
+    )
   );
   const orderedKeys = orderNavigationKeys(defaultKeys, normalizeNavigationOrderList(pages?.order || []));
   const shownExplicit = new Set<string>(normalizeNavigationOrderList(pages?.shown || []));

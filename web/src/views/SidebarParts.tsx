@@ -284,7 +284,7 @@ export function useNavPages(readInboxBadge = true) {
   const starredKnown = stars !== undefined;
   useStartPageCheck((k) => all.some((p) => p.k === k) || (k === "health" && all.some((p) => p.k === "p:health/home")) || (split && k === "todos"), board !== null, starredKnown, slotManager, artifactsEnabled !== null);
 
-  return { phase, online, total, main, pages, sections, more, order, all, prefs, starredKnown, hiddenNavPages, enabledBuiltInPages, syncedVisibility, syncedVisibilityV2, sidePanels };
+  return { phase, online, total, main, pages, sections, more, order, all, prefs, starredKnown, hiddenNavPages, enabledBuiltInPages, rawHiddenNavPages, rawEnabledPages, syncedVisibility, syncedVisibilityV2, sidePanels };
 }
 
 /** The pages under "More" as menu rows (the phone's grid, the rail): a choice opens the page, then `onNavigate`

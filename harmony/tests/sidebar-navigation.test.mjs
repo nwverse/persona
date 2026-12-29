@@ -262,3 +262,20 @@ test('Navigation writes exclude pinned_conversations and conversation_pins_suppo
   assert.deepEqual(merged.leaders, ['dir-1']);
   assert.equal(merged.start, 'todos');
 });
+
+test('Harmony projects p:health/home sidebar_enabled and sidebar_omitted onto native health', () => {
+  const spaces = ['overview', 'inbox', 'health', 'settings'];
+  const enabledViaExt = arrangeHarmonyNavigationPages(spaces, undefined, new Set(), [], ['p:health/home'], true);
+  assert.deepEqual(enabledViaExt.shownSpaces, ['health']);
+  const omittedViaExt = arrangeHarmonyNavigationPages(spaces, undefined, new Set(), ['p:health/home'], ['p:health/home'], true);
+  assert.deepEqual(omittedViaExt.shownSpaces, []);
+
+  const rowsEnabled = sidebarLayoutRows({ order: [], shown: [], hidden: [] }, [], ['p:health/home'], true, ['home', 'inbox', 'health', 'settings']);
+  assert.deepEqual(rowsEnabled.pages, ['health']);
+  assert.equal(rowsEnabled.omitted.includes('health'), false);
+
+  const rowsOmitted = sidebarLayoutRows({ order: [], shown: [], hidden: [] }, ['p:health/home'], ['p:health/home'], true, ['home', 'inbox', 'health', 'settings']);
+  assert.deepEqual(rowsOmitted.pages, []);
+  assert.equal(rowsOmitted.omitted.includes('health'), true);
+  assert.equal(rowsOmitted.omitted.includes('p:health/home'), false);
+});

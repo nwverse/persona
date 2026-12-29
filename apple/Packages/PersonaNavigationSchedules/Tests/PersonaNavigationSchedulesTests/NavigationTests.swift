@@ -462,8 +462,13 @@ private actor ControlledNavigationHub {
     #expect(try JSONDecoder().decode([String: String].self, from: JSONEncoder().encode(#require(disableExtWrite.request.sidebar)))
             == ["op": "disable_page", "page": extensionPage.rawValue])
     disableExtWrite.finish(reply(#"{"sidebar_enabled":["settings"]}"#))
+    let omitExtWrite = await hub.next()
+    #expect(try JSONDecoder().decode([String: String].self, from: JSONEncoder().encode(#require(omitExtWrite.request.sidebar)))
+            == ["op": "omit_page", "page": extensionPage.rawValue])
+    omitExtWrite.finish(reply(#"{"sidebar_omitted":["p:future-extension/board"]}"#))
     #expect(await disableExtTask.value == nil)
     #expect(await store.state.sidebarEnabled == [NavigationPageID(rawValue: "settings")])
+    #expect(await store.state.sidebarOmitted == [extensionPage])
 
     // Reset to defaults PUTs {"sidebar_enabled": [], "sidebar_omitted": []} without touching pages.
     let resetTask = Task { await store.updateSidebarVisibility(.resetDefaults) }
@@ -615,4 +620,24 @@ private actor ControlledNavigationHub {
     #expect(await retry.value == nil)
     #expect(await store.state.sidebarOmitted == [routines])
     #expect(await store.state.access == .visibilityOnly)
+}
+
+@Test func disablingExtensionPageOnV1V2HubMirrorsOmitPageForOlderClients() async throws {
+    let markets = NavigationPageID(rawValue: "p:markets/watchlist")
+    let hub = ControlledNavigationHub()
+    let store = NavigationStore(client: NavigationClient { await hub.respond(to: $0) })
+    await refresh(store, from: hub, with: reply(#"{"sidebar_enabled":["p:markets/watchlist"],"sidebar_omitted":[]}"#))
+    let disable = try #require(NavigationClient.SidebarUpdate(.disable, page: markets))
+    let task = Task { await store.updateSidebar(disable, restoreIfOmitted: true) }
+    let first = await hub.next()
+    #expect(first.request.method == .patch)
+    #expect(try JSONDecoder().decode([String: String].self, from: JSONEncoder().encode(#require(first.request.sidebar))) == ["op": "disable_page", "page": "p:markets/watchlist"])
+    first.finish(reply(#"{"sidebar_enabled":[]}"#))
+    let mirror = await hub.next()
+    #expect(mirror.request.method == .patch)
+    #expect(try JSONDecoder().decode([String: String].self, from: JSONEncoder().encode(#require(mirror.request.sidebar))) == ["op": "omit_page", "page": "p:markets/watchlist"])
+    mirror.finish(reply(#"{"sidebar_omitted":["p:markets/watchlist"]}"#))
+    #expect(await task.value == nil)
+    #expect(await store.state.sidebarEnabled.isEmpty)
+    #expect(await store.state.sidebarOmitted == [markets])
 }

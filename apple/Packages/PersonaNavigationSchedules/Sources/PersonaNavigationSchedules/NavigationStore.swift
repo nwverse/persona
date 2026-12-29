@@ -132,6 +132,13 @@ public actor NavigationStore {
                     if case .omitted(let omitted) = try await client.writeSidebar(restore) {
                         sidebarOmitted = omitted
                     }
+                } else if edit.op == .disable, restoreIfOmitted,
+                          NavigationSidebarVisibility.isExtensionPage(edit.page),
+                          !sidebarOmitted.contains(edit.page),
+                          let omit = NavigationClient.SidebarUpdate(.omit, page: edit.page) {
+                    if case .omitted(let omitted) = try await client.writeSidebar(omit) {
+                        sidebarOmitted = omitted
+                    }
                 }
             }
             failure = nil

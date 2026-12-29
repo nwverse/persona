@@ -16,6 +16,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import kotlinx.coroutines.launch
+import persona.core.domain.navigation.HEALTH_EXTENSION_PAGE_KEY
 import persona.core.domain.navigation.isSidebarPageVisible
 import persona.core.domain.navigation.sidebarDisplay
 import persona.core.domain.navigation.withTurnedOnSidebarPage
@@ -59,10 +60,18 @@ internal fun rememberSidebarVisibility(
     val hidden = remember(pages, state) {
         val display = state.sidebarDisplay()
         val omittedSet = display.omitted.mapTo(HashSet(), ::canonicalSidebarPageKey)
-        val enabledSet = display.enabled.mapTo(HashSet(), ::canonicalSidebarPageKey)
+        val enabledSet = buildSet {
+            display.enabled.mapTo(this, ::canonicalSidebarPageKey)
+            if (display.legacySidebar) {
+                for (page in pages) {
+                    val key = canonicalSidebarPageKey(page.key)
+                    if (!isBuiltInSidebarPage(key)) add(key)
+                }
+            }
+        }
         pages.filter { page ->
             val key = canonicalSidebarPageKey(page.key)
-            canOmitSidebarPage(key) && !isSidebarPageVisible(key, enabledSet, omittedSet, legacySidebar = display.legacySidebar)
+            canOmitSidebarPage(key) && !isSidebarPageVisible(key, enabledSet, omittedSet)
         }
     }
     val readOnly = state.syncStatus == NavigationSyncStatus.ReadOnly
@@ -85,23 +94,44 @@ internal fun rememberSidebarVisibility(
                     val saved = if (useLegacyExtensionOmit) {
                         store.setOmitted(key, hide)
                     } else {
+                        val hadHealthExtensionEnabled = key == "health" &&
+                            HEALTH_EXTENSION_PAGE_KEY in store.state.value.sidebarEnabled.map(::canonicalSidebarPageKey)
                         val enableOk = store.setEnabled(key, !hide)
-                        if (!enableOk) {
+                        val disableHealthExtOk = if (enableOk && hide && hadHealthExtensionEnabled) {
+                            store.setEnabled(HEALTH_EXTENSION_PAGE_KEY, false)
+                        } else enableOk
+                        if (!disableHealthExtOk) {
                             false
                         } else {
                             val afterEnable = store.state.value
-                            val stillOmitted = key in afterEnable.sidebarOmitted.map(::canonicalSidebarPageKey)
-                            val clearOmitOk = if (!hide && stillOmitted) {
-                                if (afterEnable.canEditVisibility) store.setOmitted(key, false) else false
-                            } else true
-                            if (clearOmitOk && !hide) {
+                            val omittedCanon = afterEnable.sidebarOmitted.map(::canonicalSidebarPageKey)
+                            val omitMirrorKey = when {
+                                !isBuiltInSidebarPage(key) -> key
+                                hadHealthExtensionEnabled -> HEALTH_EXTENSION_PAGE_KEY
+                                else -> null
+                            }
+                            val omitSyncOk = if (hide) {
+                                // Mirror extension hides into v1 sidebar_omitted so N-1 clients also hide the extension.
+                                if (omitMirrorKey != null && afterEnable.canEditVisibility && omitMirrorKey !in omittedCanon) {
+                                    store.setOmitted(omitMirrorKey, true)
+                                } else true
+                            } else {
+                                val clearPrimaryOk = if (key in omittedCanon) {
+                                    if (afterEnable.canEditVisibility) store.setOmitted(key, false) else false
+                                } else true
+                                val clearHealthExtOk = if (clearPrimaryOk && key == "health" && HEALTH_EXTENSION_PAGE_KEY in omittedCanon) {
+                                    if (afterEnable.canEditVisibility) store.setOmitted(HEALTH_EXTENSION_PAGE_KEY, false) else false
+                                } else clearPrimaryOk
+                                clearHealthExtOk
+                            }
+                            if (omitSyncOk && !hide) {
                                 // Re-read latest prefs after suspending visibility writes so concurrent refreshes
                                 // or WebSocket pushes are not overwritten by a stale pre-write snapshot (#44659).
                                 val latestPrefs = store.state.value.prefs
                                 val nextPrefs = latestPrefs.withTurnedOnSidebarPage(key)
                                 if (nextPrefs != latestPrefs) store.update(nextPrefs)
                             }
-                            clearOmitOk
+                            omitSyncOk
                         }
                     }
                     val message = when {

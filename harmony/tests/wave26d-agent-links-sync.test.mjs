@@ -894,13 +894,14 @@ test('sidebar recovery and opt-in enable/disable are single authorized PATCHes, 
     { path: '/api/v1/navigation', method: 'PATCH', body: { op: 'disable_page', page: 'settings' } },
     { path: '/api/v1/navigation', method: 'PATCH', body: { op: 'enable_page', page: 'p:markets/watchlist' } },
     { path: '/api/v1/navigation', method: 'PATCH', body: { op: 'disable_page', page: 'p:markets/watchlist' } },
+    { path: '/api/v1/navigation', method: 'PATCH', body: { op: 'omit_page', page: 'p:markets/watchlist' } },
     { path: '/api/v1/navigation', method: 'PATCH', body: { op: 'enable_page', page: 'kb' } },
     { path: '/api/v1/navigation', method: 'PUT', body: { sidebar_enabled: [], sidebar_omitted: [] } }
   ]);
   assert.deepEqual(JSON.parse(model.sidebarConfig).pages, pages);
   assert.equal(model.startPageKey, 'kb');
   await model.saveNavigationPatch({ start: 'inbox' });
-  assert.deepEqual(writes[9].body, { start: 'inbox' });
+  assert.deepEqual(writes[10].body, { start: 'inbox' });
 });
 
 test('sidebar PATCH keeps the latest push, rejects stale owners and exposes failed saves without replay', async () => {

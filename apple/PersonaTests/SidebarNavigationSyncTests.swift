@@ -359,11 +359,13 @@ import Testing
 
         await v2Controller.setPageVisible(extPage, visible: false, features: v2)?.value
         patches = v2Hub.sent("PATCH", Self.path)
-        #expect(patches.count == 3)
+        #expect(patches.count == 4)
         #expect(try JSONDecoder().decode([String: String].self, from: try #require(patches[2].body))
             == ["op": "disable_page", "page": extPage.rawValue])
+        #expect(try JSONDecoder().decode([String: String].self, from: try #require(patches[3].body))
+            == ["op": "omit_page", "page": extPage.rawValue])
         #expect(v2Controller.snapshot.sidebarEnabled.isEmpty)
-        #expect(v2Controller.snapshot.sidebarOmitted.isEmpty)
+        #expect(v2Controller.snapshot.sidebarOmitted == [extPage])
 
         // 2. v1-only hub: enabling an omitted extension page sends restore_page + local opt-in;
         //    hiding sends omit_page + clears local opt-in; failed PATCH rolls back local state cleanly.
@@ -886,11 +888,13 @@ import Testing
             health, visible: false, features: features, extensionPages: [healthHome]
         )?.value
         var patches = hub.sent("PATCH", Self.path)
-        #expect(patches.count == 1)
+        #expect(patches.count == 2)
         #expect(try JSONDecoder().decode([String: String].self, from: try #require(patches[0].body))
             == ["op": "disable_page", "page": healthHomeID.rawValue])
+        #expect(try JSONDecoder().decode([String: String].self, from: try #require(patches[1].body))
+            == ["op": "omit_page", "page": healthHomeID.rawValue])
         #expect(!controller.snapshot.sidebarEnabled.contains(healthHomeID))
-        #expect(controller.snapshot.sidebarOmitted.isEmpty)
+        #expect(controller.snapshot.sidebarOmitted == [healthHomeID])
         #expect(!visibleHealth(controller))
 
         // A fresh controller bound to the same hub state stays hidden after restart.
@@ -904,10 +908,13 @@ import Testing
             health, visible: true, features: features, extensionPages: [healthHome]
         )?.value
         patches = hub.sent("PATCH", Self.path)
-        #expect(patches.count == 2)
-        #expect(try JSONDecoder().decode([String: String].self, from: try #require(patches[1].body))
+        #expect(patches.count == 4)
+        #expect(try JSONDecoder().decode([String: String].self, from: try #require(patches[2].body))
             == ["op": "enable_page", "page": healthHomeID.rawValue])
+        #expect(try JSONDecoder().decode([String: String].self, from: try #require(patches[3].body))
+            == ["op": "restore_page", "page": healthHomeID.rawValue])
         #expect(restarted.snapshot.sidebarEnabled.contains(healthHomeID))
+        #expect(restarted.snapshot.sidebarOmitted.isEmpty)
         #expect(visibleHealth(restarted))
     }
 
@@ -941,11 +948,13 @@ import Testing
             health, visible: false, features: features, extensionPages: [healthHome]
         )?.value
         let patches = hub.sent("PATCH", Self.path)
-        #expect(patches.count == 2)
+        #expect(patches.count == 3)
         #expect(try JSONDecoder().decode([String: String].self, from: try #require(patches[0].body))
             == ["op": "disable_page", "page": healthHomeID.rawValue])
         #expect(try JSONDecoder().decode([String: String].self, from: try #require(patches[1].body))
             == ["op": "disable_page", "page": health.rawValue])
+        #expect(try JSONDecoder().decode([String: String].self, from: try #require(patches[2].body))
+            == ["op": "omit_page", "page": healthHomeID.rawValue])
         #expect(!controller.snapshot.sidebarEnabled.contains(healthHomeID))
         #expect(!controller.snapshot.sidebarEnabled.contains(health))
         #expect(!visibleHealth(controller))
@@ -1609,8 +1618,15 @@ import Testing
                     steps.append(.restoreLegacyHealth)
                     applyStep(.restoreLegacyHealth, omitted: &o, enabled: &e)
                 }
-            } else if e.contains(health) && canV2 {
-                steps.append(.disableLegacyHealth)
+            } else {
+                if e.contains(health) && canV2 {
+                    steps.append(.disableLegacyHealth)
+                    applyStep(.disableLegacyHealth, omitted: &o, enabled: &e)
+                }
+                if !o.contains(home) {
+                    steps.append(.omitHealthHome)
+                    applyStep(.omitHealthHome, omitted: &o, enabled: &e)
+                }
             }
             return steps
         }
@@ -2134,7 +2150,13 @@ import Testing
                     next = nil
                 }
             } else {
-                next = hub.enabled.contains(health) && hub.supportsV2 ? ("disable_page", health) : nil
+                if hub.enabled.contains(health) && hub.supportsV2 {
+                    next = ("disable_page", health)
+                } else if !hub.omitted.contains(home) {
+                    next = ("omit_page", home)
+                } else {
+                    next = nil
+                }
             }
             guard let (op, page) = next, attempted.insert("\(op) \(page)").inserted else { break }
             stepsAttempted += 1

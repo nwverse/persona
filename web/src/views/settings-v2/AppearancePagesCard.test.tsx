@@ -335,7 +335,10 @@ describe("AppearancePagesCard (unified SidebarPagesGroup, #44725)", () => {
     // Sidebar -> Hidden emits disable_page
     await act(async () => option("p:demo-ext/board", "hidden").click());
     await flush();
-    expect(hub.patchCalls.at(-1)).toEqual({ op: "disable_page", page: "p:demo-ext/board" });
+    expect(hub.patchCalls.slice(-2)).toEqual([
+      { op: "disable_page", page: "p:demo-ext/board" },
+      { op: "omit_page", page: "p:demo-ext/board" },
+    ]);
     expect(row("p:demo-ext/board").dataset.pageState).toBe("hidden");
 
     // Failed synced PATCH shows error toast and does not mutate placement
@@ -433,6 +436,42 @@ describe("AppearancePagesCard (unified SidebarPagesGroup, #44725)", () => {
     expect(getSidebarPrefs().groups?.some((g) => g.title === "Focus")).toBe(true);
     expect(row("kb").dataset.pageState).toBe("sidebar");
     expect(row("p:demo-ext/board").dataset.pageState).toBe("sidebar");
+  });
+
+  it("preserves raw legacy health opt-in when undoing Reset with p:health/home installed", async () => {
+    slotState.places = [
+      ...demoExtensions,
+      {
+        extension: "health",
+        extension_name: "Health",
+        id: "home",
+        title: "Health",
+        icon: "heart",
+        placement: "nav_page",
+      },
+    ];
+    const hub = await connectHub({
+      features: ["navigation_sidebar_visibility_v1", "navigation_sidebar_visibility_v2"],
+      initialEnabled: ["health"],
+      initialOmitted: [],
+    });
+    await renderCard();
+
+    // Projected onto p:health/home for rendering.
+    expect(row("p:health/home").dataset.pageState).toBe("more");
+
+    // Reset clears sidebar_enabled; Undo must PUT raw ["health"] (not projected ["p:health/home"]).
+    await act(async () => resetBtn()!.click());
+    await flush();
+    expect(hub.getEnabled()).toEqual([]);
+
+    const undoBtn = [...document.body.querySelectorAll<HTMLButtonElement>("button")]
+      .filter((b) => b.textContent?.trim() === t("settings.sidebar_groups_undo"))
+      .at(-1)!;
+    expect(undoBtn).toBeDefined();
+    await act(async () => undoBtn.click());
+    await flush();
+    expect(hub.getEnabled()).toEqual(["health"]);
   });
 
   it("handles local fallback (offline/legacy hub) and renders localized copy in en, zh-Hans, and ja", async () => {

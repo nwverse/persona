@@ -179,9 +179,13 @@ export function SidebarPagesGroup() {
     all,
     hiddenNavPages: rawHidden,
     enabledBuiltInPages: enabledBuiltIns,
+    rawHiddenNavPages,
+    rawEnabledPages,
     syncedVisibility,
     syncedVisibilityV2,
   } = useNavPages();
+  const storedHidden = rawHiddenNavPages ?? rawHidden;
+  const storedEnabled = rawEnabledPages ?? enabledBuiltIns;
   const prefs = useSidebarPrefs();
   const effectivePrefs = projectLegacyHealthPrefs(all.map((p) => p.k), prefs);
   const synced = useStartPageSynced() !== false;
@@ -400,15 +404,19 @@ export function SidebarPagesGroup() {
       return;
     }
 
-    // Hiding a visible page disables it in sidebar_enabled on v2 hubs; on v1-only hubs, extension pages
-    // also sync via omit_page (matching Apple) so v1 peers stay aligned, while built-ins use local fallback.
+    // Hiding a visible page disables it in sidebar_enabled on v2 hubs (clearing legacy "health" when hiding
+    // p:health/home) and mirrors extension hides to v1 sidebar_omitted so N-1 clients also hide the extension.
     if (syncedVisibilityV2) {
+      const mirrorOmit = !isBuiltInSidebarPage(page.k) && syncedVisibility && !storedHidden.has(page.k);
       await runSerialized(
         targetScope,
         targetOwner,
         epoch,
         async () => {
-          await saveEnabledUnlocked([page.k], false, targetScope, targetOwner, epoch);
+          if (!(await saveEnabledUnlocked([page.k], false, targetScope, targetOwner, epoch)) || !isSameScope(targetScope, targetOwner, epoch)) return;
+          if (mirrorOmit) {
+            await saveOmitUnlocked([page.k], true, targetScope, targetOwner, epoch);
+          }
         },
         undefined,
       );
@@ -470,8 +478,8 @@ export function SidebarPagesGroup() {
     const epoch = scopeEpochRef.current;
     const beforePrefs = getSidebarPrefs();
     const hadArrangement = chosen(beforePrefs);
-    const beforeEnabled = [...enabledBuiltIns];
-    const beforeOmitted = syncedVisibility ? [...rawHidden] : resetHiddenNavPages();
+    const beforeEnabled = [...storedEnabled];
+    const beforeOmitted = syncedVisibility ? [...storedHidden] : resetHiddenNavPages();
 
     const saveVisibility = async (restore: boolean, fromUserToast = false) => {
       const stillInScope = () =>

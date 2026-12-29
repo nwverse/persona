@@ -360,19 +360,31 @@ enum SidebarNavigationCatalog {
         placementRule: HealthExtensionPlacementRule = .production
     ) -> [PageItem] {
         let healthExtensionBacked = hasHealthExtensionBackedPage(in: available)
+        var sidebarOmitted = rawSidebarOmitted
+        if healthExtensionBacked {
+            if isHealthExtensionOmitted(
+                rawSidebarOmitted, arrangement: arrangement, placementRule: placementRule
+            ) {
+                sidebarOmitted.insert(health)
+            } else {
+                sidebarOmitted = sidebarOmitted.filter { NavigationSidebarVisibility.canonicalPageID($0) != health }
+            }
+        }
         return orderedCatalog(available, using: arrangement).filter { page in
-            guard showsEntry(
+            guard showsEntry(page.id.rawValue, omitting: sidebarOmitted) else { return false }
+            if !isLoaded, let legacy = hubVisibilityPage(for: page.id), hiddenFallback.contains(legacy) {
+                return false
+            }
+            return isVisible(page, in: arrangement)
+        }.filter { page in
+            showsEntry(
                 page.id.rawValue,
                 omitting: rawSidebarOmitted,
                 enabling: rawSidebarEnabled,
                 healthExtensionBacked: healthExtensionBacked,
                 arrangement: arrangement,
                 placementRule: placementRule
-            ) else { return false }
-            if !isLoaded, let legacy = hubVisibilityPage(for: page.id), hiddenFallback.contains(legacy) {
-                return false
-            }
-            return isVisible(page, in: arrangement)
+            )
         }
     }
 
@@ -459,7 +471,7 @@ nonisolated struct HealthExtensionPlacementRule: Sendable {
 /// - On v2 hubs (`canUpdateV2 == true`):
 ///   - Show (`visible: true`): `enable_page p:health/home`, then `restore_page p:health/home` if omitted, then
 ///     `restore_page health` if legacy `health` is omitted (when v1 omission writes are supported).
-///   - Hide (`visible: false`): `disable_page p:health/home`, then `disable_page health` if legacy `health` is enabled.
+///   - Hide (`visible: false`): `disable_page p:health/home`, then `disable_page health` if legacy `health` is enabled, then `omit_page p:health/home` when v1 omission writes are supported so N-1 clients also hide Health.
 /// - On v1-only hubs (`canUpdateV2 == false`):
 ///   - Show (`visible: true`): `restore_page p:health/home` / `restore_page health` if omitted, paired with local opt-in.
 ///   - Hide (`visible: false`): `omit_page p:health/home`, paired with clearing local opt-in for `p:health/home` & `health`.
@@ -528,7 +540,13 @@ nonisolated enum HealthExtensionVisibilityPolicy {
             }
             return omitted.contains(SidebarNavigationCatalog.health) ? .restoreLegacyHealth : nil
         }
-        return enabled.contains(SidebarNavigationCatalog.health) && canUpdateV2 ? .disableLegacyHealth : nil
+        if canUpdateV2 && enabled.contains(SidebarNavigationCatalog.health) {
+            return .disableLegacyHealth
+        }
+        if canUpdateV1 && !omitted.contains(SidebarNavigationCatalog.healthExtensionHome) {
+            return .omitHealthHome
+        }
+        return nil
     }
 
     /// Generation fence re-checked immediately before each follow-up write.

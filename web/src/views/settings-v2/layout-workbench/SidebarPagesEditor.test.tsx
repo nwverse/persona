@@ -398,7 +398,10 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
       omitExtBtn.click();
     });
     await flush();
-    expect(hub.patchCalls.at(-1)).toEqual({ op: "disable_page", page: "p:steam/library" });
+    expect(hub.patchCalls.slice(-2)).toEqual([
+      { op: "disable_page", page: "p:steam/library" },
+      { op: "omit_page", page: "p:steam/library" },
+    ]);
     expect(host.querySelector('[data-omitted-nav-page="p:steam/library"]')).not.toBeNull();
 
     // Clicking Restore on Inbox sends atomic PATCH enable_page and restores it in-place inside Work without rewriting pages.hidden.
@@ -421,7 +424,10 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
       extSelect.dispatchEvent(new Event("change", { bubbles: true }));
     });
     await flush();
-    expect(hub.patchCalls.at(-1)).toEqual({ op: "enable_page", page: "p:steam/library" });
+    expect(hub.patchCalls.slice(-2)).toEqual([
+      { op: "enable_page", page: "p:steam/library" },
+      { op: "restore_page", page: "p:steam/library" },
+    ]);
     expect(getSidebarEnabled().has("p:steam/library")).toBe(true);
     expect(getSidebarPrefs().hidden).toContain("p:steam/library");
   });

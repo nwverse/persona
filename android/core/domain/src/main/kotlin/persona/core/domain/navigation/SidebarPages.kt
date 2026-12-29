@@ -144,6 +144,9 @@ fun SidebarPrefs.sidebarOmissions(sidebarOmitted: List<String>): List<String> =
  * unless explicitly listed in [sidebarEnabled] and not listed in [sidebarOmitted]. On pre-v2 hubs ([legacySidebar] ==
  * true), extension pages remain visible unless omitted (`isSidebarPageVisible` in `web/src/lib/sidebar-eligibility.ts`).
  */
+/** Extension page key written by Web and iOS for the merged Health entry; Android renders native `health`. */
+const val HEALTH_EXTENSION_PAGE_KEY = "p:health/home"
+
 fun isSidebarPageVisible(
     key: String,
     sidebarEnabled: Set<String>,
@@ -152,7 +155,9 @@ fun isSidebarPageVisible(
 ): Boolean {
     val canonical = canonicalSidebarPageKey(key)
     if (canonical in sidebarOmitted) return false
+    if (canonical == "health" && HEALTH_EXTENSION_PAGE_KEY in sidebarOmitted) return false
     if (legacySidebar && isExtensionSidebarPage(canonical)) return true
+    if (canonical == "health" && HEALTH_EXTENSION_PAGE_KEY in sidebarEnabled) return true
     return canonical in sidebarEnabled
 }
 

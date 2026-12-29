@@ -364,16 +364,33 @@ export function useWorkbenchSidebar(sidebarPrefs: SidebarPrefs, applyLocalEdit: 
         setKeyPending(canonical, true);
         setOmissionError(null);
         try {
-          const result = sidebarVisibilityV2Supported
-            ? await patchSidebarEnabled("disable_page", canonical)
-            : await patchSidebarVisibility("omit_page", canonical);
-          if (result === "unsupported") {
-            const msg = t("settings-ui-layout.nav_omit_error_unsupported");
-            setOmissionError(msg);
-            toast(msg, "info");
-            return false;
+          if (sidebarVisibilityV2Supported) {
+            const result = await patchSidebarEnabled("disable_page", canonical);
+            if (result === "unsupported") {
+              const msg = t("settings-ui-layout.nav_omit_error_unsupported");
+              setOmissionError(msg);
+              toast(msg, "info");
+              return false;
+            }
+            if (!isBuiltInSidebarPage(canonical) && sidebarVisibilitySupported && !sharedOmittedPages.has(canonical)) {
+              const omitRes = await patchSidebarVisibility("omit_page", canonical);
+              if (omitRes === "unsupported") {
+                const msg = t("settings-ui-layout.nav_omit_error_unsupported");
+                setOmissionError(msg);
+                toast(msg, "info");
+                return false;
+              }
+            }
+          } else {
+            const result = await patchSidebarVisibility("omit_page", canonical);
+            if (result === "unsupported") {
+              const msg = t("settings-ui-layout.nav_omit_error_unsupported");
+              setOmissionError(msg);
+              toast(msg, "info");
+              return false;
+            }
+            setLocalEnabledNavPage(canonical, false);
           }
-          if (!sidebarVisibilityV2Supported) setLocalEnabledNavPage(canonical, false);
           const label = pagesByKey.get(canonical)?.label ?? canonical;
           toast(t("settings-ui-layout.nav_omitted_done", { name: label }), "ok");
           return true;
@@ -391,7 +408,7 @@ export function useWorkbenchSidebar(sidebarPrefs: SidebarPrefs, applyLocalEdit: 
       toast(t("settings-ui-layout.nav_omitted_done", { name: label }), "ok");
       return true;
     },
-    [pagesByKey, setKeyPending, sidebarVisibilitySupported, sidebarVisibilityV2Supported],
+    [pagesByKey, setKeyPending, sharedOmittedPages, sidebarVisibilitySupported, sidebarVisibilityV2Supported],
   );
 
   const handleRestoreOmittedNavPage = useCallback(

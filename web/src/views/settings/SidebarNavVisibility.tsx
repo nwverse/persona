@@ -50,7 +50,17 @@ function PageCheck({ page, shown, pending, onToggle }: { page: NavPage; shown: b
 }
 
 export function SidebarNavVisibilityGroup() {
-  const { all, hiddenNavPages: rawHidden, enabledBuiltInPages: enabledBuiltIns, syncedVisibility, syncedVisibilityV2 } = useNavPages();
+  const {
+    all,
+    hiddenNavPages: rawHidden,
+    enabledBuiltInPages: enabledBuiltIns,
+    rawHiddenNavPages,
+    rawEnabledPages,
+    syncedVisibility,
+    syncedVisibilityV2,
+  } = useNavPages();
+  const storedHidden = rawHiddenNavPages ?? rawHidden;
+  const storedEnabled = rawEnabledPages ?? enabledBuiltIns;
   const scope = feedCacheScope();
   const [renderedScope, setRenderedScope] = useState(scope);
   const [pending, setPending] = useState(false);
@@ -84,7 +94,9 @@ export function SidebarNavVisibilityGroup() {
   const prefs = useSidebarPrefs();
   const builtIn = all.filter((p) => isBuiltInSidebarPage(p.k));
   const extensions = all.filter((p) => !isBuiltInSidebarPage(p.k));
-  const hidden = new Set([...enabledBuiltIns, ...rawHidden]);
+  const extensionOmitted = [...rawHidden].filter((k) => !isBuiltInSidebarPage(k));
+  const builtInOmitted = [...rawHidden].filter((k) => isBuiltInSidebarPage(k));
+  const hidden = new Set([...enabledBuiltIns, ...extensionOmitted, ...builtInOmitted]);
 
   const saveOmitKeys = async (keys: string[], hide: boolean, targetScope: string | null, shouldToast: () => boolean) => {
     try {
@@ -134,8 +146,9 @@ export function SidebarNavVisibilityGroup() {
       const needsEnable = nextShown && !enabledBuiltIns.has(page.k);
       const needsDisable = !nextShown;
       const needsUnomit = nextShown && rawHidden.has(page.k);
+      const needsMirrorOmit = needsDisable && syncedVisibility && !isBuiltInSidebarPage(page.k) && !storedHidden.has(page.k);
       const needsV1Omit = needsDisable && !syncedVisibilityV2 && syncedVisibility && !isBuiltInSidebarPage(page.k);
-      const needsAsync = ((needsEnable || needsDisable) && syncedVisibilityV2) || ((needsUnomit || needsV1Omit) && syncedVisibility);
+      const needsAsync = ((needsEnable || needsDisable) && syncedVisibilityV2) || ((needsUnomit || needsV1Omit || needsMirrorOmit) && syncedVisibility);
       if (needsAsync) {
         busyRef.current = true;
         setPending(true);
@@ -147,6 +160,9 @@ export function SidebarNavVisibilityGroup() {
           }
           if (needsUnomit && syncedVisibility) {
             if (!await saveOmitKeys([page.k], false, targetScope, isLive) || feedCacheScope() !== targetScope) return;
+          }
+          if (needsMirrorOmit) {
+            if (!await saveOmitKeys([page.k], true, targetScope, isLive) || feedCacheScope() !== targetScope) return;
           }
         } else {
           if (needsUnomit) {
@@ -183,8 +199,8 @@ export function SidebarNavVisibilityGroup() {
     const targetScope = feedCacheScope();
     const epoch = scopeEpochRef.current;
     const isLive = () => mountedRef.current && scopeEpochRef.current === epoch && feedCacheScope() === targetScope;
-    const beforeEnabled = [...enabledBuiltIns];
-    const before = syncedVisibility ? [...rawHidden] : resetHiddenNavPages();
+    const beforeEnabled = [...storedEnabled];
+    const before = syncedVisibility ? [...storedHidden] : resetHiddenNavPages();
 
     const writeReset = async (keys: string[], restore: boolean, shouldToast: () => boolean) => {
       if (feedCacheScope() !== targetScope) return false;
