@@ -3096,6 +3096,7 @@ with its `shelved` rows), To verify, Parked, Persona reviewing and Finished.
 | POST | `/api/v1/tasks` | Create a Core Task (`{task, still_running?}`); requires `tasks_write_routes_v1`, with the legacy `/api/v1/todos` twin kept for older Hubs. |
 | PATCH | `/api/v1/tasks/{id}` | Edit a Core Task, including `{"done": true}`; returns `{task, still_running?}` and never replays a failed handler under `/api/v1/todos`. |
 | DELETE | `/api/v1/tasks/{id}` | Delete a Core Task; returns `{"ok": true}`. |
+| DELETE | `/api/v1/tasks/{id}/someday` | Clear a Someday deferral left on a Core task by an older version; returns `{task}`. Repeat clears succeed. It only clears: a personal checklist row or unknown id is 404 `task_not_found`, read-only device 403; the legacy `/api/v1/todos/{id}/someday` twin stays during the transition (#34278). |
 | POST | `/api/v1/tasks/{id}/pipeline/hot-swap` | Switch the current role-pipeline stage to another role in place on a Core Task: request `RolePipelineHotSwapRequest`; see [collaboration-roles.md](../assistant/collaboration-roles.md). |
 | GET | `/api/v1/modules/personal-todos/items` | Personal To-dos module checklist items in newest-first order as `{"items": [...], "due"?: {...}}`; an explicitly switched-off module answers 404 to direct calls and is shown as an empty list by clients. |
 | POST | `/api/v1/modules/personal-todos/items` | Create a personal item with a title and optional notes, plan fields, section and checklist; returns 201 `{"item": ...}`. |
