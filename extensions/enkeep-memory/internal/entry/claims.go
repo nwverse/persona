@@ -162,6 +162,18 @@ type ClaimKey struct {
 	C  string       `json:"c,omitempty"`
 }
 
+const ClaimOwnerVerified int8 = 1
+
+func ClaimOwnerProof(ev Evidence) int8 {
+	if !strings.HasPrefix(strings.ToLower(ev.Ref), "agents/") {
+		return 0
+	}
+	if IsVerifiedOwnerEvidenceResolved(ev, SessionQuoteHint{}, "", true) {
+		return ClaimOwnerVerified
+	}
+	return -1
+}
+
 // ClaimCoord is one distinct evidence coordinate of a group. A group's
 // coordinates are sorted by claimCoordSortKey.
 type ClaimCoord struct {
@@ -174,6 +186,7 @@ type ClaimCoord struct {
 	Au  string `json:"au,omitempty"`
 	Ro  string `json:"ro,omitempty"`
 	Era string `json:"era,omitempty"`
+	Ow  int8   `json:"ow,omitempty"`
 }
 
 // ClaimUnit is one unit's share of a group.
@@ -719,6 +732,7 @@ func cleanClaimCoord(c ClaimCoord) ClaimCoord {
 		Au:  strings.TrimSpace(c.Au),
 		Ro:  strings.TrimSpace(c.Ro),
 		Era: strings.TrimSpace(c.Era),
+		Ow:  c.Ow,
 	}
 }
 
@@ -1860,6 +1874,7 @@ func LegacyClaimsWithEvidence(e *Entry, evs []Evidence, born string) (*Claims, e
 		row := cleanClaimCoord(ClaimCoord{
 			S: ev.Source, Sp: ev.Space, Ws: ev.Workspace,
 			Cls: string(ev.SessionClass), Au: string(ev.Authority), Ro: ev.Role, Era: ev.Era,
+			Ow: ClaimOwnerProof(ev),
 		})
 		row.RK = ClaimRefKind(ref)
 		if (row.Sp == "" && row.Ws == "") || k.R == ReachOneOff {

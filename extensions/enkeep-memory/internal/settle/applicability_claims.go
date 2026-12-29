@@ -413,27 +413,15 @@ func claimGroupCorrections(g entry.ClaimGroup, cs []ClaimsCorrection) []Applicab
 
 // ClaimGroupInput builds the ComputeApplicability input of one group.
 func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
-	// An agent-session place group with no verified owner coordinate neither
-	// widens nor narrows the entry. Other sources, birth-channel confirmations,
-	// seeds and groups without coordinates keep their existing reading. Evidence
-	// coordinates still supply citation places, but no applicability scope.
 	verifiedPlace := len(g.P) == 0 || g.K.B != "" || claimSeedOnly(g)
-	agentGroup := false
 	if !verifiedPlace {
+		agentGroup := false
 		for _, p := range g.P {
-			ref := strings.ToLower(claimCoordRef(p))
-			if strings.HasPrefix(ref, "agents/") {
-				agentGroup = true
+			if !strings.HasPrefix(strings.ToLower(claimCoordRef(p)), "agents/") {
+				continue
 			}
-			ev := entry.Evidence{
-				Source: p.S, Ref: claimCoordRef(p), Workspace: p.Ws, Space: p.Sp,
-				SessionClass: entry.SessionClass(p.Cls), Authority: entry.SpeakerAuthority(p.Au),
-				Role: p.Ro, Era: p.Era,
-			}
-			if strings.EqualFold(p.Ro, "user") {
-				ev.Who = entry.WhoSelf
-			}
-			if entry.IsVerifiedOwnerEvidenceResolved(ev, entry.SessionQuoteHint{}, "", true) {
+			agentGroup = true
+			if p.Ow == entry.ClaimOwnerVerified || (p.Ow == 0 && g.K.D) {
 				verifiedPlace = true
 			}
 		}
@@ -822,6 +810,7 @@ func writeClaimGroupReadingKey(b *strings.Builder, g ClaimGroupReading) {
 		writeKeyStr(b, p.Au)
 		writeKeyStr(b, p.Ro)
 		writeKeyStr(b, p.Era)
+		writeKeyInt(b, int(p.Ow))
 	}
 	writeKeyInt(b, len(g.Group.U))
 	for _, u := range g.Group.U {
