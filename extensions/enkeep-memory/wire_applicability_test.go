@@ -74,7 +74,6 @@ func newWireApplicabilityTestApp(t *testing.T, count int, hubCaps []string, read
 			}},
 		}
 	}
-	a.c.OnPublish = func(*store.State) {}
 	a.c.Publish()
 	st.Unlock()
 	return a
@@ -1029,6 +1028,7 @@ func TestAppWireApplicabilityStatusExcludesNonServingPoolWhenSelfcardAtlasActive
 	a := newWireApplicabilityTestApp(t, 4,
 		[]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded},
 		testAppPerEntryWireReader(nil), "w2-status-only")
+	a.c.OnPublish = func(*store.State) {}
 	a.asOfDay = "2026-08-15"
 	if err := a.UpdateConfig(json.RawMessage(`{"wire_applicability":true,"selfcard_atlas":true}`)); err != nil {
 		t.Fatalf("UpdateConfig(wire+w2): %v", err)
@@ -1098,6 +1098,7 @@ func TestAppWirePlaceIndexSwapAndOffModeByteIdentical(t *testing.T) {
 	a := newWireApplicabilityTestApp(t, 1,
 		[]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded},
 		testAppPerEntryWireReader(nil), "place-idx-swap")
+	a.c.OnPublish = func(*store.State) {}
 	a.asOfDay = "2026-08-15"
 
 	a.c.St.Lock()
