@@ -4,8 +4,10 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/notifygate"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 )
 
 // The hub's low-distraction mode, as the assistant honours it (docs/server/server.md "Push grading"), is the
@@ -21,12 +23,12 @@ func (s *Service) quietModeOn(ctx context.Context) bool { return s.notifyGate().
 // quietHoldsAsk: low-distraction mode keeps ask a off the Feishu bot: a conclusion (task_review accepted, cannot) or a "Please verify"
 // is listed by the briefing, the board and the web app instead (NoCard), as one held for a briefing is. A decision is
 // not: what the owner must decide still goes out (its own push is P0, todo_ask.go).
-func (s *Service) quietHoldsAsk(ctx context.Context, a *acceptAsk) bool {
-	return a != nil && !decideAsk(a) && s.quietModeOn(ctx)
+func (s *Service) quietHoldsAsk(ctx context.Context, a *acceptance.Ask) bool {
+	return a != nil && !a.IsDecision() && s.quietModeOn(ctx)
 }
 
 // askKind names ask a in a log line.
-func askKind(a *acceptAsk) string {
+func askKind(a *acceptance.Ask) string {
 	if a.Conclusion {
 		return "conclusion"
 	}
@@ -64,7 +66,7 @@ func (s *Service) notifyGate() *notifygate.Component {
 			}
 			return out
 		},
-	}, &s.pushQuiet, cardNotifyScheduled, cardNotifyOwnerAsked, reportLead)
+	}, &s.pushQuiet, cardNotifyScheduled, cardNotifyOwnerAsked, donealert.ReportLead)
 }
 
 // notifyTaskOrigin reads the conversations' origins: session's, when it is OriginTask and its machine matches.

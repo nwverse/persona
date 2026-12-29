@@ -160,7 +160,7 @@ func (s *Service) toolOwnerActionPrepare(ctx context.Context, machine, self stri
 		return "", errors.New("exact owner-action proposals accept only Allow or Deny")
 	}
 	if script != "" {
-		allow, settled, err := book.ProposalOutcome(ctx, batch.ID, "")
+		allow, settled, _, err := book.ProposalOutcome(ctx, batch.ID, "")
 		if err != nil || !settled {
 			return "", errOwnerActionProof
 		}
@@ -173,7 +173,7 @@ func (s *Service) toolOwnerActionPrepare(ctx context.Context, machine, self stri
 		return "", errors.New("the approved batch could not be read back")
 	}
 	if !*resolution.Allow {
-		return "The owner denied this exact batch. Do not execute any of its items.", nil
+		return ownercard.DenyInstruction(resolution.Message), nil
 	}
 	return ownercard.ApprovedInstructions(current), nil
 }
@@ -310,15 +310,13 @@ func ownerProposalDefinitiveError(err error) bool {
 	return errors.Is(err, errOwnerActionProof) || errors.Is(err, errOwnerActionConflict)
 }
 
-// decideOwnerProposal reads the effective target state after every decision,
-// including success. Another manager's first decision may have won, and a
-// storage error does not prove that its write was not applied.
+// decideOwnerProposal reads the effective target state after every decision; another manager's first decision may have
+// won and a storage error does not prove its write was unapplied. The deny reason is read from the stored record.
 func (s *Service) decideOwnerProposal(ctx context.Context, book *ownerActionBook, ix proto.Interaction, proof ownerReplyProof, allow bool) (proto.Resolution, bool, error) {
 	_, decisionErr := book.Decide(ctx, proof, allow)
-	effective, settled, outcomeErr := book.ProposalOutcome(ctx, ix.ApprovalBatchID, ix.ApprovalItemID)
+	effective, settled, message, outcomeErr := book.ProposalOutcome(ctx, ix.ApprovalBatchID, ix.ApprovalItemID)
 	if outcomeErr == nil && settled {
-		r := proto.Resolution{Allow: &effective, Reason: "exact owner-action decision " + ix.ApprovalBatchID}
-		return honest(ix, r), true, nil
+		return honest(ix, proto.Resolution{Allow: &effective, Reason: "exact owner-action decision " + ix.ApprovalBatchID, Message: message}), true, nil
 	}
 	if decisionErr != nil {
 		return proto.Resolution{}, false, decisionErr
@@ -386,6 +384,7 @@ func (s *Service) resolveOwnerProposalAt(ctx context.Context, ix proto.Interacti
 		return errOwnerActionProof
 	}
 	proof.BatchID, proof.ItemID = ix.ApprovalBatchID, ix.ApprovalItemID
+	proof.Reason = r.Message // stored on the item only when this event wins the denial
 	book, err := s.ownerActions()
 	if err != nil {
 		return err

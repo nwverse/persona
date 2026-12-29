@@ -47,9 +47,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	all, info := s.memorySources(ctx, entries, ext, f)
 	var a assembled
 	if rulesOn {
-		f.ExtensionStanding = ext.standingBudget(s.memoryExtensionStandingBytes(ctx))
-		entries, sensitive := memoryapp.SelectHandoff(all, memoryAssembly(f), info, memoryUsage, ext.Entries)
-		a = assembled{Entries: entries, Sensitive: sensitive}
+		a = assembleHandoffChannels(s.logf, all, f, info, ext)
 	} else if len(all) > 0 {
 		a = assembleEntries(all, f, info)
 	}
@@ -84,6 +82,12 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	a.dispatch = memoryapp.NewDispatch(a.Entries, local, answerLanguage(s.hello(ctx).Locale), recheck)
 	a.project = t.Project
 	return a
+}
+
+func assembleHandoffChannels(logf func(string, ...any), all []proto.AssistantEntry, f assembleFor, info func(proto.AssistantEntry) infoUse, ext memoryExtensionBatch) assembled {
+	entries, sensitive := memoryapp.SelectHandoff(all, memoryAssembly(f), info, memoryUsage, ext.Entries)
+	kbtools.ObserveHandoffRules(logf, f.MemoryRole, string(f.Scene.CallerScene()), entries, memoryapp.HandoffRuleIDs(ext.Entries))
+	return assembled{Entries: entries, Sensitive: sensitive}
 }
 
 // noteHandOffMemory writes into to-do todoID's brief which entries its first message carried, once the start went

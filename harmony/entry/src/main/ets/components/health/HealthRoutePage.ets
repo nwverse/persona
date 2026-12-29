@@ -93,7 +93,11 @@ export struct HealthRoutePage {
     this.syncTabForMode(false);
   }
 
-  @Monitor('defaultOwnerClient', 'defaultOwnerClient.connected')
+  @Computed get defaultOwnerConnected(): boolean {
+    return this.defaultOwnerClient?.connected === true;
+  }
+
+  @Monitor('defaultOwnerClient', 'defaultOwnerConnected')
   defaultOwnerConnectionChanged(): void {
     if (!this.mounted) return;
     this.syncTabForMode(false);
@@ -344,6 +348,7 @@ export struct HealthRoutePage {
       .alignItems(HorizontalAlign.Start)
       .padding({ left: this.sidePadding(), right: this.sidePadding(), top: Tokens.spaceS, bottom: Tokens.page })
     }
+    .align(Alignment.TopStart)
     .scrollable(ScrollDirection.Vertical)
     .scrollBar(BarState.Off)
     .layoutWeight(1)
@@ -394,6 +399,7 @@ export struct HealthRoutePage {
             .alignItems(HorizontalAlign.Start)
             .padding({ left: this.sidePadding(), right: this.sidePadding(), top: Tokens.spaceS, bottom: Tokens.page })
           }
+          .align(Alignment.TopStart)
           .scrollable(ScrollDirection.Vertical)
           .scrollBar(BarState.Off)
           .layoutWeight(1)

@@ -149,13 +149,22 @@ beforeEach(async () => {
       if (!expectedMatches(body.expected_conversation_groups)) return rejected();
       if (failPut) return Promise.resolve(new Response(JSON.stringify({ error: "offline" }), { status: 503, headers: { "Content-Type": "application/json" } }));
       const groups = conversationGroups(assistantBody);
+      const nextGroups = body.group && !groups.some((g) => g.tag === body.group)
+        ? [...groups, { tag: body.group, color: body.color as "blue" }]
+        : groups;
+      const nextConversations = assistantBody.conversations.map((c) => (c.session_id === moved[1] ? { ...c, tags: movedTags(c.tags, groups, body.group) } : c));
+      const enteringIds = new Set(
+        nextConversations
+          .filter((c) => c.session_id !== assistantBody.main && nextGroups.some((g) => c.tags?.includes(g.tag)))
+          .map((c) => c.session_id),
+      );
       assistantBody = {
         ...assistantBody,
-        conversation_groups: body.group && !groups.some((g) => g.tag === body.group) ? [...groups, { tag: body.group, color: body.color as "blue" }] : assistantBody.conversation_groups,
+        conversation_groups: body.group && !groups.some((g) => g.tag === body.group) ? nextGroups : assistantBody.conversation_groups,
         pinned_conversations: body.group && !legacyNoAtomicUnpin
-          ? (assistantBody.pinned_conversations ?? []).filter((p) => p.conversation_id !== moved[1])
+          ? (assistantBody.pinned_conversations ?? []).filter((p) => p.conversation_id !== moved[1] && !enteringIds.has(p.conversation_id))
           : assistantBody.pinned_conversations,
-        conversations: assistantBody.conversations.map((c) => (c.session_id === moved[1] ? { ...c, tags: movedTags(c.tags, groups, body.group) } : c)),
+        conversations: nextConversations,
       };
       return Promise.resolve(Response.json({ ok: true, changed: true }));
     }
@@ -713,6 +722,62 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
     // the main chat and a pinned direction have no group items
     await openMenu("lead-1");
     expect(menuItem(t("conversation-groups.new_group"))).toBeUndefined();
+  });
+
+  it("counts pinned chats carrying an existing tag in the New group preview while excluding chats already in another group", async () => {
+    assistantBody.conversation_pins_supported = true;
+    assistantBody.conversation_pins_orthogonal = true;
+    assistantBody.conversation_groups = [{ tag: "work", color: "blue" }];
+    assistantBody.conversations = [
+      conv("main", "Persona", { updated_at: "2026-12-01T10:10:00Z" }),
+      conv("pin-a", "Release Checklist", { tags: ["test"], updated_at: "2026-12-01T10:09:00Z" }),
+      conv("pin-b", "Design Review Notes", { tags: ["test"], updated_at: "2026-12-01T10:08:00Z" }),
+      conv("pin-solo", "Quarterly Goals", { tags: ["pin-only"], updated_at: "2026-12-01T10:07:00Z" }),
+      conv("grp-work", "Sprint Board", { tags: ["work", "test"], updated_at: "2026-12-01T10:06:00Z" }),
+      conv("rec-tagged", "Draft Notes", { tags: ["test"], updated_at: "2026-12-01T10:05:00Z" }),
+      conv("rec-target", "Quick Question", { updated_at: "2026-12-01T10:04:00Z" }),
+    ];
+    assistantBody.pinned_conversations = [
+      { conversation_id: "pin-a", machine_id: "hub" },
+      { conversation_id: "pin-b", machine_id: "hub" },
+      { conversation_id: "pin-solo", machine_id: "hub" },
+    ];
+    await renderSidebar();
+
+    // Opening New group from an unpinned chat offers both "test" and "pin-only" (from pinned-only chats).
+    await openMenu("rec-target");
+    await choose(t("conversation-groups.new_group"));
+    expect(editor("new")!.textContent).toContain("pin-only");
+    expect(editor("new")!.textContent).toContain("test");
+    // pin-a, pin-b, and rec-tagged join "test" (3); grp-work stays in "work" (not counted).
+    act(() => setInput(editor("new")!.querySelector("input")!, "test"));
+    await flush();
+    expect(editor("new")!.textContent).toContain(t("conversation-groups.others_join", { count: 3, name: "test" }));
+    // pin-solo joins "pin-only" (1).
+    act(() => setInput(editor("new")!.querySelector("input")!, "pin-only"));
+    await flush();
+    expect(editor("new")!.textContent).toContain(t("conversation-groups.others_join", { count: 1, name: "pin-only" }));
+    act(() => editor("new")!.querySelector<HTMLButtonElement>("button")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    await flush();
+
+    // Opening New group from a pinned chat carrying "test" counts the other 2 (pin-b + rec-tagged), excluding itself and grp-work.
+    await openMenu("pin-a");
+    await choose(t("conversation-groups.new_group"));
+    act(() => setInput(editor("new")!.querySelector("input")!, "test"));
+    await flush();
+    expect(editor("new")!.textContent).toContain(t("conversation-groups.others_join", { count: 2, name: "test" }));
+
+    // Confirming Create puts pin-a, pin-b, and rec-tagged into "test" (unpinning pin-a and pin-b)
+    // while keeping grp-work in "work" and pin-solo in Pinned.
+    await enter(editor("new")!.querySelector("input")!, "test");
+    expect(groupLinks("work")).toEqual(["grp-work"]);
+    expect(groupLinks("test")).toContain("pin-a");
+    expect(groupLinks("test")).toContain("pin-b");
+    expect(groupLinks("test")).toContain("rec-tagged");
+    expect(groupLinks("test")).not.toContain("grp-work");
+    expect(host.querySelectorAll('[data-pinned-conversations] a[href*="/persona/pin-a"]')).toHaveLength(0);
+    expect(host.querySelectorAll('[data-pinned-conversations] a[href*="/persona/pin-b"]')).toHaveLength(0);
+    expect(host.querySelectorAll('[data-pinned-conversations] a[href*="/persona/pin-solo"]')).toHaveLength(1);
   });
 
   it("moves a conversation tree from its row menu and reserves the disclosure column only in its current group", async () => {
@@ -1511,13 +1576,14 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       expectReady();
       expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
 
-      // Creating a new group from an unpinned chat still excludes pinned-only chats from the count preview.
+      // Creating a new group named after a tag on a pinned chat offers that tag and counts the pinned chat
+      // as joining, matching server convtags.SyncResidentSeats (which absorbs and atomically unpins it).
       await openMenu("c-trip");
       await choose(t("conversation-groups.new_group"));
-      expect(editor("new")!.textContent).not.toContain("pin-only-tag");
+      expect(editor("new")!.textContent).toContain("pin-only-tag");
       act(() => setInput(editor("new")!.querySelector("input")!, "pin-only-tag"));
       await flush();
-      expect(editor("new")!.textContent).not.toContain(t("conversation-groups.others_join", { count: 1, name: "pin-only-tag" }));
+      expect(editor("new")!.textContent).toContain(t("conversation-groups.others_join", { count: 1, name: "pin-only-tag" }));
       act(() => editor("new")!.querySelector<HTMLButtonElement>("button")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
       await flush();
 
@@ -1875,6 +1941,85 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       }
       const orderUnchanged = [...host.querySelectorAll<HTMLElement>("[data-direction-drag-item]")].map((el) => el.getAttribute("data-direction-drag-item"));
       expect(orderUnchanged).toEqual(["c-plan", "c-trip", "c-more"]);
+    });
+
+    it("shows an unopened pinned chat immediately in its target tag group while the pointer stays inside the sidebar", async () => {
+      assistantBody.conversation_pins_supported = true;
+      assistantBody.conversation_pins_orthogonal = true;
+      assistantBody.conversations.push(
+        conv("c-pin-a", "Pinned A", { updated_at: "2026-12-01T10:04:30Z" }),
+      );
+      assistantBody.pinned_conversations = [
+        { conversation_id: "c-pin-a", machine_id: "hub" },
+        { conversation_id: "c-trip", machine_id: "hub" },
+      ];
+      // Open c-trip so c-pin-a is an unopened pinned chat.
+      await renderSidebar({ name: "persona", sid: "c-trip" });
+      const sidebar = host.querySelector<HTMLElement>("[data-sidebar-root]")!;
+
+      // Engage hover hold inside the sidebar (as happens during every real mouse drag).
+      act(() => {
+        sidebar.dispatchEvent(new PointerEvent("pointerenter", { bubbles: true, pointerType: "mouse" }));
+      });
+      await flush();
+
+      // Drag unopened pinned chat c-pin-a into custom group "trip" while pointer stays in sidebar.
+      await drag("c-pin-a", () => groupToggle("trip"), false);
+      expect(moves()).toEqual(["c-pin-a→trip"]);
+      expect(groupLinks("trip")).toContain("c-pin-a");
+      expect(host.querySelectorAll('[data-pinned-conversations] a[href*="/persona/c-pin-a"]')).toHaveLength(0);
+    });
+
+    it("shows an unopened pinned chat immediately in Recent while keeping hover-hold order stable for unrelated updates", async () => {
+      assistantBody.conversation_pins_supported = true;
+      assistantBody.conversation_pins_orthogonal = true;
+      assistantBody.conversations.push(
+        conv("c-pin-b", "Pinned B", { updated_at: "2026-12-01T10:04:00Z" }),
+      );
+      assistantBody.pinned_conversations = [
+        { conversation_id: "c-pin-b", machine_id: "hub" },
+        { conversation_id: "c-trip", machine_id: "hub" },
+      ];
+      // Open c-trip so c-pin-b is an unopened pinned chat.
+      await renderSidebar({ name: "persona", sid: "c-trip" });
+      const sidebar = host.querySelector<HTMLElement>("[data-sidebar-root]")!;
+      const recentLinks = () => [...(host.querySelector<HTMLElement>('[data-arrange-group=""]')?.querySelectorAll<HTMLAnchorElement>('a[href^="/persona/"]') ?? [])]
+        .filter((a) => !a.closest("[inert]"))
+        .map((a) => /\/persona\/([^?]+)/.exec(a.getAttribute("href") ?? "")?.[1]);
+
+      act(() => {
+        sidebar.dispatchEvent(new PointerEvent("pointerenter", { bubbles: true, pointerType: "mouse" }));
+      });
+      await flush();
+
+      // Drag unopened pinned chat c-pin-b into Recent while pointer stays in sidebar.
+      await drag("c-pin-b", () => recentHead(), false);
+      expect(writes.some((w) => (w as { pin?: string; on?: boolean }).pin === "c-pin-b" && (w as { on?: boolean }).on === false)).toBe(true);
+      expect(recentLinks()).toContain("c-pin-b");
+      expect(host.querySelectorAll('[data-pinned-conversations] a[href*="/persona/c-pin-b"]')).toHaveLength(0);
+
+      // While still hovered, background activity on another chat and a brand-new chat still do not jump the list.
+      const orderBeforeBg = recentLinks();
+      const stay = assistantBody.conversations.find((c) => c.session_id === "c-stay")!;
+      assistantBody = {
+        ...assistantBody,
+        conversations: [
+          conv("c-brand-new", "Brand new chat", { updated_at: "2026-12-01T10:30:00Z" }),
+          ...assistantBody.conversations.map((c) => (c.session_id === stay.session_id ? { ...c, updated_at: "2026-12-01T10:25:00Z" } : c)),
+        ],
+      };
+      await act(async () => { await refreshAssistant(); });
+      await flush();
+      expect(recentLinks()).toEqual(orderBeforeBg);
+      expect(recentLinks()).not.toContain("c-brand-new");
+
+      // Releasing hover hold brings the new chat and updated ordering into view.
+      act(() => {
+        sidebar.dispatchEvent(new PointerEvent("pointerleave", { bubbles: true, pointerType: "mouse" }));
+      });
+      await flush();
+      expect(recentLinks()[0]).toBe("c-brand-new");
+      expect(recentLinks()[1]).toBe("c-stay");
     });
 
     it("keeps a custom group literally named __pinned__ distinct from the Pinned drop target (#45539)", async () => {

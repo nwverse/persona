@@ -2641,7 +2641,12 @@ func (c *Component) RunDue(ctx context.Context, now time.Time) {
 	pendingDispatches, err := c.admitDueLocked(ctx, sc, batch, now)
 	sc.Mu.Unlock()
 	if err != nil {
-		c.logf("admit scheduled tasks: %v", err)
+		var uncertain *uncertainAdmission
+		if !errors.As(err, &uncertain) {
+			c.logf("admit scheduled tasks: %v", err)
+			return
+		}
+		c.reconcileAdmission(ctx, uncertain, pendingDispatches, batch.skipped)
 		return
 	}
 	for _, r := range batch.skipped {
@@ -3329,6 +3334,7 @@ func (c *Component) pageRoutineRunEvidenceStatus(ctx context.Context, t Task, ru
 // recordScheduledWatchUnknown settles a delivered run whose watcher expired without observing a terminal turn. It
 // deliberately has no retry path: the turn may still finish or may already have performed its side effects.
 func (c *Component) recordScheduledWatchUnknown(ctx context.Context, t Task, run ScheduleRun, m *assistantwire.Device) error {
+	c.logf("schedule_dispatch outcome=no_terminal_result run=%s due=%s", run.ID, run.Due.UTC().Format(time.RFC3339Nano))
 	body := i18n.T(c.host.Lang(ctx), "assistant-schedule.watch_unknown")
 	run.Phase = assistantwire.ScheduleUnconfirmed
 	_, err := c.UpdateRunResultMissing(run, RunFailed, body, true, true)
@@ -3574,7 +3580,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 			if terminalEvidence && silentRun(turnItems, t) && c.stillEnded(ctx, m.ID, run.SessionID, turnItems) {
 				text = silentTurnErrorIn(c.host.Lang(ctx))
 				run.emptyAnswer = true
-				// Its failure is pushed below. noteAsked holds back the conversation's finished pushes for the next three
+				// Its failure is pushed below. NoteAsked holds back the conversation's finished pushes for the next three
 				// minutes (notifyFinished), so the turn's own "Morning briefing · done" does not go out next to it.
 				c.host.NoteAsked(run.SessionID)
 			}

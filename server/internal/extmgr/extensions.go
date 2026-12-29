@@ -36,6 +36,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
+	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -487,15 +488,6 @@ func legacyManifest(c ExtensionConfig) *extension.Manifest {
 	return m
 }
 
-// list is every plugin, by id.
-func (ps *extensions) list() []ExtensionView {
-	out := []ExtensionView{}
-	for _, p := range ps.reg.List() {
-		out = append(out, ps.view(context.Background(), p))
-	}
-	return out
-}
-
 func (ps *extensions) summaryView(ctx context.Context, p *extension.Extension) ExtensionView {
 	m := p.Full
 	l := ps.h.contextLang(ctx)
@@ -715,20 +707,9 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	// them (extension/mcp_tools.go), so an extension cannot declare ask_more beside ask_user or kb_newthing beside
 	// kb_search.
 	reg.Reserve("mcp_tools", prompts.ToolNames()...)
-	// The host-managed offer seam owns a reserved name for its implementing
-	// extension; that same extension may carry the declaration for older
-	// managers, while every other package stays refused by the reservation above.
-	reg.HostManagedTool = func(extensionID, toolID string) bool {
-		if h.opts.HostTools == nil {
-			return false
-		}
-		for _, decl := range h.opts.HostTools(extensionID) {
-			if string(decl.ID) == toolID {
-				return true
-			}
-		}
-		return false
-	}
+	// Reserved mcp_tools names stay host-managed offers; the same generic claim also lets a verified successor take
+	// a reserved connector (the lark sync handover). The composition supplies the declarations and source rule.
+	reg.HostClaim, reg.MayRemove = h.successorRule().HostClaim(h.hostManagedToolName), syncsucc.MayRemove(h.savedSyncOwner)
 	// No agent_sources id is reserved: the hub has no personal agents source of its own (extension_agents.go).
 	if err := reg.AddBuiltinTranslated(cuaManifest(h), "", false, cuaTranslations()); err != nil { // off until the user turns it on (computer.go)
 		h.logf("plugin cua: %v", err)
@@ -1511,7 +1492,7 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	}
 	if hp.proc != nil && ps.h != nil && ps.h.connectors != nil {
 		for _, c := range hp.conns {
-			if err := ps.h.addExtensionConnector(ctx, c, p.Record.Source == extension.SourceBuiltin && !p.Record.UsesPublicRuntime() && id != imessageExtensionID); err != nil {
+			if err := ps.h.addExtensionConnector(ctx, id, c, p.Record.Source == extension.SourceBuiltin && !p.Record.UsesPublicRuntime() && id != imessageExtensionID); err != nil {
 				ps.logf("plugin %s: %v", id, err)
 			}
 		}
@@ -1560,18 +1541,8 @@ func (hp *hubExtension) setProxy(id string) {
 			q.Del("token")
 			r.Out.URL.RawQuery = q.Encode()
 			r.Out.Header.Del("Authorization")
-			if id == recordingExtensionID && trustedRecordingProxyRequest(r.In) {
-				if run, ok := recordingProxyRunFrom(r.In); ok {
-					r.Out.Header.Set("Authorization", "Bearer "+run.token)
-				} else if hp.seams != nil {
-					generation := uint64(0)
-					if hp.proc != nil {
-						generation = hp.proc.Generation()
-					}
-					if _, token, ok := hp.seams.RunCredential(id, generation); ok {
-						r.Out.Header.Set("Authorization", "Bearer "+token)
-					}
-				}
+			if token, ok := host.ProxyCredential(r.In.Context()); ok {
+				r.Out.Header.Set("Authorization", "Bearer "+token)
 			}
 			r.Out.Host = "plugin"
 		},
@@ -1698,7 +1669,11 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 	if p.Record.Source == extension.SourceDev { // what it logs and the hub's calls to it go to `personad extension dev` too
 		s.Observe = &devObserver{next: s.Observe, taps: &ps.dev, id: id}
 	}
-	hubEnv := ps.hubEnv()
+	// Only a program launched locally with the full grant receives the hub's own credential.
+	var hubEnv []string
+	if ps.h.usesHubCredential(p) {
+		hubEnv = identity.Environment(nil, "PERSONA_HUB_URL="+hubDirectURL(ps.h.cfg.Listen), "PERSONA_HUB_TOKEN="+ps.h.cfg.Token)
+	}
 	var hubToken startToken // its token of the hub's API this start (extension_scopes.go)
 	if ps.h != nil {
 		s.Release = func() { hubToken.release(ps, id) }
@@ -1736,7 +1711,6 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 	}
 	// A relayed manager hands its extensions no token of the hub's own: those granted it get one of every scope, through
 	// its relay (hub_relay.go). An extension of a manager other than the built-in one is told whose it is.
-	relayed := ps.h != nil && ps.h.relayed()
 	var managerEnv []string
 	if ps.h != nil && !ps.h.builtin() {
 		managerEnv = []string{"PERSONA_MANAGER=" + ps.h.opts.ManagerID}
@@ -1754,7 +1728,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 				command = ps.builtinExecutable()
 			}
 			s.Command, s.Args, s.Dir = command, c.Args, expandHome(c.Dir)
-			s.Env = append(slices.Clone(hubEnv), "PERSONA_PLUGIN_ID="+c.ID, "PERSONA_PLUGIN_SOCKET="+hp.socket)
+			s.Env = append(hubEnv, "PERSONA_PLUGIN_ID="+c.ID, "PERSONA_PLUGIN_SOCKET="+hp.socket)
 			s.Env = append(s.Env, managerEnv...)
 			for k, v := range c.Env {
 				s.Env = append(s.Env, k+"="+v)
@@ -1762,7 +1736,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			if len(c.Config) > 0 {
 				s.Env = append(s.Env, "PERSONA_PLUGIN_CONFIG="+string(c.Config))
 			}
-			if relayed {
+			if ps.h != nil && ps.h.relayed() {
 				start, err := ps.hubStartEnv(&hubToken, p, true)
 				if err != nil {
 					return s, err
@@ -1781,7 +1755,10 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 	}
 	s.RPC = rt.SpeaksRPC()
 	s.Startup = slices.Contains(activation, extension.OnStartup)
-	s.OnCall = slices.Contains(activation, extension.OnCall) && len(conns) == 0 // a connector's switch holds it instead
+	// A connector's switch normally holds the program instead of a call. A program that supplies
+	// lark_token_providers must still be call-started while its connector is not registered (the built-in owner), so
+	// the token source stays reachable before the sync changes hands. The condition is the contribution point, not an id.
+	s.OnCall = slices.Contains(activation, extension.OnCall) && (len(conns) == 0 || len(m.LarkTokenProviders()) > 0)
 	s.OnHTTP = slices.Contains(activation, extension.OnHTTP)
 	if len(conns) > 0 {
 		s.CallTimeout = 2 * time.Minute // the connector protocol's
@@ -1840,7 +1817,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			s.HTTP, s.Socket = true, hp.socket
 			s.Env = append(s.Env, "PERSONA_PLUGIN_SOCKET="+hp.socket)
 		}
-		if full := p.Record.Granted.FullHub(); full && !relayed {
+		if full := p.Record.Granted.FullHub(); len(hubEnv) != 0 {
 			s.Env = append(s.Env, hubEnv...)
 		} else if (full || len(p.Record.Granted.Hub) > 0) && ps.h != nil && p.SpeechProvider() == nil {
 			start, err := ps.hubStartEnv(&hubToken, p, full)
@@ -2266,16 +2243,10 @@ func connectorManifest(c extension.ConnectorItem) connector.Manifest {
 	return m
 }
 
-// hubEnv is what a plugin granted hub_api (and every hub.json one) gets from the co-located built-in child: the hub's
-// address and token on this machine. A relayed manager's get a token of every scope instead (hubStartEnv): none of
-// the hub's own, even should its directory hold a hub.json with one.
-func (ps *extensions) hubEnv() []string {
-	if ps.h == nil || ps.h.cfg == nil || ps.h.relayed() {
-		return nil
-	}
-	// A plugin granted it is configured or accepted by whoever runs the hub, so it gets the hub's own credential to
-	// call its API with (the knowledge base, the agents, …): like a node, it is part of the hub.
-	return identity.Environment(nil, "PERSONA_HUB_URL="+hubDirectURL(ps.h.cfg.Listen), "PERSONA_HUB_TOKEN="+ps.h.cfg.Token)
+// usesHubCredential applies to the record used at startup. An attached program never
+// gets the hub's own token, even with a full grant on a co-located manager.
+func (h *Manager) usesHubCredential(p *extension.Extension) bool {
+	return h != nil && h.cfg != nil && p.Record.Remote == nil && p.Record.Granted.FullHub() && !h.relayed()
 }
 
 // hubStartEnv is the hub's address and p's new token of the hub's API at each start of its program (all: of every
@@ -2340,11 +2311,22 @@ func (ps *extensions) remoteManifest(ctx context.Context, r extension.Remote) (*
 }
 
 // addExtensionConnector registers a plugin's connector: built-in ones start switched off until the user turns them on,
-// installed ones on; the user's switches and settings apply.
-func (h *Manager) addExtensionConnector(ctx context.Context, c *proc.Conn, off bool) error {
+// installed ones on; the user's switches and settings apply. extID is the extension that owns the connector.
+func (h *Manager) addExtensionConnector(ctx context.Context, extID string, c *proc.Conn, off bool) error {
 	ch := h.connectorChange(c.ID())
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
+	rule := h.successorRule()
+	if rule.Matches(c.ID()) {
+		var reg *extension.Registry
+		if h.extensions != nil {
+			reg = h.extensions.reg
+		}
+		// An owner that cannot be read is not the extension: the hub's own connector stays.
+		if owner, _, _ := h.savedSyncOwner(ctx); !rule.MayRegister(c.ID(), extID, owner, reg) {
+			return nil
+		}
+	}
 	// A Messages transition leaves the drained slot visible until the
 	// replacement passes validation. Both directions use Registry.Replace.
 	swapMessages := c.ID() == imessagewire.ID && h.connectors.Get(c.ID()) != nil

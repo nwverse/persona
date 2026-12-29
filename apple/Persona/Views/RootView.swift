@@ -395,6 +395,8 @@ struct RootView: View {
         ChatsView()
             .environment(\.unifiedSidebar, unified)
             .environment(\.splitSideBars, barEdge != nil) // the columns' top margin there (#4853)
+            .environment(\.splitSideBarEdge, barEdge)
+            .modifier(SideColumnScope(own: barEdge != nil))
             .readsVerticalBarEdge($barEdge)
             .modifier(PadRoutes(router: pad))
     }
@@ -1047,11 +1049,6 @@ struct ExtensionSlotsSyncDriver: View {
                 await slots.reload(for: source)
             }
             .onChange(of: slots.pages) { _, _ in
-                probe.syncFromSharedSlots(scope: scope)
-            }
-            // A reload can apply an unchanged page list (the same `health/home` contribution), so the revision also
-            // wakes the probe's bypass lift after a default Manager replacement.
-            .onChange(of: slots.appliedRevision) { _, _ in
                 probe.syncFromSharedSlots(scope: scope)
             }
     }

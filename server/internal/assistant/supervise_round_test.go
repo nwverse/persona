@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -193,7 +194,7 @@ func TestBackgroundSwitchFlippedWithAQueuedWake(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisorKeepsContext = &on })
 	s.drainRelays("server", listRound(f, bg, proto.StatusIdle, false))
 	waitFor(t, "the first message", func() bool { return len(assistantSendsTo(f, bg)) == 1 })
-	waitFor(t, "its relay to finish (#28031)", func() bool { s.relays.mu.Lock(); defer s.relays.mu.Unlock(); return !s.relays.draining[bg] })
+	waitFor(t, "its relay to finish (#28031)", func() bool { s.relays.mu.Lock(); defer s.relays.mu.Unlock(); return !s.relays.sending.Sending(bg) })
 	if a := assistantSendsTo(f, bg)[0]; a[superviseRoundParam] != nil || !prompts.IsSuperviseRound(a["text"].(string)) {
 		t.Fatalf("rendered as a round, switched on: %v", a[superviseRoundParam])
 	}
@@ -203,7 +204,7 @@ func TestBackgroundSwitchFlippedWithAQueuedWake(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisorKeepsContext = &off })
 	s.drainRelays("server", listRound(f, bg, proto.StatusIdle, false))
 	waitFor(t, "the second message", func() bool { return len(assistantSendsTo(f, bg)) == 2 })
-	waitFor(t, "its relay to finish (#28031)", func() bool { s.relays.mu.Lock(); defer s.relays.mu.Unlock(); return !s.relays.draining[bg] })
+	waitFor(t, "its relay to finish (#28031)", func() bool { s.relays.mu.Lock(); defer s.relays.mu.Unlock(); return !s.relays.sending.Sending(bg) })
 	if a := assistantSendsTo(f, bg)[1]; a[superviseRoundParam] != nil || prompts.IsSuperviseRound(a["text"].(string)) {
 		t.Fatalf("rendered whole, switched off: %v", a[superviseRoundParam])
 	}
@@ -470,7 +471,7 @@ func TestBackgroundKeepsContextSetting(t *testing.T) {
 		if out, _ := tool(`{"action":"set","key":"` + key + `","value":true}`); !strings.HasPrefix(out, key+" is true") || get() != "true" {
 			t.Fatalf("approved: %s", out)
 		}
-		if got := settingTitles[key]; got != "title_background_supervisor_keeps_context" {
+		if got := settings.CardTitleKey(key); got != "title_background_supervisor_keeps_context" {
 			t.Fatalf("its title key: %q", got)
 		}
 	})
