@@ -129,6 +129,85 @@ func TestProgressThenShortDeploymentCloseoutParks(t *testing.T) {
 	}
 }
 
+func TestCloseoutStopDistinguishesJitterAndUnchangedRevFromNewerTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		initRev   int64
+		nextRev   int64
+		drift     time.Duration
+		wantClear bool
+	}{
+		{name: "sub-two-second timestamp jitter without rev", initRev: 0, nextRev: 0, drift: time.Second, wantClear: false},
+		{name: "unchanged rev with metadata timestamp drift beyond two seconds", initRev: 42, nextRev: 42, drift: 5 * time.Second, wantClear: false},
+		{name: "changed rev within same-turn skew", initRev: 42, nextRev: 43, drift: 500 * time.Millisecond, wantClear: true},
+		{name: "changed rev with unchanged timestamp", initRev: 42, nextRev: 43, drift: 0, wantClear: true},
+		{name: "timestamp past same-turn window without rev", initRev: 0, nextRev: 0, drift: 2 * time.Second, wantClear: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, task, c, now := runtimeWaitFixture(t)
+			stopped := now.Add(-time.Minute)
+			report, _ := json.Marshal(map[string]any{"kind": "progress", "phase": "working", "text": "The PR is ready; local deployment is pending."})
+			if _, err := s.reportToSupervisor(t.Context(), c.MachineID, c.SessionID, report, stopped.Add(-time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			pr, commit := "https://github.com/nwverse/persona/pull/42", "aabbccdd11"+strings.Repeat("a", 30)
+			if _, err := s.updateTaskRuntime(t.Context(), task.ID, func(_ Todo, st *todoStage) (bool, error) {
+				st.bindPR(pr)
+				return true, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			s.todos.mu.Lock()
+			s.todos.todos[task.ID].PRStatus = &TodoPRStatus{URL: pr, State: "open", HeadOID: commit, CheckedAt: now}
+			s.todos.mu.Unlock()
+			reply := automaticCloseout("Wait for deployment batch 20300101T120000-123456, PR head "+commit[:10], "", nil)
+			c.Status, c.State, c.UpdatedAt, c.Rev, c.LastText = proto.StatusDone, proto.StateIdle, stopped, tc.initRev, reply
+			f.setSessions(c.MachineID, c)
+			f.setItems(turnPage("deployment-closeout", reply, true)...)
+			if _, ok := s.backfillCloseout(t.Context(), todoNow(s, task.ID), machineSessions{c.MachineID: {list: []proto.Session{c}}}, now); !ok {
+				t.Fatal("failed to backfill closeout deployment wait")
+			}
+			cur := todoNow(s, task.ID)
+			if cur.WaitState == nil || cur.Supervision.parking() == nil {
+				t.Fatalf("closeout did not park deployment wait: wait=%+v park=%+v", cur.WaitState, cur.Supervision.parking())
+			}
+			if b := cur.currentRuntimeBlock(); b == nil || b.Rev != tc.initRev {
+				t.Fatalf("closeout block rev = %+v, want %d", b, tc.initRev)
+			}
+			items := turnPage("current-deployment-wait", reply, true)
+			for i := range items[:len(items)-1] {
+				items[i].TS = time.Time{}
+			}
+			// End timestamp precedes the automatic park (at now), so AutomaticReviewFollowsTurn is true
+			// unless CloseoutStop marks the stop as moot.
+			c.UpdatedAt = stopped.Add(tc.drift)
+			c.Rev = tc.nextRev
+			items[len(items)-1].TS = c.UpdatedAt
+			if !tc.wantClear {
+				items[len(items)-1].TS = stopped
+			}
+			if !s.taskStartMissed(t.Context(), task.ID, false, items, c) {
+				t.Fatal("taskStartMissed returned false")
+			}
+			fresh := todoNow(s, task.ID)
+			if tc.wantClear {
+				if fresh.WaitState != nil || fresh.Supervision.parking() != nil {
+					t.Fatalf("newer stop retained closeout wait/park: wait=%+v park=%+v", fresh.WaitState, fresh.Supervision.parking())
+				}
+				return
+			}
+			p := fresh.Supervision.parking()
+			d, ok := parkedDeployment(p)
+			if !ok || d.Commit != commit || fresh.Phase != assistantwire.TaskPhaseWaiting || fresh.WaitState == nil {
+				t.Fatalf("timestamp jitter/unchanged rev cleared valid deployment wait: phase=%s wait=%+v park=%+v", fresh.Phase, fresh.WaitState, p)
+			}
+			if !p.Until.Equal(stopped.Add(reportedBlockRecheck)) {
+				t.Fatalf("park deadline moved: got %v, want %v", p.Until, stopped.Add(reportedBlockRecheck))
+			}
+		})
+	}
+}
+
 func TestUnresolvedBlockedCloseoutKeepsOriginalRecheck(t *testing.T) {
 	s, f, task, c, now := runtimeWaitFixture(t)
 	stopped := now.Add(-2 * time.Hour)

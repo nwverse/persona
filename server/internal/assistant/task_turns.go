@@ -2303,7 +2303,11 @@ func startMissedTurn(ctx context.Context, s *Service, id string, nativeLoop bool
 	}
 	keepWait, moot := t.waitReportedInTurn(items), false
 	if b := t.currentRuntimeBlock(); b != nil && b.Closeout { // only closeout parks carry Automatic (park_closeout.go)
-		keepWait, moot = roundbind.CloseoutStop(b.Agent.MachineID == source.MachineID && b.Agent.SessionID == source.SessionID, b.Since, source.UpdatedAt, t.Supervision.state(t), lastAutomatic(t.Supervision) != nil)
+		keepWait, moot = roundbind.CloseoutStop(
+			b.Agent.MachineID == source.MachineID && b.Agent.SessionID == source.SessionID,
+			b.Since, b.Rev, source.UpdatedAt, source.Rev, sameTurn(source, b.Since),
+			t.Supervision.state(t), lastAutomatic(t.Supervision) != nil,
+		)
 	}
 	if closed && !moot && t.automaticReviewFollowsTurn(end.At) {
 		recoveredEndAt = end.At
