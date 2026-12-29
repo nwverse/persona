@@ -10,22 +10,28 @@ func eligibleProjectSummary(p *Project) bool {
 	return p.Live() && p.Status != "ignored" && !p.referenceOnly() && !p.LocalOnly && len(p.SensitiveCategories) == 0
 }
 
-// Use the existing project refresh cadence, including clean projects with no model work.
-// Keep the locks local to a single project so user edits can proceed between files.
-func (e *Engine) reconcileProjectSummaries(ctx context.Context, projects []*Project, now time.Time) {
+// ReconcileProjectSummaries checks file stamps before reading project metadata or summary bytes.
+// The maintenance lane holds the disk lock. User edits can proceed between individual projects.
+func (e *Engine) ReconcileProjectSummaries(ctx context.Context) {
 	s := e.Store
 	if s.ReadOnly() || !s.recordEvents() {
 		return
 	}
-	for _, p := range projects {
+	slugs, err := s.entityIDs(KindProject)
+	if err != nil {
+		e.logf("listing projects for summary receipts: %v", err)
+		return
+	}
+	now := e.now()
+	for _, slug := range slugs {
 		if ctx.Err() != nil {
 			return
 		}
-		if !eligibleProjectSummary(p) || p.Slug == "" || SafeID(p.Slug) != p.Slug {
+		if slug == "" || SafeID(slug) != slug {
 			continue
 		}
-		if err := e.checkProjectSummary(p.Slug, now); err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrInvalidProjectSource) {
-			e.logf("project %s: checking summary receipt: %v", p.Slug, err)
+		if err := e.checkProjectSummary(slug, now); err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrInvalidProjectSource) {
+			e.logf("project %s: checking summary receipt: %v", slug, err)
 		}
 	}
 }

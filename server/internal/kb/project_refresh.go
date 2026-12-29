@@ -123,19 +123,14 @@ type projectDigest struct {
 // pacing's project_cooldown ago waits too, still dirty, so the news it gets meanwhile is one rewrite at the end of the
 // cooldown (pacing.go); one the owner or the assistant asked to refresh goes first. Only the knowledge base loop calls it.
 func (e *Engine) RefreshProjects(ctx context.Context, max int) int {
-	if e.Model == nil && !e.Store.recordEvents() {
-		return 0
-	}
-	now := e.now()
-	projects := e.Store.Projects()
-	e.reconcileProjectSummaries(ctx, projects, now)
 	if e.Model == nil {
 		return 0
 	}
+	now := e.now()
 	pace := e.pacing()
 	var dirty []*Project
 	live := map[string]bool{}
-	for _, p := range projects {
+	for _, p := range e.Store.Projects() {
 		if p.Dirty && p.Status != "ignored" && p.Live() && !p.referenceOnly() {
 			live[p.Slug] = true
 			if e.retries().projects.waits(p.Slug, "", now) || !pace.projectDue(p, now) {

@@ -452,7 +452,7 @@ func TestDiskSummaryPrivacyBlockAndRetry(t *testing.T) {
 		if err := os.Chtimes(path, stamp, stamp); err != nil {
 			t.Fatal(err)
 		}
-		e.RefreshProjects(t.Context(), 1)
+		e.ReconcileProjectSummaries(t.Context())
 		events, err := st.SourceEventReceipts(0, 10)
 		if err != nil || len(events) == 0 {
 			t.Fatalf("read summary receipts: count=%d err=%v", len(events), err)
@@ -467,7 +467,7 @@ func TestDiskSummaryPrivacyBlockAndRetry(t *testing.T) {
 	if edit("Build contact +1 (202) 555-0142.", 2*time.Minute) != nil {
 		t.Fatal("privacy check allowed restricted content")
 	}
-	e.RefreshProjects(t.Context(), 1)
+	e.ReconcileProjectSummaries(t.Context())
 	sourceEventHead(t, e, 1)
 	const clean = "Build ready for review."
 	if m := edit(clean, time.Minute); m == nil || m.Content != clean {

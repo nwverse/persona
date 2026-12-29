@@ -7,13 +7,13 @@ import (
 	"time"
 )
 
-func TestRefreshProjectsReconcilesDiskSummary(t *testing.T) {
+func TestReconcileProjectSummariesFromDisk(t *testing.T) {
 	e := republishEngine(t, true)
 	now := time.Now()
 	scan := func(want ...string) {
 		t.Helper()
 		e.clock = func() time.Time { return now }
-		e.RefreshProjects(context.Background(), 1)
+		e.ReconcileProjectSummaries(context.Background())
 		events, err := e.Store.SourceEventReceipts(0, 20)
 		if err != nil || len(events) != len(want) {
 			t.Fatalf("got %d receipts, want %d, err=%v", len(events), len(want), err)
