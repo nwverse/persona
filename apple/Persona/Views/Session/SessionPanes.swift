@@ -63,8 +63,6 @@ struct TerminalPanel: View {
     @AppStorage(TerminalPrefs.autoHide) private var autoHideKeys = false
     @AppStorage(TerminalPrefs.inputMode) private var inputMode = "direct"
     @AppStorage(TerminalPrefs.tipsSeen) private var tipsSeen = false
-    /// The first-use tips are about touch (double-tap to paste, two-finger swipe, the keyboard button).
-    private static let touchTips = true
     @AppStorage(TerminalPrefs.size) private var sizeMode = "phone"
     #if os(iOS)
     @StoredValue(TerminalPrefs.nativeVT) private var nativeVT = false
@@ -197,6 +195,7 @@ struct TerminalPanel: View {
             #if os(iOS)
             feed.wantsNativeVT = TerminalPrefs.nativeVTRequested(stored: DeviceFeatureChannel.on(TerminalPrefs.nativeVT, feature: DeviceFeatureChannel.nativeTerminal))
             #endif
+            uploads.applyDebugSampleIfNeeded()
             #if DEBUG
             // `-terminalPages N`: load N pages of history once the screen is there (what scrolling up does).
             let pages = UserDefaults.standard.integer(forKey: "terminalPages")
@@ -466,7 +465,7 @@ struct TerminalPanel: View {
             }
             .padding(Theme.Space.m)
             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-        } else if Self.touchTips, !tipsSeen {
+        } else if !tipsSeen {
             TerminalTips(direct: direct, openSettings: layout.choice(.settings) == .hidden ? nil : { tipsSeen = true; showSettings = true }) {
                 withAnimation(reduceMotion ? Theme.Motion.tabFade : Theme.Motion.standard) { tipsSeen = true }
             }
@@ -909,7 +908,7 @@ private struct TerminalFeedFrame<Frame: View>: View {
 /// Sends what goes to the terminal in order, one request at a time; what is typed while one is out goes in the next
 /// (KeyBatcher), so fast typing costs a few requests, not one per key, and nothing overtakes anything.
 @MainActor final class KeyStream {
-    private var batch = KeyBatcher()
+    private lazy var batch = KeyBatcher()
     private var running = false
 
     func push(_ e: TerminalInputEvent, post: @escaping (_ keys: [String], _ text: String) async -> Void) {
@@ -1078,11 +1077,11 @@ struct BackgroundTasksStrip: View {
                 BackgroundStallLine(since: stalledSince)
             }
             if expanded {
-                if AppStyle.current.usesBeautifulUI {
+                StyleAdaptiveView {
                     VStack(spacing: 0) {
                         ForEach(Array(tasks.enumerated()), id: \.element.id) { n, t in taskRow(t, n: n) }
                     }
-                } else {
+                } plain: {
                     ForEach(tasks) { t in row(t) }
                 }
             }
@@ -1097,13 +1096,13 @@ struct BackgroundTasksStrip: View {
             Haptics.tap()
             withAnimation(reduceMotion ? nil : Theme.Motion.standard) { expanded.toggle() }
         } label: {
-            if AppStyle.current.usesBeautifulUI {
+            StyleAdaptiveView {
                 ToolRunTitle(isOpen: expanded) {
                     Text(!expanded && tasks.first != nil ? String(localized: "\(tasks.count) background tasks · \(tasks[0].title)") : String(localized: "\(tasks.count) background tasks"))
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(.rect)
-            } else {
+            } plain: {
                 HStack(spacing: Theme.Space.s) {
                     ThemedIcon(Theme.Icon.backgroundTask)
                         .font(Theme.Font.captionStrong)
@@ -1400,61 +1399,32 @@ struct AgentStrip: View {
 
     @ViewBuilder private var allButton: some View {
         let open = { Haptics.tap(); showAll = true }
-        Group {
-            if AppStyle.current.usesBeautifulUI {
-                BUIFilterChip(String(localized: "All Subagents"), count: all.count, isActive: false, action: open)
-            } else {
-                Button(action: open) {
-                    HStack(spacing: Theme.Space.sm) {
-                        ThemedIcon(Theme.Icon.list).font(Theme.Font.labelStrong)
-                        Text("All Subagents").lineLimit(1)
-                        Text("\(all.count)").monospacedDigit().foregroundStyle(.secondary)
-                    }
-                    .font(Theme.Font.labelMedium)
-                    .padding(.horizontal, Theme.Space.m)
-                    .padding(.vertical, Theme.Space.sm)
-                    .background(Theme.Fill.well, in: .capsule)
-                    .foregroundStyle(Color.primary)
-                }
-                .buttonStyle(.plain)
+        StyleAdaptiveView {
+            BUIFilterChip(String(localized: "All Subagents"), count: all.count, isActive: false, action: open)
+        } plain: {
+            Button(action: open) {
+                ThemedCountChipLabel(title: String(localized: "All Subagents"), symbol: Theme.Icon.list, count: all.count)
             }
+            .buttonStyle(.plain)
         }
         .accessibilityLabel("All subagents, \(all.count)")
         .accessibilityHint("Lists every subagent under the agent that started it")
     }
 
     @ViewBuilder private func chip(title: String, symbol: String?, running: Bool, done: Bool, on: Bool, action: @escaping () -> Void) -> some View {
-        if AppStyle.current.usesBeautifulUI {
+        let spoken = running ? String(localized: "\(title), running") : done ? String(localized: "\(title), done") : title
+        StyleAdaptiveView {
             // Its filter chip: a dot in the working color while the subagent runs, green once it is done.
-            BUIFilterChip(title, dot: running ? Theme.busy : done ? Theme.positive : nil, isActive: on, action: action)
-                .accessibilityLabel(running ? String(localized: "\(title), running") : done ? String(localized: "\(title), done") : title)
-        } else {
-            plainChip(title: title, symbol: symbol, running: running, done: done, on: on, action: action)
-        }
-    }
-
-    private func plainChip(title: String, symbol: String?, running: Bool, done: Bool, on: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: Theme.Space.sm) {
-                if running {
-                    ProgressView().controlSize(.mini)
-                } else if done {
-                    ThemedIcon(Theme.Icon.successFilled).font(Theme.Font.label).foregroundStyle(Theme.positive)
-                } else if let symbol {
-                    ThemedIcon(symbol).font(Theme.Font.labelStrong)
-                }
-                Text(title).lineLimit(1).frame(maxWidth: 160)
+            BUIFilterChip(title, dot: ThemedStatusChipLabel.dotColor(running: running, done: done), isActive: on, action: action)
+                .accessibilityLabel(spoken)
+        } plain: {
+            Button(action: action) {
+                ThemedStatusChipLabel(title: title, symbol: symbol, running: running, done: done, isActive: on, plainMaxWidth: 160)
             }
-            .font(on ? Theme.Font.labelStrong : Theme.Font.labelMedium)
-            .padding(.horizontal, Theme.Space.m)
-            .padding(.vertical, Theme.Space.sm)
-            .background(on ? Theme.accent.opacity(0.15) : Theme.Fill.well, in: .capsule)
-            .overlay(Capsule().stroke(on ? Theme.accent.opacity(0.45) : .clear, lineWidth: 1))
-            .foregroundStyle(on ? Theme.accent : Color.primary)
+            .buttonStyle(.plain)
+            .accessibilityLabel(spoken)
+            .accessibilityAddTraits(on ? .isSelected : [])
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(running ? String(localized: "\(title), running") : done ? String(localized: "\(title), done") : title)
-        .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 

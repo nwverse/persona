@@ -1,4 +1,5 @@
 import Foundation
+import PersonaClientInfo
 import PersonaWire
 
 nonisolated struct ExtensionSurfaceProjection: Sendable {
@@ -96,6 +97,9 @@ nonisolated struct ExtensionSurfaceClient: Sendable {
             contentTypeOnEmptyBody: true
         )
         clientMetadata.apply(to: &request)
+        if request.value(forHTTPHeaderField: "Accept-Encoding") == nil {
+            request.setValue("gzip", forHTTPHeaderField: "Accept-Encoding")
+        }
         let data: Data
         let response: URLResponse
         if let transport {

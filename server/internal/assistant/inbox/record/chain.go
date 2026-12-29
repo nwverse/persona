@@ -22,6 +22,13 @@ const (
 	ChainConcluded    = "concluded"
 	ChainDone         = "done"          // filed (by the user, read elsewhere, the manager): not in the contract's table, drawn generically
 	ChainAgentStopped = "agent_stopped" // an Agent started for it stopped, with its last words
+	ChainFailed       = "failed"        // a send, a turn or an Agent failed; the chain says how
+	ChainWaiting      = "waiting"       // waits on the other side, until a time to look again
+	ViaUser           = "user"          // the user, in Persona
+	ChainHandling     = "handling"      // a conversation works on it
+	ChainReopened     = "reopened"      // new messages reopened a handled event
+	ChainCheck        = "check"         // it was looked at again when that time came
+	ChainReported     = "reported"      // a step the assistant or an Agent says it took
 	ChainMerged       = "merged"        // rows merged by hand, or split again
 	LinkTodo          = "todo"          // a done entry linked to the to-do or task the row became
 	ViaAssistant      = "assistant"     // the manager or its processing conversation
@@ -96,15 +103,25 @@ func SynthesizedChain(l i18n.Lang, it *InboxItem) []InboxChainEntry {
 	return out
 }
 
-// Entries predating Via can still carry a mail UID or a chat position.
+// ReceivedMail decides whether one received entry is mail. Via is the
+// provenance written when the entry was received. An entry this item itself
+// received follows the item's own medium, so a renamed source keeps the same
+// display; entries merged in from another source keep their original Via, and
+// the surviving item's Mail or Kind must never relabel them. Entries from
+// before Via existed use the source UID link first: a position or URL only
+// identifies another source, and only an entry with no clue falls back to the
+// item's own medium.
 func (it *InboxItem) ReceivedMail(e *InboxChainEntry) bool {
 	if e.Via != "" {
+		if e.Via == it.Source {
+			return it.mailMedium()
+		}
 		return e.Via == "mail"
 	}
 	if l := e.Link; l != nil && l.Type == LinkSource && (l.UID != 0 || l.Position != "" || l.URL != "") {
 		return l.UID != 0
 	}
-	return it.Mail != nil || it.Source == "mail"
+	return it.mailMedium()
 }
 
 // ListedChain is the chain as listed: an item from before chains gets its synthesized entries (loadInbox gives

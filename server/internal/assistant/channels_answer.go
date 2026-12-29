@@ -30,7 +30,7 @@ func (s *Service) heldBy(ctx context.Context, machine, session string) *proto.In
 }
 
 func (s *Service) releasedCard(ix proto.Interaction) bool {
-	v, _ := s.fleet.cardView(ix.ID)
+	v, _ := s.fleet.cards.View(ix.ID)
 	return ix.Kind == proto.IxPermission && (v.PreparedWaiting() || v.PreparedTerminal())
 }
 
@@ -319,8 +319,7 @@ func (s *Service) suggestNext() *suggestnext.Component {
 		LastTurn: func(items []proto.Item) []proto.Item { _, last := splitLastTurn(items); return last },
 		Models:   s.models,
 		NextSuggestionsOn: func(ctx context.Context) bool {
-			v := s.settings(ctx).NextSuggestions
-			return v != nil && *v
+			return quietOn(s.settings(ctx).NextSuggestions)
 		},
 		PublishSessions: s.publishSessions,
 		SessionWatched: func(machine, sid string) bool {
@@ -434,7 +433,7 @@ func (s *Service) finishChannelRun(r *channel.Run, res *channel.Result) (unrelat
 	}
 	close(prog.done)
 	if id := r.Ext["clarify"]; id != "" {
-		clarifyFlow.ChannelEnded(clarifyPortFor(s), id, r.ID)
+		clarifyFlow.ChannelEnded(resolvePortFor(s), id, r.ID)
 	}
 	s.channelsChanged()
 	if ts, ok := sink.(channelTyping); ok && !others {

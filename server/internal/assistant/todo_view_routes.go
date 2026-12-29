@@ -186,7 +186,7 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 		if a := piece.Ask; a != nil {
 			a.Card = projection.DecisionCardWithDirection(projectionFacts(*piece, nil, loc), len(a.Questions) > 0, func(id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() })
 		}
-		if o, ok := s.orphanOf(list[i].ID); ok && list[i].DoneAt == nil {
+		if o, ok := s.orphans.Snapshot(list[i].ID); ok && list[i].DoneAt == nil {
 			list[i].Orphaned = &o
 		}
 	}
@@ -254,6 +254,7 @@ func applyTodoProjection(list []listedTodo, p todoProjection) {
 	}
 	for i := range list {
 		list[i].View = &p.views[i]
+		list[i].StateRevision = max(list[i].StateRevision, p.facts[i].StateRevision)
 		list[i].Wait = p.waits[i]
 		list[i].stateSection = p.sections[i]
 		list[i].PrimaryWait = p.primaryWaits[i]

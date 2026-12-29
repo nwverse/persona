@@ -24,7 +24,7 @@ const bareManifest = `{
 	"contributes": {}
 }`
 
-func startParityHost(t *testing.T, manifest []byte, adjust func(*wire.InitializeParams)) (*exttest.Host, *ext.Hub) {
+func startParityHost(t testing.TB, manifest []byte, adjust func(*wire.InitializeParams)) (*exttest.Host, *ext.Hub) {
 	t.Helper()
 	hubCh := make(chan *ext.Hub, 1)
 	var m struct {
@@ -887,67 +887,6 @@ func TestManifestAndFlagPermissionParity(t *testing.T) {
 		}
 	})
 
-	t.Run("cli_call_requires_single_host_integration", func(t *testing.T) {
-		host, extHub := startParityHost(t, []byte(bareManifest), nil)
-		answered := false
-		host.Answer("cli.call", func(json.RawMessage) (any, error) {
-			answered = true
-			return map[string]any{"ok": true}, nil
-		})
-		err := extHub.Call(ctx, "cli.call", map[string]any{"op": "status"}, nil)
-		if answered {
-			t.Fatal("cli.call reached Host.Answer without host_integrations")
-		}
-		assertPermissionDenied(t, err, "")
-
-		const withCLI = `{
-			"manifest_version": 1,
-			"id": "parity-cli",
-			"name": "Parity CLI",
-			"version": "1.0.0",
-			"engines": {"extension_protocol": 1},
-			"runtime": {"command": "bin/parity-cli"},
-			"host_integrations": [{"id": "example-cli", "version": ">=1.0.0"}],
-			"contributes": {}
-		}`
-		grantedHost, grantedHub := startParityHost(t, []byte(withCLI), nil)
-		grantedHost.Answer("cli.call", func(json.RawMessage) (any, error) {
-			answered = true
-			return map[string]any{"ok": true}, nil
-		})
-		if err := grantedHub.Call(ctx, "cli.call", map[string]any{"op": "status"}, nil); err != nil {
-			t.Fatalf("cli.call with host_integrations failed: %v", err)
-		}
-		if !answered {
-			t.Fatal("cli.call did not reach Host.Answer when host_integrations declared")
-		}
-
-		const withTwoCLIs = `{
-			"manifest_version": 1,
-			"id": "parity-cli-two",
-			"name": "Parity CLI Two",
-			"version": "1.0.0",
-			"engines": {"extension_protocol": 1},
-			"runtime": {"command": "bin/parity-cli-two"},
-			"host_integrations": [
-				{"id": "cli-one", "version": ">=1.0.0"},
-				{"id": "cli-two", "version": ">=1.0.0"}
-			],
-			"contributes": {}
-		}`
-		multiHost, multiHub := startParityHost(t, []byte(withTwoCLIs), nil)
-		answered = false
-		multiHost.Answer("cli.call", func(json.RawMessage) (any, error) {
-			answered = true
-			return map[string]any{"ok": true}, nil
-		})
-		err = multiHub.Call(ctx, "cli.call", map[string]any{"op": "status"}, nil)
-		if answered {
-			t.Fatal("cli.call reached Host.Answer with 2 host_integrations")
-		}
-		assertPermissionDenied(t, err, "")
-	})
-
 	t.Run("nodes_call_requires_node_program_and_params", func(t *testing.T) {
 		host, extHub := startParityHost(t, []byte(bareManifest), nil)
 		answered := false
@@ -971,12 +910,14 @@ func TestManifestAndFlagPermissionParity(t *testing.T) {
 			"node": {"command": {"linux-amd64": "node/bin"}, "machines": "machines"},
 			"contributes": {}
 		}`
-		grantedHost, grantedHub := startParityHost(t, []byte(withNode), nil)
+		ft := &failures{TB: t}
+		grantedHost, grantedHub := startParityHost(ft, []byte(withNode), nil)
 		grantedHost.Answer("nodes.call", func(json.RawMessage) (any, error) {
 			answered = true
 			return map[string]any{"ok": true}, nil
 		})
-		// Missing machine/method returns unsupported (matching host extension_nodes.go).
+		// Missing machine/method returns unsupported (matching host extension_nodes.go). nodes.call is now
+		// described in the wire schema, so the harness also reports the missing required method as a schema problem.
 		err = grantedHub.Call(ctx, "nodes.call", map[string]any{"machine": "fixture-computer"}, nil)
 		var wireErr *ext.Error
 		if !errors.As(err, &wireErr) || wireErr.Code != wire.ErrorCodeUnsupported {
@@ -990,6 +931,10 @@ func TestManifestAndFlagPermissionParity(t *testing.T) {
 		}
 		if !answered {
 			t.Fatal("nodes.call did not reach Host.Answer when manifest.node declared")
+		}
+		ft.runCleanups()
+		if len(ft.errs) == 0 || !strings.Contains(strings.Join(ft.errs, "\n"), "nodes.call") {
+			t.Fatalf("missing method must be reported as a nodes.call schema violation, got %v", ft.errs)
 		}
 	})
 

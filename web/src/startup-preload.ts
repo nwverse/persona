@@ -30,6 +30,8 @@ export function localeDirs(dir: string): Record<string, string[]> {
 }
 
 export interface PreloadFiles {
+  /** Fetch the React shell before other work on a connection with few available streams. */
+  entry?: string[];
   shared: string[];
   app: string[];
   /** The modules' pages of their own (core/module-host.ts `standalonePages`), by their address' first segment: the
@@ -56,6 +58,88 @@ export function standalonePages(dir = fileURLToPath(new URL("./modules/", import
     });
 }
 
+/** Lazy entries mounted or imported automatically on `/` startup (sidebar, main conversation, post-render hook) so a
+ *  kept shell opens `/` offline or with static assets unreachable (#48635). Paths are relative to `web/src/`. */
+export const STARTUP_AFTER_PAINT: readonly string[] = [
+  "app-after-render.ts",
+  "lib/feed-cache-idb.ts",
+  "ui/toast-lift.tsx",
+  "views/SidebarSpaces.tsx",
+  "views/SidebarTagGroups.tsx",
+  "views/UsageBars.tsx",
+  "views/agents/AgentIntroducedUnreadControl.tsx",
+  "views/agents/ClearSeenButton.tsx",
+  "views/agents/HerdrNotices.tsx",
+  "views/agents/PinnedQuickChip.tsx",
+  "views/assistant/AssistantLoadFailed.tsx",
+  "views/assistant/MainChatAgentNotice.tsx",
+  "views/assistant/MainRuntimeBadge.tsx",
+  "views/assistant/urgent-calls.ts",
+  "views/chat/ChatEmptyState.tsx",
+  "views/chat/ChatNavRail.tsx",
+  "views/chat/CommentMarks.tsx",
+  "views/chat/ConversationTopicsBar.tsx",
+  "views/shell/navigation/PhoneTabBar.tsx",
+];
+
+/** Feature modules (src/modules/<id>/module.ts) that declare `chatSlots`, loaded when a chat page mounts. */
+export function chatSlotModules(dir = fileURLToPath(new URL("./modules/", import.meta.url))): string[] {
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && existsSync(join(dir, e.name, "module.ts")))
+    .filter((e) => {
+      const list = /\bchatSlots:\s*\[([^\]]*)\]/.exec(readFileSync(join(dir, e.name, "module.ts"), "utf8"))?.[1];
+      return Boolean(list && /["'][^"']+["']/.test(list));
+    })
+    .map((e) => e.name)
+    .sort();
+}
+
+export interface BundleChunk {
+  readonly fileName: string;
+  readonly facadeModuleId?: string | null;
+  readonly moduleIds: readonly string[];
+  readonly imports: readonly string[];
+  readonly viteMetadata?: { readonly importedCss: ReadonlySet<string> };
+}
+
+/** The /assets/ files kept with the shell beyond its boot files (src/lib/sw-routes.ts afterPaintTag): each root
+ *  module's facade and body chunks plus their transitive static JS/CSS dependencies, skipping files already in
+ *  `loaded`. Capturing facade chunks explicitly matters when a lazy entry coalesces into a shared bucket such as
+ *  `chat-early`, because `import()` fetches the small re-export facade first. */
+export function afterPaintFiles(
+  roots: Iterable<string>,
+  chunks: readonly BundleChunk[],
+  loaded: ReadonlySet<string>,
+): string[] {
+  const byName = new Map(chunks.map((c) => [c.fileName, c]));
+  const seen = new Set(loaded);
+  const files: string[] = [];
+  const visit = (chunk: BundleChunk) => {
+    if (seen.has(chunk.fileName)) return;
+    seen.add(chunk.fileName);
+    files.push(chunk.fileName);
+    for (const css of chunk.viteMetadata?.importedCss ?? []) {
+      if (!seen.has(css)) {
+        seen.add(css);
+        files.push(css);
+      }
+    }
+    for (const name of chunk.imports) {
+      const dep = byName.get(name);
+      if (dep) visit(dep);
+    }
+  };
+  for (const root of roots) {
+    const matched = chunks.filter(
+      (c) => (c.facadeModuleId != null && (c.facadeModuleId === root || c.facadeModuleId.endsWith(root)))
+        || c.moduleIds.some((id) => id === root || id.endsWith(root)),
+    );
+    if (!matched.length) throw new Error(`startup-preload: no chunk holds after-paint root ${root}`);
+    for (const chunk of matched) visit(chunk);
+  }
+  return files;
+}
+
 /** The files main.tsx loads before it draws that no tag or preload list names, for the service worker to keep with the
  *  shell (src/lib/sw-routes.ts bootTag): its lazy imports that bring nothing beyond the files already started (Rolldown's
  *  small chunks that only re-export a startup chunk: react, the client, the PWA helper, App…), and the early part of each
@@ -75,7 +159,9 @@ export function bootFiles(
 export function preloadAfterBase(html: string, script: string): string {
   const base = /<base(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/i.exec(html);
   if (!base) throw new Error("startup-preload: index.html is missing a <base> tag");
-  const end = base.index + base[0].length;
+  const marker = "<!-- boot-guard-ready -->";
+  const guard = html.indexOf(marker, base.index);
+  const end = guard < 0 ? base.index + base[0].length : guard + marker.length;
   return `${html.slice(0, end)}\n    <script>${script}</script>${html.slice(end)}`;
 }
 
@@ -143,12 +229,13 @@ export function earlyAssistantScript(): string {
  *  files from its HTML. */
 export function stylesheetScript({ part, whole }: { part: string; whole: string }): string {
   const link = (file: string, more = "") => JSON.stringify(`<link rel="stylesheet" crossorigin href="./${file}"${more}>`).replace(/\\"/g, "\"").replace(/^"|"$/g, "'");
-  return `document.write(window.__personaFirstPart ? ${link(part, ` data-whole-href="./${whole}"`)} : ${link(whole)});`;
+  return `if (!window.__personaRecovery) document.write(window.__personaFirstPart ? ${link(part, ` data-whole-href="./${whole}"`)} : ${link(whole)});`;
 }
 
 /** Add a modulepreload (or style preload) link for the preferred language's catalog and the page's files. */
 export function preloadScript(files: PreloadFiles, { earlyAssistant = false } = {}): string {
   return `(function () {
+  if (window.__personaRecovery) return;
   var files = ${JSON.stringify(files)};
   function add(href) {
     var l = document.createElement("link");
@@ -190,7 +277,7 @@ export function preloadScript(files: PreloadFiles, { earlyAssistant = false } = 
     add(window.__personaFirstPart ? files.sheet.part : files.sheet.whole);
   }
   ${earlyAssistant ? earlyAssistantScript() : ""}
-  [files.catalogs[lang]].concat(files.shared, own ? own.files : files.app).forEach(add);
+  (files.entry || []).concat(files.catalogs[lang], files.shared, own ? own.files : files.app).forEach(add);
 })();`;
 }
 
@@ -199,7 +286,7 @@ export function preloadScript(files: PreloadFiles, { earlyAssistant = false } = 
 export function fontStartupScript(module: string, prefetch: readonly string[] = []): string {
   const warmSet = prefetch.length ? `\n  window.__personaWarm = ${JSON.stringify(prefetch)};` : "";
   return `(function () {
-  var root = document.getElementById("root");
+  if (window.__personaRecovery) return;
   if (/^screen\\/[^/]/.test(location.pathname.slice(new URL(document.baseURI).pathname.length))) return;${warmSet}
   function start() {
     requestAnimationFrame(function () {
@@ -208,15 +295,8 @@ export function fontStartupScript(module: string, prefetch: readonly string[] = 
       });
     });
   }
-  if (root.childElementCount) start();
-  else {
-    var observer = new MutationObserver(function () {
-      if (!root.childElementCount) return;
-      observer.disconnect();
-      start();
-    });
-    observer.observe(root, { childList: true });
-  }
+  if (window.__personaAppMounted) start();
+  else window.addEventListener("persona-app-commit", start, { once: true });
 })();`;
 }
 

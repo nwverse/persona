@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/convattention"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/mainchat"
 	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"github.com/nwverse/persona/server/internal/assistant/convorganize"
@@ -105,7 +106,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/swarmboard"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/background"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/orphans"
 	"github.com/nwverse/persona/server/internal/assistant/task/revision"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/todo/categories"
@@ -184,7 +187,6 @@ type Options struct {
 	// RemoteImageCache is where the remote image route keeps the pictures it fetched (remoteimagehttp; a cache the
 	// directory of which may be deleted at any time); "" keeps them in no file (tests).
 	RemoteImageCache string
-	HealthCatalogDir string // Manager-owned directory for the optional public exercise library.
 	// DecisionScratchRoot is the manager-host directory whose images a decision may read when the request targets
 	// this manager. Production sets it under HostDataDir; "" disables the scratch allowance.
 	DecisionScratchRoot string
@@ -288,8 +290,13 @@ type Service struct {
 	reportedLinks reportedLinkBook
 	// build is Options.Build.
 	build string
-	// supRoles supplements direction role baselines for working legacy supervisors (supervision_roles.go).
-	supRoles supervisionRoleBook
+	// directionsOwner holds the leaders' records, the supervision roles beside them and the leaders' reports
+	// (directions.go; conversation/direction), made at first use.
+	directionsOwner atomic.Pointer[directionowner.Owner]
+	// convProjects: the knowledge-base project of each conversation (#31854), which a direction record's own goes before.
+	convProjects convproject.Book
+	// leaderReportRun: one reading of the ledger for the leaders' reports at a time (leader_reports.go).
+	leaderReportRun leaderReportRun
 	// northstarComponent holds the north star's component, made at first use for a Service a test builds as a literal.
 	northstarComponent atomic.Pointer[northstar.Component]
 	// nodeAnswering: the computers' requests being answered now, but the ones that wait on a person (idle.go).
@@ -432,8 +439,9 @@ type Service struct {
 	born              time.Time // backgroundSignedOut distinguishes logins from before this boot.
 	pubMu             struct {
 		sync.Mutex
-		build sync.Mutex
-	} // build orders snapshots; Mutex orders card reconciliation.
+		build  sync.Mutex
+		sender fleetinventory.SnapshotPublisher
+	} // build orders snapshots; Mutex orders card reconciliation; sender delivers RPCs lock-free.
 	seq                 uint64
 	urgentcallComponent atomic.Pointer[urgentcall.Component]
 	// calls are the calls going on now on the owner's devices (live_calls.go).
@@ -515,8 +523,8 @@ type Service struct {
 	// with none set up. Tests turn tagging off unless they are about it: a model's socket inside a synctest bubble
 	// never counts as blocked.
 	noInfoTag         bool
-	background        backgroundBook // supervise_background.go
-	autoRuns          autoReviewBook // supervise_autoreview.go
+	background        background.Book // supervise_background.go
+	autoRuns          autoReviewBook  // supervise_autoreview.go
 	sessionReviews    sessionReviewRef
 	reports           reportBook                // reports.go
 	dispatch          dispatchBook              // dispatch.go: dispatch_start, dispatch_read
@@ -568,8 +576,6 @@ type Service struct {
 	lark               larkLayer                         // lark.go: the lark module's layer, the outbound channel port (s.chat())
 	tevents            todoEvents                        // todo_events.go: what the extensions are told of the todos
 	tpush              todosPush                         // todos.go: the {"type":"todos"} waiting for the rest of its write
-	directions         directionBook                     // directions.go: the leaders' records and what the extensions were told of them
-	lreports           leaderReportBook                  // leader_reports.go: what the leaders' tasks were reported as
 	outbound           atomic.Pointer[outboundonce.Gate] // info_use.go, made at first use
 	dtree              directionTreeBook                 // direction_tree.go: the direction tree the apps were last told of
 	viewBook           revision.View                     // todo_view_push.go: what the apps were told each to-do is filed under
@@ -584,13 +590,12 @@ type Service struct {
 	mcpWaits           mcpwaitreport.Calls // live opted-in mcp.call requests, by their validated call id
 	agentArchives      agentArchiveBook
 	spaceCloses        spaceCloseBook                          // close a space's previews and undos (space_close.go)
-	orphans            orphanBook                              // tasks_orphan.go: the open to-dos nobody works on
+	orphans            orphans.Book                            // tasks_orphan.go: the open to-dos nobody works on
 	agentNative        agentNativeBook                         // the tools' own archives (agent_archive_native.go)
 	switchQ            switchQueue                             // agents_switch's switches waiting for their agents' turns to end (internal/assistant/agentswitch)
 	fleet              fleetBook                               // what comes from the nodes (fleet.go)
 	convAttention      atomic.Pointer[convattention.Component] // the main conversation's silent-round unread cache
 	nextSug            atomic.Pointer[suggestnext.Component]   // the hub-made next-message suggestions
-	askUp              escalationBook                          // cards that reached the user through an escalation (ask_route.go), under fleet.mu
 	qTimeout           cardpolicy.Book                         // due questions left waiting for the owner (ask_timeout.go)
 	// convswitchComponent is the conversation switch book's component; convswitch() makes it on first use, including
 	// for a Service built as a literal.
@@ -793,7 +798,7 @@ func New(o Options) *Service {
 	}
 	s.ownerQuestions = cardburst.NewOwnerQuestionGate(time.Now, func(ix proto.Interaction) bool {
 		return s.inputCardSource(ix, false) == cardOwnerTurnQuestion
-	}, s.fleet.hasCard)
+	}, s.fleet.cards.Has)
 	s.knowledge = newKnowledge(s, o.KB) // the knowledge base (knowledge_wire.go); it opens when first needed
 	s.relays.now = o.RelayNow
 	if o.SpeakerTurnsImport {
@@ -822,7 +827,6 @@ func New(o Options) *Service {
 	s.fleet.telemetry = tooltelemetry.New(s.id, func() tooltelemetry.Database { return tooltelemetry.DatabaseOf(s.store()) }, s.logf).WithToolBudgets(func(ctx context.Context) assistantwire.ToolBudgets { return s.settings(ctx).ToolBudgets })
 	s.prefs.mcpLanguage = s.toolLanguage(context.Background())
 	s.commandGate = commandgate.New(commandGateHost{s}, s.mcpChanges.Notify)
-	s.expireSupervisionHolds(context.Background(), time.Now())
 	// The kept old keys too while a rotation keeps them (keyrotate.go).
 	s.models().SetModelsSecret(secretkey.NewWithFallback(o.SecretKey))
 	convpins.ArchiveRoutes(s.handle, validSessionID, func(ctx context.Context, id string, on bool) error {
@@ -831,7 +835,7 @@ func New(o Options) *Service {
 	})
 	convtags.Routes(s.handle, s.tagEditor())
 	convorganize.Routes(s.handle, tagsHost{s, s})
-	convproject.Routes(s.handle, &s.directions.projects, convProjectHost{s})
+	convproject.Routes(s.handle, &s.convProjects, convProjectHost{s})
 	s.topics().Routes()
 	s.conversationDeleteRoutes()
 	s.logicalSwitchRoutes()
@@ -976,6 +980,7 @@ func New(o Options) *Service {
 	wireCoreComponents(s)
 	// Core routes form the reserved namespace for module routes. Runtime module access starts only after New returns.
 	s.loadModules(o.Modules, o.ModulesOff)
+	s.expireSupervisionHolds(context.Background(), time.Now())
 	return s
 }
 
@@ -1097,10 +1102,11 @@ func (s *Service) owner(ctx context.Context) string {
 
 // hello is the hub's answer to manager.hello (Hub.Hello); an error or nil hub leaves it empty.
 func (s *Service) hello(ctx context.Context) Hello {
-	if s.hub == nil {
+	hub := s.currentHub()
+	if hub == nil {
 		return Hello{}
 	}
-	h, err := s.hub.Hello(ctx)
+	h, err := hub.Hello(ctx)
 	if err != nil {
 		s.logf("assistant: hello: %v", err)
 		rejectTodoListCache(ctx)
@@ -1208,14 +1214,15 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		} else if method == DeviceAssistantWarm {
 			p["model_source"] = modelhttp.Source{Role: "main"}
 		}
-		pctx, carry := withNotesCarry(ctx)
+		carried := ""
 		if method == DeviceSessionSendOnce || method == assistantwire.DeviceAssistantAnswerAgain ||
 			method == DeviceSessionSend || method == DeviceAssistantSend {
-			carry.msg = notesCarryMsg(p)
+			carried = directionowner.NotesMessage(p)
 		}
+		pctx, carry := directionowner.WithNotesCarry(ctx, carried)
 		ctx = pctx
 		// Settled however this returns: a send refused before it left was not taken (direction_notes.go).
-		defer func() { s.notesSendOutcome(ctx, carry, taken) }()
+		defer func() { s.directions().SettleNotes(ctx, carry, taken) }()
 		if err := s.putSupervisionInstructions(pctx, device, id, p); err != nil {
 			return beforeNodeWrite(method, err)
 		}
@@ -1442,6 +1449,9 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	}
 	res, err := larkxComponent(s).FirstMessage(device, method, params, s.nodeSession, func() (json.RawMessage, error) {
 		res, err := s.callDevice(cctx, p)
+		if err == nil && (sessionSend || agentnaming.StartsSession(method)) {
+			s.tasks.sendsTaken.Took(device, params, time.Now()) // before any bookkeeping of the answer (agentSendNote.sent)
+		}
 		pass.Used(err == nil || relayInDoubt(err) || sendUnknown(err))
 		return res, err
 	})
@@ -1723,17 +1733,17 @@ func (s *Service) broadcastEvent(ctx context.Context, ev any) {
 }
 
 // publish reports the whole snapshot (manager.snapshot) after a change.
-func (s *Service) publish(ctx context.Context) { s.publishSnapshot(ctx, true) }
-func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
+func (s *Service) publish(ctx context.Context)                 { s.publishSnapshot(ctx, true) }
+func (s *Service) publishSnapshot(ctx context.Context, d bool) { s.publishSnapshotMode(ctx, d, false) }
+func (s *Service) publishSnapshotMode(ctx context.Context, directions, force bool) {
 	s.seedFleetSessionViews(fleetinventory.WithDeferredSeedTagRefresh(ctx))
-	// A first load of the to-dos or the work writes, and a write publishes: it runs here, never under pubMu.build.
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		s.logf("assistant: snapshot: to-dos: %v", err)
 	}
 	s.loadWorkReport(ctx)
 	pre := s.prefs.profile.Preload(ctx, s.store, withProfileDigest, s.logf)
 	s.pubMu.build.Lock()
-	snap := s.snapshotWith(ctx, pre)
+	snap, slim := s.snapshotWith(ctx, pre), s.hello(ctx).SlimSnapshot
 	s.pubMu.Lock()
 	snap = s.addSnapshotCards(ctx, snap)
 	s.seq++
@@ -1742,16 +1752,18 @@ func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
 	if finishFleet != nil {
 		snap.Interactions = nil
 	} else if s.fleetOn() {
-		// A stale sequence skips the fleet update, but the seed may still have marked machines for refresh.
 		finishFleet = s.refreshUnknownTagMachines
 	}
 	if directions {
 		s.directionTreeSoon()
 	}
-	_, err := s.currentHub().Snapshot(ctx, snap)
+	ticket := s.pubMu.sender.Enqueue(fleetinventory.SlimSnapshot(snap, slim), force)
 	s.pubMu.Unlock()
 	s.pubMu.build.Unlock()
-	if err != nil && !errors.Is(err, ErrStaleSnapshot) {
+	if err := s.pubMu.sender.Deliver(ctx, ticket, func(ctx context.Context, out Snapshot) error {
+		_, err := s.currentHub().Snapshot(ctx, out)
+		return err
+	}); err != nil && !errors.Is(err, ErrStaleSnapshot) {
 		s.logf("assistant: snapshot: %v", err)
 	}
 	if finishFleet != nil {
@@ -1763,7 +1775,7 @@ func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
 	}
 }
 func (s *Service) Resync(ctx context.Context) {
-	s.publish(ctx)
+	s.publishSnapshotMode(ctx, true, true)
 	s.fleet.sidebar.PublishObserved(s.managerIdentity(), func(event assistantwire.SidebarEvent) {
 		s.broadcastEvent(ctx, assistantwire.SidebarEvent{Type: "assistant_settings", Manager: event.Manager, Sidebar: event.Sidebar})
 	})
@@ -1833,14 +1845,14 @@ func (s *Service) snapshotWith(ctx context.Context, pre settings.ProfileSnapshot
 	hosted := func(id string) *SessionView { // a missing row's computer is the one hosting id
 		return swarmboard.SessionViewOf(views, id, func() string { return s.directionMachine(ctx, cfg, id) })
 	}
-	directions, ok := s.directionViews(ctx)
+	directions, ok := s.directions().Views(ctx)
 	snap := Snapshot{Partial: partial || !ok, TasksKernel: true}
 	for id, d := range directions {
 		hosted(id).Direction = d
 	}
 	// Show active names from the direction tree without changing the stored titles.
 	for id, name := range s.directionSessionNames(ctx, cfg, titles) {
-		if d := s.directionOf(id); name != "" && (d == nil || d.Outside == nil) {
+		if d := s.directions().Of(id); name != "" && (d == nil || d.Outside == nil) {
 			hosted(id).Title = name
 		}
 	}
@@ -1963,7 +1975,7 @@ func (s *Service) TurnStarted(ctx context.Context, r SessionRef) {
 	if s.meetingHooks().TurnStarted(r.MachineID, r.SessionID, true) {
 		return // a meeting's batch started it: a side exchange (meeting_turns.go)
 	}
-	clarifyFlow.TurnStarted(clarifyPortFor(s), r.MachineID, r.SessionID)
+	s.fleet.cards.TurnStarted(r.MachineID, r.SessionID)
 	s.turnStartedObserved(ctx, r, true, startRow{})
 }
 
@@ -1980,17 +1992,24 @@ func (s *Service) turnStartedObserved(ctx context.Context, r SessionRef, newTurn
 // TurnEnded: a task's agent may be done (in the background: it waits for the agents to settle), an agent's turn is
 // triaged; a new conversation is named after its first turn.
 func (s *Service) TurnEnded(ctx context.Context, r SessionRef) {
+	ctx = s.observeEnd(ctx, r.MachineID, time.Now())
 	s.todoListResponses.sessions.Invalidate(r.MachineID)
 	s.clearDeliveryFollowupTurn(r.SessionID)
 	s.a2aRecipientIdle(ctx, a2aRef{r.MachineID, r.SessionID})
 	if ctx.Value(approvalEndHandledKey{}) == nil { // turnEndSeen did both already (fleet_sessions.go)
-		clarifyFlow.TurnEnded(clarifyPortFor(s), r.MachineID, r.SessionID)
+		clarifyFlow.TurnEnded(resolvePortFor(s), r.MachineID, r.SessionID)
 		s.autonomyEngine().ClearExternalDataTurnOnTurnEnded(s.canonical(r.MachineID), r.SessionID)
 	}
 	meeting := s.meetingHooks().TurnEnded(r.MachineID, r.SessionID)
-	if !meeting && ctx.Value(supervisionEndKey{}) == nil {
-		end := s.remedyTurnEnded(ctx, r.SessionID)
-		ctx = context.WithValue(ctx, supervisionEndKey{}, end)
+	if !meeting {
+		end, known := ctx.Value(supervisionEndKey{}).(supervisionEnd)
+		if !known {
+			end = s.remedyTurnEnded(ctx, r.SessionID)
+		}
+		end.resolved(func(done supervisionEnd) {
+			s.turnEnded(context.WithValue(ctx, supervisionEndKey{}, done), r, false)
+		})
+		return
 	}
 	s.turnEnded(ctx, r, meeting)
 }

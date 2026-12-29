@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
@@ -655,7 +656,7 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 		n.state.stopped(id, cause)
 	}
 	if exited {
-		n.readonlyRegistry().RevokeSession(id)
+		n.readonlyReports.Make().RevokeSession(id)
 	}
 	return stopped, nil
 }
@@ -670,12 +671,11 @@ func (n *Node) confirmHerdrPaneGone(ctx context.Context, id, pane string) error 
 	if err := n.refreshHostForPaneStrict(ctx, h, pane); err != nil {
 		return err
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if _, running := n.panes.AgentOK(id); running {
+	v := n.panes.View()
+	if _, running := v.AgentOK(id); running {
 		return orca.TerminalChangedRefusal()
 	}
-	l, _ := n.hostBook.LayoutOf(h.Kind())
+	l, _ := v.LayoutOf(h.Kind())
 	for p := range l.Panes() {
 		if p.PaneID == pane {
 			return orca.TerminalChangedRefusal()
@@ -905,6 +905,26 @@ type resumed struct {
 	execution                           modelExecution
 }
 
+func (n *Node) transcriptMeta(p string) (start, cwd, title string, ok bool) {
+	if p == "" {
+		return "", "", "", false
+	}
+	if fi, err := os.Stat(p); err == nil {
+		m := n.meta(p, fi)
+		return m.start, m.cwd, m.title, true
+	}
+	return "", "", "", false
+}
+
+func (n *Node) claudePinsOtherProfile(launcher, profile string) bool {
+	m, hasManaged := n.managedLauncher(launcher)
+	managedDir, hasDir := "", false
+	if hasManaged {
+		managedDir, hasDir = providerEnv(m, "", "", false)["CLAUDE_CONFIG_DIR"]
+	}
+	return claude.LauncherPinsOtherProfile(launcher, profile, n.home, managedDir, hasManaged, hasDir, n.cachedLaunchers(), sameScopePath)
+}
+
 // resumeWith is how a Claude session that is not running comes back, by a message (send) or by a start that resumes
 // it and leaves these out (session.start, fillResume).
 func (n *Node) resumeWith(id string, opts sendOpts) resumed {
@@ -918,13 +938,7 @@ func (n *Node) resumeWith(id string, opts sendOpts) resumed {
 	if filepath.IsAbs(st.ConfigDir) && !n.isAssistantSession(id) {
 		r.execution.ConfigDir = st.ConfigDir
 	}
-	if r.cwd == "" {
-		if p := n.transcriptPath(id); p != "" {
-			if fi, err := os.Stat(p); err == nil {
-				r.cwd = n.meta(p, fi).cwd
-			}
-		}
-	}
+	r.cwd, r.execution.ConfigDir = claude.ResolveResume(n.claudeTranscript(id, true), n.transcriptPath(id), n.home, r.launcher, r.cwd, r.execution.ConfigDir, n.isAssistantSession(id), n.transcriptMeta, n.claudePinsOtherProfile, claudeProjectName, sameScopePath)
 	r.mode, r.effort = n.modesOf(id)
 	return r
 }
@@ -954,25 +968,12 @@ func (n *Node) fillResume(id string, asked resumed) resumed {
 	if out.launcher == r.launcher && asked.execution.Model == "" && asked.execution.Fingerprint == "" {
 		out.execution.Model, out.execution.Fingerprint = r.execution.Model, r.execution.Fingerprint
 	}
-	if out.launcher == r.launcher {
-		out.execution.ConfigDir = r.execution.ConfigDir
-	}
+	out.execution.ConfigDir = agentexec.KeepConfigDirOnSwitch(out.launcher, r.launcher, out.execution.ConfigDir, r.execution.ConfigDir, n.claudePinsOtherProfile)
 	// Plain claude the start did not ask for is resumeLauncher's guess; the sign-in gate says so if it refuses.
 	out.execution.launcherGuessed = asked.launcher == "" && r.execution.launcherGuessed
 	out.execution.EnforceReadonly = asked.execution.EnforceReadonly || r.execution.EnforceReadonly
-	out.cwd = cmp.Or(asked.cwd, r.cwd)
-	out.mode = cmp.Or(asked.mode, r.mode)
-	out.effort = cmp.Or(asked.effort, r.effort)
-	out.tab = cmp.Or(asked.tab, r.tab)
-	out.taskID = cmp.Or(asked.taskID, r.taskID)
-	if r.taskID != "" && out.taskID == r.taskID {
-		// The node's own task record is authoritative; a conflicting user workspace is never adopted.
-		out.workspaceID = cmp.Or(r.workspaceID, asked.workspaceID)
-		out.workspaceLabel = cmp.Or(r.workspaceLabel, asked.workspaceLabel)
-	} else {
-		out.workspaceID = cmp.Or(asked.workspaceID, r.workspaceID)
-		out.workspaceLabel = cmp.Or(asked.workspaceLabel, r.workspaceLabel)
-	}
+	out.cwd, out.mode, out.effort, out.tab, out.taskID = cmp.Or(asked.cwd, r.cwd), cmp.Or(asked.mode, r.mode), cmp.Or(asked.effort, r.effort), cmp.Or(asked.tab, r.tab), cmp.Or(asked.taskID, r.taskID)
+	out.workspaceID, out.workspaceLabel = agentexec.MergeResumeWorkspace(out.taskID, r.taskID, asked.workspaceID, r.workspaceID, asked.workspaceLabel, r.workspaceLabel)
 	return out
 }
 
@@ -998,15 +999,8 @@ func (n *Node) traexResumeWith(id string) resumed {
 // resumeTabName names the tab a session is resumed in: its title (Claude's AI title, or the one it was given), so
 // the tab reads as it did before it was closed rather than agent-<n>.
 func (n *Node) resumeTabName(id string) string {
-	p := n.transcriptPath(id)
-	if p == "" {
-		return ""
-	}
-	fi, err := os.Stat(p)
-	if err != nil {
-		return ""
-	}
-	return n.meta(p, fi).title
+	_, _, title, _ := n.transcriptMeta(n.transcriptPath(id))
+	return title
 }
 
 // resumeOtherWith resumes a Codex or a compatible CLI that is not running, with text as its first message, the user's
@@ -1115,7 +1109,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		argv = insertBeforeDashDash(argv, readonlyReportArgs(n.bin))
 		defer func() {
 			if !keepReports {
-				n.readonlyRegistry().Revoke(reportToken)
+				n.readonlyReports.Make().Revoke(reportToken)
 			}
 		}()
 	}
@@ -1150,10 +1144,8 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		return err
 	}
 	pane := created.Pane.String()
-	n.mu.Lock()
 	opening := n.panes.MarkStarting(pane) // keep the resumed reporting grant live until Codex is observed
-	n.mu.Unlock()
-	defer func() { n.mu.Lock(); n.panes.EndStarting(opening); n.mu.Unlock() }()
+	defer n.panes.EndStarting(opening)
 	if err := n.settleShell(ctx, pane); err != nil {
 		if adoptedPane(ctx) != nil {
 			return err
@@ -1170,7 +1162,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 	}
 	defer typed.done()
 	n.bindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane runs this thread (kept in its state): no guessing another rollout for it
-	n.bindReadonlyReports(reportToken, pane, id)
+	n.panes.BindGrant(n.paneGrants(), reportToken, pane, id)
 	if src, ok := n.codexSource(id); ok && src.home != "" && n.codices != nil {
 		n.codices.mu.Lock()
 		if n.codices.byPane == nil {

@@ -5,15 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
+	"pgregory.net/rapid"
 )
 
 func TestMinScoreJSONTagAcceptedByStoriesTool(t *testing.T) {
@@ -190,4 +194,900 @@ func TestCanceledRequestReturnsContextCanceledAndPreservesStatus(t *testing.T) {
 	if st := a.status(); st["state"] != "ok" || st["error"] != nil {
 		t.Fatalf("canceled request corrupted connector status: %+v", st)
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type trackingBody struct {
+	closes atomic.Int32
+	err    error
+}
+
+func (b *trackingBody) Read([]byte) (int, error) {
+	if b.err != nil {
+		return 0, b.err
+	}
+	return 0, io.EOF
+}
+
+func (b *trackingBody) Close() error {
+	b.closes.Add(1)
+	return nil
+}
+
+func TestNegativeCommentDepthDoesNotPanic(t *testing.T) {
+	item := story{
+		ShortID:     "neg1",
+		Title:       "Negative depth story",
+		URL:         "https://example.com/neg",
+		CommentsURL: "https://lobste.rs/s/neg1/neg",
+		Score:       5,
+		Comments: []comment{
+			{ShortID: "c1", User: "alice", Score: 2, Depth: -3, Text: "comment body"},
+		},
+	}
+
+	out := formatStory(item, true)
+	if !strings.Contains(out, "by alice") || !strings.Contains(out, "comment body") {
+		t.Fatalf("unexpected formatted story: %q", out)
+	}
+
+	v := detailView(&ext.UIRequest{UIParams: wire.UIParams{Locale: "en", UIVersion: 6}}, pageState{Mode: "detail", StoryID: "neg1"}, item)
+	if err := wire.CheckView(v); err != nil {
+		t.Fatalf("detailView CheckView: %v", err)
+	}
+}
+
+func TestTransportErrorsRedactCredentialsCloseBodyAndWrapDeadline(t *testing.T) {
+	t.Run("closes body and redacts proxy credentials and auth headers", func(t *testing.T) {
+		body := &trackingBody{}
+		c := newClient("https://lobste.rs")
+		c.http = &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{"https://evil.example/"}},
+					Body:       body,
+				}, nil
+			}),
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New(`proxyconnect tcp: Get "http://proxyuser:supersecret99@proxy.internal:8080/": Proxy-Authorization: Basic dXNlcjpwYXNz`)
+			},
+		}
+		a := &app{client: c}
+		_, err := a.callTool(t.Context(), "lobsters_stories", json.RawMessage(`{"filter":"hot"}`))
+		if err == nil {
+			t.Fatal("expected transport error")
+		}
+		if got := body.closes.Load(); got != 1 {
+			t.Fatalf("response body close count = %d, want exactly 1 (closed once by net/http)", got)
+		}
+		for _, leak := range []string{"supersecret99", "proxyuser", "dXNlcjpwYXNz"} {
+			if strings.Contains(err.Error(), leak) {
+				t.Fatalf("returned error leaked %q: %v", leak, err)
+			}
+			if statusErr, _ := a.status()["error"].(string); strings.Contains(statusErr, leak) {
+				t.Fatalf("status error leaked %q: %s", leak, statusErr)
+			}
+		}
+	})
+
+	t.Run("preserves DeadlineExceeded on Do and body Read", func(t *testing.T) {
+		cDo := newClient("https://lobste.rs")
+		cDo.http = &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, fmt.Errorf("request failed: %w", context.DeadlineExceeded)
+			}),
+		}
+		if _, err := cDo.stories(t.Context(), false); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, errUnavailable) {
+			t.Fatalf("Do deadline err = %v, want wrapped errUnavailable + DeadlineExceeded", err)
+		}
+
+		cRead := newClient("https://lobste.rs")
+		cRead.http = &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       &trackingBody{err: context.DeadlineExceeded},
+				}, nil
+			}),
+		}
+		if _, err := cRead.stories(t.Context(), false); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, errUnavailable) {
+			t.Fatalf("Read deadline err = %v, want wrapped errUnavailable + DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("honors pre-canceled context even with warm cache", func(t *testing.T) {
+		f := newFakeLobsters(t)
+		c := newClient(f.srv.URL)
+		if _, err := c.stories(t.Context(), false); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := c.stories(ctx, false); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cached canceled read err = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("nil context does not panic", func(t *testing.T) {
+		f := newFakeLobsters(t)
+		a := f.app()
+		//nolint:staticcheck // intentionally testing nil context safety
+		if _, err := a.client.stories(nil, false); err != nil {
+			t.Fatalf("nil ctx stories: %v", err)
+		}
+		//nolint:staticcheck // intentionally testing nil context safety
+		if _, err := a.connector(nil, "tools.call", json.RawMessage(`{"name":"lobsters_stories","args":{}}`)); err != nil {
+			t.Fatalf("nil ctx connector: %v", err)
+		}
+	})
+}
+
+func TestUpstreamInvalidJSONUpdatesConnectorStatusWhileInvalidUserInputDoesNot(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "not valid json")
+	}))
+	defer srv.Close()
+
+	a := &app{client: newClient(srv.URL)}
+	if _, err := a.callTool(t.Context(), "lobsters_stories", json.RawMessage(`{"filter":"hot"}`)); err == nil {
+		t.Fatal("expected invalid JSON error")
+	}
+	st := a.status()
+	if st["state"] != "error" || st["error"] == nil {
+		t.Fatalf("upstream invalid JSON was swallowed from status: %+v", st)
+	}
+
+	// Bad user input must not poison a clean app's status.
+	clean := newFakeLobsters(t).app()
+	if _, err := clean.callTool(t.Context(), "lobsters_story", json.RawMessage(`{"id":"../bad"}`)); err == nil {
+		t.Fatal("expected invalid story ID error")
+	}
+	if st := clean.status(); st["state"] != "ok" || st["error"] != nil {
+		t.Fatalf("bad user ID corrupted status: %+v", st)
+	}
+}
+
+func TestBlankTagsClipTextBoundsAndToolLimits(t *testing.T) {
+	// clipText must never exceed limit when limit <= 0.
+	if got := clipText("hello", 0); got != "" {
+		t.Fatalf("clipText(hello, 0) = %q, want empty", got)
+	}
+	if got := clipText("hello", -5); got != "" {
+		t.Fatalf("clipText(hello, -5) = %q, want empty", got)
+	}
+	if got := clipText("hello", 1); utf8.RuneCountInString(got) > 1 {
+		t.Fatalf("clipText(hello, 1) = %q exceeds 1 rune", got)
+	}
+
+	// Blank tags in config or tool input must not hide stories or exclude blank upstream tags.
+	items := []story{
+		{ShortID: "s1", Title: "Go tips", Score: 10, Tags: []string{"go", ""}},
+		{ShortID: "s2", Title: "Rust tips", Score: 8, Tags: []string{"rust"}},
+	}
+	got := filterStories(items, config{Tags: []string{"", "   "}, ExcludeTags: []string{"  "}}, []string{"  "}, "", 0)
+	if len(got) != 2 {
+		t.Fatalf("blank tags filtered out stories: got %d, want 2", len(got))
+	}
+
+	// Overlong tag (> 60 runes), trailing JSON tokens, non-object JSON, and oversized payloads must be rejected.
+	a := newFakeLobsters(t).app()
+	longTag, _ := json.Marshal(map[string]any{"tags": []string{strings.Repeat("x", 61)}})
+	if _, err := a.callTool(t.Context(), "lobsters_stories", longTag); err == nil {
+		t.Fatal("accepted tag exceeding 60 runes")
+	}
+	for _, bad := range []string{
+		`{"filter":"hot"} {"extra":1}`,
+		`{"filter":"hot"} trailing`,
+		`["hot"]`,
+		`"hot"`,
+		`{"filter":"` + strings.Repeat("a", maxArgsBytes+10) + `"}`,
+		`{"filter":"hot"}` + strings.Repeat(" ", maxArgsBytes),
+	} {
+		if _, err := a.callTool(t.Context(), "lobsters_stories", json.RawMessage(bad)); err == nil {
+			t.Errorf("accepted malformed tool args %q", clipText(bad, 60))
+		}
+	}
+
+	// Combined output of lobsters_stories across 30 huge stories must stay <= 90000 runes.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		var list []story
+		bigTag := strings.Repeat("tag", 400)
+		for i := range 30 {
+			list = append(list, story{
+				ShortID:     fmt.Sprintf("big%d", i),
+				Title:       strings.Repeat("title ", 100),
+				URL:         "https://example.com/" + strings.Repeat("p", 3500),
+				CommentsURL: "https://lobste.rs/s/big/" + strings.Repeat("c", 3500),
+				Submitter:   strings.Repeat("u", 200),
+				Score:       10,
+				Tags:        []string{bigTag, bigTag},
+			})
+		}
+		_ = json.NewEncoder(w).Encode(list)
+	}))
+	defer srv.Close()
+	bigApp := &app{client: newClient(srv.URL)}
+	text, err := bigApp.callTool(t.Context(), "lobsters_stories", json.RawMessage(`{"limit":30}`))
+	if err != nil {
+		t.Fatalf("lobsters_stories big list: %v", err)
+	}
+	if runes := utf8.RuneCountInString(text); runes > 90000 {
+		t.Fatalf("lobsters_stories combined output = %d runes, want <= 90000", runes)
+	}
+	if strings.Contains(text, "30 stories shown.") {
+		t.Fatalf("capped output misreported pre-clip count in header: %q", clipText(text, 160))
+	}
+	emitted := strings.Count(text, "\n  discussion: ")
+	if emitted <= 0 || emitted >= 30 {
+		t.Fatalf("expected 1..29 complete stories emitted under 90000-rune cap, got %d", emitted)
+	}
+	wantHeader := fmt.Sprintf("Lobsters hot: %d of 30 stories shown (%d omitted: output cap reached).\n", emitted, 30-emitted)
+	if !strings.HasPrefix(text, wantHeader) {
+		t.Fatalf("header = %q, want prefix %q", clipText(text, 160), wantHeader)
+	}
+	if gotIDs := strings.Count(text, "\n  ID: big"); gotIDs != emitted {
+		t.Fatalf("emitted IDs (%d) != complete discussion footers (%d); a story block was clipped mid-entry", gotIDs, emitted)
+	}
+}
+
+func TestRedactNetworkErrorPunctuatedUserinfoAndQuotedHeaders(t *testing.T) {
+	cases := []struct {
+		name     string
+		in       string
+		forbid   []string
+		mustKeep []string
+	}{
+		{
+			name:     "password with authority punctuation",
+			in:       `Get "http://puser:sec)ret]a'b,c;d\"e@proxy.internal:8080/hottest.json": dial tcp`,
+			forbid:   []string{"puser", "sec", "ret"},
+			mustKeep: []string{"http://[REDACTED]@proxy.internal:8080/hottest.json", "dial tcp"},
+		},
+		{
+			name:     "password with ] and IPv6 host",
+			in:       `proxy http://u:p]secret@[2001:db8::1]:8080/hottest.json failed`,
+			forbid:   []string{"p]secret"},
+			mustKeep: []string{"http://[REDACTED]@[2001:db8::1]:8080/hottest.json", "failed"},
+		},
+		{
+			name:     "password with whitespace before at-sign",
+			in:       `proxy http://u:my secretpass@proxy.internal:8080/path`,
+			forbid:   []string{"secretpass"},
+			mustKeep: []string{"http://[REDACTED]@proxy.internal:8080/path"},
+		},
+		{
+			name:     "truncated ambiguous userinfo without at-sign",
+			in:       `proxyconnect tcp: Get "http://proxyuser:truncatedsecret"`,
+			forbid:   []string{"proxyuser", "truncatedsecret"},
+			mustKeep: []string{`Get "http://[REDACTED]"`},
+		},
+		{
+			name:     "glued second URL with punctuated password",
+			in:       `http://lobste.rs:443,http://u:p,q;r@proxy.internal:8080/path`,
+			forbid:   []string{"p,q;r"},
+			mustKeep: []string{"http://lobste.rs:443,", "http://[REDACTED]@proxy.internal:8080/path"},
+		},
+		{
+			name:     "Digest authorization with quoted fields and commas",
+			in:       `http error: Authorization: Digest username="alice", realm="corp", nonce="n1", response="deadbeefsecret"`,
+			forbid:   []string{"alice", "n1", "deadbeefsecret"},
+			mustKeep: []string{"http error: Authorization: [REDACTED]"},
+		},
+		{
+			name:     "quoted Bearer value",
+			in:       `Proxy-Authorization: Bearer "quoted_bearer_secret"`,
+			forbid:   []string{"quoted_bearer_secret"},
+			mustKeep: []string{"Proxy-Authorization: [REDACTED]"},
+		},
+		{
+			name:     "fully quoted header value",
+			in:       `Authorization: "Bearer full_quoted_secret"`,
+			forbid:   []string{"full_quoted_secret"},
+			mustKeep: []string{"Authorization: [REDACTED]"},
+		},
+		{
+			name:     "obs-folded multiline Digest header",
+			in:       "Authorization: Digest username=\"alice\",\r\n\tresponse=\"folded_secret\"\r\nX-Trace: ok123",
+			forbid:   []string{"alice", "folded_secret"},
+			mustKeep: []string{"Authorization: [REDACTED]\r\nX-Trace: ok123"},
+		},
+		{
+			name:     "JSON-quoted authorization key",
+			in:       "{\"Authorization\": \"Bearer json_secret_99\", \"Host\": \"lobste.rs\"}\nnext_line",
+			forbid:   []string{"json_secret_99"},
+			mustKeep: []string{"\"Authorization\": [REDACTED]\nnext_line"},
+		},
+		{
+			name:     "non-secret URL with host:port and later email preserved",
+			in:       `Get "https://lobste.rs:443": contact ops@example.com`,
+			forbid:   nil,
+			mustKeep: []string{`Get "https://lobste.rs:443": contact ops@example.com`},
+		},
+		{
+			name:     "non-secret URL with @ in path preserved",
+			in:       `Get "https://lobste.rs/u/alice@example.com": timeout`,
+			forbid:   nil,
+			mustKeep: []string{`Get "https://lobste.rs/u/alice@example.com": timeout`},
+		},
+		{
+			name:     "IPv6 host without explicit port preserved",
+			in:       `Get "http://[2001:db8::1]/path": timeout`,
+			forbid:   []string{"[REDACTED]"},
+			mustKeep: []string{`Get "http://[2001:db8::1]/path": timeout`},
+		},
+		{
+			name:     "IPv6 host without explicit port or path preserved",
+			in:       `Get "http://[2001:db8::1]": timeout`,
+			forbid:   []string{"[REDACTED]"},
+			mustKeep: []string{`Get "http://[2001:db8::1]": timeout`},
+		},
+		{
+			name:     "host:port with sentence-ending period preserved",
+			in:       `Failed connecting to https://example.com:443. Retry later.`,
+			forbid:   []string{"[REDACTED]"},
+			mustKeep: []string{`Failed connecting to https://example.com:443. Retry later.`},
+		},
+		{
+			name:     "host:port with sentence-ending exclamation preserved",
+			in:       `Failed connecting to https://example.com:443! Retry later.`,
+			forbid:   []string{"[REDACTED]"},
+			mustKeep: []string{`Failed connecting to https://example.com:443! Retry later.`},
+		},
+		{
+			name:     "quoted whole header preserves following diagnostic line",
+			in:       "\"Authorization: Bearer quoted_whole_secret\"\r\nX-Trace: ok",
+			forbid:   []string{"quoted_whole_secret"},
+			mustKeep: []string{"\"Authorization: [REDACTED]\"\r\nX-Trace: ok"},
+		},
+		{
+			name:     "Go-quoted whole Digest header with escaped inner quotes preserves following line",
+			in:       "error: \"Authorization: Digest username=\\\"alice\\\", response=\\\"escaped_secret\\\"\"\r\nX-Trace: ok",
+			forbid:   []string{"alice", "escaped_secret"},
+			mustKeep: []string{"error: \"Authorization: [REDACTED]\"\r\nX-Trace: ok"},
+		},
+		{
+			name:     "IPv6 host with zone ID preserved",
+			in:       `Get "http://[fe80::1%25en0]:8080/hottest.json": refused`,
+			forbid:   []string{"[REDACTED]"},
+			mustKeep: []string{`Get "http://[fe80::1%25en0]:8080/hottest.json": refused`},
+		},
+		{
+			name:     "bracketed non-IPv6 ambiguous userinfo fails closed cleanly",
+			in:       `proxy http://[user:secretpass]`,
+			forbid:   []string{"secretpass", "[REDACTED]]"},
+			mustKeep: []string{"proxy http://[REDACTED]"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redactNetworkError(tc.in)
+			for _, bad := range tc.forbid {
+				if strings.Contains(got, bad) {
+					t.Errorf("leaked %q in %q", bad, got)
+				}
+			}
+			for _, keep := range tc.mustKeep {
+				if !strings.Contains(got, keep) {
+					t.Errorf("missing %q in %q", keep, got)
+				}
+			}
+			if twice := redactNetworkError(got); twice != got {
+				t.Errorf("not idempotent: once=%q twice=%q", got, twice)
+			}
+		})
+	}
+
+	// End-to-end check: neither callTool error nor connector status leaks punctuated URL passwords or Digest credentials.
+	c := newClient("https://lobste.rs")
+	c.http = &http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New(`proxyconnect tcp: Get "http://u:p)a]s's,q;r@proxy.internal:8080/": Authorization: Digest username="alice", response="digestsecret99"`)
+		}),
+	}
+	a := &app{client: c}
+	_, err := a.callTool(t.Context(), "lobsters_stories", json.RawMessage(`{"filter":"hot"}`))
+	if err == nil {
+		t.Fatal("expected transport error")
+	}
+	statusErr, _ := a.status()["error"].(string)
+	for _, leak := range []string{"p)a]s", "alice", "digestsecret99"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Errorf("tool error leaked %q: %v", leak, err)
+		}
+		if strings.Contains(statusErr, leak) {
+			t.Errorf("status error leaked %q: %s", leak, statusErr)
+		}
+	}
+}
+
+func TestPageNilRequestStateBoundsTitlesAndMonotonicClock(t *testing.T) {
+	if _, err := readState(nil); err == nil {
+		t.Fatal("readState(nil) succeeded, want error")
+	}
+	if _, err := readState(&ext.UIRequest{UIParams: wire.UIParams{State: `{"f":"hot","unknown":1}`}}); err == nil {
+		t.Fatal("readState accepted unknown JSON field")
+	}
+	if _, err := readState(&ext.UIRequest{UIParams: wire.UIParams{State: `{"m":"list","s":"../bad"}`}}); err == nil {
+		t.Fatal("readState accepted invalid StoryID in list mode")
+	}
+	oversized := fmt.Sprintf(`{"q":"%s"}`, strings.Repeat("a", wire.StateMost+10))
+	if _, err := readState(&ext.UIRequest{UIParams: wire.UIParams{State: oversized}}); err == nil {
+		t.Fatal("readState accepted oversized state")
+	}
+	paddedOversized := `{"f":"hot"}` + strings.Repeat(" ", wire.StateMost)
+	if _, err := readState(&ext.UIRequest{UIParams: wire.UIParams{State: paddedOversized}}); err == nil {
+		t.Fatal("readState accepted whitespace-padded oversized state")
+	}
+
+	f := newFakeLobsters(t)
+	a := f.app()
+	vNew, err := a.page(t.Context(), &ext.UIRequest{UIParams: wire.UIParams{Locale: "en", UIVersion: 6}}, pageState{Filter: "new"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vNew.Title != textsFor("en").newest {
+		t.Fatalf("new feed View.Title = %q, want %q", vNew.Title, textsFor("en").newest)
+	}
+	if _, err := a.page(t.Context(), nil, pageState{}); err != nil {
+		t.Fatalf("page with nil request failed: %v", err)
+	}
+
+	// Empty/whitespace detail title must fall back to StoryID rather than rendering blank.
+	emptyTitle := story{ShortID: "story9", Title: "   ", Score: 3, Submitter: "bob"}
+	dv := detailView(&ext.UIRequest{UIParams: wire.UIParams{Locale: "en", UIVersion: 6}}, pageState{Mode: "detail", StoryID: "story9"}, emptyTitle)
+	if dv.Title != "story9" {
+		t.Fatalf("detailView blank title = %q, want %q", dv.Title, "story9")
+	}
+	if err := wire.CheckView(dv); err != nil {
+		t.Fatalf("detailView CheckView: %v", err)
+	}
+
+	// Additive hub field in connector envelope must remain accepted, while trailing garbage is rejected.
+	if _, err := a.connector(t.Context(), "status", json.RawMessage(`{"contribution":"lobsters","future_field":true}`)); err != nil {
+		t.Fatalf("connector rejected additive field: %v", err)
+	}
+	if _, err := a.connector(t.Context(), "status", json.RawMessage(`{"contribution":"lobsters"} trailing`)); err == nil {
+		t.Fatal("connector accepted trailing JSON")
+	}
+
+	// Monotonic wall-clock lastOK on a fresh app: an older wall-clock timestamp (even if it were read
+	// after an earlier monotonic tick) must not move last_sync backwards.
+	freshApp := newApp()
+	t1 := time.Date(2026, 12, 29, 12, 0, 10, 0, time.UTC)
+	t0 := t1.Add(-5 * time.Second)
+	freshApp.recordAt(nil, t1)
+	freshApp.recordAt(nil, t0)
+	gotSync, _ := freshApp.status()["last_sync"].(time.Time)
+	if !gotSync.Equal(t1) {
+		t.Fatalf("last_sync regressed to %v, want %v", gotSync, t1)
+	}
+	// Strip monotonic reading so wall-clock comparison prevents NTP rollback regression.
+	nowWithMono := time.Now()
+	freshApp2 := newApp()
+	freshApp2.recordAt(nil, nowWithMono)
+	gotWall, _ := freshApp2.status()["last_sync"].(time.Time)
+	if !gotWall.Equal(nowWithMono.UTC().Round(0)) {
+		t.Fatalf("last_sync = %v, want %v", gotWall, nowWithMono.UTC().Round(0))
+	}
+	// Confirm stored timestamp has monotonic reading stripped.
+	if strings.Contains(gotWall.String(), "m=") {
+		t.Fatalf("last_sync retained monotonic clock reading: %s", gotWall.String())
+	}
+}
+
+func TestRedactNetworkErrorCompositeAndEscapedJSON(t *testing.T) {
+	cases := []struct {
+		name     string
+		in       string
+		forbid   []string
+		mustKeep []string
+	}{
+		{
+			name:     "quoted truncated ambiguous URL before Digest header with at-sign",
+			in:       `Get "http://alice:p1" Authorization: Digest username=a@b, response=secret_tok_99`,
+			forbid:   []string{"alice", "p1", "a@b", "secret_tok_99"},
+			mustKeep: []string{`Get "http://[REDACTED]"`, "Authorization: [REDACTED]"},
+		},
+		{
+			name:     "unquoted truncated ambiguous URL before Digest header with at-sign",
+			in:       `dial http://alice:p1 Authorization: Digest username=a@b, response=secret_tok_99`,
+			forbid:   []string{"alice", "p1", "a@b", "secret_tok_99"},
+			mustKeep: []string{"dial http://[REDACTED]", "Authorization: [REDACTED]"},
+		},
+		{
+			name:     "unquoted truncated ambiguous URL before Proxy-Authorization Digest header",
+			in:       `proxyconnect http://alice:p1 Proxy-Authorization: Digest username=u@corp.example, response=proxy_secret_88`,
+			forbid:   []string{"alice", "p1", "u@corp.example", "proxy_secret_88"},
+			mustKeep: []string{"proxyconnect http://[REDACTED]", "Proxy-Authorization: [REDACTED]"},
+		},
+		{
+			name:     "quoted URL with space in password and no path before Digest header",
+			in:       `Get "http://alice:p1 z2@host.internal:8080" Authorization: Digest username=a@b, response=secret_tok_99`,
+			forbid:   []string{"alice", "p1", "z2", "a@b", "secret_tok_99"},
+			mustKeep: []string{`Get "http://[REDACTED]@host.internal:8080"`, "Authorization: [REDACTED]"},
+		},
+		{
+			name:     "unquoted URL with space in password and no path before Digest header",
+			in:       `dial http://alice:p1 z2@host.internal:8080 Authorization: Digest username=a@b, response=secret_tok_99`,
+			forbid:   []string{"alice", "p1", "z2", "a@b", "secret_tok_99"},
+			mustKeep: []string{"dial http://[REDACTED]@host.internal:8080", "Authorization: [REDACTED]"},
+		},
+		{
+			name:     "JSON object with truncated URL followed by Authorization key",
+			in:       `{"url":"http://alice:p1","Authorization":"Bearer secret_tok_99"}`,
+			forbid:   []string{"alice", "p1", "secret_tok_99"},
+			mustKeep: []string{`"url":"http://[REDACTED]"`, `"Authorization": [REDACTED]`},
+		},
+		{
+			name:     "JSON object with full URL and Digest Authorization containing at-sign",
+			in:       `{"url":"http://alice:p1@host.example","Authorization":"Digest username=a@b, response=secret_tok_99"}`,
+			forbid:   []string{"alice", "p1", "a@b", "secret_tok_99"},
+			mustKeep: []string{`"url":"http://[REDACTED]@host.example"`, `"Authorization": [REDACTED]`},
+		},
+		{
+			name:     "JSON object with truncated URL and spaceless Digest Authorization containing at-sign",
+			in:       `{"url":"http://alice:p1","Authorization":"Digest_u=a@b,response=secret_tok_99"}`,
+			forbid:   []string{"alice", "p1", "a@b", "secret_tok_99"},
+			mustKeep: []string{`"url":"http://[REDACTED]"`, `"Authorization": [REDACTED]`},
+		},
+		{
+			name:     "comma-glued unquoted ambiguous URL and Authorization header",
+			in:       `http://alice:p1,Authorization:Bearer secret_tok_99`,
+			forbid:   []string{"alice", "p1", "secret_tok_99"},
+			mustKeep: []string{"http://[REDACTED],Authorization: [REDACTED]"},
+		},
+		{
+			name:     "escaped JSON Authorization key with Bearer token",
+			in:       `proxy error: "{\"Authorization\": \"Bearer secret_tok_99\"}"` + "\r\nX-Keep: ok",
+			forbid:   []string{"secret_tok_99"},
+			mustKeep: []string{`\"Authorization\": [REDACTED]`, "\r\nX-Keep: ok"},
+		},
+		{
+			name:     "escaped JSON Proxy-Authorization key with Digest credentials",
+			in:       `proxy error: "{\"Proxy-Authorization\" : \"Digest username=\\\"alice\\\", response=\\\"secret_tok_99\\\"\"}"` + "\r\nX-Keep: ok",
+			forbid:   []string{"alice", "secret_tok_99"},
+			mustKeep: []string{`\"Proxy-Authorization\" : [REDACTED]`, "\r\nX-Keep: ok"},
+		},
+		{
+			name:     "double-escaped JSON Authorization key",
+			in:       `nested: "{\\\"Authorization\\\": \\\"Bearer secret_tok_99\\\"}"` + "\r\nX-Keep: ok",
+			forbid:   []string{"secret_tok_99"},
+			mustKeep: []string{`\\\"Authorization\\\": [REDACTED]`, "\r\nX-Keep: ok"},
+		},
+		{
+			name:     "escaped JSON object with truncated URL and escaped Authorization key",
+			in:       `wrapped: "{\"url\":\"http://alice:p1\",\"Authorization\":\"Bearer secret_tok_99\"}"`,
+			forbid:   []string{"alice", "p1", "secret_tok_99"},
+			mustKeep: []string{`\"url\":\"http://[REDACTED]`, `\"Authorization\": [REDACTED]`},
+		},
+		{
+			name:     "parenthesized quoted truncated URL before Digest header",
+			in:       `Get ("http://alice:p1") Authorization: Digest username=a@b, response=secret_tok_99`,
+			forbid:   []string{"alice", "p1", "a@b", "secret_tok_99"},
+			mustKeep: []string{`Get ("http://[REDACTED]")`, "Authorization: [REDACTED]"},
+		},
+		{
+			name:     "single-quoted URL with apostrophe in password redacts full password",
+			in:       `Get 'http://user:abc'def@proxy.example:8080/'`,
+			forbid:   []string{"user", "abc", "def"},
+			mustKeep: []string{`Get 'http://[REDACTED]@proxy.example:8080/'`},
+		},
+		{
+			name:     "single-quoted URL with apostrophe before space in password redacts full password",
+			in:       `Get 'http://user:abc' def@proxy.example/'`,
+			forbid:   []string{"user", "abc", "def"},
+			mustKeep: []string{`Get 'http://[REDACTED]@proxy.example/'`},
+		},
+		{
+			name:     "single-quoted URL with space and interior apostrophe in password redacts full password",
+			in:       `Get 'http://user:p1 p2'p3@proxy.example:8080/hottest.json'`,
+			forbid:   []string{"user", "p1", "p2", "p3"},
+			mustKeep: []string{`Get 'http://[REDACTED]@proxy.example:8080/hottest.json'`},
+		},
+		{
+			name:     "single-quoted truncated URL with interior apostrophe before Digest header",
+			in:       `Get 'http://user:abc'def' Authorization: Digest username=a@b, response=secret_tok_99`,
+			forbid:   []string{"user", "abc", "def", "a@b", "secret_tok_99"},
+			mustKeep: []string{`Get 'http://[REDACTED]'`, "Authorization: [REDACTED]"},
+		},
+		{
+			name:     "header-like text inside numeric-prefix URL password redacts full userinfo",
+			in:       `http://user:1234,Authorization:secret@proxy.example/`,
+			forbid:   []string{"user", "1234", "secret"},
+			mustKeep: []string{`http://[REDACTED],Authorization: [REDACTED]`},
+		},
+		{
+			name:     "quoted header-like text inside single-quoted numeric-prefix URL password redacts full userinfo",
+			in:       `Get 'http://user:1234','Authorization':secret@proxy.example/'`,
+			forbid:   []string{"user", "1234", "secret"},
+			mustKeep: []string{`Get 'http://[REDACTED]','Authorization': [REDACTED]`},
+		},
+		{
+			name:     "Authorization marker immediately after scheme does not leak token",
+			in:       `http://Authorization:Bearer secret_tok_99`,
+			forbid:   []string{"secret_tok_99"},
+			mustKeep: []string{`http://Authorization: [REDACTED]`},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redactNetworkError(tc.in)
+			for _, bad := range tc.forbid {
+				if strings.Contains(got, bad) {
+					t.Errorf("leaked %q: in=%q out=%q", bad, tc.in, got)
+				}
+			}
+			for _, keep := range tc.mustKeep {
+				if !strings.Contains(got, keep) {
+					t.Errorf("missing expected %q: in=%q out=%q", keep, tc.in, got)
+				}
+			}
+			if twice := redactNetworkError(got); twice != got {
+				t.Errorf("not idempotent: once=%q twice=%q", got, twice)
+			}
+		})
+	}
+}
+
+func TestRedactNetworkErrorRapid(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		prefix := rapid.SampledFrom([]string{"", "dial tcp ", "İznik error: ", "ß-check: ", "proxyconnect "}).Draw(rt, "prefix")
+		ordinary := rapid.StringMatching(`[a-z0-9._-]{4,12}`).Draw(rt, "ordinary")
+		secretUser := "u_" + rapid.StringMatching(`[a-zA-Z0-9]{6,10}`).Draw(rt, "user")
+		punct := rapid.SampledFrom([]string{"", ")", "]", "'", "' ", ",", ";", `\"`, ">", " "}).Draw(rt, "punct")
+		secretHead := "p_" + rapid.StringMatching(`[a-zA-Z0-9]{6,10}`).Draw(rt, "pass")
+		secretSuffix := "q_" + rapid.StringMatching(`[a-zA-Z0-9]{6,10}`).Draw(rt, "pass2")
+		secretPass := secretHead + punct + secretSuffix
+		secretTok := "tok_" + rapid.StringMatching(`[a-zA-Z0-9]{8,14}`).Draw(rt, "tok")
+		host := rapid.SampledFrom([]string{
+			rapid.StringMatching(`[a-z]{3,8}\.internal:8080`).Draw(rt, "host"),
+			"[2001:db8::1]:8080",
+		}).Draw(rt, "hostKind")
+		hdrName := rapid.SampledFrom([]string{
+			"Authorization:",
+			"authorization:",
+			"Proxy-Authorization:",
+			"PROXY-AUTHORIZATION:",
+			`"Authorization":`,
+			`\"Authorization\":`,
+			`\"Proxy-Authorization\":`,
+			`\\\"Authorization\\\":`,
+		}).Draw(rt, "hdr")
+		hdrFormat := rapid.IntRange(0, 5).Draw(rt, "hdrFormat")
+		withURL := rapid.Bool().Draw(rt, "withURL")
+		urlFormat := rapid.IntRange(0, 4).Draw(rt, "urlFormat")
+		withHdr := rapid.Bool().Draw(rt, "withHdr")
+
+		var parts []string
+		parts = append(parts, prefix+"marker_"+ordinary)
+		if withURL {
+			switch urlFormat {
+			case 0:
+				parts = append(parts, fmt.Sprintf(`Get "http://%s:%s@%s/hottest.json"`, secretUser, secretPass, host))
+			case 1:
+				parts = append(parts, fmt.Sprintf(`Get "http://%s:%s@%s"`, secretUser, secretPass, host))
+			case 2:
+				// Truncated quoted URL without '@' (must not cross into following auth header).
+				parts = append(parts, fmt.Sprintf(`Get "http://%s:%s"`, secretUser, secretHead))
+			case 3:
+				// Truncated unquoted URL without '@' (must not cross into following auth header).
+				parts = append(parts, fmt.Sprintf(`http://%s:%s`, secretUser, secretHead))
+			case 4:
+				// Single-quoted URL with punctuated password (including "' " and interior apostrophe).
+				parts = append(parts, fmt.Sprintf(`Get 'http://%s:%s@%s/hottest.json'`, secretUser, secretPass, host))
+			}
+		}
+		if withHdr {
+			switch hdrFormat {
+			case 0:
+				parts = append(parts, fmt.Sprintf(`%s Basic %s`, hdrName, secretTok))
+			case 1:
+				parts = append(parts, fmt.Sprintf(`%s Bearer "%s"`, hdrName, secretTok))
+			case 2:
+				parts = append(parts, fmt.Sprintf(`%s Digest username="%s", response="%s"`, hdrName, secretUser, secretTok))
+			case 3:
+				parts = append(parts, fmt.Sprintf("%s Digest username=\"%s\",\r\n\tresponse=\"%s\"\r\nX-Keep: ok", hdrName, secretUser, secretTok))
+			case 4:
+				parts = append(parts, fmt.Sprintf("\"Authorization: Bearer %s\"\r\nX-Keep: ok", secretTok))
+			case 5:
+				// Digest header carrying an '@' inside username (exercises ambiguous URL lookahead boundary).
+				parts = append(parts, fmt.Sprintf(`%s Digest username=%s@corp.example, response=%s`, hdrName, secretUser, secretTok))
+			}
+		}
+		msg := strings.Join(parts, " ")
+		got := redactNetworkError(msg)
+
+		if !utf8.ValidString(got) {
+			rt.Fatalf("redacted output is invalid UTF-8: %q", got)
+		}
+		if !strings.Contains(got, "marker_"+ordinary) {
+			rt.Fatalf("ordinary text lost: in=%q out=%q", msg, got)
+		}
+		if withURL {
+			if strings.Contains(got, secretUser) || strings.Contains(got, secretHead) {
+				rt.Fatalf("URL userinfo leaked: in=%q out=%q", msg, got)
+			}
+			if urlFormat == 0 || urlFormat == 1 || urlFormat == 4 {
+				if strings.Contains(got, secretPass) || strings.Contains(got, secretSuffix) {
+					rt.Fatalf("URL full password/suffix leaked: in=%q out=%q", msg, got)
+				}
+				if !strings.Contains(got, "http://[REDACTED]@"+host) {
+					rt.Fatalf("host not preserved after URL redaction: in=%q out=%q", msg, got)
+				}
+			}
+		}
+		if withHdr {
+			if strings.Contains(got, secretTok) || ((hdrFormat == 2 || hdrFormat == 3 || hdrFormat == 5) && strings.Contains(got, secretUser)) {
+				rt.Fatalf("auth header secret leaked: in=%q out=%q", msg, got)
+			}
+			if (hdrFormat == 3 || hdrFormat == 4) && !strings.Contains(got, "\r\nX-Keep: ok") {
+				rt.Fatalf("following header line lost: in=%q out=%q", msg, got)
+			}
+		}
+		if twice := redactNetworkError(got); twice != got {
+			rt.Fatalf("redactNetworkError not idempotent: once=%q twice=%q", got, twice)
+		}
+	})
+}
+
+func TestFormatStoriesListRapid(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		filter := rapid.SampledFrom([]string{"hot", "new"}).Draw(rt, "filter")
+		n := rapid.IntRange(0, 12).Draw(rt, "count")
+		stories := make([]story, n)
+		for i := range n {
+			titleUnit := rapid.SampledFrom([]string{"a", "字", "🚀"}).Draw(rt, fmt.Sprintf("u_%d", i))
+			titleRep := rapid.IntRange(1, 60).Draw(rt, fmt.Sprintf("r_%d", i))
+			stories[i] = story{
+				ShortID:     fmt.Sprintf("id_%d", i),
+				Title:       strings.Repeat(titleUnit, titleRep),
+				URL:         "https://example.com/" + strings.Repeat("p", rapid.IntRange(1, 120).Draw(rt, fmt.Sprintf("url_%d", i))),
+				CommentsURL: "https://lobste.rs/s/" + fmt.Sprintf("id_%d", i),
+				Submitter:   "alice",
+				Score:       i + 1,
+				Tags:        []string{"go"},
+			}
+		}
+		maxRunes := rapid.IntRange(-2, 1800).Draw(rt, "maxRunes")
+
+		out := formatStoriesList(filter, stories, maxRunes)
+		if !utf8.ValidString(out) {
+			rt.Fatalf("invalid UTF-8 output")
+		}
+		if rc := utf8.RuneCountInString(out); rc > max(0, maxRunes) {
+			rt.Fatalf("output %d runes > maxRunes %d", rc, maxRunes)
+		}
+		if maxRunes <= 0 {
+			if out != "" {
+				rt.Fatalf("maxRunes=%d produced non-empty %q", maxRunes, out)
+			}
+			return
+		}
+
+		// Compute ground-truth full size.
+		fullHeader := fmt.Sprintf("Lobsters %s: %d stories shown.\n", filter, n)
+		blocks := make([]string, n)
+		fullRunes := utf8.RuneCountInString(fullHeader)
+		for i, s := range stories {
+			blocks[i] = formatStory(s, false)
+			fullRunes += utf8.RuneCountInString(blocks[i])
+		}
+
+		if fullRunes <= maxRunes {
+			if !strings.HasPrefix(out, fullHeader) {
+				rt.Fatalf("all-fit output missing full header %q: %q", fullHeader, clipText(out, 120))
+			}
+			for i := range n {
+				if !strings.Contains(out, fmt.Sprintf("ID: id_%d ", i)) {
+					rt.Fatalf("all-fit output missing story id_%d", i)
+				}
+			}
+			return
+		}
+
+		if n == 0 {
+			return
+		}
+		// Truncated case: verify exact count emitted matches header and is maximal.
+		emitted := strings.Count(out, "\n  discussion: ")
+		wantHeader := fmt.Sprintf("Lobsters %s: %d of %d stories shown (%d omitted: output cap reached).\n", filter, emitted, n, n-emitted)
+		if utf8.RuneCountInString(wantHeader) <= maxRunes {
+			if !strings.HasPrefix(out, wantHeader) {
+				rt.Fatalf("truncated header mismatch: got %q, want prefix %q", clipText(out, 140), wantHeader)
+			}
+			if gotIDs := strings.Count(out, "\n  ID: id_"); gotIDs != emitted {
+				rt.Fatalf("IDs (%d) != complete discussions (%d)", gotIDs, emitted)
+			}
+			for i := range n {
+				marker := fmt.Sprintf("\n  ID: id_%d ", i)
+				if i < emitted && !strings.Contains(out, marker) {
+					rt.Fatalf("missing emitted story %d", i)
+				}
+				if i >= emitted && strings.Contains(out, marker) {
+					rt.Fatalf("unexpected omitted story %d present", i)
+				}
+			}
+			if emitted < n {
+				// Adding the next story must exceed maxRunes under its corresponding header.
+				nextHeader := fmt.Sprintf("Lobsters %s: %d of %d stories shown (%d omitted: output cap reached).\n", filter, emitted+1, n, n-(emitted+1))
+				nextRunes := utf8.RuneCountInString(nextHeader)
+				for i := 0; i <= emitted; i++ {
+					nextRunes += utf8.RuneCountInString(blocks[i])
+				}
+				if nextRunes <= maxRunes {
+					rt.Fatalf("emitted %d stories is not maximal: %d stories fit in %d <= %d runes", emitted, emitted+1, nextRunes, maxRunes)
+				}
+			}
+		}
+	})
+}
+
+func TestTextComponentsCapAndClipRapid(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		lineCount := rapid.IntRange(0, 6).Draw(rt, "lines")
+		lines := make([]string, lineCount)
+		alphabet := []string{"a", "字", "🚀", " ", "x"}
+		for i := range lineCount {
+			seg := rapid.SampledFrom(alphabet).Draw(rt, fmt.Sprintf("ch_%d", i))
+			rep := rapid.IntRange(0, 2200).Draw(rt, fmt.Sprintf("rep_%d", i))
+			lines[i] = strings.Repeat(seg, rep)
+		}
+		text := strings.Join(lines, "\n")
+		limit := rapid.IntRange(-2, 12).Draw(rt, "limit")
+
+		comps := textComponents(text, limit)
+		wantMax := max(0, limit)
+		if len(comps) > wantMax {
+			rt.Fatalf("textComponents len=%d > limit=%d", len(comps), wantMax)
+		}
+		var joined strings.Builder
+		for i, c := range comps {
+			rc := utf8.RuneCountInString(c.Text)
+			if rc == 0 || rc > 2000 || !utf8.ValidString(c.Text) {
+				rt.Fatalf("component %d invalid: runes=%d valid=%v", i, rc, utf8.ValidString(c.Text))
+			}
+			joined.WriteString(c.Text)
+		}
+		// Concatenation of returned components must match the exact prefix of non-empty lines joined without newlines.
+		noNewlines := strings.ReplaceAll(text, "\n", "")
+		if !strings.HasPrefix(noNewlines, joined.String()) {
+			rt.Fatalf("textComponents output is not a prefix of input text")
+		}
+
+		capN := rapid.IntRange(-1, 8).Draw(rt, "capN")
+		orig := append([]wire.Component(nil), comps...)
+		capped := capComponents(comps, capN)
+		if len(capped) > max(0, capN) {
+			rt.Fatalf("capComponents len=%d > capN=%d", len(capped), capN)
+		}
+		// Must not mutate caller's backing slice.
+		for i := range orig {
+			if comps[i].Text != orig[i].Text || comps[i].Type != orig[i].Type {
+				rt.Fatalf("capComponents mutated caller slice at index %d", i)
+			}
+		}
+		if capN > 0 && len(comps) > capN {
+			last := capped[len(capped)-1].Text
+			if !strings.HasSuffix(last, " […]") || utf8.RuneCountInString(last) > 2000 {
+				rt.Fatalf("capComponents truncation marker/bound invalid: runes=%d suffix=%v", utf8.RuneCountInString(last), strings.HasSuffix(last, " […]"))
+			}
+		}
+
+		clipLim := rapid.IntRange(-2, 40).Draw(rt, "clipLim")
+		sample := rapid.String().Draw(rt, "clipText")
+		clipped := clipText(sample, clipLim)
+		if rc := utf8.RuneCountInString(clipped); rc > max(0, clipLim) {
+			rt.Fatalf("clipText(%q, %d) = %q (%d runes) exceeded limit", sample, clipLim, clipped, rc)
+		}
+		if clipLim > 0 && utf8.RuneCountInString(sample) <= clipLim && clipped != sample {
+			rt.Fatalf("clipText modified short string: in=%q out=%q", sample, clipped)
+		}
+	})
 }

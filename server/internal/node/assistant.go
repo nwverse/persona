@@ -217,11 +217,12 @@ type assistantProc struct {
 	// tui: started as interactive Claude Code through `personad assistant-tui` (assistant_tui.go). tuiNote: why it
 	// runs claude -p although interactive was asked for (the bridge fell back, or a recent fallback holds new starts
 	// off); "" when it runs as asked.
-	tui           bool
-	inputJournal  string // where its bridge tracks the owner's messages; "": it tracks none
-	tuiNote       string
-	stderrTail    []string // its last assistantStderrTail stderr lines (watchAssistantStderr)
-	claudeVersion string   // the Claude Code its system/init named (claude_code_version), "" before it
+	tui               bool
+	promptSuggestions bool   // started headless Claude with --prompt-suggestions (native_suggestion.go)
+	inputJournal      string // where its bridge tracks the owner's messages; "": it tracks none
+	tuiNote           string
+	stderrTail        []string // its last assistantStderrTail stderr lines (watchAssistantStderr)
+	claudeVersion     string   // the Claude Code its system/init named (claude_code_version), "" before it
 
 	// declaredWindow: the window the launcher declares (assistantCompaction.declared), 0 for none; replyModel: the
 	// model of the conversation's last reply. compactIdleAt follows the window Claude Code reports for it (followWindow).
@@ -294,6 +295,9 @@ type assistantProc struct {
 	staleLooked time.Time
 	// staleProbing: an asynchronous Codex stale-turn probe is currently in flight (assistant_stale_turn.go).
 	staleProbing bool
+	// lastTurnBackground records whether the current/most recent turn on this process was a background/automated
+	// delivery (supervision, wake, routine, relay) so native prompt suggestions are suppressed for it.
+	lastTurnBackground bool
 }
 
 func (p *assistantProc) write(line []byte) error {
@@ -392,7 +396,7 @@ func (n *Node) assistantSessionRoute(id string, pass *codexListPass) (assistant 
 	}
 	n.mu.Lock()
 	ok := n.processes.Has(id)
-	a := n.panes.Agent(id)
+	a := n.panes.View().Agent(id)
 	knownPath := n.paths[id]
 	n.mu.Unlock()
 	if ok || n.externalStarts.has(id) || n.isRoundFork(id) {
@@ -1500,9 +1504,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if guest != nil || visitor || !hasInput || execution.Public {
 		snapc <- contextAnswer{} // guests, visitors and public mentions get no owner state; empty starts leave it for the first real message
 	} else {
-		go func(id, cwd, query, clientMsgID string) {
-			snapc <- n.assistantContextForCwd(id, cwd, query, clientMsgID)
-		}(id, cwd, text, clientID)
+		go func(turn context.Context, id, cwd, query, clientMsgID string) {
+			snapc <- n.assistantContextForCwd(turn, id, cwd, query, clientMsgID)
+		}(ctx, id, cwd, text, clientID)
 	}
 	if id == "" { // a new app-server conversation: the server picks the thread ID
 		if err := preDeliveryErr(); err != nil {
@@ -2078,7 +2082,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		answer := <-snapc
 		timing.Mark("context_received", true)
 		if n.contextOlder(id, answer) { // an overlapping send went first with a newer read (assistant_context.go)
-			answer = n.assistantContextForCwd(id, cwd, text, clientID)
+			answer = n.assistantContextForCwd(ctx, id, cwd, text, clientID)
 		}
 		live, commit = n.turnContext(id, answer)
 		text, commit = p.supervisionInput(text, ctx.Value(supervisionDeliveryKey{}) == true && recovery == nil, commit)
@@ -2098,7 +2102,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if err := preDeliveryErr(); err != nil {
 			return "", err
 		}
+		n.suggests.DropNative(id)
 		p.mu.Lock()
+		p.lastTurnBackground = ctx.Value(supervisionDeliveryKey{}) == true || nodeassistant.IsBackgroundInputText(text)
 		p.beginTurnLocked(clientID, execution, recovery, fromRecovery)
 		p.printed()
 		p.mu.Unlock()
@@ -2165,6 +2171,10 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	skillOwner, _ := ctx.Value(skillOwnerKey{}).(string)
 	in := assistantInput{text: text, images: images, content: content, supervision: ctx.Value(supervisionDeliveryKey{}) == true, skillOwner: skillOwner, beforeWrite: turnresume.BeforeWriteHook(ctx, n, id), turn: runtimeextras.InputOf(ctx, clientMsgIDFrom(ctx))}
+	n.suggests.DropNative(id)
+	p.mu.Lock()
+	p.lastTurnBackground = in.supervision || nodeassistant.IsBackgroundInputText(text)
+	p.mu.Unlock()
 	in.recoverID = n.tuiOwnerInput(ctx, p, text)
 	in.hubAt, _ = ctx.Value(tuiHubTimeKey{}).(time.Time)
 	startAttemptsAt := time.Now()
@@ -2491,6 +2501,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			ParentToolUseID *string                         `json:"parent_tool_use_id"`
 			IsError         bool                            `json:"is_error"`
 			Result          string                          `json:"result"`
+			Suggestion      string                          `json:"suggestion"` // prompt_suggestion event
 			InterruptAt     string                          `json:"interrupt_at"`
 			Errors          json.RawMessage                 `json:"errors"`
 			LocalCommand    string                          `json:"local_command_source"`
@@ -2561,6 +2572,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 					p.startNotice.Set(n.toolsAtStart(p.id, ev.Tools, !p.guest && !toolsDisabled, mcpcatalog.RequiresSpaceTools(identity.InSpace(p.cwd), p.origin == originInbox, p.guest || p.visitor, p.model.Source.Routine, p.toolSet)))
 				}
 				if resumed {
+					n.suggests.DropNative(p.id)
 					n.ttft.arm(p.id, time.Now(), "")
 					n.notifySessionsSoon()
 				}
@@ -2618,12 +2630,15 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			n.warnTUIInputRecovery(p.id, p)
 		case "command_lifecycle":
 			if ev.State == "started" {
+				n.suggests.DropNative(p.id)
 				n.ttft.arm(p.id, time.Now(), ev.Command)
 				p.turnStarted(ev.Command).Send(n.peer) // the turn the message runs in (assistant_queue.go)
 			}
 			if p.commandLifecycle(ev.Command, ev.State) {
 				n.notifySessionsSoon() // the queue strip shows it, or no longer
 			}
+		case "prompt_suggestion":
+			n.recordClaudePromptSuggestion(p, ev.Suggestion)
 		case "rate_limit_event":
 			// the account's subscription windows after a reply (#12855, usagewindows_claudestream.go)
 			n.claudeStreamUsage(p.launcher, p.model.ConfigDir, line, time.Now())
@@ -2683,6 +2698,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 					n.logf("assistant %s: request attribution %s", p.id[:8], runtimeextras.RequestAttributionFields(p.id, first, p.runnerAdopted.Load(), st.IsMain, st.IsLeader, identity.InSpace(p.cwd), background, p.agent, cmp.Or(p.pidStart, "unknown"), runtimeextras.CacheTotal(u.Input, u.CacheRead, u.CacheCreate), u.CacheRead, u.CacheCreate))
 				}
 				if resumed {
+					n.suggests.DropNative(p.id)
 					n.notifySessionsSoon()
 				}
 				if had {
@@ -2802,6 +2818,9 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			if !recovering {
 				if reportsTurns { // it said which turn runs each message (command_lifecycle): the turn's end too
 					turnEnded.Send(n.peer)
+				}
+				if !reportCompaction && !ev.IsError {
+					n.armClaudePromptSuggestionWait(p)
 				}
 				n.notifySessionsSoon() // not here on the reader: a long build held up the control answers a send waits on
 				go n.checkTurnUsage(p, ev.IsError && promptTooLong(ev.Result))
@@ -3184,6 +3203,12 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		if s.RequestedModel == nil {
 			requestedModel := procModel
 			s.RequestedModel = &requestedModel
+		}
+		if !busy && s.Suggestion == "" && turnError == "" && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) {
+			s.Suggestion = n.suggests.Text(p.id)
+			if s.Suggestion == "" && n.suggests.Pending(p.id) {
+				s.SetNativeSuggestionPending(true)
+			}
 		}
 		out = append(out, s)
 	}

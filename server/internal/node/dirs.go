@@ -8,13 +8,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
-	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func (n *Node) dirs(path string) (*proto.DirList, error) {
-	return filelocal.ListDirs(n.home, path, n.recentDirs())
-}
 
 // dirsByUse is every working directory a session on this node is known to have run in, with when it was last used
 // (its newest transcript, deleted ones included); a running agent's without a transcript yet has the zero time.
@@ -33,7 +28,7 @@ func (n *Node) dirsByUse() map[string]time.Time {
 			last[dir] = at
 		}
 	}
-	for _, a := range n.panes.Agents() {
+	for _, a := range n.panes.View().Agents() {
 		if _, ok := last[a.Cwd]; a.Cwd != "" && !ok {
 			last[a.Cwd] = time.Time{} // running but no transcript yet: listed, oldest
 		}
