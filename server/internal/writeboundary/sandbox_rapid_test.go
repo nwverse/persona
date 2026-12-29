@@ -545,3 +545,141 @@ func TestRapidAgyReadonlySandboxSupportedOverride(t *testing.T) {
 	})
 	rapidRequireBranchHits(t, hits, required)
 }
+
+// TestRapidResolveDarwinMDSLockPath checks the DARWIN_USER_CACHE_DIR -> mds/mds.lock resolver
+// over arbitrary path spellings and filesystem layouts: ancestor symlinks (like /var -> /private/var)
+// and trailing slashes resolve cleanly only when the cache leaf, mds directory, and single-link
+// regular mds.lock file are not symlinks or hardlinks; every unsafe spelling or link is refused.
+func TestRapidResolveDarwinMDSLockPath(t *testing.T) {
+	base := rapidCanonicalTempDir(t)
+	hits := map[string]int{}
+	required := []string{
+		"accept-direct",
+		"accept-ancestor-symlink",
+		"accept-trailing-slash",
+		"reject-empty",
+		"reject-relative",
+		"reject-root",
+		"reject-dot-segment",
+		"reject-dotdot-segment",
+		"reject-control-byte",
+		"reject-invalid-utf8",
+		"reject-missing-cache",
+		"reject-file-cache",
+		"reject-leaf-symlink-cache",
+		"reject-missing-mds",
+		"reject-file-mds",
+		"reject-symlink-mds",
+		"reject-missing-lock",
+		"reject-dir-lock",
+		"reject-symlink-lock",
+		"reject-dangling-lock",
+		"reject-hardlink-lock",
+	}
+	controlBytes := []byte{0x00, 0x09, 0x0a, 0x0d, 0x1b, 0x7f}
+
+	iter := 0
+	rapid.Check(t, func(t *rapid.T) {
+		iter++
+		sub := filepath.Join(base, fmt.Sprintf("mds-%d", iter))
+		folderName := rapidDangerName(t, "fld", iter)
+		cacheLeaf := rapidDangerName(t, "C", iter)
+		realAncestor := filepath.Join(sub, "private-var", folderName)
+		realCache := filepath.Join(realAncestor, cacheLeaf)
+		realMDS := filepath.Join(realCache, "mds")
+		rapidPropMkdir(t, realMDS)
+		realLock := filepath.Join(realMDS, "mds.lock")
+		rapidPropWrite(t, realLock, "lock")
+
+		linkedVar := filepath.Join(sub, "var")
+		rapidPropSymlink(t, filepath.Join(sub, "private-var"), linkedVar)
+		linkedCache := filepath.Join(linkedVar, folderName, cacheLeaf)
+
+		trailing := rapid.Bool().Draw(t, "trailing_slash")
+		suffix := ""
+		if trailing {
+			suffix = string(filepath.Separator)
+			hits["accept-trailing-slash"]++
+		}
+		if got, ok := resolveDarwinMDSLockPath(realCache + suffix); !ok || got != realLock {
+			t.Fatalf("resolveDarwinMDSLockPath(direct %q) = (%q, %v), want (%q, true)", realCache+suffix, got, ok, realLock)
+		}
+		hits["accept-direct"]++
+		if got, ok := resolveDarwinMDSLockPath(linkedCache + suffix); !ok || got != realLock {
+			t.Fatalf("resolveDarwinMDSLockPath(ancestor-link %q) = (%q, %v), want (%q, true)", linkedCache+suffix, got, ok, realLock)
+		}
+		hits["accept-ancestor-symlink"]++
+
+		ws := filepath.Join(sub, "workspace")
+		rapidPropMkdir(t, ws)
+		wsFile := filepath.Join(ws, "secret.txt")
+		rapidPropWrite(t, wsFile, "secret")
+		rapidPropWrite(t, filepath.Join(ws, "mds.lock"), "decoy")
+
+		leafSymCache := filepath.Join(sub, "leaf-sym-cache")
+		rapidPropSymlink(t, realCache, leafSymCache)
+
+		noMDSCache := filepath.Join(sub, "no-mds")
+		rapidPropMkdir(t, noMDSCache)
+
+		fileMDSCache := filepath.Join(sub, "file-mds")
+		rapidPropMkdir(t, fileMDSCache)
+		rapidPropWrite(t, filepath.Join(fileMDSCache, "mds"), "file")
+
+		symMDSCache := filepath.Join(sub, "sym-mds")
+		rapidPropMkdir(t, symMDSCache)
+		rapidPropSymlink(t, ws, filepath.Join(symMDSCache, "mds"))
+
+		missingLockCache := filepath.Join(sub, "missing-lock")
+		rapidPropMkdir(t, filepath.Join(missingLockCache, "mds"))
+
+		dirLockCache := filepath.Join(sub, "dir-lock")
+		rapidPropMkdir(t, filepath.Join(dirLockCache, "mds", "mds.lock"))
+
+		symLockCache := filepath.Join(sub, "sym-lock")
+		rapidPropMkdir(t, filepath.Join(symLockCache, "mds"))
+		rapidPropSymlink(t, wsFile, filepath.Join(symLockCache, "mds", "mds.lock"))
+
+		danglingLockCache := filepath.Join(sub, "dangling-lock")
+		rapidPropMkdir(t, filepath.Join(danglingLockCache, "mds"))
+		rapidPropSymlink(t, filepath.Join(ws, "absent.txt"), filepath.Join(danglingLockCache, "mds", "mds.lock"))
+
+		hardlinkLockCache := filepath.Join(sub, "hardlink-lock")
+		rapidPropMkdir(t, filepath.Join(hardlinkLockCache, "mds"))
+		if err := os.Link(wsFile, filepath.Join(hardlinkLockCache, "mds", "mds.lock")); err != nil {
+			t.Fatalf("hardlink mds.lock: %v", err)
+		}
+
+		ctrl := rapid.SampledFrom(controlBytes).Draw(t, "mds_ctrl")
+		rejected := []struct {
+			kind string
+			dir  string
+		}{
+			{"reject-empty", ""},
+			{"reject-relative", filepath.Join("var", folderName, cacheLeaf)},
+			{"reject-root", "/"},
+			{"reject-dot-segment", realAncestor + "/./" + cacheLeaf},
+			{"reject-dotdot-segment", realCache + "/../" + cacheLeaf},
+			{"reject-control-byte", realCache + string([]byte{ctrl})},
+			{"reject-invalid-utf8", realCache + "\xff"},
+			{"reject-missing-cache", filepath.Join(sub, "missing-cache")},
+			{"reject-file-cache", wsFile},
+			{"reject-leaf-symlink-cache", leafSymCache + suffix},
+			{"reject-missing-mds", noMDSCache},
+			{"reject-file-mds", fileMDSCache},
+			{"reject-symlink-mds", symMDSCache},
+			{"reject-missing-lock", missingLockCache},
+			{"reject-dir-lock", dirLockCache},
+			{"reject-symlink-lock", symLockCache},
+			{"reject-dangling-lock", danglingLockCache},
+			{"reject-hardlink-lock", hardlinkLockCache},
+		}
+		for _, tc := range rejected {
+			hits[tc.kind]++
+			if got, ok := resolveDarwinMDSLockPath(tc.dir); ok || got != "" {
+				t.Fatalf("%s: resolveDarwinMDSLockPath(%q) = (%q, %v), want (\"\", false)", tc.kind, tc.dir, got, ok)
+			}
+		}
+	})
+	rapidRequireBranchHits(t, hits, required)
+}
