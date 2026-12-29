@@ -6770,7 +6770,7 @@
     },
     {
       "name": "phone_inbox_search",
-      "value": "タイトル、差出人、内容を検索"
+      "value": "受信トレイを検索"
     },
     {
       "name": "phone_inbox_waiting_agents",
@@ -9105,6 +9105,10 @@
       "value": "先に Persona のヘルスケアで水分トラッキングを有効にしてください。"
     },
     {
+      "name": "personal_todos_module_off",
+      "value": "このサーバーでは個人の To-Do がオフになっています。"
+    },
+    {
       "name": "xiaoyi_recording_module_off",
       "value": "このhubでは会議の録音がオフです。"
     },
@@ -9274,7 +9278,7 @@
     },
     {
       "name": "composer_queue_arrives_next",
-      "value": "次のメッセージと一緒に届きます"
+      "value": "自動返信せず、次のメッセージに含まれます"
     },
     {
       "name": "starred_messages",
@@ -12474,7 +12478,7 @@
     },
     {
       "name": "browser_qr_scan",
-      "value": "ブラウザのログインコードをスキャン"
+      "value": "Webログインをスキャン"
     },
     {
       "name": "browser_qr_scan_web",
@@ -14637,6 +14641,14 @@
       "value": "再接続してからタスクを開始するか、「{edit}」をタップして別のコンピュータを選んでください。"
     },
     {
+      "name": "perm_launch_failed",
+      "value": "{name}でこのタスクの起動設定を確認できませんでした。"
+    },
+    {
+      "name": "perm_launch_failed_next",
+      "value": "「{edit}」をタップしてコンピューターやモデル、起動設定を見直すか、変更内容をPersonaに伝えてください。"
+    },
+    {
       "name": "perm_target_unresolved",
       "value": "このタスクに必要なコンピュータ、フォルダ、またはアプリを Persona が特定できませんでした。"
     },
@@ -14963,6 +14975,34 @@
     {
       "name": "timeline_scope_web_regular",
       "value": "Web デスクトップ"
+    },
+    {
+      "name": "assistant_offline",
+      "value": "アシスタントがオフラインです。しばらくしてからお試しください。"
+    },
+    {
+      "name": "shell_empty_assistant_hint",
+      "value": "サイドバーから会話を開いて始めてください。"
+    },
+    {
+      "name": "shell_empty_agents_hint",
+      "value": "サイドバーからエージェントセッションまたはプロジェクトを選択してください。"
+    },
+    {
+      "name": "shell_empty_offline_hint",
+      "value": "Hub への再接続を待っています。"
+    },
+    {
+      "name": "chat_wide_width",
+      "value": "ワイド幅"
+    },
+    {
+      "name": "chat_standard_width",
+      "value": "標準幅"
+    },
+    {
+      "name": "mail_detail_unavailable",
+      "value": "メールの詳細を読み込めませんでした。"
     }
   ]
 }

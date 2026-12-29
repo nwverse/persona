@@ -15,18 +15,28 @@ import (
 )
 
 const (
-	StatusNoise      = "noise" // "Folded"
-	ChainReceived    = "received"
-	ChainTriaged     = "triaged"
-	ChainSelfReplied = "self_replied"
-	ChainConcluded   = "concluded"
-	ChainDone        = "done"      // filed (by the user, read elsewhere, the manager): not in the contract's table, drawn generically
-	ViaAssistant     = "assistant" // the manager or its processing conversation
-	LinkSource       = "source"
-	HandlingLooking  = "looking" // the manager is on it ("In progress", "AI is looking")
-	HandlingAgent    = "agent"   // a sub-session it started is working
-	HandlingWaiting  = "waiting" // a confirmed action went out: waiting for the other side
-	HandlingDone     = "done"    // it finished this round (a suggestion out, or a conclusion)
+	StatusNoise       = "noise" // "Folded"
+	ChainReceived     = "received"
+	ChainTriaged      = "triaged"
+	ChainSelfReplied  = "self_replied"
+	ChainConcluded    = "concluded"
+	ChainDone         = "done"          // filed (by the user, read elsewhere, the manager): not in the contract's table, drawn generically
+	ChainAgentStopped = "agent_stopped" // an Agent started for it stopped, with its last words
+	ChainFailed       = "failed"        // a send, a turn or an Agent failed; the chain says how
+	ChainWaiting      = "waiting"       // waits on the other side, until a time to look again
+	ViaUser           = "user"          // the user, in Persona
+	ChainHandling     = "handling"      // a conversation works on it
+	ChainReopened     = "reopened"      // new messages reopened a handled event
+	ChainCheck        = "check"         // it was looked at again when that time came
+	ChainReported     = "reported"      // a step the assistant or an Agent says it took
+	ChainMerged       = "merged"        // rows merged by hand, or split again
+	LinkTodo          = "todo"          // a done entry linked to the to-do or task the row became
+	ViaAssistant      = "assistant"     // the manager or its processing conversation
+	LinkSource        = "source"
+	HandlingLooking   = "looking" // the manager is on it ("In progress", "AI is looking")
+	HandlingAgent     = "agent"   // a sub-session it started is working
+	HandlingWaiting   = "waiting" // a confirmed action went out: waiting for the other side
+	HandlingDone      = "done"    // it finished this round (a suggestion out, or a conclusion)
 	// HandlingOwner is the only manager of phase 1.
 	HandlingOwner = "manager"
 	SuggestReply  = "reply" // one message to send
@@ -93,15 +103,25 @@ func SynthesizedChain(l i18n.Lang, it *InboxItem) []InboxChainEntry {
 	return out
 }
 
-// Entries predating Via can still carry a mail UID or a chat position.
+// ReceivedMail decides whether one received entry is mail. Via is the
+// provenance written when the entry was received. An entry this item itself
+// received follows the item's own medium, so a renamed source keeps the same
+// display; entries merged in from another source keep their original Via, and
+// the surviving item's Mail or Kind must never relabel them. Entries from
+// before Via existed use the source UID link first: a position or URL only
+// identifies another source, and only an entry with no clue falls back to the
+// item's own medium.
 func (it *InboxItem) ReceivedMail(e *InboxChainEntry) bool {
 	if e.Via != "" {
+		if e.Via == it.Source {
+			return it.mailMedium()
+		}
 		return e.Via == "mail"
 	}
 	if l := e.Link; l != nil && l.Type == LinkSource && (l.UID != 0 || l.Position != "" || l.URL != "") {
 		return l.UID != 0
 	}
-	return it.Mail != nil || it.Source == "mail"
+	return it.mailMedium()
 }
 
 // ListedChain is the chain as listed: an item from before chains gets its synthesized entries (loadInbox gives
@@ -264,8 +284,24 @@ type InboxSuggestion struct {
 	ToneCard            proto.ToneCardRef      `json:"tone_card,omitzero"`              // the card its text was written with (#28985); persisted, never listed
 	DraftSeq            int64                  `json:"draft_seq,omitempty"`             // send-fact sequence watermark at draft creation; persisted, never listed
 	DraftSeqKnown       bool                   `json:"draft_seq_known,omitempty"`       // distinguishes captured zero watermark on empty DB from legacy unknown draft; persisted, never listed
+	// Stored only. A pre-change reader uses the publisher fields to identify
+	// explicit publication and to compare uncertain sends across drafts.
+	onDemandExtension, onDemandExtensionName string
 	// InboxSuggestionOffers are the card's buttons (actions, inbox_offers.go, #19151): listed only, written by Listed.
 	assistantwire.InboxSuggestionOffers
+}
+
+// SetDraftAttribution keeps model drafts distinct from explicit extension publications.
+func (g *InboxSuggestion) SetDraftAttribution(publish bool, extID, extName string) {
+	if publish && extID != "" {
+		g.OnDemand = false
+		g.PublishedByExtension, g.PublishedByExtensionName = extID, extName
+		g.onDemandExtension, g.onDemandExtensionName = "", ""
+		return
+	}
+	g.OnDemand = true
+	g.PublishedByExtension, g.PublishedByExtensionName = "", ""
+	g.onDemandExtension, g.onDemandExtensionName = extID, extName
 }
 
 func (it *InboxItem) CurrentHandoffs() []assistantwire.InboxHandoff {

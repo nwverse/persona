@@ -67,6 +67,17 @@ type AfterHistorySyncFunc func(ctx context.Context, st PageStore, machine string
 // Option configures a Component at construction.
 type Option func(*Component)
 
+// WithReconnectGrace identifies machines shown from a retained snapshot while their node reconnects.
+func WithReconnectGrace(f func(string) bool) Option {
+	return func(c *Component) { c.reconnectGrace = f }
+}
+
+// WithConnected tells the machines whose node is connected to this process now, past any reconnect grace, so a read of
+// one of them does not ask the hub whether it is offline. A machine it does not vouch for is still looked up there.
+func WithConnected(f func(machine string) bool) Option {
+	return func(c *Component) { c.connected = f }
+}
+
 // WithPendingInteractions supplies the live fleet interactions used to keep active approval/decision/plan rounds
 // visible during background folding.
 func WithPendingInteractions(f PendingInteractionsFunc) Option {
@@ -87,6 +98,8 @@ func WithAfterHistorySync(f AfterHistorySyncFunc) Option {
 // Component is durable conversation history, with its book: what changed, what was read, the probes, the retries and
 // the stores in flight; and the manager's origin book as Booked reads it.
 type Component struct {
+	reconnectGrace      func(string) bool
+	connected           func(string) bool
 	host                Host
 	history             conversationHistoryBook
 	booked              conversationhistory.Book[struct{}]

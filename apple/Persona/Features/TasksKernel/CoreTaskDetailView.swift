@@ -60,15 +60,9 @@ struct CoreTaskDetailView: View {
         let titleText = detailState.value?.task.summary.title.rawValue ?? String(localized: "Task [Tasks Kernel]")
         content
             .themedGroupedPage()
-            .safeAreaPadding(.top, inSplitDetail ? Theme.Size.tapTarget + Theme.Space.s : 0)
-            .overlay(alignment: .top) {
-                if inSplitDetail {
-                    DuoSplitFloatingActions(surfaceColor: Theme.groupedPage) {
-                        splitDetailHeaderActions
-                    }
-                }
+            .duoSplitDetailChrome(active: inSplitDetail, title: titleText, surfaceColor: Theme.groupedPage) {
+                splitDetailHeaderActions
             }
-            .duoDetailTitle(titleText, suppressed: inSplitDetail)
             .toolbar {
                 if !inSplitDetail {
                     toolbarContent
@@ -170,7 +164,9 @@ struct CoreTaskDetailView: View {
             } else {
                 if layout.shows(.quiet, native: .more) { quietGlassButton(detail) }
                 if layout.shows(.delete, native: .more) { deleteGlassButton }
-                detailActionsMenu(detail, glass: true)
+                if hasVisibleDetailActions(detail) {
+                    detailActionsMenu(detail, glass: true)
+                }
             }
         }
     }
@@ -199,44 +195,52 @@ struct CoreTaskDetailView: View {
 
     private func detailActionsMenu(_ detail: CoreTaskDetail, glass: Bool = false) -> some View {
         Menu {
-            Button {
-                Task { await beginEdit(detail) }
-            } label: {
-                Label(String(localized: "Edit [Tasks Kernel]"), systemImage: Theme.Icon.edit)
+            if layout.isVisible(.edit) {
+                Button {
+                    Task { await beginEdit(detail) }
+                } label: {
+                    Label(String(localized: "Edit [Tasks Kernel]"), systemImage: Theme.Icon.edit)
+                }
+                .accessibilityIdentifier("tasksKernel.core.detail.menu.edit")
             }
-            .accessibilityIdentifier("tasksKernel.core.detail.menu.edit")
 
             if horizontalSizeClass == .regular {
-                Button {
-                    renameDraft = detail.task.summary.title.rawValue
-                    renamingTitle = true
-                } label: {
-                    Label(String(localized: "Rename Title…"), systemImage: Theme.Icon.compose)
+                if layout.isVisible(.rename) {
+                    Button {
+                        renameDraft = detail.task.summary.title.rawValue
+                        renamingTitle = true
+                    } label: {
+                        Label(String(localized: "Rename Title…"), systemImage: Theme.Icon.compose)
+                    }
+                    .accessibilityIdentifier("tasksKernel.core.detail.menu.rename")
                 }
-                .accessibilityIdentifier("tasksKernel.core.detail.menu.rename")
 
-                Button {
-                    showLinkAgent = true
-                } label: {
-                    Label(String(localized: "Link Existing Agent…"), systemImage: Theme.Icon.link)
+                if layout.isVisible(.linkAgent) {
+                    Button {
+                        showLinkAgent = true
+                    } label: {
+                        Label(String(localized: "Link Existing Agent…"), systemImage: Theme.Icon.link)
+                    }
+                    .accessibilityIdentifier("tasksKernel.core.detail.menu.linkAgent")
                 }
-                .accessibilityIdentifier("tasksKernel.core.detail.menu.linkAgent")
             }
 
             let isSeen = detail.task.seenAt != nil
-            Button {
-                Task { await toggleSeen(!isSeen) }
-            } label: {
-                Label(
-                    isSeen
-                        ? String(localized: "Mark Unseen [Tasks Kernel]")
-                        : String(localized: "Mark Seen [Tasks Kernel]"),
-                    systemImage: Theme.Icon.seen
-                )
+            if layout.isVisible(.markSeen) {
+                Button {
+                    Task { await toggleSeen(!isSeen) }
+                } label: {
+                    Label(
+                        isSeen
+                            ? String(localized: "Mark Unseen [Tasks Kernel]")
+                            : String(localized: "Mark Seen [Tasks Kernel]"),
+                        systemImage: Theme.Icon.seen
+                    )
+                }
+                .accessibilityIdentifier("tasksKernel.core.detail.menu.seen")
             }
-            .accessibilityIdentifier("tasksKernel.core.detail.menu.seen")
 
-            if !TasksKernelFormat.isTerminal(detail.task.summary.phase) {
+            if !TasksKernelFormat.isTerminal(detail.task.summary.phase), layout.isVisible(.addGate) {
                 Button {
                     showAddBlocker = true
                 } label: {
@@ -266,6 +270,21 @@ struct CoreTaskDetailView: View {
         .accessibilityIdentifier("tasksKernel.core.detail.menu")
     }
 
+    /// Whether the detail menu has any item left after host conditions and placement are applied,
+    /// so hiding every entry never leaves an empty menu (settings still restores each choice).
+    private func hasVisibleDetailActions(_ detail: CoreTaskDetail) -> Bool {
+        let regular = horizontalSizeClass == .regular
+        if layout.isVisible(.edit) { return true }
+        if regular, layout.isVisible(.rename) { return true }
+        if regular, layout.isVisible(.linkAgent) { return true }
+        if layout.isVisible(.markSeen) { return true }
+        if !TasksKernelFormat.isTerminal(detail.task.summary.phase), layout.isVisible(.addGate) { return true }
+        if layout.shows(.quiet, at: .more, native: .more) { return true }
+        if layout.choice(.handoff) == .more, offersHandOff(detail) { return true }
+        if layout.shows(.delete, at: .more, native: .more) { return true }
+        return false
+    }
+
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         if canWrite, let detail = detailState.value {
@@ -278,7 +297,7 @@ struct CoreTaskDetailView: View {
             ToolbarItem(placement: .primaryAction) {
                 if preparingEdit || session.coreWriteBusy {
                     RowProgress()
-                } else {
+                } else if hasVisibleDetailActions(detail) {
                     detailActionsMenu(detail)
                 }
             }
@@ -770,26 +789,34 @@ struct CoreTaskDetailView: View {
             HStack(spacing: Theme.Space.s) {
                 if handOff { handOffButton }
                 toggleDoneButton(detail, isDone: isDone, prominent: completeProminent)
-                editButton(detail)
+                editQuickAction(detail)
             }
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 if handOff { handOffButton }
                 HStack(spacing: Theme.Space.s) {
                     toggleDoneButton(detail, isDone: isDone, prominent: completeProminent)
-                    editButton(detail)
+                    editQuickAction(detail)
                 }
             }
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 if handOff { handOffButton }
                 toggleDoneButton(detail, isDone: isDone, prominent: completeProminent)
-                editButton(detail)
+                editQuickAction(detail)
             }
         }
         .padding(.top, Theme.Space.xs)
     }
 
+    @ViewBuilder
+    private func editQuickAction(_ detail: CoreTaskDetail) -> some View {
+        if layout.isVisible(.edit) {
+            editButton(detail)
+        }
+    }
+
     /// A quick action's label: the icon beside its title, as the hand-over sheet's button draws it. In this list a
     /// `Label`'s icon took the tint, invisible on the filled button.
+
     private func actionLabel(_ title: String, icon: String) -> some View {
         HStack(spacing: Theme.Space.xs) {
             ThemedIcon(icon).accessibilityHidden(true)

@@ -125,7 +125,7 @@ func TestTemplateModeOfExistingData(t *testing.T) {
 			// Accepting the whole recommendation took it to be hidden, unlike what Web released.
 			closeEntry := w.UIPlacementTarget{Scope: "global", RegionID: "core/conversation.header-overflow", ID: "core/conversation.close"}
 			state := f.get(webView)
-			f.patch(state, adoptLeaves(state, closeEntry, w.UIPlacementLeafBinding))
+			f.patch(state, adoptLeaves(state, closeEntry, w.UIPlacementLeafBinding, w.UIPlacementLeafVisibility))
 		}, w.UIPlacementTemplateCustom, true},
 		{"one changed control", func(f *templateFixture) {
 			state := f.get(webView)
@@ -253,8 +253,8 @@ func TestWritingTheShownValueKeepsTheTemplate(t *testing.T) {
 	state := f.switchTo(w.UIPlacementTemplateCompact)
 	same := setVisibility("web:regular", "core/navigation.sidebar-header", "core/navigation.open-split", hidden)
 	receipt := f.patch(state, same)
-	if receipt.ProtectedUndo != nil {
-		t.Fatal("a write that changed nothing offers an undo")
+	if receipt.ProtectedUndo != nil || f.read().WebTemplate.HasPreviousCustom {
+		t.Fatal("a write that changed nothing offered undo or recovery")
 	}
 	if state = f.read(); state.WebTemplate.Mode != w.UIPlacementTemplateCompact || !state.WebTemplate.HasCustom {
 		t.Fatalf("after writing the shown value: %+v", *state.WebTemplate)
@@ -567,8 +567,8 @@ func TestPlansOnATemplate(t *testing.T) {
 	image := f.raw()
 	apply(plan(), web...)
 	state = f.read()
-	if state.WebTemplate.Mode != w.UIPlacementTemplateCustom {
-		t.Fatalf("mode after applying Web items = %s", state.WebTemplate.Mode)
+	if state.WebTemplate.Mode != w.UIPlacementTemplateCustom || !state.WebTemplate.HasPreviousCustom {
+		t.Fatalf("after applying Web items = %+v", state.WebTemplate)
 	}
 	f.patch(state, w.UIPlacementOp{Op: w.UIPlacementOpUndoGroupedAdoption, Revision: state.Layout.Revision})
 	got, want := withoutRevision(t, f.raw()), withoutRevision(t, image)

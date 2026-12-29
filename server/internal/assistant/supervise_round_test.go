@@ -12,6 +12,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/task/background"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -55,10 +57,7 @@ func roundAnswers(f *fakeHub, answer map[string]any) {
 
 // outgrownOf is why background supervisor id is to be replaced ("" when it is not).
 func outgrownOf(s *Service, id string) string {
-	r := &s.background.rounds
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.outgrown[id]
+	return s.background.Outgrown(id)
 }
 
 // By default each supervision message to the background supervisor is a round: rendered Fresh (the header, the
@@ -193,7 +192,7 @@ func TestBackgroundSwitchFlippedWithAQueuedWake(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisorKeepsContext = &on })
 	s.drainRelays("server", listRound(f, bg, proto.StatusIdle, false))
 	waitFor(t, "the first message", func() bool { return len(assistantSendsTo(f, bg)) == 1 })
-	waitFor(t, "its relay to finish (#28031)", func() bool { s.relays.mu.Lock(); defer s.relays.mu.Unlock(); return !s.relays.draining[bg] })
+	waitFor(t, "its relay to finish (#28031)", func() bool { s.relays.mu.Lock(); defer s.relays.mu.Unlock(); return !s.relays.sending.Sending(bg) })
 	if a := assistantSendsTo(f, bg)[0]; a[superviseRoundParam] != nil || !prompts.IsSuperviseRound(a["text"].(string)) {
 		t.Fatalf("rendered as a round, switched on: %v", a[superviseRoundParam])
 	}
@@ -203,7 +202,7 @@ func TestBackgroundSwitchFlippedWithAQueuedWake(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisorKeepsContext = &off })
 	s.drainRelays("server", listRound(f, bg, proto.StatusIdle, false))
 	waitFor(t, "the second message", func() bool { return len(assistantSendsTo(f, bg)) == 2 })
-	waitFor(t, "its relay to finish (#28031)", func() bool { s.relays.mu.Lock(); defer s.relays.mu.Unlock(); return !s.relays.draining[bg] })
+	waitFor(t, "its relay to finish (#28031)", func() bool { s.relays.mu.Lock(); defer s.relays.mu.Unlock(); return !s.relays.sending.Sending(bg) })
 	if a := assistantSendsTo(f, bg)[1]; a[superviseRoundParam] != nil || prompts.IsSuperviseRound(a["text"].(string)) {
 		t.Fatalf("rendered whole, switched off: %v", a[superviseRoundParam])
 	}
@@ -340,17 +339,17 @@ func TestBackgroundWithoutAnchorMovesLegacyWorkToMain(t *testing.T) {
 	}
 }
 
-// A transcript over backgroundTranscriptLimit moves legacy work to main at the next idle digest; one at the limit does
+// A transcript over background.TranscriptLimit moves legacy work to main at the next idle digest; one at the limit does
 // not, and background_supervisor_keeps_context keeps the existing long conversation instead.
 func TestBackgroundOversizedTranscriptMovesLegacyWorkToMain(t *testing.T) {
 	s, f, todo, _ := newRoundService(t)
 	ctx := context.Background()
 	bg := withBackgroundBG1(t, s, f)
-	s.superviseRoundAnswered(bg, superviseRoundReply{Context: "fresh", TranscriptBytes: backgroundTranscriptLimit})
+	s.superviseRoundAnswered(bg, superviseRoundReply{Context: "fresh", TranscriptBytes: background.TranscriptLimit})
 	if why := outgrownOf(s, bg); why != "" {
 		t.Fatalf("at the limit: %q", why)
 	}
-	roundAnswers(f, map[string]any{"context": "fresh", "transcript_bytes": backgroundTranscriptLimit + 1})
+	roundAnswers(f, map[string]any{"context": "fresh", "transcript_bytes": background.TranscriptLimit + 1})
 	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "k1", Minutes: 50})
 	waitFor(t, "the answer noted", func() bool { return outgrownOf(s, bg) == "oversized" })
 
@@ -470,7 +469,7 @@ func TestBackgroundKeepsContextSetting(t *testing.T) {
 		if out, _ := tool(`{"action":"set","key":"` + key + `","value":true}`); !strings.HasPrefix(out, key+" is true") || get() != "true" {
 			t.Fatalf("approved: %s", out)
 		}
-		if got := settingTitles[key]; got != "title_background_supervisor_keeps_context" {
+		if got := settings.CardTitleKey(key); got != "title_background_supervisor_keeps_context" {
 			t.Fatalf("its title key: %q", got)
 		}
 	})
@@ -505,7 +504,7 @@ func TestBackgroundOutgrownKeepsExistingModelPick(t *testing.T) {
 	if err := s.models().SetModelPick(ctx, bg, &pick); err != nil {
 		t.Fatal(err)
 	}
-	roundAnswers(f, map[string]any{"context": "fresh", "transcript_bytes": backgroundTranscriptLimit + 1})
+	roundAnswers(f, map[string]any{"context": "fresh", "transcript_bytes": background.TranscriptLimit + 1})
 	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "k1", Minutes: 50})
 	waitFor(t, "the answer noted", func() bool { return outgrownOf(s, bg) == "oversized" })
 	listRound(f, bg, proto.StatusIdle, false)

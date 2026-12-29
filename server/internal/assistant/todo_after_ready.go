@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/delivered"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/prvalidation"
 	"github.com/nwverse/persona/server/internal/assistant/task/afterwake"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
@@ -91,17 +92,18 @@ func (s *Service) todoDeliveryPRs(ctx context.Context, t Todo) ([]string, error)
 	if err != nil {
 		return nil, err
 	}
-	return deliveryPRURLsExcept(t, bound, excluded), nil
+	links, _, _ := repository.LinkedDeliveryRefs(bound, normalizePRKey)
+	return deliveryPRURLs(t, links, excluded, s.settings(ctx).PRValidation), nil
 }
 
 func deliveryPRURLsExcept(t Todo, bound []repository.TaskRepository, excluded map[string]bool) []string {
 	links, _, _ := repository.LinkedDeliveryRefs(bound, normalizePRKey)
-	return deliveryPRURLs(t, links, excluded)
+	return deliveryPRURLs(t, links, excluded, prvalidation.Settings{})
 }
 
-func deliveryPRURLs(t Todo, links []repository.TaskLink, excluded map[string]bool) []string {
+func deliveryPRURLs(t Todo, links []repository.TaskLink, excluded map[string]bool, prVal prvalidation.Settings) []string {
 	return taskapp.DeliveryPRs(links, append([]string{t.PRURL}, t.PRs...), excluded, normalizePRKey, func(url string) bool {
-		return ciPRURL.MatchString(url) || repository.OtherReviewLink(url) || taskapp.PRKey(url) != ""
+		return ciPRURL.MatchString(url) || repository.OtherReviewLink(url) || taskapp.PRKey(url) != "" || prVal.MatchesPRURL(url)
 	})
 }
 
@@ -671,7 +673,7 @@ func (s *Service) todoReadySignal(ctx context.Context, candidate Todo) (supervis
 	}
 	// The sweep takes a snapshot before reading the plans and prerequisites. A workspace waiter can
 	// finish its automatic dispatch in the meantime. Its cleared queue is no longer a request to start it.
-	if s.isWorkspaceDispatching(candidate.ID) {
+	if s.tasks.workspaces.Dispatching(candidate.ID) {
 		return superviseSignal{}, false, nil
 	}
 	current, ok := s.todoNow(candidate.ID)

@@ -41,6 +41,10 @@ class NativeColors {
   readonly reference: ResourceColor = $r('app.color.persona_reference');
   readonly activity: ResourceColor = $r('app.color.persona_activity');
   readonly secondary: ResourceColor = $r('app.color.persona_secondary');
+  /** Explicit dark-aware secondary ink for SymbolGlyph, which can retain a stale Light resource tint across runtime Dark switches on HarmonyOS 7. */
+  secondarySymbol(dark: boolean): ResourceColor {
+    return dark ? '#ACACB3' : '#62636C';
+  }
   readonly tertiary: ResourceColor = $r('app.color.project_card_tertiary');
   readonly tertiaryFill: ResourceColor = $r('app.color.machine_session_avatar_fill');
   @Trace action: ResourceColor = $r('sys.color.comp_background_emphasize');
@@ -209,6 +213,8 @@ class NativeColors {
   readonly beautifulCapsuleSpecular: ResourceColor = $r('app.color.persona_beautiful_capsule_specular');
   readonly skeletonBase: ResourceColor = $r('app.color.persona_skeleton_base');
   readonly skeletonShimmer: ResourceColor = $r('app.color.persona_skeleton_shimmer');
+  readonly tabBarBadge: ResourceColor = $r('app.color.persona_tab_bar_badge');
+  readonly tabBarBadgeInk: ResourceColor = $r('app.color.persona_tab_bar_badge_ink');
   // v3.5 Borderless Seamless Flat + 90/8/2 semantic color palette for UI v14 & HTML cards.
   readonly v35Page: ResourceColor = $r('app.color.persona_v35_page');
   readonly v35Card: ResourceColor = $r('app.color.persona_v35_card');

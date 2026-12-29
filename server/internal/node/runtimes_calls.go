@@ -15,16 +15,20 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/telemetry"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // claimMethods are the calls that ask the connected runtimes about a session nobody claimed yet: what the apps do
@@ -468,28 +472,25 @@ func (n *Node) runtimeSessionLocallyHeld(id string) bool {
 // conversation without cross-pane alias suppression, so twin terminal panes running one conversation still veto
 // confirmed_missing.
 func (n *Node) agyHasRawPaneAttribution(conversation string) bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for _, a := range n.agents {
+	v := n.panes.View()
+	for _, a := range v.Agents() {
 		if a.PaneID == "" {
 			continue
 		}
-		if n.agyHerdrReportedLocked(a) == conversation || n.agyHookReportedLocked(a.PaneID) == conversation {
+		if v.AgyReported(panebind.PaneRow(a)).Names(conversation) {
 			return true
 		}
-		if b := n.agyBound[a.PaneID]; b.verified && b.conversation == conversation && !n.agyIsClearedLocked(a.PaneID, conversation) {
+		if b := v.AgyBound(a.PaneID); b.Verified() && b.Conversation() == conversation && !v.AgyCleared(a.PaneID, conversation) {
 			return true
 		}
 	}
-	for _, agents := range n.hostAgents {
-		for _, a := range agents {
-			if a.PaneID != "" && n.agyHerdrReportedLocked(a) == conversation {
-				return true
-			}
+	for a := range v.HostAgents() {
+		if a.PaneID != "" && v.AgyReported(panebind.PaneRow(a)).Herdr() == conversation {
+			return true
 		}
 	}
-	for pane, rep := range n.agyReports {
-		if n.agyHookReportedLocked(pane) == conversation && time.Since(rep.at) <= agyReportGrace {
+	for pane, rep := range v.AgyReports() {
+		if v.AgyReported(panes.NewAgyRow(pane, "")).Hook() == conversation && time.Since(rep.At()) <= panes.AgyReportGrace {
 			return true
 		}
 	}
@@ -531,11 +532,8 @@ func (n *Node) runtimeAway(ctx context.Context, label string) error {
 	return runtimeextras.Away(i18n.From(ctx), label, coming)
 }
 
-// errRuntimeUnsupported: a session.* call the session's runtime has nothing for (no terminal, no TUI modes, a cap it
-// did not declare). Like a terminal host lacking a capability (host.ErrUnsupported), the text starts with
-// "unsupported": the hub reads that prefix (a terminal stream it cannot open falls back to reading the screen).
 func errRuntimeUnsupported(label, what string) error {
-	return &rpc.Error{Message: fmt.Sprintf("unsupported: %s 的会话不支持%s", label, what), Code: "unsupported"}
+	return runtimeextras.ErrRuntimeUnsupported(label, what)
 }
 func runtimeModesUnsupported(ctx context.Context) error {
 	return refusal(proto.CodeModesUnsupported, i18n.T(i18n.From(ctx), "rpc-errors.session_modes_unavailable"), map[string]any{"delivered": "none", "reason": "session_modes_unavailable"})
@@ -573,10 +571,8 @@ func (n *Node) readonlyCallGate(ctx context.Context, h *runtimeConn, id string, 
 		state, _ = n.state.get(id)
 	}
 	if enforce {
-		if err = n.verifyRuntimeEnforcedReadonlyCall(h, roIDs, state, expectGen, expectCapGen); err != nil {
-			return roIDs, enforce, state, err
-		}
-		if runtimeextras.ModeWriteBlocked(mode, modesCall) {
+		err = n.verifyRuntimeEnforcedReadonlyCall(h, roIDs, state, expectGen, expectCapGen)
+		if err == nil && mode != "" && !modelpool.ReadonlyModeAllowed(mode, h.enforcedReadonlyMode(state.Launcher), modesCall) {
 			err = runtimeModesUnsupported(ctx)
 		}
 	} else if modesCall && runtimeextras.DirectModesReadonlyPrecheckBlocked(n.usesGuestModesPolicy(h, id), boundDispatch, mode) {
@@ -597,8 +593,8 @@ type runtimeCallParams struct {
 	IdleRetire        bool                      `json:"idle_retire"`
 	ExpectedRev       *int64                    `json:"expected_rev"`
 	ExpectedUpdatedAt string                    `json:"expected_updated_at"`
-	InteractionID     string                    `json:"interaction_id"`
-	InteractionIDs    []string                  `json:"interaction_ids"`
+	InteractionID     wireids.InteractionID     `json:"interaction_id"`
+	InteractionIDs    []wireids.InteractionID   `json:"interaction_ids"`
 	Interactive       bool                      `json:"interactive"`
 	SessionID         string                    `json:"session_id"`
 	StopBackground    bool                      `json:"stop_background"`
@@ -803,6 +799,11 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		_, err := call("session.unwatch", map[string]any{"session_id": p.SessionID})
 		return okResult(err), err, true
 	case "session.send", proto.MethodSessionSendUnseen:
+		var opts sendOpts
+		_ = json.Unmarshal(params, &opts)
+		var timing telemetry.NodeSendTiming
+		ctx, timing = runtimeextras.BeginNodeSend(ctx, n.logf, opts.ClientMsgID, "runtime")
+		defer func() { timing.End(err) }()
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return nil, err, true
 		}
@@ -832,8 +833,6 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			return res, err, true
 		}
 		orch := p.Orchestrator.Normalized()
-		var opts sendOpts
-		_ = json.Unmarshal(params, &opts)
 		var retry *echoRecord
 		var previous *sessionexec.Receipt
 		if method == proto.MethodSessionSendUnseen {
@@ -901,11 +900,14 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 						return err
 					}
 				}
-				rowPerm, savedMode := "", ""
-				if !enforceRO && p.PermissionMode == "" && h.agent() == agyAgent && !n.runtimeAssistant(p.SessionID) {
+				rowPerm, savedMode, enforcedMode := "", "", ""
+				if enforceRO {
+					enforcedMode = h.enforcedReadonlyMode(roState.Launcher)
+				} else if p.PermissionMode == "" && h.agent() == agyAgent && !n.runtimeAssistant(p.SessionID) {
 					rowPerm, savedMode = n.runtimePermissionMode(h, p.SessionID), n.agyRuntimeMode(p.SessionID)
 				}
-				input, err := runtimeextras.RuntimeSendBase(p.Text, p.Model, p.PermissionMode, p.Images, opts.ClientMsgID, syntheticSegment, h.agent() == agyAgent, caps.Model, enforceRO, n.runtimeAssistant(p.SessionID), rowPerm, savedMode, func() error { return runtimeModesUnsupported(ctx) })
+				wireText := n.attachOriginalImageNotes(p.Text, p.Images)
+				input, err := runtimeextras.RuntimeSendBase(wireText, p.Model, p.PermissionMode, p.Images, opts.ClientMsgID, syntheticSegment, h.agent() == agyAgent, caps.Model, enforcedMode, n.runtimeAssistant(p.SessionID), rowPerm, savedMode, func() error { return runtimeModesUnsupported(ctx) })
 				if err != nil {
 					return err
 				}
@@ -922,9 +924,6 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				}
 				if err := n.applyAgySession(runtimeextras.WithAgyMigrateAuthMode(ctx, params), h, p.SessionID, launcher, &input, enforceRO, !n.runtimeAssistant(p.SessionID)); err != nil {
 					return err
-				}
-				if enforceRO && h.agent() != agyAgent {
-					input.EnforceReadonly = true
 				}
 				if h.agent() == cursorAgent && n.state != nil {
 					row, hasRow := h.row(p.SessionID)
@@ -981,9 +980,12 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				sentAt := time.Now()
 				n.ttft.armOwned(scopeKey, h.serial, expectGen, sentAt, "")
 				finishAgy := n.runtimes.agyWorkBegin(h, method, p.SessionID)
-				err = reach(runtimeSendCallTimeout(h), func(ctx context.Context) (err error) {
-					said, err = h.sender().Send(ctx, agentexec.SessionBinding(p.SessionID), input)
-					return err
+				err = reach(runtimeSendCallTimeout(h), func(ctx context.Context) error {
+					return telemetry.NodeSendOf(ctx).Runtime(func() (map[string]float64, error) {
+						var serr error
+						said, serr = h.sender().Send(ctx, agentexec.SessionBinding(p.SessionID), input)
+						return said.Timing, serr
+					})
 				})
 				if sendPendingGuest != nil {
 					n.runtimes.releaseGuestStartRecForCall(sendPendingGuest, err == nil && said.Queued(), err)
@@ -1044,6 +1046,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			res, err := n.handOver(ctx, h, p.SessionID, params)
 			return res, err, true
 		}
+		timing.Handed(err)
 		runtimeextras.QueuedAnswer(n.peer, p.SessionID, runtimeextras.InputNamed(opts.ClientMsgID, opts.OnceID), said.Queued(), err) // autonomy/taint
 		if err == nil && compactGeneration != "" && !said.Queued() {
 			return map[string]any{"ok": true, "compacted": true}, nil, true
@@ -1059,9 +1062,13 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		allowIdleRetire := ctx.Value(runtimeRetireCloseKey{}) != nil
 		closeSource, closeReason := runtimeextras.CloseCancelMeta(p.Force, p.IdleRetire, allowIdleRetire, p.Source, p.Reason)
 		n.logf("runtime %s session.close (session=%s, source=%s, reason=%s)", h.id(), p.SessionID, closeSource, closeReason)
-		closeParams := runtimeextras.RuntimeCloseParams(p.SessionID, p.Force, p.IdleRetire, allowIdleRetire, p.ExpectedRev, p.ExpectedUpdatedAt, p.InteractionID, p.InteractionIDs, closeSource, closeReason)
+		closeReq := agentexec.CloseRequest{Force: p.Force, Idle: p.IdleRetire && allowIdleRetire, ExpectedRev: p.ExpectedRev, ExpectedUpdatedAt: p.ExpectedUpdatedAt, InteractionID: p.InteractionID, InteractionIDs: p.InteractionIDs, Source: closeSource, Reason: closeReason}
 		finishAgy := n.runtimes.agyWorkBegin(h, method, p.SessionID)
-		closeOut, err := call("session.close", closeParams)
+		var closeAnswer agentexec.CloseAnswer
+		err = reach(runtimeCallTimeout, func(ctx context.Context) error {
+			closeAnswer, err = h.closer().Close(ctx, agentexec.SessionBinding(p.SessionID), closeReq)
+			return err
+		})
 		finishAgy(err, true)
 		if err == nil {
 			if !n.runtimes.markClosedAtGen(h, p.SessionID, expectGen, true) {
@@ -1076,10 +1083,10 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				gp.releaseSession(p.SessionID)
 			}
 			if ctx.Value(runtimeRetireCloseKey{}) == nil {
-				_ = n.runtimeStopCause(ctx, h, p.SessionID, proto.StopUser, false)
+				_, _ = n.runtimeStopCause(ctx, h, p.SessionID, proto.StopUser, false)
 			}
 			n.publishSessionsSoon()
-			if tok := runtimeextras.RetirementTokenFromClose(closeOut); tok != "" {
+			if tok := closeAnswer.RetirementToken; tok != "" {
 				return map[string]any{"ok": true, "retirement_token": tok}, nil, true
 			}
 		}
@@ -1278,6 +1285,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if gateErr != nil {
 			return nil, gateErr, true
 		}
+		enforcedMode := h.enforcedReadonlyMode(st.Launcher)
 		out, err := call("session.modes", modeParams)
 		if useGuestPolicy && err != nil {
 			n.abortUnattestedGuest(ctx, h, pendingGuest, "")
@@ -1311,16 +1319,14 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			}
 		}
 		if err == nil && !useGuestPolicy {
-			refuseRO, clearRO := runtimeextras.DirectModesReadonlyReplyAction(enforceRO, n.isReadonlyProtected(h, p.SessionID), p.PermissionMode, resMode)
+			refuseRO, clearRO := runtimeextras.DirectModesReadonlyReplyAction(enforceRO, n.isReadonlyProtected(h, p.SessionID), p.PermissionMode, resMode, enforcedMode)
 			if clearRO {
 				h.clearPendingPlanMode(p.SessionID)
 				n.setRuntimeModeAck(p.SessionID, h, "")
+				effectiveMode = ""
 			}
 			if refuseRO {
 				return nil, runtimeModesUnsupported(ctx), true
-			}
-			if clearRO {
-				effectiveMode = ""
 			}
 		}
 		if err == nil && (h.agent() == agyAgent || h.agent() == cursorAgent) && p.PermissionMode != "" {
@@ -1342,13 +1348,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if err == nil && h.agent() == cursorAgent && (p.Model != "" || p.Effort != "") && n.state != nil {
 			effModel, effEffort := strings.TrimSpace(resModel), strings.TrimSpace(resEffort)
 			if effModel != "" || effEffort != "" {
-				n.state.update(p.SessionID, func(st *sessionState) bool {
-					nextModel, nextEffort, changed := runtimeextras.CursorModelEffortPatch(st.Model, st.ModelEffort, effModel, effEffort)
-					if changed {
-						st.Model, st.ModelEffort = nextModel, nextEffort
-					}
-					return changed
-				})
+				n.state.recordCursorModelEffort(p.SessionID, effModel, effEffort)
 			}
 		}
 		if err != nil {
@@ -1522,11 +1522,9 @@ func isRPCError(err error) bool               { return runtimeextras.IsRPCError(
 func unexpectedRuntimeSendErr(err error) bool { return runtimeextras.UnexpectedRuntimeSendErr(err) }
 
 func (n *Node) logRuntimeSendErr(h *runtimeConn, method, sessionID string, err error) {
-	if h == nil || !unexpectedRuntimeSendErr(err) {
-		return
+	if h != nil {
+		runtimeextras.LogRuntimeSendErr(n.logf, h.id(), method, sessionID, err, redactSecrets)
 	}
-	msg := textfmt.Clip(textfmt.OneLine(redactSecrets(err.Error())), 400)
-	n.logf("runtime %s %s failed (session=%s): %s", h.id(), method, sessionID, msg)
 }
 
 type runtimeItemsFlightKey struct {

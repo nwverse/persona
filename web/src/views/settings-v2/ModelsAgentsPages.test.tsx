@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // Settings v2 polished ModelsPageV2 & AgentsPage (Refs #23508):
-// - ModelsPageV2: sub-view switching, purpose/translation/agent jumps, consolidated Context Compaction card
+// - ModelsPageV2: sub-view switching, purpose/translation/agent jumps (context compaction lives solely in Automation)
 // - AgentsPage: frequency-ordered consolidated cards (without duplicate Repositories), single tabbed CLI Engines
 //   card (preserving #settings-* deep links without duplicate "Machines" TOC entries), 1:1 right-rail TOC.
 import { act, Suspense, useState } from "react";
@@ -26,10 +26,12 @@ vi.hoisted(() => {
 });
 
 import { initI18n } from "../../i18n";
+import { setToken } from "../../lib/api";
 import { clearExecutionCatalogCache } from "../../lib/execution";
 import { loadPages } from "../../lib/lazy-page";
 import { writeSettingsFocusMode } from "../../lib/settings/focus-mode";
 import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
+import { resetCompactionDraftsForTest } from "../../lib/settings/compaction-drafts";
 import { getState, reset } from "../../lib/store";
 import { resetWorkspaceBoardSettingForTest } from "../../lib/workspace-board-setting";
 import { AgentsPage } from "./AgentsPage";
@@ -57,18 +59,6 @@ const flush = async (times = 10) => {
     });
   }
 };
-
-async function expandGroup(anchor: string) {
-  const group = host.querySelector<HTMLElement>(`[data-settings-group="${anchor}"]`)!;
-  const toggle = group.querySelector<HTMLButtonElement>('[data-group-title] button[aria-expanded]')!;
-  expect(toggle).not.toBeNull();
-  if (toggle.getAttribute("aria-expanded") === "false") {
-    await act(async () => toggle.click());
-    await flush();
-  }
-  expect(toggle.getAttribute("aria-expanded")).toBe("true");
-  expect(group.querySelector(".rounded-card")!.closest("[inert]")).toBeNull();
-}
 
 function installMockObservers(scrollerWidth = 1052) {
   class FakeResizeObserver {
@@ -148,9 +138,6 @@ function stubApiFetch(opts?: {
           idle_auto_compact: true,
           idle_auto_compact_minutes: 30,
           idle_auto_compact_tokens: 300_000,
-          agy_idle_auto_compact: true,
-          agy_idle_auto_compact_minutes: 10,
-          agy_idle_auto_compact_tokens: 200_000,
           idle_release_minutes: 20,
         });
       }
@@ -164,7 +151,7 @@ function stubApiFetch(opts?: {
         if (opts?.failEngine) return json({ error: "read failed" }, 500);
         return json({ settings: [{ key: "model", title: "Default model", detail: "Model used by new sessions", type: "string", value: "claude-sonnet-4-5" }] });
       }
-      if (url.includes("/claude-live-replies")) {
+      if (url.includes("/live-replies")) {
         return json({ on: true });
       }
       if (url.includes("/claude-dirs")) {
@@ -219,6 +206,9 @@ afterEach(async () => {
   act(() => root.unmount());
   appShell.remove();
   reset();
+  setToken("");
+  resetCompactionDraftsForTest();
+  sessionStorage.clear();
   localStorage.clear();
   writeSettingsScrollMode(false);
   writeSettingsFocusMode(false);
@@ -229,7 +219,7 @@ afterEach(async () => {
 });
 
 describe("ModelsPageV2", () => {
-  it("supports modelsPage view switching and renders the consolidated Context Compaction card", async () => {
+  it("supports modelsPage view switching and does not duplicate Context Compaction", async () => {
     const onNavigate = vi.fn();
     await act(async () => {
       root.render(
@@ -257,117 +247,22 @@ describe("ModelsPageV2", () => {
     await act(async () => radios[2].click());
     expect(onNavigate).toHaveBeenCalledWith("models", { view: "uses" });
 
-    // Consolidated Context Compaction card mounts with flattened nested groups
-    const compaction = host.querySelector('[data-settings-group="auto-compaction"]');
-    expect(compaction).not.toBeNull();
-    expect(compaction?.querySelector("[data-sv2-flat-groups]")).not.toBeNull();
-  });
-
-  it("omits Context Compaction cleanly when /assistant lacks compaction fields", async () => {
-    stubApiFetch({ includeCompaction: false });
-    await act(async () => {
-      root.render(
-        <ModelsPageV2
-          requested="uses"
-          manager="default"
-          linkedManager="default"
-          purpose="translate"
-          onNavigate={vi.fn()}
-        />,
-      );
-    });
-    await flush();
-
-    expect(host.querySelector('[data-models-page="uses"]')).not.toBeNull();
-    expect(host.querySelector("#settings-model-config")).not.toBeNull();
+    // Models does not duplicate the Context Compaction card (it lives in Automation).
+    expect(host.querySelector('[data-settings-group="auto-compaction"]')).toBeNull();
     expect(host.querySelector("[data-sv2-models-compaction]")).toBeNull();
   });
 
-  it("rejects wrong-assistant compaction replies and ignores late saves after manager switch in ModelsPageV2 (#28109)", async () => {
-    let putReply!: (response: Response) => void;
-    let putCount = 0;
-    let wrongAssistant = true;
+  it("mounts cleanly in SettingsV2Shell, preserves General -> Translation jump, and updates right-rail TOC across Models sub-views without duplicate compaction", async () => {
+    const requestedUrls: string[] = [];
     const baseFetch = globalThis.fetch;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url.includes("/assistant") && !url.includes("/repositories")) {
-          const mgr = new Headers(init?.headers).get("X-Persona-Manager") ?? "default";
-          if (init?.method === "PUT") {
-            putCount++;
-            const patch = JSON.parse(String(init.body));
-            if (wrongAssistant) {
-              return json({ manager: "other-assistant", ...patch });
-            }
-            return new Promise<Response>((resolve) => {
-              putReply = resolve;
-            });
-          }
-          return json({
-            manager: mgr,
-            main_compact_window: mgr === "default" ? 400_000 : 600_000,
-            idle_auto_compact: true,
-            idle_auto_compact_minutes: 30,
-            idle_auto_compact_tokens: 300_000,
-            agy_idle_auto_compact: true,
-            agy_idle_auto_compact_minutes: 10,
-            agy_idle_auto_compact_tokens: 200_000,
-            idle_release_minutes: mgr === "default" ? 20 : 35,
-          });
-        }
+        requestedUrls.push(String(input));
         return baseFetch(input, init);
       }),
     );
 
-    const onNavigate = vi.fn();
-    await act(async () => {
-      root.render(
-        <ModelsPageV2 requested="connections" manager="default" linkedManager="default" purpose={null} onNavigate={onNavigate} />,
-      );
-    });
-    await flush();
-    await expandGroup("auto-compaction");
-
-    const releaseInput = () =>
-      host.querySelector<HTMLInputElement>('[data-settings-group="idle-release"] input')!;
-    const submitBtn = () =>
-      host.querySelector<HTMLButtonElement>('[data-settings-chapter="auto-compaction"] button[type="submit"]')!;
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-
-    await act(async () => {
-      setter.call(releaseInput(), "25");
-      releaseInput().dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await act(async () => submitBtn().click());
-    await flush();
-
-    // 1. Wrong-assistant reply must show an error and must NOT display Saved or overwrite state.
-    const alert = host.querySelector('[data-settings-chapter="auto-compaction"] [role="alert"]')?.textContent;
-    expect(alert).toContain("selected assistant");
-    expect(releaseInput().valueAsNumber).toBe(25);
-    expect(putCount).toBe(1);
-
-    // 2. Switching linkedManager while a PUT is in flight resets draft/feedback and ignores the late reply.
-    wrongAssistant = false;
-    await act(async () => submitBtn().click());
-    await flush();
-    expect(putCount).toBe(2);
-
-    await act(async () => {
-      root.render(
-        <ModelsPageV2 requested="connections" manager="secondary" linkedManager="secondary" purpose={null} onNavigate={onNavigate} />,
-      );
-    });
-    await flush();
-    expect(releaseInput().valueAsNumber).toBe(35);
-
-    await act(async () => putReply(json({ manager: "default", idle_release_minutes: 25 })));
-    await flush();
-    expect(releaseInput().valueAsNumber).toBe(35);
-  });
-
-  it("mounts cleanly in SettingsV2Shell, preserves General -> Translation jump, and updates right-rail TOC across Models sub-views", async () => {
     installMockObservers(840);
     history.replaceState(null, "", "/settings?tab=models");
     await act(async () => {
@@ -382,34 +277,30 @@ describe("ModelsPageV2", () => {
     expect(host.querySelector("[data-settings-page-title]")?.textContent).toBe("Models");
     expect(host.querySelector("[data-sv2-models-page]")).not.toBeNull();
     expect(host.querySelector('[data-models-page="connections"]')).not.toBeNull();
+    expect(host.querySelector("[data-sv2-models-compaction]")).toBeNull();
+    expect(host.querySelector('[data-settings-group="auto-compaction"]')).toBeNull();
+    expect(requestedUrls.some((url) => /\/assistant(?:\?|$)/.test(url))).toBe(false);
 
     const readToc = () =>
       [...host.querySelectorAll<HTMLButtonElement>('[data-settings-toc="rail"] button')].map((b) => b.textContent?.trim() ?? "");
 
-    // Default Connections sub-view registers clear, deduplicated right-rail TOC entries.
-    const connectionsToc = readToc();
-    expect(connectionsToc).toEqual(["Model accounts added in Persona", "Shared model gateways", "Context Compaction"]);
-    expect(new Set(connectionsToc).size).toBe(connectionsToc.length);
+    // Default Connections sub-view has only 2 groups (< 3 chapters), so right-rail TOC stays hidden and has no Context Compaction.
+    expect(readToc()).not.toContain("Context Compaction");
 
-    // Switching to Computers replaces Connections TOC items with Computers groups (no stale hidden-panel entries).
+    // Switching to Computers keeps compaction absent.
     const radios = [...host.querySelectorAll<HTMLButtonElement>('[data-models-page] > [role="radiogroup"] [role="radio"]')];
     await act(async () => radios[1].click());
     await flush(12);
     expect(host.querySelector('[data-models-page="computers"]')).not.toBeNull();
-    const computersToc = readToc();
-    expect(computersToc).toEqual(["Engines", "Discovered local tools", "Context Compaction"]);
-    expect(computersToc).not.toContain("Shared model gateways");
+    expect(host.querySelector('[data-settings-group="auto-compaction"]')).toBeNull();
+    expect(readToc()).not.toContain("Context Compaction");
 
-    // Switching to Uses replaces Computers TOC items with Uses groups (and omits collapsed override groups).
+    // Switching to Uses keeps compaction absent.
     await act(async () => radios[2].click());
     await flush(12);
     expect(host.querySelector('[data-models-page="uses"]')).not.toBeNull();
-    const usesToc = readToc();
-    expect(usesToc).toContain("Context Compaction");
-    expect(usesToc.length).toBeGreaterThanOrEqual(2);
-    expect(usesToc).not.toContain("Engines");
-    expect(usesToc).not.toContain("Shared model gateways");
-    expect(new Set(usesToc).size).toBe(usesToc.length);
+    expect(host.querySelector('[data-settings-group="auto-compaction"]')).toBeNull();
+    expect(readToc()).not.toContain("Context Compaction");
   });
 
   it("preserves General -> Translation model jump into Uses sub-view", async () => {
@@ -426,6 +317,114 @@ describe("ModelsPageV2", () => {
     expect(host.querySelector("[data-settings-page-title]")?.textContent).toBe("Models");
     expect(host.querySelector("[data-sv2-models-page]")).not.toBeNull();
     expect(host.querySelector('[data-models-page="uses"]')).not.toBeNull();
+  });
+
+  it("routes legacy Models compaction deep links with ?manager= directly to Automation and reveals the folded row", async () => {
+    const seenManagers: string[] = [];
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (/\/assistant(?:\?|$)/.test(url)) {
+          const mgr = new Headers(init?.headers).get("X-Persona-Manager") ?? "default";
+          seenManagers.push(mgr);
+          return json({
+            manager: mgr,
+            main_compact_window: 400_000,
+            idle_auto_compact: true,
+            idle_auto_compact_minutes: 30,
+            idle_auto_compact_tokens: 300_000,
+            idle_release_minutes: 27,
+          });
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    history.replaceState(null, "", "/settings?tab=models&manager=work#idle-release");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await act(async () => vi.dynamicImportSettled());
+    await flush(12);
+
+    expect(host.querySelector("[data-settings-page-title]")?.textContent).toBe("Automation");
+    expect(host.querySelector("[data-sv2-models-page]")).toBeNull();
+    expect(seenManagers).toContain("work");
+    const group = host.querySelector<HTMLElement>('[data-settings-group="auto-compaction"]')!;
+    expect(group).not.toBeNull();
+    expect(group.querySelector('[data-group-title] button[aria-expanded]')?.getAttribute("aria-expanded")).toBe("true");
+    const releaseInput = group.querySelector<HTMLInputElement>('[data-settings-row="idle-release"] input')!;
+    expect(releaseInput.closest("[inert]")).toBeNull();
+    expect(releaseInput.valueAsNumber).toBe(27);
+  });
+
+  it("preserves #idle-release across Continuous Scroll's initial URL rewrite without ?manager= and scrolls once the lazy form mounts", async () => {
+    writeSettingsScrollMode(true);
+    let resolveAssistant!: (response: Response) => void;
+    stubApiFetch();
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const path = url.split("?")[0];
+      if ((init?.method ?? "GET").toUpperCase() === "GET" && path.endsWith("/assistant")) {
+        return new Promise<Response>((resolve) => {
+          resolveAssistant = resolve;
+        });
+      }
+      return baseFetch(input, init);
+    }));
+
+    const scrolled: HTMLElement[] = [];
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (this: HTMLElement) {
+      scrolled.push(this);
+    };
+
+    try {
+      history.replaceState(null, "", "/settings?tab=models#idle-release");
+      await act(async () => {
+        root.render(
+          <Suspense fallback={null}>
+            <SettingsV2Shell onToggleSidebar={() => {}} />
+          </Suspense>,
+        );
+      });
+      await act(async () => vi.dynamicImportSettled());
+      await flush(12);
+
+      // Continuous Scroll is active and rewrites ?tab=models to ?tab=automation WITHOUT dropping #idle-release.
+      expect(host.querySelector("[data-settings-v2-stream]")).not.toBeNull();
+      expect(location.pathname + location.search + location.hash).toBe("/settings?tab=automation#idle-release");
+
+      // Once the lazy Automation compaction form arrives, the folded group expands and scrollIntoView targets #idle-release.
+      await act(async () => resolveAssistant(json({
+        manager: "assistant",
+        main_compact_window: 400_000,
+        idle_auto_compact: true,
+        idle_auto_compact_minutes: 30,
+        idle_auto_compact_tokens: 300_000,
+        idle_release_minutes: 34,
+      })));
+      await flush(12);
+
+      expect(location.pathname + location.search + location.hash).toBe("/settings?tab=automation#idle-release");
+      const automationSection = host.querySelector<HTMLElement>('[data-settings-v2-stream-section="automation"]')!;
+      const group = automationSection.querySelector<HTMLElement>('[data-settings-group="auto-compaction"]')!;
+      expect(group).not.toBeNull();
+      expect(group.querySelector('[data-group-title] button[aria-expanded]')?.getAttribute("aria-expanded")).toBe("true");
+      const releaseRow = group.querySelector<HTMLElement>('[data-settings-row="idle-release"]')!;
+      expect(releaseRow.querySelector<HTMLInputElement>("input")?.valueAsNumber).toBe(34);
+      expect(scrolled).toContain(releaseRow);
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+      writeSettingsScrollMode(false);
+    }
   });
 });
 
@@ -712,12 +711,19 @@ describe("Agents advanced groups are single-layer folds", () => {
     expect(host.querySelector('[data-settings-row="agent-details"]')!.closest("[inert]")).toBeNull();
   });
 
-  it("reveals Agent preferences when the sidebar shell switch is off", async () => {
+  it("reveals Agent preferences when the sidebar shell switch is on", async () => {
     Object.assign(getState(), { features: ["sessions_dimensions", "herdr_client", "pane_home_space"] });
-    localStorage.setItem("sidebar.shell", "0");
+    localStorage.setItem("sidebar.shell", "1");
     await renderAgents();
     expect(isOpen("agent-preferences")).toBe(true);
     expect(host.querySelector('[data-settings-row="sidebar-shell"]')!.closest("[inert]")).toBeNull();
+  });
+
+  it("reveals Agent preferences when always show sidebar Agents is on", async () => {
+    localStorage.setItem("sidebar.agents.always_show", "1");
+    await renderAgents();
+    expect(isOpen("agent-preferences")).toBe(true);
+    expect(host.querySelector('[data-settings-row="sidebar-agents-always-show"]')!.closest("[inert]")).toBeNull();
   });
 
   it("reveals Agent preferences when put in terminal is off", async () => {

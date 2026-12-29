@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -164,7 +166,7 @@ func TestDirectCompletionEndsDecisionWithoutSending(t *testing.T) {
 					legacyDecision(t, e.s, todo.ID, "Choose a rollout")
 				}
 				ask := listedAsk(t, e.s, todo.ID)
-				if ask == nil || ask["outcome"] != outcomeDecide {
+				if ask == nil || ask["outcome"] != acceptance.OutcomeDecide {
 					t.Fatalf("no decision waiting: %v", ask)
 				}
 				at := ask["asked_at"].(string)
@@ -243,7 +245,7 @@ func TestTodoAskChangesTellTheApps(t *testing.T) {
 	waitsForReview(t, s, f, todo.ID, "查了，做不了")
 	e := &todoEnv{t: t, s: s, f: f}
 	before := todosEvents(e)
-	s.askConclusion(t.Context(), todoNow(s, todo.ID), conclusionInput{Outcome: outcomeCannot, Reason: "对方接口不对外开放"})
+	s.askConclusion(t.Context(), todoNow(s, todo.ID), conclusionInput{Outcome: acceptance.OutcomeCannot, Reason: "对方接口不对外开放"})
 	if todosEvents(e) == before {
 		t.Fatal("no todos event once the ask is kept")
 	}
@@ -340,7 +342,7 @@ func legacyDecision(t *testing.T, s *Service, id, reason string) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s.askConclusion(ctx, todoNow(s, id), conclusionInput{Outcome: outcomeDecide, Reason: reason})
+	s.askConclusion(ctx, todoNow(s, id), conclusionInput{Outcome: acceptance.OutcomeDecide, Reason: reason})
 }
 
 // A decision without a recommended option (one from before #3804) gets no decide push: there is nothing for OK to take.
@@ -348,7 +350,7 @@ func TestDecisionWithoutRecommendationIsNotPushedForOK(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
 	legacyDecision(t, s, todo.ID, "先灰度还是直接全量")
-	if sent, _ := s.pushDecisionErr(context.Background(), todo.ID); sent {
+	if receipt, _ := s.pushDecisionErr(context.Background(), todo.ID); receipt != nil {
 		t.Fatal("a decision that recommends nothing was pushed")
 	}
 	if pushes := decidePushes(t, f); len(pushes) != 0 {
@@ -394,16 +396,16 @@ func TestOKOfAnEarlierRoundTakesNothing(t *testing.T) {
 	}
 }
 
-// With the Lark bot off the decision is pushed all the same, with no card. The hub taking a push does not say any phone shows its OK, so the supervisor still asks them as before, and is told OK on the push may take it first (testdata/prompts/tool_results/task_review.golden).
+// Without a card, even an accepted request can leave the supervisor as the only way to reach the owner.
 func TestDecisionWithoutTheBotIsPushedAndTheSupervisorStillAsks(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
-	if len(decidePushes(t, f)) != 1 {
-		t.Fatalf("no decide push with the bot off: %v", f.pushed())
-	}
-	if a := askOf(s, todo.ID); a == nil || a.MessageID != "" {
-		t.Fatalf("ask %+v, want one without a card", a)
+	f.mu.Lock()
+	f.notifyResult = NotifyResult{OK: true, Devices: new(0)}
+	f.mu.Unlock()
+	reply := reviewTask(t, s, todo.ID, rolloutDecision())
+	if ask := askOf(s, todo.ID); ask == nil || ask.MessageID != "" || ask.Unpushed || len(decidePushes(t, f)) != 1 || !strings.Contains(reply, "No device was available") {
+		t.Fatalf("ask %+v, requests %v, reply %q", ask, f.pushed(), reply)
 	}
 }
 
@@ -449,22 +451,22 @@ func TestAskRisk(t *testing.T) {
 	deadline := time.Date(2026, 11, 11, 9, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name string
-		a    acceptAsk
+		a    acceptance.Ask
 		want string
 	}{
-		{"a call on priority", acceptAsk{Outcome: outcomeDecide, WhyOwner: whyPriority}, assistantwire.OwnerAskRiskSafe},
-		{"taken at a deadline it can undo", acceptAsk{Outcome: outcomeDecide, WhyOwner: whyAcceptance, Deadline: deadline,
+		{"a call on priority", acceptance.Ask{Outcome: acceptance.OutcomeDecide, WhyOwner: whyPriority}, assistantwire.OwnerAskRiskSafe},
+		{"taken at a deadline it can undo", acceptance.Ask{Outcome: acceptance.OutcomeDecide, WhyOwner: whyAcceptance, Deadline: deadline,
 			Reversible: true}, assistantwire.OwnerAskRiskSafe},
-		{"cannot be undone", acceptAsk{Outcome: outcomeDecide, WhyOwner: whyIrreversible}, assistantwire.OwnerAskRiskOpen},
-		{"others will see it", acceptAsk{Outcome: outcomeDecide, WhyOwner: whyVisible, Deadline: deadline, Reversible: true},
+		{"cannot be undone", acceptance.Ask{Outcome: acceptance.OutcomeDecide, WhyOwner: whyIrreversible}, assistantwire.OwnerAskRiskOpen},
+		{"others will see it", acceptance.Ask{Outcome: acceptance.OutcomeDecide, WhyOwner: whyVisible, Deadline: deadline, Reversible: true},
 			assistantwire.OwnerAskRiskOpen},
-		{"taken at a deadline it cannot undo", acceptAsk{Outcome: outcomeDecide, WhyOwner: whyPriority, Deadline: deadline},
+		{"taken at a deadline it cannot undo", acceptance.Ask{Outcome: acceptance.OutcomeDecide, WhyOwner: whyPriority, Deadline: deadline},
 			assistantwire.OwnerAskRiskOpen},
-		{"that deadline handled", acceptAsk{Outcome: outcomeDecide, WhyOwner: whyPriority, Deadline: deadline,
+		{"that deadline handled", acceptance.Ask{Outcome: acceptance.OutcomeDecide, WhyOwner: whyPriority, Deadline: deadline,
 			DueAt: deadline}, assistantwire.OwnerAskRiskOpen},
-		{"outside source can take its own recommendation", acceptAsk{OutsideID: "source", Conclusion: true, Outcome: outcomeDecide,
+		{"outside source can take its own recommendation", acceptance.Ask{OutsideID: "source", Conclusion: true, Outcome: acceptance.OutcomeDecide,
 			Recommend: legacyTerminalOption, Reversible: true}, assistantwire.OwnerAskRiskSafe},
-		{"a Please verify", acceptAsk{}, assistantwire.OwnerAskRiskSafe},
+		{"a Please verify", acceptance.Ask{}, assistantwire.OwnerAskRiskSafe},
 	} {
 		if got := askRisk(&tc.a, nil); got != tc.want {
 			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
@@ -497,9 +499,7 @@ func TestTodoListCarriesTheAskRisk(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.handled {
-				s.accept.mu.Lock()
-				s.accept.asks[todo.ID].DueAt = time.Now()
-				s.accept.mu.Unlock()
+				acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.DueAt = time.Now() })
 			}
 			row := listedTodos(t, s)[todo.ID]
 			ask, _ := row["ask"].(map[string]any)
@@ -539,10 +539,10 @@ func TestTodoFixturesListTheManagersRisk(t *testing.T) {
 	// decision with a deadline and a recommendation is open when the manager says its default is never taken.
 	// With neither a deadline nor a default it had none. A deadline listed without its default (a
 	// fixture's shorthand), or a default of never alone (a handled deadline, or no recommendation), could be either.
-	fixtureAsk := func(l listed) (acceptAsk, bool) {
-		a := acceptAsk{Outcome: l.Outcome, WhyOwner: l.WhyOwner}
+	fixtureAsk := func(l listed) (acceptance.Ask, bool) {
+		a := acceptance.Ask{Outcome: l.Outcome, WhyOwner: l.WhyOwner}
 		switch {
-		case neverDefault(l.WhyOwner):
+		case acceptance.NeverDefault(l.WhyOwner):
 		case l.Deadline != nil && l.Default == defaultTaken:
 			a.Deadline, a.Reversible = *l.Deadline, true
 		case l.Deadline != nil && l.Default == defaultNever && l.Recommend != "":
@@ -641,9 +641,7 @@ func TestTodoListExposesValidAskLinkAndFiltersSelfAndUnsafeLinks(t *testing.T) {
 		{"plain text rejected", "not a url", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s.accept.mu.Lock()
-			s.accept.asks[todo.ID].Link = tc.raw
-			s.accept.mu.Unlock()
+			acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.Link = tc.raw })
 			gotAsk := listedAsk(t, s, todo.ID)
 			got, present := gotAsk["link"]
 			if tc.want == "" {
@@ -680,9 +678,7 @@ func TestUserCheckSummaryAndEvidenceOnListAndBrief(t *testing.T) {
 func TestVerificationDetailsFromOlderAsks(t *testing.T) {
 	s, _, todo := acceptedForUserCheck(t)
 	before := listedAsk(t, s, todo.ID)
-	s.accept.mu.Lock()
-	s.accept.asks[todo.ID].Reason = before["verdict"].(string)
-	s.accept.mu.Unlock()
+	acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.Reason = before["verdict"].(string) })
 	ask := listedAsk(t, s, todo.ID)
 	if ask["summary"] != nil || ask["link"] != nil || ask["asked_at"] != before["asked_at"] {
 		t.Errorf("legacy ask with duplicate verdict: %+v", ask)

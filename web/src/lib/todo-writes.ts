@@ -15,10 +15,10 @@ import type { TodoWriteDelta } from "./todo-board-wire";
 import {
   isPersonalDomainRow,
   personalItemToTodo,
-  splitTodoPatchByDomain,
   taskDomainBackboneEnabled,
   type PersonalItemLike,
 } from "./todo-domain-wire";
+import { splitTodoPatchByDomain } from "./todo-patch-split";
 import type { TodoStillRunning } from "./todo-view-wire";
 import type { Todo, TodoCreateOptions, TodoImage, TodoMergeTrainResponse, TodoPatch } from "./todos";
 
@@ -145,7 +145,7 @@ export async function createTodo(title: string, notes?: string, due?: { due_at?:
   // after the wait, try Core first and let the strict pre-handler route-absence fallback prove the legacy route
   // exists, rather than guessing /todos against a new server.
   await waitForTaskDiscovery();
-  const backbone = taskDomainBackboneEnabled(getState().features, getState().assistant?.tasks_kernel);
+  const backbone = taskDomainBackboneEnabled(getState().features);
   const targetManager = options?.manager ?? currentHeaders()?.[MANAGER_HEADER];
   const rosterEntry = currentRoster()?.managers.find((item) => sameManager(item.id, targetManager));
   const coreAbsent = !backbone && rosterEntry?.tasks_contracts_v1 === false;
@@ -210,7 +210,7 @@ export async function updateTodoReply(id: string, patch: TodoPatch, manager?: st
 
   // Personal-domain rows write through the Personal To-dos module item route. The module owns the day/reminder
   // schedule fields; its `{item}` reply is adapted back to the wide Todo cache shape.
-  if (taskDomainBackboneEnabled(getState().features, getState().assistant?.tasks_kernel) && isPersonalDomainRow(known)) {
+  if (taskDomainBackboneEnabled(getState().features) && isPersonalDomainRow(known)) {
     const headers = manager ? { [MANAGER_HEADER]: manager } : taskOwnerHeaders(enc(id), manager);
     const res = await api<{ item?: PersonalItemLike }>(`/modules/personal-todos/items/${enc(id)}`, {
       method: "PATCH",
@@ -224,7 +224,7 @@ export async function updateTodoReply(id: string, patch: TodoPatch, manager?: st
 
   // Core path: never forward personal-only schedule scalars (`due_date`, `remind_at`) into PATCH /tasks/{id}. Those
   // keys are split out; the legacy /todos twin below still accepts the full patch for N-1 hubs.
-  const corePatch = taskDomainBackboneEnabled(getState().features, getState().assistant?.tasks_kernel)
+  const corePatch = taskDomainBackboneEnabled(getState().features)
     ? domainSplit.core as TodoPatch
     : patch;
   const raw = await taskWriteTwin<unknown>(id, manager, "", "PATCH", { json: corePatch });

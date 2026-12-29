@@ -6,12 +6,13 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import { brotliCompressSync, brotliDecompressSync, constants, gzipSync } from "node:zlib";
+import { minify } from "vite";
 import { LANG_MATCHES, LANGS, preferredLanguage } from "./i18n";
 import { rememberHubModules } from "./core/module-hub-storage";
 import { storedKeyAlias } from "./lib/compatibility";
 import { shellFingerprint } from "./lib/new-version";
 import { assetsIn, laterIn } from "./lib/sw-routes";
-import { brotliCopies, BROTLI_MIN_SIZE, earlyAssistantScript, earlyCatalogBytes, EARLY_CATALOG_BUDGET, EXPORT_NAME_PLACEHOLDER, FIRST_SCREEN_LOW_ROOM, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes, HASH_PLACEHOLDER, idleImports, localeDirs, nameHashes, placeholderExportNames, placeholderHashes, preloadAfterBase, preloadScript, standalonePages, startupGaps, startupSurplus, stylesheetScript } from "./startup-preload";
+import { bootFiles, brotliCopies, BROTLI_MIN_SIZE, earlyAssistantScript, earlyCatalogBytes, EARLY_CATALOG_BUDGET, EXPORT_NAME_PLACEHOLDER, FIRST_SCREEN_LOW_ROOM, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes, HASH_PLACEHOLDER, idleImports, localeDirs, nameHashes, placeholderExportNames, placeholderHashes, preloadAfterBase, preloadScript, standalonePages, startupGaps, startupSurplus, stylesheetScript } from "./startup-preload";
 
 const langs = localeDirs(join(__dirname, "i18n/locales"));
 
@@ -242,7 +243,7 @@ describe("inline assistant read", () => {
     new Function(inline!.textContent!)();
     const firstPreload = append.mock.calls.findIndex(([node]) => (node as HTMLLinkElement).rel === "modulepreload");
     expect(firstPreload).toBeGreaterThanOrEqual(0);
-    expect(fetcher).toHaveBeenCalledExactlyOnceWith("/example/api/v1/assistant?startup=1", expect.anything());
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith("/example/api/v1/assistant?startup=1&view=main-route", expect.anything());
     expect(fetcher.mock.invocationCallOrder[0]).toBeLessThan(append.mock.invocationCallOrder[firstPreload]);
     await expect(window.__personaEarlyReads?.assistant.answer).resolves.toMatchObject({ text: "plain text", etag: '"preloaded"' });
     expect(readBody).toHaveBeenCalledOnce();
@@ -304,9 +305,38 @@ describe("inline assistant read", () => {
 });
 
 describe("startup preload script", () => {
+  it("loads no application assets, styles, fonts or early reads during native recovery", () => {
+    const sheet = { part: "assets/part.css", whole: "assets/whole.css" };
+    const write = vi.spyOn(document, "write").mockImplementation(() => {});
+    const frame = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
+    vi.stubGlobal("__personaRecovery", () => {});
+    vi.stubGlobal("fetch", vi.fn());
+    try {
+      localStorage.setItem("persona.token", "fixture");
+      new Function(preloadScript({ ...files, sheet }, { earlyAssistant: true }))();
+      new Function(stylesheetScript(sheet))();
+      new Function(fontStartupScript("assets/fonts.js"))();
+      expect(document.head.querySelector("link")).toBeNull();
+      expect(write).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(frame).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("has a catalog for every client language", () => {
     expect(Object.keys(langs).sort()).toEqual([...LANGS].sort());
     expect(files.matches).toEqual(LANG_MATCHES);
+  });
+
+  it("names its files so the service worker finds them once the build minifies it", async () => {
+    // the build minifies the inline scripts as vite.config.ts compact does; the worker keeps what assetsIn finds
+    const html = '<head><base href="/"><script type="module" src="./assets/main.js"></script></head>';
+    const plain = assetsIn(preloadAfterBase(html, preloadScript(files)));
+    const minified = (await minify("startup-inline.js", preloadScript(files), { compress: { target: "es2022" } })).code;
+    expect(assetsIn(preloadAfterBase(html, minified)).sort()).toEqual(plain.sort());
+    expect(plain).toContain("/assets/App.js");
   });
 
   it.each([
@@ -399,6 +429,32 @@ describe("startup preload script", () => {
   });
 });
 
+describe("files the page loads before it draws", () => {
+  const started = new Set(["assets/main-1.js", "assets/entry-shared-2.js", "assets/client-3.js", "assets/app-first-4.js"]);
+  const chunks = [
+    { fileName: "assets/react-5.js", imports: ["assets/entry-shared-2.js"] }, // re-exports react from a startup chunk
+    { fileName: "assets/client-6.js", imports: ["assets/client-3.js"] },
+    { fileName: "assets/App-7.js", imports: ["assets/app-first-4.js"] },
+    { fileName: "assets/PasswordLogin-8.js", imports: ["assets/app-first-4.js", "assets/auth-9.js"] }, // brings code of its own
+    { fileName: "assets/client-3.js", imports: [] },
+  ];
+
+  it("are main's lazy imports that only re-export startup chunks, and the early catalogs", () => {
+    const main = { dynamicImports: ["assets/react-5.js", "assets/client-6.js", "assets/App-7.js", "assets/PasswordLogin-8.js", "assets/client-3.js"] };
+    expect(bootFiles(main, chunks, started, ["assets/client-early-10.js", "assets/client-early-11.js"])).toEqual([
+      "assets/react-5.js",
+      "assets/client-6.js",
+      "assets/App-7.js",
+      "assets/client-early-10.js",
+      "assets/client-early-11.js",
+    ]);
+  });
+
+  it("are none beyond the early catalogs when main imports nothing lazily", () => {
+    expect(bootFiles({ dynamicImports: [] }, chunks, started, ["assets/client-early-10.js"])).toEqual(["assets/client-early-10.js"]);
+  });
+});
+
 describe("modules' pages of their own", () => {
   it("reads each module's standalonePages, and refuses one without its standalone.tsx", () => {
     expect(standalonePages(join(__dirname, "modules"))).toEqual([{ base: "screen", module: "screen-share" }]);
@@ -424,6 +480,8 @@ it("defers the font startup module until the app has committed and had a frame t
     expect(frame).not.toHaveBeenCalled();
     root.appendChild(document.createElement("main"));
     await Promise.resolve();
+    expect(frame).not.toHaveBeenCalled();
+    window.dispatchEvent(new Event("persona-app-commit"));
     expect(frame).toHaveBeenCalledTimes(1);
     frame.mock.calls[0]![0](0);
     expect(frame).toHaveBeenCalledTimes(2);
@@ -827,5 +885,55 @@ describe("first-screen room", () => {
       expect(result.line).not.toContain("under FIRST_SCREEN_LOW_ROOM");
     }
     expect(firstScreenRoom([["en", 1000], ["ja", 2000]], 4999).line).toContain("under FIRST_SCREEN_LOW_ROOM (3,000 B)");
+  });
+});
+
+describe("post-paint idle prefetch in fontStartupScript and warmPrefetch", () => {
+  it("exposes prefetch list via fontStartupScript and only prefetches on chat routes while respecting saveData and href dedup", async () => {
+    const { warmPrefetch } = await import("./ui/font-startup");
+    document.head.innerHTML = `<base href="/" />`;
+    const root = document.createElement("div");
+    root.id = "root";
+    root.appendChild(document.createElement("main"));
+    document.body.appendChild(root);
+    const frameCbs: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => { frameCbs.push(cb); return frameCbs.length; });
+    try {
+      new Function(fontStartupScript("assets/fonts.js", ["assets/chat-early.js"]))();
+      expect((window as { __personaWarm?: string[] }).__personaWarm).toEqual(["assets/chat-early.js"]);
+
+      // Non-chat routes (/login, /settings, /inbox) must NOT prefetch
+      for (const nonChat of ["/login", "/settings", "/inbox", "/knowledge"]) {
+        history.pushState(null, "", nonChat);
+        warmPrefetch();
+        expect(document.head.querySelectorAll('link[rel="modulepreload"]')).toHaveLength(0);
+      }
+
+      // Chat routes (/, /persona/abc, /s/m1/s1) prefetch and deduplicate by link.href === href
+      history.pushState(null, "", "/persona/abc");
+      const existing = document.createElement("link");
+      existing.rel = "modulepreload";
+      existing.href = new URL("./assets/already.js", document.baseURI).href;
+      document.head.appendChild(existing);
+      warmPrefetch(["assets/already.js", "assets/chat-early.js"]);
+      const links = [...document.head.querySelectorAll<HTMLLinkElement>('link[rel="modulepreload"]')].map((l) => l.href);
+      expect(links.filter((h) => h.endsWith("/assets/already.js"))).toHaveLength(1);
+      expect(links.filter((h) => h.endsWith("/assets/chat-early.js"))).toHaveLength(1);
+
+      // Calling again does not duplicate
+      warmPrefetch(["assets/chat-early.js"]);
+      expect(document.head.querySelectorAll('link[rel="modulepreload"]')).toHaveLength(2);
+
+      // saveData suppresses prefetch even on chat routes
+      document.head.innerHTML = `<base href="/" />`;
+      Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: true } });
+      warmPrefetch(["assets/chat-early.js"]);
+      expect(document.head.querySelectorAll('link[rel="modulepreload"]')).toHaveLength(0);
+    } finally {
+      history.pushState(null, "", "/");
+      delete (window as { __personaWarm?: string[] }).__personaWarm;
+      delete (navigator as { connection?: unknown }).connection;
+      root.remove();
+    }
   });
 });

@@ -196,9 +196,9 @@ func TestInteractiveInboxHandoffPersistsDeliveryBeforeRetryingRecord(t *testing.
 	}
 	// New email arrived before the Inbox record could commit. Record the turn
 	// that went in, but leave the newer item unread and open.
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	it.Last = "101"
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	st.imu.Lock()
 	st.down = nil
 	st.imu.Unlock()
@@ -304,7 +304,7 @@ func TestInteractiveInboxFleetRechecksConversation(t *testing.T) {
 			n := d.add("server", "Studio")
 			h.Service.devs = d
 			m, _ := h.Service.fleetMachine("server")
-			row := proto.Session{MachineID: m.ID, SessionID: "project", Cwd: m.assistantCwd(), Agent: "codex", Status: proto.StatusOffline}
+			row := proto.Session{MachineID: m.ID, SessionID: "project", Cwd: m.AssistantCwd(), Agent: "codex", Status: proto.StatusOffline}
 			if test.Change != nil {
 				test.Change(&row)
 			}

@@ -191,14 +191,11 @@ struct InboxPage: View {
     @ObservedObject var accountState: InboxAccountState
     var embedded = false
     @State private var duoSplit = DuoInboxSplitState()
-    @StoredValue("inbox.source") private var storedSource = ""
-    @StoredValue("inbox.kind") private var storedKind = ""     // "" all, agent, dm, mention, group, mail
-    @StoredValue("inbox.folder") private var storedFolder = "" // "" all folders, "/" unfiled, or a folder path
+    @StoredValue(.inboxSource) private var storedSource
+    @StoredValue(.inboxKind) private var storedKind         // "" all, agent, dm, mention, group, mail
+    @StoredValue(.inboxFolder) private var storedFolder     // "" all folders, "/" unfiled, or a folder path
     @State private var query = ""
     @State private var searchPresented = false
-    #if os(iOS)
-    @State private var splitSearchOpen = false
-    #endif
     @State private var itemMemo = InboxProjectionMemo()
     @State private var sourceOptions: [InboxSourceChoice] = []
     private var accounts: [MailAccount] {
@@ -219,10 +216,10 @@ struct InboxPage: View {
     /// The record a link named, for History to land on.
     @State private var historyFocus: String?
     /// Needs You, FYI and Collapsed by source or by time (#2059), kept on this device; Done is always by time.
-    @StoredValue("inbox.grouping") private var grouping = "" // "" by source, "time"
+    @StoredValue(.inboxGrouping) private var grouping // "" by source, "time"
     /// The groups opened or closed by hand, kept on this device: JSON of "|<section>|<group>" → open (the leading bar is
     /// where a manager's id was while the list had one group per manager).
-    @StoredValue("inbox.folds") private var groupFoldsJSON = ""
+    @StoredValue(.inboxFolds) private var groupFoldsJSON
     /// A title to scroll to (Done's, for the DEBUG `-showInboxDone`).
     @State private var scrollTarget: String?
     /// Done groups that loaded their first page by themselves on opening (#2969): once while the page is up.
@@ -249,6 +246,12 @@ struct InboxPage: View {
     @State private var scrolled = false // the list is scrolled away from its top
     /// Selecting (#2059): the picked items' keys (`InboxItem.key`); nil when not selecting. Marking stays in Persona (done, with Undo).
     @State private var picked: Set<String>?
+    private struct RetryConfirmation {
+        let targets: [InboxItem]
+        let visit: UInt64
+        let assistant: Int
+    }
+    @State private var retryConfirmation: RetryConfirmation?
     private var store: InboxStore { .shared }
     private var foldersStore: InboxFoldersStore { .shared }
     private var layout: SecondaryLayout<InboxListPlacement> { SecondaryLayout(model.hub) }
@@ -279,7 +282,10 @@ struct InboxPage: View {
     }
 
     private var itemProjection: InboxProjection {
-        itemMemo(store.items, filter: .init(source: source, kind: kind, query: query, folder: activeFolder, scope: model.assistantScope), revision: store.itemsRevision)
+        let mode = picked == nil ? nil : grouping
+        let day = mode == InboxGroups.Grouping.time.rawValue ? Calendar.current.startOfDay(for: AppClock.now) : nil
+        return itemMemo(store.items, filter: .init(source: source, kind: kind, query: query, folder: activeFolder,
+                                                  scope: model.assistantScope, selectionGrouping: mode, groupingDay: day), revision: store.itemsRevision)
     }
 
     private var openItems: [InboxItem] { itemProjection.openItems }
@@ -470,57 +476,49 @@ struct InboxPage: View {
     #endif
 
     /// The list, or History in its place; only the list searches.
-    @ViewBuilder private var shown: some View {
+    @ViewBuilder private func shown(_ waitingAgents: [Interaction]) -> some View {
         #if os(iOS)
         if history {
             InboxHistoryList(focus: historyFocus)
         } else {
             DuoSplitChromeReader { chromeActive in
                 if chromeActive {
-                    VStack(spacing: Theme.Space.flush) {
-                        DuoSplitMasterHeader(surfaceColor: Theme.pageBackground) {
-                            historyControl
-                        } trailing: {
-                            if picked != nil {
-                                Button(String(localized: "Cancel"), role: .cancel) {
-                                    withAnimation(Theme.Motion.standard) { picked = nil }
-                                }
-                                .font(Theme.Font.secondaryMedium)
-                                .padding(.horizontal, Theme.Space.m)
-                                .scaledFrame(height: Theme.Size.wellXL)
-                                .surface(interactive: true, in: .capsule)
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("inbox.select.cancel")
-                            } else {
-                                if layout.choice(.search) != .hidden {
-                                    DuoGlassCircleButton(
-                                        symbol: Theme.Icon.search,
-                                        label: String(localized: "Search Inbox"),
-                                        id: "inbox.split.search",
-                                        tint: (splitSearchOpen || !query.isEmpty) ? Theme.accent : .primary
-                                    ) {
-                                        withAnimation(Theme.Motion.state) {
-                                            splitSearchOpen.toggle()
-                                            if !splitSearchOpen { query = "" }
-                                        }
-                                    }
-                                }
-                                moreMenu(selection: true, glass: true)
+                    DuoSearchableMasterColumn(
+                        surfaceColor: Theme.pageBackground,
+                        searchPrompt: String(localized: "Search Titles, Senders, and Content"),
+                        showsSearch: picked == nil && layout.choice(.search) != .hidden,
+                        query: $query
+                    ) {
+                        historyControl
+                    } trailing: { search in
+                        if picked != nil {
+                            Button(String(localized: "Cancel"), role: .cancel) {
+                                withAnimation(Theme.Motion.standard) { picked = nil }
                             }
-                        }
-                        if splitSearchOpen || !query.isEmpty {
-                            DuoColumnSearchField(
-                                prompt: String(localized: "Search Titles, Senders, and Content"),
-                                text: $query
-                            ) {
-                                withAnimation(Theme.Motion.state) { splitSearchOpen = false }
+                            .font(Theme.Font.secondaryMedium)
+                            .padding(.horizontal, Theme.Space.m)
+                            .scaledFrame(height: Theme.Size.wellXL)
+                            .surface(interactive: true, in: .capsule)
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("inbox.select.cancel")
+                        } else {
+                            if layout.choice(.search) != .hidden {
+                                DuoGlassCircleButton(
+                                    symbol: Theme.Icon.search,
+                                    label: String(localized: "Search Inbox"),
+                                    id: "inbox.split.search",
+                                    tint: search.tint
+                                ) {
+                                    search.toggle()
+                                }
                             }
+                            moreMenu(selection: true, glass: true)
                         }
-                        list
+                    } content: {
+                        list(waitingAgents)
                     }
-                    .background { Theme.pageBackground.ignoresSafeArea() }
                 } else if layout.choice(.search) == .more {
-                    list
+                    list(waitingAgents)
                         .safeAreaInset(edge: .top, spacing: Theme.Space.flush) {
                             if searchPresented {
                                 TextField("Search Titles, Senders, and Content", text: $query)
@@ -529,28 +527,32 @@ struct InboxPage: View {
                             }
                         }
                 } else if layout.choice(.search) == .hidden {
-                    list
+                    list(waitingAgents)
                 } else {
-                    list.pageSearchable(text: $query, prompt: String(localized: "Search Titles, Senders, and Content"))
+                    list(waitingAgents).pageSearchable(text: $query, prompt: String(localized: "Search Titles, Senders, and Content"))
                 }
             }
         }
         #else
-        list.pageSearchable(text: $query, prompt: String(localized: "Search Titles, Senders, and Content"))
+        list(waitingAgents).pageSearchable(text: $query, prompt: String(localized: "Search Titles, Senders, and Content"))
         #endif
     }
 
     private var page: some View {
             let extensionSource = ExtensionSlots.source(model)
-            return shown
+            let agents = history ? [] : waitingAgents
+            let selection = picked.map {
+                itemProjection.selection($0, state: .init(choice: bar.chosen, folds: folds, groupFoldsJSON: groupFoldsJSON, hasAgents: !agents.isEmpty))
+            }
+            return shown(agents)
                 // Toasts at the bottom of the list's column, above its search field (#19082): under the top bar they
                 // covered the section bar and the source chips, the next thing to tap after Done or Undo.
                 .toastsAtBottom()
                 .navigationTitle("Inbox")
                 .navigationBarTitleDisplayMode(.inline)
                 .pageToolbar {
-                    if let picked {
-                        selectingToolbar(picked)
+                    if let picked, let selection {
+                        selectingToolbar(picked, selection)
                     } else if shell != nil {
                         phoneToolbar
                     } else {
@@ -562,6 +564,7 @@ struct InboxPage: View {
                 // The chain is cut where its stages end (#25593): unoptimized, each modifier's slot holds all before it,
                 // and the page's first render reached 523 KB of stack (512 KB budget, `MainPagesStackTests`).
                 .stackSegment()
+                .devScreen("inbox")
                 .sheet(item: $composing) { d in ComposeView(draft: d, accounts: d.accounts ?? accounts) }
                 .sheet(item: $editingDraft) { InboxDraftSheet(item: $0, accounts: accounts) }
                 .sheet(item: $answering) { SessionlessCardSheet(interaction: $0) }
@@ -609,6 +612,15 @@ struct InboxPage: View {
                 }
                 #endif
                 .stackSegment()
+                .accessibleConfirmationDialog(String(localized: "Retry failed"),
+                    isPresented: Binding(get: { retryConfirmation != nil }, set: { if !$0 { retryConfirmation = nil } }),
+                    titleVisibility: .visible, hasCancel: true, presenting: retryConfirmation) { request in
+                    Button("Retry") { confirm(request) }
+                    Button("Cancel", role: .cancel) {}
+                } message: { request in
+                    Text("Retry \(request.targets.count) failed items? This can’t be undone.")
+                }
+                .stackSegment()
                 .accessibleConfirmationDialog(InboxBulk.confirmTitle, isPresented: $confirming, titleVisibility: .visible, hasCancel: true) {
                     Button(InboxBulk.confirmButton(count: cleanScope.count)) { clean(confirmed: true) }
                         .accessibilityIdentifier("inbox.cleanConfirm")
@@ -635,6 +647,7 @@ struct InboxPage: View {
                 // Done's groups load their first pages again, from its history. A mail being written stays: it keeps
                 // the assistant and the accounts it was started with (`ComposeDraft.manager`), and goes out through it.
                 .onChange(of: model.assistantSwitches) {
+                    retryConfirmation = nil
                     source = ""
                     storedFolder = ""
                     // This assistant's accounts as last kept (it may be offline), then as the hub has them.
@@ -691,8 +704,8 @@ struct InboxPage: View {
                     #if DEBUG
                     if let choice = Self.debugChoice() { bar.pick(choice) }
                     // `-showInboxHistory YES` (`-inboxHistoryFocus <id>`): the History tab, at that record (screenshots).
-                    if UserDefaults.standard.bool(forKey: "showInboxHistory") {
-                        historyFocus = UserDefaults.standard.string(forKey: "inboxHistoryFocus")
+                    if UserDefaults.standard.pref(.debugShowInboxHistory) {
+                        historyFocus = UserDefaults.standard.pref(.debugInboxHistoryFocus)
                         history = true
                     }
                     #endif
@@ -713,63 +726,64 @@ struct InboxPage: View {
                        !connectorSources.contains(where: { $0.id == source }) { source = "" }
                     #if DEBUG
                     // `-showInboxMutes YES`: the Muted list (screenshots).
-                    if UserDefaults.standard.bool(forKey: "showInboxMutes") { showingMutes = true }
+                    if UserDefaults.standard.pref(.debugShowInboxMutes) { showingMutes = true }
                     // `-showInboxRules YES`: the Rules list. `-openInboxRule chat|sender|repo`: the rule sheet of the first open
                     // item with one, as its menu opens it; `edit`: Rules, then Edit on the newest rule (screenshots).
-                    if UserDefaults.standard.bool(forKey: "showInboxRules") || UserDefaults.standard.string(forKey: "openInboxRule") == "edit" {
+                    if UserDefaults.standard.pref(.debugShowInboxRules) || UserDefaults.standard.pref(.debugOpenInboxRule) == "edit" {
                         showingRules = true
-                    } else if let tag = UserDefaults.standard.string(forKey: "openInboxRule") {
+                    } else if let tag = UserDefaults.standard.pref(.debugOpenInboxRule) {
                         for _ in 0..<20 where store.open.isEmpty { try? await Task.sleep(for: .milliseconds(500)) }
                         for it in openItems {
                             if let m = it.mutes?.first(where: { $0.tag == tag }) { ruling = InboxPolicyTarget(item: it, option: m); break }
                         }
                     }
                     // `-openInboxFirst YES`: open the first open item (detail screenshots).
-                    if UserDefaults.standard.bool(forKey: "openInboxFirst") {
+                    if UserDefaults.standard.pref(.debugOpenInboxFirst) {
                         for _ in 0..<20 where store.open.isEmpty { try? await Task.sleep(for: .milliseconds(500)) }
                         if let first = openItems.first { land(on: first); path = NavigationPath([first]) }
                     }
                     // `-openInboxItem <id>`: open that item (a kind's detail, e.g. a Moments one).
-                    if let id = UserDefaults.standard.string(forKey: "openInboxItem") {
+                    if let id = UserDefaults.standard.pref(.debugOpenInboxItem) {
                         for _ in 0..<20 where !store.items.contains(where: { $0.id == id }) { try? await Task.sleep(for: .milliseconds(500)) }
                         if let it = store.items.first(where: { $0.id == id }) { land(on: it); path = NavigationPath([it]) }
                     }
                     // `-showInboxPicked <n>`: Select with the first n items in sight picked (#2059 screenshots; 0: none);
                     // `-showInboxPickedDone YES` then marks them done (the toast with Undo).
-                    if UserDefaults.standard.object(forKey: "showInboxPicked") != nil {
+                    if let pickedCount = UserDefaults.standard.pref(.debugShowInboxPicked) {
                         for _ in 0..<20 where store.open.isEmpty { try? await Task.sleep(for: .milliseconds(500)) }
-                        picked = Set(pickable.prefix(UserDefaults.standard.integer(forKey: "showInboxPicked")).map(\.key))
-                        if UserDefaults.standard.bool(forKey: "showInboxPickedDone") {
+                        picked = Set(pickable.prefix(pickedCount).map(\.key))
+                        if UserDefaults.standard.pref(.debugShowInboxPickedDone) {
                             try? await Task.sleep(for: .milliseconds(800))
                             store.setDone(chosen(picked ?? []), true)
                             picked = nil
                             // where they went: Done, unless the bar's choice was given
-                            if UserDefaults.standard.string(forKey: "showInboxSection") == nil { bar.pick(.done) }
+                            if UserDefaults.standard.pref(.debugShowInboxSection) == nil { bar.pick(.done) }
                         }
                     }
                     // `-showInboxDue YES` / `-showInboxMerge YES` / `-showInboxTodo YES`: Select with the first two rows picked and the
                     // due sheet open / those two merged / those two added to to-dos for today (#6480 screenshots).
-                    let actionKeys = ["showInboxDue", "showInboxMerge", "showInboxTodo"].filter { UserDefaults.standard.bool(forKey: $0) }
+                    let actionKeys: [PrefKey<Bool>] = [.debugShowInboxDue, .debugShowInboxMerge, .debugShowInboxTodo]
+                        .filter { UserDefaults.standard.pref($0) }
                     if let action = actionKeys.first {
                         for _ in 0..<20 where store.open.isEmpty { try? await Task.sleep(for: .milliseconds(500)) }
                         picked = Set(pickable.prefix(2).map(\.key))
                         try? await Task.sleep(for: .milliseconds(800))
                         let two = chosen(picked ?? [])
-                        switch action {
-                        case "showInboxDue": todoRequest = InboxTodoRequest(items: two) { picked = nil }
-                        case "showInboxMerge": store.merge(two) { picked = nil }
+                        switch action.name {
+                        case PrefKey.debugShowInboxDue.name: todoRequest = InboxTodoRequest(items: two) { picked = nil }
+                        case PrefKey.debugShowInboxMerge.name: store.merge(two) { picked = nil }
                         default: store.addTodos(two, due: .today) { picked = nil }
                         }
                     }
                     // `-showInboxDone YES`: the first group's Done open and scrolled to, its groups' titles sticking (#2059 screenshots).
-                    if UserDefaults.standard.bool(forKey: "showInboxDone") {
+                    if UserDefaults.standard.pref(.debugShowInboxDone) {
                         for _ in 0..<20 where store.items.isEmpty || store.history.isEmpty && store.doneDays == nil { try? await Task.sleep(for: .milliseconds(500)) }
                         let share = share
                         if bar.chosen == .all && !folds.isOpen("done") { folds.toggle("done") }
                         let done = doneAll(itemProjection.sortedDoneItems)
                         // its newest group open (only Just Now and Today start open), then scrolled to its first row:
                         // Done's title and the group's stick above it
-                        if UserDefaults.standard.bool(forKey: "showInboxDoneFolded"),
+                        if UserDefaults.standard.pref(.debugShowInboxDoneFolded),
                            let last = InboxGroups.done(done, now: AppClock.now).filter({ groupOpen("done", $0.key) }).last?.items.last {
                             // `-showInboxDoneFolded YES`: the groups as they start (Just Now and Today open), the last
                             // open row at the top so the folded ones with their counts follow it (#2969 screenshots)
@@ -789,7 +803,7 @@ struct InboxPage: View {
                     }
                     // `-showInboxJump <group>` ("week", "month", "d:2026-11-06"…): Done open and jumped to that group, its first
                     // page loaded from the hub's history (#2969 screenshots: exact counts on groups not loaded before).
-                    if let key = UserDefaults.standard.string(forKey: "showInboxJump"), !key.isEmpty {
+                    if let key = UserDefaults.standard.pref(.debugShowInboxJump), !key.isEmpty {
                         for _ in 0..<20 where store.items.isEmpty || store.doneDays == nil { try? await Task.sleep(for: .milliseconds(500)) }
                         if bar.chosen == .all && !folds.isOpen("done") { folds.toggle("done") }
                         setGroupOpen("done", key, true)
@@ -801,19 +815,19 @@ struct InboxPage: View {
                             .max { ($0.doneAt ?? .distantPast) < ($1.doneAt ?? .distantPast) }?.key
                     }
                     // `-showInboxPickGroups YES`: Select with the mail group folded and picked whole and the Lark group picked.
-                    if UserDefaults.standard.bool(forKey: "showInboxPickGroups") {
+                    if UserDefaults.standard.pref(.debugShowInboxPickGroups) {
                         for _ in 0..<20 where store.open.isEmpty { try? await Task.sleep(for: .milliseconds(500)) }
                         let groups = groupsOf(share.byTier[.action] ?? [])
                         if let mail = groups.first(where: { $0.key.hasPrefix("mail:") }) { setGroupOpen("action", mail.key, false) }
                         picked = Set(groups.filter { $0.key == "lark" || $0.key.hasPrefix("mail:") }.flatMap(\.items).map(\.key))
-                        if UserDefaults.standard.bool(forKey: "showInboxPickedDone") {
+                        if UserDefaults.standard.pref(.debugShowInboxPickedDone) {
                             try? await Task.sleep(for: .milliseconds(800))
                             store.setDone(chosen(picked ?? []), true)
                             picked = nil
                         }
                     }
                     // `-openInboxAsk <id>`: open that waiting agent's row as a tap does (a sessionless card in its sheet, #4059).
-                    if let id = UserDefaults.standard.string(forKey: "openInboxAsk") {
+                    if let id = UserDefaults.standard.pref(.debugOpenInboxAsk) {
                         for _ in 0..<20 where !model.pendingInteractions.contains(where: { $0.id == id }) { try? await Task.sleep(for: .milliseconds(500)) }
                         if let ix = model.pendingInteractions.first(where: { $0.id == id }) { open(ix) }
                     }
@@ -830,7 +844,7 @@ struct InboxPage: View {
 
     private var groupFolds: [String: Bool] { (try? JSONDecoder().decode([String: Bool].self, from: Data(groupFoldsJSON.utf8))) ?? [:] }
 
-    private static func groupID(_ section: String, _ key: String) -> String { "|\(section)|\(key)" }
+    private static func groupID(_ section: String, _ key: String) -> String { InboxProjection.Visibility.groupID(section, key) }
 
     private func groupOpen(_ section: String, _ key: String) -> Bool {
         groupFolds[Self.groupID(section, key)] ?? InboxGroups.openAtFirst(section: section, key: key)
@@ -856,7 +870,7 @@ struct InboxPage: View {
 
     /// Whether a section shows its groups' titles: two groups or more, or the agents waiting above its items.
     private func titled(_ tier: InboxItem.Tier, groups: [InboxGroups.Group], agents: Int) -> Bool {
-        tier != .working && (groups.count > 1 || (agents > 0 && !groups.isEmpty))
+        InboxProjection.Visibility.titled(tier, groups: groups.count, hasAgents: agents > 0)
     }
 
     /// Whether a Done group is complete: a page of its own reached its start, or (unfiltered) as many are loaded as the
@@ -1187,12 +1201,10 @@ struct InboxPage: View {
     /// The picked items the list still has open (one filed meanwhile, elsewhere, drops out).
     private func chosen(_ picked: Set<String>) -> [InboxItem] { openItems.filter { picked.contains($0.key) } }
 
-    @ToolbarContentBuilder private func selectingToolbar(_ picked: Set<String>) -> some ToolbarContent {
-        let pickable = pickable
-        let all = !pickable.isEmpty && pickable.allSatisfy { picked.contains($0.key) }
-        let chosen = chosen(picked)
+    @ToolbarContentBuilder private func selectingToolbar(_ picked: Set<String>, _ selection: InboxProjection.Selection) -> some ToolbarContent {
+        let all = selection.all
         ToolbarItem(placement: .principal) {
-            Text("\(chosen.count) Selected").font(Theme.Font.heading).lineLimit(1)
+            Text("\(selection.count) Selected").font(Theme.Font.heading).lineLimit(1)
         }
         if shell != nil {
             // iPhone's place root has one leading button, ☰, so Select All belongs with the other selection actions below.
@@ -1201,7 +1213,7 @@ struct InboxPage: View {
                 Button(all ? String(localized: "Deselect All") : String(localized: "Select All")) {
                     self.picked = all ? [] : picked.union(pickable.map(\.key))
                 }
-                .disabled(pickable.isEmpty)
+                .disabled(!selection.hasVisible)
                 .accessibilityIdentifier("inbox.selectAll")
                 Spacer()
             }
@@ -1211,7 +1223,7 @@ struct InboxPage: View {
                 Button(all ? String(localized: "Deselect All") : String(localized: "Select All")) {
                     self.picked = all ? [] : picked.union(pickable.map(\.key))
                 }
-                .disabled(pickable.isEmpty)
+                .disabled(!selection.hasVisible)
                 .accessibilityIdentifier("inbox.selectAll")
             }
         }
@@ -1224,22 +1236,49 @@ struct InboxPage: View {
         // Mark as Done into an overflow menu instead.
         ToolbarItem(placement: .bottomBar) {
             ViewThatFits(in: .horizontal) {
-                pickedBar(words: true)
-                pickedBar(words: false)
+                pickedBar(picked, selection: selection, words: true)
+                pickedBar(picked, selection: selection, words: false)
             }
             .frame(maxWidth: .infinity)
         }
     }
 
-    /// The bar's three actions. Merge: the picked rows become one row (undoable); Add to To-Dos asks the due time; Mark as Done is
-    /// one request with Undo on the toast (`InboxStore.setDone`). Each ends selecting when it went through, a batch (`batch`).
-    private func pickedBar(words: Bool) -> some View {
-        let chosen = chosen(picked ?? [])
+    private var canRetrySelection: Bool {
+        picked != nil && layout.choice(.selectionActions) != .hidden && store.listed && store.error == nil
+    }
+
+    private func retryTargets(_ picked: Set<String>) -> [InboxItem] {
+        InboxBulk.retryTargets(visible: picked.isEmpty ? pickable : [], selected: picked.isEmpty ? [] : chosen(picked), hasSelection: !picked.isEmpty)
+    }
+
+    private func retry() {
+        guard canRetrySelection, let picked else { return }
+        let targets = retryTargets(picked)
+        guard !targets.isEmpty else { return }
+        if InboxBulk.needsConfirm(targets.count) {
+            retryConfirmation = RetryConfirmation(targets: targets, visit: store.hubVisit, assistant: model.assistantSwitches)
+        } else {
+            store.retryFailed(targets)
+        }
+    }
+
+    private func confirm(_ request: RetryConfirmation) {
+        guard canRetrySelection, let picked, request.visit == store.hubVisit, request.assistant == model.assistantSwitches else { return }
+        let current = retryTargets(picked)
+        let keys = Set(current.map(\.key))
+        store.retryFailed(request.targets.filter { keys.contains($0.key) })
+    }
+
+    private func pickedBar(_ picked: Set<String>, selection: InboxProjection.Selection, words: Bool) -> some View {
+        var chosen: [InboxItem] { self.chosen(picked) }
         return HStack(spacing: Theme.Space.l) {
-            Button("Merge Rows") {
+            Button {
                 store.merge(chosen) { batch { self.picked = nil } }
+            } label: {
+                if words || selection.retryCount == 0 || !canRetrySelection { Text("Merge Rows") }
+                else { Label("Merge Rows", systemImage: Theme.Icon.merged).labelStyle(.iconOnly) }
             }
-            .disabled(!InboxStore.canMerge(chosen))
+            .disabled(!selection.canMerge)
             .accessibilityIdentifier("inbox.mergePicked")
             Menu {
                 #if os(iOS)
@@ -1261,9 +1300,21 @@ struct InboxPage: View {
                     Label("Add to To-Dos", systemImage: Theme.Icon.todo).labelStyle(.iconOnly)
                 }
             }
-            .disabled(chosen.isEmpty)
+            .disabled(selection.count == 0)
             .accessibilityLabel("Add to To-Dos")
             .accessibilityIdentifier("inbox.todoPicked")
+            if selection.retryCount > 0 && canRetrySelection {
+                Button {
+                    retry()
+                } label: {
+                    if store.retryingFailed { ProgressView() }
+                    else if words { Text("Retry failed") }
+                    else { Label("Retry failed", systemImage: Theme.Icon.retry).labelStyle(.iconOnly) }
+                }
+                .accessibilityLabel("Retry failed")
+                .accessibilityIdentifier("inbox.retryFailed")
+                .disabled(store.retryingFailed)
+            }
             Spacer(minLength: 0)
             Button("Mark as Done") {
                 batch {
@@ -1271,7 +1322,7 @@ struct InboxPage: View {
                     self.picked = nil
                 }
             }
-            .disabled(chosen.isEmpty)
+            .disabled(selection.count == 0)
             .accessibilityIdentifier("inbox.markPickedDone")
         }
         .lineLimit(1)
@@ -1420,9 +1471,8 @@ struct InboxPage: View {
         Haptics.tap()
     }
 
-    private var list: some View {
+    private func list(_ waitingAgents: [Interaction]) -> some View {
         let projection = itemProjection
-        let waitingAgents = waitingAgents
         // The current assistant's alone where the hub has several: no manager headings (docs/assistant/managers.md "Pages").
         let share = InboxShare(byTier: kind == "agent" ? [:] : projection.byTier, agents: waitingAgents, done: projection.doneItems)
         // What each section has under the filters and the search: the bar's counts and what the list says when empty.
@@ -1684,9 +1734,9 @@ struct InboxPage: View {
     /// (`-showInboxDone`, `-showInboxJump`) choose Done and `-showInboxPickGroups` the whole page.
     private static func debugChoice() -> InboxChoice? {
         let defaults = UserDefaults.standard
-        if let choice = defaults.string(forKey: "showInboxSection").flatMap(InboxChoice.init(rawValue:)) { return choice }
-        if defaults.bool(forKey: "showInboxDone") || !(defaults.string(forKey: "showInboxJump") ?? "").isEmpty { return .done }
-        if defaults.bool(forKey: "showInboxPickGroups") { return .all }
+        if let choice = defaults.pref(.debugShowInboxSection).flatMap(InboxChoice.init(rawValue:)) { return choice }
+        if defaults.pref(.debugShowInboxDone) || !(defaults.pref(.debugShowInboxJump) ?? "").isEmpty { return .done }
+        if defaults.pref(.debugShowInboxPickGroups) { return .all }
         return nil
     }
     #endif
@@ -1810,7 +1860,7 @@ struct InboxPage: View {
     /// for a UI test to act while it waits (#6661): XCUITest's taps and drags each take seconds on a busy machine.
     private static var jumpWaitTries: Int {
         #if DEBUG
-        if UserDefaults.standard.object(forKey: "inboxJumpWait") != nil { return Int(UserDefaults.standard.double(forKey: "inboxJumpWait") * 10) }
+        if let wait = UserDefaults.standard.pref(.debugInboxJumpWait) { return Int(wait * 10) }
         #endif
         return 50
     }
@@ -2017,9 +2067,9 @@ struct InboxPage: View {
     /// Sources (all, Lark, each mail account) then kinds, as one row of chips; in the BeautifulUI style its filter chips,
     /// wrapping to a second row (no sideways scrolling at the top of a page, like the Agents list).
     @ViewBuilder private var filters: some View {
-        if AppStyle.current.usesBeautifulUI {
+        StyleAdaptiveView {
             InboxFiltersAdaptiveContainer {
-                LarkFlowLayout(spacing: Theme.Space.xs, lineSpacing: Theme.Space.sm) {
+                FlowLayoutRow(spacing: Theme.Space.xs, lineSpacing: Theme.Space.sm) {
                     beautifulFilterChips
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2027,7 +2077,7 @@ struct InboxPage: View {
             } strip: {
                 beautifulFilterChips
             }
-        } else {
+        } plain: {
             plainFilters
         }
     }
@@ -2166,8 +2216,8 @@ struct InboxRow: View {
     var send: ((String) -> Void)?
     var edit: (() -> Void)?
 
-    @StoredValue(TranslationPrefs.targetKey) private var translateTarget = TranslationPrefs.defaultTarget
-    @StoredValue(TranslationPrefs.enabledKey) private var translating = false
+    @StoredValue(.translationTarget) private var translateTarget
+    @StoredValue(.translationEnabled) private var translating
 
     /// Settings › Translation: the hub's translation of foreign mail, done as it came in (subject and preview).
     private var translated: InboxItem.Translated? { translating && TranslationPrefs.mail ? item.translated(translateTarget) : nil }
@@ -2399,7 +2449,7 @@ struct InboxDraftCard: View {
                 Label(c, systemImage: Theme.Icon.inProgress)
                     .font(Theme.Font.captionMedium).foregroundStyle(.secondary).lineLimit(1)
             }
-            if AppStyle.current.usesBeautifulUI { beautifulActions } else { plainActions }
+            StyleAdaptiveView { beautifulActions } plain: { plainActions }
         }
         .padding(Theme.Space.m)
         .modifier(DraftSurface())
@@ -2456,13 +2506,7 @@ struct InboxDraftCard: View {
 /// The draft's card: the accent's tint with a hairline; in the BeautifulUI style the field gray (RecommendationCard).
 struct DraftSurface: ViewModifier {
     func body(content: Content) -> some View {
-        if AppStyle.current.usesBeautifulUI {
-            content.background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
-        } else {
-            content
-                .background(Theme.accent.opacity(0.07), in: .rect(cornerRadius: Theme.Radius.card))
-                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card).stroke(Theme.accent.opacity(0.18), lineWidth: 0.5))
-        }
+        content.draftWellSurface()
     }
 }
 
@@ -2584,7 +2628,7 @@ struct InboxDetailView: View {
             #if DEBUG
             // `-showInboxAction draft|handoff`: open that sheet (screenshots).
             .task {
-                switch UserDefaults.standard.string(forKey: "showInboxAction") {
+                switch UserDefaults.standard.pref(.debugShowInboxAction) {
                 case "draft": drafting = true
                 case "handoff": handingOff = true
                 default: break
@@ -2786,23 +2830,16 @@ struct InboxDetailView: View {
                 base
             }
         }
-        if inSplitDetail {
-            withSwitcher
-                .safeAreaPadding(.top, DuoSplitFloatingHeader<EmptyView>.barHeight)
-                .overlay(alignment: .top) {
-                    DuoSplitFloatingHeader(title: current.title, surfaceColor: Theme.pageBackground) {
-                        if !current.isDone, layout.choice(.createTodo) == .pinned {
-                            createTodoMenu(glass: true)
-                        }
-                        if layout.shows(.detailStatus, native: shell == nil ? .pinned : .more) {
-                            detailStatusGlassButton
-                        }
-                        detailMoreMenu(glass: true)
-                    }
+        withSwitcher
+            .duoSplitDetailHeaderChrome(active: inSplitDetail, title: current.title, surfaceColor: Theme.pageBackground) {
+                if !current.isDone, layout.choice(.createTodo) == .pinned {
+                    createTodoMenu(glass: true)
                 }
-        } else {
-            withSwitcher
-        }
+                if layout.shows(.detailStatus, native: shell == nil ? .pinned : .more) {
+                    detailStatusGlassButton
+                }
+                detailMoreMenu(glass: true)
+            }
         #else
         base
         #endif
@@ -3025,14 +3062,9 @@ struct InboxDestinations: ViewModifier {
 /// swipe actions stay the list row's either way.
 private struct InboxRowLook: ViewModifier {
     func body(content: Content) -> some View {
-        if AppStyle.current.usesBeautifulUI {
-            content
-                .padding(.horizontal, Theme.Space.m)
-                .card(padding: 0)
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: Theme.Space.xs, leading: Theme.Space.l, bottom: Theme.Space.xs, trailing: Theme.Space.l))
-        } else {
+        StyleAdaptiveView {
+            content.floatingCardListRow(wrapsInCard: true, cardHorizontalPadding: Theme.Space.m)
+        } plain: {
             content
                 .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 12))
                 .themedRow()

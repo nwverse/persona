@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy/cardledger"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -174,7 +175,7 @@ func (b *BusHub) refreshOutboxCount(ctx context.Context) {
 func (b *BusHub) queued() bool { return b.out.waiting.Load() > 0 || !b.Connected() }
 
 // sendPush queues notify.request behind older items, while disconnected, or after an unconfirmed delivery.
-func (b *BusHub) sendPush(ctx context.Context, p NotifyRequest) (NotifyResult, error) {
+func (b *BusHub) sendPush(ctx context.Context, p NotifyRequest) (res NotifyResult, err error) {
 	if b.drQuarantined() {
 		return NotifyResult{}, &rpc.Error{Code: assistantwire.CodeDRQuarantined, Message: "manager is in disaster-recovery quarantine safe mode"}
 	}
@@ -183,6 +184,9 @@ func (b *BusHub) sendPush(ctx context.Context, p NotifyRequest) (NotifyResult, e
 		return NotifyResult{}, gerr
 	}
 	defer release()
+	key := p.Notification.CardOccurrence()
+	writer, _ := b.opts.Outbox.(cardledger.AttemptWriter)
+	defer func() { cardledger.Dispatch(ctx, writer, key, res, err, b.opts.Logf) }()
 	o, id := b.out, p.Notification.ID
 	var raw []byte
 	if o != nil && id != "" {
@@ -191,17 +195,17 @@ func (b *BusHub) sendPush(ctx context.Context, p NotifyRequest) (NotifyResult, e
 	if raw != nil && b.queued() && b.keepPush(ctx, id, p.Notification, raw) {
 		return NotifyResult{OK: true, Queued: true}, nil
 	}
-	var res NotifyResult
-	err := bus.ErrOffline
+	err = bus.ErrOffline
 	if peer := b.client.Peer(); peer != nil {
 		var send bool // p is this call's copy: a refused notice is dropped with it
 		if p.Notification, send = p.Notification.ForQuestionPreviewHub(b.helloNow(), time.Now(), b.service().pendingIx, i18n.PrivateCardReminder); !send {
-			return NotifyResult{}, errNotPending
+			return NotifyResult{}, cardanswer.ErrNotPending
 		}
 		res, err = buswire.Call(ctx, peer, assistantwire.NotifyMethod, p)
 	}
 	err = busError(err)
 	if err != nil && !answered(err) && raw != nil && b.keepPush(ctx, id, p.Notification, raw) {
+		cardledger.Dispatch(ctx, writer, key, res, err, b.opts.Logf)
 		return NotifyResult{OK: true, Queued: true}, nil
 	}
 	return res, err
@@ -326,7 +330,9 @@ func (b *BusHub) handOver(ctx context.Context) error {
 			return err
 		}
 		res, err := b.deliverOutbox(ctx, peer, send)
-		if err := reconcile.SaveOutboxResults(ctx, o.store, res.Notifications); err != nil {
+		batch := reconcile.ReplayBatch{Items: items, Sent: send, Stale: stale, Local: local,
+			Result: res, DeliveryErr: err, Legacy: o.legacy.Load() == peer}
+		if err := reconcile.SaveOutboxResults(ctx, o.store, batch, b.opts.Logf); err != nil {
 			return err
 		}
 		results := append(res.Notifications, local...)
@@ -388,28 +394,13 @@ func (b *BusHub) deliverOutbox(ctx context.Context, peer *rpc.Peer, items []assi
 		}
 		o.legacy.Store(peer) // a hub from before manager.outbox: one by one on this connection
 	}
-	out := assistantwire.OutboxResult{Done: []string{}}
-	for _, it := range items {
-		var err error
-		if it.Notification != nil {
-			var res NotifyResult
-			res, err = buswire.Call(ctx, peer, assistantwire.NotifyMethod, NotifyRequest{Notification: *it.Notification})
-			err = busError(err)
-			if err == nil {
-				out.Notifications = append(out.Notifications, assistantwire.LegacyOutboxNotification(it.ID, res))
-			}
-		} else {
-			err = peer.Notify(assistantwire.EventBroadcast, Broadcast{Message: it.Message})
+	return reconcile.LegacyReplay(items, func(it assistantwire.OutboxItem) (NotifyResult, error) {
+		if it.Notification == nil {
+			return NotifyResult{}, peer.Notify(assistantwire.EventBroadcast, Broadcast{Message: it.Message})
 		}
-		if err != nil && !answered(err) {
-			return out, err
-		}
-		if err != nil {
-			b.opts.Logf("outbox: %s: %v (dropped)", it.ID, err)
-		}
-		out.Done = append(out.Done, it.ID)
-	}
-	return out, nil
+		res, err := buswire.Call(ctx, peer, assistantwire.NotifyMethod, NotifyRequest{Notification: *it.Notification})
+		return res, busError(err)
+	}, b.opts.Logf)
 }
 
 // activeSourceSyncNotices validates the receipt against the active incident. A

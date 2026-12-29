@@ -449,6 +449,10 @@ func (in *AcceptedProjectMemoryInput) AddDecision(question, choice, reason strin
 	in.decisions = append(in.decisions, AcceptedProjectMemoryDecision{question: question, choice: choice, reason: reason})
 }
 
+func (in AcceptedProjectMemoryInput) settlementID() string {
+	return "accepted:" + in.todoID + ":" + in.doneAt.UTC().Format(time.RFC3339Nano)
+}
+
 // SettleAcceptedProjectMemory appends supervisor-accepted settlement records to a project's memory.jsonl, keyed
 // idempotently by accepted:<todo_id>:<done_at>. Existing unsuperseded agent_reported outcome, decision, and pitfall
 // records for the same todo are promoted via supersedes_id with verification="accepted"; when no worker records exist
@@ -469,7 +473,7 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 			s.notify(KindProject, slug, "memory")
 		}
 	}()
-	baseID := "accepted:" + in.todoID + ":" + in.doneAt.UTC().Format(time.RFC3339Nano)
+	baseID := in.settlementID()
 	recorded := in.recordedAt
 	if recorded.IsZero() {
 		recorded = time.Now().UTC()
@@ -983,6 +987,11 @@ func (e *Engine) ProjectMemoryEffective(slug string) []projectMemoryEntry {
 // projectMemoryRecordsLocked reads every valid JSONL record in chronological order along with the set of IDs.
 // Callers hold s.mu.
 func (s *Store) projectMemoryRecordsLocked(slug string) ([]ProjectMemoryRecord, map[string]bool, error) {
+	return s.readProjectMemoryLocked(slug, false)
+}
+
+// Recall cannot skip a damaged row that might contain a retirement.
+func (s *Store) readProjectMemoryLocked(slug string, strict bool) ([]ProjectMemoryRecord, map[string]bool, error) {
 	ids := map[string]bool{}
 	f, err := os.Open(s.path(KindProject, slug, "memory.jsonl"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -999,8 +1008,13 @@ func (s *Store) projectMemoryRecordsLocked(slug string) ([]ProjectMemoryRecord, 
 		if len(bytes.TrimSpace(line)) > 0 {
 			var rec ProjectMemoryRecord
 			if json.Unmarshal(line, &rec) == nil && rec.ID != "" {
+				if strict && ids[rec.ID] {
+					return nil, nil, errors.New("duplicate project memory ID")
+				}
 				out = append(out, rec)
 				ids[rec.ID] = true
+			} else if strict {
+				return nil, nil, errors.New("invalid project memory record")
 			}
 		}
 		if errors.Is(readErr, io.EOF) {

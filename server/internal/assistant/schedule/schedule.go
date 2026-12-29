@@ -489,6 +489,8 @@ type ScheduleRun struct {
 	QuietAt           time.Time `json:"quiet_at,omitzero"`
 	// WatchExtendedUntil bounds late notification correlation. The outcome write clips it to settlement time.
 	WatchExtendedUntil time.Time `json:"watch_extended_until,omitzero"`
+	// QuestionChecks names only the IDs in the task input, never the private source material.
+	QuestionChecks checkBatch `json:"question_checks,omitzero"`
 	// StateClaim is the saved state a recurring run may still replace once no watcher owns it (schedule_state.go).
 	StateClaim runStateClaim `json:"state_claim,omitzero"`
 	// Of is when the scheduler started this run (the task's LastRun then; "Run now"'s tap): a run that finishes after a
@@ -2639,7 +2641,12 @@ func (c *Component) RunDue(ctx context.Context, now time.Time) {
 	pendingDispatches, err := c.admitDueLocked(ctx, sc, batch, now)
 	sc.Mu.Unlock()
 	if err != nil {
-		c.logf("admit scheduled tasks: %v", err)
+		var uncertain *uncertainAdmission
+		if !errors.As(err, &uncertain) {
+			c.logf("admit scheduled tasks: %v", err)
+			return
+		}
+		c.reconcileAdmission(ctx, uncertain, pendingDispatches, batch.skipped)
 		return
 	}
 	for _, r := range batch.skipped {
@@ -3070,7 +3077,7 @@ func (c *Component) stateWithoutManagerCards(machine, id string) (state string, 
 		// underlying row before removing that projection on our copy.
 		raw, found := c.host.NodeSession(machine, id)
 		if d.State != proto.StateNeedsYou || !found || raw.Status != d.Status || raw.State != "" ||
-			proto.BlocksPlannedSwitch(raw) || logicalrow.HasPendingInput(&raw) {
+			!proto.InterruptedSettled(raw) || proto.BlocksPlannedSwitch(raw) || logicalrow.HasPendingInput(&raw) {
 			return "", false
 		}
 		d.State = ""
@@ -3327,6 +3334,7 @@ func (c *Component) pageRoutineRunEvidenceStatus(ctx context.Context, t Task, ru
 // recordScheduledWatchUnknown settles a delivered run whose watcher expired without observing a terminal turn. It
 // deliberately has no retry path: the turn may still finish or may already have performed its side effects.
 func (c *Component) recordScheduledWatchUnknown(ctx context.Context, t Task, run ScheduleRun, m *assistantwire.Device) error {
+	c.logf("schedule_dispatch outcome=no_terminal_result run=%s due=%s", run.ID, run.Due.UTC().Format(time.RFC3339Nano))
 	body := i18n.T(c.host.Lang(ctx), "assistant-schedule.watch_unknown")
 	run.Phase = assistantwire.ScheduleUnconfirmed
 	_, err := c.UpdateRunResultMissing(run, RunFailed, body, true, true)
@@ -3515,12 +3523,8 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		ctx           context.Context
 		cancelVerify  context.CancelFunc
 		replayed      bool
+		missingChecks bool
 	)
-	defer func() {
-		if cancelVerify != nil {
-			cancelVerify()
-		}
-	}()
 	for {
 		ended, _ := c.waitRunTurn(window.ctx, m.ID, run.SessionID, nil, watch.rebuilt || replayed, watch.baseline, working, func() context.Context {
 			return window.extend(false)
@@ -3576,7 +3580,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 			if terminalEvidence && silentRun(turnItems, t) && c.stillEnded(ctx, m.ID, run.SessionID, turnItems) {
 				text = silentTurnErrorIn(c.host.Lang(ctx))
 				run.emptyAnswer = true
-				// Its failure is pushed below. noteAsked holds back the conversation's finished pushes for the next three
+				// Its failure is pushed below. NoteAsked holds back the conversation's finished pushes for the next three
 				// minutes (notifyFinished), so the turn's own "Morning briefing · done" does not go out next to it.
 				c.host.NoteAsked(run.SessionID)
 			}
@@ -3641,7 +3645,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 			var quiet quietRunCall
 			var verifiedQuiet bool
 			if hasSession {
-				quiet, verifiedQuiet = c.QuietRunTurn(ctx, m.ID, failedSession)
+				quiet, verifiedQuiet = c.quietRunTurnForTask(ctx, t, m.ID, failedSession)
 				verifiedQuiet = verifiedQuiet && quiet.Task == t.ID
 			}
 			// A verified quiet tool result belongs to its live round even when automated messages joined that turn. Every
@@ -3663,6 +3667,17 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 					cancelVerify()
 					return
 				}
+			}
+			var checksKnown bool
+			if text, checksKnown = c.questionCheckFailure(ctx, run); !checksKnown {
+				saveStagedState = true
+				unconfirmed()
+				cancelVerify()
+				return
+			}
+			if text != "" {
+				missingChecks = true
+				break
 			}
 			if t.PageID != "" && c.pageRoutineRunEvidenceStatus(ctx, t, run, &lastPageAcceptanceLog) != "current" {
 				finishUnknown("page_evidence_noncurrent")
@@ -3701,18 +3716,19 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 				}
 			}
 			run.Phase = assistantwire.ScheduleSucceeded
+			var archiveErr error
 			if saveErr == nil {
-				c.applySavedRunSuccess(ctx, t, run, m.ID, failedSession, verifiedQuiet, quiet)
+				archiveErr = c.applySavedRunSuccess(ctx, t, run, m.ID, failedSession, verifiedQuiet, quiet)
 			}
 			delivered := true
 			if !verifiedQuiet {
 				delivered = c.relayConclusionVerified(ctx, t, run, m.ID, failedSession, "", verifiedItems, saveErr == nil, false)
 			}
-			if saveErr == nil && delivered {
+			if saveErr == nil && delivered && archiveErr == nil {
 				finishWatch()
 			} else {
-				c.host.Logf("schedule run %s settlement/delivery incomplete (saveErr=%v delivered=%v); scheduling bounded retry", run.ID, saveErr, delivered)
-				go c.retryIncompleteWatch(baseCtx, t, run, m.ID, failedSession, verifiedQuiet, quiet, verifiedItems, saveErr != nil, delivered, finishWatch)
+				c.host.Logf("schedule run %s settlement/delivery incomplete (saveErr=%v delivered=%v archiveErr=%v); scheduling bounded retry", run.ID, saveErr, delivered, archiveErr)
+				go c.retryIncompleteWatch(baseCtx, t, run, m.ID, failedSession, verifiedQuiet, quiet, verifiedItems, saveErr != nil, delivered, finishWatch, archiveErr != nil)
 			}
 			c.EndRound(m.ID, run.SessionID, t.ID, run)
 			cancelVerify()
@@ -3720,6 +3736,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		}
 		break
 	}
+	defer cancelVerify() // the failure handlers below still use the verification context
 	// Its turn failed: end the live round before any retry delay, so a later turn is not taken for this round.
 	run.Phase = assistantwire.ScheduleFailed
 	failureExit := "turn_error"
@@ -3745,9 +3762,9 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 	briefing := t.PreparedBriefing
 	now := time.Now()
 	hasPendingWake := c.hasPendingTransientWake(m.ID, run.SessionID)
-	// The runtime already tried recovery or could not safely continue. Preserve
-	// failure reporting, but never spend another retry on this logical input.
-	runtimeStopped := sessionCode == proto.TurnErrorRuntimeRetryStopped
+	// A completed turn missing source checks may already have acted. Keep
+	// outstanding checks due, but never replay the entire task to collect them.
+	runtimeStopped := missingChecks || sessionCode == proto.TurnErrorRuntimeRetryStopped
 	rec := scheduledRecovery{}
 	if !runtimeStopped && !run.Retried && !hasPendingWake && backoffCode == "" {
 		rec = c.runRecovery(ctx, m.ID, run.SessionID, failedSession, hasSession, full, now)

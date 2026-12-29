@@ -55,6 +55,7 @@
     <string name="chat_chrome_actions_title">会话操作</string>
     <string name="chat_chrome_todo">待办 · %1$s</string>
     <string name="chat_chrome_terminal">终端</string>
+    <string name="chat_chrome_git">Git</string>
     <string name="chat_chrome_resume_in_terminal">在终端里恢复</string>
     <string name="chat_chrome_resume_no_engine">%1$s 未启用终端引擎</string>
     <string name="chat_chrome_search">搜索</string>
@@ -436,7 +437,7 @@
     <string name="chat_queue_send_now_message_persona">%1$s 将立即收到这些消息，无需等待下一步。当前步骤将会停止（可后台执行的任务将转至后台继续），随后结合你的消息重新开始。</string>
     <string name="chat_queue_count">排队中 %1$d 条</string>
     <string name="chat_queue_relayed_from">来自「%1$s」：%2$s</string>
-    <string name="chat_queue_relayed_note_no_wake">随下一轮消息送达</string>
+    <string name="chat_queue_relayed_note_no_wake">未自动唤醒，你下次发消息时带上</string>
     <plurals name="chat_queue_relayed_summary">
         <item quantity="other">还有 %1$d 条别的对话在排队</item>
     </plurals>

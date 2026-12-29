@@ -98,7 +98,7 @@ func TestCodexSegmentRequiresDurableThreadBeforeReceipt(t *testing.T) {
 			t.Cleanup(func() { n.stopAssistantProcess(testThread) })
 			request := map[string]any{"operation_id": "prepare-codex", "launcher": "codex", "cwd": t.TempDir(), "title": tc.title}
 			_, err := nodeCall(t, n, "assistant.segment.prepare", request)
-			id, received := n.segmentReceipt("prepare-codex")
+			id, received := n.state.bySegmentOperation("prepare-codex")
 			if tc.refused {
 				var refusal *rpc.Error
 				if !errors.As(err, &refusal) || refusal.Code != "missing_generation" || received {
@@ -578,7 +578,7 @@ func TestPreLoadSegmentInputFlushesOnFetchState(t *testing.T) {
 	if !n.fetchState(t.Context()) {
 		t.Fatal("fetchState returned false")
 	}
-	if boundTo(n, "w1:p1") != sidC || boundTo(n, "w1:p2") != sidB || !n.readonlyRegistry().Has(token) {
+	if boundTo(n, "w1:p1") != sidC || boundTo(n, "w1:p2") != sidB || !n.readonlyReports.Make().Has(token) {
 		t.Fatal("the restore took a live pane, missed a free one, or ended a grant")
 	}
 	if !segmentInputAcceptedRPC(t, n, sid, "segment-once:from-hub") || !segmentInputAcceptedRPC(t, n, sid, "segment-input:pre-load") {

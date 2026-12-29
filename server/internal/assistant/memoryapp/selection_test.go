@@ -1,6 +1,7 @@
 package memoryapp
 
 import (
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/proto"
 	"slices"
@@ -154,22 +155,93 @@ func TestMemoryExtensionStandingBudgetStated(t *testing.T) {
 	}
 }
 
-// The unstated-place tail is part of the line for budgeting: a whole entry that no longer fits is skipped, never cut.
-func TestMemoryProvenanceTailSpendsBudget(t *testing.T) {
+// Dispatch rules carry the provenance tail without a byte ceiling; a bounded standing channel still applies its budget and keeps standing rows tail-free.
+func TestMemoryProvenanceTailBudgetByChannel(t *testing.T) {
 	where := &proto.AssistantEntryWhere{Mode: proto.AssistantEntryApplicabilityUnstated,
 		Places: []proto.AssistantEntryPlace{{Kind: proto.AssistantEntryPlaceProject, ID: "qa-a", Name: "QA Origin"}}}
 	entries := []proto.AssistantEntry{{ID: "memory-extension:qa-tail", Text: "qa body", Where: where,
 		Scope: proto.AssistantEntryScope{Executor: "any", Personal: true}}}
 	f := standingMain
+	f.role = RoleHandOffRules
 	f.memoryCheck, f.memoryMain, f.memoryRole, f.memoryLang = true, true, "main", "en"
 	f.memoryPlace = CurrentPlace(SystemPersona, "", "", "qa-main")
 	f.extensionStanding = 20
-	if got := selectTestEntries(entries, f, knownGeneral); len(got.Entries) != 0 {
-		t.Fatalf("entry over budget was carried: %+v", got.Entries)
-	}
-	f.extensionStanding = 4096
 	got := selectTestEntries(entries, f, knownGeneral)
 	if len(got.Entries) != 1 || !strings.HasSuffix(got.Entries[0].Text, " (from: QA Origin)") {
-		t.Fatalf("tail output = %+v", got.Entries)
+		t.Fatalf("dispatch rule with provenance = %+v", got.Entries)
+	}
+	f.role = RoleStanding
+	f.extensionStanding = 4
+	if got := selectTestEntries(entries, f, knownGeneral); len(got.Entries) != 0 {
+		t.Fatalf("bounded standing entry over budget was carried: %+v", got.Entries)
+	}
+	f.extensionStanding = 4096
+	got = selectTestEntries(entries, f, knownGeneral)
+	if len(got.Entries) != 1 || got.Entries[0].Text != "qa body" {
+		t.Fatalf("standing output = %+v", got.Entries)
+	}
+}
+
+func TestSelectHandoffRulesIgnoreByteBudgetButNotPolicy(t *testing.T) {
+	rules := budgetEntries(ExtensionEntryIDPrefix+"rule-", 6, 1800) // 10800 bytes, above the old 4096 ceiling
+	ext := make([]Entry, 0, len(rules)+2)
+	for _, e := range rules {
+		ext = append(ext, Entry{record: wire.MemoryEntry{ID: strings.TrimPrefix(string(e.ID), ExtensionEntryIDPrefix), Standing: true}})
+	}
+	inapplicable := proto.AssistantEntry{ID: ExtensionEntryIDPrefix + "rule-who", Text: strings.Repeat("w", 1800),
+		Who: &proto.AssistantEntryWho{Mode: proto.AssistantEntryApplicabilityLimited, Executors: []string{"leader"}}}
+	sensitive := proto.AssistantEntry{ID: ExtensionEntryIDPrefix + "rule-sensitive", Text: strings.Repeat("s", 1800)}
+	for _, e := range []proto.AssistantEntry{inapplicable, sensitive} {
+		ext = append(ext, Entry{record: wire.MemoryEntry{ID: strings.TrimPrefix(string(e.ID), ExtensionEntryIDPrefix), Standing: true}})
+	}
+	fact := budgetEntries(ExtensionEntryIDPrefix+"fact-big", 1, 1600)[0] // still over the 1536-byte fact budget
+	all := append(slices.Clone(rules), inapplicable, sensitive, fact)
+	f := NewAssembly(Scene{}, RoleHandOff, "qa alpha beta").WithBudget(StandingDefault, false)
+	f.memoryCheck, f.memoryRole = true, "worker"
+	info := func(e proto.AssistantEntry) sceneuse.InfoUse {
+		if strings.HasSuffix(string(e.ID), "rule-sensitive") {
+			return sceneuse.InfoUse{Known: true, Categories: []string{"finance"}}
+		}
+		return knownGeneral(e)
+	}
+	got, sensitiveIDs := SelectHandoff(all, f, info, testUsage, ext)
+	if want := EntryIDs(rules); !slices.Equal(EntryIDs(got), want) {
+		t.Fatalf("handoff ids = %v, want every eligible rule %v", EntryIDs(got), want)
+	}
+	if bytes := HandoffTextBytes(got); bytes <= 8192 {
+		t.Fatalf("fixture sent %d bytes, want above 8192", bytes)
+	}
+	if len(sensitiveIDs) != 0 {
+		t.Fatalf("filtered sensitive ids = %v", sensitiveIDs)
+	}
+}
+
+// Loopback direction recall only removes the conversation-level history
+// gate; the per-entry sensitivity filter still drops entries carrying a
+// sensitive category.
+func TestSelectEntitiesDropsSensitiveEntryAfterLoopbackGate(t *testing.T) {
+	pool, ok, _ := FromWire(wire.MemoryEntry{
+		ID: "clean-rule", Text: "deployment checklist", Status: "active",
+	})
+	if !ok {
+		t.Fatal("invalid clean fixture")
+	}
+	sensitive, ok, _ := FromWire(wire.MemoryEntry{
+		ID: "finance-note", Text: "private billing detail", Categories: []string{"finance"}, Status: "active",
+	})
+	if !ok {
+		t.Fatal("invalid sensitive fixture")
+	}
+	scene := NewScene("", "", nil, "").WithCallerScene(wire.MemoryCallerSceneOwnerLeader)
+	asm := NewAssembly(scene, RoleRecall, "").WithSource("", true, nil, true)
+	infoFn := func(e proto.AssistantEntry) sceneuse.InfoUse {
+		return ExtensionInfoUse(e, true, func(string) ([]string, bool) { return nil, true }, func(c []string) ([]string, bool) { return c, true })
+	}
+	ruleFn := func(info sceneuse.InfoUse, sc sceneuse.Scene) sceneuse.UsageRule {
+		return sceneuse.BaseUsage(info, sc, sceneuse.Grant{})
+	}
+	got := SelectEntities([]Entry{pool, sensitive}, asm, infoFn, ruleFn)
+	if len(got) != 1 || got[0].ID() != "clean-rule" {
+		t.Fatalf("loopback gate must not bypass per-entry sensitivity: %+v", got)
 	}
 }

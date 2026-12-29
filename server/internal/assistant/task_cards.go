@@ -19,9 +19,9 @@ type TaskCard = assistantwire.TaskCard
 // giving a later receipt another identity. Failed reads leave the projection null
 // and preserve the existing feed response and the client's last known cards.
 func (s *Service) taskCards(ctx context.Context, items []FeedItem, feedPlans map[string]*TaskPlan, activeTodos ...string) ([]TaskCard, error) {
-	plans := make(map[string]*TaskPlan, len(feedPlans))
-	for id, p := range feedPlans {
-		plans[id] = p
+	plans := feedPlans
+	if plans == nil {
+		plans = make(map[string]*TaskPlan)
 	}
 	planRefs, todoRefs := map[string]bool{}, map[string]bool{}
 	for _, id := range activeTodos {
@@ -63,24 +63,12 @@ func (s *Service) taskCards(ctx context.Context, items []FeedItem, feedPlans map
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)
-		if st := s.store(); st != nil {
-			rows, err := st.TaskPlansByID(ctx, missing)
-			if err != nil {
-				return nil, err
-			}
-			for _, row := range rows {
-				plans[row.ID] = planFromRow(row)
-			}
-		} else {
-			s.tasks.mu.Lock()
-			for _, id := range missing {
-				if p := s.tasks.plans[id]; p != nil {
-					cp := *p
-					cp.Tasks = append([]PlanTask(nil), p.Tasks...)
-					plans[id] = &cp
-				}
-			}
-			s.tasks.mu.Unlock()
+		rows, err := s.tasks.planBook.ByID(ctx, s.store(), missing)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			plans[row.ID] = planFromRow(row)
 		}
 	}
 

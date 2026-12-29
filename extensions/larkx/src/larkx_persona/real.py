@@ -12,6 +12,7 @@ import string
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -26,6 +27,21 @@ PYPI_INDEX = "https://pypi.org/simple"
 # A connection that lasted this long was fine: the next failure starts the backoff over.
 STEADY_SECONDS = 60
 BACKOFF_MOST = 60
+EMOJI_CACHE_SECONDS = 3600
+EMOJI_CATALOGUE_MOST = 500
+EMOJI_GROUPS_MOST = 30
+EMOJI_GROUP_KEYS_MOST = 200
+EMOJI_LABEL_MOST = 80
+QUICK_REACTIONS_MOST = 12
+EMOJI_KEY = re.compile(r"[a-zA-Z0-9_+-]{1,64}")
+
+# Feishu reports a message's typing status in the reaction list under this pseudo type; it is not an emoji reaction.
+TYPING_REACTION = "Typing"
+
+
+def owner_reaction_keys(types):
+    """The signed-in user's own reaction keys, without Feishu's Typing pseudo-reaction."""
+    return [str(t) for t in types or [] if t and str(t) != TYPING_REACTION]
 
 
 class Expired(Exception):
@@ -765,6 +781,155 @@ def drop_others(data_dir, prefix, keep):
             shutil.rmtree(path, ignore_errors=True)
 
 
+# Long-connection frames: Feishu compresses Frame.payload (payloadEncoding=gzip, or gzip magic with no encoding) and can
+# send JSON control frames. Decompression is bounded so a small frame cannot expand without limit.
+WS_FRAME_MOST = 16 << 20
+WS_WARNING_WINDOW = 600
+_GZIP_MAGIC = b"\x1f\x8b"
+
+
+def _inflate_bounded(data, wbits, most=WS_FRAME_MOST):
+    """Decompress one zlib/gzip stream, refusing output larger than most bytes."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise ValueError("ws frame payload is not bytes")
+    decoder = zlib.decompressobj(wbits)
+    out = decoder.decompress(bytes(data), most + 1)
+    if len(out) > most:
+        raise ValueError("ws frame payload exceeds limit")
+    while decoder.unconsumed_tail and not decoder.eof:
+        room = most + 1 - len(out)
+        if room <= 0:
+            raise ValueError("ws frame payload exceeds limit")
+        chunk = decoder.decompress(decoder.unconsumed_tail, room)
+        if not chunk:
+            break
+        out += chunk
+        if len(out) > most:
+            raise ValueError("ws frame payload exceeds limit")
+    if not decoder.eof:
+        raise ValueError("truncated compressed frame")
+    rest = decoder.flush()
+    if len(out) + len(rest) > most:
+        raise ValueError("ws frame payload exceeds limit")
+    return out + rest
+
+
+def _decode_frame_payload(payload, encoding, *, payload_type="", most=None):
+    """The Frame.payload bytes to parse, or None when the frame is JSON and must be skipped. Never returns the input
+    for an unknown encoding: raising lets the caller count one bad frame without printing its bytes."""
+    if most is None:
+        most = WS_FRAME_MOST
+    payload = bytes(payload or b"")
+    if str(payload_type or "").strip().lower() == "json":
+        return None
+    enc = str(encoding or "").strip().lower()
+    if enc == "json":
+        return None
+    if enc == "gzip":
+        return _inflate_bounded(payload, 16 + zlib.MAX_WBITS, most)
+    if enc == "":
+        if payload[:2] == _GZIP_MAGIC:
+            return _inflate_bounded(payload, 16 + zlib.MAX_WBITS, most)
+        return payload
+    if enc in ("deflate", "zlib"):
+        return _inflate_bounded(payload, zlib.MAX_WBITS, most)
+    if enc in ("identity", "pb"):
+        return payload
+    raise ValueError("unknown ws frame payload encoding")
+
+
+def _proto_value(value, name, default=None):
+    if isinstance(value, dict):
+        return value.get(name, default)
+    return getattr(value, name, default)
+
+
+def _message_dict(value):
+    """A wire Message (or an API dictionary) as the camelCase dictionary _decode_raw_message reads."""
+    if isinstance(value, dict):
+        return value
+    if value is None:
+        return {}
+    out = {}
+    for name in ("id", "type", "fromId", "fromType", "createTime", "createTimeMs", "content", "rootId",
+                 "parentId", "chatId", "channelId", "cid", "position", "threadId", "isRemoved",
+                 "isNoTraceRemoved", "isDeleted", "chatType"):
+        if hasattr(value, name):
+            out[name] = getattr(value, name)
+    for name in ("atOutChatterIds", "atUserIdList"):
+        if hasattr(value, name):
+            out[name] = list(getattr(value, name) or [])
+    return out
+
+
+def _unique_ids(values):
+    out, seen = [], set()
+    for value in values or ():
+        if value is None:
+            continue
+        text = str(value).strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+    return out
+
+
+def _packets_by_sid(response):
+    packets = response.get("packets") if isinstance(response, dict) else getattr(response, "packets", None)
+    if packets is None:
+        return {}
+    out = {}
+    if hasattr(packets, "items"):
+        for key, value in packets.items():
+            out[str(key)] = value
+            sid = str(_proto_value(value, "sid", "") or "")
+            if sid and sid not in out:
+                out[sid] = value
+        return out
+    if isinstance(packets, (list, tuple)):
+        for index, value in enumerate(packets):
+            sid = str(_proto_value(value, "sid", "") or index)
+            out.setdefault(sid, value)
+    return out
+
+
+def _pulled_messages(response):
+    raw = response.get("messages") if isinstance(response, dict) else getattr(response, "messages", None)
+    if raw is None:
+        return []
+    items = []
+    if hasattr(raw, "items"):
+        for key, value in raw.items():
+            v = _message_dict(value)
+            if not v.get("id") and key not in (None, ""):
+                v = dict(v, id=str(key))
+            items.append(v)
+        return items
+    if isinstance(raw, (list, tuple)):
+        for value in raw:
+            if value is not None:
+                items.append(_message_dict(value))
+    return items
+
+
+def _i18n_text(value):
+    """Text from an I18nVal (defaultVal, or its first non-empty i18nVals value) or an I18nText (defaultText)."""
+    if not isinstance(value, dict):
+        return ""
+    candidates = [value.get("defaultVal")]
+    localized = value.get("i18nVals")
+    if isinstance(localized, dict):
+        candidates.extend(localized.values())
+    candidates.append(value.get("defaultText"))
+    for candidate in candidates:
+        if isinstance(candidate, dict):
+            candidate = candidate.get("defaultVal") or candidate.get("defaultText")
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return ""
+
+
 class RealBackend:
     Expired = Expired
 
@@ -778,6 +943,15 @@ class RealBackend:
         self._save = None
         self._extract_key = None
         self._lark = None
+        self._clock = time.monotonic
+        self._ws_warning_start = None
+        self._ws_warning_counts = {}
+        self._emoji_lock = threading.Lock()
+        self._emoji_cache = None
+        self._emoji_cache_at = 0.0
+        self._quick_cache = None
+        self._quick_cache_at = 0.0
+        self._emoji_account = None
 
     def hook_locale(self):
         """Return (region, locale) for command hook payloads without network calls."""
@@ -859,8 +1033,32 @@ class RealBackend:
         return HubAuth(Path(os.devnull))
 
     def _persist(self):
+        self._sync_emoji_account(self._account_id())
         if self._save is not None:
             self._save(self._credentials())
+
+    def _account_id(self):
+        auth = self._auth
+        return str(auth.user_id) if auth is not None else None
+
+    def _clear_emoji_caches(self):
+        """Forget the signed-out account's emoji labels and MRU."""
+        with self._emoji_lock:
+            self._emoji_cache = None
+            self._emoji_cache_at = 0.0
+            self._quick_cache = None
+            self._quick_cache_at = 0.0
+            self._emoji_account = None
+
+    def _sync_emoji_account(self, account):
+        """Keep the emoji caches only for the account they were learned from."""
+        with self._emoji_lock:
+            if self._emoji_account != account:
+                self._emoji_cache = None
+                self._emoji_cache_at = 0.0
+                self._quick_cache = None
+                self._quick_cache_at = 0.0
+                self._emoji_account = account
 
     def _credentials(self):
         a = self._auth
@@ -875,6 +1073,7 @@ class RealBackend:
         """The client for self._auth, and who it is."""
         self._client = self._lark.LarkClient(self._auth)
         user = str(self._auth.user_id)
+        self._sync_emoji_account(user)
         return {"id": user, "name": "%s（用户 …%s）" % (self._auth.region.label, user[-4:])}
 
     def restore(self, saved):
@@ -919,13 +1118,14 @@ class RealBackend:
         self._auth = None
         self._qr = None
         self._save = None
+        self._clear_emoji_caches()
 
     def listen(self, on_message, on_link, stop):
         """Holds the long connection until stop, reconnecting with a growing wait."""
         wait = 1
 
-        async def received(msg):
-            await asyncio.to_thread(on_message, normalize(msg, self._extract_key))
+        async def received(message):
+            await asyncio.to_thread(on_message, message)
 
         while not stop.is_set():
             client, began = self._client, time.time()
@@ -945,18 +1145,285 @@ class RealBackend:
             stop.wait(wait)
             wait = min(wait * 2, BACKOFF_MOST)
 
-    @staticmethod
-    def _run(client, received, stop):
+    def _run(self, client, received, stop):
         async def until_stopped():
-            task = asyncio.ensure_future(client.connect_websocket(received))
-            while not task.done():
-                if stop.is_set():
+            task = asyncio.ensure_future(self._receive_ws(client, received, stop))
+            try:
+                while not task.done():
+                    if stop.is_set():
+                        break
+                    await asyncio.sleep(0.2)
+                if not task.done():
                     task.cancel()
-                    return
-                await asyncio.sleep(1)
-            task.result()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    if not stop.is_set() and not task.cancelled():
+                        raise
+            finally:
+                if not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
 
         asyncio.run(until_stopped())
+
+    async def _receive_ws(self, client, received, stop):
+        import websockets
+        from larkx.proto import lark_all_pb2 as L
+        from larkx.proto import proto_pb2 as P
+
+        url = client.build_ws_url()
+        async with websockets.connect(url) as ws:
+            heartbeat = asyncio.create_task(client.heartbeat_loop(ws))
+            receive = asyncio.create_task(self._receive_frames(ws, client, received, P, L, stop))
+            try:
+                done, _ = await asyncio.wait({receive, heartbeat}, return_when=asyncio.FIRST_COMPLETED)
+                error = None
+                for task in (receive, heartbeat):
+                    if task in done and not task.cancelled():
+                        found = task.exception()
+                        if found is not None and (error is None or self._auth_expired(found)):
+                            error = found
+                if error is not None:
+                    raise error
+                # A heartbeat that ends on its own (normally or by error) must not leave a silent connection open.
+                if heartbeat in done:
+                    raise ConnectionError("ws heartbeat stopped")
+            finally:
+                for task in (receive, heartbeat):
+                    if not task.done():
+                        task.cancel()
+                for task in (receive, heartbeat):
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        pass
+
+    async def _receive_frames(self, ws, client, received, P, L, stop):
+        async for raw in ws:
+            if stop.is_set():
+                return
+            await self._handle_ws_raw(raw, ws, client, received, P, L)
+
+    def _auth_expired(self, error):
+        cls = getattr(self._lark, "AuthExpired", None)
+        if isinstance(cls, type) and isinstance(error, cls):
+            return True
+        return type(error).__name__ == "AuthExpired"
+
+    def _warn_ws(self, stage, error):
+        """Rate-limited, metadata-only warnings: stage, exception class and counts, never frame bytes or message data."""
+        key = (stage, type(error).__name__)
+        now = self._clock()
+        if self._ws_warning_start is None or now - self._ws_warning_start >= WS_WARNING_WINDOW:
+            if self._ws_warning_start is not None and self._ws_warning_counts:
+                counts = self._ws_warning_counts
+                total = sum(counts.values())
+                parts = " ".join("stage=%s error=%s count=%d" % (stage_name, error_name, count)
+                                 for (stage_name, error_name), count in sorted(counts.items()))
+                print("larkx: ws frame errors window=%ds total=%d %s" % (WS_WARNING_WINDOW, total, parts),
+                      file=sys.stderr, flush=True)
+            self._ws_warning_start = now
+            self._ws_warning_counts = {key: 1}
+            print("larkx: ws frame error stage=%s error=%s count=1" % key, file=sys.stderr, flush=True)
+        else:
+            counts = self._ws_warning_counts
+            counts[key] = counts.get(key, 0) + 1
+
+    async def _handle_ws_raw(self, raw, ws, client, received, P, L):
+        try:
+            frame = P.Frame()
+            frame.ParseFromString(raw)
+            encoding = getattr(frame, "payloadEncoding", "") or ""
+            payload_type = getattr(frame, "payloadType", "") or ""
+            payload = getattr(frame, "payload", b"") or b""
+        except Exception as error:
+            if self._auth_expired(error):
+                raise
+            self._warn_ws("frame", error)
+            return
+        try:
+            decoded = _decode_frame_payload(payload, encoding, payload_type=payload_type)
+        except Exception as error:
+            if self._auth_expired(error):
+                raise
+            self._warn_ws("decode", error)
+            return
+        if decoded is None:
+            return
+        try:
+            packet = P.Packet()
+            packet.ParseFromString(decoded)
+        except Exception as error:
+            if self._auth_expired(error):
+                raise
+            self._warn_ws("packet", error)
+            return
+        sid = getattr(packet, "sid", "") or ""
+        if sid:
+            try:
+                await client.send_ack(ws, sid)
+            except Exception as error:
+                if self._auth_expired(error):
+                    raise
+                self._warn_ws("ack", error)
+                return
+        try:
+            cmd = int(getattr(packet, "cmd", 0) or 0)
+        except (TypeError, ValueError):
+            return
+        payload = getattr(packet, "payload", b"") or b""
+        try:
+            if cmd == 6:
+                await self._handle_push_messages(payload, client, received, L)
+            elif cmd == 6000:
+                await self._handle_push_sid(payload, client, received, L)
+            elif cmd == 134:
+                await self._handle_batch_copy(payload, client, received, L)
+        except Exception as error:
+            if self._auth_expired(error):
+                raise
+            stage = {6: "push_messages", 6000: "push_sid", 134: "batch_copy"}[cmd]
+            self._warn_ws(stage, error)
+
+    async def _emit_live(self, norm, received):
+        try:
+            await received(norm)
+        except Exception as error:
+            if self._auth_expired(error):
+                raise
+            self._warn_ws("dispatch", error)
+
+    async def _handle_push_messages(self, payload, client, received, L):
+        request = L.messages.PushMessagesRequest()
+        request.ParseFromString(payload)
+        at_me_map = getattr(request, "messagesAtMe", None)
+        if at_me_map is None:
+            at_me_map = {}
+        messages = getattr(request, "messages", None)
+        if messages is None:
+            messages = {}
+        for key, msg in list(messages.items()):
+            try:
+                v = _message_dict(msg)
+                msg_id = str(v.get("id") or "")
+                at_me = bool(at_me_map.get(key) or at_me_map.get(str(key)) or at_me_map.get(msg_id))
+                norm = await asyncio.to_thread(self._decode_live_message, v, client, at_me=at_me)
+                await self._emit_live(norm, received)
+            except Exception as error:
+                if self._auth_expired(error):
+                    raise
+                self._warn_ws("message", error)
+
+    async def _handle_push_sid(self, payload, client, received, L):
+        inner = L.improto.Packet()
+        inner.ParseFromString(payload)
+        sids = _unique_ids([getattr(inner, "sid", "")] + list(getattr(inner, "compactedSids", []) or []))
+        if not sids:
+            return
+        try:
+            response = await asyncio.to_thread(client.api, "improto.PullPacketsBySidsRequest", {"sids": sids})
+        except Exception as error:
+            if self._auth_expired(error):
+                raise
+            self._warn_ws("push_sid_pull", error)
+            return
+        packets = _packets_by_sid(response)
+        ordered, seen = [], set()
+        for sid in sids:
+            if sid in packets and sid not in seen:
+                seen.add(sid)
+                ordered.append(packets[sid])
+        for sid, packet in packets.items():
+            if sid not in seen:
+                seen.add(sid)
+                ordered.append(packet)
+        for packet in ordered:
+            try:
+                if int(_proto_value(packet, "cmd", 0) or 0) != 6:
+                    continue
+                body = _proto_value(packet, "payload", b"") or b""
+                await self._handle_push_messages(body, client, received, L)
+            except Exception as error:
+                if self._auth_expired(error):
+                    raise
+                self._warn_ws("push_sid_packet", error)
+
+    async def _handle_batch_copy(self, payload, client, received, L):
+        batch = L.messages.PushBatchCopyMessages()
+        batch.ParseFromString(payload)
+        ids = _unique_ids(list(getattr(batch, "messageIds", []) or []))
+        last = None
+        has_last = False
+        if hasattr(batch, "HasField"):
+            try:
+                has_last = batch.HasField("lastMessage")
+            except Exception:
+                has_last = False
+        if not has_last and getattr(batch, "lastMessage", None) is not None and not hasattr(batch, "HasField"):
+            has_last = True
+        if has_last:
+            last = _message_dict(getattr(batch, "lastMessage", None))
+            if not any(last.get(key) for key in ("id", "chatId", "channelId", "content")):
+                last = None
+        last_id = str(last.get("id") or "") if last else ""
+        missing = [message_id for message_id in ids if message_id != last_id]
+        pulled = []
+        if missing:
+            try:
+                response = await asyncio.to_thread(
+                    client.api, "messages.PullMessagesByIdsRequest", {"messageIds": missing})
+            except Exception as error:
+                if self._auth_expired(error):
+                    raise
+                self._warn_ws("batch_copy_pull", error)
+                response = None
+            pulled = _pulled_messages(response)
+        raw_items = ([last] if last is not None else []) + pulled
+        decoded, seen_ids = [], set()
+        for v in raw_items:
+            try:
+                message_id = str(v.get("id") or "")
+                if message_id and message_id in seen_ids:
+                    continue
+                norm = await asyncio.to_thread(self._decode_live_message, v, client)
+                if message_id:
+                    seen_ids.add(message_id)
+                decoded.append(norm)
+            except Exception as error:
+                if self._auth_expired(error):
+                    raise
+                self._warn_ws("batch_copy_message", error)
+        decoded.sort(key=lambda item: int(item.get("position") or 0))
+        for norm in decoded:
+            await self._emit_live(norm, received)
+
+    @staticmethod
+    def _thread_chat_for(client, v):
+        try:
+            chat_type, msg_type = v.get("chatType", 0), v.get("type", 0)
+            if isinstance(chat_type, bool) or isinstance(msg_type, bool):
+                return False
+            chat_type = int(chat_type) if isinstance(chat_type, (int, float)) or str(chat_type).isdigit() else 0
+            msg_type = int(msg_type) if isinstance(msg_type, (int, float)) or str(msg_type).isdigit() else 0
+            if chat_type != 2 or msg_type == 6 or _clean_id(v.get("rootId")):
+                return False
+            chat = str(v.get("chatId") or v.get("channelId") or "")
+            if not chat or not hasattr(client, "is_thread_chat"):
+                return False
+            return bool(client.is_thread_chat(chat))
+        except Exception:
+            return False
+
+    def _decode_live_message(self, v, client, *, at_me=None):
+        chat = str(v.get("chatId") or v.get("channelId") or "")
+        thread_chat = self._thread_chat_for(client, v)
+        return self._decode_raw_message(v, chat, thread_chat, at_me=at_me)
 
     def send(self, chat, text, root, mentions=(), reply_in_thread=True, *, plain_reply_to=None, plain=False):
         # Keep LarkAgentX's single-TEXT fast path when there are neither explicit mentions nor Markdown formatting,
@@ -1176,7 +1643,8 @@ class RealBackend:
             for reaction in item.get("reactions") or []:
                 key = str(reaction.get("type") or "")
                 count = reaction.get("count")
-                if re.fullmatch(r"[a-zA-Z0-9_+-]{1,64}", key) and type(count) is int and count > 0:
+                if (key != TYPING_REACTION and re.fullmatch(r"[a-zA-Z0-9_+-]{1,64}", key)
+                        and type(count) is int and count > 0):
                     out.setdefault(mid, {})[key] = count
                     if me and me in (str(uid) for uid in reaction.get("userIds") or []):
                         mine.setdefault(mid, []).append(key)
@@ -1194,7 +1662,8 @@ class RealBackend:
                 continue
             for r in item.get("reactions") or []:
                 kind = str(r.get("type") or "")
-                if kind and me in [str(u) for u in r.get("userIds") or []] and kind not in out[msg_id]:
+                if (kind and kind != TYPING_REACTION and me in [str(u) for u in r.get("userIds") or []]
+                        and kind not in out[msg_id]):
                     out[msg_id].append(kind)
         return out
 
@@ -1206,6 +1675,114 @@ class RealBackend:
         req.messageId = str(msg_id)
         req.reactionType = key
         self._client._gateway_post(builders.wrap_packet(cmd, req, generate_long_request_id()))
+
+    def quick_reactions(self):
+        """The user's most used reaction keys, in order, from the account's MRU list."""
+        account = self._account_id()
+        self._sync_emoji_account(account)
+        now = self._clock()
+        with self._emoji_lock:
+            if self._quick_cache is not None and now - self._quick_cache_at < EMOJI_CACHE_SECONDS:
+                return list(self._quick_cache)
+        try:
+            resp = self._api_call("reactions.PullUserMRUReactionsRequest", {})
+        except Exception:
+            return []
+        keys = []
+        raw = resp.get("userMruReactions") if isinstance(resp, dict) else None
+        if isinstance(raw, list):
+            for key in raw:
+                if isinstance(key, str) and EMOJI_KEY.fullmatch(key) and key not in keys:
+                    keys.append(key)
+                    if len(keys) >= QUICK_REACTIONS_MOST:
+                        break
+        if not keys:
+            return []
+        with self._emoji_lock:
+            # A response that arrives after a sign-in switch belongs to the previous account and is not cached.
+            if self._emoji_account == account and (account is None or self._account_id() == account):
+                self._quick_cache, self._quick_cache_at = keys, self._clock()
+        return list(keys)
+
+    def emoji_catalogue(self):
+        """The account's emoji keys with labels and panel groups, or {} when unavailable."""
+        account = self._account_id()
+        self._sync_emoji_account(account)
+        now = self._clock()
+        with self._emoji_lock:
+            if self._emoji_cache is not None and now - self._emoji_cache_at < EMOJI_CACHE_SECONDS:
+                return self._emoji_cache
+        catalogue = self._fetch_emoji_catalogue()
+        if not catalogue:
+            return {}
+        with self._emoji_lock:
+            # A response that arrives after a sign-in switch belongs to the previous account and is not cached.
+            if self._emoji_account == account and (account is None or self._account_id() == account):
+                self._emoji_cache, self._emoji_cache_at = catalogue, self._clock()
+        return catalogue
+
+    def _fetch_emoji_catalogue(self):
+        try:
+            resp = self._api_call("reactions.PullEmojiResourcesRequest", {"currentVersion": 0})
+        except Exception:
+            return {}
+        resources = resp.get("emojiResources") if isinstance(resp, dict) else None
+        if not isinstance(resources, list):
+            return {}
+        emojis, aliases = {}, {}
+        for res in resources:
+            if len(emojis) >= EMOJI_CATALOGUE_MOST:
+                break
+            if not isinstance(res, dict) or res.get("isDeleted"):
+                continue
+            key = res.get("key")
+            if not isinstance(key, str) or not EMOJI_KEY.fullmatch(key) or key in emojis:
+                continue
+            text = res.get("i18nText")
+            label = text.get("defaultText") if isinstance(text, dict) else None
+            label = label.strip() if isinstance(label, str) else ""
+            emojis[key] = {"label": (label or key)[:EMOJI_LABEL_MOST]}
+            skins = res.get("skinKeys")
+            if isinstance(skins, list):
+                for skin in skins:
+                    if isinstance(skin, str) and EMOJI_KEY.fullmatch(skin) and skin not in emojis:
+                        aliases.setdefault(skin, key)
+        if not emojis:
+            return {}
+        try:
+            panel = self._api_call("reactions.PullEmojiPanelRequest", {})
+        except Exception:
+            panel = {}
+        groups, titles = [], set()
+        order = panel.get("emojisOrder") if isinstance(panel, dict) else None
+        for group in order if isinstance(order, list) else []:
+            if len(groups) >= EMOJI_GROUPS_MOST:
+                break
+            if not isinstance(group, dict):
+                continue
+            keys = []
+            entries = group.get("keys")
+            for entry in entries if isinstance(entries, list) else []:
+                if len(keys) >= EMOJI_GROUP_KEYS_MOST:
+                    break
+                if not isinstance(entry, dict) or not isinstance(entry.get("key"), str):
+                    continue
+                raw = entry["key"]
+                key = raw if raw in emojis else aliases.get(raw)
+                if key and key not in keys:
+                    keys.append(key)
+            if not keys:
+                continue
+            title = _i18n_text(group.get("title"))
+            if not title or title in titles:
+                title = next((name for name in ("Feishu", "Custom", "More") if name not in titles), "")
+                if not title:
+                    title = "More %d" % len(titles)
+            titles.add(title)
+            groups.append({"title": title[:EMOJI_LABEL_MOST], "keys": keys})
+        if not groups:
+            groups = [{"title": "Feishu", "keys": list(emojis)}]
+        return {"emojis": emojis, "groups": groups}
 
     def create_chat(self, user):
         chat = self._client.create_chat(user)
@@ -1240,13 +1817,14 @@ class RealBackend:
                 raise RateLimitedError("upstream rate limited", retry_ms) from e
             raise
 
-    def _decode_raw_message(self, v, chat, thread_chat, *, pos_fallback=0):
+    def _decode_raw_message(self, v, chat, thread_chat, *, pos_fallback=0, at_me=None):
         from larkx.proto import decoders
         message_type = decoders.enum_to_int(v.get("type", 0))
         chat_type = decoders.enum_to_int(v.get("chatType", 0))
         summary, data = decoders.decode_message_content(message_type, v.get("content", b""))
-        root_id = v.get("rootId") or ""
-        scope, anchor = decoders.resolve_scope(v.get("id"), message_type, chat_type, root_id, v.get("threadId") or "",
+        root_id = _clean_id(v.get("rootId"))
+        thread_id = _clean_id(v.get("threadId"))
+        scope, anchor = decoders.resolve_scope(v.get("id"), message_type, chat_type, root_id, thread_id,
                                                thread_chat)
         me = str((self._auth and self._auth.user_id) or "")
         at_ids = set()
@@ -1255,7 +1833,9 @@ class RealBackend:
                 s = str(item or "").strip()
                 if s and s != "0":
                     at_ids.add(s)
-        at_me = bool(me and me in at_ids)
+        at_me_flag = bool(me and me in at_ids)
+        if at_me is not None:
+            at_me_flag = at_me_flag or bool(at_me)
         at_all = any(x.lower() in ("all", "ou_all") for x in at_ids)
         created = v.get("createTimeMs") or v.get("createTime")
         norm = normalize({
@@ -1264,9 +1844,9 @@ class RealBackend:
             "from_id": v.get("fromId"), "from_type": v.get("fromType"),
             "chat_id": str(v.get("chatId") or v.get("channelId") or chat),
             "chat_type": chat_type, "scope": scope, "anchor": anchor,
-            "at_me": at_me, "at_all": at_all, "is_removed": bool(v.get("isRemoved")),
+            "at_me": at_me_flag, "at_all": at_all, "is_removed": bool(v.get("isRemoved")),
             "is_deleted": bool(v.get("isDeleted") or v.get("isNoTraceRemoved")),
-            "root_id": root_id, "parent_id": v.get("parentId") or "",
+            "root_id": root_id, "parent_id": _clean_id(v.get("parentId")),
             "position": v.get("position") or pos_fallback,
             "create_time": created, "content": summary, "content_data": data,
         }, self._extract_key)
@@ -1572,6 +2152,141 @@ class RealBackend:
             out.append(self._decode_raw_message(v, chat, thread_chat))
         return out
 
+    def pins(self, chat, limit=20):
+        """A chat's pinned messages, newest first (pin.PullChatPinsRequest), with sender names and decoded text."""
+        chat_id = _pin_id(chat, "chat_id")
+        count = max(1, min(_pin_number(limit, 20), 100))
+        resp = self._api_call("pin.PullChatPinsRequest", {
+            "chatId": chat_id, "count": count,
+            "isPullUserAllPin": True, "withMessages": True}) or {}
+        by_id = {}
+        raw_pined = resp.get("pinedMessages") or {}
+        if hasattr(raw_pined, "items"):
+            pairs = raw_pined.items()
+        elif isinstance(raw_pined, (list, tuple)):
+            pairs = [(None, item) for item in raw_pined]
+        else:
+            pairs = ()
+        for key, raw in pairs:
+            value = _message_dict(raw)
+            if not isinstance(value, dict):
+                continue
+            for ident in (value.get("id"), key):
+                text_id = str(ident or "").strip()
+                if text_id:
+                    by_id.setdefault(text_id, value)
+        me = ""
+        if self._auth is not None:
+            user = getattr(self._auth, "user_id", "")
+            if isinstance(user, (str, int)) and not isinstance(user, bool):
+                me = str(user)
+        names = {}
+        budget = [10]
+
+        def sender_name(sender):
+            if not sender:
+                return ""
+            if sender in names:
+                return names[sender]
+            name = ""
+            lookup = getattr(self._client, "get_user_name", None)
+            if callable(lookup) and budget[0] > 0:
+                budget[0] -= 1
+                try:
+                    got = lookup(sender, str(chat_id))
+                    if isinstance(got, str) and got.strip() and len(got.strip()) <= 256:
+                        name = got.strip()
+                except Exception:
+                    name = ""
+            names[sender] = name
+            return name
+
+        raw_pins = resp.get("pins") or []
+        if hasattr(raw_pins, "values"):
+            raw_pins = list(raw_pins.values())
+        elif not isinstance(raw_pins, (list, tuple)):
+            raw_pins = []
+        decoders = None
+        out = []
+        for pin in raw_pins:
+            if not isinstance(pin, dict) or _pin_number(pin.get("deletedTime")):
+                continue
+            mid = str(pin.get("messageId") or "").strip()
+            value = by_id.get(mid) or {}
+            if not isinstance(value, dict):
+                value = {}
+            msg_type, text = 0, ""
+            if value:
+                if decoders is None:
+                    from larkx.proto import decoders as decoders_module
+                    decoders = decoders_module
+                msg_type = decoders.enum_to_int(value.get("type", 0))
+                text, _ = decoders.decode_message_content(msg_type, value.get("content", b""))
+            sender = str(value.get("fromId") or "").strip()
+            created = value.get("createTime") or value.get("createTimeMs") or pin.get("createTime")
+            out.append({
+                "pin_id": str(pin.get("id") or "").strip(),
+                "message_id": mid,
+                "sender": sender,
+                "sender_name": sender_name(sender),
+                "mine": bool(me and sender == me),
+                "type_name": decoders.MSG_TYPE_NAMES.get(msg_type, "") if (value and decoders) else "",
+                "text": text or "",
+                "create_time": _pin_seconds(created),
+            })
+        out.sort(key=lambda p: p["create_time"] or 0, reverse=True)
+        return out
+
+    def _pin_write(self, req_name, payload):
+        try:
+            return self._api_call(req_name, payload)
+        except (Expired, RateLimitedError, SendRejectedError):
+            raise
+        except Exception as e:
+            response = getattr(e, "response", None)
+            status = getattr(response, "status_code", None)
+            if isinstance(status, int) and not isinstance(status, bool) and 400 <= status < 500:
+                raise SendRejectedError(status=status) from e
+            raise
+
+    def pin_add(self, chat, message_id):
+        """Pin one message in a chat (pin.PutPinRequest)."""
+        chat_id = _pin_id(chat, "chat_id")
+        mid = _pin_id(message_id, "message_id")
+        self._pin_write("pin.PutPinRequest", {"chatId": chat_id, "messageId": mid})
+        return True
+
+    def pin_remove(self, chat, message_id):
+        """Unpin one message: look up the pin id by message id, then delete that pin.
+
+        Only the DeletePinRequest can change the pin. Any failure while reading the pin (other than a rate limit
+        or an explicit refusal) is a PinPreparationError, so the caller knows nothing was sent and may retry.
+        """
+        chat_id = _pin_id(chat, "chat_id")
+        mid = _pin_id(message_id, "message_id")
+        try:
+            resp = self._api_call("pin.PullPinsByMessageIDsRequest", {"messageIds": [mid]}) or {}
+            raw = resp.get("pins") or {}
+            if hasattr(raw, "values"):
+                raw = list(raw.values())
+            elif not isinstance(raw, (list, tuple)):
+                raw = []
+            pins = [p for p in raw if isinstance(p, dict) and not _pin_number(p.get("deletedTime"))]
+            if not pins:
+                raise SendPreparationError("message is not pinned")
+            pin = pins[0]
+            pin_id = _pin_id(pin.get("id"), "pin_id")
+            raw_chat = pin.get("chatId")
+            pin_chat = chat_id
+            if raw_chat not in (None, "", 0, "0"):
+                pin_chat = _pin_id(raw_chat, "chat_id")
+        except (Expired, RateLimitedError, SendRejectedError, SendPreparationError):
+            raise
+        except Exception as e:
+            raise PinPreparationError("could not read the message's pin") from e
+        self._pin_write("pin.DeletePinRequest", {"id": pin_id, "chatId": pin_chat})
+        return True
+
     def chat_info(self, chat):
         return _chat_info(self._client.get_chat_info(chat))
 
@@ -1584,7 +2299,14 @@ class RealBackend:
         scope = "owner_dm" if (type(kind) is int and kind == 1) or kind == "P2P" else "unknown"
         if (type(kind) is int and kind in (2, 3)) or kind in ("GROUP", "TOPIC_GROUP"):
             scope = "group"
-        return {"scope": scope, "name": info.get("name") or ""}
+        proof = {"scope": scope, "name": info.get("name") or ""}
+        # Only a regular group or a direct chat can receive a plain cross-connector post.
+        if scope != "unknown" and info.get("openChatId"):
+            from .feed import classify_chat
+            chat_kind, _, topic = classify_chat(info)
+            if chat_kind in ("dm", "group") and not topic and info.get("chatMode") in (None, 0, 1, "0", "1", "DEFAULT"):
+                proof["open_chat_id"] = info["openChatId"]
+        return proof
 
     def outbound_user_dm(self, user):
         """Read-only lookup of the existing P2P chat for an exact user id.
@@ -2242,6 +2964,10 @@ class SendPreparationError(ValueError):
     """Building the message failed before the gateway was called."""
 
 
+class PinPreparationError(RuntimeError):
+    """Reading a message's pin for unpinning failed before any pin write was sent; nothing changed."""
+
+
 def _validate_forward_id(value, name):
     if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*", value):
         raise SendPreparationError("%s must be a non-empty numeric string" % name)
@@ -2262,6 +2988,41 @@ def _forwarded_message_id(response):
         if entry.message.id:
             return entry.message.id
     return ""
+
+
+def _pin_id(value, name):
+    if isinstance(value, bool) or value is None or isinstance(value, float):
+        raise SendPreparationError("%s must be a numeric int64 id" % name)
+    text = str(value).strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", text):
+        raise SendPreparationError("%s must be a numeric int64 id" % name)
+    number = int(text)
+    if number > 0x7FFFFFFFFFFFFFFF:
+        raise SendPreparationError("%s must be a numeric int64 id" % name)
+    return number
+
+
+def _pin_number(value, default=0):
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return default
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text and re.fullmatch(r"-?[0-9]+", text):
+            return int(text)
+    return default
+
+
+def _pin_seconds(value):
+    number = _pin_number(value)
+    if number <= 0:
+        return 0
+    return number // 1000 if number > 10 ** 12 else number
 
 
 class SendRejectedError(RuntimeError):

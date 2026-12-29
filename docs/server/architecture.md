@@ -1299,6 +1299,14 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   are let through beside the other per-conversation tools in `mcpCallWithOrigin` (all in `fleet_tools.go` but
   `ToolsFor`, in `dispatch_guard.go`): home_terminal_read (`server/internal/assistant/hometerm`, #24424). The
   component holds its state in its registration's closure, so the `Service` keeps no field for it.
+- **A package's own tools** (#44874). The schedule, the computers (`devicelist/machinetools`), the models, the saved
+  repositories (`repository/catalogtools`) and the views each keep one table of their tools, name and answer, in the
+  order the assistant lists them. The package's module registers the table, `assembly.RegisterTools` gives it the
+  questions only the root answers, and `assembly.ToolNames` puts each package's names after a named central tool, so
+  the list and the reserved names come from the same table. Such a tool is added with a line of that table and its
+  file in `internal/prompts/mcp`; `views/tools_drill_test.go` runs that drill and
+  `TestCentralFilesNameNoModuleTool` keeps the names out of `tools.go`. A registered tool still passes every check of
+  `mcpCallWithOrigin`, `tool` and the start of `runTool`, in their order (`TestModuleToolsKeepTheirCheckOrder`).
 - **Settled turn.** `Kernel.TurnSettled(func(ctx, agentref.Ref))`: `turnEnded` parses the session once with
   `agentrefadapt.FromWire` and, inside its `!meeting` branch, runs the hooks after the settle delay
   (`server/internal/assistant/seam_slots.go`). Ids that name no session run no hook and are logged as they came: that
@@ -1428,7 +1436,7 @@ A central list with a seam takes no new name. `server/internal/archguard/central
   - the top-level declarations of `prompts/assistant.go`, a method as `Type.Method`;
   - the `proto.Features` literal, by each entry's source text (`"locale"`, `FeatureTodoSendState`);
   - the keys of the `extwire.RouteScopes` literal in `extwire/scopes.go`, by their source text (`"GET /api/v1/kb/{kind}"`);
-  - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `views.PageToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the existing `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
+  - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `source.ToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the existing `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
 
   Each later seam's PR adds its own list's row. That PR shows a planted entry failing and a registered one passing.
 - **Pending names**: `python3 scripts/test/name_freezes.py pending` lists the names that open PRs add, read from their
@@ -1945,22 +1953,24 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   values: the rows' timeout and the waiting window, whether the manager holds a card live, whether a card has a journal
   entry and that entry's end, a card's end in the history, whether the hub keeps prepared cards' settings and their
   apply and discard (so `BusHub` keeps those methods unexported), and the executors of the families whose code is the
-  root's, so neither the fleet's book, the journal's entries nor `RepositoryBinding` is in its signatures. The fleet's
-  pending cards stay the root's: the wire file moves a card's deadline, rehydrates a restored card and checks the
-  journal's live waiting card under the fleet's lock, and the component decides. So do the families whose code is the
-  root's: a repository's binding, a change to one of the assistant's own settings, and the message send, whose input and
+  root's, so neither the fleet's book, the journal's entries nor `RepositoryBinding` is in its signatures. The
+  pending cards are `cardbook`'s, which the flows call directly (`ResolvePort.Cards`). The families whose code is the
+  root's stay there: a repository's binding, a change to one of the assistant's own settings, and the message send, whose input and
   meta records, builder and executor stay beside the outbound sender, because `outbound_messages.go` builds the same
   records for its live card and the component would export them as records with exported fields. `settings_tool.go`
   compiles unchanged through a one-line forwarder. The root's restart tests run the durable cards through a whole
   `Service` and stay in the root, unchanged; the component's own tests run on a `platformtest.FakeBase` with an
   in-memory `prepared_approvals` store.
-- **The active cards** are still the root's (`fleetBook.interactions`, #42495): this is a transitional state, and only
-  their reads are narrowed. Code outside the card files reads copies, `cardView`, `sessionCardViews` and
-  `activeCardViews` (`fleet_ix.go`, projected to `fleetstate.ActiveCardView`), or asks the fleet book a question; no
-  reader gets a live card or the map. What decides a claim, an answer right, a wait's identity or a handover, every
-  write, and the list publishing keep their own section under `fleet.mu`. Each function that touches the map is listed
-  by name in `server/internal/archguard/testdata/card_access.txt`, which only shrinks (`TestCardAccessOnlyShrinks`).
-  The schedule names a wait itself (`schedule.WaitKey`) from facts the fleet book reads at one moment
+- **The active cards** are `assistant/conversation/cardbook`: the table, its lock and everything decided under it, the
+  approvals' process-local state and the escalations with them. Registering, claiming, handing over, answering,
+  withdrawing, expiring, ending and restoring a card are each one operation of `cardbook.Book`, which checks, changes,
+  saves and puts back within one hold of the lock. A `*cardbook.Card` names one occurrence and has no readable field; a
+  newer card under the same ID is another one. Reads return copies (`View`, `Views`, `ViewsOn`, `ViewsOf`). The lock comes
+  after the relay queues' and before the session list's (`fleet.mu`) or `screencard.Book`'s, and is never taken while
+  either is held. A decision that needs a session's state reads it through `cardbook.Sessions` with both held. Who a card
+  waits with is decided by `assistant/conversation/cardroute`, which only `cardbook` calls. No root function reaches the
+  table, so `server/internal/archguard/testdata/card_access.txt` is empty (`TestCardAccessOnlyShrinks`).
+  The schedule names a wait itself (`schedule.WaitKey`) from facts read at one moment
   (`schedule.CardWaits`), and asks the questions' own book for a conversation's own question
   (`schedule.OwnQuestions`): the two keep different cards and match machines differently, so they are not one count.
 - **The Inbox's chat visibility boundary on tool calls** is `assistant/inboxvisibility` (#7891): which source a chat
@@ -2046,13 +2056,23 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   `TestOutboundRulesStayWithTheirOwners` keeps the decisions out of the root by name, and the adapter without a branch.
 - **The Inbox's item record** is `assistant/inbox/record` (#43790): `InboxItem` with the types it stores, how the list and
   the item's own page show it, and every decision that reads or changes that one row only. It takes no lock and does no
-  storage: the inbox's book, still in the root, holds the items, and calls the record under its lock. The exported
+  storage: the ledger (below) holds the items, and the record is called under its lock. The exported
   fields are the stored ones. What only this process knows of an item stays unexported and is used through operations
   named for their meaning (`runtime.go`), because undoing a failed write copies the exported fields by reflection and
   must leave the rest alone. The root keeps same-name aliases in `aliases_inbox.go`, a file that only shrinks. What
   stays in the root needs more than the row: `authorizeExternalReview` reads the caller and `keepToldOthers` uses the
   task package. Archguard's `TestInboxRecordStaysWithItsOwner` keeps the moved names out of the root, and locks,
   storage and goroutines out of the record.
+- **The Inbox's ledger** is `assistant/inbox/ledger` (#43790): the items and their lock, the load, the order of the saves,
+  the undo of a failed write, the filings under way, the running round, and the user's mutes and policies. It uses the
+  record and the pure rules only, and names no source and no flow. It asks for the rest through small interfaces
+  (`ports.go`): `Core` (store, clock, language, log), `Flows` (what the flows keep beside the items), `After` (what
+  follows a stored save) and `Titles`. `inbox_module.go` assembles it. Its locks, outermost first: rounds, saves, the
+  store's transaction, the items; under the items' lock nothing waits, reads or writes a store. The flows still in the
+  root look at the items under `Hold` and `Held` (`held.go`), which hand out live items and so are transitional: each
+  function that uses them is listed with the step that takes it away in `server/internal/archguard/testdata/inbox_hold.txt`,
+  a list that only shrinks. Archguard's `TestInboxLedgerStaysWithItsOwner` keeps the moved state out of the root and the
+  names of sources and flows out of the ledger; `TestInboxHoldsAreListed` holds the list.
 - **Guests and visitors**: `guest.go` has what the root knows of a guest, an outward reader and a visitor whatever the
   channel (the walk back to a visitor's root is `requestrole.VisitorTree`); `larkx_dm.go` is the Lark private-DM
   adapter in one block, which tells two facts of its own (`visitorGuest`, `visitorKept`). `guest.go` imports nothing of
@@ -2073,12 +2093,19 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   long it is worth sending. What such a feature keeps beside the queue in `relayState` (the wake cap and the notes of
   `keptwatch`, the conclusions of `scheduledrun`, the failures of `deploymentwake`, the cards' wakes, supervision's
   pending signals, the conversations a conversation opened) is saved in the same write and not interpreted.
-  Two operations are there. `Receiver.Wake` moves quiet messages into the queue at their time: with rows of their own,
+  A message enters a queue by `Enqueue` (it may join one that waits; the caller says whether a failed save gives it back
+  or keeps it in memory for a later save), `Receiver.EnqueueOnce` (saved, and there once) or `EnqueueNoted` (with a note
+  its feature keeps, such as the 24 hours of a deployment failure). `Outbox` is what one feature still has to say
+  together with the queues its messages wait in: `Register`, `Settle`, `Restore`, `Withdraw`, `WithdrawAll`, `Replace`,
+  `Revise`, `Move` and `Reassign` each change both in one save, and never take out or reword a message that is being
+  sent or may have arrived. Supervision's signals go through it; which of them still hold, how two become one and which
+  may be taken back is `supervisequeue`'s (`queued.go`). `Receiver.Wake` moves quiet messages into the queue at their time: with rows of their own,
   the queue is saved first and the rows are deleted after it, so a stop in between repeats a message and never loses
   one, and the wake done again finds the message queued and only deletes the rows. `Receiver.Release` moves all of them
   when the owner asks: queue, rows and wakes in one transaction. Which messages are due and how several become one is
-  `keptwatch`'s (`move.go`). The state and its lock are still the root's; `relayReceiver` in `conversation_fanout.go`
-  lends them to the package, and moves with them last. Archguard's `TestRelayStateAccess` lists every root function
+  `keptwatch`'s (`move.go`). The state and its lock are still the root's; `relayReceiver` in
+  `conversation_fanout.go`, `relayStock` in `state_cas.go` and `relayQueues` in `supervise_signals.go` lend them to the
+  package, and move with them last. Archguard's `TestRelayStateAccess` lists every root function
   that touches them, by field and by type, so that an alias counts too.
 - **The idle fresh_segment rotation** is `assistant/autofresh` (#7891): the minute loop over the main conversation and
   the direction leaders the policy names, the fences a conversation passes before it rotates (idle long enough, no
@@ -3177,10 +3204,14 @@ does not count, so the ratchets measure state, not only files:
   session compare something with one CLI, launcher or terminal host, or call into one CLI's package. The counts are in
   `session_op_branches.txt` and only fall. A CLI joins an operation through `agentexec`'s interface for it (`Starter`,
   `Sender`, `Interrupter`, `Stopper`): the connection that runs the session holds the driver, and the node looks up the
-  session's owner, not its CLI. `session.interrupt` works this way for plugins and Codex app-servers (`turnOwner`,
-  `sessionexec.InterruptReply`). The check reads `handleMethod`, the functions its own code was split into (a start's
-  `prepareSessionStart` and `startSession`, listed in the test) and one level of calls below an operation's branch; its
-  comment says what it does not see.
+  session's owner, not its CLI. `session.interrupt` works this way for plugins, Codex app-servers and terminals
+  (`turnOwner`, `sessionexec.InterruptReply`). The check reads `handleMethod`, the functions its own code was split into
+  (a start's `prepareSessionStart` and `startSession`, listed in the test) and one level of calls below an operation's
+  branch; its comment says what it does not see.
+- **Session records**: `TestSessionRecordAccess` (`server/internal/archguard/record_access_test.go`) lists in
+  `record_access.txt` each function outside `session_state.go` that touches a field of the record store, its locks among
+  them. The list only gets shorter. Other code reads records through named queries there, which return copies, and
+  changes them through its operations.
 
 With `CI_BASE_SHA` every count is also held to the merge base. `python3 scripts/ci/lower_baselines.py --only
 node-root,node-globals,node-interface-width,node-interface-escapes` lowers the baselines; nothing raises them.

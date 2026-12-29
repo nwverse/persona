@@ -64,6 +64,10 @@ func (in statusArgs) validate() error {
 }
 
 func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
+	return describeActionWithToken(name, raw, "")
+}
+
+func describeActionWithToken(name string, raw json.RawMessage, token string) (map[string]any, error) {
 	var summary string
 	switch name {
 	case "clickup_create_task":
@@ -74,9 +78,9 @@ func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
 		if err := in.validate(); err != nil {
 			return nil, err
 		}
-		summary = "Create ClickUp task in list " + in.ListID + "\nTitle: " + in.Name
+		summary = "Create ClickUp task in list " + redactedInline(in.ListID, token) + "\nTitle: " + redactedInline(in.Name, token)
 		if in.Description != "" {
-			summary += "\nDescription: " + in.Description
+			summary += "\nDescription: " + redactedMultiline(in.Description, token)
 		}
 	case "clickup_update_status":
 		var in statusArgs
@@ -86,7 +90,7 @@ func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
 		if err := in.validate(); err != nil {
 			return nil, err
 		}
-		summary = "Update ClickUp task " + in.TaskID + " to status " + in.Status
+		summary = "Update ClickUp task " + redactedInline(in.TaskID, token) + " to status " + redactedInline(in.Status, token)
 	default:
 		return nil, fmt.Errorf("unknown action %q", name)
 	}
@@ -95,6 +99,7 @@ func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
 
 func (a *app) doAction(ctx context.Context, requestID, name string, raw json.RawMessage) (map[string]any, error) {
 	c, hub, store := a.snapshot()
+	var preflight func(context.Context) error
 	var fn func() (string, error)
 	var keyArgs any
 	switch name {
@@ -107,23 +112,32 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 			return nil, err
 		}
 		keyArgs = in
-		me, err := c.user(ctx)
-		if err != nil {
-			return nil, err
-		}
-		list, err := c.list(ctx, in.ListID)
-		if err != nil {
-			return nil, err
-		}
-		if list.Archived {
-			return nil, errors.New("cannot create a task in an archived ClickUp list")
+		var assigneeID int64
+		preflight = func(pctx context.Context) error {
+			me, err := c.user(pctx)
+			if err != nil {
+				a.recordFor(c, err)
+				return err
+			}
+			list, err := c.list(pctx, in.ListID)
+			if err != nil {
+				a.recordFor(c, err)
+				return err
+			}
+			if list.Archived {
+				return errors.New("cannot create a task in an archived ClickUp list")
+			}
+			assigneeID = me.ID
+			return nil
 		}
 		fn = func() (string, error) {
-			item, err := c.createTask(ctx, in.ListID, me.ID, in.Name, in.Description)
+			item, err := c.createTask(ctx, in.ListID, assigneeID, in.Name, in.Description)
 			if err != nil {
+				a.recordFor(c, err)
 				return "", err
 			}
-			return "Created ClickUp task " + item.ID + ": " + item.Name, nil
+			a.recordFor(c, nil)
+			return "Created ClickUp task " + redactedInline(item.ID, c.token) + ": " + redactedInline(item.Name, c.token), nil
 		}
 	case "clickup_update_status":
 		var in statusArgs
@@ -136,20 +150,21 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 		keyArgs = in
 		fn = func() (string, error) {
 			if _, err := c.updateStatus(ctx, in.TaskID, in.Status); err != nil {
+				a.recordFor(c, err)
 				return "", err
 			}
-			return "Updated ClickUp task " + in.TaskID + " to status " + in.Status, nil
+			a.recordFor(c, nil)
+			return "Updated ClickUp task " + redactedInline(in.TaskID, c.token) + " to status " + redactedInline(in.Status, c.token), nil
 		}
 	default:
 		return nil, fmt.Errorf("unknown action %q", name)
 	}
 	keyData, _ := json.Marshal(keyArgs)
-	text, err := store.commitContext(ctx, requestID, name+":"+string(keyData), fn)
+	text, replayed, err := store.commitWithPreflight(ctx, requestID, name+":"+string(keyData), preflight, fn)
 	if err != nil {
 		return nil, err
 	}
-	a.recordFor(c, nil)
-	if hub != nil {
+	if !replayed && hub != nil {
 		_ = hub.Invalidate(pageUI)
 	}
 	return map[string]any{"text": text}, nil

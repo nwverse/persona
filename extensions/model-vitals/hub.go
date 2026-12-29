@@ -152,6 +152,7 @@ type app struct {
 	known      []hubMachine
 	knownAt    time.Time
 	lastSyncAt time.Time
+	initGen    uint64
 }
 
 func newApp(dir string) *app {
@@ -177,6 +178,7 @@ func hubProgram(a *app) ext.Program {
 			"node": func(context.Context, string, json.RawMessage) (any, error) {
 				return map[string]any{}, nil
 			},
+			ext.ConnectorNamespace: a.connectorMethods(),
 		},
 	}
 }
@@ -216,6 +218,7 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 	_ = saveHubState(a.dir, st)
 
 	a.hub = hub
+	oldLister := a.lister
 	if hub != nil {
 		a.nodes = rpcNodes{hub: hub}
 		a.pressure = hub
@@ -237,12 +240,17 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 	a.known = nil
 	a.knownAt = time.Time{}
 	a.lastSyncAt = time.Time{}
+	a.initGen++
 
 	stop := make(chan struct{})
 	a.stop = stop
+	startLoop := len(cfg.Machines) > 0 && a.nodes != nil
 	a.mu.Unlock()
 
-	if len(cfg.Machines) > 0 && a.nodes != nil {
+	if hc, ok := oldLister.(*hubClient); ok && hc != nil && hc.client != nil {
+		hc.client.CloseIdleConnections()
+	}
+	if startLoop {
 		go a.syncLoop(stop)
 	}
 	return nil, nil
@@ -322,6 +330,7 @@ func (a *app) pressureSyncGap(ctx context.Context) time.Duration {
 func (a *app) fetchKnownMachines(ctx context.Context) []hubMachine {
 	a.mu.Lock()
 	lister := a.lister
+	gen := a.initGen
 	stale := lister != nil && (a.knownAt.IsZero() || a.now().Sub(a.knownAt) > hubMachinesCacheTTL)
 	known := slices.Clone(a.known)
 	a.mu.Unlock()
@@ -335,6 +344,9 @@ func (a *app) fetchKnownMachines(ctx context.Context) []hubMachine {
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.initGen != gen || a.lister != lister {
+		return slices.Clone(a.known)
+	}
 	if err == nil {
 		a.known = list
 		a.knownAt = a.now()
@@ -352,10 +364,10 @@ func (a *app) syncAll(ctx context.Context, callTimeout time.Duration) bool {
 	defer a.syncMu.Unlock()
 
 	a.mu.Lock()
+	gen := a.initGen
 	selected := slices.Clone(a.cfg.Machines)
 	tz := a.cfg.Timezone
 	nodes := a.nodes
-	dir := a.dir
 	now := a.now()
 	a.mu.Unlock()
 
@@ -373,19 +385,22 @@ func (a *app) syncAll(ctx context.Context, callTimeout time.Duration) bool {
 		byID[m.ID] = m
 	}
 
+	candidates := make([]string, 0, len(selected))
+	for _, id := range selected {
+		if info, hasInfo := byID[id]; hasInfo && !info.Online {
+			continue
+		}
+		candidates = append(candidates, id)
+	}
+
 	gap := a.pressureSyncGap(ctx)
 	changed := false
-	attempted := 0
 
-	for _, id := range selected {
+	for idx, id := range candidates {
 		if ctx.Err() != nil {
 			break
 		}
-		info, hasInfo := byID[id]
-		if hasInfo && !info.Online {
-			continue
-		}
-		if attempted > 0 && gap > 0 {
+		if idx > 0 && gap > 0 {
 			timer := time.NewTimer(gap)
 			select {
 			case <-ctx.Done():
@@ -394,9 +409,23 @@ func (a *app) syncAll(ctx context.Context, callTimeout time.Duration) bool {
 			case <-timer.C:
 			}
 		}
-		attempted++
 
-		cctx, cancel := context.WithTimeout(ctx, callTimeout)
+		perCall := callTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				break
+			}
+			left := len(candidates) - idx
+			if left > 1 {
+				share := remaining / time.Duration(left)
+				if share > 0 && share < perCall {
+					perCall = share
+				}
+			}
+		}
+
+		cctx, cancel := context.WithTimeout(ctx, perCall)
 		var snap Snapshot
 		err := nodes.Call(cctx, id, "vitals.sync", nodeSyncParams{Timezone: zone}, &snap)
 		cancel()
@@ -404,31 +433,49 @@ func (a *app) syncAll(ctx context.Context, callTimeout time.Duration) bool {
 			continue
 		}
 
+		info, hasInfo := byID[id]
 		name := id
 		if hasInfo && strings.TrimSpace(info.Name) != "" {
 			name = strings.TrimSpace(info.Name)
 		}
 
 		a.mu.Lock()
+		if a.initGen != gen || !slices.Contains(a.cfg.Machines, id) {
+			a.mu.Unlock()
+			continue
+		}
+		curNow := a.now()
+		_, curZone := resolveLocationAt(a.cfg.Timezone, curNow)
+		if curZone != zone {
+			a.mu.Unlock()
+			continue
+		}
 		if a.state == nil {
 			a.state = newHubState()
 		}
+		curDir := a.dir
 		a.state.Machines[id] = machineRecord{
 			ID:       id,
 			Name:     name,
-			SyncedAt: a.now().UTC(),
+			SyncedAt: curNow.UTC(),
 			Snapshot: snap,
 		}
-		pruneHubState(a.state, a.cfg.Machines, a.now(), zone)
-		_ = saveHubState(dir, a.state)
-		a.lastSyncAt = a.now()
+		pruneHubState(a.state, a.cfg.Machines, curNow, curZone)
+		_ = saveHubState(curDir, a.state)
+		a.lastSyncAt = curNow
 		a.mu.Unlock()
 		changed = true
 	}
 
 	if changed {
-		snap := a.mergedSnapshot(ctx)
-		_ = saveSnapshotJSON(dir, snap)
+		a.mu.Lock()
+		stillCurrent := a.initGen == gen
+		curDir := a.dir
+		a.mu.Unlock()
+		if stillCurrent {
+			snap := a.mergedSnapshot(ctx)
+			_ = saveSnapshotJSON(curDir, snap)
+		}
 	}
 	return changed
 }
@@ -461,9 +508,12 @@ func (a *app) mergedSnapshot(ctx context.Context) Snapshot {
 	selected := slices.Clone(a.cfg.Machines)
 	tz := a.cfg.Timezone
 	now := a.now()
-	records := make(map[string]machineRecord, len(a.state.Machines))
-	for k, v := range a.state.Machines {
-		records[k] = v
+	records := map[string]machineRecord{}
+	if a.state != nil {
+		records = make(map[string]machineRecord, len(a.state.Machines))
+		for k, v := range a.state.Machines {
+			records[k] = v
+		}
 	}
 	a.mu.Unlock()
 
@@ -522,10 +572,11 @@ func mergeMachineSnapshots(
 			}
 		}
 		ms.Partial = rec.Snapshot.Partial
-		ms.Errors = rec.Snapshot.Errors
+		recErrors := min(max(rec.Snapshot.Errors, int64(0)), MaxCounterVal)
+		ms.Errors = recErrors
 		machines = append(machines, ms)
 
-		totalErrors += rec.Snapshot.Errors
+		totalErrors = satAddNonNeg(totalErrors, recErrors)
 		if rec.Snapshot.Partial {
 			anyPartial = true
 		}
@@ -534,7 +585,9 @@ func mergeMachineSnapshots(
 			if s.Runtime == "" {
 				continue
 			}
-			sourceFiles[s.Runtime] += s.Files
+			if s.Files > 0 {
+				sourceFiles[s.Runtime] = satAddNonNeg(sourceFiles[s.Runtime], s.Files)
+			}
 			if s.LastAt != "" {
 				if t, err := time.Parse(time.RFC3339, s.LastAt); err == nil {
 					if t.After(sourceLatest[s.Runtime]) {
@@ -545,12 +598,12 @@ func mergeMachineSnapshots(
 		}
 
 		for _, row := range rec.Snapshot.Rows {
-			if row.Date < cutoff || row.Date > today {
+			if !isValidYMD(row.Date) || row.Date < cutoff || row.Date > today || !countersConsistent(row.Counters) {
 				continue
 			}
 			k := aggKey{
 				Date:    row.Date,
-				Runtime: row.Runtime,
+				Runtime: SafeRuntime(row.Runtime),
 				Model:   SafeLabel(row.Model, false),
 				Effort:  SafeLabel(row.Effort, true),
 			}
@@ -640,9 +693,19 @@ func pruneHubState(st *hubState, selected []string, now time.Time, tzName string
 			delete(st.Machines, id)
 			continue
 		}
-		filtered := rec.Snapshot.Rows[:0]
+		needsFilter := false
 		for _, row := range rec.Snapshot.Rows {
-			if row.Date >= cutoff && row.Date <= today {
+			if !isValidYMD(row.Date) || row.Date < cutoff || row.Date > today {
+				needsFilter = true
+				break
+			}
+		}
+		if !needsFilter {
+			continue
+		}
+		filtered := make([]AggRow, 0, len(rec.Snapshot.Rows))
+		for _, row := range rec.Snapshot.Rows {
+			if isValidYMD(row.Date) && row.Date >= cutoff && row.Date <= today {
 				filtered = append(filtered, row)
 			}
 		}

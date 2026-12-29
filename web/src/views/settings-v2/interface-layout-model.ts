@@ -80,6 +80,7 @@ import {
 } from "../sidebar-placements";
 import { DEFAULT_USAGE_POPOVER, USAGE_POPOVER_REGION } from "../usage-popover-placements";
 import {
+  COMPOSER_QUOTA_RING_ID,
   getWorkbenchRegion,
   limitConfigForScope,
   OVERVIEW_PLACEMENT_ID_BY_SECTION,
@@ -111,7 +112,6 @@ export const COPY_TARGET_OPTIONS: readonly CopyTargetOption[] = [
   { scope: uIPlacementScope("regular"), labelKey: "settings-ui-layout.scope_all_regular" },
   { scope: uIPlacementScope("compact"), labelKey: "settings-ui-layout.scope_all_compact" },
   { scope: uIPlacementScope("global"), labelKey: "settings-ui-layout.scope_global" },
-  { scope: uIPlacementScope("macos:regular"), labelKey: "settings-ui-layout.scope_macos_regular" },
   { scope: uIPlacementScope("ios:compact"), labelKey: "settings-ui-layout.scope_ios_compact" },
   { scope: uIPlacementScope("ios:regular"), labelKey: "settings-ui-layout.scope_ios_regular" },
   { scope: uIPlacementScope("android:compact"), labelKey: "settings-ui-layout.scope_android_compact" },
@@ -189,9 +189,11 @@ function orderComposerCatalog(
   };
 
   for (const id of canonicalOrder) {
+    if (id === "core/composer.model") pushIfPresent(COMPOSER_QUOTA_RING_ID);
     pushIfPresent(id);
     if (id === "core/composer.model") pushIfPresent(COMPOSER_VOICE_CALL);
   }
+  pushIfPresent(COMPOSER_QUOTA_RING_ID);
   pushIfPresent(COMPOSER_VOICE_CALL);
   for (const item of items) pushIfPresent(item.id);
   return ordered;
@@ -229,6 +231,15 @@ export function groupComposerWorkbenchItems(resolved: ResolvedWorkbenchRegion): 
   for (const row of plan.bottomBar) take(row.id, bottom);
   for (const row of plan.overflow) take(row.id, more);
   for (const row of plan.hidden) take(row.id, hidden);
+
+  // The quota ring is mounted inside its own lazy chunk rather than the first-screen composer
+  // layout resolver, so insert it explicitly ahead of the model control in the right group.
+  const quotaRing = byId.get(COMPOSER_QUOTA_RING_ID);
+  if (quotaRing && !placed.has(COMPOSER_QUOTA_RING_ID)) {
+    placed.add(COMPOSER_QUOTA_RING_ID);
+    if (quotaRing.visibility === "hidden") hidden.push(quotaRing);
+    else right.unshift(quotaRing);
+  }
 
   // Preserve any catalog entry omitted by planComposerBuckets (e.g. unadopted hidden voice call or menu-tucked trigger).
   for (const entry of resolved.items) {
@@ -310,8 +321,28 @@ export function indentChoicesAt(
   );
 }
 
+/** Web regions whose controls keep their place, so an order would change nothing. */
+const FIXED_PLACE_REGIONS = new Set<string>([
+  "core/composer.attachment-preview-tools",
+  "core/message.attachment-actions",
+  "core/conversation.side-chat-actions",
+  "core/conversation.search-topics-and-pins",
+  "core/extensions.published-pages-toolbar",
+  "core/knowledge.toolbar",
+  "core/execution.pool-studio-actions",
+  "core/devices.screen-sharing-toolbar",
+  "core/shell.desktop-and-spatial-chrome",
+]);
+
 export function supportsWorkbenchReorder(regionId: string): boolean {
-  return regionId !== CONVERSATION_CHROME_REGION && regionId !== "core/message.more";
+  return (
+    regionId !== CONVERSATION_CHROME_REGION &&
+    !FIXED_PLACE_REGIONS.has(regionId) &&
+    regionId !== "core/message.more" &&
+    // Fixed header slots and the overflow menu keep their native position; visibility only.
+    regionId !== "core/conversation.header-actions" &&
+    regionId !== "core/conversation.header-overflow"
+  );
 }
 
 /** A template covers a shared count with this where Web releases none (`uiplacements/template.go`). */

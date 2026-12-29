@@ -21,12 +21,6 @@ func canOmitPage(key string) bool {
 	return key != "" && ValidStartPage(key)
 }
 
-// DefaultSidebarEnabled lists the built-in pages shown until the user hides them. Tasks and Personal To-dos stand in
-// To-dos' place while it is split.
-func DefaultSidebarEnabled() []string {
-	return []string{"home", "inbox", "todos", "tasks", "personal-todos", "kb", "machines", "routines", "settings"}
-}
-
 func checkSidebarEnabled(keys []string) error {
 	if len(keys) > PagesMost {
 		return fmt.Errorf("sidebar_enabled: at most %d pages", PagesMost)
@@ -107,4 +101,35 @@ func EditSidebarEnabled(stored []string, op, page string) ([]string, error) {
 		return nil, fmt.Errorf("unknown sidebar operation %q", op)
 	}
 	return keys, checkSidebarEnabled(keys)
+}
+
+// ShowPages updates the stored arrangement for a shortcut announced by the
+// assistant. Only its placement changes. Visibility remains the owner's choice.
+func (r *Record) ShowPages(keys []string) (bool, error) {
+	pages := Pages{Order: []string{}, Shown: []string{}, Hidden: []string{}}
+	if r.Pages != nil {
+		pages = *r.Pages
+	}
+	shown := slices.Clone(pages.Shown)
+	for _, k := range keys {
+		if !slices.Contains(shown, k) {
+			shown = append(shown, k)
+		}
+	}
+	hidden := slices.DeleteFunc(slices.Clone(pages.Hidden), func(k string) bool { return slices.Contains(keys, k) })
+	if len(shown) == len(pages.Shown) && len(hidden) == len(pages.Hidden) {
+		return false, nil
+	}
+	pages.Shown, pages.Hidden = shown, hidden
+	if pages.Order == nil {
+		pages.Order = []string{}
+	}
+	if pages.Hidden == nil {
+		pages.Hidden = []string{}
+	}
+	if err := pages.Check(); err != nil {
+		return false, err
+	}
+	r.Pages = &pages
+	return true, nil
 }

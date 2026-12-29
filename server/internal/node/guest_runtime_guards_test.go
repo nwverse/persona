@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -47,6 +48,44 @@ func attachTestConns(n *Node, conns ...*runtimeConn) {
 	for _, h := range conns {
 		n.runtimes.conns[h.serial] = h
 	}
+}
+
+// serveTestSock serves node.sock to other processes until the test ends, and says where.
+func serveTestSock(t *testing.T, n *Node) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "guest-")
+	mustNoErr(t, err)
+	path, done := filepath.Join(dir, "n.sock"), make(chan struct{})
+	ln, err := net.Listen("unix", path)
+	mustNoErr(t, err)
+	t.Cleanup(func() { _ = ln.Close(); <-done; _ = os.RemoveAll(dir) })
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go n.serveSock(context.Background(), conn)
+		}
+	}()
+	return path
+}
+
+// askTestSock is what node.sock answers req from a caller it cannot identify.
+func askTestSock(t *testing.T, n *Node, req map[string]any) []byte {
+	t.Helper()
+	a, b := net.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); n.serveSock(context.Background(), a) }()
+	raw, _ := json.Marshal(req)
+	_, err := b.Write(append(raw, '\n'))
+	mustNoErr(t, err)
+	line, err := bufio.NewReader(b).ReadBytes('\n')
+	_ = b.Close()
+	<-done
+	mustNoErr(t, err)
+	return line
 }
 
 func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
@@ -539,10 +578,10 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		if got := n.guestOf(subID); len(got) != 2 || !slices.Contains(got, "agent_read") || !slices.Contains(got, "kb_search") {
 			t.Fatalf("guestOf(%q) = %v, want [agent_read kb_search]", subID, got)
 		}
-		if n.guestToolAllowed(subID, "owner_secret_tool") {
+		if nodeassistant.W122GuestToolAllowed(w122GuestDeps{n: n}, subID, "owner_secret_tool") {
 			t.Fatal("guestToolAllowed allowed non-guest tool for guest @sub1")
 		}
-		if !n.guestToolAllowed(subID, "agent_read") {
+		if !nodeassistant.W122GuestToolAllowed(w122GuestDeps{n: n}, subID, "agent_read") {
 			t.Fatal("guestToolAllowed rejected allowed tool for guest @sub1")
 		}
 
@@ -1787,31 +1826,7 @@ func TestGuestRuntimeGuardsRound11Regressions(t *testing.T) {
 		h.assistantPIDs = map[string]int{guestID: os.Getpid()}
 		attachTestConns(n, h)
 
-		sockDir, err := os.MkdirTemp("/tmp", "pr11-")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-		sockPath := filepath.Join(sockDir, "n.sock")
-		ln, err := net.Listen("unix", sockPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		srvDone := make(chan struct{})
-		defer func() {
-			_ = ln.Close()
-			<-srvDone
-		}()
-		go func() {
-			defer close(srvDone)
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				go n.serveSock(context.Background(), conn)
-			}
-		}()
+		sockPath := serveTestSock(t, n)
 
 		for _, kind := range []string{"launcher.env", "launcher.pi", "secret.env"} {
 			c, err := net.Dial("unix", sockPath)
@@ -2061,26 +2076,7 @@ func TestGuestRuntimeGuardsRound12Regressions(t *testing.T) {
 		// Revoke non-guest worker (guestCaller=false, closedRuntimeWorkerCaller=true).
 		n.runtimes.demoteAttestedWorker(h, inboxID)
 
-		sockDir, err := os.MkdirTemp("/tmp", "pr12-")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-		sockPath := filepath.Join(sockDir, "n.sock")
-		ln, err := net.Listen("unix", sockPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ln.Close()
-		go func() {
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				go n.serveSock(context.Background(), conn)
-			}
-		}()
+		sockPath := serveTestSock(t, n)
 
 		send := func(payload string) map[string]any {
 			t.Helper()
@@ -2679,22 +2675,7 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 
 		callSock := func(req map[string]any) map[string]any {
 			t.Helper()
-			a, b := net.Pipe()
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				n.serveSock(context.Background(), a)
-			}()
-			raw, _ := json.Marshal(req)
-			if _, err := b.Write(append(raw, '\n')); err != nil {
-				t.Fatal(err)
-			}
-			line, err := bufio.NewReader(b).ReadBytes('\n')
-			_ = b.Close()
-			<-done
-			if err != nil {
-				t.Fatal(err)
-			}
+			line := askTestSock(t, n, req)
 			var out map[string]any
 			if err := json.Unmarshal(line, &out); err != nil {
 				t.Fatalf("unmarshal %s: %v", line, err)
@@ -2719,31 +2700,7 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 
 		// Downgraded assistant=true from an unrelated local process over Unix socket must also be denied.
 		if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
-			sockDir, err := os.MkdirTemp("/tmp", "pr16-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-			sockPath := filepath.Join(sockDir, "n.sock")
-			ln, err := net.Listen("unix", sockPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			srvDone := make(chan struct{})
-			defer func() {
-				_ = ln.Close()
-				<-srvDone
-			}()
-			go func() {
-				defer close(srvDone)
-				for {
-					conn, err := ln.Accept()
-					if err != nil {
-						return
-					}
-					go n.serveSock(context.Background(), conn)
-				}
-			}()
+			sockPath := serveTestSock(t, n)
 			callUnix := func(req map[string]any) map[string]any {
 				t.Helper()
 				c, err := net.Dial("unix", sockPath)
@@ -2905,26 +2862,13 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 		}
 
 		// node.sock mcp.call naming revoked roomUUID must also be denied without hitting Hub.
-		a, b := net.Pipe()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			n.serveSock(context.Background(), a)
-		}()
-		raw, _ := json.Marshal(map[string]any{
+		line := askTestSock(t, n, map[string]any{
 			"kind":       "mcp.call",
 			"session_id": roomUUID,
 			"assistant":  false,
 			"name":       "meeting_lines",
 			"args":       map[string]any{},
 		})
-		_, _ = b.Write(append(raw, '\n'))
-		line, err := bufio.NewReader(b).ReadBytes('\n')
-		_ = b.Close()
-		<-done
-		if err != nil {
-			t.Fatal(err)
-		}
 		if !strings.Contains(string(line), `"is_error":true`) {
 			t.Fatalf("node.sock mcp.call(revoked roomUUID) succeeded: %s", string(line))
 		}
@@ -3156,22 +3100,9 @@ func TestGuestRuntimeGuardsRound17Regressions(t *testing.T) {
 		if !isGuest || !isRoom || len(tools) != 0 {
 			t.Fatalf("after restart guestSessionInfo(roomUUID) = (guest=%v, room=%v, tools=%v), want (true, true, nil)", isGuest, isRoom, tools)
 		}
-		a, b := net.Pipe()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			n2.serveSock(context.Background(), a)
-		}()
-		raw, _ := json.Marshal(map[string]any{
+		line := askTestSock(t, n2, map[string]any{
 			"kind": "mcp.call", "session_id": roomUUID, "assistant": false, "name": "meeting_lines", "args": map[string]any{},
 		})
-		_, _ = b.Write(append(raw, '\n'))
-		line, err := bufio.NewReader(b).ReadBytes('\n')
-		_ = b.Close()
-		<-done
-		if err != nil {
-			t.Fatal(err)
-		}
 		if !strings.Contains(string(line), `"is_error":true`) || hubCalls != 0 {
 			t.Fatalf("after restart node.sock mcp.call(roomUUID) = %s (hubCalls=%d), want denied without hitting hub", string(line), hubCalls)
 		}
@@ -3237,4 +3168,45 @@ func TestGuestRuntimeGuardsRound18Regressions(t *testing.T) {
 			t.Fatal("agySessionSafeIdleCheck returned true for guest session after state load")
 		}
 	})
+}
+
+// A startup rollback clears the attested worker even when the plugin's close refuses or fails: unlike a user close,
+// the authorization is revoked whatever the owner answers.
+func TestRollbackCloseClearsAuthEvenWhenCloseFails(t *testing.T) {
+	n, _ := runtimeNode(t)
+	nodeSide, compSide := net.Pipe()
+	t.Cleanup(func() { _ = nodeSide.Close(); _ = compSide.Close() })
+	compPeer := rpc.New("comp", compSide)
+	compPeer.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+		if method == "session.close" {
+			return nil, &rpc.Error{Code: "busy", Message: "not now"}
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	nodePeer := rpc.New("node", nodeSide)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = compPeer.Serve(ctx, compSide) }()
+	go func() { _ = nodePeer.Serve(ctx, nodeSide) }()
+
+	h := n.runtimes.add(nodePeer)
+	hello := runtimeHello{Runtime: agyAgent, Agent: agyAgent, Name: "Antigravity"}
+	hello.Caps.Close = true
+	if _, _, err := n.runtimes.registerHello(h, hello, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	const id = "agy-rollback-close-fail"
+	h.mu.Lock()
+	h.attestedPIDs = map[string]attestedWorker{id: {pid: 4242}}
+	h.mu.Unlock()
+
+	if err := n.closeUnattestedRuntimeSession(context.Background(), h, id); err == nil {
+		t.Fatal("want the close error returned")
+	}
+	h.mu.Lock()
+	_, stillBound := h.attestedPIDs[id]
+	h.mu.Unlock()
+	if stillBound {
+		t.Fatal("the rollback must clear the attested worker even when the close fails")
+	}
 }

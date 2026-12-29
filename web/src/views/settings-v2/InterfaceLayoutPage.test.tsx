@@ -42,7 +42,7 @@ import {
   publicPlacementsSnapshot,
   type PublicPlacements,
 } from "../../lib/ui-placements-client";
-import { scopePlacementEdit } from "../../lib/ui-placements-edits";
+import { scopePlacementEdit, type WebPlacementOp } from "../../lib/ui-placements-edits";
 import {
   WEB_UI_PLACEMENT_REGISTRY,
   type WebUIPlacementRegion,
@@ -59,7 +59,6 @@ import {
   uIPlacementVariantID,
   type UIPlacementBucket,
   type UIPlacementID,
-  type UIPlacementOp,
   type UIPlacementOwnerRef,
   type UIPlacementPatch,
   type UIPlacementPlan,
@@ -343,8 +342,8 @@ async function seedLivePlacements(
   return { fetcher, patches, socket, setCurrent: (next: PublicPlacements) => { current = next; } };
 }
 
-/** Validate a wire op against schema/wire/ui-placements.schema.json and server/internal/assistant/uiplacements/edit.go. */
-function assertValidWireOp(op: UIPlacementOp) {
+/** Check the shared placement operations and the Web recovery operation against their wire contracts. */
+function assertValidWireOp(op: WebPlacementOp) {
   if (op.op === "adopt_recommendation") {
     expect(op.confirmed.length).toBeGreaterThan(0);
     for (const c of op.confirmed) {
@@ -364,7 +363,7 @@ function assertValidWireOp(op: UIPlacementOp) {
     }
     return;
   }
-  if (op.op === "undo_grouped_adoption") {
+  if (op.op === "undo_grouped_adoption" || op.op === "swap_custom") {
     expect(op.revision.length).toBeGreaterThan(0);
     return;
   }
@@ -434,8 +433,20 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(56);
+    expect(WORKBENCH_REGIONS.length).toBe(69);
     for (const id of [
+      "core/conversation.header-actions",
+      "core/conversation.header-overflow",
+      "core/settings.meeting-auto-join",
+      "core/composer.attachment-preview-tools",
+      "core/message.attachment-actions",
+      "core/conversation.side-chat-actions",
+      "core/conversation.search-topics-and-pins",
+      "core/extensions.published-pages-toolbar",
+      "core/knowledge.toolbar",
+      "core/execution.pool-studio-actions",
+      "core/devices.screen-sharing-toolbar",
+      "core/shell.desktop-and-spatial-chrome",
       "core/agents.launch-bar",
       "core/composer.trailing-actions",
       "core/composer.draft-tools",
@@ -945,7 +956,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     expect([...host.querySelectorAll<HTMLElement>("[data-copy-target]")].map((item) => item.dataset.copyTarget).sort()).toEqual([
       "android:compact", "android:regular", "compact", "harmony:compact", "harmony:regular", "ios:compact", "ios:regular",
-      "macos:regular", "regular", "web:compact", "web:regular",
+      "regular", "web:compact", "web:regular",
     ]);
     expect(host.querySelector('[data-copy-target="android:regular"]')?.textContent).toBe("Android · All Large Screens");
     expect(host.querySelector('[data-copy-target="harmony:regular"]')?.textContent).toBe("HarmonyOS · All Large Screens");
@@ -1187,6 +1198,49 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(moreLabels).toContain("Chat width");
   });
 
+  it("manages fixed header actions and overflow items from the layout page", async () => {
+    const actionId = uIPlacementID("core/conversation.team");
+    const overflowId = uIPlacementID("core/conversation.mark-read");
+    const actionRegion = {
+      scope: uIPlacementScope("web:regular"),
+      region_id: uIPlacementRegionID("core/conversation.header-actions"),
+    };
+    const overflowRegion = {
+      scope: uIPlacementScope("web:regular"),
+      region_id: uIPlacementRegionID("core/conversation.header-overflow"),
+    };
+    const initial = makeSnapshot();
+    initial.recommendation.baseline.push(
+      { ...actionRegion, entries: [{ id: actionId, visibility: "hidden", binding: { hosts: ["web"] } }] },
+      { ...overflowRegion, entries: [{ id: overflowId, visibility: "more", binding: { hosts: ["web"] } }] },
+    );
+    const seeded = await seedLivePlacements(initial);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush();
+
+    const actionRow = host.querySelector<HTMLElement>(`[data-deck-row="${actionId}"]`);
+    const overflowRow = host.querySelector<HTMLElement>(`[data-deck-row="${overflowId}"]`);
+    expect(actionRow).not.toBeNull();
+    expect(overflowRow).not.toBeNull();
+    expect(actionRow?.getAttribute("data-entry-source")).toBe("adoptable");
+    expect(overflowRow?.getAttribute("data-entry-source")).toBe("adoptable");
+
+    await act(async () => host.querySelector<HTMLButtonElement>(`[data-vis-btn="${actionId}:pinned"]`)!.click());
+    await flush();
+    expect(seeded.patches[0]?.operations).toMatchObject([
+      { op: "adopt_recommendation", confirmed: expect.any(Array) },
+      { op: "set_visibility", target: { ...actionRegion, id: actionId }, visibility: "pinned" },
+    ]);
+
+    await act(async () => host.querySelector<HTMLButtonElement>(`[data-vis-btn="${overflowId}:hidden"]`)!.click());
+    await flush();
+    expect(seeded.patches.at(-1)?.operations).toContainEqual({
+      op: "set_visibility",
+      target: { ...overflowRegion, id: overflowId },
+      visibility: "hidden",
+    });
+  });
+
   it("supports adoptable recommendations, keyboard ArrowDown reorder, and real sidebar-pages.ts grouped nav with zero double write", async () => {
     const { patches } = await seedLivePlacements(makeSnapshot({ withSecondEntry: true, withAdoptableShare: true }));
 
@@ -1301,9 +1355,10 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
 
     // Non-fullscreen Feed shows all enabled public regions + 1 assistant-private Saved Prompts region;
-    // the 4 module-only regions (trailing-actions/voice, online-meetings/recording, health-starter/health,
-    // direction-okr/task-workspace) stay hidden when their modules are not registered/enabled.
-    // Filter to "agents" narrows to 6 regions, and "workspace" narrows to 18 enabled regions.
+    // the 4 module-only regions (online-meetings/recording, health-starter/health,
+    // direction-okr/task-workspace, meeting-auto-join/lark) stay hidden when their modules are not registered/enabled.
+    // composer.trailing-actions stays visible because the quota ring has no module dependency.
+    // Filter to "agents" narrows to 6 regions, and "workspace" narrows to 22 enabled regions.
     expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(WORKBENCH_REGIONS.length - 4 + 1);
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="agents"]')!.click();
@@ -1314,7 +1369,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="workspace"]')!.click();
     });
     await flush();
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(18);
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(23);
 
     // Expand "More" (collapsed by default to match real Sidebar 1:1), then click nav:kb -> opens Notion 36px FloatBar portaled to document.body
     const moreToggle1 = host.querySelector<HTMLButtonElement>('[data-preview-more-toggle="true"]');
@@ -2556,14 +2611,17 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // The Standard template (#44011) hides seventeen more on a wide window.
     // The editor includes the bundled project groups entry even when the older recommendation omits it (#43899).
     // Agent session snooze (core/agents.row-snooze + core/navigation.sidebar-agents-snoozed, #44352) adds two opt-in hidden entries.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("83");
+    // Per-turn referenced memories capsule (core/message.turn-memory, #45551) adds one opt-in hidden entry.
+    // Decision custom reply image picker button (core/conversation.decision-reply-images, #45841) adds one opt-in hidden entry.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("86");
     expect(host.querySelector('[data-vis-btn="core/agents.worktree-project-groups:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
-    // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, Keep in Unread, Select, and Snooze are all opt-in.
+    // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, decision reply images, Keep in Unread, Select, and Snooze are all opt-in.
     expect(host.querySelector('[data-vis-btn="core/agents.row-promote-unread:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/agents.row-select:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/agents.row-snooze:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/inbox.handoff-images:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-vis-btn="core/conversation.decision-reply-images:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.auto-rename:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-machine:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-direction-badge:hidden"]')?.getAttribute("aria-pressed")).toBe("true");

@@ -57,7 +57,7 @@ type AssistantClaudeMD struct {
 	NonClaude          bool
 	CollaborationRoles bool
 	// Direct renders the direct prompt profile's minimal instructions (assistant/direct_claude_md, assistant_direct.go)
-	// from Owner, Language, Machines, StateDir, KnowledgeDir, ExtraDirs and Notes; every other field is ignored, so it
+	// from Owner, Language, Machines, StateDir, KnowledgeDir, ExtraDirs, Notes and the memory policy; every other field is ignored, so it
 	// supersedes PromptRuntimeSlim and NonClaude (one file for every runtime).
 	Direct bool
 
@@ -76,9 +76,10 @@ type AssistantClaudeMD struct {
 
 	// WriteBoundary adds the delegation rule for a protected main conversation.
 	WriteBoundary bool
-	// AutoMemoryOff: manager.json's assistant.auto_memory is false. The memory line tells the assistant not to write
-	// memory and to propose the user's own collaboration rules for lasting preferences instead.
+	// AutoMemoryOff reflects the owner’s local index setting.
 	AutoMemoryOff bool
+	// PrimaryMemoryWriter points durable facts at memory_remember while the primary engine is enabled.
+	PrimaryMemoryWriter bool
 
 	// CompactMode selects the optional compaction block embedded in CLAUDE.md (#32648, #42266). Default and none emit
 	// nothing so each runtime uses its native compaction; custom emits CompactCustom verbatim.
@@ -826,6 +827,7 @@ func RenderPRFollowupNotice(n PRFollowupNotice) string { return render("assistan
 type RelayRefused struct {
 	Language                       string
 	Tool, ID, Title, Code, Excerpt string
+	Card                           bool // a card the reader raised, which was handed to conversation ID; Excerpt is the card's
 	Held                           bool // not refused for good: it waits there until what Code names is put right
 	Passing                        bool // and that is expected to pass by itself
 }
@@ -1246,9 +1248,10 @@ func RenderRefused(reason string) string { return render("assistant/refused", re
 
 // CodexMemory tells the Codex assistant about the memory it shares with Claude (assistant/codex_memory).
 type CodexMemory struct {
-	Dir       string
-	Index     string // MEMORY.md, trimmed
-	Truncated bool   // Index is the start of a longer one
+	Dir                 string
+	Index               string // MEMORY.md, trimmed
+	Truncated           bool   // Index is the start of a longer one
+	PrimaryMemoryWriter bool
 }
 
 func RenderCodexMemory(m CodexMemory) string { return render("assistant/codex_memory", m) }
@@ -1265,6 +1268,8 @@ type RuntimeInstructions struct {
 	Truncated bool   // Index is the start of a longer one
 	// MemoryTools tells remote runtimes (caps.remote_agent) to read and write shared memory via memory_read / memory_write.
 	MemoryTools bool
+	// PrimaryMemoryWriter routes facts to memory_remember independently of the local preference index.
+	PrimaryMemoryWriter bool
 	// Gates are the skills' gated commands this machine runs as tools (a plugin's assistant.gate with a tool).
 	Gates []RuntimeGate
 }
@@ -1275,7 +1280,7 @@ type RuntimeGate struct {
 }
 
 func RenderRuntimeInstructions(r RuntimeInstructions) string {
-	if r.Dir == "" && len(r.Gates) == 0 {
+	if r.Dir == "" && len(r.Gates) == 0 && !r.PrimaryMemoryWriter {
 		return ""
 	}
 	return render("assistant/runtime_instructions", r)

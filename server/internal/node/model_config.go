@@ -9,8 +9,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -23,7 +23,7 @@ type modelExecution struct {
 	modelswitch.Execution
 	startEcho       *echoRecord
 	taskSpace       *taskSpace
-	opening         *nodeassistant.OpeningRecord
+	opening         *record.OpeningRecord
 	launcherGuessed bool
 	supervision     bool // the turn is the manager's supervision delivery identity (message_source "supervision"); protects recovery and cancellation
 }
@@ -31,12 +31,17 @@ type modelExecution struct {
 // supervisionDeliveryKey marks a send that is the manager's own supervision message (message_source "supervision").
 type supervisionDeliveryKey struct{}
 
-// withSupervisionDelivery marks ctx for a send from message source src when that is a supervision message.
+type messageSourceKindKey struct{}
+
+// Carry the source kind for recall without granting other sources supervision privileges.
 func withSupervisionDelivery(ctx context.Context, src *proto.MessageSource) context.Context {
-	if src != nil && src.Kind == proto.SourceSupervision {
+	if src == nil {
+		return ctx
+	}
+	if src.Kind == proto.SourceSupervision {
 		return context.WithValue(ctx, supervisionDeliveryKey{}, true)
 	}
-	return ctx
+	return context.WithValue(ctx, messageSourceKindKey{}, src.Kind)
 }
 
 // runtimePolicyDropped decides what a runtime conversation does with a supervision policy it cannot carry: a runtime has no

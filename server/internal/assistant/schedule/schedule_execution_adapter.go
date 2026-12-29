@@ -273,7 +273,10 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		if workout.UsesOngoingChat() && !sourceOK {
 			return taskAttemptResult{task: t, run: run, err: apierr.ErrOffline}
 		}
-		m, known := c.host.Device(ctx, t.MachineID)
+		m, known, lookupErr := c.lookupDevice(ctx, t.MachineID)
+		if lookupErr != nil && !workout.UsesOngoingChat() {
+			return taskAttemptResult{task: t, run: run, err: deviceInventoryErr(lookupErr)}
+		}
 		if workout.UsesOngoingChat() && !known {
 			m.ID = t.MachineID // a logical chat can outlive the computer where it started
 		}
@@ -422,6 +425,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			preparationFailed := err != nil // no task text has been sent while building the model parameters
 			if err == nil {
 				c.noteRunRound(m.ID, t.RunSessionID, t.ID, t.RunGrantBasis, run.ID, time.Now(), briefingSnapshot)
+				run.QuestionChecks = c.attachQuestionChecks(ctx, t, params)
 				dispatch.baseline = c.scheduledRunBaseline(ctx, t.RunMachineID, t.RunSessionID)
 				if err = c.resumeOwn(ctx, m.ID, t.RunSessionID, params, t.PromptSelections, dispatch); err != nil {
 					c.EndRound(m.ID, t.RunSessionID, t.ID)
@@ -451,6 +455,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 				return taskAttemptResult{task: t, run: run, err: err, unknown: unknown}
 			}
 			run.ConversationReason = "conversation_gone"
+			run.QuestionChecks = checkBatch{}
 			c.host.Logf("task %s into its conversation %s: %v; starting a new one", t.ID, textfmt.Short(t.RunSessionID), err)
 		}
 	}

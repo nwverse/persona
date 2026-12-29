@@ -3,7 +3,7 @@ package supervisequeue
 // Formal trace refinement tests for the bounded SuperviseHoldU1 TLA+ model
 // (spec/formal/supervisequeue/SuperviseHoldU1.tla). Every scenario drives the
 // real production functions of this package (Hold, HoldForSessionAt,
-// HoldCallbacks, InsertQueued, OrderQueued, DrainTurns, HeldBack,
+// HoldCallbacks, relay.Insert, relay.Order, relay.Occupancy, HeldBack,
 // IdleParkedRuntimeQueue, SelectForParkedRuntimeQueue,
 // ParkedDeliveryQueuedRecheckWait, PickRelayIndex, DeliveredTracker,
 // AdvanceRelayLook, UnconfirmedRestDue, WakePhase and OfflineTracker) and
@@ -23,6 +23,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -510,7 +511,7 @@ func superviseTraceTimerClose(t *testing.T) *superviseTraceRecorder {
 }
 
 // ---------------------------------------------------------------------------
-// Queue scenarios (queue_order.go)
+// Queue scenarios (conversation/relay)
 // ---------------------------------------------------------------------------
 
 func superviseTraceQueueTierOrder(t *testing.T) *superviseTraceRecorder {
@@ -519,12 +520,12 @@ func superviseTraceQueueTierOrder(t *testing.T) *superviseTraceRecorder {
 	r := newSuperviseTraceRecorder("queue_tier_order", "queue", map[string]any{
 		"pinHead": false,
 	})
-	q := InsertQueued([]int(nil), 11, false, tierOf)
+	q := relay.Insert([]int(nil), 11, false, tierOf)
 	r.step([]string{"QueueInsert"}, map[string]any{"queueSeq": q})
-	q = InsertQueued(q, 20, false, tierOf)
+	q = relay.Insert(q, 20, false, tierOf)
 	r.step([]string{"QueueInsert"}, map[string]any{"queueSeq": q})
 	if len(q) != 2 || q[0] != 20 || q[1] != 11 {
-		t.Fatalf("InsertQueued = %v, want [20 11]", q)
+		t.Fatalf("relay.Insert = %v, want [20 11]", q)
 	}
 	return r
 }
@@ -535,14 +536,14 @@ func superviseTraceQueuePinnedHead(t *testing.T) *superviseTraceRecorder {
 	r := newSuperviseTraceRecorder("queue_pinned_head", "queue", map[string]any{
 		"pinHead": true,
 	})
-	q := InsertQueued([]int(nil), 11, true, tierOf)
+	q := relay.Insert([]int(nil), 11, true, tierOf)
 	r.step([]string{"QueueInsert"}, map[string]any{
 		"queueSeq": q, "pinnedHeadId": 1,
 	})
-	q = InsertQueued(q, 20, true, tierOf)
+	q = relay.Insert(q, 20, true, tierOf)
 	r.step([]string{"QueueInsert"}, map[string]any{"queueSeq": q})
 	if len(q) != 2 || q[0] != 11 || q[1] != 20 {
-		t.Fatalf("InsertQueued with pinned head = %v, want [11 20]", q)
+		t.Fatalf("relay.Insert with pinned head = %v, want [11 20]", q)
 	}
 	return r
 }
@@ -553,17 +554,17 @@ func superviseTraceQueueReorder(t *testing.T) *superviseTraceRecorder {
 	r := newSuperviseTraceRecorder("queue_reorder", "queue", map[string]any{
 		"pinHead": false,
 	})
-	q := InsertQueued([]int(nil), 10, false, tierOf)
+	q := relay.Insert([]int(nil), 10, false, tierOf)
 	r.step([]string{"QueueInsert"}, map[string]any{"queueSeq": q})
-	q = InsertQueued(q, 22, false, tierOf)
+	q = relay.Insert(q, 22, false, tierOf)
 	r.step([]string{"QueueInsert"}, map[string]any{"queueSeq": q})
 	coalesced := []int{12, 22}
-	ordered := OrderQueued(coalesced, false, tierOf)
+	ordered := relay.Order(coalesced, false, tierOf)
 	r.step([]string{"QueueReorder"}, map[string]any{
 		"queueSeq": ordered, "queueReorders": 1,
 	})
 	if len(ordered) != 2 || ordered[0] != 12 || ordered[1] != 22 {
-		t.Fatalf("OrderQueued = %v, want [12 22]", ordered)
+		t.Fatalf("relay.Order = %v, want [12 22]", ordered)
 	}
 	return r
 }
@@ -574,9 +575,9 @@ func superviseTraceQueueFifoTie(t *testing.T) *superviseTraceRecorder {
 	r := newSuperviseTraceRecorder("queue_fifo_tie", "queue", map[string]any{
 		"pinHead": false,
 	})
-	q := InsertQueued([]int(nil), 10, false, tierOf)
+	q := relay.Insert([]int(nil), 10, false, tierOf)
 	r.step([]string{"QueueInsert"}, map[string]any{"queueSeq": q})
-	q = InsertQueued(q, 20, false, tierOf)
+	q = relay.Insert(q, 20, false, tierOf)
 	r.step([]string{"QueueInsert"}, map[string]any{"queueSeq": q})
 	if len(q) != 2 || q[0] != 10 || q[1] != 20 {
 		t.Fatalf("FIFO within equal tier = %v, want [10 20]", q)
@@ -593,8 +594,8 @@ func superviseTraceDrainFinish(t *testing.T) *superviseTraceRecorder {
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	limit := time.Minute
 	r := newSuperviseTraceRecorder("drain_finish", "drain", nil)
-	var d DrainTurns
-	d.Begin("conv")
+	var d relay.Occupancy
+	relay.Begin(&d, "conv", []string{"msg"}, 0)
 	r.step([]string{"DrainBegin"}, map[string]any{"drainPhase": "accepted"})
 	d.Observe([]proto.Session{{SessionID: "conv", Status: proto.StatusWorking}}, now)
 	r.step([]string{"DrainObserveWorking"}, map[string]any{
@@ -602,7 +603,7 @@ func superviseTraceDrainFinish(t *testing.T) *superviseTraceRecorder {
 	})
 	d.Observe([]proto.Session{{SessionID: "conv", Status: proto.StatusIdle}}, now)
 	r.step([]string{"DrainObserveFinished"}, map[string]any{"drainPhase": "finished"})
-	finished := d.End("conv", false, now, limit)
+	finished := d.TurnEnded("conv", false, now, limit)
 	r.step([]string{"DrainEnd"}, map[string]any{
 		"drainPhase": "idle", "drainRetry": "none", "drainStarted": false,
 	})
@@ -617,12 +618,12 @@ func superviseTraceDrainWaitExpired(t *testing.T) *superviseTraceRecorder {
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	limit := 10 * time.Second
 	r := newSuperviseTraceRecorder("drain_wait_expired", "drain", nil)
-	var d DrainTurns
-	d.Begin("conv")
+	var d relay.Occupancy
+	relay.Begin(&d, "conv", []string{"msg"}, 0)
 	r.step([]string{"DrainBegin"}, map[string]any{"drainPhase": "accepted"})
 	d.Settling("conv", now, limit)
 	r.step([]string{"DrainSettling"}, map[string]any{"settling": true})
-	if finished := d.End("conv", true, now, limit); finished {
+	if finished := d.TurnEnded("conv", true, now, limit); finished {
 		t.Fatal("End reported a finished turn before it started")
 	}
 	r.step([]string{"DrainEndWaiting"}, map[string]any{
@@ -630,7 +631,7 @@ func superviseTraceDrainWaitExpired(t *testing.T) *superviseTraceRecorder {
 		"drainWaitSettled": true, "settling": false,
 	})
 	later := now.Add(limit)
-	if remaining := d.Remaining("conv", later); remaining != 0 {
+	if remaining := d.TurnWait("conv", later); remaining != 0 {
 		t.Fatalf("Remaining at deadline = %v, want 0", remaining)
 	}
 	d.Observe(nil, later)
@@ -646,12 +647,12 @@ func superviseTraceDrainWaitWorkingRegressed(t *testing.T) *superviseTraceRecord
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	limit := 10 * time.Second
 	r := newSuperviseTraceRecorder("drain_wait_working_regressed", "drain", nil)
-	var d DrainTurns
-	d.Begin("conv")
+	var d relay.Occupancy
+	relay.Begin(&d, "conv", []string{"msg"}, 0)
 	r.step([]string{"DrainBegin"}, map[string]any{"drainPhase": "accepted"})
 	d.Settling("conv", now, limit)
 	r.step([]string{"DrainSettling"}, map[string]any{"settling": true})
-	if finished := d.End("conv", true, now, limit); finished {
+	if finished := d.TurnEnded("conv", true, now, limit); finished {
 		t.Fatal("End reported a finished turn before it started")
 	}
 	r.step([]string{"DrainEndWaiting"}, map[string]any{
@@ -660,10 +661,10 @@ func superviseTraceDrainWaitWorkingRegressed(t *testing.T) *superviseTraceRecord
 	})
 	at := now.Add(limit / 2)
 	d.Observe([]proto.Session{{SessionID: "conv", Status: proto.StatusWorking}}, at)
-	if remaining := d.Remaining("conv", at); remaining != 0 {
+	if remaining := d.TurnWait("conv", at); remaining != 0 {
 		t.Fatalf("Remaining after waiting working observation = %v, want 0", remaining)
 	}
-	if finished := d.End("conv", false, at, limit); finished {
+	if finished := d.TurnEnded("conv", false, at, limit); finished {
 		t.Fatal("End after waiting working observation reported finished")
 	}
 	r.step([]string{"DrainObserveWaitingWorking"}, map[string]any{
@@ -679,8 +680,8 @@ func superviseTraceDrainSettlingExpired(t *testing.T) *superviseTraceRecorder {
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	limit := 10 * time.Second
 	r := newSuperviseTraceRecorder("drain_settling_expired", "drain", nil)
-	var d DrainTurns
-	d.Begin("conv")
+	var d relay.Occupancy
+	relay.Begin(&d, "conv", []string{"msg"}, 0)
 	r.step([]string{"DrainBegin"}, map[string]any{"drainPhase": "accepted"})
 	d.Settling("conv", now, limit)
 	r.step([]string{"DrainSettling"}, map[string]any{"settling": true})
@@ -689,7 +690,7 @@ func superviseTraceDrainSettlingExpired(t *testing.T) *superviseTraceRecorder {
 	r.step([]string{"DrainSettlingExpire"}, map[string]any{
 		"settling": false, "drainSettlingExpired": true,
 	})
-	if finished := d.End("conv", false, later, limit); finished {
+	if finished := d.TurnEnded("conv", false, later, limit); finished {
 		t.Fatal("End after expired settling reported finished")
 	}
 	r.step([]string{"DrainEndWithoutWait"}, map[string]any{
@@ -832,17 +833,17 @@ func superviseTraceParkedRecheckCap(t *testing.T) *superviseTraceRecorder {
 }
 
 // ---------------------------------------------------------------------------
-// Select scenarios (PickRelayIndex in relay_policy.go)
+// Select scenarios (relay.Pick)
 // ---------------------------------------------------------------------------
 
 func superviseTraceSelectAnswerOverReport(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
-	candidates := []RelayCandidate{
-		NewRelayCandidate(0, false, false, false, RankReport, time.Time{}),
-		NewRelayCandidate(0, false, false, false, RankAnswer, time.Time{}),
+	candidates := []relayCandidate{
+		relayCandidate{0, false, false, false, RankReport, time.Time{}},
+		relayCandidate{0, false, false, false, RankAnswer, time.Time{}},
 	}
-	idx, wait := PickRelayIndex(candidates, now, 5*time.Minute, true)
+	idx, wait := pickRelay(candidates, now, 5*time.Minute, true)
 	if idx != 1 || wait != 0 {
 		t.Fatalf("PickRelayIndex = (%d, %v), want (1, 0)", idx, wait)
 	}
@@ -858,11 +859,11 @@ func superviseTraceSelectAnswerOverReport(t *testing.T) *superviseTraceRecorder 
 func superviseTraceSelectHeldWait(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
-	candidates := []RelayCandidate{
-		NewRelayCandidate(30*time.Second, false, false, false, RankOther, time.Time{}),
-		NewRelayCandidate(60*time.Second, false, false, false, RankOther, time.Time{}),
+	candidates := []relayCandidate{
+		relayCandidate{30 * time.Second, false, false, false, RankOther, time.Time{}},
+		relayCandidate{60 * time.Second, false, false, false, RankOther, time.Time{}},
 	}
-	idx, wait := PickRelayIndex(candidates, now, 5*time.Minute, true)
+	idx, wait := pickRelay(candidates, now, 5*time.Minute, true)
 	if idx != -1 || wait != 30*time.Second {
 		t.Fatalf("PickRelayIndex = (%d, %v), want (-1, 30s)", idx, wait)
 	}
@@ -878,11 +879,11 @@ func superviseTraceSelectHeldWait(t *testing.T) *superviseTraceRecorder {
 func superviseTraceSelectAgedOldest(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
-	candidates := []RelayCandidate{
-		NewRelayCandidate(0, false, false, false, RankReport, now),
-		NewRelayCandidate(0, false, false, false, RankOther, now.Add(-10*time.Minute)),
+	candidates := []relayCandidate{
+		relayCandidate{0, false, false, false, RankReport, now},
+		relayCandidate{0, false, false, false, RankOther, now.Add(-10 * time.Minute)},
 	}
-	idx, wait := PickRelayIndex(candidates, now, 5*time.Minute, true)
+	idx, wait := pickRelay(candidates, now, 5*time.Minute, true)
 	if idx != 1 || wait != 0 {
 		t.Fatalf("PickRelayIndex = (%d, %v), want (1, 0)", idx, wait)
 	}
@@ -898,11 +899,11 @@ func superviseTraceSelectAgedOldest(t *testing.T) *superviseTraceRecorder {
 func superviseTraceSelectOwnerOverAnswer(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
-	candidates := []RelayCandidate{
-		NewRelayCandidate(0, false, true, false, RankReport, time.Time{}),
-		NewRelayCandidate(0, false, false, false, RankAnswer, time.Time{}),
+	candidates := []relayCandidate{
+		relayCandidate{0, false, true, false, RankReport, time.Time{}},
+		relayCandidate{0, false, false, false, RankAnswer, time.Time{}},
 	}
-	idx, wait := PickRelayIndex(candidates, now, 5*time.Minute, true)
+	idx, wait := pickRelay(candidates, now, 5*time.Minute, true)
 	if idx != 0 || wait != 0 {
 		t.Fatalf("PickRelayIndex = (%d, %v), want (0, 0)", idx, wait)
 	}
@@ -918,11 +919,11 @@ func superviseTraceSelectOwnerOverAnswer(t *testing.T) *superviseTraceRecorder {
 func superviseTraceSelectStuckAfterHeld(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
-	candidates := []RelayCandidate{
-		NewRelayCandidate(0, true, false, false, RankOther, time.Time{}),
-		NewRelayCandidate(30*time.Second, false, false, false, RankOther, time.Time{}),
+	candidates := []relayCandidate{
+		relayCandidate{0, true, false, false, RankOther, time.Time{}},
+		relayCandidate{30 * time.Second, false, false, false, RankOther, time.Time{}},
 	}
-	idx, wait := PickRelayIndex(candidates, now, 5*time.Minute, true)
+	idx, wait := pickRelay(candidates, now, 5*time.Minute, true)
 	if idx != 0 || wait != 0 {
 		t.Fatalf("PickRelayIndex = (%d, %v), want (0, 0)", idx, wait)
 	}

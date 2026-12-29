@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -244,7 +245,8 @@ func (n *Node) closeCursorACPAssistantSession(ctx context.Context, h *runtimeCon
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return h.peer.Call(cctx, "session.close", map[string]any{"session_id": id}, nil)
+	_, err := h.closer().Close(cctx, agentexec.SessionBinding(id), agentexec.CloseRequest{})
+	return err
 }
 
 func (n *Node) cursorBridgeHost() cursor.AssistantBridgeHost {
@@ -358,7 +360,7 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 	}
 	startedNew := false
 	fixed, _ := nodeassistant.ReadPreparedInstructions(cwd, true)
-	effOpening, nextOpening, _ := nodeassistant.ResolveExecutionOpening(id != "", st.Opening, false, nodeassistant.NewOpeningInputs(fixed, "", "", "", ""))
+	effOpening, nextOpening, _ := nodeassistant.ResolveExecutionOpening(id != "", st.Opening, false, record.NewOpeningInputs(fixed, "", "", "", ""))
 	effFixed, _, _, _, _ := effOpening.Parts()
 	if id == "" {
 		startParams := map[string]any{"cwd": cwd, "assistant_bind_self": true}
@@ -393,7 +395,7 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 	}
 	live, commit := "", func() {}
 	if !execution.Public {
-		live, commit = n.turnContext(id, n.assistantContextForCwd(id, cwd, text))
+		live, commit = n.turnContext(id, n.assistantContextForCwd(ctx, id, cwd, text, ""))
 	}
 	remainder, err := nodeassistant.RuntimeContextFixed(false, false, effFixed, cwd, true)
 	if err != nil {
@@ -409,7 +411,8 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		live = strings.TrimSpace(live + "\n" + selectedSkillInstructions(selected))
 	}
 	cctx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
-	res, err := h.sender().Send(cctx, agentexec.SessionBinding(id), cursor.AssistantSend(ctx, id, text, live, images, callerModeExplicit, mode, resolvedModel, eff))
+	wireText := n.attachOriginalImageNotes(text, images)
+	res, err := h.sender().Send(cctx, agentexec.SessionBinding(id), cursor.AssistantSend(ctx, id, wireText, live, images, callerModeExplicit, mode, resolvedModel, eff))
 	cancel()
 	if err != nil {
 		return "", cursor.AssistantError(ctx, err)
@@ -419,7 +422,7 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		n.state.update(id, func(v *sessionState) bool {
 			v.RuntimeAssistant, v.Launcher, v.Cwd, v.AwaitingFirstMessage = true, cmp.Or(v.Launcher, launcher, cursorAgent), cmp.Or(v.Cwd, cwd), false
 			if nextOpening != nil {
-				v.Opening = nodeassistant.MergeOpening(v.Opening, nextOpening)
+				v.Opening = record.MergeOpening(v.Opening, nextOpening)
 			}
 			if isMain {
 				v.IsMain = true

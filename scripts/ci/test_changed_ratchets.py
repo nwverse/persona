@@ -1894,6 +1894,47 @@ class CoreUIGovernanceTests(CommandCase):
         self.assertIn("SidebarPeek:root loader", error)
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_moving_a_filter_line_for_line_requires_the_caller_to_use_it(self):
+        app = "web/src/App.tsx"
+        old = "web/src/lib/turns.ts"
+        new = "web/src/lib/tool-chips.ts"
+        kept = "export const humanize = (name) => name.replace(/_/g, \" \");\n"
+        # `.push(` is a parser signal (the real tool-chips.ts has one too), so the guard reads the new file as well
+        # and compares the filter it gained there with the one lost here.
+        moved = (
+            "export function chipPaths(pick) {\n"
+            "  const paths = [];\n"
+            "  if (pick(\"path\")) paths.push(pick(\"path\"));\n"
+            "  return paths;\n"
+            "}\n"
+            "export const CHIP = {\n"
+            "  RemoteTrigger: (_, pick) => [humanize(pick(\"action\")), pick(\"trigger_id\")].filter(Boolean).join(\" \"),\n"
+            "};\n"
+        )
+        app_before = (
+            'import { CHIP } from "./lib/turns";\n'
+            "export default function App() { return <p>{CHIP.RemoteTrigger(0, String)}</p>; }\n"
+        )
+
+        def seed():
+            self.write(app, app_before)
+            self.write(old, kept + moved)
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.write(old, kept)
+        self.write(new, 'import { humanize } from "./turns";\n' + moved)
+        self.write(app, app_before.replace('"./lib/turns"', '"./lib/tool-chips"'))
+        self.commit("Move the chip names line for line into a new file")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        self.write(app, 'import { chipPaths } from "./lib/tool-chips"; chipPaths(String);')
+        self.commit("Keep only the sibling export")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn(f"{old}: lost action visibility filter .filter:Boolean", error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_renaming_shell_source_into_a_trusted_page_root_is_still_smuggling(self):
         panel = "web/src/views/PlainWidget.tsx"
         destination = "web/src/views/smugglezone/PlainWidget.tsx"
@@ -1932,8 +1973,6 @@ class CoreUIGovernanceTests(CommandCase):
             swift + "AssistantSidebar.swift": ("if directionMarkVisible {", "if isDirection {"),
             swift + "AutoConversationsView.swift":
                 ("DirectionRowIndicator.isVisible(in: model, isDirection: isDirection)", "isDirection"),
-            "apple/Mac/Sources/PersonaMacLoom/Screens/sidebar.loom":
-                ('displaySymbol(row, "pin")', 'row.isDirection == true ? "compass" : "pin"'),
             "android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt":
                 ("if (showDirectionMark) {", "if (leader) {"),
             "harmony/entry/src/main/ets/components/AssistantChatMarks.ets": ("this.showDirectionBadges && ", ""),
@@ -2254,17 +2293,18 @@ class CoreUIGovernanceTests(CommandCase):
                 self.assertTrue(any(line.startswith(path + ':') and '1 new ' + kind in line
                                     for line in error.splitlines()), error)
 
-    def test_loom_screen_discovery_in_git_delta(self):
-        path = "apple/Mac/Sources/PersonaMacLoom/Screens/new.loom"
-        self.write(path.replace(".loom", ".test.loom"), 'Button("Fixture") { emit("mock") }')
-        self.commit("Add a Loom fixture")
-        self.assertEqual(self.ui()[0], 0)
-        self.write(path, 'slot actions { Button(title) { emit("export") } }')
-        self.commit("Introduce a Loom screen")
+    def test_retired_loom_guard_path_can_be_deleted_in_followup(self):
+        path = "scripts/ci/ui_governance/loom.py"
+        self.on_main(lambda: (
+            self.seed_parity(),
+            self.seed_header(),
+            self.write(path, (ROOT / path).read_text(encoding="utf-8")),
+        ))
+        self.git("merge", "-q", "main")
+        (self.repo / path).unlink()
+        self.commit("Delete retired Loom guard helper")
         code, _, error = self.ui()
-        self.assertEqual(code, 1, error)
-        self.assertIn(path, error)
-        self.assertIn("export", error)
+        self.assertEqual(code, 0, error)
 
     def check_single_native_action(self, path, anchor):
         source = (ROOT / path).read_text(encoding="utf-8")
@@ -2977,7 +3017,7 @@ class CoreUIGovernanceTests(CommandCase):
         self.assertEqual(run_check()[0], 0)
         self.write(catalog, set_recommended(catalog_source, "core/navigation.theme", "hidden"))
         self.write(registry.PROJECTIONS, (self.repo / registry.PROJECTIONS).read_text(encoding="utf-8").replace(
-            "core/navigation.theme=pinned", "core/navigation.theme=hidden"))
+            "core/navigation.theme=more", "core/navigation.theme=hidden"))
         self.commit("Remove an optional shortcut by default")
         self.assertEqual(run_check()[0], 0)
         self.write(catalog, set_recommended(catalog_source, "core/navigation.fullscreen", "more"))

@@ -42,7 +42,7 @@ WEBDEV_HELPER = Path("server/internal/update/webdev.py")
 # The parent of #19911, before personad could fence writes by database generation.
 LEGACY_REVISION = "32c1e23dd28bfcb3558960190800c81f199568cf"
 # Updates without a controlled migration.
-ORDINARY = ("normal", "edge-rollback", "watchdog-rollback")
+ORDINARY = ("normal", "edge-rollback", "node-missing-rollback", "watchdog-rollback")
 SCENARIOS = (*ORDINARY, "fresh-install", "controlled", "pre-commit-rollback", "post-commit-restore",
              "legacy-backup", "plain-packages", "release-confirm-restart", "dev-confirm-restart")
 PREVIOUS = "v0.16.0"
@@ -84,7 +84,9 @@ class DrillError(Exception):
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--scenario", choices=("all", *SCENARIOS, "history", *CLIENT_FLOORS), default="all",
-                        help="history builds all stable tags since v0.16.0 and the bridge. client-compat is opt-in: requires v0.16.0, npm ci in web/ and Chromium (CHROME_BIN); "
+                        help="history builds the v0.16.0, v0.17.0 and v0.18.0 stable tags and the bridge release built from this checkout. "
+                             "Check a release from v0.19.0 onward one at a time with --scenario normal --from-bin <release binary>. "
+                             "client-compat is opt-in: requires v0.16.0, npm ci in web/ and Chromium (CHROME_BIN); "
                              "waits for the real 15-minute confirmation expiry and Watchdog rollback. "
                              "client-protocol-3 is opt-in: raises the client minimum from 2 to 3, with the same npm and Chromium needs")
     parser.add_argument("--from-bin", type=Path, help="trusted predecessor personad release binary")
@@ -536,7 +538,7 @@ def run_sandbox(root, scenario):
     process = start(namespace(root, scenario), root / (scenario + ".log"), cwd=root,
                     env=clean_environment(os.environ), stdout=sys.stdout)
     timeout = {"client-compat": 1800, "client-protocol-3": 900, "history": 600,
-               "edge-rollback": 480, "watchdog-rollback": 480}.get(scenario, 240)
+               "edge-rollback": 480, "node-missing-rollback": 480, "watchdog-rollback": 480}.get(scenario, 240)
     require(finish_command(process, timeout) == 0, "isolated scenario failed")
 
 
@@ -1552,6 +1554,27 @@ class Lab:
         require(status["t"] == "status" and status["pid"] > 0, "local serving Edge")
         return status
 
+    def node_past_size_limit(self):
+        """Nodes before v0.23.0 refuse a program over 256 MiB: do the one manual upgrade that their card asks for."""
+        def outcome():
+            row = next((m for m in self.api("/api/v1/machines")["machines"] if m["id"] == "drill-node"), {})
+            if "node_update_bootstrap_size_cliff" in (row.get("deploy_error") or ""):
+                return "refused"
+            return row.get("online") and row.get("node_version") == self.new["version"] and "updated"
+
+        if wait("resident Node update or its size refusal", outcome) == "updated":
+            return
+        release = re.match(r"v?(\d+)\.(\d+)\.", self.old["version"])
+        # Synthetic predecessors built from this checkout are v0.0.x, not legacy releases.
+        check(release and (0, 1) <= tuple(map(int, release.groups())) < (0, 23)
+              and (self.root / self.candidate).stat().st_size > 256 << 20 and digest(self.node_bin) == digest(self.root / self.previous),
+              "a Node before v0.23.0 kept its program and its card asks for one manual upgrade")
+        stop_process(self.node_process)
+        staged = self.node_bin.with_name("personad.new")
+        copy_program(self.root / self.candidate, staged)
+        staged.replace(self.node_bin)  # a local relay may still run the old program
+        self.start_node()
+
     def hot_upgrade(self):
         before = self.edge_status()
         self.check_release()
@@ -1567,6 +1590,7 @@ class Lab:
             time.sleep(0.1)
         else:
             raise DrillError("hot upgrade did not switch")
+        self.node_past_size_limit()
         self.connected(self.new, self.new)
         self.no_backup()
         for database in DATABASES:
@@ -1705,7 +1729,7 @@ esac
         self.update()
         log = self.directory / "hub.log"
         wait("handover to the Edge", lambda: HANDING_OVER + self.new["version"] in log.read_text())
-        # The candidate waits up to two minutes for the Node, which leaves time to freeze it unconfirmed.
+        # The candidate's own Node takes over eight seconds later, which leaves time to freeze it unconfirmed.
         stop_process(self.node_process)
 
         def unconfirmed():
@@ -1722,6 +1746,32 @@ esac
         check(f"the update to build {self.new['build']} {NOT_CONFIRMED}" in text and self.slot_pid() != frozen
               and self.hub_process.poll() is None and self.edge_status()["edge"] == edge["edge"],
               "the same Edge replaced the frozen candidate with the previous build")
+        self.went_back()
+
+    def node_missing_rollback(self):
+        """The resident Node never reconnects: the candidate stays unconfirmed and rolls itself back after two minutes."""
+        self.check_release()
+        edge = self.edge_status()
+        self.update()
+        log = self.directory / "hub.log"
+        wait("handover to the Edge", lambda: HANDING_OVER + self.new["version"] in log.read_text())
+        # Freeze the resident before the candidate's Manager connects: it keeps node-attach.sock and its .run lock, so
+        # the new stdio relays wait out the attach window and still cannot reach it. Stopping it would let the relay
+        # serve standalone after eight seconds.
+        os.killpg(self.node_process.pid, signal.SIGSTOP)
+
+        def unconfirmed():
+            health = self.api("/api/v1/health")
+            return health["build"] == self.new["build"] and health["update"]["confirmed"] is False
+
+        wait("candidate serving unconfirmed", unconfirmed)
+        wait("candidate rollback for the missing Node", lambda: self.hub_ready(self.old), timeout=300)
+        text = log.read_text()
+        check(re.search(rf"going back to {re.escape(self.old['version'])}: .*drill-node", text)
+              and NOT_CONFIRMED not in text
+              and self.hub_process.poll() is None and self.edge_status()["edge"] == edge["edge"],
+              "the candidate went back by itself, naming the computer that had not reconnected")
+        os.killpg(self.node_process.pid, signal.SIGCONT)
         self.went_back()
 
     def watchdog_rollback(self):
@@ -2121,6 +2171,8 @@ def run_case(root, scenario, variant):
                 lab.normal()
             elif scenario == "edge-rollback":
                 lab.edge_rollback()
+            elif scenario == "node-missing-rollback":
+                lab.node_missing_rollback()
             elif scenario == "watchdog-rollback":
                 lab.watchdog_rollback()
             elif fresh:

@@ -6,12 +6,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compaction"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
@@ -25,8 +29,8 @@ var recordFieldRules = []struct{ load, put, adopt, restore, fields string }{
 	{"both", "both", "both", "both", "BoundaryConstraints"},
 	{"own|in", "own|in", "own|in", "own|in", "DispatchReadonly EnforceReadonlyRuntime"},
 	{"own", "in", "own", "own", "EnforceReadonlyOSSandbox"},
-	{"own|in", "own|in", "own|in", "own", "RemoteAgent"},
-	{"own|in", "own|in", "own", "own", "Visitor Guest GuestKind GuestRoomID RevokedGuestRoomID"},
+	{"own|in", "own|in", "own|in", "own", "RemoteAgent Visitor"},
+	{"own|in", "own|in", "own", "own", "Guest GuestKind GuestRoomID RevokedGuestRoomID"},
 	{"both", "both", "both", "own", "ContentTaint"},
 	{"own", "own|in", "own", "own", "contentTaintCleared GuestWebRead"},
 	// What a start and a switch decide.
@@ -44,7 +48,8 @@ var recordFieldRules = []struct{ load, put, adopt, restore, fields string }{
 	{"in+own", "own|in", "own+in", "own", "SegmentInputs"},
 	{"own|in", "own|in", "own", "own", "SegmentOperation LaunchTranscript TodoCreationID RuntimeAssistant"},
 	{"own", "own|in", "own", "own", "CreationID IsSubagent OrcaBackendWorkspace"},
-	{"own", "max", "own", "own", "RetiredAtEpoch MinSegmentEpoch StopCauseAt"},
+	{"max", "max", "own", "own", "RetiredAtEpoch MinSegmentEpoch"},
+	{"own", "max", "own", "own", "StopCauseAt"},
 	{"own", "in|own", "own", "own", "RanAt OrcaTerminal"},
 	{"own|in", "own", "own", "own", "CodexGoalPause"},
 	{"in|own", "own", "own", "own", "DiscussionLedger"}, // two readable ledgers: compaction/discussion
@@ -72,8 +77,8 @@ var combinedFields = map[string][3]any{
 	"Opening":        {testOpening(1, "own", false), testOpening(2, "in", false), testOpening(2, "in", false)},
 }
 
-func testOpening(revision int, text string, refresh bool) *nodeassistant.OpeningRecord {
-	r := new(nodeassistant.OpeningRecord)
+func testOpening(revision int, text string, refresh bool) *record.OpeningRecord {
+	r := new(record.OpeningRecord)
 	if err := json.Unmarshal(fmt.Appendf(nil, `{"version":1,"revision":%d,"fixed_instructions":%q,"needs_refresh":%v}`, revision, text, refresh), r); err != nil {
 		panic(err)
 	}
@@ -231,7 +236,10 @@ func TestStateFieldsWithOneRecord(t *testing.T) {
 		write func(*stateFile)
 		want  func(*sessionState)
 	}{
-		"restore":  {func(s *stateFile) { s.restoreLaunch(recordFieldID, sessionState{}, false, "back") }, func(v *sessionState) { v.Launcher, v.Model, v.ModelFingerprint, v.PendingSwitch = "back", "", "", nil }},
+		"restore": {func(s *stateFile) { s.restoreLaunch(recordFieldID, sessionState{}, false, "back") },
+			func(v *sessionState) {
+				v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort, v.PendingSwitch = "back", "", "", "", nil
+			}},
 		"put back": {func(s *stateFile) { s.putBack(recordFieldID, sessionState{}, false) }, func(v *sessionState) { v.EngineHistory, v.PendingSwitch = nil, nil }},
 	} {
 		s, want := newState(), full
@@ -245,11 +253,70 @@ func TestStateFieldsWithOneRecord(t *testing.T) {
 	}
 	// A pending switch and a queued model take each other's place; a queue that failed leaves the switch.
 	s := newState()
-	s.Sessions[recordFieldID] = sessionState{PendingModel: &queuedModel{}}
-	s.setPendingSwitch(recordFieldID, &proto.PendingSwitch{Launcher: "x"})
+	s.Sessions[recordFieldID] = sessionState{PendingModel: &recordwire.QueuedModel{}}
+	s.queueSwitch(recordFieldID, &proto.PendingSwitch{Launcher: "x"})
 	requireRecord(t, s.Sessions[recordFieldID], sessionState{PendingSwitch: &proto.PendingSwitch{Launcher: "x"}})
-	s.setQueuedModel(recordFieldID, &queuedModel{Error: "failed"})
-	requireRecord(t, s.Sessions[recordFieldID], sessionState{PendingSwitch: &proto.PendingSwitch{Launcher: "x"}, PendingModel: &queuedModel{Error: "failed"}})
-	s.setQueuedModel(recordFieldID, &queuedModel{})
-	requireRecord(t, s.Sessions[recordFieldID], sessionState{PendingModel: &queuedModel{}})
+	s.queueModel(recordFieldID, &recordwire.QueuedModel{Error: "failed"})
+	requireRecord(t, s.Sessions[recordFieldID], sessionState{PendingSwitch: &proto.PendingSwitch{Launcher: "x"}, PendingModel: &recordwire.QueuedModel{Error: "failed"}})
+	s.queueModel(recordFieldID, &recordwire.QueuedModel{})
+	requireRecord(t, s.Sessions[recordFieldID], sessionState{PendingModel: &recordwire.QueuedModel{}})
+}
+
+// Which records each query answers from, and that nothing done to an answer reaches them.
+func TestRecordQueriesReturnCopies(t *testing.T) {
+	const a, b, c, d = "00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b", "00000000-0000-4000-8000-00000000000c", "00000000-0000-4000-8000-00000000000d"
+	records := func() map[string]sessionState {
+		orca := sessionState{Cwd: "/a", IsMain: true, RuntimeAssistant: true, Pane: "p", WorkspaceHost: host.Orca, WorkspaceID: "w", TaskID: "t", OrcaTerminal: &orcaTerminalOwner{Pane: "p", Workspace: "w", TaskID: "t"}}
+		first, guest := orca, orca
+		first.ConfigDir, first.SegmentOperation, first.Tasks, first.PendingModel, first.ModelRecovery = "/c", "op", []string{"x", "y"}, &recordwire.QueuedModel{}, &proto.ModelRecovery{To: "m"}
+		guest.ConfigDir, guest.Cwd, guest.Guest, guest.Pane, guest.Compaction = "/c", "/g", []string{}, "q", &proto.Compaction{State: proto.CompactionRunning}
+		return map[string]sessionState{a: first, c: guest, // c's terminal is another pane's
+			b:      {ConfigDir: "default", IsMain: true, RuntimeAssistant: true, Origin: originInbox, WorkspaceID: "w", TaskID: "t", SegmentOperation: "op", Compaction: &proto.Compaction{State: proto.CompactionDone}},
+			d:      {IsMain: true, WorkspaceHost: host.Orca, WorkspaceID: "other", TaskID: "t", RewindHeld: []assistantwire.RewindHeld{{Text: "held"}}},
+			"../x": {Cwd: "/x", IsMain: true, RuntimeAssistant: true, SegmentRetired: true}}
+	}
+	s := newState()
+	s.Sessions = records()
+	check := func(name string, got, want any) {
+		t.Helper()
+		if ids, ok := got.([]string); ok {
+			slices.Sort(ids)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s = %+v, want %+v", name, got, want)
+		}
+	}
+	check("sessionIDs", s.sessionIDs(), []string{"../x", a, b, c, d})
+	check("queuedModelIDs", s.queuedModelIDs(), []string{a})
+	check("compactingIDs", s.compactingIDs(), []string{c})
+	check("configDirs", s.configDirs(), []string{"/c", "/c"})
+	check("mainRuntimeCwds", s.mainRuntimeCwds(), map[string]string{a: "/a"})
+	check("codexAssistantCwds", s.codexAssistantCwds(), map[string]string{a: "/a", c: "/g", d: ""})
+	check("ownsTaskSpace", []bool{s.ownsTaskSpace("t", "w"), s.ownsTaskSpace("t", "other"), s.ownsTaskSpace("u", "w")}, []bool{true, false, false})
+	id, ok := s.bySegmentOperation("op")
+	_, other := s.bySegmentOperation("another")
+	check("bySegmentOperation", []any{id, ok, other}, []any{a, true, false})
+
+	members, targets := s.orcaTaskSpace("t", "w")
+	check("orcaTaskSpace's panes", members, map[string]bool{"p": true, "q": true})
+	check("orcaTaskSpace's terminals", targets, map[string]sessionState{a: {Cwd: "/a", Pane: "p", WorkspaceID: "w", TaskID: "t", OrcaTerminal: records()[a].OrcaTerminal}})
+	lost, held := s.interruptedWork()
+	check("interruptedWork's tasks", lost, map[string]sessionState{a: {Cwd: "/a", Tasks: []string{"x", "y"}}})
+	check("interruptedWork's held", held, []string{d})
+	models := s.modelSessions()
+	recovery := models[a].Recovery()
+	check("modelSessions", []any{len(models), models[a].Launcher(), recovery, models[b].Recovery()}, []any{5, "", &proto.ModelRecovery{To: "m"}, (*proto.ModelRecovery)(nil)})
+	kept, loading := s.retained()
+	check("retained", []any{kept, loading}, []any{records(), false})
+	s.beginLoad()
+	if _, loading = s.retained(); !loading {
+		t.Error("retained does not say that the records are loading")
+	}
+
+	targets[a].OrcaTerminal.Handle, lost[a].Tasks[0], recovery.To = "changed", "changed", "changed"
+	for _, answer := range []map[string]sessionState{kept, targets, lost} {
+		answer[b] = sessionState{Launcher: "changed"}
+		delete(answer, a)
+	}
+	check("the records", s.Sessions, records())
 }

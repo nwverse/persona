@@ -179,19 +179,12 @@ func seededLarkInboxItemJSON(t *testing.T, id string) []byte {
 }
 
 func registerSampleInboxPrepare(h *Hub) {
-	fakeExtOf(h).onApp(assistantwire.AppInbox, assistantwire.InboxOutboundPrepare, func(json.RawMessage) (any, error) {
-		return assistantwire.InboxOutboundPrepareResult{
-			Options: []assistantwire.InboxOutboundOption{
-				{
-					Key:       "lark:acct:2:user",
-					Connector: "lark",
-					OptionKey: "acct:2",
-					Label:     "Example User",
-					Identity:  connectorwire.OutboundIdentityUser,
-				},
-			},
-		}, nil
-	})
+	fakeExtOf(h).prepareOutbound = func(context.Context, assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
+		return assistantwire.InboxOutboundPrepareResult{Options: []assistantwire.InboxOutboundOption{{
+			Key: "lark:acct:2:user", Connector: "lark", OptionKey: "acct:2",
+			Label: "Example User", Identity: connectorwire.OutboundIdentityUser,
+		}}}, nil
+	}
 }
 
 func countOutboundBusMethod(h *Hub, method string) int64 {
@@ -429,8 +422,8 @@ func TestBusHeaderCanonicalEndToEnd(t *testing.T) {
 		args := json.RawMessage(`{"why_owner":"visible_to_others","prior_decision":"none","new_context":"a new message","questions":[{"question":"Send?","recommend":"Yes","options":[{"label":"Yes"},{"label":"No"}]}]}`)
 		done := make(chan proto.ToolResult, 1)
 		go func() { done <- h.callAssistantTool(ctx, m, "conv-quiet", "ask_user", args) }()
-		eventually(t, 10*time.Second, "pending interaction", func() bool { return len(h.pendingInteractions()) > 0 })
-		ix := h.pendingInteractions()[0]
+		eventually(t, 10*time.Second, "pending interaction", func() bool { return len(pendingCardsOf(h)) > 0 })
+		ix := pendingCardsOf(h)[0]
 
 		rw := send(http.MethodPost, "/api/v1/interactions/"+ix.ID+"/resolve", "jd_phone_1", `{"answers":{"Send?":"Yes"}}`, true, nil)
 		if rw.Code != http.StatusOK {

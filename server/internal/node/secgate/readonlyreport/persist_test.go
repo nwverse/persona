@@ -38,16 +38,17 @@ func TestOpenSharedHotRestartAndUpgrade(t *testing.T) {
 
 	// Process 1 issues, verifies, and binds a grant, then exits (RevokeAll).
 	reg1 := openSharedWithClock(storePath, nil, clock, defaultGrantTTL)
-	tok, err := reg1.Issue(v1Bin, presence)
+	tok, err := reg1.Issue(v1Bin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reg1.Bind(tok, testPane, testSess1, false) {
 		t.Fatal("bind failed")
 	}
+	reg1.Save()
 	reg1.MarkVerified(tok)
 	// Unbound grant must never be persisted across restarts.
-	unbound, err := reg1.Issue(v1Bin, presence)
+	unbound, err := reg1.Issue(v1Bin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +142,8 @@ func TestOpenSharedHotRestartAndUpgrade(t *testing.T) {
 
 	// Once the session exits, Prune revokes and removes it from the persisted store.
 	dead := readyPresence(map[string]string{}, map[string]host.Agent{})
-	reg3.Prune(dead)
+	reg3.Prune(dead, nil)
+	reg3.Save()
 	if reg3.Has(tok) {
 		t.Fatal("dead grant survived Prune")
 	}
@@ -164,13 +166,14 @@ func TestOpenSharedRejectsUnsafeFilesAndExpiredGrants(t *testing.T) {
 		}
 		storePath := filepath.Join(dir, "run", "readonly-report-grants.json")
 		reg := openSharedWithClock(storePath, nil, clock, time.Hour)
-		tok, err := reg.Issue(bin, presence)
+		tok, err := reg.Issue(bin)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !reg.Bind(tok, testPane, testSess1, false) {
 			t.Fatal("bind failed")
 		}
+		reg.Save()
 		return storePath, tok
 	}
 
@@ -326,11 +329,12 @@ func (h *verifyingReportHost) Discover(ctx context.Context, input json.RawMessag
 func TestHandleRPCVerificationAndStartReceipt(t *testing.T) {
 	reg := New()
 	presence := readyPresence(map[string]string{testPane: testSess1}, map[string]host.Agent{testSess1: codexAgent(testPane, testSess1)})
-	tok, err := reg.Issue(peerBinary, presence)
+	tok, err := reg.Issue(peerBinary)
 	if err != nil {
 		t.Fatal(err)
 	}
 	reg.Bind(tok, testPane, testSess1, false)
+	reg.Save()
 	if reg.Verified(tok) {
 		t.Fatal("fresh grant marked verified before discovery")
 	}
@@ -462,7 +466,7 @@ func TestHerdrRestoreHelpersAndGrace(t *testing.T) {
 	// still revokes immediately if a DIFFERENT session owns the pane, and expires after grace.
 	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
 	reg := openSharedWithClock("", nil, func() time.Time { return now }, time.Hour)
-	gTok, err := reg.Issue(peerBinary, readyPresence(nil, nil))
+	gTok, err := reg.Issue(peerBinary)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,7 +480,7 @@ func TestHerdrRestoreHelpersAndGrace(t *testing.T) {
 	if _, st := reg.Check(gTok, hijacked); st != StatusDead {
 		t.Fatalf("hijacked pane during grace status = %s, want dead", st)
 	}
-	gTok2, _ := reg.Issue(peerBinary, readyPresence(nil, nil))
+	gTok2, _ := reg.Issue(peerBinary)
 	reg.BindWithGrace(gTok2, testPane, testSess1, false, 30*time.Second)
 	now = now.Add(31 * time.Second)
 	if _, st := reg.Check(gTok2, boundOnly); st != StatusDead {
@@ -526,13 +530,14 @@ func TestRapidPersistedGrantLifecycle(t *testing.T) {
 			case 0: // issue + bind
 				p := panes[rapid.IntRange(0, len(panes)-1).Draw(rt, "pane")]
 				s := sessions[rapid.IntRange(0, len(sessions)-1).Draw(rt, "sess")]
-				tok, err := reg.Issue(bin, modelPresence())
+				tok, err := reg.Issue(bin)
 				if err != nil {
 					rt.Fatal(err)
 				}
 				if !reg.Bind(tok, p, s, false) {
 					rt.Fatal("bind failed")
 				}
+				reg.Save()
 				for k, v := range model {
 					if !now.Before(v.expiresAt) || v.pane == p || v.session == s {
 						delete(model, k)
@@ -551,7 +556,8 @@ func TestRapidPersistedGrantLifecycle(t *testing.T) {
 				}
 			case 2: // revoke pane
 				p := panes[rapid.IntRange(0, len(panes)-1).Draw(rt, "revPane")]
-				reg.RevokePane(p)
+				reg.RevokePane(p, nil)
+				reg.Save()
 				for k, v := range model {
 					if v.pane == p {
 						delete(model, k)
@@ -581,7 +587,8 @@ func TestRapidPersistedGrantLifecycle(t *testing.T) {
 						delete(model, k)
 					}
 				}
-				reg.Prune(modelPresence())
+				reg.Prune(modelPresence(), nil)
+				reg.Save()
 			}
 		}
 

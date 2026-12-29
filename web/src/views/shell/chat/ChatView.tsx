@@ -38,7 +38,8 @@ import { isPinned } from "../../../lib/pins";
 import { acknowledgeLaunch } from "../../../lib/new-agent-open";
 import { isCompleteSessionRow } from "../../../lib/complete-session-rows";
 import { useRuntimeSession } from "../../../lib/runtime-session";
-import { asBackgroundSupervisorCard, isBackgroundSupervisor, isBackgroundSupervisorInteraction } from "../../../lib/background-supervisor";
+import { isBackgroundSupervisor, isBackgroundSupervisorInteraction } from "../../../lib/background-supervisor";
+import { isPassedUpCard, mainChatCards } from "../../../lib/main-chat-cards";
 import { channelChoice } from "../../../lib/labs-catalog";
 import { canInterruptAgentRow, getSession, getState, hubHas, listenSession, markRead, refresh, refreshAssistant, refreshTodos, saveMutes, taskSessionLookup, upsertSession, useStore, viewSession } from "../../../lib/store";
 import type { ChatRecoveryScope, EchoInput } from "../../chat/transcript-catch-up";
@@ -153,6 +154,7 @@ import {
   CONVERSATION_GROUP,
   CONVERSATION_KNOWLEDGE,
   CONVERSATION_LOCATE_IN_SIDEBAR,
+  CONVERSATION_MOVE_DIRECTION,
   CONVERSATION_MUTE,
   CONVERSATION_NEW_CHAT,
   CONVERSATION_NEW_MAIN,
@@ -204,7 +206,7 @@ import { containsInput } from "../../../lib/user-input-entry";
 import type { IndexedJump } from "../../chat/ChatNavRail";
 import { useChatScrollbar } from "../../chat/useChatScrollbar";
 import { ChatLineView, closedRecap, closeRecap, dismissedError, dismissError, ErrorBanner, errorKey, OpenRecapLine, RefusalUpdatesPausedLine } from "../../chat/Lines";
-import { ItemsLoadErrorHint, ItemsLoadErrorNotice } from "../../chat/ItemsLoadErrorNotice";
+import { ItemsLoadErrorHint, ItemsLoadErrorNotice } from "../../after-paint";
 import { DeliveryStatusRow } from "../../chat/DeliveryStatusRow";
 import { useTranscript } from "../../chat/useTranscript";
 import { DIRECTION_CLEAR_FEATURE, useDirectionClear } from "../../chat/useDirectionClear";
@@ -279,7 +281,7 @@ import { BASE } from "../../../lib/base";
 import { usageLimitLabel } from "../../../lib/usage-limit";
 import { usePlainMainChat } from "../../../lib/looks";
 import { plainChatLines, plainFeed } from "../../../lib/plain-chat";
-import { applyFeedBranchRewind, clearFeedBranchRewind, clearFeedSettledFallback, displayLines, feedCardBranchRewindVerdict, feedClearFence, feedClearFloorAt, feedClearFloorAtNs, feedItemDrawn, getFeedState, hasRestartNotice, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, reconcileFeedBranchRewind, retainFeedConversation, routeTodoId, sendRouted, setFeedClearBoundary, setRoute, startOfDay, useEarlierFeed, useFeed, useFeedClearFloorSeq, type DisplayLine, type FeedBranchRewind, type FeedItem } from "../../../lib/feed";
+import { applyFeedBranchRewind, clearFeedBranchRewind, clearFeedSettledFallback, displayLines, feedCardBranchRewindVerdict, feedClearFence, feedClearFloorAt, feedClearFloorAtNs, feedItemDrawn, lockedByBody, getFeedState, hasRestartNotice, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, reconcileFeedBranchRewind, retainFeedConversation, routeTodoId, sendRouted, setFeedClearBoundary, setRoute, startOfDay, useEarlierFeed, useFeed, useFeedClearFloorSeq, type DisplayLine, type FeedBranchRewind, type FeedItem } from "../../../lib/feed";
 import { u7ClearFloorInclusive, u7WebItemCausalSeq } from "../../../lib/chat-timeline-u7";
 import { useBackgroundActivityFolded, useMessageDisplayMode } from "./message-display-mode";
 import { useSessionFullLog } from "./use-session-full-log";
@@ -303,7 +305,7 @@ import { ConversationFrame } from "./ConversationFrame";
 const BackgroundFoldGroup = lazy(() => import("../../chat/BackgroundFoldGroup").then((m) => ({ default: m.BackgroundFoldGroup })));
 import { PinnedAnchorSlot } from "../../chat/PinnedAnchorSlot";
 import type { ReturnPosition } from "../../chat/PinnedAnchorBar";
-import { registerPinJumper, type MessagePin, type PinJumpTarget } from "../../../lib/message-pin-store";
+import { registerPinJumper, savedInputTarget, useMessagePins, type MessagePin, type PinJumpTarget } from "../../../lib/message-pin-store";
 const PinnedSidePanelAction = lazy(() => import("../../chat/PinnedAnchorBar").then((m) => ({ default: m.PinnedSidePanelAction })));
 import { askChoice } from "../../../lib/node-ask";
 import type { RewindEditIntent, RewindEditSnapshot } from "../../chat/RewindEditController";
@@ -890,11 +892,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // its own requests and those of the child sessions folded under it (#5120, including cross-machine children via
   // folded_under_machine_id): a child's are answered here, in the order they came, each saying which child asks; a
   // side session's chat (#7944) takes the cards of the rows that belong to it; main chat also surfaces user-facing cards
-  // raised by the hidden background supervisor conversation
+  // raised by the hidden background supervisor conversation and those passed up to the user from another conversation
   const ownCard = (ix: Interaction) =>
     (ix.machine_id === mid && (ix.session_id === sid || ix.folded_side === sid)) ||
     ((ix.folded_under_machine_id || ix.machine_id) === mid && ix.folded_under === sid) ||
-    (isMain && !embedded && isBackgroundSupervisorInteraction(assistantInfo, ix, skillManager));
+    (isMain && !embedded && (isBackgroundSupervisorInteraction(assistantInfo, ix, skillManager) || isPassedUpCard(assistantInfo, ix, skillManager)));
   const interactions = useStore((s) => s.interactions.filter(ownCard).filter((ix) => !handedOff.has(ix)));
   const answered = useStore((s) => Object.values(s.answered).filter((a) => ownCard(a.ix)));
   const delegated = useStore((s) => Object.values(s.delegated).filter((d) => ownCard(d.ix)));
@@ -3049,7 +3051,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (!internalCompactIds.current.has(id)) {
         const recent = deliveredPayloads.current;
         if (recent.size >= 20) recent.delete(recent.keys().next().value!);
-        recent.set(id, { text: out.text, images: out.images.map((img) => ({ mime: img.mime, data: img.data })) });
+        recent.set(id, { text: out.text, images: out.images.map((i) => ({ ...i })) });
         // this tab sent it: if Claude Code takes it back before answering (#24231), it comes back to this composer
         noteOwnSend(`${mid}/${sid}`, id, out);
         setPinSendEpoch((n) => n + 1);
@@ -3997,7 +3999,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       live: !viewingHistory && lastLive && (!outgoing || liveStreamingOwner), background: foldBackground, main: isMain, fullLog,
       collaborationRoles, detachBackground, pushGrading, latestReplyNeedsAttention, stale,
       needsYou: waitingOnUser, statusUnknown: stateUnknown, confirmingEmpty: compactingTail,
-      activePending, asked: askedModel, replyModelAgent, activeModelFallback, reportedModels,
+      activePending, roundLocks: viewingHistory ? undefined : live.roundLocks, asked: askedModel, replyModelAgent, activeModelFallback, reportedModels,
     });
     const stabilized = stabilizeLines(lastLines.current, lines);
     return {
@@ -4006,7 +4008,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     };
   }, [displayItems, viewingHistory, lastLive, outgoing, liveStreamingOwner, foldBackground, isMain, fullLog, collaborationRoles,
     detachBackground, pushGrading, adoptedPolicy, latestReplyNeedsAttention, stale, waitingOnUser, stateUnknown,
-    compactingTail, activePending, askedModel, replyModelAgent, activeModelFallback, reportedModels]);
+    compactingTail, activePending, live.roundLocks, askedModel, replyModelAgent, activeModelFallback, reportedModels]);
   lastLines.current = allLines;
   // The timeline split and the assistant display use the same history boundary: one feed walk per items change.
   const oldestLoadedTime = useMemo(() => loadedFrom(displayItems), [displayItems]);
@@ -4199,8 +4201,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     (!feedbackOwnedByLive && (waitingPending || prePromoteHandoff)) ||
     (sendFeedback !== undefined ? Boolean(sendFeedbackShown) : (!feedbackOwnedByLive && (postingPending || acceptedPending || outbox.some((e) => e.state === "sending") || (starting && outgoing > 0)))),
   );
-  const itemsLoadError = !tr.items.length ? (tr.pageError || tr.error) : tr.anchored === false ? (tr.pageError ?? "") : "";
-  const showItemsLoadError = Boolean(itemsLoadError && !detached && !notFound);
+  const itemsLoadError = !tr.items.length ? (tr.pageError || tr.error) : (tr.anchored === false || tr.pageErrorKind === "edge_auth") ? (tr.pageError ?? "") : "";
+  const feedPending = Boolean((tr.loading || live.cacheRefreshing || tr.reloading || tr.retrying) && !itemsLoadError && !detached && !notFound && !viewingHistory);
+  const [slowFeedLoad, setSlowFeedLoad] = useState(false);
+  const [slowFeedAttempt, setSlowFeedAttempt] = useState(0);
+  useEffect(() => {
+    setSlowFeedLoad(false);
+    if (!feedPending) return;
+    const timer = window.setTimeout(() => setSlowFeedLoad(true), 5000);
+    return () => window.clearTimeout(timer);
+  }, [mid, sid, feedPending, slowFeedAttempt]);
+  const showItemsLoadError = Boolean((itemsLoadError || slowFeedLoad) && !detached && !notFound);
   // The hub refused the first page because the chat's computer is being updated (node_updating, #35788).
   const itemsUpdating = tr.pageErrorKind === "updating";
   // Keep empty-transcript "Loading chat" and inline "Processing…" mutually exclusive so at most one loader shows.
@@ -4401,18 +4412,44 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         : new Set([...nextPlaced.before.keys(), ...nextUndelivered.before.keys()]),
     };
   }, [assistant, assistantLines, lines, unanchored, renderedOutbox, detached, viewingHistory, keptUndelivered, historyFrom, mid, sid]);
+  const insideFeedIds = useMemo(
+    () => adoptedPolicy?.inside(displayFeed.filter((item) => feedItemDrawn(item, assistantPlans, assistantLater))),
+    [adoptedPolicy, displayFeed, assistantPlans, assistantLater],
+  );
+  const timelineVerdictIds = useMemo(
+    () => adoptedPolicy
+      ? new Set(displayFeed.filter((item) => Boolean(item.timeline)).map((item) => item.id))
+      : undefined,
+    [adoptedPolicy, displayFeed],
+  );
+  // A card pushed live has no class or lock yet. Ask once for each; until the answer it stays on the timeline.
+  const askedFeedMeta = useRef(new WeakSet<FeedItem>());
+  useEffect(() => {
+    if (!adoptedPolicy?.foldClasses) return;
+    const unread = displayFeed.filter((item) => !item.timeline
+      && (lockedByBody(item) || item.kind === "routed")
+      && !askedFeedMeta.current.has(item));
+    if (!unread.length) return;
+    for (const item of unread) askedFeedMeta.current.add(item);
+    // The read starts before these cards' own timestamps: a Today briefing is dated at local midnight and would
+    // otherwise sit behind the incremental watermark and never receive its verdict.
+    const oldest = unread.map((item) => Date.parse(item.at)).filter(Number.isFinite).sort((a, b) => a - b)[0];
+    if (oldest !== undefined) void loadFeed(sid, { main: isMain, beforeAt: new Date(oldest - 1).toISOString() });
+  }, [adoptedPolicy, displayFeed, sid, isMain]);
   const groupedAssistantLines = useMemo(
     () => (assistant
       ? groupAssistantLines(assistantLines, {
         internalReviews: inlineBackgroundFold,
         coalesceBackground: inlineBackgroundFold,
+        insideFeedIds,
+        timelineVerdictIds,
         plans: assistantPlans,
         todos: assistantTodos,
         failedAnchorIds,
         blockedReviewIds,
       })
       : NO_DISPLAY_LINES),
-    [assistant, assistantLines, inlineBackgroundFold, assistantPlans, assistantTodos, failedAnchorIds, blockedReviewIds],
+    [assistant, assistantLines, inlineBackgroundFold, insideFeedIds, timelineVerdictIds, assistantPlans, assistantTodos, failedAnchorIds, blockedReviewIds],
   );
   // Whether the replacement page paints any row on the main timeline. A page whose rounds are all unpromoted
   // background rounds is split into Background activity and leaves the timeline empty; the rewrite cascade guard
@@ -5073,7 +5110,19 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const jumpToTopicItem = useCallback((itemId: string) => {
     landTarget(itemId, true, beginNavigation());
   }, [beginNavigation, landTarget]);
+  const savedPins = useMessagePins(mid, sid);
+  useEffect(() => {
+    if (stale || notFound || !savedPins.some((p) => p.role === "user" && p.ts && /^\d+#\d+$/.test(p.id))) return;
+    let active = true;
+    void import("../../../lib/message-pins").then(({ relinkMessagePins }) => {
+      if (active) relinkMessagePins(mid, sid, tr.items);
+    });
+    return () => { active = false; };
+  }, [mid, sid, savedPins, stale, notFound, tr.items]);
   const jumpToPinnedMessage = useCallback((pin: PinJumpTarget) => {
+    const saved = savedPins.find((entry) => entry.id === pin.id);
+    const target = saved && savedInputTarget(saved.id, saved.role, saved.ts, saved.generation);
+    if (target && target !== pin.id) return landTarget(target, true, beginNavigation());
     const sc = scroller.current;
     if (sc) {
       const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(pin.id) : pin.id.replace(/["\\]/g, "\\$&");
@@ -5087,7 +5136,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       }
     }
     return landTarget(pin.id, true, beginNavigation());
-  }, [beginNavigation, landRow, lightRow, landTarget]);
+  }, [beginNavigation, landRow, lightRow, landTarget, savedPins]);
   useEffect(() => {
     if (notFound || !mid || !sid) return;
     return registerPinJumper(mid, sid, jumpToPinnedMessage);
@@ -5421,6 +5470,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const stateSince = session?.state_since;
   const itemsRetrying = Boolean(tr.reloading || tr.retrying || tr.loading);
   const retryItems = () => {
+    if (slowFeedLoad && !itemsLoadError) {
+      setSlowFeedLoad(false);
+      setSlowFeedAttempt((n) => n + 1);
+      tr.reload();
+      onRefresh?.();
+      return;
+    }
     if (tr.reloading || tr.retrying || tr.loading) return;
     tr.reload();
     onRefresh?.();
@@ -5530,10 +5586,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // one-line layout.
   const [barShown, setBarShown] = useState(false);
   const inBarRow = barShown && !short;
-  // centred on the row where there is room for them between two equal halves (from `sm` up);
-  // a narrow row keeps them at its start, clear of the time's card
-  const wideRow = useMedia("(min-width: 640px)");
-  const centrePills = inBarRow && wideRow;
+  // centred on the row between two equal halves where the conversation is at least 680 px wide (its own width, not the
+  // window's: a side panel in a wide window is narrow, #45203); a narrower one keeps them at its start, clear of the
+  // time's card, which under 470 px drops its tokens beside the pill (RunningSpeedCard.tsx SPARE)
   const running = chromePlacements.showRunningStatusBar && session && (dockBarShown || assistantSpeedShown || canStopBackgroundRound) ? (
     <Suspense fallback={null}>
       <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} withdrawn={withdrawnTail}
@@ -5680,7 +5735,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const docked = useMemo(() => {
     const mine = interactions.filter((ix) => !elsewhere(ix));
     if (embedded) return mine.map((ix) => (ix.machine_id === mid && ix.session_id === sid && ix.folded_under ? asOwnCard(ix) : ix));
-    if (isMain) return mine.map((ix) => (isBackgroundSupervisorInteraction(assistantInfo, ix, skillManager) ? asBackgroundSupervisorCard(ix, sid, mid) : ix));
+    if (isMain) return mainChatCards(assistantInfo, mine, sid, mid, skillManager);
     return mine.map((ix) => (ix.machine_id === mid && ix.session_id === sid && ix.folded_under && isConversationReplyCard(ix) ? asOwnCard(ix) : ix));
   }, [interactions, elsewhere, embedded, isMain, assistantInfo, skillManager, mid, sid]);
   // A card belongs to the visible child pane, To Decide, or the stack. A task request must not appear in two places.
@@ -6072,7 +6127,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   ) : null;
 
   const page = (
-    <div className="@container/session flex h-full min-w-0 flex-col">
+    <div className={cx("@container/session flex min-h-0 min-w-0 flex-col", embedded ? "flex-1" : "h-full")}>
       {queueAcceptance}
       {!embedded && <Header
         session={headerSession}
@@ -6213,11 +6268,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       {showItemsLoadError && (
         <ItemsLoadErrorNotice
           error={itemsLoadError}
+          slow={!itemsLoadError && slowFeedLoad}
+          hasCachedContent={tr.items.length > 0}
           kind={tr.pageErrorKind}
-          retrying={itemsRetrying}
-          autoRetryPending={Boolean(tr.autoRetryPending)}
+          retrying={Boolean(itemsLoadError) && itemsRetrying}
+          autoRetryPending={Boolean(itemsLoadError && tr.autoRetryPending)}
           onRetry={retryItems}
-          updating={itemsUpdating && (
+          updating={Boolean(itemsLoadError) && itemsUpdating && (
             <Suspense fallback={null}>
               <ItemsUpdatingNotice mid={mid} retrying={itemsRetrying} onRetry={retryItems} />
             </Suspense>
@@ -6308,9 +6365,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             {showItemsLoadError && !tr.items.length && !loadingChat && !embedded && !viewingHistory && !displayItems.some((it) => !it.withdrawn) && shownPending.length === 0 && outbox.length === 0 && (
               <ItemsLoadErrorHint
                 canCompose={canCompose}
-                retrying={itemsRetrying}
+                error={itemsLoadError}
+                kind={tr.pageErrorKind}
+                slow={!itemsLoadError && slowFeedLoad}
+                retrying={Boolean(itemsLoadError) && itemsRetrying}
                 onRetry={retryItems}
-                updating={itemsUpdating && (
+                updating={Boolean(itemsLoadError) && itemsUpdating && (
                   <Suspense fallback={null}>
                     <ItemsUpdatingNotice mid={mid} hint retrying={itemsRetrying} onRetry={retryItems} />
                   </Suspense>
@@ -6592,9 +6652,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             (no box of its own otherwise), so the pill and a flyout pinned on it stay when the phone turns */}
         {(pills || running || (short && queue)) && (
           <div className={short ? "flex shrink-0 items-center gap-2" : "flex min-w-0 items-center gap-2"}>
-            {pills && centrePills && <div aria-hidden className="min-w-0 flex-1" style={{ flexBasis: 0 }} />}
+            {pills && inBarRow && <div aria-hidden className="flex-1 min-w-0 @max-[680px]:hidden" style={{ flexBasis: 0 }} />}
             {pills && <div className={short ? "shrink-0" : "contents"}>{pills}</div>}
-            {running && <div className={short ? "shrink-0" : "min-w-0 flex-1 empty:hidden"} style={pills && centrePills ? { flexBasis: 0 } : undefined}>{running}</div>}
+            {running && <div className={short ? "shrink-0" : "min-w-0 flex-1 empty:hidden"}>{running}</div>}
             {short && queue && <div className="min-w-0 flex-1">{queue}</div>}
           </div>
         )}
@@ -6915,7 +6975,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           </>
         }
       >
-        <p className="text-[13px] leading-relaxed text-ink-2">{t("chat-chatview.draft_detail")}{draftRefusal?.clearable === undefined && t("chat-chatview.draft_multiline")}</p>
+        <p className="text-[13px] leading-relaxed text-ink-2">{t(draftRefusal?.clearable === undefined ? "chat-chatview.draft_on_computer" : "chat-chatview.draft_detail")}</p>
         {draftRefusal?.draft && <pre className="mt-2.5 max-h-40 overflow-auto rounded-[8px] bg-inset px-2.5 py-2 font-mono text-[12px] whitespace-pre-wrap text-ink shadow-hairline">{draftRefusal.draft}</pre>}
       </Dialog>
       {externalReviewOn && reviewShare.open && (
@@ -7186,7 +7246,8 @@ export const Header = memo(function Header({
   // A rail and a phone drawer have no assistant head beside the page. Older hubs have a product head instead.
   const headBesidePage = !narrow && sidebarShown(layout) && !sidebarRail(layout) && identity !== null;
   const compactHeaderWidth = logicalWidth > 0 && logicalWidth < 640;
-  const projected = projectedPlacements?.[compactHeaderWidth ? "compact" : "regular"];
+  const headerForm = phone ? "compact" : "regular";
+  const projected = projectedPlacements?.[headerForm];
   const fixed = projected?.fixed ?? bundledFixedHeader;
   const paneEyebrow = fixed.controls.has("panel-lead") && chrome?.eyebrow;
   const pageActions = !chrome && actions?.type === ChatHeaderContribution && fixed.controls.has(actions.props.source) && actions;
@@ -7261,7 +7322,6 @@ export const Header = memo(function Header({
     const m = executionMid ? s.machines.find((x) => x.id === executionMid) : undefined;
     return Boolean(fixed.controls.has("screen") && m && showsScreen(m) && standaloneOn(SCREEN_PAGE, s));
   });
-  const headerForm = compactHeaderWidth ? "compact" : "regular";
   const screenOpen = panel?.kind === "screen" && panel.mid === executionMid;
   const openScreen = () => {
     if (!executionMid) return;
@@ -7699,7 +7759,7 @@ export const Header = memo(function Header({
       pressed: muted,
       onSelect: () => { void flipMute(); },
     });
-    if (showFiles && (compactHeaderWidth || gitProjectedPinned)) {
+    if (showFiles && (phone || gitProjectedPinned)) {
       offeredHeaderActions.push({
         id: CONVERSATION_GIT,
         menuKey: "git",
@@ -7748,6 +7808,15 @@ export const Header = memo(function Header({
       onSelect: () => { void BackgroundActivity.preload().then(onActivity, onActivity); },
     });
   }
+  if (session && assistant && !main && !builtIn && (direction || isAssistantLeader)) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_MOVE_DIRECTION,
+      menuKey: "move-to-direction",
+      label: t("external-sources.direction_details"),
+      icon: "target",
+      onSelect: () => navigate({ name: "todos", direction: session.session_id, ...(session.manager ? { manager: session.manager } : {}) }),
+    });
+  }
   if (session && assistant && !archived && canHandoffDirection(session, { assistant: assistantInfo, main, leader: direction, builtIn, readOnly: readOnlySession })) {
     offeredHeaderActions.push({
       id: CONVERSATION_DIRECTION_HANDOFF,
@@ -7755,7 +7824,7 @@ export const Header = memo(function Header({
       onSelect: () => setDirectionHandoffOpen(true),
     });
   }
-  const widthControl = chatWidthControl.useModule(!compactHeaderWidth && Boolean(projectedPlacements?.regular.entries.some(
+  const widthControl = chatWidthControl.useModule(!phone && !compactHeaderWidth && Boolean(projectedPlacements?.regular.entries.some(
     (entry) => entry.id === CONVERSATION_CHAT_WIDTH && entry.visibility !== "hidden",
   )));
   const chatWidth = useSyncExternalStore(subscribeLook, () => widthControl?.chatWidth(), () => undefined);
@@ -7769,6 +7838,7 @@ export const Header = memo(function Header({
     logicalWidth,
     offeredHeaderActions,
     projectedPlacements,
+    headerForm,
   );
   for (const a of toolbar) {
     if (a.key !== CONVERSATION_GROUP) a.onSelect = withUse(a.key, a.onSelect, false, headerForm);

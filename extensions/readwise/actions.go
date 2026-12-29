@@ -9,6 +9,10 @@ import (
 )
 
 func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
+	return describeActionWithToken(name, raw, "")
+}
+
+func describeActionWithToken(name string, raw json.RawMessage, token string) (map[string]any, error) {
 	var summary string
 	switch name {
 	case "readwise_save":
@@ -22,7 +26,7 @@ func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		summary = "Save to Readwise Reader: " + u
+		summary = "Save to Readwise Reader: " + redactSecrets(u, token)
 	case "readwise_update":
 		var in updateArgs
 		if err := decode(raw, &in); err != nil {
@@ -33,7 +37,7 @@ func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
 			return nil, err
 		}
 		data, _ := json.Marshal(patch)
-		summary = "Update Readwise document " + in.ID + "\nOnly these fields: " + string(data)
+		summary = "Update Readwise document " + redactInline(in.ID, token) + "\nOnly these fields: " + redactSecrets(string(data), token)
 	default:
 		return nil, fmt.Errorf("unknown action %q", name)
 	}
@@ -50,6 +54,9 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 	c, hub, receipts, gen := a.snapshot()
 	if c == nil || receipts == nil {
 		return nil, errors.New("Readwise is not initialized")
+	}
+	if c.token == "" {
+		return nil, errors.New("Readwise access token is not configured")
 	}
 
 	var key string
@@ -82,7 +89,7 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 			if hub != nil {
 				_ = hub.Invalidate(pageUI)
 			}
-			return "Saved to Readwise Reader: " + item.ID, nil
+			return "Saved to Readwise Reader: " + redactInline(item.ID, c.token), nil
 		}
 	case "readwise_update":
 		var in updateArgs
@@ -105,7 +112,7 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 			if hub != nil {
 				_ = hub.Invalidate(pageUI)
 			}
-			return "Updated Readwise document " + in.ID, nil
+			return "Updated Readwise document " + redactInline(in.ID, c.token), nil
 		}
 	default:
 		return nil, fmt.Errorf("unknown action %q", name)

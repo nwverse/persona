@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -223,9 +224,6 @@ func (n *Node) validateGuestRuntimePolicy(isRoom bool, kind string, tools []stri
 }
 func guestPathCaseFold() bool       { return nodeassistant.W122GuestPathFold() }
 func foldGuestPath(p string) string { return nodeassistant.W122GuestFoldPath(p) }
-func guestPathCandidatesIn(p string, pass *codexListPass) []string {
-	return nodeassistant.W122GuestPathCandidates(p, guestPathResolver(pass))
-}
 func guestPathResolver(pass *codexListPass) assistant.PathResolver {
 	if pass == nil {
 		return nodeassistant.W122GuestDefaultPathResolver()
@@ -368,9 +366,6 @@ func (n *Node) isVisitorSession(id string) bool {
 	}
 	return nodeassistant.W122GuestSessionFlag(w122GuestDeps{n: n}, subagentSep, id, true)
 }
-func (n *Node) visitorIn(line []int, from, self int) (session string, unsure []string) {
-	return nodeassistant.W122GuestVisitorIn(w122GuestDeps{n: n}, line, from, self)
-}
 
 // visitorRun answers a runtime what goes in front of the program of a session's own process (nodekit.VisitorRun).
 func (n *Node) visitorRun(ctx context.Context, params json.RawMessage) (any, error) {
@@ -482,20 +477,10 @@ func (n *Node) guestOf(id string) []string {
 func (n *Node) guestMCPSessionID(id string) string {
 	return nodeassistant.W122GuestMCPSessionID(w122GuestDeps{n: n}, subagentSep, id)
 }
-func (n *Node) guestToolAllowed(id, toolName string) bool {
-	return nodeassistant.W122GuestToolAllowed(w122GuestDeps{n: n}, id, toolName)
-}
 func (n *Node) findGuestRoomSession(roomID string) string {
 	return nodeassistant.W122GuestFindRoomSession(w122GuestDeps{n: n}, roomID)
 }
 
-// guestMCPAndTools are a guest conversation's process flags: Persona's MCP server alone, told it is a guest's, and
-// only its tools allowed. Meeting rooms expose WebSearch by default and add WebFetch only when the hub
-// explicitly requests web_read=true; ordinary guests always keep --tools empty, and local shell, file, edit,
-// agent, and skill tools always remain stripped.
-func (n *Node) guestMCPAndTools(id, kind string, tools []string, webRead bool, legacyMCP bool) []string {
-	return nodekit.GuestMCPFlags(n.bin, nodekit.AssistantMCPEnv(id, n.dir), kind, meetingGuestDefaultBuiltinTools, meetingGuestWebReadBuiltinTools, tools, webRead, kind == guestMeeting, legacyMCP)
-}
 func (n *Node) logVisitorWithoutIsolation(id, runtime string) {
 	n.logf("%s", nodekit.VisitorUnisolatedLog(id, runtime))
 }
@@ -517,12 +502,12 @@ func (n *Node) noteUnisolatedVisitorStart(before map[string]bool, visitor bool, 
 			return nodekit.ErrVisitorMismatch
 		}
 		conflict := false
-		n.state.updateOrCreate(s.SessionID, sessionState{Cwd: s.Cwd, Launcher: s.Launcher, Visitor: true}, func(st *sessionState) bool {
-			if conflict = !st.Visitor && before[s.SessionID]; conflict {
-				return false
-			}
-			st.Visitor = true
-			return true
+		panes.WriteCurrent(s.SessionID, n.resolveAlias, func(id string) {
+			n.state.updateOrCreate(id, sessionState{Cwd: s.Cwd, Launcher: s.Launcher, Visitor: true}, func(st *sessionState) bool {
+				known := !st.Visitor && before[id]
+				conflict, st.Visitor = conflict || known, true
+				return !known
+			})
 		})
 		if conflict {
 			return nodekit.ErrVisitorMismatch
@@ -759,9 +744,7 @@ func (d w122GuestDeps) RuntimeRunsAlone(id string) (alone bool) {
 	return alone
 }
 func (d w122GuestDeps) TerminalsStarted() bool {
-	d.n.mu.Lock()
-	defer d.n.mu.Unlock()
-	return d.n.lastPanes == nil
+	return d.n.panes.View().LastPanesKnown() == false
 }
 func (d w122GuestDeps) RefreshHosts(ctx context.Context) error { return d.n.refreshHosts(ctx) }
 func (d w122GuestDeps) LocalLineRoots(line []int) ([]int, map[int]string) {
@@ -869,21 +852,14 @@ func (d w122GuestDeps) StateSessionIDs() []string {
 	if d.n.state == nil {
 		return nil
 	}
-	d.n.state.mu.Lock()
-	defer d.n.state.mu.Unlock()
-	ids := make([]string, 0, len(d.n.state.Sessions))
-	for id := range d.n.state.Sessions {
-		ids = append(ids, id)
-	}
-	return ids
+	return d.n.state.sessionIDs()
 }
 func (d w122GuestDeps) NodeSessionIDs() (agents, codexWaiting []string) {
-	d.n.mu.Lock()
-	defer d.n.mu.Unlock()
-	for id := range d.n.agents {
+	v := d.n.panes.View()
+	for id := range v.Agents() {
 		agents = append(agents, id)
 	}
-	for _, w := range d.n.panes.Waits() {
+	for _, w := range v.Waits() {
 		codexWaiting = append(codexWaiting, w.ID())
 	}
 	return agents, codexWaiting

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"slices"
 	"strings"
 	"time"
@@ -20,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
+	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/notifygate"
 	"github.com/nwverse/persona/server/internal/assistant/outboundcomposeadapt"
@@ -86,8 +86,9 @@ func (s *Service) capabilityCatalog(ctx context.Context) tooltelemetry.Catalog {
 	tools, agents, assistantOnly := s.mcpCatalog(ctx, true)
 	space := exttools.FilterMainSpace(slices.Clone(tools), s.ext, "space")
 	visibility, _ := s.toolVisibilityPolicies(ctx)
-	return tooltelemetry.NewCatalog(tools, space, visibility, s.ToolFoldingOn(ctx), s.loadAllTools(ctx), s.ToolFoldingSensitiveMode(ctx), agents, assistantOnly).
-		WithSOTASurface(s.fleet.telemetry, s.sotaToolSurfaceOn(ctx), s.settings(ctx).Main, s.toolLanguage(ctx), s.mcpChanges.MatchesRevision).WithBudgets(s.settings(ctx).ToolBudgets)
+	cfg := s.settings(ctx)
+	return tooltelemetry.NewCatalog(tools, space, visibility, cfg.Tools.Folds(), cfg.Tools.LoadsAll(), cfg.Tools.SensitiveMode(), agents, assistantOnly).
+		WithSOTASurface(s.fleet.telemetry, s.sotaToolSurfaceOn(ctx), cfg.Main, s.toolLanguage(ctx), s.mcpChanges.MatchesRevision).WithBudgets(cfg.ToolBudgets)
 }
 
 // phoneToolTries is how many times a tool list asks the hub for the phone's tools, phoneToolRetry apart, before it takes the ones the hub last listed (#6422); tests shorten the wait.
@@ -266,7 +267,15 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		}
 		if !assistant {
 			if s.agentKnowledgeAllowed(ctx, machine, session) {
-				tools = append(tools, toolsNamed(agentKnowledgeToolNames)...)
+				notes := toolsNamed(agentKnowledgeToolNames)
+				if s.workerMemoryEnabled(ctx) {
+					for i := range notes {
+						if notes[i].Name == assistantwire.KBAgentSearch {
+							notes[i] = prompts.AgentSearchTool(s.toolLanguage(ctx))
+						}
+					}
+				}
+				tools = append(tools, notes...)
 			}
 			if lt := s.leaderTools(ctx, machine, session); len(lt) > 0 {
 				tools = append(tools, lt...)
@@ -288,12 +297,13 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			}
 		}
 		if assistant && toolSetOf(ctx) == toolSetSupervise {
-			tools = roundTools(tools)
+			tools = roundTools(tools, s.independentSupervision(s.settings(ctx)) && s.isBackgroundCallerOn(ctx, machine, session))
 		}
 		callerSpace, spaceKnown, binding := s.extensionSpaceCall(ctx, machine, session)
 		visitorID := s.visitor(ctx, machine, session)
 		tools = exttools.FilterSpaceTools(ctx, tools, s.ext, exttools.NewSpaceCall(assistant, callerSpace, spaceKnown, session, false, visitorID != ""), binding)
-		tools = foldadapt.FilterBaselineForToolSet(toolSetOf(ctx), s.ToolFoldingOn(ctx), tools, s.toolFoldingScene(ctx, machine, session, assistant, false, tools), s.ToolFoldingSensitiveMode(ctx), s.ext, visibility.Allowlist)
+		prefs := s.ToolSettings(ctx)
+		tools = foldadapt.FilterBaselineForToolSet(toolSetOf(ctx), prefs.Folds(), tools, s.toolFoldingScene(ctx, machine, session, assistant, false, tools), prefs.SensitiveMode(), s.ext, visibility.Allowlist)
 		return larkxdm.VisitorTools(s.origins.publishing.WithNative(ctx, tools, visibility), assistant, visitorID != ""), resultErr // a visitor's has only its own (guest.go)
 	}
 	// A plain guest's persisted allowlist names connector tools as they were when the guest was created. Intersect
@@ -435,10 +445,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		tooltelemetry.RecognizeTool(ctx, name)
 		return s.outboundComposers().CallDocPrepareTool(ctx, machine, session, args)
 	}
-	if name == expandEventTool {
-		return s.logicalHistory().Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
-	}
-	if knowledge.IsFolderTool(name) && !assistant {
+	if name == expandEventTool || knowledge.IsFolderTool(name) && !assistant {
 		return s.logicalHistory().Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
 	if slices.Contains(agentKnowledgeToolNames, name) {
@@ -447,8 +454,12 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		}
 		cfg := s.settings(ctx)
 		background := cfg.AgentBackgroundSearch != nil && *cfg.AgentBackgroundSearch
-		typed := (background || s.settings(ctx).NotesEnabled()) && s.agentKnowledgeDestination(ctx, machine)
-		return s.knowledge.AgentKnowledgeCall(ctx, name, args, typed, background)
+		typed := (background || cfg.NotesEnabled()) && s.agentKnowledgeDestination(ctx, machine)
+		var search knowledge.MemorySearch
+		if s.workerMemoryEnabled(ctx) {
+			search = s.agentMemorySearch(machine, session)
+		}
+		return s.knowledge.AgentKnowledgeCall(ctx, name, args, typed, background, search)
 	}
 	callerSpace, spaceKnown, binding := s.extensionSpaceCall(ctx, machine, session)
 	// Attach the conversation's caller-space/guest policy to the dispatch context. The manager enforces it against
@@ -688,7 +699,8 @@ func (s *Service) assistantLark(ctx context.Context, machine string) (proto.Assi
 		}
 	}
 	st := s.settings(ctx)
-	cfg = cfg.WithApprovalSettings(s.commandGate.Policy(), outboundvoice.WireGateMode(outboundVoiceGateMode(s, ctx)), st.ApprovalInlinePreview, st.ApprovalInlinePreviewMaxChars).WithOutboundDocBriefMode(outboundcomposeadapt.WireComposeMode(outboundDocBriefMode(s, ctx))).WithAutoMemoryOff(s.hello(ctx).Assistant.AutoMemoryOff)
+	hello := s.hello(ctx)
+	cfg = cfg.WithApprovalSettings(s.commandGate.Policy(), outboundvoice.WireGateMode(outboundVoiceGateMode(s, ctx)), st.ApprovalInlinePreview, st.ApprovalInlinePreviewMaxChars).WithOutboundDocBriefMode(outboundcomposeadapt.WireComposeMode(outboundDocBriefMode(s, ctx))).WithAutoMemoryOff(hello.Assistant.AutoMemoryOff).WithPrimaryMemoryWriter(s.knowledge.MemoryRetainConfigured())
 	var extraDirs func(context.Context) []string
 	if s.knowledge != nil {
 		extraDirs = s.knowledge.ExtraDirs
@@ -719,9 +731,12 @@ func (s *Service) toolLanguage(ctx context.Context) string {
 // externalSources constructs the stateless externalsources component (#7891).
 func (s *Service) externalSources() *externalsources.Component {
 	return assembly.NewExternalSources(s, s, assembly.ExternalSourcesPorts{
-		AuditFleetAutonomy:            s.auditFleetAutonomy,
-		CardWait:                      func() time.Duration { return settingCardWait },
-		Direction:                     s.externalSourceDirection,
+		AuditFleetAutonomy: s.auditFleetAutonomy,
+		CardWait:           func() time.Duration { return settingCardWait },
+		Direction: func(ctx context.Context, id string) (name string, exists, loaded bool) {
+			d, exists, loaded := s.directions().Snapshot(ctx, id)
+			return d.Name, exists, loaded
+		},
 		DispatchScheduleGuard:         s.dispatchScheduleGuard,
 		EnsureTodosLoaded:             s.ensureTodosLoaded,
 		InternalFleetAutonomyCallerOK: s.internalFleetAutonomyCallerOK,
@@ -789,21 +804,6 @@ func (s *Service) broadcastWatchesChanged(ctx context.Context) {
 	s.broadcastEvent(ctx, assistantwire.ExternalWatchesChangedEvent{Type: assistantwire.EventExternalWatchesChanged})
 }
 
-// externalSourceDirection reads the direction book (directions.go) under its lock.
-func (s *Service) externalSourceDirection(ctx context.Context, id string) (name string, exists, loaded bool) {
-	book := &s.directions
-	book.mu.Lock()
-	defer book.mu.Unlock()
-	if !s.directionsLocked(ctx) {
-		return "", false, false
-	}
-	d := book.m[id]
-	if d == nil {
-		return "", false, true
-	}
-	return d.Name, true, true
-}
-
 // externalSourceLeaders are the saved settings' Leaders, read through the task-workspace projection that already
 // counts them.
 func (s *Service) externalSourceLeaders(ctx context.Context) ([]string, bool) {
@@ -843,7 +843,7 @@ func (s *Service) todoBoundaryConstraints(todoID string, confirmed *PlanTask) *p
 	if confirmed != nil {
 		cBC = confirmed.BoundaryConstraints
 	}
-	if brief, ok := s.briefOfTodo(todoID); todoID != "" && ok {
+	if brief, ok := s.tbriefs.OfTodo(s, todoID); todoID != "" && ok {
 		bBC = brief.BoundaryConstraints
 	}
 	return gates.ResolveSessionBoundary(cBC, bBC)

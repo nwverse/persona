@@ -44,6 +44,7 @@ struct ExtensionsView: View {
                 Section { Text(error).font(Theme.Font.label).foregroundStyle(Theme.danger).textSelection(.enabled) }
             }
         }
+        .devScreen("extensions")
         .accessibilityIdentifier("extensions-list")
         .themedPage()
         .pluginLinks($cardLink)
@@ -85,7 +86,7 @@ private struct ExtensionRowLabel: View {
 
     var body: some View {
         let clientSupport = ExtensionClientSupportPresentation(clients: plugin.clients)
-        if AppStyle.current.usesBeautifulUI {
+        StyleAdaptiveView {
             if clientSupport.badgeText != nil {
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                     SettingsRow(title: plugin.name, symbol: Theme.Icon.plugins, tint: ExtensionStateDot.tone(plugin), value: ExtensionText.summary(plugin, auth: auth), iconURL: plugin.iconURL)
@@ -95,7 +96,7 @@ private struct ExtensionRowLabel: View {
             } else {
                 SettingsRow(title: plugin.name, symbol: Theme.Icon.plugins, tint: ExtensionStateDot.tone(plugin), value: ExtensionText.summary(plugin, auth: auth), iconURL: plugin.iconURL)
             }
-        } else {
+        } plain: {
             LabeledContent {
                 HStack(spacing: Theme.Space.sm) {
                     ExtensionStateDot(plugin: plugin)

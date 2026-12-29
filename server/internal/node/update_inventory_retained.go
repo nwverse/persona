@@ -8,7 +8,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -17,13 +16,7 @@ import (
 // child metadata can, however, expose work absent from a live parent's list and
 // must remain a blocker until its own authoritative completion is available.
 func (n *Node) observeUpdateRetained(ctx context.Context, target nodeclient.UpdateInventoryTarget) (string, error) {
-	n.state.mu.Lock()
-	states := map[string]sessionState{}
-	for id, state := range n.state.Sessions {
-		states[id] = state
-	}
-	loading := n.state.loading != nil
-	n.state.mu.Unlock()
+	states, loading := n.state.retained()
 	if loading {
 		return "", errors.New("retained session state is loading")
 	}
@@ -42,7 +35,7 @@ func (n *Node) observeUpdateRetained(ctx context.Context, target nodeclient.Upda
 		if directory == "" {
 			return "", errors.New("retained assistant child inventory path unavailable")
 		}
-		observed, err := nodekit.ObserveUpdateSubagentTree(ctx, directory)
+		observed, err := doctor.ObserveUpdateSubagentTree(ctx, directory)
 		if err != nil {
 			return "", err
 		}

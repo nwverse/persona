@@ -29,7 +29,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -41,7 +40,7 @@ func TestBusHelloNamesRecordingDay(t *testing.T) {
 	p, _ := b.client.HelloParams().(map[string]any)
 	caps, _ := p["capabilities"].([]string)
 	// The recording module's capabilities, only when the build has it (persona_without_recording leaves them out).
-	if on := meetingbook.RecordingInBuild(moduleswitch.Set{}); slices.Contains(caps, assistantwire.CapabilityRecordingDay) != on ||
+	if on := meetingbook.RecordingCompiled(); slices.Contains(caps, assistantwire.CapabilityRecordingDay) != on ||
 		slices.Contains(caps, assistantwire.CapabilityMeetingAttendance) != on {
 		t.Fatalf("capabilities %v (module in the build: %v)", caps, on)
 	}
@@ -534,7 +533,7 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	const key = "mac/s1"
 	check := func() { // the delayed check of the latest end
 		t.Helper()
-		gen, ok := donealert.TurnGen(ft.s.turnsBook(), key)
+		gen, ok := donealert.TurnGen(&ft.s.fleet.done, key)
 		if !ok {
 			t.Fatal("no turn tracked")
 		}
@@ -563,7 +562,7 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	if got := ft.pushesOf(assistantwire.NotifyDone, 1, 0); len(got) != 0 {
 		t.Fatalf("the Just me work's end was pushed: %+v", got)
 	}
-	if !ft.s.turnsBook().StartOf(key).IsZero() {
+	if !ft.s.fleet.done.StartOf(key).IsZero() {
 		t.Fatal("the Just me turn stays tracked: the next turn would take its start and its hold")
 	}
 	advance(time.Minute)
@@ -766,14 +765,14 @@ func TestMeetingRoomCountedAsAssistant(t *testing.T) {
 		State:     proto.StateWorking,
 	}
 
-	m := fleetMachine{ID: "server", Home: "/home/me", manager: ""}
+	m := fleetMachine{ID: "server", Home: "/home/me", Manager: ""}
 
 	// Path 1: isAssistantSession recognition.
-	if !m.isAssistant(roomSess) {
-		t.Errorf("m.isAssistant(roomSess) = false for meeting room cwd %s, want true", roomCwd)
+	if !fleetIsAssistant(m, roomSess) {
+		t.Errorf("fleetIsAssistant(m, roomSess) = false for meeting room cwd %s, want true", roomCwd)
 	}
-	if m.isAssistant(normalAgent) {
-		t.Errorf("m.isAssistant(normalAgent) = true for %s, want false", normalCwd)
+	if fleetIsAssistant(m, normalAgent) {
+		t.Errorf("fleetIsAssistant(m, normalAgent) = true for %s, want false", normalCwd)
 	}
 
 	// Path 2: Auto-naming must never run on meeting room sessions.
@@ -993,7 +992,7 @@ func TestMeetingRoomRowSaysItsOrigin(t *testing.T) {
 	machine, _ := ft.s.fleetMachine("mac")
 	sid := meetingSessionID(meetingRec, partRoom)
 	room := proto.Session{SessionID: sid, Agent: "claude", Status: proto.StatusIdle, Title: "The meeting is starting.",
-		Cwd: path.Join(path.Dir(machine.assistantCwd()), "guest-meeting", meetingRec)}
+		Cwd: path.Join(path.Dir(machine.AssistantCwd()), "guest-meeting", meetingRec)}
 	agent := proto.Session{SessionID: "agent", Agent: "claude", Cwd: "/home/u/src", PaneID: "p1", Status: proto.StatusIdle, Title: "Fix the build"}
 	ft.d.setSessions("mac", []proto.Session{room, agent})
 	ctx := context.Background()
@@ -1023,13 +1022,13 @@ func TestRecordingFollowsItsModule(t *testing.T) {
 		name string
 		off  []string
 		on   bool
-	}{{"build", nil, meetingbook.RecordingInBuild(moduleswitch.Set{})}, {"switched off", []string{"recording"}, false}} {
+	}{{"build", nil, meetingbook.RecordingCompiled()}, {"switched off", []string{"recording"}, false}} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFakeHub()
 			st := &memStore{}
 			mustDo(t, st.PutSetting(t.Context(), meetingbook.WriterSettingKey, meetingbook.WriterSetting{Mode: meetingbook.WriterCandidate}))
 			s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), ModulesOff: c.off, Store: func() Store { return st }}))
-			if s.recordingModuleOn() != c.on {
+			if s.recordingModuleOn() != c.on || len(withRecording([]string{assistantwire.CapabilityRecordingDay}, s)) != 0 {
 				t.Fatalf("recording module on = %v, want %v", s.recordingModuleOn(), c.on)
 			}
 			// In Wave C7 candidate mode, routes are served by the recording extension process; without a running

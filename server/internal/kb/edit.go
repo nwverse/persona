@@ -174,9 +174,6 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 		entity.CommunicationStyle = SanitizeCommunicationStyle(entity.CommunicationStyle)
 	}
 	incoming := protectedEntity(v, t, current, manual)
-	if overlay != nil {
-		overlay(incoming, current)
-	}
 	if item, ok := v.(*Item); ok && item.contentOmitted {
 		// A list copy has no Content by design. Preserve the body and every field that identifies its revision from the
 		// current file, not just Content: a body update may have landed after the list read, and pairing the new body
@@ -197,7 +194,7 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 		// Other project writers may have read their copy while a digest was running.
 		keys := []string{"field_coverage", "one_line_needs_summary_review", "one_line"}
 		if !manual {
-			keys = append(keys, "summary_origin", "project_mode", "source_urls")
+			keys = append(keys, "summary_origin", "project_mode", "summary_policy", "source_urls")
 			if string(current["project_mode"]) == `"reference-only"` {
 				keys = append(keys, "goal", "my_role", "note", "keywords", "status", "kind")
 			}
@@ -232,6 +229,9 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 				delete(incoming, key)
 			}
 		}
+	}
+	if overlay != nil {
+		overlay(incoming, current)
 	}
 	if replayEdit.opID != "" {
 		summaryChanged, err = s.prepareReplayMetadata(kind, id, replayEdit, incoming)
@@ -275,6 +275,11 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 			}
 		}
 		restoreWrittenEntity(after, v)
+		if !manual && (kind == KindDoc || kind == KindMeeting || kind == KindEvent) {
+			err = s.publishPrivateSummaryLocked(kind, id)
+		} else if len(t.SensitiveCategories) > 0 {
+			err = s.withdrawPrivateSummaryLocked(kind, id)
+		}
 		switch entity := v.(type) {
 		case *Chat:
 			entityHasStyle = entity.CommunicationStyle != ""
@@ -282,6 +287,9 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 			entityHasStyle = entity.CommunicationStyle != ""
 		}
 		t.Persisted = true
+		if changed && exists && len(t.SensitiveCategories) > 0 && !bytes.Equal(current["sensitive_categories"], incoming["sensitive_categories"]) {
+			err = s.withdrawSummaryLocked(kind, id, "classified")
+		}
 	}
 	return changed && err == nil, err
 }
@@ -382,6 +390,16 @@ func (s *Store) editChatAs(id string, manual bool, edit func(c *Chat), replay ..
 // protectedEntity merges fields held by a person or extension into a pipeline write.
 func protectedEntity(v any, t *Tagging, current map[string]json.RawMessage, manual bool) map[string]json.RawMessage {
 	incoming := entityMap(v)
+	if _, ok := v.(*Chat); ok {
+		// Only the archive intent may issue a source revision or epoch.
+		for _, key := range []string{"source_revision", "source_epoch"} {
+			if raw, ok := current[key]; ok {
+				incoming[key] = raw
+			} else {
+				delete(incoming, key)
+			}
+		}
+	}
 	if applied := current[replayMetadataKey]; applied != nil {
 		incoming[replayMetadataKey] = applied
 	}
@@ -439,6 +457,10 @@ func protectedEntity(v any, t *Tagging, current map[string]json.RawMessage, manu
 }
 
 func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string) error {
+	return s.saveSummary(kind, id, text, manual, !manual, writer...)
+}
+
+func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer ...string) error {
 	if s.readOnly {
 		return ErrReadOnly
 	}
@@ -458,8 +480,9 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 	s.metaMu.Lock()
 	var t struct {
 		Tagging
-		Status string `json:"status"`
-		Mode   string `json:"project_mode"`
+		Status        string `json:"status"`
+		Mode          string `json:"project_mode"`
+		SummaryPolicy string `json:"summary_policy"`
 	}
 	exists, err := readJSON(s.entityPath(kind, id), &t)
 	if err != nil {
@@ -469,6 +492,12 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 	if kind == KindProject && t.Mode == referenceOnly {
 		unlock()
 		return fmt.Errorf("%w: cannot save summary", ErrReferenceOnly)
+	}
+	if !manual && kind == KindProject {
+		if err := validateSummaryPolicy(t.SummaryPolicy); err != nil || t.SummaryPolicy == summaryOff {
+			unlock()
+			return err
+		}
 	}
 	if !manual && (!exists || taggingFieldLocked(&t.Tagging, "summary") || (kind == KindPerson && t.Status == "ignored")) {
 		unlock()
@@ -493,6 +522,9 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 			s.bumpMutationVersion()
 		}
 	}
+	if err == nil && (kind == KindRecording || kind == KindTopic) {
+		err = s.publishPrivateSummaryLocked(kind, id)
+	}
 	metaChanged := false
 	if err == nil && changed && kind == KindProject {
 		if p, ok := s.Project(id); ok {
@@ -516,12 +548,19 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 			metaChanged = err == nil
 		}
 	}
+	var eventErr error
+	if err == nil && changed && retain {
+		eventErr = s.publishSummaryLocked(kind, id, next)
+	}
 	unlock()
 	if err == nil && changed {
 		s.notify(kind, id, "summary")
 	}
 	if metaChanged {
 		s.notify(kind, id, "metadata")
+	}
+	if eventErr != nil {
+		return fmt.Errorf("saved %s/%s but its durable memory event failed: %w", kind, id, eventErr)
 	}
 	return err
 }

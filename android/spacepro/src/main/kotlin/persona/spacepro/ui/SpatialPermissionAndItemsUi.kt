@@ -36,6 +36,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
@@ -53,26 +54,33 @@ import persona.core.domain.answer.AnswerAction
 import persona.core.domain.answer.AnswerBuilder
 import persona.core.domain.answer.AnswerDraft
 import persona.core.domain.answer.OutboundDraftHash
+import persona.core.domain.answer.OutboundPreviewFoldLines
+import persona.core.domain.answer.OutboundPreviewSummary
 import persona.core.domain.answer.OutboundSenderState
+import persona.core.domain.answer.hasCanonicalOutboundBody
 import persona.core.domain.answer.hasEditableText
 import persona.core.domain.answer.hasSenderOptions
 import persona.core.domain.answer.hasVoiceGateMetadata
 import persona.core.domain.answer.hasVoiceLintDiagnostics
 import persona.core.domain.answer.offersAlways
+import persona.core.domain.answer.outboundPreviewSummary
+import persona.core.domain.answer.requiresFullPreviewReview
 import persona.spacepro.R
 import persona.spacepro.state.SessionItemsLoadState
 import persona.spacepro.state.SpatialApprovalReceipt
 
 /**
  * Spatial permission controls supporting `sender_options` (strict Non-Auto-Promotion), `editable_text`,
- * outbound voice-gate diagnostics (`lint_report` / `draft_sha256` / `ack_hard_blocks` / `edit_reason`),
- * optional deny reason (`message`), and `offersAlways` suppression.
+ * outbound message previews (U1-V1/V2/V5), outbound voice-gate diagnostics (`lint_report` / `draft_sha256` /
+ * `ack_hard_blocks` / `edit_reason`), optional deny reason (`message`), and `offersAlways` suppression.
  */
 @Composable
 internal fun SpatialPermissionControls(
     interaction: Interaction,
     isPrimaryCard: Boolean,
     ackResetGeneration: Int = 0,
+    outwardPreviewExpanded: Boolean = false,
+    outwardPreviewOverflows: Boolean = false,
     onResolve: (AnswerAction, AnswerDraft) -> Unit,
 ) {
     val palette = LocalSpatialPalette.current
@@ -108,9 +116,11 @@ internal fun SpatialPermissionControls(
         editReason = if (showEditReasonChips) editReason else null,
     )
     val senderState = OutboundSenderState.resolve(interaction.senderOptions, interaction.defaultSender, selectedSender)
-    val canAllow = AnswerBuilder.build(interaction, AnswerAction.Allow, draft).allowed
+    val canAllow = AnswerBuilder.build(interaction, AnswerAction.Allow, draft).allowed &&
+        spatialOutboundAllowGate(interaction, outwardPreviewExpanded, outwardPreviewOverflows)
     val canAlways = interaction.offersAlways && !textEdited &&
-        AnswerBuilder.build(interaction, AnswerAction.Always, draft).allowed
+        AnswerBuilder.build(interaction, AnswerAction.Always, draft).allowed &&
+        spatialOutboundAllowGate(interaction, outwardPreviewExpanded, outwardPreviewOverflows)
     val canDeny = AnswerBuilder.build(interaction, AnswerAction.Deny, draft).allowed
 
     Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
@@ -137,6 +147,17 @@ internal fun SpatialPermissionControls(
             val original = interaction.editableText.orEmpty()
             val currentText = editedText ?: original
             if (!editOpen && editedText == null) {
+                // The full body is readable before editing; "Edit text" only unlocks the field (U1-V1). When the
+                // card also carries `message_preview`, SpatialOutboundPreview already renders this body once, so
+                // only the control is repeated here.
+                if (interaction.messagePreview == null) {
+                    Text(
+                        text = original,
+                        style = spatialBodyStyle(),
+                        color = PicoTheme.colorScheme.labelPrimary,
+                        modifier = Modifier.fillMaxWidth().testTag("spacepro-permission-editable-body"),
+                    )
+                }
                 Button(
                     onClick = { editOpen = true },
                     size = ButtonDefaults.Regular,
@@ -275,6 +296,150 @@ internal fun SpatialPermissionControls(
                 size = ButtonDefaults.Regular,
                 modifier = Modifier.spatialHitTarget().testTag("spacepro-permission-always"),
             ) { Text(text = stringResource(R.string.spacepro_always_allow), style = spatialBodyStyle(), maxLines = 1) }
+        }
+    }
+}
+
+/** Outward full-preview gate for SpacePro: canonical body required; folded or visually overflowing previews need explicit expand. */
+internal fun spatialOutboundAllowGate(
+    interaction: Interaction,
+    previewExpanded: Boolean,
+    previewOverflows: Boolean = false,
+): Boolean {
+    if (!interaction.requiresFullPreviewReview) return true
+    if (!interaction.hasCanonicalOutboundBody) return false
+    if (interaction.messagePreview == null) return true
+    val summary = interaction.outboundPreviewSummary()
+    val bodyFolded = summary.bodyLines > OutboundPreviewFoldLines || previewOverflows
+    return !bodyFolded || previewExpanded
+}
+
+@Composable
+internal fun SpatialOutboundPreview(
+    preview: OutboundPreviewSummary,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    modifier: Modifier = Modifier,
+    onVisualOverflowChange: (Boolean) -> Unit = {},
+) {
+    val palette = LocalSpatialPalette.current
+    if (preview.targetText == null && preview.subject.isNullOrBlank() && preview.body.isNullOrBlank() &&
+        preview.mentions.isEmpty() && preview.attachments.isEmpty() && preview.replyPreview == null &&
+        !preview.truncated) return
+    val body = preview.body.orEmpty()
+    var hasVisualOverflow by remember(preview) { mutableStateOf(false) }
+    Column(
+        modifier.fillMaxWidth().testTag("spacepro-outbound-preview"),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+    ) {
+        preview.targetText?.let { target ->
+            Row(
+                modifier = Modifier.fillMaxWidth().testTag("spacepro-outbound-target"),
+                horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+            ) {
+                Text(stringResource(R.string.spacepro_preview_to), style = spatialMetaStyle(), color = PicoTheme.colorScheme.labelSecondary)
+                Text(target, style = spatialBodyStyle(), color = PicoTheme.colorScheme.labelPrimary)
+            }
+        }
+        preview.subject?.takeIf(String::isNotBlank)?.let { subject ->
+            Row(
+                modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}.testTag("spacepro-outbound-subject"),
+                horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+            ) {
+                Text(stringResource(R.string.spacepro_preview_subject), style = spatialMetaStyle(), color = PicoTheme.colorScheme.labelSecondary)
+                Text(subject, style = spatialBodyStyle(), color = PicoTheme.colorScheme.labelPrimary)
+            }
+        }
+        if (preview.mentions.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().testTag("spacepro-outbound-mentions"),
+                horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+            ) {
+                Text(stringResource(R.string.spacepro_preview_mentions), style = spatialMetaStyle(), color = PicoTheme.colorScheme.labelSecondary)
+                Text(preview.mentions.joinToString(" ") { "@$it" }, style = spatialBodyStyle(), color = PicoTheme.colorScheme.labelPrimary)
+            }
+        }
+        preview.senderLabel?.takeIf(String::isNotBlank)?.let { sender ->
+            Row(
+                modifier = Modifier.fillMaxWidth().testTag("spacepro-outbound-sender"),
+                horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+            ) {
+                Text(stringResource(R.string.spacepro_preview_sender), style = spatialMetaStyle(), color = PicoTheme.colorScheme.labelSecondary)
+                Text(sender, style = spatialBodyStyle(), color = PicoTheme.colorScheme.labelPrimary)
+            }
+        }
+        if (preview.attachments.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().testTag("spacepro-outbound-attachments"),
+                horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+            ) {
+                Text(stringResource(R.string.spacepro_preview_attachments), style = spatialMetaStyle(), color = PicoTheme.colorScheme.labelSecondary)
+                Text(preview.attachments.joinToString(", "), style = spatialBodyStyle(), color = PicoTheme.colorScheme.labelPrimary)
+            }
+        }
+        preview.replyPreview?.let { reply ->
+            Row(
+                modifier = Modifier.fillMaxWidth().testTag("spacepro-outbound-reply"),
+                horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+            ) {
+                Text(stringResource(R.string.spacepro_preview_reply), style = spatialMetaStyle(), color = PicoTheme.colorScheme.labelSecondary)
+                Text(reply, style = spatialBodyStyle(), color = PicoTheme.colorScheme.labelPrimary)
+            }
+        }
+        if (body.isNotBlank()) {
+            Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
+                Text(stringResource(R.string.spacepro_preview_body), style = spatialMetaStyle(), color = PicoTheme.colorScheme.labelSecondary)
+                Text(
+                    text = body,
+                    style = spatialBodyStyle(),
+                    color = PicoTheme.colorScheme.labelPrimary,
+                    maxLines = if (expanded) Int.MAX_VALUE else OutboundPreviewFoldLines,
+                    overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { result ->
+                        if (!expanded) {
+                            hasVisualOverflow = result.hasVisualOverflow
+                            onVisualOverflowChange(result.hasVisualOverflow)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().testTag("spacepro-outbound-body"),
+                )
+                if (preview.bodyLines > OutboundPreviewFoldLines || hasVisualOverflow || expanded) {
+                    Button(
+                        onClick = onToggleExpanded,
+                        size = ButtonDefaults.Regular,
+                        modifier = Modifier.spatialHitTarget().testTag("spacepro-outbound-expand"),
+                    ) {
+                        Text(
+                            text = stringResource(
+                                if (expanded) R.string.spacepro_preview_show_less else R.string.spacepro_preview_show_full,
+                            ),
+                            style = spatialMetaStyle(),
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+        if (preview.truncated) {
+            val reason = when (preview.truncationReason) {
+                "transport_cap" -> stringResource(R.string.spacepro_preview_truncation_transport_cap)
+                "preview_cap" -> stringResource(R.string.spacepro_preview_truncation_preview_cap)
+                "summary_cap" -> stringResource(R.string.spacepro_preview_truncation_summary_cap)
+                "card_cap" -> stringResource(R.string.spacepro_preview_truncation_card_cap)
+                else -> null
+            }
+            val count = preview.originalRunes?.takeIf { it > 0 }
+            val notice = when {
+                reason != null && count != null -> stringResource(R.string.spacepro_preview_truncated_reason, reason, count)
+                count != null -> stringResource(R.string.spacepro_preview_truncated_count, count)
+                else -> stringResource(R.string.spacepro_preview_truncated_generic)
+            }
+            Text(
+                text = notice,
+                style = spatialMetaStyle(),
+                color = palette.cautionText,
+                modifier = Modifier.testTag("spacepro-outbound-truncation-notice"),
+            )
         }
     }
 }

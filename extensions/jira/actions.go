@@ -8,11 +8,22 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
 // maxTextChars is the longest description or comment Jira accepts (jira.text.field.character.limit, 32,767 on Jira Cloud).
 const maxTextChars = 32767
+
+const actionWriteTimeout = 30 * time.Second
+
+func detachedWriteContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	base := context.Background()
+	if ctx != nil {
+		base = context.WithoutCancel(ctx)
+	}
+	return context.WithTimeout(base, actionWriteTimeout)
+}
 
 type createArgs struct {
 	ProjectID   string `json:"project_id"`
@@ -88,6 +99,13 @@ func (in commentArgs) validate() error {
 }
 
 func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
+	return describeActionWithToken(name, raw, "")
+}
+
+// describeActionWithToken builds the approval summary shown to the owner.
+// Dynamic draft fields are normalized and redacted once for display while the
+// submitted draft itself stays unchanged.
+func describeActionWithToken(name string, raw json.RawMessage, token string) (map[string]any, error) {
 	var summary string
 	switch name {
 	case "jira_create":
@@ -100,18 +118,18 @@ func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
 		}
 		var b strings.Builder
 		b.WriteString("Create Jira issue: ")
-		b.WriteString(in.Summary)
+		b.WriteString(redactedInline(in.Summary, token))
 		b.WriteString("\nProject ID: ")
-		b.WriteString(in.ProjectID)
+		b.WriteString(redactedInline(in.ProjectID, token))
 		b.WriteString("\nIssue type ID: ")
-		b.WriteString(in.IssueTypeID)
+		b.WriteString(redactedInline(in.IssueTypeID, token))
 		if in.AssigneeID != "" {
 			b.WriteString("\nAssignee ID: ")
-			b.WriteString(in.AssigneeID)
+			b.WriteString(redactedInline(in.AssigneeID, token))
 		}
 		if in.Description != "" {
 			b.WriteString("\nDescription:\n")
-			b.WriteString(in.Description)
+			b.WriteString(redactedMultiline(in.Description, token))
 		}
 		summary = b.String()
 	case "jira_comment":
@@ -122,7 +140,7 @@ func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
 		if err := in.validate(); err != nil {
 			return nil, err
 		}
-		summary = "Comment on Jira issue " + in.Key + ":\n" + in.Body
+		summary = "Comment on Jira issue " + redactedInline(in.Key, token) + ":\n" + redactedMultiline(in.Body, token)
 	default:
 		return nil, fmt.Errorf("unknown action %q", name)
 	}
@@ -164,7 +182,7 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 		preflight = func() error {
 			types, err := cli.issueTypes(ctx, in.ProjectID)
 			if err != nil {
-				a.record(err)
+				a.recordFor(cli, err)
 				return err
 			}
 			for _, typ := range types {
@@ -175,6 +193,8 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 			return errors.New("issue type does not belong to this project or is a subtask")
 		}
 		fn = func() (string, error) {
+			writeCtx, cancel := detachedWriteContext(ctx)
+			defer cancel()
 			payload := createPayloadFields{
 				Project:   idRef{ID: in.ProjectID},
 				IssueType: idRef{ID: in.IssueTypeID},
@@ -187,16 +207,20 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 			if in.AssigneeID != "" {
 				payload.Assignee = &accountRef{AccountID: in.AssigneeID}
 			}
-			item, err := cli.create(ctx, createRequest{Fields: payload})
+			item, err := cli.create(writeCtx, createRequest{Fields: payload})
 			if err != nil {
-				a.record(err)
+				a.recordFor(cli, err)
 				return "", err
 			}
 			issueKey := oneLine(clipText(strings.TrimSpace(item.Key), 128))
 			if issueKey == "" {
 				return "", errors.New("Jira returned no issue key")
 			}
-			return "Created Jira issue " + issueKey, nil
+			a.recordFor(cli, nil)
+			if hub != nil {
+				_ = hub.Invalidate(pageUI)
+			}
+			return "Created Jira issue " + redactedInline(issueKey, clientToken(cli)), nil
 		}
 	case "jira_comment":
 		var in commentArgs
@@ -213,24 +237,24 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 		legacyKey = string(keyData)
 		key = hashReceiptKey(keyData)
 		fn = func() (string, error) {
-			if err := cli.comment(ctx, in.Key, in.Body); err != nil {
-				a.record(err)
+			writeCtx, cancel := detachedWriteContext(ctx)
+			defer cancel()
+			if err := cli.comment(writeCtx, in.Key, in.Body); err != nil {
+				a.recordFor(cli, err)
 				return "", err
 			}
-			return "Commented on Jira issue " + in.Key, nil
+			a.recordFor(cli, nil)
+			if hub != nil {
+				_ = hub.Invalidate(pageUI)
+			}
+			return "Commented on Jira issue " + redactedInline(in.Key, clientToken(cli)), nil
 		}
 	default:
 		return nil, fmt.Errorf("unknown action %q", name)
 	}
-	text, replayed, err := store.commitWithKeys(ctx, requestID, key, legacyKey, preflight, fn)
+	text, _, err := store.commitWithKeys(ctx, requestID, key, legacyKey, preflight, fn)
 	if err != nil {
 		return nil, err
-	}
-	if !replayed {
-		a.record(nil)
-		if hub != nil {
-			_ = hub.Invalidate(pageUI)
-		}
 	}
 	return map[string]any{"text": text}, nil
 }

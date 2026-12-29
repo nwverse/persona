@@ -356,10 +356,10 @@ func allowed(p principal, method, path string) bool {
 		return method == http.MethodGet && (path == link.Path || path == link.StreamPath)
 	case roleLinkPair:
 		return method == http.MethodPost && path == "/api/v1/auth/tokens"
-	case rolePeer:
-		return method == http.MethodGet && path == peerPath
-	case rolePeerPair:
-		return method == http.MethodPost && path == peerPairPath
+	case federation.RolePeer:
+		return method == http.MethodGet && path == federation.PeerPath
+	case federation.RolePeerPair:
+		return method == http.MethodPost && path == federation.PeerPairPath
 	case roleAnswer:
 		return httpauth.AnswerAllowed(method, path)
 	}
@@ -381,7 +381,7 @@ func answerMayResolve(r proto.Resolution) bool {
 // none: the node would open the field and press enter on nothing (#1185). Checked before the card is claimed, so a
 // refused answer leaves it pending.
 func (h *Hub) picksFreeText(id string, r proto.Resolution) bool {
-	ix, ok := h.pendingInteraction(id) // as the manager told it (fleet_link.go)
+	ix, ok := h.reported.cards.Find(id) // as the manager told it (fleet_link.go)
 	if !ok || ix.Dialog == nil {
 		return false
 	}
@@ -432,7 +432,9 @@ func (h *Hub) tokenDeps() httpauth.TokenDeps {
 		DefaultName: func(kind, machine string) string {
 			name := map[string]string{"phone": "iPhone", "watch": "Apple Watch"}[kind]
 			if kind == "link" {
-				name = h.knownEntry(machine).Name + " 的 Persona Link"
+				if mc := h.knownEntry(machine); mc != nil {
+					name = mc.Name + " 的 Persona Link"
+				}
 			}
 			if name == "" {
 				name = "设备"
@@ -598,7 +600,7 @@ func (h *Hub) revoked(id string) {
 	// Registration holds h.mu while checking t.mu; release t.mu before taking h.mu.
 	t.mu.Unlock()
 	h.invalidateSignedDevice(id)
-	h.forgetPeerAuthDevice(id)
+	h.peerComponent().RevokeIdentity(id)
 	h.previewDeviceRevoked(id)
 	go func() {
 		_ = h.notifyManagers(bus.EventCredentialRevoked, bus.DeviceCredential{ID: id})
@@ -630,7 +632,7 @@ func (h *Hub) revoked(id string) {
 	links += h.dropRelayed(id)
 	if hub := h.peerComponent().PeerForCredential(id); hub != "" { // a peer's credential: that pairing ends
 		go func() {
-			if _, err := h.unpairPeer(context.Background(), hub, true); err != nil {
+			if _, err := h.peerComponent().UnpairPeer(context.Background(), hub, true); err != nil {
 				h.logf("mesh: unpair after revoking %s: %v", id, err)
 			}
 		}()

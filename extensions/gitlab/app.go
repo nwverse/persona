@@ -27,6 +27,7 @@ type app struct {
 	receipts *writeStore
 	lastOK   time.Time
 	lastErr  error
+	now      func() time.Time
 }
 
 type hubNotifier interface{ Invalidate(string) error }
@@ -51,6 +52,10 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 	if cfg.InstanceURL == "" {
 		cfg.InstanceURL = "https://gitlab.com"
 	}
+	base, err := instanceURL(cfg.InstanceURL)
+	if err != nil {
+		return nil, err
+	}
 	token := strings.TrimSpace(in.Secrets["access_token"])
 	if token == "" {
 		store, err := openWriteStore(in.Info().DataDir)
@@ -59,7 +64,7 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 		}
 		a.mu.Lock()
 		old := a.client
-		a.client = newClient("", "")
+		a.client = newClient(base, "")
 		a.hub = hub
 		a.receipts = store
 		a.lastOK = time.Time{}
@@ -71,10 +76,6 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 	if err := validAccessToken(token); err != nil {
 		return nil, err
 	}
-	base, err := instanceURL(cfg.InstanceURL)
-	if err != nil {
-		return nil, err
-	}
 	store, err := openWriteStore(in.Info().DataDir)
 	if err != nil {
 		return nil, err
@@ -83,6 +84,7 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 	a.mu.Lock()
 	old := a.client
 	a.client, a.hub, a.receipts = nextClient, hub, store
+	a.lastOK = time.Time{}
 	a.lastErr = nil
 	a.mu.Unlock()
 	old.close()
@@ -153,12 +155,15 @@ func instanceURL(raw string) (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
-func (a *app) record(err error) {
-	if err != nil && errors.Is(err, context.Canceled) {
+func (a *app) recordFor(c *client, err error) {
+	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, errNotFound)) {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if c != nil && a.client != c {
+		return
+	}
 	if err == nil {
 		a.lastOK, a.lastErr = time.Now(), nil
 	} else {
@@ -198,10 +203,11 @@ func (a *app) status() map[string]any {
 		out["error"] = clipText(a.client.redact(a.client.err.Error()), 200)
 	}
 	if a.lastErr != nil {
-		msg := a.lastErr.Error()
+		token := ""
 		if a.client != nil {
-			msg = a.client.redact(msg)
+			token = a.client.token
 		}
+		msg := redactSensitiveText(a.lastErr.Error(), token)
 		out["error"] = clipText(msg, 200)
 		switch {
 		case errors.Is(a.lastErr, errToken):
@@ -273,7 +279,11 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 	case "actions.list":
 		return map[string]any{"tools": actionTools}, nil
 	case "actions.describe":
-		return describeAction(in.Name, in.Args)
+		token := ""
+		if c, _, _ := a.deps(); c != nil {
+			token = c.token
+		}
+		return describeActionWithToken(in.Name, in.Args, token)
 	case "actions.do":
 		if err := validRequestID(in.RequestID); err != nil {
 			return nil, err
@@ -300,5 +310,5 @@ var about = func() (out struct{ ID, Version string }) {
 func program(a *app) ext.Program {
 	return ext.Program{ID: about.ID, Version: about.Version, Manifest: manifest, Init: a.init,
 		UI:         map[string]ext.Page{pageUI: {Render: a.render, Action: a.action}},
-		Namespaces: map[string]ext.Handler{"connector": a.connector}}
+		Namespaces: map[string]ext.Handler{"connector": a.connector, ext.RepositoryNamespace: a.repository()}}
 }

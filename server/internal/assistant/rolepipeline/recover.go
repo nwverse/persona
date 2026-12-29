@@ -919,7 +919,7 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 		}
 		return nil
 	case assistantwire.RolePipelineRecoveryActionNudgeReceipt:
-		if facts.receiptUnknown && !factsBlockAuto(facts) {
+		if facts.receiptUnknown && !factsBlockReminder(facts) {
 			return ErrTaskFactsUnavailable
 		}
 		if !manualNudgeAllowed(p, facts) {
@@ -934,7 +934,7 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 			if taskFactsClosed(facts) || host.Supervisor(ctx, todoID) != op.Supervisor {
 				return errRecoveryStale // handOverNotStarted looks who has it now
 			}
-			if factsBlockAuto(facts) {
+			if factsBlockReminder(facts) {
 				return ErrConflict // something of the owner's came up before the message went out
 			}
 		}
@@ -1144,14 +1144,22 @@ func ReconcileRecovery(ctx context.Context, host RecoverHost, todoID string, now
 		}
 		if awaitingStageReceipt(p, op) {
 			if p.Delivery != nil && string(p.Delivery.Key) == op.EffectKey && (p.Delivery.SendPending) {
+				if !claimReady(op, now) {
+					continue
+				}
 				reset, rerr := resetUnsubmittedRecoveryDelivery(ctx, host, todoID, op, now)
 				if rerr != nil {
 					errs = append(errs, rerr)
 					continue
 				}
-				if reset != nil {
-					p = reset
+				if reset == nil || awaitingStageReceipt(reset, op) {
+					continue // the original goroutine committed SendPending=false or reclaimed concurrently
 				}
+				if idx := recoveryOpIndex(reset, op); idx < 0 || !reset.RecoveryOps[idx].Pending || reset.RecoveryOps[idx].Stale {
+					p = reset
+					continue
+				}
+				p = reset
 			} else if p.PersonalTurn != nil && p.PersonalTurn.SendPending && p.PersonalTurn.RecoveryKey == op.EffectKey && p.PersonalTurn.SessionKey == "" {
 				if !claimReady(op, now) {
 					continue
@@ -1227,8 +1235,12 @@ func resetUnsubmittedRecoveryDelivery(ctx context.Context, host RecoverHost, tod
 			!cur.Delivery.SendPending {
 			return cur, nil
 		}
+		idx := recoveryOpIndex(cur, expected)
+		if idx >= 0 && (!cur.RecoveryOps[idx].Pending || cur.RecoveryOps[idx].Stale || !claimReady(cur.RecoveryOps[idx], now)) {
+			return cur, nil
+		}
 		next := Clone(cur)
-		if idx := recoveryOpIndex(next, expected); idx >= 0 {
+		if idx >= 0 {
 			next.RecoveryOps[idx].DeliveryTarget = nil
 		}
 		next.Delivery = nil

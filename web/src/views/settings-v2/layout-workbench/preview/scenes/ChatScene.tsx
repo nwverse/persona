@@ -11,6 +11,7 @@ import { IconButton, Menu, Pill, cx, useMenu, type MenuItem } from "../../../../
 import { Icon } from "../../../../../ui/icons";
 import { useChatSurface } from "../../../../chat/chat-surface";
 import { isMenuAction, isStatusControl, meterVariant, type ComposerEntry, type ComposerSlot } from "../../../../chat/composer-layout/resolve";
+import { COMPOSER_QUOTA_RING_ID } from "../../../interface-layout-catalog";
 import { ContextMeter } from "../../../../chat/ContextMeter";
 import {
   isHeaderPlacementID,
@@ -198,6 +199,7 @@ export function ChatScene({
       ? [{ id: item.id, label: t(item.titleKey), icon: item.icon, onSelect: () => {} }]
       : []),
     chatHeaderRegion.headerPlacements,
+    formFactor,
   );
   const headerItem = (id: string) => entryOf(chatHeaderRegion, id)!;
   const headerOverflowMenuItems: MenuItem[] = groupAssistantMenu(makeMenuItems(
@@ -267,8 +269,18 @@ export function ChatScene({
         : composerStatusBarRegion;
   const composerItem = (id: string) => entryOf(regionFor(id), id);
   const composerAttach = composerItem("core/composer.open-attachments");
+  // The quota ring is resolved by its own lazy chunk, not planComposerBuckets, so fold its
+  // effective placement into the preview groups explicitly.
+  const quotaRingEntry = composerItem(COMPOSER_QUOTA_RING_ID);
+  const quotaRingPreview = quotaRingEntry
+    ? ({
+        id: COMPOSER_QUOTA_RING_ID,
+        slot: "in-composer-right",
+        visibility: quotaRingEntry.visibility,
+      } as unknown as ComposerEntry)
+    : undefined;
   const hidden: readonly (Omit<ComposerEntry, "slot"> & { slot: ComposerSlot | "in-composer" })[] = showHidden ? composer.hidden : [];
-  const hasCatalogEntry = ({ id }: { id: ComposerEntry["id"] }) => Boolean(composerItem(id));
+  const hasCatalogEntry = ({ id }: { id: string }) => Boolean(composerItem(id));
   const hasExplicitLRSlots = composerRegion.items.some((e) =>
     e.entryChoices?.slots?.some((s) => s === "in-composer-left" || s === "in-composer-right"),
   );
@@ -283,8 +295,10 @@ export function ChatScene({
     ...hidden.filter(({ slot, id }) => slot === "in-composer-left" && !isMenuAction(id)),
   ].filter(hasCatalogEntry) as ComposerEntry[];
   const rightEntries = [
+    ...(quotaRingPreview && quotaRingPreview.visibility !== "hidden" ? [quotaRingPreview] : []),
     ...composer.inComposerRight,
     ...hidden.filter(({ slot, id }) => slot === "in-composer-right" && !isMenuAction(id)),
+    ...(quotaRingPreview && quotaRingPreview.visibility === "hidden" && showHidden ? [quotaRingPreview] : []),
   ].filter(hasCatalogEntry) as ComposerEntry[];
   const bottom = [...composer.bottomBar, ...hidden.filter(({ slot }) => slot === "bottom-bar")].filter(hasCatalogEntry) as ComposerEntry[];
   const menuEntries = [...composer.overflow, ...hidden.filter(({ id }) => isMenuAction(id))].filter(hasCatalogEntry) as ComposerEntry[];
@@ -512,6 +526,15 @@ export function ChatScene({
         </div>
       ) : null;
     }
+    if ((id as string) === COMPOSER_QUOTA_RING_ID) return (
+      <div key={id} {...attributes} data-ui-placement={id} className="touch-hit inline-flex h-7 w-16 shrink-0 items-center justify-center gap-1 rounded-full text-xs tabular-nums text-ink-2">
+        <svg viewBox="0 0 22 22" className="size-5 -rotate-90" fill="none" strokeWidth="3" aria-hidden="true">
+          <circle cx="11" cy="11" r="9" stroke="var(--line-strong)" />
+          <circle cx="11" cy="11" r="9" stroke="currentColor" strokeLinecap="round" pathLength="100" strokeDasharray="68 100" />
+        </svg>
+        <span>68%</span>
+      </div>
+    );
     return <div key={id} {...attributes} data-ui-placement={id}><IconButton icon={item.icon} label={t(item.titleKey)} onClick={() => {}} /></div>;
   };
 
@@ -529,13 +552,17 @@ export function ChatScene({
   const taskTrayExpanded = activeRegionId === "core/conversation.task-tray" || showHidden;
   const taskTrayCapsules = shown(taskTrayBarEntry)
     ? chatTaskTrayRegion.items.filter(
-        (e) => e.item.id !== "core/conversation.task-tray-bar" && shown(e),
+        (e) =>
+          e.item.id !== "core/conversation.task-tray-bar" &&
+          e.item.id !== "core/conversation.decision-reply-images" &&
+          shown(e),
       ).filter(
         (e) => taskTrayExpanded || PRIMARY_TRAY_IDS.has(e.item.id) || focusedItemId === e.item.id,
       )
     : [];
 
   const backgroundActivityEntry = entryOf(messageProcessBlocksRegion, "core/message.background-activity");
+  const turnMemoryEntry = entryOf(messageProcessBlocksRegion, "core/message.turn-memory");
   const visibleProcessBlocks = messageProcessBlocksRegion.items.filter(
     (e) => e.item.visibilityLocked || e.visibility !== "hidden" || showHidden,
   );
@@ -760,6 +787,25 @@ export function ChatScene({
                   const id = entry.item.id;
                   const ghost = !entry.item.visibilityLocked && showHidden && entry.visibility === "hidden";
                   const focused = focusedItemId === id;
+                  if (id === "core/message.turn-memory") {
+                    return shown(turnMemoryEntry) && (
+                      <button
+                        key={id}
+                        type="button"
+                        className="inline-flex max-w-full cursor-pointer items-center gap-1.5 self-start rounded-full border border-line bg-inset px-2.5 py-1 text-left text-label font-medium text-ink-2 transition-colors hover:border-line-strong hover:bg-hover hover:text-ink"
+                        data-turn-memory="2"
+                        data-ui-placement={entry.item.id}
+                        data-ui-focused={focused ? "true" : undefined}
+                        data-ui-ghost={ghost ? "true" : undefined}
+                        onClick={pickItem("core/message.process-blocks", entry.item.id)}
+                      >
+                        <Icon name="sparkles" size={13} className="shrink-0 text-ai" />
+                        <span className="min-w-0 truncate tabular-nums">
+                          {t("settings-ui-layout.sample_turn_memory")}
+                        </span>
+                      </button>
+                    );
+                  }
                   if (id === "core/message.thinking-block") {
                     return (
                       <button

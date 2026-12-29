@@ -112,6 +112,22 @@ func TestIsPublicOrigin(t *testing.T) {
 		"http://0x7f。0.0.1:18660",
 		"http://localhost。local",
 		"http://foo。local",
+		// Trailing compatibility dots must be folded and trimmed after IDNA
+		// normalization so a trailing root dot cannot hide the literal.
+		"http://localhost。",
+		"http://127.0.0.1。:18660",
+		"http://foo.local。",
+		"http://１２７．０．０．１．:18660",
+		"http://０Ｘ７Ｆ．０．０．１:18660",
+		// UTS #46 digit mappings beyond fullwidth ASCII (superscript/subscript).
+		"http://1²7。0。0。1:18660",
+		"http://127。0。0。₁:18660",
+		"http://1²7。1:18660",
+		// Invalid IDNA (empty label from a doubled compatibility dot) fails closed.
+		"http://localhost。。",
+		// Punycode A-labels that encode numeric/loopback labels must be validated
+		// and decoded instead of skipped by the ASCII fast path.
+		"http://xn--127-.xn--0-.xn--0-.xn--1:18660",
 	}
 	for _, raw := range private {
 		if IsPublicOrigin(raw) {
@@ -187,7 +203,14 @@ func TestRapidPublicOriginRejectsNumericIPLiterals(t *testing.T) {
 					parts[i] = rapid.StringMatching(`[0-9]{1,3}`).Draw(t, "decimal")
 				}
 			}
-			host := strings.Join(parts, ".")
+			// Sample ASCII and UTS #46 compatibility separators plus an optional
+			// trailing compatibility dot so the generator exercises folding and
+			// root-dot trimming rather than only the canonical ASCII form.
+			sep := rapid.SampledFrom([]string{".", "。", "．", "｡"}).Draw(t, "separator")
+			host := strings.Join(parts, sep)
+			if rapid.Bool().Draw(t, "trailing-dot") {
+				host += rapid.SampledFrom([]string{".", "。", "．", "｡"}).Draw(t, "trailing-separator")
+			}
 			checked++
 			if IsPublicOrigin("http://" + host + ":18660") {
 				t.Fatalf("numeric IPv4 literal accepted as public origin: %q", host)
@@ -212,6 +235,17 @@ func TestRapidPublicOriginRejectsNumericIPLiterals(t *testing.T) {
 			"http://0X7f。0.0.1:18660",
 			"http://localhost。local",
 			"http://foo。local",
+			"http://localhost。",
+			"http://127.0.0.1。:18660",
+			"http://foo.local。",
+			"http://１２７．０．０．１．:18660",
+			"http://１²７．０．０．１:18660",
+			"http://1²7。0。0。1:18660",
+			"http://127。0。0。₁:18660",
+			"http://1²7。1:18660",
+			"http://０Ｘ７Ｆ．０．０．１:18660",
+			"http://localhost。。",
+			"http://xn--127-.xn--0-.xn--0-.xn--1:18660",
 		}
 		unicodeChecked := 0
 		for _, raw := range unicodeCases {
@@ -231,6 +265,115 @@ func TestRapidPublicOriginRejectsNumericIPLiterals(t *testing.T) {
 		}
 		if unicodeChecked != len(unicodeCases) {
 			t.Fatalf("unicode cases checked %d of %d", unicodeChecked, len(unicodeCases))
+		}
+	})
+}
+
+func TestPublicIPRejectsNonGlobalAndScopedAddresses(t *testing.T) {
+	nonPublic := []netip.Addr{
+		netip.AddrFrom4([4]byte{0, 0, 0, 0}),
+		netip.AddrFrom4([4]byte{0, 1, 2, 3}),
+		netip.AddrFrom4([4]byte{0, 255, 255, 255}),
+		netip.AddrFrom4([4]byte{224, 0, 0, 1}),
+		netip.AddrFrom4([4]byte{224, 0, 0, 251}),
+		netip.AddrFrom4([4]byte{239, 255, 255, 250}),
+		netip.AddrFrom4([4]byte{255, 255, 255, 255}),
+		netip.MustParseAddr("ff02::1"),
+		netip.MustParseAddr("ff02::1%eth0"),
+		netip.MustParseAddr("ff0e::1"),
+		netip.MustParseAddr("fe80::1%eth0"),
+		netip.MustParseAddr("fd00::1%eth0"),
+		netip.MustParseAddr("::ffff:0.1.2.3"),
+		netip.MustParseAddr("::ffff:224.0.0.1"),
+	}
+	for _, ip := range nonPublic {
+		if got, ok := PublicIP(ip); ok {
+			t.Errorf("PublicIP(%s) = (%s, true), want false", ip, got)
+		}
+	}
+
+	thisNetOrigin := "http://" + netip.AddrFrom4([4]byte{0, 1, 2, 3}).String() + ":18660"
+	for _, raw := range []string{
+		thisNetOrigin,
+		"https://[2001:db8::1%25eth0]",
+		"https://[2001:db8::1%2525eth0]",
+		"http://[2001:db8::1%25en0]:18660",
+	} {
+		if IsPublicOrigin(raw) {
+			t.Fatalf("IsPublicOrigin(%q) = true, want false", raw)
+		}
+	}
+
+	for _, ip := range []netip.Addr{
+		netip.MustParseAddr("203.0.113.7"),
+		netip.MustParseAddr("::ffff:203.0.113.7"),
+		netip.MustParseAddr("2001:db8::1"),
+		netip.MustParseAddr("2001:db8::1%eth0"),
+	} {
+		got, ok := PublicIP(ip)
+		if !ok || got.Is4In6() || got.Zone() != "" {
+			t.Errorf("PublicIP(%s) = (%s, %t), want unmapped zoneless true", ip, got, ok)
+		}
+	}
+}
+
+func TestRapidPublicIPInvariants(t *testing.T) {
+	thisNet := netip.MustParsePrefix("0.0.0.0/8")
+	rapid.Check(t, func(rt *rapid.T) {
+		// Explicitly test non-global families (this-network, multicast, broadcast)
+		// and zoned IPv6 classification across PublicIP vs IsPublicOrigin.
+		b1 := byte(rapid.IntRange(0, 255).Draw(rt, "b1"))
+		b2 := byte(rapid.IntRange(0, 255).Draw(rt, "b2"))
+		b3 := byte(rapid.IntRange(0, 255).Draw(rt, "b3"))
+		if got, ok := PublicIP(netip.AddrFrom4([4]byte{0, b1, b2, b3})); ok {
+			rt.Fatalf("this-network IPv4 accepted: %s", got)
+		}
+		mcastFirst := byte(rapid.IntRange(224, 239).Draw(rt, "mcastFirst"))
+		if got, ok := PublicIP(netip.AddrFrom4([4]byte{mcastFirst, b1, b2, b3})); ok {
+			rt.Fatalf("multicast IPv4 accepted: %s", got)
+		}
+		if got, ok := PublicIP(netip.AddrFrom4([4]byte{255, 255, 255, 255})); ok {
+			rt.Fatalf("limited broadcast accepted: %s", got)
+		}
+		zone := rapid.StringMatching(`[a-z][a-z0-9]{1,5}`).Draw(rt, "zone")
+		zonedGlobal := netip.MustParseAddr("2001:db8::1").WithZone(zone)
+		if got, ok := PublicIP(zonedGlobal); !ok || got != netip.MustParseAddr("2001:db8::1") || got.Zone() != "" {
+			rt.Fatalf("PublicIP(%s) = (%s, %t), want zoneless 2001:db8::1 true", zonedGlobal, got, ok)
+		}
+		for _, rawOrigin := range []string{
+			"https://[2001:db8::1%25" + zone + "]",
+			"https://[2001:db8::1%2525" + zone + "]",
+		} {
+			if IsPublicOrigin(rawOrigin) {
+				rt.Fatalf("zoned IPv6 origin accepted by IsPublicOrigin: %q", rawOrigin)
+			}
+		}
+		for _, nonGlobal := range []string{"fe80::1", "ff02::1", "fd00::1"} {
+			zonedNonGlobal := netip.MustParseAddr(nonGlobal).WithZone(zone)
+			if got, ok := PublicIP(zonedNonGlobal); ok {
+				rt.Fatalf("zoned non-global IPv6 accepted: PublicIP(%s) = %s", zonedNonGlobal, got)
+			}
+		}
+
+		// Arbitrary IPv4 address: any accepted address must satisfy all global-unicast public invariants.
+		b0 := byte(rapid.IntRange(0, 255).Draw(rt, "b0"))
+		ip4 := netip.AddrFrom4([4]byte{b0, b1, b2, b3})
+		if out, ok := PublicIP(ip4); ok {
+			if !out.IsValid() || out.Zone() != "" || !out.IsGlobalUnicast() ||
+				out.IsPrivate() || out.IsMulticast() || out.IsLoopback() ||
+				out.IsLinkLocalUnicast() || out.IsUnspecified() ||
+				sharedCarrier.Contains(out) || thisNet.Contains(out) {
+				rt.Fatalf("PublicIP accepted non-public address %s", out)
+			}
+		}
+
+		// Arbitrary IPv6 multicast address (ff00::/8) must always be rejected.
+		var raw6 [16]byte
+		raw6[0] = 0xff
+		raw6[1] = byte(rapid.IntRange(0, 255).Draw(rt, "v6scope"))
+		raw6[15] = byte(rapid.IntRange(0, 255).Draw(rt, "v6tail"))
+		if got, ok := PublicIP(netip.AddrFrom16(raw6)); ok {
+			rt.Fatalf("multicast IPv6 accepted: %s", got)
 		}
 	})
 }

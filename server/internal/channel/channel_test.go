@@ -154,6 +154,35 @@ func TestMessageGroupTopicRoutingFieldsAndEmpty(t *testing.T) {
 	}
 }
 
+func TestRoutingPolicyWireValues(t *testing.T) {
+	var legacy View
+	if err := json.Unmarshal([]byte(`{"thread_mode":"per_chat_and_topic"}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "_policy") || legacy.ThreadMode != ThreadModePerChatAndTopic {
+		t.Fatalf("legacy settings changed wire shape: %s", raw)
+	}
+
+	var detail View
+	if err := json.Unmarshal([]byte(`{"private_policy":"per_chat","group_policy":"message"}`), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.PrivatePolicy != PrivatePolicyPerChat() || detail.GroupPolicy != GroupPolicyMessage() {
+		t.Fatalf("wire policies = %q/%q", detail.PrivatePolicy, detail.GroupPolicy)
+	}
+	raw, err = json.Marshal(detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"private_policy":"per_chat","group_policy":"message"`) {
+		t.Fatalf("explicit policies changed wire shape: %s", raw)
+	}
+}
+
 func TestThreadModeAndIdleHoursValidation(t *testing.T) {
 	for _, tc := range []struct {
 		mode ThreadMode
@@ -1108,4 +1137,27 @@ func TestQuestionMarkedApprovalWordsNeverApproveRapid(t *testing.T) {
 			rt.Fatalf("ReadAnswer(plan, %q) = done=%v %+v, want feedback", text, done, r)
 		}
 	})
+}
+
+// TestOwnerFalseAlwaysSerializes guards T7: an explicit non-owner marker must survive serialization even when an old
+// decoder ignores the guest descriptor, so it cannot be read as the owner's message.
+func TestOwnerFalseAlwaysSerializes(t *testing.T) {
+	no := false
+	raw, err := json.Marshal(Message{ID: "m1", Owner: &no, Guest: &wire.ChannelGuestIdentity{Version: 1, RequestID: "m1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"owner":false`) {
+		t.Fatalf("owner:false missing from %s", raw)
+	}
+	var oldDecoder struct {
+		ID    string `json:"id"`
+		Owner *bool  `json:"owner"`
+	}
+	if err := json.Unmarshal(raw, &oldDecoder); err != nil {
+		t.Fatal(err)
+	}
+	if oldDecoder.Owner == nil || *oldDecoder.Owner {
+		t.Fatalf("old decoder did not see owner:false: %+v", oldDecoder.Owner)
+	}
 }

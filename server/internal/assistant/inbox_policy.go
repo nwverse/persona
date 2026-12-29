@@ -47,15 +47,7 @@ func (s *Service) inboxHasAgentSession(ctx context.Context, session string) (boo
 	if err := s.inboxReady(ctx); err != nil {
 		return false, err
 	}
-	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, it := range b.items {
-		if it != nil && it.Agent != nil && it.Agent.SessionID == session {
-			return true, nil
-		}
-	}
-	return false, nil
+	return s.inbox.HasAgentSession(session), nil
 }
 
 // isInboxModelCall uses the node's attested origin first, covering the window before assistant.send returns and the

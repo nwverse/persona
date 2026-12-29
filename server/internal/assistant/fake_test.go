@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook/meetingbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -36,6 +38,7 @@ import (
 )
 
 type fakeHub struct {
+	prepareOutbound    outboundPreparation
 	mu                 sync.Mutex
 	revokedDevices     map[string]bool
 	credentialCheckErr error
@@ -249,9 +252,20 @@ type modelCall struct{ System, User string }
 
 func newFakeHub() *fakeHub {
 	// "Notify tasks from the main chat only in the main chat" is on by default (tasks from the main conversation are quiet, #1731).
-	return &fakeHub{sessions: map[string][]proto.Session{}, sessionsFail: map[string]int{}, known: map[string]bool{},
+	f := &fakeHub{sessions: map[string][]proto.Session{}, sessionsFail: map[string]int{}, known: map[string]bool{},
 		offline: map[string]bool{}, hello: Hello{UnverifiedP0Held: true, IncompleteSessions: true},
 		tokens: map[string][]map[string]map[string]string{}, managed: map[string][]proto.ManagedLauncher{}}
+	// Some fixtures install or replace their inbox after constructing the service.
+	f.prepareOutbound = func(ctx context.Context, p assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
+		f.mu.Lock()
+		in := f.inbox
+		f.mu.Unlock()
+		if in == nil {
+			return assistantwire.InboxOutboundPrepareResult{}, errors.New("no test inbox")
+		}
+		return in.prepareOutbound(ctx, p)
+	}
+	return f
 }
 
 // withMachine adds the assistant's machine "server" (no sessions yet).
@@ -1462,6 +1476,9 @@ func newServiceOnOpts(t testing.TB, f *fakeHub, st Store, opts Options) *Service
 		st = repositorystore.New(database)
 	}
 	opts.Hub = cmp.Or(opts.Hub, Hub(f))
+	if opts.PrepareOutbound == nil {
+		opts.PrepareOutbound = f.prepareOutbound
+	}
 	if opts.Store == nil && st != nil {
 		opts.Store = func() Store { return st }
 	}
@@ -1532,11 +1549,7 @@ func endLoops(s *Service) {
 		s.dtree.wakeTimer.Stop()
 	}
 	s.dtree.mu.Unlock()
-	s.fleet.mu.Lock()
-	for _, p := range s.fleet.interactions {
-		p.stopReminderLocked()
-	}
-	s.fleet.mu.Unlock()
+	s.fleet.cards.StopReminders()
 	s.agentNaming().StopPassTimer()
 }
 
@@ -1836,7 +1849,7 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 			reply, fail = f.lessons, f.lessons == ""
 		case strings.HasPrefix(in.System, dispatchReuse):
 			reply = cmp.Or(f.dispatchMatch, `{"candidate":0}`)
-		case strings.HasSuffix(strings.TrimSpace(in.System), jsonOnly):
+		case strings.HasSuffix(strings.TrimSpace(in.System), jsonOnly) && !strings.HasPrefix(in.System, "Write the What's New highlights"):
 			f.judged++
 			f.judgeAsked = append(f.judgeAsked, user)
 			reply, fail, delay, judgeBy = f.judge, f.judge == "", f.judgeDelay, f.judgeBy
@@ -1966,6 +1979,38 @@ func todosTold(t testing.TB, s *Service) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("a todos event still waits after 5 s")
+		}
+	}
+}
+
+// directionsOn has s's directions run on a test's clock and timers. What they held in memory only is gone.
+func directionsOn(s *Service, now func() time.Time, after func(time.Duration, func()) *time.Timer) {
+	s.directions().Stop()
+	s.directionsOwner.Store(directionowner.New(s, now, after))
+}
+
+// editDirections has s hold its direction records as edit leaves them; setDirections, records and no other.
+func editDirections(t testing.TB, s *Service, edit func(map[string]*directionowner.Direction)) {
+	t.Helper()
+	at := s.storeAccessor()
+	defer s.setStore(at)
+	directiontest.Edit(t, s.directions(), s.store(), func(st Store) { s.setStore(func() Store { return st }) }, edit)
+}
+
+func setDirections(t testing.TB, s *Service, records map[string]*directionowner.Direction) {
+	t.Helper()
+	editDirections(t, s, func(m map[string]*directionowner.Direction) {
+		clear(m)
+		maps.Copy(m, records)
+	})
+}
+
+// tellStuck has the leaders' reports hold tasks as told to be stuck at at.
+func tellStuck(t testing.TB, s *Service, at time.Time, tasks ...string) {
+	t.Helper()
+	for _, id := range tasks {
+		if told, err := s.directions().TellReports(t.Context(), at, []directionowner.LeaderReport{directionowner.StuckReport(id)}); err != nil || len(told) != 1 {
+			t.Fatalf("tell %s stuck: %v %v", id, told, err)
 		}
 	}
 }

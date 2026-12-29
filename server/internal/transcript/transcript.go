@@ -177,6 +177,8 @@ type Meta struct {
 	// ContextCompacted: a compaction came after the latest reply, so the context is not known (ContextTokens 0) until
 	// the next one; the size before it no longer stands (#9207).
 	ContextCompacted bool
+	// LastCompactAt is the newest non-sidechain compaction timestamp observed in the transcript.
+	LastCompactAt time.Time
 	// ContextAt dates the native request usage behind ContextTokens: a Claude reply or a new Codex token_count.
 	// CacheTTL is the lifetime of the latest Claude prompt-cache write (#18249); Codex reports none.
 	ContextAt time.Time
@@ -774,35 +776,35 @@ func (m *Meta) trackSDKTools(it proto.Item) {
 	}
 }
 
-// The SDK can omit turn_duration. A hook invocation alone cannot prove that
-// the remaining hooks allowed the turn to finish.
+// The SDK can omit turn_duration. A stop summary that explicitly says the hooks did not prevent continuation closes
+// the turn, even when another hook failed or no hook command ran.
 func cleanStopSummary(line []byte) bool {
 	var summary struct {
-		HookInfos []struct {
-			Command string `json:"command"`
-		} `json:"hookInfos"`
-		HookErrors []json.RawMessage `json:"hookErrors"`
-		Failed     []int             `json:"failedHookErrorIndexes"`
-		Prevented  *bool             `json:"preventedContinuation"`
+		Prevented *bool `json:"preventedContinuation"`
 	}
-	if json.Unmarshal(line, &summary) != nil || summary.Prevented == nil || *summary.Prevented ||
-		summary.HookErrors == nil || len(summary.HookErrors) > 0 || len(summary.Failed) > 0 {
-		return false
-	}
-	for _, info := range summary.HookInfos {
-		if strings.TrimSpace(info.Command) != "" {
-			return true
-		}
+	return json.Unmarshal(line, &summary) == nil && summary.Prevented != nil && !*summary.Prevented
+}
+
+// sdkMetaLine reports whether a Claude Code line is trailing or request metadata: it neither writes to the
+// conversation nor ends a turn, so an SDK reply waiting for its stop summary keeps that wait across it.
+func sdkMetaLine(e entry) bool {
+	switch e.Type {
+	case "ai-title", "api-request", "api-request-blob", "api-request-route", "api-request-shape", "atis-latch",
+		"cost-state", "custom-title", "file-history-snapshot", "last-prompt", "mode", "permission-mode", "pr-link", "tools-used":
+		return true
 	}
 	return false
 }
 
 func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
-	reply, session := meta.sdkReply, meta.sdkSession
-	meta.sdkReply, meta.sdkSession = "", ""
 	var e entry
 	if err := unmarshalLine(line, &e); err != nil {
+		meta.sdkReply, meta.sdkSession = "", ""
 		return nil
+	}
+	reply, session := meta.sdkReply, meta.sdkSession
+	if !sdkMetaLine(e) {
+		meta.sdkReply, meta.sdkSession = "", ""
 	}
 	meta.tree = treeLine{seq: seq, uuid: e.UUID, parent: e.ParentUUID, sidechain: e.IsSidechain, assistant: e.Type == "assistant",
 		user: e.Type == "user" && !e.IsMeta, system: e.Type == "system", turnEnd: e.Type == "system" && e.Subtype == "turn_duration",
@@ -852,6 +854,9 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			// What the latest reply saw was compacted away, and the boundary's postTokens leaves out the system prompt
 			// and tools (the next reply sees about four times as much, #9207): unknown until that reply.
 			meta.ContextTokens, meta.ContextCompacted = 0, true
+			if !e.Timestamp.IsZero() && e.Timestamp.After(meta.LastCompactAt) {
+				meta.LastCompactAt = e.Timestamp
+			}
 			meta.ContextStats.ResetCompacted()
 		}
 	case e.Type == "system" && !e.IsSidechain && e.ContextBreakdown != nil:
@@ -950,11 +955,13 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		// A message with pictures, sent while the agent worked: its prompt is blocks. Newer Claude Code puts the
 		// pictures first: the text's items count from its first block, after them, so no two items share an id.
 		var before, images []proto.Item
+		var beforeOrigIdx, imagesOrigIdx []int
 		at := 0
 		if json.Unmarshal(a.Prompt, &text) != nil {
 			var blocks []block
 			if json.Unmarshal(a.Prompt, &blocks) == nil {
 				var parts []string
+				userImgIdx := 0
 				for i, b := range blocks {
 					switch b.Type {
 					case "text":
@@ -963,13 +970,17 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 						}
 						parts = append(parts, b.Text)
 					case "image":
+						origIdx := userImgIdx
+						userImgIdx++
 						if img := imageOf(b); img != nil {
 							it := mk(i, "user", proto.KindImage)
 							it.Image, it.Queued = img, true
 							if len(parts) == 0 {
 								before = append(before, it)
+								beforeOrigIdx = append(beforeOrigIdx, origIdx)
 							} else {
 								images = append(images, it)
+								imagesOrigIdx = append(imagesOrigIdx, origIdx)
 							}
 						}
 					}
@@ -1002,6 +1013,15 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				prov.observeEmptyOrca(meta, text)
 			}
 			prov.applyToImages(all)
+			imageIndexByItem := make(map[int]int, len(beforeOrigIdx)+len(imagesOrigIdx))
+			for idx, origIdx := range beforeOrigIdx {
+				imageIndexByItem[idx] = origIdx
+			}
+			afterOffset := len(before) + len(items)
+			for idx, origIdx := range imagesOrigIdx {
+				imageIndexByItem[afterOffset+idx] = origIdx
+			}
+			applyAttachedImageOriginals(all, ParseAttachedImageOriginals(text), imageIndexByItem)
 		}
 		return all
 	case "system":
@@ -1145,6 +1165,9 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		var out []proto.Item
 		hasImage := !e.IsMeta && slices.ContainsFunc(blocks, func(b block) bool { return b.Type == "image" })
 		var prov userLineProvenance
+		var originals map[int]string
+		var imageIndexByItem map[int]int
+		userImgIdx := 0
 		// The line's record of a call (toolUseResult, toolDenialKind) is its result's when it holds only one.
 		record, denial := &noToolResult, ""
 		if oneToolResult(blocks) {
@@ -1159,6 +1182,14 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				}
 				if e.IsMeta {
 					continue
+				}
+				if hasImage {
+					for idx, p := range ParseAttachedImageOriginals(b.Text) {
+						if originals == nil {
+							originals = map[int]string{}
+						}
+						originals[idx] = p
+					}
 				}
 				items, paseo := paseoInput(mk, i, b.Text)
 				if !paseo {
@@ -1179,10 +1210,16 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				if e.IsMeta {
 					continue
 				}
+				origIdx := userImgIdx
+				userImgIdx++
 				if img := imageOf(b); img != nil {
 					meta.ContextStats.ConversationBytes += imageTokenBytesEstimate
 					it := mk(i, "user", proto.KindImage)
 					it.Image = img
+					if imageIndexByItem == nil {
+						imageIndexByItem = map[int]int{}
+					}
+					imageIndexByItem[len(out)] = origIdx
 					out = append(out, it)
 				}
 			case "tool_result":
@@ -1210,6 +1247,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		}
 		if hasImage {
 			prov.applyToImages(out)
+			applyAttachedImageOriginals(out, originals, imageIndexByItem)
 		}
 		return out
 	case "assistant":

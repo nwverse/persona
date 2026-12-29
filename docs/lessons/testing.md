@@ -663,6 +663,20 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
 - `scripts/ci/apple.sh` refuses anything but Xcode 26.0.x (`DEVELOPER_DIR` defaults to `/Applications/Xcode_26.0.1.app`) and creates its own stock 26.0 simulator. On a Mac with only a newer Xcode, run a copy kept outside the repository that changes only those two things (drops the version check, picks the simulator runtime matching the selected Xcode's SDK) and sources the worktree's `common.sh`; every other step runs as written. Say in the PR which Xcode ran it.
 - The wire-types ratchet (`scripts/ci/wire_types_ratchet.py`) used to spawn `go test -count=1 -run ^TestEmit$ ./internal/archguard/wirecount/` from inside the Python comparison. Every local `merge-pr.sh` run (`merge_wire_types.py` counts the merge result and the base), every direct ratchet or `--update` run and every Python suite run on a Mac with Go on `PATH` therefore compiled the counter and rewrote the shared `go-build` cache (a cold rebuild is about 100 MiB for this package; after a cache cleanup the regeneration was visible several times a day). The Go counter already emitted its JSON document to `WIRE_COUNTS_OUT`; #23480 added the matching Python backend: `--counts-file` or `WIRE_COUNTS_FILE` reads that document and runs the identical comparison with no Go process. The Go backend stays the default for `guards.sh`, the scripts lane and the merge gate, so CI strictness is unchanged; a machine that must not compile Go produces the artifact on a Go-capable gate runner and points the ratchet at it. The Go-backed `CounterTests`/`MergeGateTests` still enable themselves when `go` is on `PATH`; on a Mac, check the no-Go path with `scripts/test/test_wire_ratchet_backend.py` and the `RatchetTests` under a `PATH` that has no Go.
 
+## "The module never becomes ready" in a switch test: read the extension host's log first (2026-12-28, #45504)
+
+A module view with an empty `loaded` and `restart_required: true` looks like one product bug. Here it was three fixture
+faults, and the host's log named two of them at once, but the fixtures passed no `Logf`.
+
+- `restart_required` compares the saved choices with those the service started with. Give the service (`ModulesOff`) and
+  the extension host (`Modules`) the same startup choices, as `assistant/main.go` does.
+- A test market signs with a throwaway key, so its packages are not trusted and get a sandbox. Without bubblewrap they
+  never start. Save `on: {<id>: false}` in `extension_sandbox`, but not `seeded`: that reads as an older installation
+  and keeps upgrade-only modules on.
+- Do not stand a market binary in for a compiled built-in with `BuiltinExecutable`. The version check refuses it when
+  the two versions differ, and every other built-in gets the wrong program too. Install the package instead.
+- An opt-in module is turned on by naming it in `enabled`. Leaving it out of `disabled` keeps it off.
+
 ## Test database setup (2026-11-10, #2786)
 
 - To prove a batch settings write rolls back after its first update (#29754), advance a sequence from the first
@@ -1874,3 +1888,18 @@ waits for two signals, `exited` and then `cleaned` (`ReportExit`, `W123StopAndWa
 `liveAssistants` until the second. To hold a real runner between the two in a test, connect to its control socket and
 say nothing: it waits for that controller before it cleans up (`end_runner_test.go` in
 `server/internal/node/integration/sessionops`). A longer run on a fast disk proves nothing.
+
+## A cache saved only after a pass can never start (2026-12-28)
+
+The hosted server jobs saved their Go build cache under `if: success()`. From nothing, `go vet` alone outlasted its 600 s
+and the test shards their limits, so no job passed, none saved, and the next run started from nothing again: all 28 server
+jobs of four daily runs restored no cache. Raising limits (#28111, #28119) did not end it, since the tree kept growing.
+
+- Go's build cache is addressed by content, so a failed or stopped run's entries are safe to keep: save under `always()`.
+  A `go vet` stopped after 60 s left 657 of about 1,140 compiled packages, and the next run compiled only the other 484.
+- A cache nobody hits is silent. Look for `Cache not found` in the restore step before tuning anything after it.
+- Go caches compiled packages, never a linked test binary. A `go test -list '^$'` to warm up links every binary and the test
+  run links it again; `go list -export -test` compiles the same and links nothing.
+- Checks and tests in one job hide each other: `node` and `other` ran no shard at all in those four runs, because a check
+  before it failed or timed out each time. In the same way one unformatted file ended the build lane before it compiled
+  anything, so the lane checks formatting last.

@@ -5,7 +5,7 @@ import { saveOverview } from "../../../lib/overview-card-more";
 import { getSidebarEnabled, getSidebarOmitted, getSidebarPrefs, resetSidebarPrefs } from "../../../lib/sidebar-pages";
 import { restoreSidebarPrefs } from "../../../lib/sidebar-page-more";
 import { getLocalEnabledNavPages, hasSidebarVisibility, hasSidebarVisibilityV2, resetLocalEnabledNavPages, restoreLocalEnabledNavPages } from "../../../lib/sidebar-display";
-import { putSidebarVisibility } from "../../../lib/start-page";
+import { putSidebarVisibility } from "../../../lib/sidebar-visibility-write";
 import { getState } from "../../../lib/store";
 import { fetchPublicUIPlacementPlan } from "../../../lib/ui-placements-plan";
 import {
@@ -26,7 +26,6 @@ import {
   type UIPlacementOwnerRef,
   type UIPlacementPlan,
   type UIPlacementScope,
-  type UIPlacementTemplate,
   type UIPlacementTimelineClassID,
   type UIPlacementTimelineDisclosure,
   type UIPlacementTimelineGrouping,
@@ -82,7 +81,7 @@ import { scopeLabelFor, useWorkbenchNavigation, type InterfaceLayoutPageProps } 
 import { useWorkbenchPersistence } from "./useWorkbenchPersistence";
 import { useWorkbenchRestore } from "./useWorkbenchRestore";
 import { useWorkbenchSidebar } from "./useWorkbenchSidebar";
-import { useWorkbenchTemplate } from "./useWorkbenchTemplate";
+import { useWorkbenchTemplate, type TemplateChoice } from "./useWorkbenchTemplate";
 
 export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
   const [pendingPreviews, setPendingPreviews] = useState<readonly PendingPublicPreview[]>([]);
@@ -1126,7 +1125,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
     navigation, layout, sidebar, restore,
     template: {
       ...template,
-      choose: (next: UIPlacementTemplate) => {
+      choose: (next: TemplateChoice) => {
         // An adjustment that was not sent yet belongs to the arrangement being left.
         cancelIndentDebounce();
         return template.choose(next);

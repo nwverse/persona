@@ -1,4 +1,4 @@
-import { api, credentialOwner, errorText } from "../../lib/api";
+import { api, credentialOwner, errorText, onCredentialChange } from "../../lib/api";
 import { resetScopedConversationMemberships as resetScopedConversationMembershipsStore } from "../../lib/task-conversation-memberships";
 import { noteScopedConversationTasks, reconcileScopedConversationTasks } from "../../lib/conversation-task-scope";
 import { noteItemManager, sameManager, stampedHeaders } from "../../lib/manager-choice";
@@ -32,6 +32,16 @@ type AuthoritativeRead = { owner: string; nextCursor: string; ids: Set<string> }
 // The latest run stays after its terminal page so a late response from an older walk still fails the identity check.
 const authoritativeReads = new Map<string, AuthoritativeRead>();
 let authoritativeOwner = credentialOwner();
+let olderClosedSeq = 0;
+
+onCredentialChange((nextOwner) => {
+  authoritativeOwner = nextOwner;
+  authoritativeReads.clear();
+});
+
+function authoritativeReadKey(conversationId: string, manager?: string): string {
+  return `${manager?.trim() ?? ""}\u0000${conversationId}`;
+}
 
 function syncAuthoritativeOwner(): void {
   const current = credentialOwner();
@@ -67,7 +77,7 @@ export function conversationTasksEnabled(manager: string | undefined): boolean {
   const state = getState();
   if (entry?.tasks_contracts_v1 === false) return false;
   if (entry?.tasks_contracts_v1 !== true &&
-      !taskDomainBackboneEnabled(state.features, state.assistant?.tasks_kernel)) return false;
+      !taskDomainBackboneEnabled(state.features)) return false;
   return taskConversationFilterEnabled(state.features, entry?.online, entry?.tasks_conversation_filter_v1);
 }
 
@@ -116,11 +126,12 @@ async function readOlderClosed(
   starts: [string, TodoClosedCursor][],
   previousErrors: State["closedErrors"],
   currentIds: () => ReadonlySet<string> | undefined,
+  isAuthContextCurrent: () => boolean,
 ) {
   const cursors: Record<string, TodoClosedCursor> = {};
   const added = new Map<string, Todo>();
   const errors = { ...previousErrors };
-  const domainGate = taskDomainBackboneEnabled(getState().features, getState().assistant?.tasks_kernel);
+  const domainGate = taskDomainBackboneEnabled(getState().features);
   for (const [manager, start] of starts) {
     delete errors[manager];
     const heldPosition = start.next_cursor;
@@ -143,6 +154,7 @@ async function readOlderClosed(
           if (cursor) query.set("cursor", cursor);
           const answer = await api<TaskClosedPageAnswer>(`/tasks?${query}`, {
             headers: stampedHeaders(manager),
+            isAuthContextCurrent,
             onResponse: (headers) => { honoredOwnerRows = headers?.get(TASK_OWNER_ROWS_HEADER) === "1"; },
           });
           const known = currentIds();
@@ -163,7 +175,7 @@ async function readOlderClosed(
           if (added.size > before) break;
         } else {
           const query = new URLSearchParams({ limit: "50", cursor, fields: "list" });
-          const answer = await api<TodoPageAnswer>(`/todos?${query}`, { headers: stampedHeaders(manager) });
+          const answer = await api<TodoPageAnswer>(`/todos?${query}`, { headers: stampedHeaders(manager), isAuthContextCurrent });
           const known = currentIds();
           if (!known) return;
           const before = added.size;
@@ -201,11 +213,18 @@ export async function loadOlderClosed(manager?: string) {
     (!manager || id === manager) && cursor.has_more && cursor.next_cursor);
   if (!starts.length) return;
   const owner = credentialOwner();
+  const seq = ++olderClosedSeq;
+  const isAuthContextCurrent = () => credentialOwner() === owner;
   // A full list refresh or login reset replaces the cursor table, invalidating all older replies.
-  const current = () => getState().closedCursors === closedCursors && credentialOwner() === owner;
+  const current = () => getState().closedCursors === closedCursors && isAuthContextCurrent();
   setClosedHistoryLoading(true);
   try {
-    const history = await readOlderClosed(starts, closedErrors, () => current() ? new Set(getState().todos.map((todo) => todo.id)) : undefined);
+    const history = await readOlderClosed(
+      starts,
+      closedErrors,
+      () => current() ? new Set(getState().todos.map((todo) => todo.id)) : undefined,
+      isAuthContextCurrent,
+    );
     if (!history || !current()) return;
     for (const todo of history.rows) {
       if (todo.manager) noteItemManager(`/todos/${encodeURIComponent(todo.id)}`, todo.manager);
@@ -223,6 +242,10 @@ export async function loadOlderClosed(manager?: string) {
     const errors = { ...closedErrors };
     for (const [m, cursor] of starts) errors[m] = { cursor: cursor.next_cursor, message };
     updateTodoCache(() => ({ closedLoading: false, closedErrors: errors }));
+  } finally {
+    if (seq === olderClosedSeq && getState().closedLoading && getState().closedCursors === closedCursors) {
+      setClosedHistoryLoading(false);
+    }
   }
 }
 
@@ -252,7 +275,9 @@ export async function loadConversationHistoryPage({
 }): Promise<{ nextCursor: string; hasMore: boolean; rows: Todo[]; transport?: "tasks" | "legacy" }> {
   const owner = credentialOwner();
   syncAuthoritativeOwner();
+  const isAuthContextCurrent = () => credentialOwner() === owner;
   const headers = manager ? stampedHeaders(manager) : undefined;
+  const readKey = authoritativeReadKey(conversationId, manager);
   const readLegacy = async () => {
     const query = new URLSearchParams({
       related_conversation_id: conversationId,
@@ -260,7 +285,7 @@ export async function loadConversationHistoryPage({
       fields: "list",
     });
     if (cursor) query.set("cursor", cursor);
-    return api<TodoPageAnswer>(`/todos?${query}`, { ...(headers ? { headers } : {}), signal });
+    return api<TodoPageAnswer>(`/todos?${query}`, { ...(headers ? { headers } : {}), signal, isAuthContextCurrent });
   };
 
   let fetched: Todo[];
@@ -283,12 +308,12 @@ export async function loadConversationHistoryPage({
   // the capability lands and restarts the Core walk instead of paging /todos forever.
   let fixedLegacy = explicitLegacy;
   const startsAuthoritativeRead = useTasks && !effectiveCursor && Boolean(conversationId);
-  const previousRun = useTasks && effectiveCursor ? authoritativeReads.get(conversationId) : undefined;
+  const previousRun = useTasks && effectiveCursor ? authoritativeReads.get(readKey) : undefined;
   const readRun: AuthoritativeRead | undefined = startsAuthoritativeRead
     ? { owner, nextCursor: "", ids: new Set() }
     : previousRun?.owner === owner && previousRun.nextCursor === effectiveCursor ? previousRun : undefined;
-  if (startsAuthoritativeRead && readRun) authoritativeReads.set(conversationId, readRun);
-  const runIsCurrent = () => readRun !== undefined && authoritativeReads.get(conversationId) === readRun;
+  if (startsAuthoritativeRead && readRun) authoritativeReads.set(readKey, readRun);
+  const runIsCurrent = () => readRun !== undefined && authoritativeReads.get(readKey) === readRun;
   if (useTasks) {
     const query = new URLSearchParams({
       related_conversation_id: conversationId,
@@ -300,19 +325,24 @@ export async function loadConversationHistoryPage({
     });
     if (effectiveCursor) query.set("cursor", effectiveCursor);
     try {
-      const answer = await api<TaskClosedPageAnswer>(`/tasks?${query}`, { ...(headers ? { headers } : {}), signal });
+      const answer = await api<TaskClosedPageAnswer>(`/tasks?${query}`, { ...(headers ? { headers } : {}), signal, isAuthContextCurrent });
       fetched = (answer.tasks ?? []).map((summary) => taskSummaryToTodo(summary));
       nextCursor = answer.next_cursor || "";
     } catch (error) {
-      if (startsAuthoritativeRead && runIsCurrent()) authoritativeReads.delete(conversationId);
-      else if (signal?.aborted && runIsCurrent()) authoritativeReads.delete(conversationId);
+      if (startsAuthoritativeRead && runIsCurrent()) authoritativeReads.delete(readKey);
+      else if (signal?.aborted && runIsCurrent()) authoritativeReads.delete(readKey);
+      if (credentialOwner() !== owner || signal?.aborted) {
+        return { nextCursor: "", hasMore: false, rows: [], transport: "tasks" };
+      }
       const staleCapability = !effectiveCursor && (isPreHandlerRouteAbsent(error) || isConversationFilterUnavailable(error));
       if (!staleCapability) throw error;
       const answer = await readLegacy();
       fetched = answer.todos ?? [];
       nextCursor = answer.has_more ? answer.next_cursor || "" : "";
-      if (credentialOwner() !== owner) return { nextCursor: "", hasMore: false, rows: [], transport: "legacy" };
-      if (!signal?.aborted) noteScopedConversationTasks(conversationId, explicitlyRelatedIds(fetched, conversationId));
+      if (credentialOwner() !== owner || signal?.aborted) {
+        return { nextCursor: "", hasMore: false, rows: [], transport: "legacy" };
+      }
+      noteScopedConversationTasks(conversationId, explicitlyRelatedIds(fetched, conversationId));
       noteFetchedRows(fetched);
       mergeFetchedRows(fetched);
       // A Core refusal before dispatch fixes this walk on legacy; later pages carry `transport: "legacy"`.
@@ -328,30 +358,29 @@ export async function loadConversationHistoryPage({
     fixedLegacy = explicitLegacy;
   }
 
-  if (credentialOwner() !== owner) return { nextCursor: "", hasMore: false, rows: [], transport: useTasks ? "tasks" : fixedLegacy ? "legacy" : undefined };
+  if (credentialOwner() !== owner || signal?.aborted) {
+    if (runIsCurrent()) authoritativeReads.delete(readKey);
+    return { nextCursor: "", hasMore: false, rows: [], transport: useTasks ? "tasks" : fixedLegacy ? "legacy" : undefined };
+  }
   // A negotiated Core filter is authoritative for every returned row; a legacy answer only proves the relations
   // its own fields name because an N-1 server may not have applied the filter.
-  if (!signal?.aborted) {
-    const ids = useTasks ? fetched.map((todo) => todo.id) : explicitlyRelatedIds(fetched, conversationId);
-    const currentRun = useTasks && runIsCurrent() ? readRun : undefined;
-    if (currentRun) {
-      for (const id of ids) currentRun.ids.add(id);
-      if (nextCursor) {
-        // Show this page at once, but keep the previous proved IDs until the whole first-page walk finishes.
-        currentRun.nextCursor = nextCursor;
-        noteScopedConversationTasks(conversationId, ids);
-      } else {
-        reconcileScopedConversationTasks(conversationId, currentRun.ids);
-        currentRun.nextCursor = "";
-      }
-    } else if (useTasks && authoritativeReads.has(conversationId)) {
-      // A newer first page owns this conversation; a late cursor page from the old walk must not join its set.
-    } else {
-      // A cursor without a tracked first page (or a legacy read) can only add proofs, never replace the set.
+  const ids = useTasks ? fetched.map((todo) => todo.id) : explicitlyRelatedIds(fetched, conversationId);
+  const currentRun = useTasks && runIsCurrent() ? readRun : undefined;
+  if (currentRun) {
+    for (const id of ids) currentRun.ids.add(id);
+    if (nextCursor) {
+      // Show this page at once, but keep the previous proved IDs until the whole first-page walk finishes.
+      currentRun.nextCursor = nextCursor;
       noteScopedConversationTasks(conversationId, ids);
+    } else {
+      reconcileScopedConversationTasks(conversationId, currentRun.ids);
+      currentRun.nextCursor = "";
     }
-  } else if (runIsCurrent()) {
-    authoritativeReads.delete(conversationId);
+  } else if (useTasks && authoritativeReads.has(readKey)) {
+    // A newer first page owns this conversation; a late cursor page from the old walk must not join its set.
+  } else {
+    // A cursor without a tracked first page (or a legacy read) can only add proofs, never replace the set.
+    noteScopedConversationTasks(conversationId, ids);
   }
   noteFetchedRows(fetched);
   mergeFetchedRows(fetched);

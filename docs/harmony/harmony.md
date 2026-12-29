@@ -2,7 +2,7 @@
 
 The [historical preview notice](../archive/harmony/prototype.html) explains that the earlier four-tab layout is retired. The current native implementation is in [harmony/](../../harmony/README.md), and this guide describes its behavior.
 
-Persona's HarmonyOS client uses ArkTS and native ArkUI on HarmonyOS 7 / API 26. It runs on straight phones, conventional foldables and wide foldables; watches are outside this client. The Hub remains the only application backend. Agents run on the user's computers, with their existing runtime and host capabilities. For HarmonyOS 7 XiaoYi integration (On-Device A2A, Intents Kit, API 26 Skills, ShareKit, and the OpenClaw WebSocket bridge), see [docs/harmony/xiaoyi.md](xiaoyi.md).
+Persona's HarmonyOS client uses ArkTS and native ArkUI on HarmonyOS 7 / API 26. It runs on straight phones, conventional foldables and wide foldables; watches are outside this client. Across mobile clients (iOS, Android and HarmonyOS), interactions, layouts, opt-in experiments (such as Chats first) and visual feel unify on iOS as the reference implementation (`docs/design/DESIGN_SYSTEM.md` §1); HarmonyOS retains only documented platform-mandated differences (ArkUI native Navigation and sheets, fold postures and crease avoidance, 48 vp touch targets, HarmonyOS Sans typography, and the 3.2× system font scale). The Hub remains the only application backend. Agents run on the user's computers, with their existing runtime and host capabilities. For HarmonyOS 7 XiaoYi integration (On-Device A2A, Intents Kit, API 26 Skills, ShareKit, and the OpenClaw WebSocket bridge), see [docs/harmony/xiaoyi.md](xiaoyi.md).
 
 ## Product and information architecture
 
@@ -195,7 +195,7 @@ The current Todo contract can contain a Feishu `omt_*` thread binding without a 
 
 Devices (Settings › Devices › Devices & Pairing › Devices, as on iOS, and found by Settings search; the drawer's Machines row opens Computers) lists the credentials signed in to the active Hub (`GET /api/v1/auth/tokens`): this device first, then by latest activity, with signed-out ones in a separate filter and search past ten rows. Each row names its kind, system and browser; Chrome, Firefox and Safari use tinted single-color marks and any other browser a generic glyph. Revoking needs a confirmation captured with the pairing and the row it names; a lost reply is resolved by reading the list again, never by repeating the delete, and revoking this device forgets the Hub. Machines remain a separate Settings page for computers.
 
-**Scan web login code** on the Devices page approves a browser sign-in when the Hub advertises `browser_qr_match`. The system scanner reads `persona://browser-login?hub=…&request=…`; the client never connects to an address taken from the code and rejects a code for another Hub. Allow sends `show_number`, then shows the two-digit number the browser must type until it is confirmed, voided or expired; Deny, Cancel or closing the sheet ends a pending request on the Hub that received it. A scan, request or open sheet belongs to the Hub connection and pairing that started it: a change of Hub, pairing or destination closes it instead of approving elsewhere.
+**Scan to sign in on the web** at the top of Settings (and retained on the Devices page) approves a browser sign-in when the Hub advertises `browser_qr_match`. The system scanner reads `persona://browser-login?hub=…&request=…`; the client never connects to an address taken from the code and rejects a code for another Hub. Allow sends `show_number`, then shows the two-digit number the browser must type until it is confirmed, voided or expired; Deny, Cancel or closing the sheet ends a pending request on the Hub that received it. A scan, request or open sheet belongs to the Hub connection and pairing that started it: a change of Hub, pairing or destination closes it instead of approving elsewhere.
 
 Phone tools request their own platform permission when used. Permission to read is not permission to write; writes require a phone-side confirmation and expire without approval. Unsupported platform data capabilities have an explicit result. Voice uses its negotiated extension protocol and releases audio resources on interruption/background; lack of a configured voice service does not prevent text use.
 
@@ -374,14 +374,17 @@ Tapping a partially visible button scrolls it into view.
 
 ## Native data updates
 
-**Conversation pins (#31269, unified in #44826).** `ClientModel` refreshes the active manager's
-`pinned_conversations` on `assistant_settings`. Offline snapshots keep the list for display but strip
-`conversation_pins_supported`. Only a live `true` enables instant **Pin** / **Unpin** (`POST`/`DELETE
-/api/v1/assistant/conversations/{id}/pin`, with no confirmation dialog); `DirectionMembershipSheet`, legacy
+**Conversation pins and sidebar tag groups (#31269, unified in #44826 and #45539, #45603, #45617).** `ClientModel`
+refreshes the active manager's `pinned_conversations` and `conversation_groups` on `assistant_settings`. Offline
+snapshots keep the lists for display but strip `conversation_pins_supported` and `conversation_groups_conditional`.
+Only a live `true` enables instant **Pin** / **Unpin** (`POST`/`DELETE /api/v1/assistant/conversations/{id}/pin`, with
+no confirmation dialog) and direct **Pinned ↔ custom group** moves (**New group…** / **Move to group** with no
+unpin-first hold, keeping optimistic pin and group-tag state single-slot); `DirectionMembershipSheet`, legacy
 direction-role dialogs, manual filing menus, inline direction badges, and the All Chats `Directions` filter chip
-were retired in #44850. Pinned conversations and legacy leaders share one `Pinned` section, sidebar branch chevrons
-appear only when tasks exist, and taskless pinned conversations are omitted from task-board direction groupings.
-`SidebarNavigation` excludes both profile fields from navigation writes.
+were retired in #44850. Pinned conversations and legacy leaders share one top `Pinned` quick group above custom sidebar
+tag groups; active (unarchived) pinned and grouped chats are protected from deletion while archived chats remain exempt
+(#45617), sidebar branch chevrons appear only when tasks exist, and taskless pinned conversations are omitted from
+task-board direction groupings. `SidebarNavigation` excludes profile pin/group fields from navigation writes.
 
 When a different worktree has an unresolved rename, the phone can check its original request and the current host inventory. If the original workspace has been removed and the current workspace is uniquely identified, the rename form offers to close the old local record. Confirming rechecks both identities and preserves the old request. The current name is submitted only when the user confirms the new form.
 

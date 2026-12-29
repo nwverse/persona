@@ -294,7 +294,7 @@ describe("chat placement fidelity", () => {
     const header = host.querySelector<HTMLElement>('[data-testid="uil-preview-chat-header"]')!;
     const offered = ids.filter((id) => factor === "regular" || id !== "core/conversation.locate-in-sidebar");
     const live = resolveConversationHeaderPlacements(width, offered.map((id) => ({ id, onSelect: vi.fn() })),
-      projectConversationHeaderPlacements(snapshot.layout, snapshot.recommendation));
+      projectConversationHeaderPlacements(snapshot.layout, snapshot.recommendation), factor);
     expect(header.dataset.headerExposedIds).toBe(live.toolbar.map((action) => action.key).join(","));
     expect(header.dataset.headerOverflowIds).toBe(live.overflow.map((action) => action.key).join(","));
     expect(header.querySelector('[data-ui-placement="protected/header.more"] button')).not.toBeNull();

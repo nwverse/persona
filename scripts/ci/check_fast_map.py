@@ -291,7 +291,7 @@ TABLE = (
           "scripts/ci/test_web_font_ratchet.py", "scripts/ci/test_everyday_copy_ratchet.py",
           "scripts/test/test_prompt_language_ratchet.py",
           "scripts/ci/test_web_module_boundary_ratchet.py", "scripts/ci/test_wire_types_ratchet.py",
-          "scripts/ci/test_web_token_ratchet.py",
+          "scripts/ci/test_web_token_ratchet.py", "scripts/ci/test_extension_name_ratchet.py",
           "scripts/ci/test_migration_enum_check.py", "scripts/ci/test_docs_english_ratchet.py",
           "scripts/ci/test_claude_md_size_ratchet.py", "scripts/test/test_prompt_english_ratchet.py")),
         (("scripts/ci/prompt_language_ratchet.py",), ("scripts/test/test_prompt_language_ratchet.py",)),
@@ -299,6 +299,7 @@ TABLE = (
          ("scripts/test/test_prompt_english_ratchet.py", "scripts/ci/test_changed_ratchets.py",
           "scripts/test/test_merge_pr_sh.py")),
         (("scripts/ci/web_module_boundary_ratchet.py",), ("scripts/ci/test_web_module_boundary_ratchet.py",)),
+        (("scripts/ci/extension_name_ratchet.py",), ("scripts/ci/test_extension_name_ratchet.py",)),
         (("scripts/ci/web_token_ratchet.py", "scripts/ci/web_e2e_wait_ratchet.py"),
          ("scripts/ci/test_web_token_ratchet.py",)),
         (("scripts/ci/wire_types_ratchet.py", "scripts/ci/merge_wire_types.py", "scripts/ci/wire_types_baseline.json",
@@ -379,6 +380,10 @@ TABLE = (
         (("schema/wire/*", "spec/fixtures/*", "scripts/gen/extension_schema.py", "scripts/gen/wiregen/*",
           "scripts/test/test_extension_schema.py"), ("scripts/test/test_wire_schema.py",)),
     ),
+    # The U1 outbound preview contract fixtures: the stdlib validator reads schema.json and cases.json.
+    (
+        (("spec/fixtures/outbound-preview/*",), ("scripts/test/test_outbound_preview_u1_fixtures.py",)),
+    ),
     # test_todo_fixtures.py holds the to-do page and window fixtures to their READMEs' rules; it also reads the view
     # schema, the todo-view line keys, the agent names and the row fields of the hub's Todo and listedTodo, and imports
     # the wire and extension schema tests.
@@ -395,6 +400,16 @@ TABLE = (
          ("scripts/test/test_counts_surfaces.py", "scripts/test/test_counts_agreement.py")),
         (("docs/plans/plan-derived-counts.md", "schema/wire/counts.schema.json", *_counts_table_files()),
          ("scripts/test/test_counts_surfaces.py",)),
+    ),
+    # Cross-client contract validators for U7/U8/U1 (W0 drift ratchets): a fixture or validator change runs its
+    # pure-Python validator in check-fast.
+    (
+        (("spec/fixtures/needs-you/u8/*", "scripts/test/test_needs_you_u8_fixtures.py"),
+         ("scripts/test/test_needs_you_u8_fixtures.py",)),
+        (("spec/fixtures/chat-timeline/*", "scripts/test/test_chat_timeline_fixtures.py"),
+         ("scripts/test/test_chat_timeline_fixtures.py",)),
+        (("spec/fixtures/counterexamples/*", "scripts/test/test_counterexample_fixtures.py"),
+         ("scripts/test/test_counterexample_fixtures.py",)),
     ),
     # Cross-client tracking matrix (#21633): validates spec/cross-client-tracking.yaml and byte-exact generation of
     # docs/cross-client-tracking.md without binding unrelated Web files.

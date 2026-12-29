@@ -5,7 +5,7 @@ import PersonaWire
 /// two-line Liquid Glass capsule top bars.
 ///
 /// Design rules:
-/// - Context percentage is rendered as a pure percentage (`89%`), never prefixed/suffixed with "left" / "还剩".
+/// - Context percentage is rendered as a pure percentage (`89%`), never prefixed/suffixed with "left" / 「还剩」.
 /// - Model name is omitted whenever the bottom composer already displays it (always omitted on Persona top bar;
 ///   only included on Agent top bar when the bottom composer does not display a model picker/title).
 nonisolated enum ConversationTopBarSubtitle {
@@ -94,13 +94,12 @@ struct ConversationTopBarCircleLabel: View {
     var font: Font = Theme.Font.secondaryMedium
 
     var body: some View {
-        ThemedIcon(symbol)
-            .font(font)
-            .foregroundStyle(tint)
-            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-            .scaledFrame(width: size, height: size)
-            .background(Theme.Fill.chip, in: .circle)
-            .contentShape(.circle)
+        ChromeCircleLabel(
+            symbol: symbol,
+            tint: tint,
+            style: .chip,
+            metrics: .capsuleChip(size: size, font: font)
+        )
     }
 }
 
@@ -119,11 +118,7 @@ struct ConversationTopBarCircleButton: View {
         Button(action: action) {
             ConversationTopBarCircleLabel(symbol: symbol, tint: tint, size: size, font: font)
         }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .opacity(disabled ? 0.4 : 1)
-        .accessibilityLabel(label)
-        .accessibilityIdentifier(id)
+        .chromeCircleControl(label: label, id: id, disabled: disabled)
     }
 }
 #endif

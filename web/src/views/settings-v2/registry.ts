@@ -203,7 +203,7 @@ export function detectModifiedCategories(
   }
   if (assistant) {
     if (assistant.notes) modified.add("memory");
-    if (assistant.memory_dreaming === true || (typeof assistant.memory_extension_standing_bytes === "number" && assistant.memory_extension_standing_bytes !== 4096)) {
+    if (assistant.memory_dreaming === true || assistant.memory_turn_display === true || (typeof assistant.memory_extension_standing_bytes === "number" && assistant.memory_extension_standing_bytes !== 4096)) {
       modified.add("memory");
     }
     if (assistant.main_tasks_quiet === false || assistant.idle_auto_rotate === true) modified.add("general");
@@ -239,7 +239,15 @@ export function detectModifiedCategories(
       || assistant.meeting_private_ask_enabled === false
       || (typeof assistant.meeting_private_ask_mode === "string" && assistant.meeting_private_ask_mode !== "direct")
     ) modified.add("integrations");
-    if (typeof assistant.main_compact_window === "number" && assistant.main_compact_window !== 400_000) modified.add("models");
+    if (
+      (typeof assistant.main_compact_window === "number" && assistant.main_compact_window !== 400_000)
+      || assistant.idle_auto_compact === false
+      || (typeof assistant.idle_auto_compact_minutes === "number" && assistant.idle_auto_compact_minutes !== 30)
+      || (typeof assistant.idle_auto_compact_tokens === "number" && assistant.idle_auto_compact_tokens !== 300_000)
+      || (typeof assistant.idle_release_minutes === "number" && assistant.idle_release_minutes !== 20)
+    ) {
+      modified.add("automation");
+    }
   }
   const decisions = Array.isArray(assistant?.features)
     ? (assistant.features as FeatureDecision[])

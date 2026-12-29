@@ -727,30 +727,23 @@ public nonisolated struct ExtensionNodeRuntime: Codable, Hashable, Sendable {
     }
 }
 
-/// What the program on computers asks for there: hosts it reaches, files outside its data directory, macOS's privacy
-/// permissions, or to register agents through the computer's runtime socket.
+/// What the program on computers asks for there: hosts it reaches, files outside its data directory, or macOS's
+/// privacy permissions.
 public nonisolated struct ExtensionNodePermissions: Codable, Hashable, Sendable {
     public var network: [String]?
     public var files: Bool?
     public var macosPrivacy: Bool?
-    /// Its program is an agent runtime that connects to this computer's node: the node creates a private 0600 relay
-    /// socket in the program's run directory and points PERSONA_RUNTIME_SOCKET at it, forwarding only to the node's
-    /// runtime.sock. The program must have a legal node.command. Without a signed relay ticket it is confined to an
-    /// extension-namespaced runtime id and cannot claim a built-in family.
-    public var agentRuntimes: Bool?
 
-    public init(network: [String]? = nil, files: Bool? = nil, macosPrivacy: Bool? = nil, agentRuntimes: Bool? = nil) {
+    public init(network: [String]? = nil, files: Bool? = nil, macosPrivacy: Bool? = nil) {
         self.network = network
         self.files = files
         self.macosPrivacy = macosPrivacy
-        self.agentRuntimes = agentRuntimes
     }
 
     enum CodingKeys: String, CodingKey {
         case network
         case files
         case macosPrivacy = "macos_privacy"
-        case agentRuntimes = "agent_runtimes"
     }
 
     public init(from decoder: Decoder) throws {
@@ -758,7 +751,6 @@ public nonisolated struct ExtensionNodePermissions: Codable, Hashable, Sendable 
         self.network = try? c.decodeIfPresent([String].self, forKey: .network)
         self.files = try? c.decodeIfPresent(Bool.self, forKey: .files)
         self.macosPrivacy = try? c.decodeIfPresent(Bool.self, forKey: .macosPrivacy)
-        self.agentRuntimes = try? c.decodeIfPresent(Bool.self, forKey: .agentRuntimes)
     }
 }
 
@@ -3351,6 +3343,10 @@ public nonisolated struct ExtensionConnectorItem: Codable, Hashable, Sendable {
     public var agentTools: [String]?
     public var unlisted: [String]?
     public var confirmAlways: [String]?
+    /// Action argument names holding an absolute path on the hub machine (for example "image" or "file"). When the
+    /// connector runs in the extension sandbox, the hub validates that host file and relays only it into the
+    /// extension data directory, which the sandbox mounts at the same path. At most 4 flat argument names.
+    public var localFileArgs: [String]?
     /// Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
     /// once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
     /// same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
@@ -3381,7 +3377,7 @@ public nonisolated struct ExtensionConnectorItem: Codable, Hashable, Sendable {
     /// install preview says so.
     public var sendsAsUser: Bool?
 
-    public init(id: String = "", name: String = "", capabilities: [String] = [], hosts: [String]? = nil, agentTools: [String]? = nil, unlisted: [String]? = nil, confirmAlways: [String]? = nil, writePolicies: [ExtensionConnectorWritePolicy]? = nil, visibleWrites: [ExtensionConnectorVisibleWrite]? = nil, handlePrefixes: [String]? = nil, autolinks: [String]? = nil, pollSeconds: Int? = nil, kinds: [String]? = nil, kindDescriptions: [String: String]? = nil, historyPageLimit: Int? = nil, archiveSources: [String]? = nil, metaDescription: String? = nil, cli: String? = nil, sendsAsUser: Bool? = nil) {
+    public init(id: String = "", name: String = "", capabilities: [String] = [], hosts: [String]? = nil, agentTools: [String]? = nil, unlisted: [String]? = nil, confirmAlways: [String]? = nil, localFileArgs: [String]? = nil, writePolicies: [ExtensionConnectorWritePolicy]? = nil, visibleWrites: [ExtensionConnectorVisibleWrite]? = nil, handlePrefixes: [String]? = nil, autolinks: [String]? = nil, pollSeconds: Int? = nil, kinds: [String]? = nil, kindDescriptions: [String: String]? = nil, historyPageLimit: Int? = nil, archiveSources: [String]? = nil, metaDescription: String? = nil, cli: String? = nil, sendsAsUser: Bool? = nil) {
         self.id = id
         self.name = name
         self.capabilities = capabilities
@@ -3389,6 +3385,7 @@ public nonisolated struct ExtensionConnectorItem: Codable, Hashable, Sendable {
         self.agentTools = agentTools
         self.unlisted = unlisted
         self.confirmAlways = confirmAlways
+        self.localFileArgs = localFileArgs
         self.writePolicies = writePolicies
         self.visibleWrites = visibleWrites
         self.handlePrefixes = handlePrefixes
@@ -3411,6 +3408,7 @@ public nonisolated struct ExtensionConnectorItem: Codable, Hashable, Sendable {
         case agentTools = "agent_tools"
         case unlisted
         case confirmAlways = "confirm_always"
+        case localFileArgs = "local_file_args"
         case writePolicies = "write_policies"
         case visibleWrites = "visible_writes"
         case handlePrefixes = "handle_prefixes"
@@ -3434,6 +3432,7 @@ public nonisolated struct ExtensionConnectorItem: Codable, Hashable, Sendable {
         self.agentTools = try? c.decodeIfPresent([String].self, forKey: .agentTools)
         self.unlisted = try? c.decodeIfPresent([String].self, forKey: .unlisted)
         self.confirmAlways = try? c.decodeIfPresent([String].self, forKey: .confirmAlways)
+        self.localFileArgs = try? c.decodeIfPresent([String].self, forKey: .localFileArgs)
         self.writePolicies = try? c.decodeIfPresent([ExtensionConnectorWritePolicy].self, forKey: .writePolicies)
         self.visibleWrites = try? c.decodeIfPresent([ExtensionConnectorVisibleWrite].self, forKey: .visibleWrites)
         self.handlePrefixes = try? c.decodeIfPresent([String].self, forKey: .handlePrefixes)

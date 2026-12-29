@@ -27,9 +27,10 @@ type UserUpdate struct {
 	RetireMemory []memoryRetire `json:"retire_memory,omitempty"`
 	// ExpectedPinned guards a recording correction; omission keeps the original unconditional update.
 	ExpectedPinned *string `json:"expected_pinned,omitempty"`
-	// ProjectMode and SourceURLs are the owner's project settings. An empty SourceURLs list clears the pointers.
-	ProjectMode *string  `json:"project_mode,omitempty"`
-	SourceURLs  []string `json:"source_urls,omitempty"`
+	// ProjectMode, SummaryPolicy and SourceURLs are the owner's project settings. An empty SourceURLs list clears the pointers.
+	ProjectMode   *string  `json:"project_mode,omitempty"`
+	SummaryPolicy *string  `json:"summary_policy,omitempty"`
+	SourceURLs    []string `json:"source_urls,omitempty"`
 	// Parent (projects): the project to sit under, by slug or name; "" moves it to the top level. Milestones replaces
 	// its milestone flags; Milestone adds, changes or removes one (project_tree.go). Each locks what it sets.
 	Parent     *string        `json:"parent,omitempty"`
@@ -40,11 +41,15 @@ type UserUpdate struct {
 	// Refresh (projects): rewrite the summary at the next round, ahead of the rewrite cooldown (pacing.go). Only the
 	// user's own paths send it; the background writers' news waits for the cooldown.
 	Refresh bool `json:"refresh,omitempty"`
+	// RepublishSummary (projects): publish a receipt for the current summary bytes without rewriting them. Owner
+	// only; the normal retain lane still applies classification, privacy and worker grants.
+	RepublishSummary bool `json:"republish_summary,omitempty"`
 	// NotOwner: the update comes through a path the owner lets others use (an extension's token on the HTTP API, a
 	// conversation that writes to other people) rather than from the owner or the assistant. It may not ask for a
 	// rewrite now (ErrNotOwner), and a merge or unmerge it makes only marks the projects: their rewrite waits for the
 	// cooldown, as an automatic change's does. Not in the JSON: the caller sets it.
-	NotOwner bool `json:"-"`
+	NotOwner  bool `json:"-"`
+	LocalOnly bool `json:"-"`
 	// SensitiveCategories carries sensitive information categories detected by the caller's policy check (not on the
 	// wire). ApplyUser merges them into the add-only Tagging.SensitiveCategories field (separate from user-editable
 	// Tags), and for items (docs, meetings, events) maintains Sensitive=true and monotonic fail-closed Category.
@@ -60,6 +65,7 @@ type UserUpdate struct {
 	Create               *bool    `json:"create,omitempty"`
 	StableIdentity       []Handle `json:"stable_identity,omitempty"`
 	OpID                 string   `json:"op_id,omitempty"`
+	retainSummary        bool
 	projectTarget        *replayProjectTarget
 	replayReceipt        *opReplayEntry
 	replayTree           treeEdit
@@ -68,6 +74,16 @@ type UserUpdate struct {
 
 // ApplyUser is Apply, or Unmerge when u asks for it.
 func (e *Engine) ApplyUser(kind, id string, u UserUpdate) (string, error) {
+	return e.applyUser(kind, id, u, false)
+}
+
+// ApplyUserWithRetain also publishes a receipt for a directly edited archive summary. Only the owner's main-space
+// tool may call it, since the archive writer's grant is for that space.
+func (e *Engine) ApplyUserWithRetain(kind, id string, u UserUpdate) (string, error) {
+	return e.applyUser(kind, id, u, !u.NotOwner)
+}
+
+func (e *Engine) applyUser(kind, id string, u UserUpdate, ownerRetain bool) (string, error) {
 	if len(u.RetireMemory) > 0 {
 		// RetireMemory is a memory.jsonl tombstone operation handled by the kb_update tool before ApplyUser. The HTTP
 		// entity update must not silently drop it; the owner DELETE route follows in a later PR (#33599).
@@ -76,21 +92,70 @@ func (e *Engine) ApplyUser(kind, id string, u UserUpdate) (string, error) {
 	if e.Store.ReadOnly() {
 		return "", ErrReadOnly
 	}
+	if u.SummaryPolicy != nil {
+		if u.NotOwner {
+			return "", fmt.Errorf("%w: only the owner can set summary_policy", ErrInvalidProjectSource)
+		}
+		if err := validateSummaryPolicy(*u.SummaryPolicy); err != nil {
+			return "", err
+		}
+	}
 	if u.Refresh && u.NotOwner {
 		return "", ErrNotOwner
+	}
+	if u.RepublishSummary && (u.NotOwner || kind != KindProject) {
+		if u.NotOwner {
+			return "", ErrNotOwner
+		}
+		return "", errors.New("republish_summary applies to projects")
 	}
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	if u.AckTimelineThrough != nil || u.AckTimelineHash != "" {
 		return e.ackStandaloneLocked(kind, id, u)
 	}
+	// A local-only owner edit may retire a prior private revision, but must never publish its text.
+	retain := ownerRetain && !u.LocalOnly
+	u.retainSummary = retain
+	if u.RepublishSummary {
+		if !ownerRetain {
+			return "", ErrNotOwner
+		}
+		slug, status, err := e.RepublishProjectSummary(id)
+		if err != nil {
+			return slug, err
+		}
+		return slug + ":" + status, nil
+	}
+	var saved string
+	var err error
 	if u.OpID != "" {
-		return e.replayUserUpdate(kind, id, u)
+		saved, err = e.replayUserUpdate(kind, id, u)
+	} else {
+		if err := e.pinExistingProject(kind, id, &u); err != nil {
+			return "", err
+		}
+		saved, err = e.applyUserLocked(kind, id, u)
 	}
-	if err := e.pinExistingProject(kind, id, &u); err != nil {
-		return "", err
+	if err == nil && retain && (kind == KindChat || kind == KindProject) && u.Summary != "" && !u.Unmerge && u.MergeInto == "" {
+		if err := e.Store.publishSummary(kind, saved, u.Summary); err != nil {
+			return saved, fmt.Errorf("saved %s/%s but its durable memory event failed: %w", kind, saved, err)
+		}
 	}
-	return e.applyUserLocked(kind, id, u)
+	if err == nil && retain && kind == KindProject && u.Log != "" && !u.Unmerge && u.MergeInto == "" {
+		if err := e.Store.publishProjectLog(saved, u); err != nil {
+			return saved, fmt.Errorf("saved project log but its durable memory event failed: %w", err)
+		}
+	}
+	if err == nil && ownerRetain && (u.Note != "" || (kind == KindTopic && u.Name != "")) {
+		switch kind {
+		case KindTopic, KindDoc, KindMeeting, KindEvent:
+			if err := e.Store.publishPrivateEdit(kind, saved, u); err != nil {
+				return saved, err
+			}
+		}
+	}
+	return saved, err
 }
 
 // Check a new update under applyMu. A replay already has a durable target
@@ -129,8 +194,8 @@ func (e *Engine) applyUserLocked(kind, id string, u UserUpdate) (string, error) 
 	if kind != KindProject {
 		return "", errors.New("unmerge applies to projects")
 	}
-	if u.ProjectMode != nil || u.SourceURLs != nil {
-		return "", fmt.Errorf("%w: set project_mode or source_urls separately from unmerge", ErrInvalidProjectSource)
+	if u.ProjectMode != nil || u.SummaryPolicy != nil || u.SourceURLs != nil {
+		return "", fmt.Errorf("%w: set project_mode, summary_policy or source_urls separately from unmerge", ErrInvalidProjectSource)
 	}
 	if u.hasTreeEdit() {
 		return "", &TreeError{Code: CodeParentWithMerge}

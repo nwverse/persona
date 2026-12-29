@@ -39,6 +39,9 @@ func Bound(it proto.Item) (logwire.Item, error) {
 		IsError: it.IsError, Queued: it.Queued, Wake: it.Wake,
 		FullSize: max(it.FullSize, len(it.Text))}
 	row.Item.SourceFingerprint = boundedSourceFingerprint(it.ID, it.SourceFingerprint)
+	if it.InputGeneration.Valid() {
+		row.Item.InputGeneration = it.InputGeneration
+	}
 	row.Item.From = prefix(it.From, 512)
 	if it.Source != nil {
 		row.Item.Source = &proto.MessageSource{
@@ -58,7 +61,7 @@ func Bound(it proto.Item) (logwire.Item, error) {
 			Machine: prefix(it.Injected.Machine, 512), TodoID: prefix(it.Injected.TodoID, 512), Line: prefix(it.Injected.Line, logwire.PreviewBytes)}
 	}
 	if it.Image != nil {
-		row.Item.Image = &proto.Image{Mime: prefix(it.Image.Mime, 128), Lazy: true,
+		row.Item.Image = &proto.Image{Mime: prefix(it.Image.Mime, 128), OriginalPath: prefix(it.Image.OriginalPath, 1024), Lazy: true,
 			Width: it.Image.Width, Height: it.Image.Height}
 	}
 	row.Complete = false
