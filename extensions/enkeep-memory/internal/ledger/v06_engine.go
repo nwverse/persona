@@ -3357,7 +3357,7 @@ func (s *State) ResolveConflicts(st *store.State, asOfDay string) []RuleProposal
 				}
 				// Protect confirmed-hard rules and restrictive rules unless winner carries BOTH
 				// explicit user confirmation AND verifiable direct correction wording.
-				if IsConfirmedHardRule(nb) && !(winMeta.userExplicit && winMeta.hasExplicitCue) {
+				if (isSupervisorOwned(nb) || IsConfirmedHardRule(nb)) && !(winMeta.userExplicit && winMeta.hasExplicitCue) {
 					deferredNeighbors = append(deferredNeighbors, nb)
 					continue
 				}

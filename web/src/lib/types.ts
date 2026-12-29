@@ -961,6 +961,10 @@ export interface Botmux {
 export interface Item {
   stored?: { machine_id?: string; session_id?: string; history?: string; item_id?: string; complete?: boolean };
   id: string;
+  /** Former address at this position. Saved user inputs must also match the original time. */
+  previous_item_id?: string;
+  /** Opaque source generation for an exact numeric user block. */
+  input_generation?: string;
   seq: number;
   ts?: string;
   role: "user" | "assistant" | "system";
@@ -1496,6 +1500,8 @@ export interface Interaction {
   /** Session.folded_as of the card's session (#5180): `"worker"` when a lead's worker asks, `"side"` when a side
    *  session does (#7944). */
   folded_as?: "worker" | "side";
+  /** Set by this page, never by the hub: Main chat's copy of a card another Persona conversation asked (lib/main-chat-cards.ts). */
+  from_conversation?: true;
   /** Session.folded_side of the card's session (#7944): the side session whose chat the card is answered in. */
   folded_side?: string;
   elicitation?: Elicitation;
@@ -1861,6 +1867,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   selection_menu?: UILabChoice;
   /** Hide the pinned Focused/Full log switch bar in direction conversations (#33228); null until a choice is saved. */
   hide_leader_view_bar?: UILabChoice;
+  /** Hide tasks owned by resident directions from the main conversation's non-Needs-you task trays; null until chosen. */
+  main_tray_exclude_directions?: UILabChoice;
   /** Derived-sidebar chat rows open the derived work popover on plain click; null means the historical default (on). */
   sidebar_derived_click_popover?: UILabChoice;
   /** The feature channel and what it decides; omitted by managers without `feature_channels`. */

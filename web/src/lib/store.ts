@@ -29,7 +29,8 @@ import { isCompleteSessionRow, markCompleteSessionRow } from "./complete-session
 import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
 import { clearEdgeAuthReloadLock, probeEdge } from "./edge-auth";
-import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
+import { RestartReadRetry } from "./restart-read-retry";
+import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, errorText, getToken, isCompatCode, isManagerOfflineError, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
 import { ListBackoff } from "./read-backoff";
 import { takeEarlyAssistant } from "./early-reads";
 import { clientInstance, helloDeviceId } from "./device-id";
@@ -39,7 +40,7 @@ import { justFinished } from "./agent-groups";
 import { activityOf, sessionCan, sessionMenuActions } from "./format";
 import { timeMs, timeNs } from "./times";
 import { agentKey, NO_PINS, pinsOf, type AgentPins } from "./pins";
-import { holdNotedSeen, recordMarkedSeen, releaseOpenSeen, releaseSeen, resetSeenVisit } from "./seen-rows";
+import { holdNotedSeen, onSeenVisitAccess, recordMarkedSeen, releaseOpenSeen, releaseSeen, resetSeenVisit } from "./seen-rows";
 import type { TodoBoardProjection, TodoBoardRead, TodoClosedCursor, TodoReadMetadata, TodoWriteDelta } from "./todo-board-wire";
 import { isBlockingBackground, type AssistantInfo, type ConversationPin, type Interaction, type Item, type Machine, type MeshHub, type Session } from "./types";
 import type { Resolution } from "./answered";
@@ -190,6 +191,7 @@ export interface State {
   todoRead?: TodoReadMetadata & Pick<TodoBoardRead, "settings_revisions_by_manager" | "count_revision" | "count_revisions_by_manager">;
   todosSupported: boolean;
   todosLoaded: boolean;
+  todosRecovering?: boolean;
   /** Highest to-do write sequence of the list held; 0 from an older hub. */
   todoWriteSeq: number;
   /** A complete list read is under way, so a missing row is not proof of deletion yet. */
@@ -240,7 +242,7 @@ function emptyTodoRead(supported = true, loaded = false) {
     todoFirstSeen: {},
     todoRefetchDone: {},
     todoGone: {},
-    todosError: null,
+    todosError: null, todosRecovering: false,
     spacesSupported: supported,
   cardRowVersion: 0,
   };
@@ -297,7 +299,73 @@ let notifyTimer: ReturnType<typeof setTimeout> | undefined;
 // a hidden tab runs no animation frames: the timer tells the views in the end anyway
 const NOTIFY_FALLBACK_MS = 100;
 
+// Derived passes deferred during WebSocket bursts (`pushing === true`) and drained once per frame
+// right before `notify()`, or immediately on any state/seen-visit read, non-pushing `set()`, `hello`, or `error`.
+let pendingLink = false;
+let pendingSeeViewed = false;
+const pendingNotedMachines = new Set<string>();
+let pendingNotedSummaries = false;
+let flushingDerived = false;
+let inSeeViewed = false;
+
+let linkRuns = 0;
+let linkSliceScans = 0;
+let notedRuns = 0;
+let seeViewedRuns = 0;
+
+/** Tests only: counters for incremental linkTaskAgents passes, slice re-indexes, and coalesced derived flushes. */
+export function storePerfStatsForTests() {
+  return { linkRuns, linkSliceScans, notedRuns, seeViewedRuns };
+}
+
+function* notedSessionRows(next: State, machines: readonly string[], summaries: boolean) {
+  for (const mid of machines) {
+    const rows = next.sessions[mid];
+    if (rows) yield* rows;
+  }
+  if (summaries) yield* next.sessionSummaries;
+}
+
+function flushDerived() {
+  if (flushingDerived || (!pendingLink && !pendingSeeViewed && !pendingNotedMachines.size && !pendingNotedSummaries)) return;
+  flushingDerived = true;
+  try {
+    while (pendingLink || pendingSeeViewed || pendingNotedMachines.size || pendingNotedSummaries) {
+      if (pendingLink) {
+        pendingLink = false;
+        state = linkTaskAgents(state);
+      }
+      if (pendingSeeViewed) {
+        pendingSeeViewed = false;
+        seeViewedRuns++;
+        const wasPushing = pushing;
+        pushing = true;
+        inSeeViewed = true;
+        try {
+          seeViewed(false);
+        } finally {
+          inSeeViewed = false;
+          pushing = wasPushing;
+        }
+      }
+      if (pendingNotedMachines.size || pendingNotedSummaries) {
+        const machines = [...pendingNotedMachines];
+        const summaries = pendingNotedSummaries;
+        pendingNotedMachines.clear();
+        pendingNotedSummaries = false;
+        notedRuns++;
+        holdNotedSeen(notedSessionRows(state, machines, summaries));
+      }
+    }
+  } finally {
+    flushingDerived = false;
+  }
+}
+
+onSeenVisitAccess(flushDerived);
+
 function notify() {
+  flushDerived();
   if (notifyFrame !== undefined) cancelAnimationFrame(notifyFrame);
   clearTimeout(notifyTimer);
   notifyFrame = notifyTimer = undefined;
@@ -310,12 +378,8 @@ function notifySoon() {
   if (typeof requestAnimationFrame === "function") notifyFrame = requestAnimationFrame(notify);
 }
 
-function* changedSessionRows(next: State, patch: Partial<State>) {
-  if ("sessions" in patch) for (const rows of Object.values(next.sessions)) yield* rows;
-  if ("sessionSummaries" in patch) yield* next.sessionSummaries;
-}
-
 function set(patch: Partial<State>) {
+  const prev = state;
   const next = { ...state, ...patch };
   // Most sessions never encounter a deletion: only filter affected collections once one is known.
   if (hasDeletedConversations()) {
@@ -328,26 +392,144 @@ function set(patch: Partial<State>) {
   }
   state = holdSeen(next, patch);
   state = settleLaunchState(state, patch);
-  if ("todos" in patch || "sessions" in patch || "sessionSummaries" in patch || "agentSummaries" in patch || "taskRows" in patch) state = linkTaskAgents(state);
-  if (viewed.size && ("sessions" in patch || "sessionSummaries" in patch || "assistant" in patch)) seeViewed(false);
-  if ("sessions" in patch || "sessionSummaries" in patch) {
-    holdNotedSeen(changedSessionRows(state, patch));
+  if ("todos" in patch || "sessions" in patch || "sessionSummaries" in patch || "agentSummaries" in patch || "taskRows" in patch) pendingLink = true;
+  if (!inSeeViewed && viewed.size && ("sessions" in patch || "sessionSummaries" in patch || "assistant" in patch)) pendingSeeViewed = true;
+  if ("sessions" in patch) {
+    for (const [mid, rows] of Object.entries(state.sessions)) {
+      if (rows !== prev.sessions[mid]) pendingNotedMachines.add(mid);
+    }
   }
-  if (pushing) notifySoon();
-  else notify();
+  if ("sessionSummaries" in patch && state.sessionSummaries !== prev.sessionSummaries) pendingNotedSummaries = true;
+  if (pushing) {
+    notifySoon();
+  } else {
+    flushDerived();
+    notify();
+  }
 }
 
-function* linkSessions(next: State) {
-  for (const rows of Object.values(next.sessions)) yield* rows;
-  yield* next.sessionSummaries;
-  yield* next.agentSummaries;
-  yield* Object.values(next.taskRows);
+interface LinkSliceCache {
+  rows: readonly Session[];
+  linked: Session[];
+}
+const machineLinkCache = new Map<string, LinkSliceCache>();
+let summaryLinkCache: LinkSliceCache | null = null;
+let agentSummaryLinkCache: LinkSliceCache | null = null;
+let taskRowLinkCache: { rows: Record<string, Session>; linked: Session[] } | null = null;
+let lastSessionsRef: Record<string, Session[]> | null = null;
+let lastLinkedMachineOrder: string[] = [];
+let lastLinkedTodos: readonly Todo[] | null = null;
+let lastLinkedManager = "";
+
+function isLinkedSession(s: Session): boolean {
+  return !s.deleted && Boolean(s.todo?.id || s.completed_todo?.id);
+}
+
+function extractLinked(rows: readonly Session[]): Session[] {
+  linkSliceScans++;
+  return rows.filter(isLinkedSession);
+}
+
+function sameLinkSession(a: Session, b: Session): boolean {
+  return a === b || (
+    a.machine_id === b.machine_id
+    && a.session_id === b.session_id
+    && a.manager === b.manager
+    && (a.todo?.id || "") === (b.todo?.id || "")
+    && (a.completed_todo?.id || "") === (b.completed_todo?.id || "")
+    && (a.started_at ?? "") === (b.started_at ?? "")
+    && (a.title || "") === (b.title || "")
+    && (a.cwd || "") === (b.cwd || "")
+    && (a.agent || "") === (b.agent || "")
+  );
+}
+
+function sameLinkedList(a: readonly Session[], b: readonly Session[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (!sameLinkSession(a[i], b[i])) return false;
+  return true;
+}
+
+function resetLinkIndex() {
+  machineLinkCache.clear();
+  summaryLinkCache = agentSummaryLinkCache = taskRowLinkCache = null;
+  lastSessionsRef = null;
+  lastLinkedMachineOrder = [];
+  lastLinkedTodos = null;
+  lastLinkedManager = "";
+}
+
+function* cachedLinkedSessions() {
+  for (const mid of lastLinkedMachineOrder) {
+    const entry = machineLinkCache.get(mid);
+    if (entry?.linked.length) yield* entry.linked;
+  }
+  if (summaryLinkCache?.linked.length) yield* summaryLinkCache.linked;
+  if (agentSummaryLinkCache?.linked.length) yield* agentSummaryLinkCache.linked;
+  if (taskRowLinkCache?.linked.length) yield* taskRowLinkCache.linked;
 }
 
 /** Core summary rows get their Agents from the sessions' own task links (withLinkedAgents): the same rows while the
- *  links stay the same. */
+ *  links stay the same. Per-source linked slices are cached so only changed collections are re-indexed. */
 function linkTaskAgents(next: State): State {
-  const todos = withLinkedAgents(next.todos, linkSessions(next));
+  linkRuns++;
+  if (!next.todos.length) {
+    lastLinkedTodos = next.todos;
+    return next;
+  }
+  let slicesChanged = false;
+  if (next.sessions !== lastSessionsRef) {
+    const mids = Object.keys(next.sessions);
+    const linkedOrder: string[] = [];
+    for (const mid of mids) {
+      const rows = next.sessions[mid];
+      const prev = machineLinkCache.get(mid);
+      let linked: Session[];
+      if (prev && prev.rows === rows) {
+        linked = prev.linked;
+      } else {
+        linked = extractLinked(rows);
+        if (prev ? !sameLinkedList(prev.linked, linked) : linked.length > 0) slicesChanged = true;
+        machineLinkCache.set(mid, { rows, linked });
+      }
+      if (linked.length) linkedOrder.push(mid);
+    }
+    if (machineLinkCache.size !== mids.length) {
+      for (const mid of machineLinkCache.keys()) {
+        if (!Object.hasOwn(next.sessions, mid)) {
+          if (machineLinkCache.get(mid)!.linked.length) slicesChanged = true;
+          machineLinkCache.delete(mid);
+        }
+      }
+    }
+    if (
+      linkedOrder.length !== lastLinkedMachineOrder.length
+      || linkedOrder.some((mid, i) => mid !== lastLinkedMachineOrder[i])
+    ) slicesChanged = true;
+    lastLinkedMachineOrder = linkedOrder;
+    lastSessionsRef = next.sessions;
+  }
+  if (!summaryLinkCache || summaryLinkCache.rows !== next.sessionSummaries) {
+    const linked = extractLinked(next.sessionSummaries);
+    if (summaryLinkCache ? !sameLinkedList(summaryLinkCache.linked, linked) : linked.length > 0) slicesChanged = true;
+    summaryLinkCache = { rows: next.sessionSummaries, linked };
+  }
+  if (!agentSummaryLinkCache || agentSummaryLinkCache.rows !== next.agentSummaries) {
+    const linked = extractLinked(next.agentSummaries);
+    if (agentSummaryLinkCache ? !sameLinkedList(agentSummaryLinkCache.linked, linked) : linked.length > 0) slicesChanged = true;
+    agentSummaryLinkCache = { rows: next.agentSummaries, linked };
+  }
+  if (!taskRowLinkCache || taskRowLinkCache.rows !== next.taskRows) {
+    const linked = extractLinked(Object.values(next.taskRows));
+    if (taskRowLinkCache ? !sameLinkedList(taskRowLinkCache.linked, linked) : linked.length > 0) slicesChanged = true;
+    taskRowLinkCache = { rows: next.taskRows, linked };
+  }
+  const mgr = defaultManager();
+  if (!slicesChanged && next.todos === lastLinkedTodos && mgr === lastLinkedManager) return next;
+  const todos = withLinkedAgents(next.todos, cachedLinkedSessions());
+  lastLinkedTodos = todos;
+  lastLinkedManager = mgr;
   return todos === next.todos ? next : { ...next, todos };
 }
 
@@ -425,7 +607,9 @@ runtimeSessions.subscribe(() => {
     listedFull = next;
   }
   const sessions = rowsChanged ? evictUnlistedSessions(rows) : undefined;
-  if (rowsChanged || counts !== state.sessionCounts || sessions) set({ sessionSummaries: rows, sessionCounts: counts, ...(sessions && { sessions }) });
+  if (rowsChanged || counts !== state.sessionCounts || sessions) {
+    set({ sessionSummaries: rows, sessionCounts: counts, ...(sessions && { sessions }) });
+  }
 });
 function evictUnlistedSessions(rows: Session[]): Record<string, Session[]> | undefined {
   if (!runtimeSessions.isSummary() || !rows.length) return undefined;
@@ -570,6 +754,7 @@ function followConversations(upsert: Session[]) {
 
 /** The runtime identities of the open tasks' active agents, mapped to their latest `linked_at`. */
 function openTaskAgents(): Map<string, string> {
+  flushDerived();
   const out = new Map<string, string>();
   for (const todo of state.todos) {
     if (todo.done_at) continue;
@@ -615,6 +800,28 @@ function newerListRow(a: Session | undefined, b: Session | undefined): Session |
   const aAt = timeNs(a.updated_at) ?? 0n, bAt = timeNs(b.updated_at) ?? 0n;
   if (bAt !== aAt) return bAt > aAt ? b : a;
   return a;
+}
+
+/** Live session rows for Assistant trays and waiting counts: in list mode, the deduplicated union of
+ *  `sessionSummaries`, `agentSummaries` and `taskRows` (newest list row per session) so manual Agents in the Agents
+ *  window and task Agents outside the 50-row unfiltered page stay visible and fold their child sessions. */
+export function assistantSessionRows(
+  s: Pick<State, "features" | "sessions" | "sessionSummaries"> & { agentSummaries?: Session[]; taskRows?: Record<string, Session> },
+): Session[] {
+  if (!s.features.includes(SESSIONS_LIST_FEATURE)) return Object.values(s.sessions).flat();
+  const agents = s.agentSummaries ?? [];
+  const tasks = Object.values(s.taskRows ?? {});
+  if (!agents.length && !tasks.length) return s.sessionSummaries;
+  const byId = new Map<string, Session>();
+  const add = (row: Session) => {
+    if (row.deleted) return;
+    const id = runtimeIdentity(row);
+    byId.set(id, newerListRow(byId.get(id), row)!);
+  };
+  for (const row of s.sessionSummaries) add(row);
+  for (const row of agents) add(row);
+  for (const row of tasks) add(row);
+  return [...byId.values()];
 }
 
 /** How a task's agents are now, for its status, card and pill (#3274): the newest of the list's row (the unfiltered
@@ -921,13 +1128,16 @@ export function rememberSessionRow(row: Session) {
  *  the page draws that same session with it rather than an older one for a frame. */
 export function flushPushes() {
   if (notifyTimer !== undefined) notify();
+  else flushDerived();
 }
 
 export function getState() {
+  flushDerived();
   return state;
 }
 
 export function getSession(mid: string, sid: string): Session | undefined {
+  flushDerived();
   return deletedConversation(mid, sid) ?? (state.sessions[mid] ?? []).find((s) => s.session_id === sid)
     ?? state.assistant?.conversations.find((s) => s.machine_id === mid && s.session_id === sid)
     ?? state.sessionSummaries.find((s) => s.machine_id === mid && s.session_id === sid)
@@ -1038,6 +1248,7 @@ subscribe(() => lookUpCardSessions());
 export function useStore<T>(select: (s: State) => T): T {
   const last = useRef<{ v: T } | null>(null);
   const get = () => {
+    flushDerived();
     const v = select(state);
     if (last.current && shallowEqual(last.current.v, v)) return last.current.v;
     last.current = { v };
@@ -1372,11 +1583,14 @@ export function connect() {
       return;
     }
     if (msg.type === "error" && isCompatCode(msg.code)) {
+      flushDerived();
       noteClientCompatRefusal(msg.code, typeof msg.error === "string" ? msg.error : "");
       return;
     }
     const refreshAfterHello = refreshOnHello;
     let effectiveMsg = msg;
+    const immediateFrame = msg.type === "hello" || msg.type === "error";
+    if (immediateFrame) flushDerived();
     if (msg.type === "hello") {
       const compat = evaluateHubCompat(msg);
       const diagnostic = !("hub_id" in msg) && !("features" in msg) && "server_version" in msg && "build" in msg
@@ -1408,11 +1622,13 @@ export function connect() {
       }
     } finally {
       pushing = false;
+      if (immediateFrame) flushDerived();
     }
     // "*" reaches observers that must see each committed message before view notifications coalesce per frame.
     hubListeners.get("*")?.forEach((listener) => listener(effectiveMsg));
   };
   sock.onclose = (ev) => {
+    flushDerived();
     if (ws === sock) directionTreeAwaitsHello(false); // no hello: whoever waited for the tree reads it now
     if (ws !== sock) return;
     const wasLive = authenticatedSocket === sock;
@@ -1563,6 +1779,7 @@ function networkUp(): boolean {
 setOfflineProbe(() => (!networkUp() ? "network" : state.conn !== "online" || drop ? "hub" : null));
 
 export function disconnect() {
+  flushDerived();
   finishTaskDiscovery?.(false);
   setCompatibilityFeatures([]);
   stopped = true;
@@ -1811,7 +2028,17 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
     }
     case FEATURES_CHANGED:
       // a manager connected, left or changed what it offers since this connection's hello
-      if (appSocketReady()) set({ features: readFeatures(msg) });
+      if (appSocketReady()) {
+        // readFeatures resolves a pending discovery, whose queued read already re-dispatches through the new backbone.
+        // Only a change arriving after the window settled (e.g. a late manager relay) needs an explicit invalidating read.
+        const discoveryWasPending = Boolean(taskDiscovery);
+        const hadContracts = state.features.includes(TASK_CONTRACTS_FEATURE);
+        const features = readFeatures(msg);
+        set({ features });
+        if (!discoveryWasPending && !hadContracts && features.includes(TASK_CONTRACTS_FEATURE)) {
+          void refreshTodos({ invalidate: true });
+        }
+      }
       break;
     case "directions":
       // the direction tree changed (#4352): a leader made or ended anywhere, a name, a task's state. The sidebar's 常驻
@@ -2951,6 +3178,12 @@ function beginTaskDiscovery() {
   });
 }
 
+/** Resolve once the startup capability window has settled (hello/roster advertisement or its bound). Writes that must
+ *  not guess the transport await this instead of creating through the legacy route while capabilities are unknown. */
+export function waitForTaskDiscovery(): Promise<void> {
+  return taskDiscovery ? taskDiscovery.then(() => undefined) : Promise.resolve();
+}
+
 async function readTodos(dedupe = false) {
   const owner = credentialOwner();
   const kept = keptTodos?.owner === owner ? keptTodos : null;
@@ -2971,7 +3204,7 @@ const todosAsked = numbered("/todos");
 const assistantAsked = numbered("/assistant");
 export const assistantReadRevision = () => assistantAsked.revision;
 const readBackoff = new ListBackoff();
-
+const todosRecovery = new RestartReadRetry();
 // The unmodified 200 body and its validator, partitioned by credential and route ("" for the default).
 type KeptAssistant = { owner: string; manager: string; etag: string; body: AssistantInfo; view?: AssistantInfo };
 const keptAssistants = new Map<string, KeptAssistant>();
@@ -3143,7 +3376,8 @@ function applyTodos(read: TodosRead) {
   const { answer, owner, etag, revision, writeSeq, notModified, boardReady, completeConversationFields } = read;
   if (notModified) {
     if (revision && keptTodos && keptTodos.etag === etag) keptTodos.revision = revision;
-    set({ todosLoaded: true, todosSupported: true, todosError: null, ...(writeSeq ? { todoWriteSeq: writeSeq } : {}) });
+    todosRecovery.reset();
+    set({ todosLoaded: true, todosSupported: true, todosError: null, todosRecovering: false, ...(writeSeq ? { todoWriteSeq: writeSeq } : {}) });
     return;
   }
   // Only the answer that may update the rows can replace their validators.
@@ -3155,6 +3389,7 @@ function applyTodos(read: TodosRead) {
   const { olderClosedTodos, scopedTodoBoard } = state;
   const { settings_revision, settings_revisions_by_manager, todo_contract, count_revision, count_revisions_by_manager } = answer;
   const listed = new Set<string>();
+  flushDerived();
   const previousById = new Map(state.todos.map((todo) => [todo.id, todo]));
   for (const t of list) {
     listed.add(t.id);
@@ -3172,6 +3407,7 @@ function applyTodos(read: TodosRead) {
   }
   // A fresh row replaces its history copy. Rows outside the bounded window stay until an explicit write.
   const older = olderClosedTodos.filter(({ id }) => !listed.has(id));
+  todosRecovery.reset();
   const rows = list.map((t) => keepDecisionClears(previousById.get(t.id), t));
   publishTodoCache({
     todos: [...rows, ...older],
@@ -3189,7 +3425,7 @@ function applyTodos(read: TodosRead) {
     todoWriteSeq: writeSeq || answer.todo_write_seq || 0,
     todoFirstSeen: firstSeen,
     todoRefetchDone: refetchDone,
-    todosError: null,
+    todosError: null, todosRecovering: false,
     spacesSupported: !list.length || isSpacesSupported(list),
   });
   keepTaskRows([]);
@@ -3206,6 +3442,7 @@ const pendingTodoSeen = new Map<string, { owner: string; at: string | null }>();
 let beforeTodoSeen: Todo[] | undefined;
 
 function confirmedTodoCache(): TodoCache {
+  flushDerived();
   return { todos: beforeTodoSeen ?? state.todos, olderClosedTodos: state.olderClosedTodos };
 }
 
@@ -3261,6 +3498,7 @@ export function previewTodoSeen(todo: Todo, at: string | null) {
   const key = JSON.stringify([manager || defaultManager(), id]);
   if (pendingTodoSeen.has(key)) return;
   const mark = { owner: credentialOwner(), at };
+  flushDerived();
   beforeTodoSeen ??= state.todos;
   pendingTodoSeen.set(key, mark);
   publishTodoCache({});
@@ -3398,6 +3636,7 @@ async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boo
     readBackoff.reset("/todos");
     todosAsked.forget();
     keptTodos = null;
+    todosRecovery.reset();
     clearKeptDomainReads();
     resetTaskLookupState();
   }
@@ -3420,11 +3659,17 @@ async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boo
     readBackoff.recordFailure("/todos", reason);
     if (!asked.fresh()) return false;
     if (reason instanceof ApiError && reason.status === 404) {
+      todosRecovery.reset();
       keptTodos = null;
       clearKeptDomainReads();
       publishTodoCache(emptyTodoRead(false, true));
+    } else if (todosRecovery.failed(reason, () => void refreshTodos({ coalesce: true }))) {
+      set(isManagerOfflineError(reason)
+        ? { todosLoaded: true, todosError: errorText(reason), todosRecovering: true }
+        : { todosError: null, todosRecovering: true });
     } else {
-      set({ todosLoaded: true, todosError: errorText(reason) });
+      todosRecovery.reset();
+      set({ todosLoaded: true, todosRecovering: false, todosError: errorText(reason) });
     }
     todoReadsChanged();
   } finally {
@@ -3893,6 +4138,7 @@ onQuietSettingsSaved(() => { void refresh(); if (supportsPagedAgents(state.featu
 // The switch turned on: what this page marked by looking, and the hub may not have recorded yet, no longer holds its
 // rows seen (the hub ignores such a mark now). Turned off: the chats on screen are seen, as opening them would.
 onManualReadChange((on) => {
+  flushDerived();
   if (!on) {
     seeViewed(true);
     return;
@@ -3952,6 +4198,7 @@ export function viewSession(mid: string, sid: string): () => void {
   viewed.set(id, (viewed.get(id) ?? 0) + 1);
   if (pageInFront()) markSeenLocally(mid, sid);
   return () => {
+    flushDerived();
     const n = (viewed.get(id) ?? 1) - 1;
     if (n > 0) viewed.set(id, n);
     else {
@@ -4027,8 +4274,13 @@ function resendSeen() {
 }
 
 export function reset() {
+  pendingLink = pendingSeeViewed = pendingNotedSummaries = false;
+  pendingNotedMachines.clear();
+  resetLinkIndex();
+  linkRuns = linkSliceScans = notedRuns = seeViewedRuns = 0;
   invalidateInFlightGets();
   clearMissingReadTimer();
+  todosRecovery.reset();
   readBackoff.reset();
   resetAgentsDisplay();
   resetClientCompatRefusal();

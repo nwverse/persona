@@ -194,7 +194,7 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 			android: "filters=pinned search=pinned source-scopes=pinned selection-actions=pinned collaboration-groups=hidden",
 			harmony: `
 				filters=pinned search=pinned folders=pinned source-scopes=pinned history=pinned
-				history-refresh=pinned selection-actions=pinned`,
+				history-refresh=pinned selection-actions=pinned sources=hidden compose=hidden`,
 			ios: `
 				filters=pinned search=pinned folders=pinned source-scopes=pinned history=pinned
 				selection-actions=pinned`,
@@ -210,13 +210,19 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 			region:  "core/tasks.board-toolbar",
 			android: "board-find=pinned open-detail=pinned open-workspace=hidden",
 			harmony: "board-find=pinned open-detail=pinned create=hidden board-refresh=hidden",
-			ios:     "board-find=pinned open-detail=pinned",
+			ios:     "board-find=pinned open-detail=pinned create=hidden",
+		},
+		{
+			region: "core/tasks.list-toolbar",
+			ios:    "list-complete=hidden list-delete=hidden list-open=hidden",
 		},
 		{
 			region:  "core/tasks.detail-toolbar",
 			android: "done-check=pinned quiet=more delete=more",
 			harmony: "add-gate=hidden external-run=hidden done-check=pinned quiet=pinned delete=pinned open-deliverables=pinned handoff=pinned mark-seen=hidden",
-			ios:     "quiet=more delete=more handoff=pinned",
+			ios: `
+				add-gate=hidden quiet=more delete=more handoff=pinned edit=hidden rename=hidden
+				link-agent=hidden mark-seen=hidden`,
 		},
 		{
 			region: "core/agents.directory-actions",
@@ -321,7 +327,21 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 
 		{region: "core/overview.header"},
 		{region: "core/schedules.automation-toolbar"},
-		{region: "core/devices.actions"},
+		{region: "core/devices.actions", harmony: "remove-machine=hidden"},
+		{
+			region: "core/navigation.drawer-actions",
+			harmony: "drawer-spaces=hidden drawer-directions=hidden drawer-full-search=hidden " +
+				"drawer-standing-auth=hidden drawer-published-pages=hidden drawer-starred=hidden",
+		},
+		{
+			region:  "core/shell.peer-menu",
+			harmony: "peer-notifications=hidden new-chat-machine=hidden search-sessions=hidden",
+		},
+		{
+			region:  "core/spaces.assistant-menu",
+			harmony: "new-assistant=hidden manage-assistants=hidden",
+		},
+		{region: "core/knowledge.toolbar", harmony: "map=hidden"},
 		{region: "core/projects.spaces-actions", android: "space-edit-readme=hidden space-archive=hidden"},
 		{region: "core/messages.workspace-toolbar", android: "new-collaboration=hidden collaboration-mentions=hidden"},
 		{region: "core/todos.calendar-options", android: "device-events=hidden"},
@@ -330,6 +350,7 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 		{region: "core/conversation.header-overflow", android: `
 			todo-detail=hidden attach-live=hidden side-sessions=hidden resume-terminal=hidden take-over=hidden
 			continue-takeover=hidden review-session=hidden review-session-with=hidden peers=hidden fork-session=hidden`,
+			ios:     "panel-remove-task=hidden botmux-display-mode=hidden",
 			harmony: "review-session=hidden review-session-with=hidden"},
 	} {
 		t.Run(tc.region.String(), func(t *testing.T) {

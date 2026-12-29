@@ -95,21 +95,6 @@ struct TaskRemoveMenuItem: View {
     }
 }
 
-/// "12 min", "1 h 5 min" since a date.
-enum TaskClock {
-    /// How often a running step's time is drawn again: it shows minutes.
-    static let tick: TimeInterval = 30
-
-    static func since(_ date: Date?, now: Date = .now) -> String? {
-        guard let date, date.isMeaningful else { return nil }
-        let m = max(0, Int(now.timeIntervalSince(date) / 60))
-        if m < 1 { return String(localized: "Just started") }
-        if m < 60 { return String(localized: "\(m) min [Task Views 135d12]") }
-        let h = m / 60
-        return m % 60 == 0 ? String(localized: "\(h) hr") : String(localized: "\(h) hr \(m % 60) min")
-    }
-}
-
 /// Where a task runs, as the user names it: the machine's name, the project, the agent.
 @MainActor
 enum TaskPlace {
@@ -1054,7 +1039,8 @@ struct FeedLine: View {
         switch item.kind {
         case .plan, .task:
             if let tasks = DispatchedTasks.entries(for: item, plans: store.plans,
-                                                  titleOf: { store.todos[$0]?.title }, fallback: String(localized: "Tasks")) {
+                                                  titleOf: { store.todos[$0]?.title }, fallback: String(localized: "Tasks"),
+                                                  madeBy: { id in store.todos.values.filter { $0.planID == id }.map(\.id) }) {
                 let model = AppModel.shared
                 let rolesHere = model.collaborationRolesEnabled
                     && model.collaborationRolesEnabled(in: group, manager: model.feedManager(of: item.conversation, group: group))
@@ -1204,7 +1190,7 @@ struct AnsweredLine: View {
             }
         }
         .frame(maxWidth: open ? .infinity : nil, alignment: .leading)
-        .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).maxY }) { bottom = $0 }
+        .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named(MessageMenu.area)).maxY.rounded() }) { bottom = $0 }
         .background(Theme.Fill.chip, in: open ? AnyShape(.rect(cornerRadius: Theme.Radius.card, style: .continuous)) : AnyShape(.capsule))
         .frame(maxWidth: .infinity, alignment: .leading)
         .chatPinned(pinKey)
@@ -1215,7 +1201,7 @@ struct AnsweredLine: View {
             ThemedIcon(Theme.Icon.done).font(Theme.Font.labelStrong)
             HStack(spacing: Theme.Space.xs) {
                 if let id = item.ref, store.todos[id] != nil {
-                    Button { store.detailTask = id } label: { Text(taskTitle).lineLimit(1) }
+                    Button { TaskNavigationRouter.shared.detailTask = id } label: { Text(taskTitle).lineLimit(1) }
                         .buttonStyle(.plain)
                 } else {
                     Text(taskTitle).lineLimit(1)
@@ -1239,7 +1225,7 @@ struct AnsweredLine: View {
         .accessibilityIdentifier(item.relayedAnswer ? "relayed-answer-line" : "answered-line")
         .accessibilityValue(expandable ? (open ? String(localized: "Expanded") : String(localized: "Collapsed [Assistant Sidebar e64447]")) : "")
         .accessibilityAction(named: open ? String(localized: "Collapse") : String(localized: "Expand")) { if expandable { toggle() } }
-        .accessibilityAction(named: "Open Task") { if let id = item.ref, store.todos[id] != nil { store.detailTask = id } }
+        .accessibilityAction(named: "Open Task") { if let id = item.ref, store.todos[id] != nil { TaskNavigationRouter.shared.openTask(id) } }
     }
 
     private func toggle() {
@@ -1291,7 +1277,7 @@ struct MessageCard: View {
                 .overlay(alignment: .leading) { Capsule().fill(Theme.loop).frame(width: Theme.Size.bar) }
             if let id = item.todoID, let todo = store.todos[id] {
                 let state = store.state(todo)
-                Button { store.detailTask = id } label: {
+                Button { TaskNavigationRouter.shared.detailTask = id } label: {
                     HStack(spacing: Theme.Space.s) {
                         TaskMark(state: state).scaledFrame(width: Theme.Size.markM)
                         Text(todo.title).font(Theme.Font.captionStrong).lineLimit(1)

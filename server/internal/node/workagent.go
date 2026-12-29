@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -383,7 +384,8 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 			return nil, fmt.Errorf("send first message: %w", err)
 		}
 	}
-	session := n.sessionFor(id, agent)
+	var session *proto.Session
+	panes.WriteCurrent(id, n.resolveAlias, func(id string) { session = n.sessionFor(id, agent) }) // the look may be the scan that names it
 	session.Agent = herdrName
 	if autoDegraded {
 		session.AutoDegraded = true
@@ -462,15 +464,12 @@ func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id
 	if len(startTitle) > 0 {
 		title = startTitle[0]
 	}
-	st := sessionState{ModelSource: sourceproxy.SafeIfSet(sourceproxy.SourceFrom(ctx)), Pane: pane, Launcher: launcher, Cwd: cwd, Model: model, ModelEffort: effort, AppMode: mode, StartTitle: title, StartedAt: time.Now().UTC()}
-	if legs, ok := engineHistoryOf(ctx); ok {
-		st.EngineHistory = legs
-	}
-	id = n.putAgentState(ctx, launch, id, st)
+	id = n.state.startWorkAgent(ctx, id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, model, effort, mode, title, sourceproxy.SafeIfSet(sourceproxy.SourceFrom(ctx)))
 	n.bindPane(pane, id)
 	n.namePersonaTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
-	n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, Effort: effort, Mode: mode, ID: id})
-	return id
+	return panes.WriteCurrent(id, n.resolveAlias, func(id string) {
+		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, Effort: effort, Mode: mode, ID: id})
+	})
 }
 
 // workAgentRegisterWait bounds how long a start waits for herdr to report the work agent in its pane. A slow Windows
@@ -527,16 +526,14 @@ func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited
 		if err := n.refreshHosts(ctx); err != nil {
 			continue
 		}
-		n.mu.Lock()
 		var found host.Agent
 		var id string
-		for candidate, a := range n.panes.Agents() {
+		for candidate, a := range n.panes.View().Agents() {
 			if a.PaneID == pane && a.Agent == herdrName {
 				found, id = a, candidate
 				break
 			}
 		}
-		n.mu.Unlock()
 		if id != "" {
 			return id, found, nil
 		}
@@ -627,10 +624,9 @@ func (n *Node) waitForAbandonedWorkAgent(ctx context.Context, pane, kind string)
 // host snapshot: duplicate Cursor/agy rows collapse into one live-row entry, so checking only the merged map would hide
 // an unsafe ambiguity. A stale in-memory row alone is never used as proof.
 func (n *Node) reportedWorkAgent(pane, kind string) (id string, ambiguous bool) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	v := n.panes.View()
 	raw := 0
-	for a := range n.hostBook.Agents(host.ParsePane(pane).Kind) {
+	for a := range v.HostAgentsOf(host.ParsePane(pane).Kind) {
 		if a.PaneID == pane && a.Agent == kind {
 			raw++
 		}
@@ -641,7 +637,7 @@ func (n *Node) reportedWorkAgent(pane, kind string) (id string, ambiguous bool) 
 	if raw == 0 {
 		return "", false
 	}
-	for candidate, a := range n.panes.Agents() {
+	for candidate, a := range v.Agents() {
 		if a.PaneID != pane || a.Agent != kind {
 			continue
 		}
@@ -687,6 +683,12 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 	case "session.send":
 		var opts sendOpts
 		_ = json.Unmarshal(params, &opts)
+		if host.ParsePane(a.PaneID).Kind == host.Botmux { // it takes this as its owner's: the checks of the common send (node.go) first
+			guest, room, _, _, _ := n.guestSessionInfo(id, "")
+			if err := nodekit.OwnerSendOnly(params, n.isVisitorSession(id), guest, room, errGuestAgent, errRoomRecord); err != nil {
+				return nil, err, true
+			}
+		}
 		owner, hasOwner := n.workAgentPaneOwner(a)
 		var timing telemetry.NodeSendTiming
 		var sendErr error
@@ -1087,9 +1089,7 @@ func (o agyWorkAgentStartOwner) resumeCommand(pane, resumeConv, rawCmd string) s
 	if !uuidRe.MatchString(resumeConv) {
 		return rawCmd
 	}
-	o.n.mu.Lock()
-	o.n.removeAgyClearedLocked(pane, resumeConv)
-	o.n.mu.Unlock()
+	o.n.panes.UnclearAgy(pane, resumeConv)
 	return workAgentResume(agyAgent, rawCmd, resumeConv)
 }
 func (o agyWorkAgentStartOwner) commandEnv(ctx context.Context, cmd string, shells ...string) string {

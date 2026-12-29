@@ -9,6 +9,30 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+// RestoreAcceptance joins a queued receipt to the original attempt only.
+// The caller has already selected the base and delivery ID. Older records
+// lack an attempt timestamp, so exclude attempts newer than installation.
+func RestoreAcceptance[R, C any](r *Receipt, installed time.Time, m *db.RelayMessage[R, C], now time.Time, maxWait time.Duration) bool {
+	if r == nil || m.DeliveryQueued || DeliveryQueuedExpired(m.TriedAt, now, maxWait) {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.accepted || r.confirmed {
+		return false
+	}
+	if r.attempt.IsZero() {
+		if m.TriedAt.After(installed) {
+			return false
+		}
+	} else if !r.attempt.Equal(m.TriedAt) {
+		return false
+	}
+	m.DeliveryQueued = true
+	m.DoubtedAt = cmp.Or(m.DoubtedAt, m.TriedAt)
+	return true
+}
+
 // RecheckExpiredReceipt makes the next transcript check due now once the
 // runtime queue has cleared. It does not reset the original delivery identity.
 func RecheckExpiredReceipt[Request, Reply any](m *db.RelayMessage[Request, Reply], now time.Time, maxWait time.Duration) {
@@ -76,7 +100,7 @@ func ClearRelayAttempt[R, C any](m *db.RelayMessage[R, C]) {
 	m.TriedAt, m.DoubtedAt, m.LookAfter = time.Time{}, time.Time{}, time.Time{}
 	m.Looks, m.ConfirmFails, m.DeliveryQueued, m.ConfirmPending = 0, 0, false, false
 	m.ScanFrom, m.ScanThrough, m.ReadFailures = 0, 0, 0
-	m.CancellationCount, m.RetryStopped = 0, false
+	m.CancellationCount, m.RetryStopped, m.UnreadableTold = 0, false, false
 }
 
 // AttemptWaitKey describes why the queue is waiting for this attempt.
@@ -90,15 +114,44 @@ func AttemptWaitKey[R, C any](msg *db.RelayMessage[R, C]) string {
 	return ""
 }
 
+// ScanDelivery scans the attested fork before the base. Keep the original
+// delivery ID and separate cursors even when a scan needs several drains.
+func ScanDelivery[R, C any](r *Receipt, base, id string, receiver *string, m *db.RelayMessage[R, C],
+	read func(string, *db.RelayMessage[R, C]) (bool, error), save func()) (bool, error) {
+	if fork := *receiver; fork != base {
+		attempt := *m
+		attempt.OnceID = id
+		found, err := r.ScanFork(fork, func(from, through int) (bool, error, int, int) {
+			attempt.ScanFrom, attempt.ScanThrough = from, through
+			ok, err := read(fork, &attempt)
+			return ok, err, attempt.ScanFrom, attempt.ScanThrough
+		}, save)
+		if found || err != nil {
+			return found, err
+		}
+	}
+	found, err := read(base, m)
+	if found {
+		*receiver = base
+	}
+	return found, err
+}
+
 // FinishRetry counts a completed supervision retry even if its first check
 // spanned several drains. Receiver queue time and read errors are not misses.
-func FinishRetry[R, C any](m *db.RelayMessage[R, C], limit int) bool {
-	if !m.ConfirmPending || m.ScanFrom != 0 || m.ReadFailures != 0 || m.DeliveryQueued {
-		return false
+func FinishRetry[R, C any](m *db.RelayMessage[R, C], limit int, r *Receipt) (exhausted, scanning bool) {
+	scanning = m.ScanFrom != 0 || m.ReadFailures != 0
+	if r != nil {
+		r.mu.Lock()
+		scanning = scanning || r.cursor[0] != 0
+		r.mu.Unlock()
+	}
+	if !m.ConfirmPending || scanning || m.DeliveryQueued {
+		return false, scanning
 	}
 	m.ConfirmPending = false
 	m.ConfirmFails++
-	return m.ConfirmFails >= limit
+	return m.ConfirmFails >= limit, false
 }
 
 // ChangedDigestExhausted gives the original payload one follow-up check
@@ -135,7 +188,7 @@ func SaveCheck[R, C any](head, m *db.RelayMessage[R, C]) {
 	head.Looks, head.LookAfter, head.ConfirmFails = m.Looks, m.LookAfter, m.ConfirmFails
 	head.DeliveryQueued, head.ConfirmPending = m.DeliveryQueued, m.ConfirmPending
 	head.ScanFrom, head.ScanThrough, head.ReadFailures = m.ScanFrom, m.ScanThrough, m.ReadFailures
-	head.CancellationCount = m.CancellationCount
+	head.CancellationCount, head.UnreadableTold = m.CancellationCount, m.UnreadableTold
 }
 
 // NormalizeTimes compares attempts by instant after JSON round trips.
@@ -149,16 +202,4 @@ func NormalizeTimes[R, C any](m *db.RelayMessage[R, C]) {
 	m.TriedAt = m.TriedAt.Round(0).UTC()
 	m.LookAfter = m.LookAfter.Round(0).UTC()
 	m.DoubtedAt = m.DoubtedAt.Round(0).UTC()
-}
-
-// FirstDoubt pins the start of the verification window across attempts.
-func FirstDoubt(times *map[string]time.Time, id string, at time.Time) time.Time {
-	if *times == nil {
-		*times = make(map[string]time.Time)
-	}
-	if first, ok := (*times)[id]; ok {
-		return first
-	}
-	(*times)[id] = at
-	return at
 }

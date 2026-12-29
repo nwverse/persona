@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import os
+import PersonaWire
 
 // The phone's side of all-day recording (docs/assistant/day-recap.md「Watch to phone」): what it holds of each day
 // recording the watch sends, and what the Recordings page reads of it.
@@ -1032,19 +1033,42 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
 
     // MARK: Receiver side (synchronous, any queue but the main one)
 
-    /// A chunk from `sendMessageData` (`audio`: the envelope's audio part).
+    /// A chunk from `sendMessageData` (`audio`: the envelope's audio part). Must be called off the main queue.
     func store(header: RecordingDayHeader, audio: Data?) throws -> StoreResult {
-        try queue.sync { try commit(header, audio: audio.map(Audio.data)) }
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        return try queue.sync { try commit(header, audio: audio.map(Audio.data)) }
     }
 
     /// A chunk from `transferFile`: the file is moved in before this returns (the system deletes it right after).
+    /// Must be called off the main queue.
     func store(header: RecordingDayHeader, movingFile: URL) throws -> StoreResult {
-        try queue.sync { try commit(header, audio: .file(movingFile)) }
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        return try queue.sync { try commit(header, audio: .file(movingFile)) }
     }
 
     /// A control event: on disk (`events.log`) before this returns, applied in order with the ones before it.
+    /// Must be called off the main queue.
     func store(event envelope: RecordingDayEventEnvelope) throws -> EventResult {
-        try queue.sync { try commitEvent(envelope) }
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        return try queue.sync { try commitEvent(envelope) }
+    }
+
+    /// Async wrapper for `store(header:audio:)` that executes on the store's serial queue without blocking the caller
+    /// (safe to call from `@MainActor`).
+    func storeAsync(header: RecordingDayHeader, audio: Data?) async throws -> StoreResult {
+        try await onQueueThrowing { try self.commit(header, audio: audio.map(Audio.data)) }
+    }
+
+    /// Async wrapper for `store(header:movingFile:)` that executes on the store's serial queue without blocking the
+    /// caller (safe to call from `@MainActor`).
+    func storeAsync(header: RecordingDayHeader, movingFile: URL) async throws -> StoreResult {
+        try await onQueueThrowing { try self.commit(header, audio: .file(movingFile)) }
+    }
+
+    /// Async wrapper for `store(event:)` that executes on the store's serial queue without blocking the caller
+    /// (safe to call from `@MainActor`).
+    func storeAsync(event envelope: RecordingDayEventEnvelope) async throws -> EventResult {
+        try await onQueueThrowing { try self.commitEvent(envelope) }
     }
 
     /// Whether the audio's retention pass (`RecordingDayKeeper`) may run now, counted across launches: it reads every day
@@ -1054,11 +1078,11 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
         await onQueue {
             let url = self.root.appendingPathComponent(Self.retentionFile)
             if let data = try? Data(contentsOf: url),
-               let last = try? JSONDecoder().decode(Date.self, from: data),
+               let last = try? JSON.plainDecoder.decode(Date.self, from: data),
                now >= last, now.timeIntervalSince(last) < interval {
                 return false
             }
-            try? JSONEncoder().encode(now).write(to: url, options: .atomic)
+            try? JSON.plainEncoder.encode(now).write(to: url, options: .atomic)
             return true
         }
     }
@@ -1114,7 +1138,8 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
         await onQueue { self.writeDirty() }
     }
 
-    /// Synchronous flush for `willTerminateNotification`, where async tasks may not finish before process exit.
+    /// Synchronous flush reserved for `willTerminateNotification` (delivered on the main thread), where async tasks may
+    /// not finish before process exit. Backgrounding and all other callers must use `flushAll()`.
     func flushAllSync() {
         queue.sync { self.writeDirty() }
     }
@@ -1259,6 +1284,18 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
         }
     }
 
+    private func onQueueThrowing<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     private func commit(_ header: RecordingDayHeader, audio: Audio?) throws -> StoreResult {
         guard header.valid else { throw Failure.invalidHeader }
         let id = header.recording
@@ -1350,7 +1387,7 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
         if !erases.contains(erasure) { erases.append(erasure) }
         try makeFolder(id)
         try note(Self.erasesEntry, in: id)
-        try JSONEncoder().encode(erases).write(to: erasesURL(id), options: Self.writing)
+        try JSON.plainEncoder.encode(erases).write(to: erasesURL(id), options: Self.writing)
         let asked = askWatchToErase(id, erasure, until: until)
         if !asked {
             // Only in memory: the journal says so through the day's writes, until the request is written.
@@ -1521,7 +1558,7 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
         requests = next
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            try JSONEncoder().encode(next).write(to: requestsURL, options: Self.writing)
+            try JSON.plainEncoder.encode(next).write(to: requestsURL, options: Self.writing)
             requestsSaved = true
         } catch {
             requestsSaved = false
@@ -1530,7 +1567,7 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
 
     private func readRequests() -> RecordingDayWatchRequests {
         guard let data = try? Data(contentsOf: requestsURL) else { return RecordingDayWatchRequests() }
-        return (try? JSONDecoder().decode(RecordingDayWatchRequests.self, from: data)) ?? RecordingDayWatchRequests()
+        return (try? JSON.plainDecoder.decode(RecordingDayWatchRequests.self, from: data)) ?? RecordingDayWatchRequests()
     }
 
     /// The day as it now is, kept and announced; written with the next coalesced write. `durable`: all that changed is
@@ -1568,7 +1605,7 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
     private func writeSidecar(_ sidecar: RecordingDaySidecar, _ id: UUID) throws {
         try makeFolder(id)
         try note(String(sidecar.header.seq), in: id)
-        try JSONEncoder().encode(sidecar).write(to: sidecarURL(id, seq: sidecar.header.seq), options: Self.writing)
+        try JSON.plainEncoder.encode(sidecar).write(to: sidecarURL(id, seq: sidecar.header.seq), options: Self.writing)
     }
 
     /// Appends a line to the day's journal (a seq whose sidecar is about to be written, or `eventsEntry` /
@@ -1788,7 +1825,7 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
 
     private func readSidecar(_ url: URL) -> RecordingDaySidecar? {
         guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(RecordingDaySidecar.self, from: data)
+        return try? JSON.plainDecoder.decode(RecordingDaySidecar.self, from: data)
     }
 
     /// The events the watch sent for the day, in the order they came; a line a crash cut short is skipped.
@@ -1799,7 +1836,7 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
 
     private func readLocalErases(_ id: UUID) -> [RecordingDayErasure] {
         guard let data = try? Data(contentsOf: erasesURL(id)) else { return [] }
-        return (try? JSONDecoder().decode([RecordingDayErasure].self, from: data)) ?? []
+        return (try? JSON.plainDecoder.decode([RecordingDayErasure].self, from: data)) ?? []
     }
 
     /// A folder's files by kind, with when each sidecar, `day.json`, `events.log` and `erases.json` were last written.
@@ -2186,17 +2223,21 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
 
     /// `day.json`'s coders: a time that is not a number (a transcriber's bad value) is written as text rather than
     /// failing every later write of the day.
-    private static func dayEncoder() -> JSONEncoder {
+    private static let sharedDayEncoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.nonConformingFloatEncodingStrategy = .convertToString(positiveInfinity: "+Infinity", negativeInfinity: "-Infinity", nan: "NaN")
         return encoder
-    }
+    }()
 
-    private static func dayDecoder() -> JSONDecoder {
+    private static let sharedDayDecoder: JSONDecoder = {
         let decoder = JSONDecoder()
         decoder.nonConformingFloatDecodingStrategy = .convertFromString(positiveInfinity: "+Infinity", negativeInfinity: "-Infinity", nan: "NaN")
         return decoder
-    }
+    }()
+
+    private static func dayEncoder() -> JSONEncoder { sharedDayEncoder }
+
+    private static func dayDecoder() -> JSONDecoder { sharedDayDecoder }
 
     /// The day was deleted: forget it here (the library removes its folder).
     private func forgetIfDeleted(_ id: UUID) -> Bool {

@@ -2,7 +2,6 @@ package settle
 
 import (
 	"reflect"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,9 +36,8 @@ const HubSystemPersona = "persona"
 // (by=reading) event, false a user (by=user) event. The wiring fills it from
 // the correction log's read function once that carries the grade.
 type ClaimsCorrection struct {
-	Event      ApplicabilityCorrection
-	Reading    bool
-	Supervisor bool
+	Event   ApplicabilityCorrection
+	Reading bool
 }
 
 // ClaimsContext is what a reading needs besides the groups.
@@ -2750,7 +2748,6 @@ func claimDirectCarryAt(r ClaimsReading, x Place) directCarry {
 }
 
 func foldWho(w *WireApplicability, r ClaimsReading, corrections []ClaimsCorrection) {
-	defer applySupervisorWho(w, corrections)
 	anyUnlimited, anyUnstated := false, false
 	var roles map[ActorRole]bool
 	for _, g := range r.Groups {
@@ -2789,7 +2786,7 @@ func foldWho(w *WireApplicability, r ClaimsReading, corrections []ClaimsCorrecti
 		if len(user.actorExcluded) > 0 || user.actorExcludeAll {
 			addInexact(w, FoldInexactActorExclusion)
 		}
-		all := replayApplicabilityCorrections(allEvents(nonSupervisorCorrections(corrections)))
+		all := replayApplicabilityCorrections(allEvents(corrections))
 		for role := range all.actorExcluded {
 			if !user.actorExcluded[role] {
 				addInexact(w, FoldInexactReadingActor)
@@ -2836,83 +2833,6 @@ func foldWho(w *WireApplicability, r ClaimsReading, corrections []ClaimsCorrecti
 	if len(places) > 1 && len(actors) > 1 && len(seen) < len(places)*len(actors) {
 		addInexact(w, FoldInexactActorPlace)
 	}
-}
-
-func nonSupervisorCorrections(in []ClaimsCorrection) []ClaimsCorrection {
-	return slices.DeleteFunc(slices.Clone(in), func(c ClaimsCorrection) bool { return c.Supervisor })
-}
-
-func supervisorAllowed(corrections []ClaimsCorrection) map[ActorRole]bool {
-	decided := slices.DeleteFunc(slices.Clone(corrections), func(c ClaimsCorrection) bool { return !c.Supervisor })
-	if len(decided) == 0 {
-		return nil
-	}
-	sup := replayApplicabilityCorrections(allEvents(decided))
-	if len(sup.actorExcluded) == 0 && !sup.actorExcludeAll {
-		return nil
-	}
-	allowed := map[ActorRole]bool{ActorMain: true, ActorLeader: true, ActorWorker: true, ActorBackground: true}
-	if sup.actorExcludeAll {
-		allowed = map[ActorRole]bool{}
-	}
-	for role := range sup.actorExcluded {
-		delete(allowed, role)
-	}
-	return allowed
-}
-
-func executorRoles(allowed map[ActorRole]bool) []string {
-	var roles []string
-	for role := range allowed {
-		roles = append(roles, string(role))
-	}
-	sort.Strings(roles)
-	return roles
-}
-
-// applySupervisorWho runs after every source group has been folded. A
-// supervisor disposition can only narrow; user/reading exclusions and an
-// already limited group set remain authoritative.
-func applySupervisorWho(w *WireApplicability, corrections []ClaimsCorrection) {
-	if w == nil || w.NoSend {
-		return
-	}
-	allowed := supervisorAllowed(corrections)
-	if allowed == nil {
-		return
-	}
-	all := replayApplicabilityCorrections(allEvents(corrections))
-	if all.actorExcludeAll {
-		allowed = map[ActorRole]bool{}
-	}
-	for role := range all.actorExcluded {
-		delete(allowed, role)
-	}
-	if w.Who.Mode == WireModeLimited {
-		for role := range allowed {
-			if !slices.Contains(w.Who.Executors, string(role)) {
-				delete(allowed, role)
-			}
-		}
-	}
-	if len(allowed) == 0 {
-		w.NoSend = true
-		w.NoSendReason = FoldNoSendExcludedEverywhere
-		w.Who = WireWho{}
-		return
-	}
-	w.Who.Mode = WireModeLimited
-	w.Who.Executors = executorRoles(allowed)
-}
-
-// SupervisorExecutors reports the configured allowlist before intersection
-// with source-group/reading restrictions.
-func SupervisorExecutors(corrections []ClaimsCorrection) ([]string, bool) {
-	allowed := supervisorAllowed(corrections)
-	if allowed == nil {
-		return nil, false
-	}
-	return executorRoles(allowed), true
 }
 
 func claimActorKey(a Applicability) string {

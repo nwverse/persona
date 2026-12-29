@@ -17,7 +17,7 @@ func (s *Service) bindCaptureToken(id string, spec *host.Spec) {
 	if !s.serves(id) || spec == nil {
 		return
 	}
-	candidate := s.deps.CandidateSelected != nil && s.deps.CandidateSelected()
+	candidate := s.deps.Writer.CandidateMayRun()
 	previous := spec.StartEnv
 	spec.StartEnv = func() []string {
 		env := []string{}
@@ -33,17 +33,20 @@ func (s *Service) bindCaptureToken(id string, spec *host.Spec) {
 		}
 		return env
 	}
-	if candidate && s.deps.ActivateRun != nil {
+	if candidate {
 		previousUp := spec.OnUp
 		spec.OnUp = func() {
 			if previousUp != nil {
 				previousUp()
 			}
 			s.mu.Lock()
-			runID := s.creds[id].runID
+			var runID string
+			if credential := s.creds[id]; credential != nil {
+				runID = credential.runID
+			}
 			s.mu.Unlock()
 			if runID != "" {
-				go s.deps.ActivateRun(id, runID)
+				go s.activate(id, runID)
 			}
 		}
 	}

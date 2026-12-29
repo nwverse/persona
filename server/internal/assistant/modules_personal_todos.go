@@ -34,6 +34,17 @@ func (p personalTodoPort) load(ctx context.Context) error {
 	return nil
 }
 
+// ListRevision returns a cheap validator for owner-scoped personal to-do lists without hydrating rows.
+// Extension reads return ("", false) so HideFromExtensions verdicts and fail-closed store checks stay live.
+func (p personalTodoPort) ListRevision(ctx context.Context) (string, bool) {
+	if modapi.PersonalTodoExtensionScope(ctx) || !p.s.todosLoaded() {
+		return "", false
+	}
+	rev := p.s.revision.ListRevision()
+	cfg, _ := p.s.settingsLastGood(ctx)
+	return taskapp.PersonalTodoListRevision(p.s.revision.Instance(), rev.Rows(), rev.Categories(), p.s.todos.gen.Load(), p.s.viewBook.Gen(), cfg.Timezone, todoReadMetadataOf(cfg).SettingsRevision), true
+}
+
 func (p personalTodoPort) List(ctx context.Context) ([]modapi.PersonalTodo, error) {
 	if err := p.load(ctx); err != nil {
 		return nil, err
@@ -139,7 +150,7 @@ func (p personalTodoPort) project(ctx context.Context, rows []Todo, snapshot map
 	for _, t := range rows {
 		execution := work[t.ID] || workspaceHasTaskWork(t, false)
 		if !execution {
-			_, execution = p.s.briefOfTodo(t.ID)
+			_, execution = p.s.tbriefs.OfTodo(p.s, t.ID)
 		}
 		fields, captured := details[t.ID]
 		class := taskapp.ClassifyTodo(todoRowOf(t), captured, execution)
@@ -176,7 +187,7 @@ func (p personalTodoPort) addLinkedTasks(ctx context.Context, items []modapi.Per
 	if err != nil {
 		return err
 	}
-	tasks := p.s.projectTodoReads(ctx, rows, p.s.todoViewNow(), nil, cfg, false, false)
+	tasks := p.s.projectTodoReads(ctx, rows, p.s.viewBook.Now(), nil, cfg, false, false)
 	if tasks.err != nil {
 		return tasks.err
 	}

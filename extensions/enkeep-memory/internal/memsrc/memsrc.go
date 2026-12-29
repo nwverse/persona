@@ -5232,6 +5232,7 @@ func ledgerFingerprint(items []entry.ResidentLedgerItem) [16]byte {
 		hashString(h, r.LastEvidenceAt)
 		hashString(h, r.LastViolationAt)
 		hashBool(h, r.UserEdited)
+		hashStrings(h, r.Executors)
 		hashBool(h, r.RecallQualified)
 		hashInt(h, r.VisibilityTier)
 		hashString(h, r.BackingFacet)
@@ -5963,15 +5964,16 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 		}
 
 		e := Entry{
-			ID:          id,
-			Text:        clip(text, MaxText),
-			Facet:       facet,
-			Status:      wireStatus,
-			OriginSpace: space,
-			Categories:  cats[:min(len(cats), MaxCats)],
-			Standing:    false,
-			Rank:        rank,
-			Subjects:    subjs,
+			ID:            id,
+			Text:          clip(text, MaxText),
+			Facet:         facet,
+			Status:        wireStatus,
+			OriginSpace:   space,
+			Categories:    cats[:min(len(cats), MaxCats)],
+			Standing:      false,
+			Rank:          rank,
+			Subjects:      subjs,
+			ruleExecutors: slices.Clone(r.Executors),
 		}
 		if enrichAppSubjects && !blockProjectScopes && readingHasLimitedProject(reading) {
 			bare, scoped := extractRecallProjectSubjectsWithIndex(reading, getProjIndex())

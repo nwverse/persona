@@ -128,8 +128,6 @@ let ownerGeneration = 0;
 const credentialListeners = new Set<(owner: string) => void>();
 interface SharedGetResult {
   data: unknown;
-  rawText: string;
-  isJson: boolean;
   headers: Headers;
   status: number;
 }
@@ -659,8 +657,8 @@ function callSharedGet<T>(path: string, init: ApiOptions, limit: number, context
       (result) => {
         if (!detach(false)) return;
         init.onResponse?.(result.headers, result.status);
-        const value = active.delivered++ > 0 && result.isJson && result.rawText
-          ? compatibleEnvelope(JSON.parse(result.rawText))
+        const value = active.delivered++ > 0 && result.data && typeof result.data === "object"
+          ? (typeof structuredClone === "function" ? structuredClone(result.data) : JSON.parse(JSON.stringify(result.data)))
           : result.data;
         resolve(value as T);
       },
@@ -796,7 +794,7 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
           throwHttpError(method, path, res, data, isJson, readFailed, owner, init.token);
         }
         noteObservedSelfToken(method, path, owner, data);
-        return { data: compatibleEnvelope(data), rawText: text, isJson, headers: res.headers, status: res.status };
+        return { data: compatibleEnvelope(data), headers: res.headers, status: res.status };
       } catch (e) {
         if (isAbort(e)) throw e;
         if (tries >= readRetryMs().length || !isTransient(e)) throw e;
@@ -920,6 +918,25 @@ export function isTransient(e: unknown): boolean {
   // the hub's own errors carry a code or say what was delivered (a machine offline, a node timing out): those are
   // answers, not gaps
   return e instanceof ApiError && [502, 503, 504].includes(e.status) && (!e.isJson || (!e.code && e.body.delivered === undefined));
+}
+
+const RESTART_GAP_CODES = new Set([
+  "tasks_contracts_unavailable",
+  "revision_expired",
+  "cursor_expired",
+  "assistant_offline",
+]);
+
+/** A hub restart gap: the index epoch/capability is temporarily gone while the new slot comes up. The held list is
+ *  still valid and the read retries, instead of replacing it with an error (#45541). */
+export function isRestartGapError(e: unknown): boolean {
+  return e instanceof ApiError && RESTART_GAP_CODES.has(e.code ?? "");
+}
+
+/** The manager is not connected. A restart passes through this for a moment with the same code, so the read still
+ *  retries, but the error is shown at once: only a 409 says the manager is back and merely not ready (#45541). */
+export function isManagerOfflineError(e: unknown): boolean {
+  return e instanceof ApiError && e.code === "assistant_offline";
 }
 
 /** A coded business refusal is an answer, not evidence of a hub outage. `delivered: none` marks a plainly offline

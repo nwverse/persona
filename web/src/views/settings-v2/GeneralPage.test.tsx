@@ -208,8 +208,8 @@ describe("Settings v2 GeneralPage", () => {
     await flush();
 
     const language = host.querySelector<HTMLElement>('[data-settings-group="general-basics"]')!;
-    expect(language.querySelector("[aria-expanded]")).toBeNull();
-    expect(language.querySelector("select")!.closest("[inert]")).toBeNull();
+    expect(language.querySelector('[data-group-title] [aria-expanded]')).toBeNull();
+    expect(language.querySelector("[data-settings-select]")!.closest("[inert]")).toBeNull();
 
     for (const anchor of ["settings-translation", "start-page", "templates", "about-persona"]) {
       const group = host.querySelector<HTMLElement>(`[data-settings-group="${anchor}"]`)!;
@@ -254,6 +254,27 @@ describe("Settings v2 GeneralPage", () => {
     expect(group.querySelector('[data-settings-row="reply-motion"]')!.closest("[inert]")).toBeNull();
   });
 
+  it("opens Translation for a legacy tab route with an implicit anchor", async () => {
+    history.replaceState(null, "", "/settings?tab=translate");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    const group = host.querySelector<HTMLElement>('[data-settings-group="settings-translation"]')!;
+    expect(group.querySelector('[data-group-title] button[aria-expanded]')!.getAttribute("aria-expanded")).toBe("true");
+    const autoSwitch = group.querySelector<HTMLButtonElement>('[data-settings-row="translate-auto"] [role="switch"]')!;
+    expect(autoSwitch.closest("[inert]")).toBeNull();
+    await act(async () => autoSwitch.click());
+    expect(getTranslatePrefs().enabled).toBe(true);
+    await act(async () => autoSwitch.click());
+    expect(getTranslatePrefs().enabled).toBe(false);
+  });
+
   it("expands a folded group from the right-rail TOC", async () => {
     history.replaceState(null, "", "/settings?tab=general");
     await act(async () => {
@@ -291,6 +312,40 @@ describe("Settings v2 GeneralPage", () => {
     expect(location.hash).toBe("#translate-auto");
     const group = host.querySelector<HTMLElement>('[data-settings-group="settings-translation"]')!;
     expect(group.querySelector('[data-group-title] button[aria-expanded]')!.getAttribute("aria-expanded")).toBe("true");
+    expect(group.querySelector('[data-settings-row="translate-auto"]')!.closest("[inert]")).toBeNull();
+  });
+
+  it("reopens a manually folded group when the same search result is picked again", async () => {
+    history.replaceState(null, "", "/settings?tab=general");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+    await searchAndPick("自动翻译", "自动翻译");
+
+    const group = host.querySelector<HTMLElement>('[data-settings-group="settings-translation"]')!;
+    const toggle = group.querySelector<HTMLButtonElement>('[data-group-title] button[aria-expanded]')!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => toggle.click());
+    await flush();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+    await searchAndPick("自动翻译", "自动翻译");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(group.querySelector('[data-settings-row="translate-auto"]')!.closest("[inert]")).toBeNull();
   });
 
@@ -535,22 +590,22 @@ describe("Settings v2 GeneralPage", () => {
     expect(host.querySelectorAll("[data-group]")).toHaveLength(5);
 
     // Change target language and reply display mode.
-    const targetSelect = host.querySelector<HTMLSelectElement>(
-      '[data-settings-row="translate-target"] select',
+    const targetSelect = host.querySelector<HTMLButtonElement>(
+      '[data-settings-row="translate-target"] [data-settings-select]',
     )!;
-    await act(async () => {
-      targetSelect.value = "ja";
-      targetSelect.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await act(async () => targetSelect.click());
+    const jaOption = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+      .find((el) => el.textContent?.includes("日本語"))!;
+    await act(async () => jaOption.click());
     expect(getTranslatePrefs().target).toBe("ja");
 
-    const replySelect = host.querySelector<HTMLSelectElement>(
-      '[data-settings-row="translate-reply-display"] select',
+    const replySelect = host.querySelector<HTMLButtonElement>(
+      '[data-settings-row="translate-reply-display"] [data-settings-select]',
     )!;
-    await act(async () => {
-      replySelect.value = "translation";
-      replySelect.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await act(async () => replySelect.click());
+    const translationOnly = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+      .find((el) => el.textContent?.includes("Translation only") || el.textContent?.includes("仅显示译文"))!;
+    await act(async () => translationOnly.click());
     expect(defaultReplyMode()).toBe("translation");
 
     // Toggle main chat controls and verify persistence.
@@ -561,14 +616,13 @@ describe("Settings v2 GeneralPage", () => {
     await act(async () => starredSwitch.click());
     expect(starredSwitch.getAttribute("aria-checked")).toBe("true");
 
-    const returnSelect = host.querySelector<HTMLSelectElement>(
-      '[data-settings-row="main-chat-return-position"] select',
+    const returnSelect = host.querySelector<HTMLButtonElement>(
+      '[data-settings-row="main-chat-return-position"] [data-settings-select]',
     )!;
-    await act(async () => {
-      returnSelect.value = "restore";
-      returnSelect.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    expect(returnSelect.value).toBe("restore");
+    await act(async () => returnSelect.click());
+    const menuItems = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+    await act(async () => menuItems[1]!.click());
+    expect(returnSelect.dataset.value).toBe("restore");
 
     // Clicking Translation model navigates to Models › uses › translate.
     const modelRow = host.querySelector<HTMLButtonElement>('[data-settings-row="translate-model"]')!;
@@ -655,9 +709,12 @@ describe("Settings v2 GeneralPage", () => {
       await revealGroup("start-page");
 
       const row = host.querySelector<HTMLElement>('[data-settings-row="open-on"]')!;
-      const select = row.querySelector<HTMLSelectElement>("select")!;
-      expect(select.value).toBe("p:health/home");
-      expect([...select.options].some((o) => o.disabled)).toBe(false);
+      const select = row.querySelector<HTMLButtonElement>("[data-settings-select]")!;
+      expect(select.dataset.value).toBe("p:health/home");
+      await act(async () => select.click());
+      const options = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+      expect(options.some((o) => o.disabled)).toBe(false);
+      await act(async () => select.click());
       expect(row.textContent).not.toContain("isn't available");
     } finally {
       keepStartPage("");

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_outbound_preview_to">送信先</string>
+    <string name="chat_outbound_preview_subject">件名</string>
+    <string name="chat_outbound_preview_mentions">メンション</string>
+    <string name="chat_outbound_preview_sender">送信元</string>
+    <string name="chat_outbound_preview_attachments">添付</string>
+    <string name="chat_outbound_preview_reply">引用</string>
+    <string name="chat_outbound_preview_body">メッセージ</string>
+    <string name="chat_tasks_message_destination_fallback">この会話</string>
+</resources>

@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net/netip"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -166,8 +168,9 @@ func readTailLines(path string, maxLines int) ([]string, error) {
 }
 
 const (
-	pathFirst = `[^ \t\r\n"'<>|;,:,\(\)\[\]]`
-	pathRest  = `[^\t\r\n"'<>|;,:,\(\)\[\]]`
+	pathFirst      = `[^ \t\r\n"'<>|;,:,\(\)\[\]]`
+	pathRest       = `[^\t\r\n"'<>|;,:,\(\)\[\]]`
+	sshBracketHost = `\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9._-]+)?\]`
 )
 
 var (
@@ -181,13 +184,15 @@ var (
 	// and C:\Program Files\Persona\status.json, including spaces in path segments.
 	reWinDrivePath = regexp.MustCompile(`\b[A-Za-z]:(?:\\{1,2}|/)` + pathFirst + pathRest + `*`)
 	// reSSHUserAtHost matches user@host[:port|:path] SSH targets (including bracketed IPv6
-	// hosts) and login-style account names.
-	reSSHUserAtHost = regexp.MustCompile(`(^|[\s"'=(,:;{\[])[A-Za-z0-9][A-Za-z0-9._-]*@(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9][A-Za-z0-9._-]*)(?::[0-9]{1,5}|:[^\s"'<>]+)?`)
-	// reSSHHostAbsPath matches host:~/dir and host:/abs/dir SSH/rsync targets, including an
-	// already-redacted user@host marker followed by a path.
-	reSSHHostAbsPath = regexp.MustCompile(`(?:\b[A-Za-z0-9][A-Za-z0-9._-]*|\[REDACTED_SSH\]):~?/` + pathFirst + pathRest + `*`)
-	// reSSHHostRelPath matches scp/rsync relative targets such as host:backups/hub.
-	reSSHHostRelPath = regexp.MustCompile(`(?:\b[A-Za-z0-9][A-Za-z0-9._-]*|\[REDACTED_SSH\]):[A-Za-z0-9._-]+/` + pathFirst + pathRest + `*`)
+	// hosts with optional zone IDs or IPv4-mapped tails, and bare :: IPv6 literals) and
+	// login-style account names.
+	reSSHUserAtHost = regexp.MustCompile(`(^|[\s"'=(,:;{\[])[A-Za-z0-9][A-Za-z0-9._-]*@(?:` + sshBracketHost + `|::[0-9A-Fa-f:.]*(?:%[A-Za-z0-9._-]+)?|[A-Za-z0-9][A-Za-z0-9._-]*)(?::[0-9]{1,5}|:[^\s"'<>]+)?`)
+	// reSSHHostAbsPath matches host:~/dir and host:/abs/dir SSH/rsync targets, including
+	// bracketed IPv6 hosts and already-redacted user@host markers followed by a path.
+	reSSHHostAbsPath = regexp.MustCompile(`(?:\b[A-Za-z0-9][A-Za-z0-9._-]*|` + sshBracketHost + `|\[REDACTED_SSH\]):~?/` + pathFirst + pathRest + `*`)
+	// reSSHHostRelPath matches scp/rsync relative targets such as host:backups/hub or
+	// [2001:db8::1]:backups/hub.
+	reSSHHostRelPath = regexp.MustCompile(`(?:\b[A-Za-z0-9][A-Za-z0-9._-]*|` + sshBracketHost + `|\[REDACTED_SSH\]):[A-Za-z0-9._-]+/` + pathFirst + pathRest + `*`)
 	// reHostContext matches host-like tokens after common connection phrases (hostnames with
 	// a dot, hyphen, digit or localhost), preserving the leading phrase.
 	reHostContext = regexp.MustCompile(`(?i)(\b(?:connect(?:ing)? to|dial(?:ing)?(?:\s+(?:tcp|udp))?|to host|hostname|host|ssh|scp|rsync)\s+)(?:[A-Za-z0-9][A-Za-z0-9._-]*[.-][A-Za-z0-9._-]*|[A-Za-z0-9][A-Za-z0-9._-]*[0-9][A-Za-z0-9._-]*|localhost)\b`)
@@ -224,51 +229,188 @@ var (
 	reHostPort = regexp.MustCompile(`\b[A-Za-z][A-Za-z0-9._-]*:[0-9]{1,5}\b`)
 	// reIPv4 matches IPv4 addresses with an optional port.
 	reIPv4 = regexp.MustCompile(`\b(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}(?::[0-9]{1,5})?\b`)
-	// reIPv6Bracket matches bracketed IPv6 literals with an optional port.
-	reIPv6Bracket = regexp.MustCompile(`\[(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}\](?::[0-9]{1,5})?`)
-	// reIPv6Bare matches the pure body of an unbracketed IPv6 literal (full eight groups,
-	// compressed :: forms, leading ::, optional zone ID). Boundary checks live in
-	// redactBareIPv6 so surrounding delimiters are never consumed and non-hex letters cannot
-	// be mistaken for separators.
-	reIPv6Bare = regexp.MustCompile(`(?i)(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}(?::[0-9]{1,5})?|(?:[0-9a-f]{1,4}:){1,7}:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?|::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?)(?:%[A-Za-z0-9._-]+)?`)
 	// rePortPhrase matches "port 22" style phrases so SSH/DB ports are never echoed.
 	rePortPhrase = regexp.MustCompile(`(?i)\bport\s+[0-9]{1,5}\b`)
-	// reMarkerPort drops a port that trails an already-redacted marker so repeated redaction stays idempotent.
-	reMarkerPort = regexp.MustCompile(`(\[REDACTED[^\]]*\]):[0-9]{1,5}\b`)
+	// reMarkerPort drops a valid port that trails an already-redacted marker so repeated
+	// redaction stays idempotent while out-of-range numeric suffixes stay preserved.
+	reMarkerPort = regexp.MustCompile(`(\[REDACTED[^\]]*\]):([0-9]{1,5})\b`)
 	// reUnixPath matches absolute and home-relative Unix paths (including path segments with
 	// spaces) after a boundary so URL host/path pairs without a scheme are not partially preserved.
 	reUnixPath = regexp.MustCompile(`(^|[\s"'=(,:;\[\]{}])((?:~[A-Za-z0-9._-]*)?/` + pathFirst + pathRest + `*)`)
 )
 
-func isIPv6WordByte(b byte) bool {
-	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == ':'
+func redactMarkerPort(s string) string {
+	return reMarkerPort.ReplaceAllStringFunc(s, func(m string) string {
+		sub := reMarkerPort.FindStringSubmatch(m)
+		if len(sub) < 3 {
+			return m
+		}
+		port, err := strconv.Atoi(sub[2])
+		if err != nil || port < 1 || port > 65535 {
+			return m
+		}
+		return sub[1]
+	})
+}
+
+func isIPv6Delimiter(b byte) bool {
+	if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+		return false
+	}
+	switch b {
+	case '.', ':', '_', '%', '-':
+		return false
+	}
+	return true
+}
+
+func redactIPv6Candidate(cand string) (string, bool) {
+	if cand == "" {
+		return "", false
+	}
+	if addr, err := netip.ParseAddr(cand); err == nil && addr.Is6() {
+		return "[REDACTED_HOST]", true
+	}
+	idx := strings.LastIndexByte(cand, ':')
+	if idx <= 0 || idx == len(cand)-1 {
+		return "", false
+	}
+	portStr := cand[idx+1:]
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return "", false
+		}
+	}
+	addr, err := netip.ParseAddr(cand[:idx])
+	if err != nil || !addr.Is6() {
+		return "", false
+	}
+	if port, err := strconv.Atoi(portStr); err == nil && port >= 1 && port <= 65535 {
+		return "[REDACTED_HOST]", true
+	}
+	return "[REDACTED_HOST]" + cand[idx:], true
+}
+
+func redactIPv6Token(tok string) (string, bool) {
+	end := len(tok)
+	for end > 0 {
+		c := tok[end-1]
+		if c == '.' || c == '!' || c == '?' {
+			end--
+			continue
+		}
+		if c == ':' && !(end >= 2 && tok[end-2] == ':') {
+			end--
+			continue
+		}
+		break
+	}
+	work := tok[:end]
+	suffix := tok[end:]
+	if rep, ok := redactIPv6Candidate(work); ok {
+		return rep + suffix, true
+	}
+	for i := 0; i < len(work); i++ {
+		if work[i] != ':' {
+			continue
+		}
+		if i+1 < len(work) && work[i+1] == ':' {
+			break
+		}
+		if i == 0 || i+1 >= len(work) {
+			continue
+		}
+		if rep, ok := redactIPv6Candidate(work[i+1:]); ok {
+			return work[:i+1] + rep + suffix, true
+		}
+	}
+	return "", false
+}
+
+func bracketPortEnd(s string, start int) (int, bool) {
+	if start >= len(s) || s[start] != ':' {
+		return 0, false
+	}
+	i := start + 1
+	j := i
+	for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+		j++
+	}
+	if j-i < 1 || j-i > 5 {
+		return 0, false
+	}
+	port, err := strconv.Atoi(s[i:j])
+	if err != nil || port < 1 || port > 65535 {
+		return 0, false
+	}
+	return j, true
+}
+
+func redactBracketedIPv6(s string) string {
+	var b strings.Builder
+	i := 0
+	changed := false
+	for i < len(s) {
+		if s[i] != '[' {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		rel := strings.IndexByte(s[i+1:], ']')
+		if rel < 0 {
+			b.WriteString(s[i:])
+			break
+		}
+		closeIdx := i + 1 + rel
+		inner := s[i+1 : closeIdx]
+		if addr, err := netip.ParseAddr(inner); err == nil && addr.Is6() {
+			end := closeIdx + 1
+			if next, ok := bracketPortEnd(s, end); ok {
+				end = next
+			}
+			b.WriteString("[REDACTED_HOST]")
+			i = end
+			changed = true
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	if !changed {
+		return s
+	}
+	return b.String()
 }
 
 func redactBareIPv6(s string) string {
-	locs := reIPv6Bare.FindAllStringIndex(s, -1)
-	if len(locs) == 0 {
-		return s
-	}
 	var b strings.Builder
-	last := 0
-	replaced := false
-	for _, loc := range locs {
-		start, end := loc[0], loc[1]
-		if start > 0 && isIPv6WordByte(s[start-1]) {
+	i := 0
+	changed := false
+	for i < len(s) {
+		if isIPv6Delimiter(s[i]) {
+			b.WriteByte(s[i])
+			i++
 			continue
 		}
-		if end < len(s) && isIPv6WordByte(s[end]) {
-			continue
+		j := i
+		for j < len(s) && !isIPv6Delimiter(s[j]) {
+			j++
 		}
-		b.WriteString(s[last:start])
-		b.WriteString("[REDACTED_HOST]")
-		last = end
-		replaced = true
+		tok := s[i:j]
+		if strings.ContainsRune(tok, ':') {
+			if rep, ok := redactIPv6Token(tok); ok {
+				b.WriteString(rep)
+				changed = true
+				i = j
+				continue
+			}
+		}
+		b.WriteString(tok)
+		i = j
 	}
-	if !replaced {
+	if !changed {
 		return s
 	}
-	b.WriteString(s[last:])
 	return b.String()
 }
 
@@ -411,7 +553,7 @@ func RedactToolText(s string) string {
 	out = reSSHUserAtHost.ReplaceAllString(out, "${1}[REDACTED_SSH]")
 	out = reSSHHostAbsPath.ReplaceAllString(out, "[REDACTED_SSH]")
 	out = reSSHHostRelPath.ReplaceAllString(out, "[REDACTED_SSH]")
-	out = reIPv6Bracket.ReplaceAllString(out, "[REDACTED_HOST]")
+	out = redactBracketedIPv6(out)
 	out = redactBareIPv6(out)
 	out = redactHostPortPhrase(reHostPortPhrase, out)
 	out = redactServerPortPhrase(reServerPortPhrase, out)
@@ -425,9 +567,163 @@ func RedactToolText(s string) string {
 	out = reHostPort.ReplaceAllString(out, "[REDACTED_HOST]")
 	out = reIPv4.ReplaceAllString(out, "[REDACTED_HOST]")
 	out = rePortPhrase.ReplaceAllString(out, "[REDACTED_PORT]")
-	out = reMarkerPort.ReplaceAllString(out, "$1")
+	out = redactMarkerPort(out)
 	out = reUnixPath.ReplaceAllString(out, "${1}[REDACTED_PATH]")
 	return out
+}
+
+// emittedRedactionMarkers is the exact closed set of redaction markers emitted by this package.
+// Only these exact tokens are skipped during config-literal, host, and word redaction so forged
+// uppercase bracketed text such as "[REDACTED_VAULT]" is still scrubbed.
+var emittedRedactionMarkers = [...]string{
+	"[REDACTED]",
+	"[REDACTED_HOST]",
+	"[REDACTED_PATH]",
+	"[REDACTED_PEM]",
+	"[REDACTED_PORT]",
+	"[REDACTED_SSH]",
+	"[REDACTED_URL]",
+}
+
+// redactedMarkerEnd returns the exclusive end index if s[i:] starts with one of the exact
+// redaction markers emitted by this package.
+func redactedMarkerEnd(s string, i int) (int, bool) {
+	if i >= len(s) || s[i] != '[' || !strings.HasPrefix(s[i:], "[REDACTED") {
+		return 0, false
+	}
+	rest := s[i:]
+	for _, m := range emittedRedactionMarkers {
+		if strings.HasPrefix(rest, m) {
+			return i + len(m), true
+		}
+	}
+	return 0, false
+}
+
+func isHostTokenByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '.' || b == '_' || b == '-'
+}
+
+func isWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_'
+}
+
+// replaceLiteralSkippingMarkers replaces secret with token in a single O(n) pass while skipping
+// existing "[REDACTED...]" markers verbatim.
+func replaceLiteralSkippingMarkers(s, secret, token string) string {
+	secret = strings.TrimSpace(secret)
+	if len(secret) < 2 || !strings.Contains(s, secret) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	changed := false
+	for i := 0; i < len(s); {
+		if end, ok := redactedMarkerEnd(s, i); ok {
+			b.WriteString(s[i:end])
+			i = end
+			continue
+		}
+		if strings.HasPrefix(s[i:], secret) {
+			b.WriteString(token)
+			i += len(secret)
+			changed = true
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	if !changed {
+		return s
+	}
+	return b.String()
+}
+
+// replaceHostToken replaces standalone occurrences of host (with optional :port) in a single O(n)
+// linear pass. Existing "[REDACTED...]" markers are skipped verbatim, right boundaries are checked
+// without being consumed (so adjacent occurrences such as "host/host:22" are both scrubbed in one
+// pass), and emitted replacement tokens are never re-scanned.
+func replaceHostToken(s, host, token string) string {
+	host = strings.TrimSpace(host)
+	if len(host) < 2 || !strings.Contains(s, host) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	changed := false
+	for i := 0; i < len(s); {
+		if end, ok := redactedMarkerEnd(s, i); ok {
+			b.WriteString(s[i:end])
+			i = end
+			continue
+		}
+		if (i == 0 || !isHostTokenByte(s[i-1])) && strings.HasPrefix(s[i:], host) {
+			end := i + len(host)
+			if end < len(s) && s[end] == ':' {
+				dStart := end + 1
+				dEnd := dStart
+				for dEnd < len(s) && s[dEnd] >= '0' && s[dEnd] <= '9' && dEnd-dStart <= 5 {
+					dEnd++
+				}
+				if dEnd-dStart >= 1 && dEnd-dStart <= 5 && (dEnd == len(s) || !isHostTokenByte(s[dEnd])) {
+					end = dEnd
+				}
+			}
+			if end == len(s) || !isHostTokenByte(s[end]) {
+				b.WriteString(token)
+				i = end
+				changed = true
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	if !changed {
+		return s
+	}
+	return b.String()
+}
+
+// replaceWordToken replaces whole-word occurrences of word in a single O(n) pass while skipping
+// existing "[REDACTED...]" markers verbatim so configured user aliases such as "REDACTED_SSH"
+// never double-wrap an existing marker.
+func replaceWordToken(s, word, token string) string {
+	word = strings.TrimSpace(word)
+	if len(word) < 2 || !strings.Contains(s, word) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	changed := false
+	for i := 0; i < len(s); {
+		if end, ok := redactedMarkerEnd(s, i); ok {
+			b.WriteString(s[i:end])
+			i = end
+			continue
+		}
+		if (i == 0 || !isWordByte(s[i-1])) && strings.HasPrefix(s[i:], word) {
+			end := i + len(word)
+			if end == len(s) || !isWordByte(s[end]) {
+				b.WriteString(token)
+				i = end
+				changed = true
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	if !changed {
+		return s
+	}
+	return b.String()
 }
 
 // RedactToolTextForConfig applies RedactToolText, then also removes the exact configured
@@ -437,45 +733,26 @@ func RedactToolTextForConfig(s string, cfg Config) string {
 	if s == "" {
 		return ""
 	}
-	out := RedactToolText(s)
-	replace := func(secret, token string) {
-		secret = strings.TrimSpace(secret)
-		if len(secret) < 2 {
-			return
-		}
-		out = strings.ReplaceAll(out, secret, token)
-	}
-	replaceHost := func(host, token string) {
-		host = strings.TrimSpace(host)
-		if len(host) < 2 {
-			return
-		}
-		re := regexp.MustCompile(regexp.QuoteMeta(host) + `(?::[0-9]{1,5})?`)
-		out = re.ReplaceAllString(out, token)
-	}
-	replaceWord := func(word, token string) {
-		word = strings.TrimSpace(word)
-		if len(word) < 2 {
-			return
-		}
-		re := regexp.MustCompile(`\b` + regexp.QuoteMeta(word) + `\b`)
-		out = re.ReplaceAllString(out, token)
-	}
-	replace(cfg.StatusFile, "[REDACTED_PATH]")
-	replace(cfg.LogFile, "[REDACTED_PATH]")
+	base := RedactToolText(s)
+	out := base
+	out = replaceLiteralSkippingMarkers(out, cfg.StatusFile, "[REDACTED_PATH]")
+	out = replaceLiteralSkippingMarkers(out, cfg.LogFile, "[REDACTED_PATH]")
 	if cfg.Mode == ModeBuiltin {
+		out = replaceLiteralSkippingMarkers(out, cfg.Builtin.BackupDir, "[REDACTED_PATH]")
+		out = replaceLiteralSkippingMarkers(out, cfg.Builtin.PersonaHome, "[REDACTED_PATH]")
+		out = replaceLiteralSkippingMarkers(out, cfg.Builtin.PgBinDir, "[REDACTED_PATH]")
 		if cfg.Builtin.Remote.Enabled() {
+			out = replaceLiteralSkippingMarkers(out, cfg.Builtin.Remote.Dir(), "[REDACTED_SSH]")
 			host := cfg.Builtin.Remote.Host()
-			replaceHost(host, "[REDACTED_SSH]")
+			out = replaceHostToken(out, host, "[REDACTED_SSH]")
 			if at := strings.LastIndexByte(host, '@'); at > 0 {
-				replaceHost(host[at+1:], "[REDACTED_SSH]")
-				replaceWord(host[:at], "[REDACTED_SSH]")
+				out = replaceHostToken(out, host[at+1:], "[REDACTED_SSH]")
+				out = replaceWordToken(out, host[:at], "[REDACTED_SSH]")
 			}
-			replace(cfg.Builtin.Remote.Dir(), "[REDACTED_SSH]")
 		}
-		replace(cfg.Builtin.BackupDir, "[REDACTED_PATH]")
-		replace(cfg.Builtin.PersonaHome, "[REDACTED_PATH]")
-		replace(cfg.Builtin.PgBinDir, "[REDACTED_PATH]")
+	}
+	if out != base {
+		out = RedactToolText(out)
 	}
 	return out
 }

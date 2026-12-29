@@ -45,7 +45,7 @@ registerHooks({
       if ([
         '../core/BackgroundActivity', '../core/ChatForwardWire', '../core/ChatSendFeedback',
         '../core/DictationLanguage', '../core/HubDictationWire', '../core/UnreadQuietRules', '../core/Markdown', '../core/PhoneInterfaceStyle',
-        './Wire', './ClientBootstrap', './AgentAttention', './SessionArchive', './SessionRelations', './AssistantView', './DemoRepository', './NavigationContext',
+        './Wire', './ClientBootstrap', './ClientConnectionObserver', './AgentAttention', './SessionArchive', './SessionRelations', './AssistantView', './DemoRepository', './NavigationContext',
         './ChatDraftStore', './HubRepository', './MutationStore', './TaskRouteCompat', './Compatibility',
         './InteractionDecision', '../core/RequestSource', '../core/ClientLocale', '../core/WorkPresentation', '../core/Domain', '../core/HubModules',
         '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent',
@@ -577,7 +577,7 @@ test('UI files wire module guards, keep lark extension visible, skip disabled ch
   assert.match(index, /dispatchXiaoYiRoute\(/);
   assert.match(indexHelpers, /if \(dest === 'todos'\) \{ host\.openSpace\(model\.todosPageVisible\(\) \? 'todo' : 'persona'\); return; \}/);
   assert.match(indexHelpers, /if \(dest === 'inbox'\) \{ host\.openSpace\(model\.inboxPageVisible\(\) \? 'inbox' : 'persona'\); return; \}/);
-  assert.match(index, /if \(this\.model\.mailModuleAllowed\(\)\) MenuItem\(\{content:tr\('mail_compose'\)\}\)/);
+  assert.match(index, /if \(this\.model\.mailModuleAllowed\(\) &&\s*\n?\s*this\.shellEntryVisible\('core\/inbox\.list-toolbar', 'core\/inbox\.compose'\)\) MenuItem\(\{content:tr\('mail_compose'\)\}\)/);
 
   // InboxWorkspace.ets & InboxWorkspacePage.ets mail module guard keeps stored items readable & blocks openMailCompose
   assert.match(inboxPage, /this\.model\.mailModuleAllowed\(\)/);

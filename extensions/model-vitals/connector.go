@@ -47,7 +47,7 @@ var metricNotes = []string{
 }
 
 var nodeNotes = []string{
-	"Error summaries are generated from parse error counts and partial-snapshot flags only; host paths and raw log text are never included.",
+	"Error summaries are generated from parse error counts, partial-snapshot flags, and classified sync outcomes only; host paths and raw log text are never included.",
 }
 
 func invalidArgs(msg string) error {
@@ -130,7 +130,7 @@ var connectorToolList = []wire.ConnectorTool{
 	},
 	{
 		Name:        toolNodes,
-		Description: "Read-only list of each selected computer's Model Vitals collection status: online, offline, or pending, last sync time, steps today and retained, parse error count, partial snapshot flag, and a sanitized error summary. Host paths and raw log text are never included.",
+		Description: "Read-only list of each selected computer's Model Vitals collection status: online, offline, or pending, last sync time, latest sync attempt time, consecutive sync failure count, steps today and retained, parse error count, partial snapshot flag, and a sanitized error summary. Host paths and raw log text are never included.",
 		InputSchema: mustToolSchema(map[string]any{
 			"type":                 "object",
 			"additionalProperties": false,
@@ -687,6 +687,7 @@ func (a *app) toolNodes(ctx context.Context, args nodesArgs) (string, error) {
 			Status:        status,
 			Online:        status == "online",
 			Synced:        ms.HasRecord,
+			SyncFailures:  ms.SyncFailures,
 			StepsToday:    sumRowSteps(ms.Rows, ds.Today),
 			StepsRetained: sumRowSteps(ms.Rows, ""),
 			Errors:        ms.Errors,
@@ -696,6 +697,10 @@ func (a *app) toolNodes(ctx context.Context, args nodesArgs) (string, error) {
 		if ms.HasRecord && !ms.SyncedAt.IsZero() {
 			formatted := ms.SyncedAt.In(ds.Loc).Format(time.RFC3339)
 			entry.SyncedAt = &formatted
+		}
+		if !ms.LastAttemptAt.IsZero() {
+			formatted := ms.LastAttemptAt.In(ds.Loc).Format(time.RFC3339)
+			entry.LastAttemptAt = &formatted
 		}
 		entries = append(entries, entry)
 	}
@@ -735,8 +740,8 @@ func (a *app) cachedKnownMachines() []hubMachine {
 
 func (a *app) connectorStatus(_ context.Context) wire.ConnectorStatus {
 	ds := a.buildModelDataset(a.cachedKnownMachines())
-	todaySteps, retainedSteps, online, synced, withErrors := stepsByMachine(ds)
-	account := fmtAccountSummary(ds.Configured, online, synced, todaySteps, retainedSteps, withErrors)
+	todaySteps, retainedSteps, online, synced, withErrors, withSyncFailures := stepsByMachine(ds)
+	account := fmtAccountSummaryDetailed(ds.Configured, online, synced, todaySteps, retainedSteps, withErrors, withSyncFailures)
 	st := wire.ConnectorStatus{Account: account}
 	if ds.Configured == 0 {
 		st.State = wire.ConnectorStateNotConfigured
@@ -758,7 +763,26 @@ func (a *app) connectorStatus(_ context.Context) wire.ConnectorStatus {
 			Subject: wire.SyncSubject("mv_" + subjectHash(ms.ID)),
 			Stage:   wire.SyncStageIncremental,
 		}
+		attemptAt := ms.SyncedAt
+		if !ms.LastAttemptAt.IsZero() {
+			attemptAt = ms.LastAttemptAt
+		}
 		switch {
+		case ms.SyncFailures > 0:
+			sh.State = wire.SyncStateDegraded
+			sh.Code = ms.SyncErrorCode
+			if !sh.Code.Valid() {
+				sh.Code = wire.SyncReadCodeFailed
+			}
+			sh.Failures = int(min(ms.SyncFailures, 1_000_000))
+			sh.Sustained = isSustainedSyncFailure(ms.SyncFailures, ms.FailureSince, ds.Now)
+			sh.LastAttemptAt = attemptAt
+			if !ms.FailureSince.IsZero() {
+				sh.FailureSince = ms.FailureSince
+			}
+			if ms.HasRecord {
+				sh.LastSuccessAt = ms.SyncedAt
+			}
 		case ms.HasRecord && (ms.Errors > 0 || ms.Partial):
 			sh.State = wire.SyncStatePartialFailure
 			if ms.Errors > 0 {
@@ -767,17 +791,17 @@ func (a *app) connectorStatus(_ context.Context) wire.ConnectorStatus {
 				sh.Failures = int(fails)
 			}
 			sh.LastSuccessAt = ms.SyncedAt
-			sh.LastAttemptAt = ms.SyncedAt
+			sh.LastAttemptAt = attemptAt
 		case ms.status() != "online":
 			sh.State = wire.SyncStateDegraded
 			if ms.HasRecord {
 				sh.LastSuccessAt = ms.SyncedAt
-				sh.LastAttemptAt = ms.SyncedAt
 			}
+			sh.LastAttemptAt = attemptAt
 		default:
 			sh.State = wire.SyncStateHealthy
 			sh.LastSuccessAt = ms.SyncedAt
-			sh.LastAttemptAt = ms.SyncedAt
+			sh.LastAttemptAt = attemptAt
 		}
 		health = append(health, sh)
 	}
@@ -790,7 +814,25 @@ func (a *app) connectorStatus(_ context.Context) wire.ConnectorStatus {
 	return st
 }
 
+func syncSustainedWindow() time.Duration {
+	return max(syncSustainedMinDuration, 2*hubSyncInterval)
+}
+
+// isSustainedSyncFailure enforces the frequent-source contract in docs/extensions/subscriptions.md:
+// a sync outage is sustained only after at least syncSustainedFailureThreshold consecutive failures
+// spanning at least max(10m, 2*hubSyncInterval).
+func isSustainedSyncFailure(failures int64, failureSince, now time.Time) bool {
+	if failures < syncSustainedFailureThreshold || failureSince.IsZero() || now.IsZero() {
+		return false
+	}
+	return now.Sub(failureSince) >= syncSustainedWindow()
+}
+
 func fmtAccountSummary(configured, online, synced int, todaySteps, retainedSteps int64, withErrors int) string {
+	return fmtAccountSummaryDetailed(configured, online, synced, todaySteps, retainedSteps, withErrors, 0)
+}
+
+func fmtAccountSummaryDetailed(configured, online, synced int, todaySteps, retainedSteps int64, withErrors, withSyncFailures int) string {
 	var b strings.Builder
 	b.WriteString(strconv.Itoa(configured))
 	b.WriteString(" configured, ")
@@ -806,6 +848,11 @@ func fmtAccountSummary(configured, online, synced int, todaySteps, retainedSteps
 		b.WriteString("; ")
 		b.WriteString(strconv.Itoa(withErrors))
 		b.WriteString(" with scan errors")
+	}
+	if withSyncFailures > 0 {
+		b.WriteString("; ")
+		b.WriteString(strconv.Itoa(withSyncFailures))
+		b.WriteString(" failing sync")
 	}
 	return b.String()
 }

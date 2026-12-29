@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -51,10 +53,10 @@ func recordedHandoffTarget(t *testing.T, out map[string]any) SessionRef {
 	return SessionRef{MachineID: machine, SessionID: sid}
 }
 
-func recordedChainForSession(h *inboxHub, it *InboxItem, kind, sid string) []InboxChainEntry {
+func recordedChainForSession(h *inboxHub, it *record.InboxItem, kind, sid string) []record.InboxChainEntry {
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
-	var out []InboxChainEntry
+	var out []record.InboxChainEntry
 	for _, e := range it.Chain {
 		if e.Kind == kind && e.Link != nil && e.Link.SessionID == sid {
 			out = append(out, e)
@@ -65,7 +67,7 @@ func recordedChainForSession(h *inboxHub, it *InboxItem, kind, sid string) []Inb
 
 // recordedProcessingSnapshot includes the state that recording a hand-off must leave alone. JSON gives the pointer
 // fields a deep, deterministic snapshot rather than one that would change with the item.
-func recordedProcessingSnapshot(h *inboxHub, it *InboxItem) string {
+func recordedProcessingSnapshot(h *inboxHub, it *record.InboxItem) string {
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
 	return string(rawJSON(map[string]any{
@@ -91,7 +93,7 @@ func TestInboxRecordOfferedConversationCanWriteBack(t *testing.T) {
 	d.add("server", "Studio")
 	h.Service.devs = d
 	machine, _ := h.Service.fleetMachine("server")
-	d.setSessions(machine.ID, []proto.Session{{SessionID: "side-chat", Cwd: machine.assistantCwd(), Title: "Project notes", Status: proto.StatusIdle}})
+	d.setSessions(machine.ID, []proto.Session{{SessionID: "side-chat", Cwd: machine.AssistantCwd(), Title: "Project notes", Status: proto.StatusIdle}})
 	offers, _ := h.Service.inboxHandoffOffers(t.Context(), it, "en", nil)
 	if len(offers.Conversations) != 1 {
 		t.Fatalf("expected an existing conversation, got %+v", offers.Conversations)
@@ -110,10 +112,10 @@ func TestInboxRecordOfferedConversationCanWriteBack(t *testing.T) {
 		t.Fatal("recording twice changed the processing state or wrote two hand-offs")
 	}
 	h.Service.inbox.Hold()
-	_, from, err := h.Service.inbox.handedItem(it.ID, want.SessionID)
+	from, refusal := record.HandedTo(it, it.ID, want.SessionID)
 	h.Service.inbox.Release()
-	if err != nil || from == nil || *from != want {
-		t.Fatalf("write-back from the offered conversation: %+v, %v", from, err)
+	if refusal != "" || from == nil || *from != want {
+		t.Fatalf("write-back from the offered conversation: %+v, %v", from, refusal)
 	}
 }
 
@@ -454,7 +456,7 @@ func TestInboxRecordHandoffConversationCanSuggest(t *testing.T) {
 	agent, handling := it.Agent, it.Handling
 	entry := it.Chain[len(it.Chain)-1]
 	h.Service.inbox.Release()
-	if g == nil || g.Version != 1 || g.Kind != SuggestReply || g.Text != "可以，周五上午给你" ||
+	if g == nil || g.Version != 1 || g.Kind != record.SuggestReply || g.Text != "可以，周五上午给你" ||
 		g.Conversation == nil || g.Conversation.MachineID != "server" || g.Conversation.SessionID != session {
 		t.Fatalf("suggestion does not name the recorded conversation: %+v", g)
 	}
@@ -540,17 +542,17 @@ func TestInboxRecordHandoffOnAFiledItem(t *testing.T) {
 // chain entry (the de-duplication is per session, not per kind).
 func TestInboxRecordHandoffKeepsTheLatest(t *testing.T) {
 	h, _, it := handoffHub(t)
-	for i := range handoffsMax + 2 {
+	for i := range ledger.HandoffsMax + 2 {
 		session := "latest-" + string(rune('a'+i))
 		mustRecordSessionHandoff(t, h, it.ID,
 			recordedHandoffBody("server", session, "conversation", "第几次", "20000000-0000-4000-8000-00000000010"+string(rune('0'+i))))
 	}
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
-	if len(it.Handoffs) != handoffsMax {
+	if len(it.Handoffs) != ledger.HandoffsMax {
 		t.Fatalf("%d hand-offs kept", len(it.Handoffs))
 	}
-	if last := it.Handoffs[len(it.Handoffs)-1].SessionID; last != "latest-"+string(rune('a'+handoffsMax+1)) {
+	if last := it.Handoffs[len(it.Handoffs)-1].SessionID; last != "latest-"+string(rune('a'+ledger.HandoffsMax+1)) {
 		t.Fatalf("the latest hand-off is %q", last)
 	}
 	entries := 0
@@ -559,8 +561,8 @@ func TestInboxRecordHandoffKeepsTheLatest(t *testing.T) {
 			entries++
 		}
 	}
-	if entries != handoffsMax+2 {
-		t.Fatalf("%d chain entries for %d sessions", entries, handoffsMax+2)
+	if entries != ledger.HandoffsMax+2 {
+		t.Fatalf("%d chain entries for %d sessions", entries, ledger.HandoffsMax+2)
 	}
 }
 

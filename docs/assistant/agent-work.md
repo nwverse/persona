@@ -482,7 +482,9 @@ later without sending.
 ### Upstream invalid argument
 
 - The model service can answer a turn that planned tool calls with its bare generic HTTP 400: `INVALID_ARGUMENT (code 400):
-  Request contains an invalid argument.`, a provider error of `{"code": 400, "message": "Request contains an invalid
+  Request contains an invalid argument.` (or wrapped by Antigravity's transport prefix `transport error (InvalidArgument, HTTP
+  400): Request contains an invalid argument.`, alone, wrapping `INVALID_ARGUMENT (code 400): ...`, or after `API error
+  (attempt N): `), a provider error of `{"code": 400, "message": "Request contains an invalid
   argument.", "status": "INVALID_ARGUMENT"}` with no `details` (no `ErrorInfo` reason, no `BadRequest` field violation). None
   of the planned calls ran, and the same conversation usually goes on when asked again. The companion published every 4xx
   as `turn_error_kind: "user"` (#11742) and the word `400` is permanent for `modelretry.Permanent`, so the card read as a
@@ -590,7 +592,7 @@ default, what to call something) the Agent can go on with its own judgment inste
   back to the terminal; the message names the minutes it actually waited. Both times are kept with the card, and a
   restart restores pending resumable cards with them, so the first check after a restart answers what came due
   meanwhile. Turning the setting on applies to questions already waiting too.
-- **Answers first win**: the timeout claims the card the way any answer does (`resolve`, under the fleet lock). An
+- **Answers first win**: the timeout claims the card the way any answer does (`resolve`, under the cards' lock). An
   answer from the owner, a supervisor or the assistant that came first stays, and a later one finds the card answered.
 
 Code: `server/internal/assistant/ask_timeout.go`; tests `ask_timeout_test.go`.

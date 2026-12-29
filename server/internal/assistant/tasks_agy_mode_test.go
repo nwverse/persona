@@ -15,7 +15,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -676,7 +678,7 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 
 		// 5. Inbox item agent session (even without origin book entry) and literal "inbox" are blocked.
 		s.inbox.Hold()
-		s.inbox.look().Items()["item-1"] = &InboxItem{ID: "item-1", Agent: &InboxAgent{SessionID: "inbox-agent-sess"}}
+		s.inbox.look().Items()["item-1"] = &record.InboxItem{ID: "item-1", Agent: &record.InboxAgent{SessionID: "inbox-agent-sess"}}
 		s.inbox.Release()
 		putTodo(s, Todo{ID: "todo_inbox_item", Origin: "inbox-agent-sess"})
 		viaItem := agyDefaultsTask()
@@ -866,7 +868,7 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 		}{
 			{name: "readonly=true", edit: func(p *PlanTask) { p.Readonly = true; p.DoneWhen = nil }, wantRefused: true},
 			{name: "permission=plan", edit: func(p *PlanTask) { p.Permission = "plan" }, wantRefused: true},
-			{name: "work_mode=research", edit: func(p *PlanTask) { p.Brief = &TaskBrief{WorkModeNow: assistantwire.WorkModeResearch} }},
+			{name: "work_mode=research", edit: func(p *PlanTask) { p.Brief = &briefs.TaskBrief{WorkModeNow: assistantwire.WorkModeResearch} }},
 			{name: "workload=light", edit: func(p *PlanTask) { p.PlacementConstraints = &assistantwire.PlacementConstraints{Workload: "light"} }},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

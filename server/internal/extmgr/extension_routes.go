@@ -12,8 +12,9 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/net/http/httpguts"
+
 	"github.com/nwverse/persona/server/internal/extension"
-	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -462,11 +463,14 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid drain action or timeout"))
 			return
 		}
-		if req.RecordingWriter != "" {
-			manager := r.URL.Query().Get("manager")
-			if manager == "" || manager != h.opts.ManagerID || len(req.ExtensionIDs) != 1 ||
-				string(req.ExtensionIDs[0]) != recordingExtensionID || req.Action == extension.DrainActionResume {
-				writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid recording writer trial request"))
+		if h.opts.Runtime != nil {
+			report, handled, err := h.opts.Runtime.Drain(r.Context(), r.URL.Query().Get("manager"), req)
+			if err != nil {
+				writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", err)
+				return
+			}
+			if handled {
+				writeJSON(w, report)
 				return
 			}
 		}
@@ -905,34 +909,30 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		}
 		rest := strings.TrimPrefix(r.URL.Path, "/api/v1/extensions/"+id)
 		// /transcription/ and /meeting-audio/ are the manager's only: meeting audio never comes from an app.
-		_, _, voice := extwire.VoiceExtensionPath(r.URL.Path)
+		_, leaf, voice := extwire.VoiceExtensionPath(r.URL.Path)
+		provider := voice && hp != nil && hp.started != nil && len(hp.started.Full.Items("voice")) > 0
 		if hp == nil || hp.proxy == nil || hp.proc == nil || strings.HasPrefix(rest, "/-/") || transcriptionPath(rest) || meetingAudioPath(rest) ||
-			voice && hp.started != nil && len(hp.started.Full.Items("voice")) > 0 && !ps().servesVoice(hp.id) {
+			provider && !ps().servesVoice(hp.id) {
 			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
 			return
 		}
-		if err := h.dispatchHTTP(hp, w, r); err != nil {
+		end, err := hp.proc.BeginHTTP(r.Context())
+		if err != nil {
 			writeExtensionResponseErr(w, r, http.StatusBadGateway, fmt.Errorf("plugin %s is not answering: %w", id, err))
+			return
 		}
+		defer end()
+		h.setCallerHeaders(r)
+		p, _ := r.Context().Value(principalKey{}).(principal)
+		if provider && leaf == "ws" && r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
+			httpguts.HeaderValuesContainsToken(r.Header.Values("Connection"), "upgrade") &&
+			p.Role == roleFull && !p.Paired && p.Extension == "" && h.opts.AnswerableCalls != nil {
+			if calls := h.opts.AnswerableCalls(r.Context(), hp.id, h.usesHubCredential(hp.started)); calls != "" {
+				r.Header.Set("X-Persona-Answerable-Calls", calls)
+			}
+		}
+		hp.serveExtensionHTTP(w, r)
 	})
-}
-
-func (manager *Manager) dispatchHTTP(runtime *hubExtension, out http.ResponseWriter, req *http.Request) error {
-	end, err := runtime.proc.BeginHTTP(req.Context())
-	if err != nil {
-		return err
-	}
-	defer end()
-	if req.Context().Value(installationHTTP{}) != nil {
-		ctx, cancel := context.WithTimeout(req.Context(), host.ReadyWithin)
-		defer cancel()
-		if err := runtime.proc.Wait(ctx); err != nil {
-			return err
-		}
-	}
-	manager.setCallerHeaders(req)
-	runtime.serveExtensionHTTP(out, req)
-	return nil
 }
 
 // listCtx resolves the views with the request context.

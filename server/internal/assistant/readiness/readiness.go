@@ -296,6 +296,31 @@ func (c *Component) StartRefused(ctx context.Context, machine, launcher string, 
 	}
 }
 
+// InvalidateMachine drops cached Claude Code version, sign-in status and launcher inventory
+// for machine (all machines when empty), and clears any remembered claude_missing start refusal
+// on that machine so the next Assess re-probes immediately (for example, right after an
+// allowlisted agent CLI finishes installing).
+func (c *Component) InvalidateMachine(ctx context.Context, machine string) {
+	b := &c.ready
+	b.mu.Lock()
+	if machine == "" {
+		b.claude = nil
+		b.auth = nil
+	} else {
+		delete(b.claude, machine)
+		for target := range b.auth {
+			if target.machine == machine {
+				delete(b.auth, target)
+			}
+		}
+	}
+	b.mu.Unlock()
+	c.host.Models().InvalidateLauncherListCache(machine)
+	if cur := c.RecordNow(ctx).Start; cur != nil && (machine == "" || cur.Machine == machine) && cur.Code == proto.CodeClaudeMissing {
+		c.clearStart(ctx, *cur)
+	}
+}
+
 // clearStart forgets the remembered refusal st (when it is still the one kept).
 func (c *Component) clearStart(ctx context.Context, st readinessStart) {
 	if err := c.Update(ctx, func(r *Record) {
@@ -557,7 +582,15 @@ func (c *Component) readinessModel(ctx, rpcCtx context.Context, lang i18n.Lang, 
 		switch {
 		case h.Kind == models.ErrKindUsageLimit:
 			// The subscription's limit, used up: it recovers on its own, and says nothing once it reset.
-			if h.Unusable() {
+			limited := h.Unusable()
+			if limited && h.AgyQuota() {
+				if binding.Model != "" {
+					_, limited = c.host.Models().ModelQuotaUnavailable(ctx, d.ID, launcher, binding.Model)
+				} else {
+					limited = c.host.Models().AgyDefaultModelExhausted(ctx, d.ID, launcher, h.Agent)
+				}
+			}
+			if limited {
 				occurrence := h.CheckedAt.UTC().Format(time.RFC3339Nano)
 				if reset, ok := h.LimitReset(); ok {
 					occurrence = reset.UTC().Format(time.RFC3339Nano) // repeated checks of one reset window are one occurrence
@@ -705,9 +738,6 @@ func (c *Component) readinessClaude(ctx, rpcCtx context.Context, lang i18n.Lang,
 	problem := func(code, action string) ReadinessStep {
 		st := c.readinessStep(lang, StepClaude, StepProblem, code, d.Name, launcher, action)
 		st.Machine = d.ID
-		if code == proto.CodeClaudeMissing {
-			st.AltActions = []ReadinessAction{{ID: "connect_model"}}
-		}
 		return st
 	}
 	reconnecting := func() ReadinessStep {
@@ -791,7 +821,11 @@ func (c *Component) readinessClaude(ctx, rpcCtx context.Context, lang i18n.Lang,
 		// shows as soon as a start is refused (rec.Start above).
 		return ReadinessStep{ID: StepClaude, State: StepUnknown}
 	case seen.known && plain:
-		return problem(proto.CodeClaudeMissing, "install_claude")
+		st := problem(proto.CodeClaudeMissing, "install_claude")
+		if others, _ := c.signedOutOptions(rpcCtx, d.ID, "claude"); others > 0 {
+			st.AltActions = []ReadinessAction{{ID: "main_chat_model"}}
+		}
+		return st
 	}
 	// An old node with no self-check, or a launcher of its own that may find claude where the login shell does not.
 	return ReadinessStep{ID: StepClaude, State: StepUnknown}
@@ -1031,7 +1065,7 @@ func (c *Component) readinessLauncher(ctx context.Context, machine, launcher str
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	list, _, known, err := c.host.Models().MachineLaunchersOn(cctx, machine, "")
+	list, _, known, err := c.host.Models().MachineLaunchersOn(models.WithUnhidden(cctx, launcher), machine, "")
 	if err != nil {
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			// The caller's short readiness wait budget (e.g. Quick's WaitWarm) expired

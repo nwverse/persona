@@ -68,7 +68,7 @@ import type { WorkspaceTarget } from "./lib/workspace-target";
 import { ForwardHost } from "./views/shell/chat/ForwardHost";
 import { onOpenNewAgent, type NewAgentPreset } from "./lib/new-agent-open";
 import { closeHelp, useHelpOpen } from "./lib/shortcut-help";
-import { closePalette, openPalette, usePalette } from "./lib/palette";
+import { closePalette, openPalette, usePalette } from "./lib/palette-state";
 import { revealSidebar, sidebarRail, sidebarShown, useLayout } from "./lib/layout";
 import { useShellChromeMode } from "./lib/mac-chrome";
 import { useSidebarTransition, type MacContourDriver, type SidebarMode, preloadSidebarMotion } from "./lib/sidebar-transition";
@@ -177,7 +177,14 @@ const Palette: RootOverlay<"core/shell.search-and-command-palette"> = lazyPage((
 // the page until the next toast tries again.
 const ToastLift: RootOverlay<"ToastLift"> = lazyPage(() => import("./ui/toast-lift").then((m) => m.ToastLift));
 // the phone tab bar (lib/phone-nav.ts) loads only where it is drawn: a narrow screen that chose it
-const PhoneTabBar = lazyPage(() => import("./views/shell/navigation/PhoneTabBar").then((m) => m.PhoneTabBar));
+const PhoneTabBarContent = lazyPage(() => import("./views/shell/navigation/PhoneTabBar").then((m) => m.PhoneTabBar));
+function PhoneTabBar({ route }: { route: Route }) {
+  return (
+    <OverlayBoundary open onClose={() => {}} ownNotice>
+      <PhoneTabBarContent route={route} />
+    </OverlayBoundary>
+  );
+}
 // The settings Interface Layout preview renders the pure view through the public contract; keep the host module lazy.
 const PhoneTabBarPreview = lazyPage(() => import("./views/shell/navigation/PhoneTabBar").then((m) => m.PhoneTabBarView));
 function PhoneTabBarPreviewBridge(props: PhoneTabBarPreviewProps) {

@@ -272,9 +272,9 @@ type Registry struct {
 	// the manifest id alone never proves the source. Nil keeps the strict hub-ownership
 	// rule for every point.
 	HostClaim func(m *Manifest, source Source, verifiedOfficial bool, point, id string) bool
-	// MayRemove says why the installed extension id may not leave now, nil when it may: asked before it is uninstalled,
+	// MayRemove says why the installed extension of rec may not leave now, nil when it may: asked before it is uninstalled,
 	// whether its data stays or not, and before an upgrade or a rollback gives its slot another id. Nil: any may.
-	MayRemove func(ctx context.Context, id string) error
+	MayRemove func(ctx context.Context, rec Record) error
 
 	operationMu sync.Mutex // serializes package/record changes, including plan recovery and cleanup
 	planProblem error      // while a commit confirmation or package recovery is unresolved, no new writes; wait for a reload
@@ -420,20 +420,27 @@ func (r *Registry) addBuiltin(m *Manifest, dir string, enabled bool, translation
 	if r.extensions[m.ID] != nil {
 		return fmt.Errorf("plugin %q: duplicate id", m.ID)
 	}
-	var disabled []string
 	if standard {
 		if err := r.conflictsBuiltin(m); err != nil {
 			return err
 		}
-		disabled = m.StartsOff(nil, nil)
 	}
-	raw, _ := json.Marshal(m)
+	row := builtinRecord(m, standard)
+	row.Enabled = enabled
 	mutation := r.settingsWriteLocked(m.ID)
-	r.extensions[m.ID] = &Extension{Record: Record{ID: m.ID, Source: SourceBuiltin, Version: m.Version, Manifest: raw,
-		standardBuiltin: standard, DisabledContributions: disabled, Granted: m.Permissions, GrantedDigest: Digest(m), Enabled: enabled},
-		Manifest: m.Without(disabled), Full: m, Schema: schema, Dir: dir, L10n: translations, builtinDefaultEnabled: enabled}
+	r.extensions[m.ID] = &Extension{Record: row, Manifest: m.Without(row.DisabledContributions), Full: m,
+		Schema: schema, Dir: dir, L10n: translations, builtinDefaultEnabled: enabled}
 	mutation.finishLocked()
 	return nil
+}
+
+func builtinRecord(m *Manifest, standard bool) Record {
+	row := Record{ID: m.ID, Source: SourceBuiltin, standardBuiltin: standard}
+	if standard {
+		row.DisabledContributions = m.StartsOff(nil, nil)
+	}
+	row.adoptBuiltinManifest(m)
+	return row
 }
 
 // AddBuiltinTranslated is AddBuiltin for a manifest written in English, with its text in the other languages (a

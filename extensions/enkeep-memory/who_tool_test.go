@@ -3,45 +3,84 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
-func TestWhoToolSetQueryAndUndo(t *testing.T) {
+func TestWhoToolStoresFieldAndUndoRestoresIt(t *testing.T) {
 	r := dispRule("rule-who", ledger.StatusHard)
+	r.ConfirmedBy, r.HardReason = "user", ledger.HardUserConfirmed
 	a, _ := newDispositionApp(t, nil, r)
+	before := *r
 	out, err := callDecide(a, dispositionDecision{Action: "who", RuleID: r.ID,
 		Executors: []string{"main", "leader"}, ExpectedRevision: dispRev(0)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	query := func() map[string]any {
-		raw, _ := json.Marshal(correctionListArgs{RuleIDs: []string{r.ID}})
-		text, err := a.callTool(context.Background(), "enkeep_correction_list", raw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var response struct {
-			Rules []map[string]any `json:"rules"`
-		}
-		if err := json.Unmarshal([]byte(text), &response); err != nil {
-			t.Fatal(err)
-		}
-		return response.Rules[0]
+	got := a.ledgerSnapshot().Rules[r.ID]
+	if !reflect.DeepEqual(got.Executors, []string{"leader", "main"}) {
+		t.Fatalf("executors=%v", got.Executors)
 	}
-	got := query()
-	who, _ := got["who"].(map[string]any)
-	executors, _ := who["executors"].([]any)
-	if who["mode"] != "limited" || len(executors) != 2 || executors[0] != "leader" || executors[1] != "main" {
-		t.Fatalf("who query %+v", got["who"])
+	if got.ConfirmedBy != before.ConfirmedBy || got.HardReason != before.HardReason ||
+		got.ConfirmedAt != before.ConfirmedAt || got.Text != before.Text || got.Status != before.Status ||
+		got.UserConfirmedText != before.UserConfirmedText {
+		t.Fatalf("who changed authority or wording: %+v", got)
+	}
+	raw, _ := json.Marshal(correctionListArgs{RuleIDs: []string{r.ID}})
+	text, err := a.callTool(context.Background(), "enkeep_correction_list", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response struct {
+		Rules []map[string]any `json:"rules"`
+	}
+	if err := json.Unmarshal([]byte(text), &response); err != nil {
+		t.Fatal(err)
+	}
+	who, _ := response.Rules[0]["who"].(map[string]any)
+	if who["mode"] != "limited" || !reflect.DeepEqual(who["executors"], []any{"leader", "main"}) {
+		t.Fatalf("list who=%+v", response.Rules[0]["who"])
+	}
+	events, _, err := store.LoadApplicabilityCorrections(a.c.St.Dir)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("who wrote applicability events: %d err=%v", len(events), err)
 	}
 	if err := callUndo(a, out["op_id"].(string)); err != nil {
 		t.Fatal(err)
 	}
-	if _, present := query()["who"]; present {
-		t.Fatal("who still present after undo")
+	got = a.ledgerSnapshot().Rules[r.ID]
+	if len(got.Executors) != 0 || got.ConfirmedBy != before.ConfirmedBy || got.HardReason != before.HardReason {
+		t.Fatalf("after undo executors=%v confirmed=%q reason=%q", got.Executors, got.ConfirmedBy, got.HardReason)
+	}
+}
+
+func TestWhoRejectsInvalidTargetsAndArguments(t *testing.T) {
+	r := dispRule("rule-who", ledger.StatusActive)
+	retired := dispRule("rule-retired", ledger.StatusRetired)
+	a, _ := newDispositionApp(t, nil, r, retired)
+	_, err := callDecide(a, dispositionDecision{Action: "who", RuleID: r.ID, CorrectionIDs: []string{"entry-a"},
+		Executors: []string{"main"}, ExpectedRevision: dispRev(0)})
+	if err == nil || !strings.Contains(err.Error(), "correction_ids") {
+		t.Fatalf("correction_ids error=%v", err)
+	}
+	_, err = callDecide(a, dispositionDecision{Action: "who", RuleID: retired.ID,
+		Executors: []string{"main"}, ExpectedRevision: dispRev(0)})
+	if err == nil || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("retired error=%v", err)
+	}
+	_, err = callDecide(a, dispositionDecision{Action: "who", RuleID: r.ID,
+		Executors: []string{"root"}, ExpectedRevision: dispRev(0)})
+	if err == nil || !strings.Contains(err.Error(), "unknown executor") {
+		t.Fatalf("executor error=%v", err)
+	}
+	_, err = callDecide(a, dispositionDecision{Action: "who", RuleID: r.ID,
+		Executors: []string{"main", "main"}, ExpectedRevision: dispRev(0)})
+	if err == nil || !strings.Contains(err.Error(), "duplicate executor") {
+		t.Fatalf("duplicate executor error=%v", err)
 	}
 }
 

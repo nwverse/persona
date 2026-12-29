@@ -141,7 +141,7 @@ export class PhoneStyle {
 
 }
 
-export type NavigationMark = 'navigationBack' | 'navigationClose';
+export type NavigationMark = 'navigationBack' | 'navigationClose' | 'navigationHistory';
 
 @ComponentV2
 export struct PhoneNavigationIcon {
@@ -150,7 +150,14 @@ export struct PhoneNavigationIcon {
   @Local private environment: NativeEnvironment = nativeEnvironment;
 
   build() {
-    PhoneOutlineIcon({name:this.mark,color:this.tint,iconScale:PhoneStyle.formSize(1,1.25,this.environment.fontScale)})
+    if (this.mark === 'navigationHistory') {
+      Column({ space: 4 }) {
+        Row().width(18).height(2).borderRadius(1).backgroundColor(this.tint)
+        Row().width(12).height(2).borderRadius(1).backgroundColor(this.tint)
+      }.alignItems(HorizontalAlign.Start).justifyContent(FlexAlign.Center).accessibilityLevel('no')
+    } else {
+      PhoneOutlineIcon({name:this.mark,color:this.tint,iconScale:PhoneStyle.formSize(1,1.25,this.environment.fontScale)})
+    }
   }
 }
 
@@ -256,6 +263,7 @@ export struct CraftSpecularTopRim {
           })
       }
       .width('100%')
+      .height(1)
       .padding({ left: Math.min(this.radius * 0.4, 10), right: Math.min(this.radius * 0.4, 10) })
       .hitTestBehavior(HitTestMode.None)
       .accessibilityLevel('no')

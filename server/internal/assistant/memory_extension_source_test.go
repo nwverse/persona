@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools/kbtoolstest"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
@@ -366,22 +367,20 @@ func TestRecallExtensionMemory(t *testing.T) {
 
 func TestAgentStartMemory(t *testing.T) {
 	ctx := context.Background()
-	s, _ := memoryExtensionService(t, true)
+	s, src := memoryExtensionService(t, true)
 	query := "qa: prepare the quarterly budget envelope totals and the weekly report bullet points"
 	got := s.agentStartMemory(ctx, "qa-machine", query)
-	if !strings.Contains(got, extQAMain.Text) || strings.Contains(got, extQAFinance.Text) || strings.Contains(got, extQAFinanceUntagged.Text) {
-		t.Errorf("agent start = %q", got)
-	}
-	if got := s.agentStartMemory(ctx, "qa-other", query); got != "" {
-		t.Errorf("another computer = %q", got)
+	if !strings.Contains(got, extQAMain.Text) || strings.Contains(got, extQAFinance.Text) || strings.Contains(got, extQAFinanceUntagged.Text) || s.agentStartMemory(ctx, "qa-other", query) != "" {
+		t.Errorf("agent start = %q; another computer may have received memory", got)
 	}
 	if got := s.withProjectContextForTodo(ctx, "qa-machine", "", "", Todo{}, query); !strings.HasSuffix(got, "\n\n"+query) || !strings.Contains(got, extQAMain.Text) {
 		t.Errorf("first message = %q", got)
 	}
-	on := true
-	setSettings(t, s, func(v *Settings) { v.MemoryApplicability, v.MemoryHandoffStanding = &on, &on })
-	if got := s.agentStartMemory(ctx, "qa-machine", "an unrelated task"); !strings.Contains(got, extQAPlain.Text) || !strings.Contains(got, extQAMain.Text) || strings.Contains(got, extQAFinance.Text) {
-		t.Errorf("standing agent start = %q", got)
+	setSettings(t, s, func(v *Settings) { v.MemoryApplicability, v.MemoryHandoffStanding = ptr(true), ptr(true) })
+	src.batch.Entries = append(src.batch.Entries, qaSourceEntries(wire.MemoryEntry{ID: "ext-agent-big-a", Text: strings.Repeat("a", 4096), Standing: true},
+		wire.MemoryEntry{ID: "ext-agent-big-b", Text: strings.Repeat("a", 4096), Standing: true})...)
+	if got := s.agentStartMemory(ctx, "qa-machine", "an unrelated task"); !strings.Contains(got, extQAPlain.Text) || !strings.Contains(got, extQAMain.Text) || strings.Contains(got, extQAFinance.Text) || strings.Count(got, strings.Repeat("a", 4096)) != 2 || !strings.Contains(fmt.Sprint(src.logs), "[handoff_rules] over threshold role=worker scene=dev_agent_handoff") {
+		t.Errorf("standing agent start = %q, logs = %v", got, src.logs)
 	}
 }
 
@@ -483,9 +482,7 @@ func TestContextTurnDedupAndLeaderFallback(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.Main = "qa-main"; v.Leaders = []string{"qa-lead"} })
 	s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "qa-machine", SessionID: "qa-lead", Space: ""}})
 	_ = st.AddInfoCategories(ctx, db.InfoCategoryConversation, "qa-lead", []string{infoNoneTagged}, infoTaggedByModel, "")
-	s.directions.mu.Lock()
-	s.directions.loaded, s.directions.m = true, map[string]*direction{"qa-lead": {Project: "proj-alpha"}}
-	s.directions.mu.Unlock()
+	setDirections(t, s, map[string]*directionowner.Direction{"qa-lead": {Project: "proj-alpha"}})
 	page, portrait := kbtoolstest.DirectionPage()
 	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{page})}
 	queryIDs := func(session, args string) []string {
@@ -567,9 +564,9 @@ func TestLeaderRulebooksKeyTheTurnAsTheMemorySections(t *testing.T) {
 		endedAt        *time.Time
 		personal, proj bool
 	}{{"qa-machine", nil, true, true}, {"other-box", nil, false, true}, {"qa-machine", &ended, true, false}} {
-		s.directions.mu.Lock()
-		s.directions.m["qa-lead"].Project, s.directions.m["qa-lead"].EndedAt = "proj-alpha", c.endedAt
-		s.directions.mu.Unlock()
+		editDirections(t, s, func(m map[string]*directionowner.Direction) {
+			m["qa-lead"].Project, m["qa-lead"].EndedAt = "proj-alpha", c.endedAt
+		})
 		dedup := memrecall.NewTurnDedup()
 		text := s.rulebooks().LeaderSection(ctx, c.machine, "qa-lead", dedup, s.ownersPersonal, normalizeMemoryLine)
 		for key, want := range map[[2]string]bool{{"qa-review", ""}: true, {"", normalizeMemoryLine(review.Text)}: true, {"", normalizeMemoryLine(review.Rule.CompactText)}: true,
@@ -595,18 +592,6 @@ func TestRecallExtensionMemoryProjectFilteringAndBoost(t *testing.T) {
 	s.memoryEntries = &memEntrySource{}
 	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
 
-	page := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
-		{ID: "qa-beta", Text: "qa: deploy alpha checklist from beta", Subjects: []string{"deploy", "scope:project:beta"}, Rank: 950, Status: "active"},
-		{ID: "qa-alpha-prefix", Text: "qa: deploy checklist for alpha-v2", Subjects: []string{"scope:project:alpha-v2"}, Rank: 940, Status: "active"},
-		{ID: "qa-global-high", Text: "qa: deploy global high rule", Subjects: []string{"scope:global"}, Rank: 950, Status: "active"},
-		{ID: "qa-alpha-boost", Text: "qa: deploy pipeline for alpha", Subjects: []string{"SCOPE:PROJECT: Alpha "}, Rank: 800, Status: "active"},
-		{ID: "qa-alpha-below", Text: "qa: deploy note below global threshold", Subjects: []string{"scope:project:alpha", "scope:project:ALPHA"}, Rank: 740, Status: "active"},
-		{ID: "qa-multi-tag", Text: "qa: deploy shared alpha and beta runbook", Subjects: []string{"scope:project:beta", "scope:project:alpha"}, Rank: 780, Status: "active"},
-		{ID: "qa-empty-scope", Text: "qa: deploy entry with empty project tag", Subjects: []string{"scope:project:", "scope:global"}, Rank: 720, Status: "active"},
-		{ID: "qa-global-low", Text: "qa: deploy global low rule", Rank: 700, Status: "active"},
-	}}
-	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{page})}
-
 	idsOf := func(tag, project string) []string {
 		var ids []string
 		for _, m := range s.recallExtensionMemory(ctx, "qa-main", tag, project) {
@@ -615,58 +600,9 @@ func TestRecallExtensionMemoryProjectFilteringAndBoost(t *testing.T) {
 		return ids
 	}
 
-	// 1. Empty and whitespace-only project keep identical baseline behavior (beta stays and ranks by score/rank).
-	baseNoTag := idsOf("", "")
-	if got := idsOf("", "  \t "); !slices.Equal(got, baseNoTag) {
-		t.Fatalf("whitespace project changed no-tag recall: %v vs %v", got, baseNoTag)
-	}
-	if !slices.Contains(baseNoTag, "qa-beta") || !slices.Contains(baseNoTag, "qa-alpha-boost") {
-		t.Fatalf("empty project dropped entries: %v", baseNoTag)
-	}
-	baseWithTag := idsOf("deploy", "")
-	if got := idsOf("deploy", "   "); !slices.Equal(got, baseWithTag) {
-		t.Fatalf("whitespace project changed tagged recall: %v vs %v", got, baseWithTag)
-	}
-	if len(baseWithTag) == 0 || baseWithTag[0] != "qa-beta" {
-		t.Fatalf("baseline top deploy match = %v, want qa-beta first", baseWithTag)
-	}
-
-	// 2. Non-empty project ("  AlPhA ") excludes beta/alpha-v2, boosts alpha by +200 once, preserves global/empty-scope and multi-tag matches.
-	wantTagged := []string{"qa-alpha-boost", "qa-multi-tag", "qa-global-high", "qa-alpha-below", "qa-empty-scope", "qa-global-low"}
-	if got := idsOf("deploy", "  AlPhA "); !slices.Equal(got, wantTagged) {
-		t.Fatalf("tagged project recall = %v, want %v", got, wantTagged)
-	}
-	// 3. Empty tag with non-empty project still filters out other projects and applies the +200 boost.
-	if got := idsOf("", "alpha"); !slices.Equal(got, wantTagged) {
-		t.Fatalf("no-tag project recall = %v, want %v", got, wantTagged)
-	}
-	// 3b. Opt-in PERSONA_MEMRECALL_SNR=1 routes through memrecall.SelectRecall (MatchTier 3 project match beats higher-rank Tier 1 global).
-	t.Run("snr_switch_on", func(t *testing.T) {
-		t.Setenv("PERSONA_MEMRECALL_SNR", "1")
-		if got, want := idsOf("deploy", "alpha"), []string{"qa-alpha-boost", "qa-multi-tag", "qa-alpha-below", "qa-global-high", "qa-empty-scope", "qa-global-low"}; !slices.Equal(got, want) {
-			t.Fatalf("SNR tagged project recall = %v, want %v", got, want)
-		}
-	})
-	// 4. Multi-term fullMatch/matchedTerms still take precedence over +200 score boost, while +200 breaks ties and wins budget within memoryRecallMax when term matches are equal.
-	pageMulti := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
-		{ID: "qa-global-full", Text: "qa: deploy rollback global checklist", Subjects: []string{"scope:global"}, Rank: 500, Status: "active"},
-		{ID: "qa-alpha-partial", Text: "qa: deploy alpha pipeline", Subjects: []string{"scope:project:alpha"}, Rank: 800, Status: "active"},
-		{ID: "qa-beta-full", Text: "qa: deploy rollback beta checklist", Subjects: []string{"scope:project:beta"}, Rank: 999, Status: "active"},
-	}}
-	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{pageMulti})}
-	if got, want := idsOf("deploy rollback", "alpha"), []string{"qa-global-full", "qa-alpha-partial"}; !slices.Equal(got, want) {
-		t.Fatalf("multi-term project recall = %v, want %v", got, want)
-	}
-	// Budget packing: boosted project entry (Rank 800 -> score 1010) claims memoryRecallMax ahead of higher-rank global entry (Rank 950 -> score 960).
-	filler := strings.Repeat("a", 2000)
-	pageBudget := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
-		{ID: "qa-global-big", Text: "qa: deploy global " + filler, Subjects: []string{"scope:global"}, Rank: 950, Status: "active"},
-		{ID: "qa-alpha-big", Text: "qa: deploy alpha " + filler, Subjects: []string{"scope:project:alpha"}, Rank: 800, Status: "active"},
-	}}
-	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{pageBudget})}
-	if got, want := idsOf("deploy", "alpha"), []string{"qa-alpha-big"}; !slices.Equal(got, want) {
-		t.Fatalf("budget project recall = %v, want %v", got, want)
-	}
+	kbtoolstest.AssertProjectRecall(t, func(page wire.MemoryEntriesResult) {
+		s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{page})}
+	}, idsOf)
 }
 
 // End-to-end project forwarding through params, tool schema and mcpCall without weakening visibility.
@@ -852,4 +788,63 @@ func TestLeaderDynamicTurn(t *testing.T) {
 	kbtoolstest.AssertLeaderTurn(t, r, kbEng(t, s), func(q string) string {
 		return s.longContext(t.Context(), ContextParams{MachineID: "server", SessionID: "conv_lead", Query: q}, "", memrecall.NewTurnDedup(), true, true)
 	})
+}
+
+func TestLeaderPendingClassificationRecall(t *testing.T) {
+	const sid = "qa-lead"
+	const query = "orchard irrigation schedule"
+	for _, tc := range []struct {
+		name, space, query string
+		cats               []string
+		local              bool
+		want               bool
+	}{
+		{"confirmed", "", query, []string{infoNoneTagged}, false, true},
+		{"unconfigured fallback", "", query, []string{infoNoneTagged}, false, true},
+		{"never classified", "", query, nil, false, false},
+		{"sensitive history", "", query, []string{infoNoneTagged, categoryFinance}, false, false},
+		{"sensitive history loopback", "", query, []string{infoNoneTagged, categoryFinance}, true, true},
+		{"private space", "qa-space", query, []string{infoNoneTagged}, false, false},
+		{"sensitive query", "", "orchard irrigation medical diagnosis", []string{infoNoneTagged}, false, false},
+		{"credential", "", "orchard irrigation access token", []string{infoNoneTagged}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			st := &infoCategoryMemStore{trackRegistryStore: &trackRegistryStore{memStore: &memStore{}}}
+			s := newKBServiceOn(t, claudeMDHub(Device{ID: "server", Name: "Server", Kind: "local"}), st)
+			spaceSupervised(s, "qa-space", sid)
+			if tc.space != "" {
+				privateSpace(s, tc.space)
+			}
+			s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: sid, Space: tc.space}})
+			if !s.supervisionRoleOf(ctx, sid).IsLeader() {
+				t.Fatal("expected an active leader before testing recall")
+			}
+			if len(tc.cats) > 0 {
+				if err := st.AddInfoCategories(ctx, db.InfoCategoryConversation, sid, tc.cats, infoTaggedByModel, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.infoTagWaiting.Set(sid, true)
+			r := &kbtoolstest.TurnReader{}
+			r.Configured = true
+			r.Local = tc.local
+			s.ext = r
+			s.setMemorySources(r)
+			kbtoolstest.SeedLeaderRecall(t, kbEng(t, s))
+			p := ContextParams{MachineID: "server", SessionID: sid, Query: tc.query}
+			if tc.name == "unconfigured fallback" {
+				t.Setenv("PERSONA_MEMORY_NARROW_LOCAL_KB", "1")
+				r.Configured = false
+				if text := s.longContext(ctx, p, "", memrecall.NewTurnDedup(), true, true); !strings.Contains(text, "Thursday") || r.Primary != 0 {
+					t.Fatalf("fallback=%q reads=%d", text, r.Primary)
+				}
+				return
+			}
+			text, _ := s.mainFactsSection(ctx, p, "", memrecall.NewTurnDedup())
+			if (r.Primary == 1) != tc.want || strings.Contains(text, "Thursday") != tc.want || !s.infoTagWaiting.Has(sid) {
+				t.Fatalf("reads=%d section=%q waiting=%t", r.Primary, text, s.infoTagWaiting.Has(sid))
+			}
+		})
+	}
 }

@@ -252,6 +252,26 @@ func ConversationOf(it *InboxItem) *wire.MessagingConversationRef {
 	return ref
 }
 
+// LarkAccount is the gateway account a Feishu item came from, 0 for any other. Zero in rows from before accounts were
+// recorded is account 1.
+func (it *InboxItem) LarkAccount() int {
+	if it.Lark == nil {
+		return 0
+	}
+	return max(it.Lark.AccountID, 1)
+}
+
+// AskedWith tells the item which account the hub asks with unless told otherwise: its own is named only when it is another.
+func (it *InboxItem) AskedWith(account int) {
+	if it.Lark == nil {
+		return
+	}
+	it.Lark.OLAccount = 0
+	if a := it.LarkAccount(); a != account {
+		it.Lark.OLAccount = a
+	}
+}
+
 // ShownMailBodyTruncated is mail_body_truncated as GET /api/v1/inbox/{id} carries it beside the context: whether the
 // stored text is a clipped copy of the newest mail (true), all of it (false), or not known (nil). The stored flag
 // answers only for the text readMailBody wrote: while a newer mail's body is still unread the context is the
@@ -482,4 +502,18 @@ func SuggestionOffers(g *InboxSuggestion) assistantwire.InboxSuggestionOffers {
 		return assistantwire.InboxSuggestionOffers{Actions: []assistantwire.InboxSuggestionAction{assistantwire.InboxSuggestionActionReject}}
 	}
 	return inboxofferadapt.Suggestion(g.Kind, g.Handback)
+}
+
+// RuleTierProvisional says that the item's rule tier only stands in for the model's: it is asked again until processing or
+// a follow-up owns that activity.
+func (it *InboxItem) RuleTierProvisional() bool {
+	return it.Open() && it.RuleOf == it.Last && it.TriagedAt != it.Last && it.Context != "" && !it.HandlesNewMessages() &&
+		it.Follow == nil && (it.Agent == nil || it.Agent.SessionID == "" || it.Agent.Of != it.Last)
+}
+
+// KeepsWords protects the user's wording, merged wording and a processing conversation's current summary.
+func (it *InboxItem) KeepsWords() bool {
+	a := it.Agent
+	return it.TitleBy == TitleByUser || it.TitleBy == TitleByMerged || it.TitleBy == TitleByAssistant &&
+		(it.HandlesNewMessages() || a != nil && a.SessionID != "" && a.Of == it.Last)
 }

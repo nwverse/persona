@@ -578,7 +578,7 @@ export struct Conversation {
   }
   private chooserLayout(): ComposerPopupLayout {
     const heights = this.chooser.session?.kind === 'actions' ?
-      sessionActionsChooserHeights(this.chooserHeights, this.sessionReviewMenu, this.model, this.environment.fontScale) :
+      sessionActionsChooserHeights(this.chooserHeights, this.sessionReviewMenu, this.model, this.placementFormFactor, this.environment.fontScale) :
       (this.chooserHeights.length ? this.chooserHeights : [Tokens.input]);
     return this.dock.chooserLayout(heights);
   }
@@ -740,7 +740,7 @@ export struct Conversation {
   }
   @Builder chooserContent() {
     if (this.chooser.session?.kind === 'actions') {
-      SessionActionsChooserList({ model: this.model, reviewMenu: this.sessionReviewMenu, actionItems: this.actionItems, widthVp: this.chooserLayout().width, maxHeightVp: this.chooserLayout().maximumHeight, onDismiss: (): void => { if (this.chooser.session) this.closeChooser(this.chooser.session); } })
+      SessionActionsChooserList({ model: this.model, placementFormFactor: this.placementFormFactor, reviewMenu: this.sessionReviewMenu, actionItems: this.actionItems, widthVp: this.chooserLayout().width, maxHeightVp: this.chooserLayout().maximumHeight, onDismiss: (): void => { if (this.chooser.session) this.closeChooser(this.chooser.session); } })
     } else ComposerAttachmentChoiceList({
       choices: this.chooserItems, widthVp: this.chooserLayout().width, heightVp: this.chooserLayout().maximumHeight,
       isChoiceEnabled: (choice: ComposerChoice) => this.itemEnabled(choice), choose: (choice: ComposerChoice) => this.chooseItem(choice),
@@ -749,7 +749,7 @@ export struct Conversation {
   }
   @Builder attachmentNativeMenu() {
     if (this.chooser.session?.kind === 'actions') {
-      SessionActionsMenu({ model: this.model, reviewMenu: this.sessionReviewMenu, actionItems: this.actionItems, actionsRequest: this.actionsRequest })
+      SessionActionsMenu({ model: this.model, placementFormFactor: this.placementFormFactor, reviewMenu: this.sessionReviewMenu, actionItems: this.actionItems, actionsRequest: this.actionsRequest })
     } else ComposerAttachmentChoicesMenu({ choices: this.chooserItems,
       isChoiceEnabled: (choice: ComposerChoice) => this.itemEnabled(choice), choose: (choice: ComposerChoice) => this.chooseItem(choice) })
   }
@@ -1896,13 +1896,15 @@ export struct Conversation {
   }
 
   @LocalBuilder transcriptNoticeSlot() {
-    if ((this.feed.error && this.feed.error !== this.model.error) || this.readingFailed) {
-      TranscriptNotice({
-        error: this.feed.error !== this.model.error ? this.feed.error : '',
-        refresh: (): Promise<void> => this.feed.refresh(),
-        retryReading: (): void => this.retryReading()
-      })
-    }
+    Column() {
+      if ((this.feed.error && this.feed.error !== this.model.error) || this.readingFailed) {
+        TranscriptNotice({
+          error: this.feed.error !== this.model.error ? this.feed.error : '',
+          refresh: (): Promise<void> => this.feed.refresh(),
+          retryReading: (): void => this.retryReading()
+        })
+      }
+    }.width('100%').padding({ top: this.reading.transcriptStartInset() })
   }
   @LocalBuilder transcriptWelcomeSlot() {
     AssistantWelcome({ model: this.model, canAsk: this.dock.welcomeCanAsk(), onPlace: (name: string): void => this.onPlace(name),
@@ -2183,7 +2185,7 @@ export struct Conversation {
     }.width('100%').alignItems(!entry || entry.item.message!.role === 'user' && !entry.item.message!.taskBrief ? HorizontalAlign.End : HorizontalAlign.Start)
       .padding({ left: Tokens.page, right: Tokens.page, top: entry?.item.message!.work ? 0 : Tokens.fine, bottom: entry?.item.message!.work ? 0 : Tokens.fine })
   }
-  @Builder actionsMenu() { SessionActionsMenu({ model: this.model, reviewMenu: this.sessionReviewMenu, actionItems: this.actionItems, actionsRequest: this.actionsRequest }) }
+  @Builder actionsMenu() { SessionActionsMenu({ model: this.model, placementFormFactor: this.placementFormFactor, reviewMenu: this.sessionReviewMenu, actionItems: this.actionItems, actionsRequest: this.actionsRequest }) }
   private confirmHeldDelete(message: ChatMessage): void {
     const model = this.model, generation = model.connectionGeneration(), scope = model.scope(), visibility = this.messages.revisionVisibilityRevision;
     const current = (): boolean => this.sendCurrent() && this.model === model && model.owns(generation, scope) && this.messages.revisionVisibilityRevision === visibility;
@@ -2794,7 +2796,8 @@ export struct Conversation {
   }
 
   @Builder composerContent() {
-    Column({ space: Tokens.gap }) {
+    Stack({ alignContent: Alignment.Top }) {
+      Column({ space: Tokens.gap }) {
       if (hasVisibleComposerQueue(this.dock.composerQueueState)) {
         ComposerTopStrip({
           queue: this.dock.composerQueueState,
@@ -3098,10 +3101,11 @@ export struct Conversation {
             .padding({ right: this.expandedComposer() ? Tokens.fine : 0 })
         }
       }.width('100%').onAreaChange((_old: Area, area: Area): void => { const width = Number(area.width); if (Number.isFinite(width) && width > 0) this.dock.composerWidth = width; })
-    }.padding(this.dock.composerPadding()).backgroundColor(this.dropHighlighted ? Colors.selection : this.composerSurface())
+      }.width('100%').padding(this.dock.composerPadding())
+      this.composerSpecularTopRim()
+    }.backgroundColor(this.dropHighlighted ? Colors.selection : this.composerSurface())
       .backgroundBlurStyle(PhoneStyle.usesBlurMaterial(this.model.style === 'beautiful' ? 'beautiful' : Colors.styleID) && !this.legacyInterface ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
       .background(this.composerDualShadowUnderlay)
-      .overlay(this.composerSpecularTopRim(), { align: Alignment.Top })
       .border({width:this.dropHighlighted ? 1.5 : this.dock.restingComposer() ? String(this.dock.restingStrokePx()) + 'px' : this.dock.composerStroke,
         color:this.dropHighlighted ? Colors.link : this.composerRim(),radius:28}).borderRadius(28).width('100%').id('chat.composer')
       .allowDrop([

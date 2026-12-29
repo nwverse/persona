@@ -75,11 +75,7 @@ func drainServiceWork(s *Service, timeout time.Duration, stopping bool) bool {
 		delete(b.holds, id)
 	}
 	b.mu.Unlock()
-	s.fleet.mu.Lock()
-	for _, p := range s.fleet.interactions {
-		p.stopReminderLocked() // keeps p.remindAt intact for card_reminders snapshot
-	}
-	s.fleet.mu.Unlock()
+	s.fleet.cards.StopReminders() // the planned times stay, for the card_reminders snapshot
 	s.supervise.mu.Lock()
 	if stopping {
 		s.supervise.stopped = true
@@ -243,14 +239,11 @@ type handoverOwnerTurn struct {
 	Working, SinceInput, Agy bool
 }
 type handoverRelayMem struct {
-	Sent, A2A                          map[string][]time.Time
-	Doubted, Failed, Woke, Quoted, Rnd map[string]time.Time
-	MsgFail                            map[string]map[string]time.Time
-	MsgBack                            map[string]map[string]time.Duration
-	Gone, Perm                         map[string]int
-	Wait                               map[string]bool
-	Owner                              map[string]handoverOwnerTurn
-	Announced                          []string
+	db.DeliveryTries  // its fields are the payload's own
+	Sent, A2A         map[string][]time.Time
+	Woke, Quoted, Rnd map[string]time.Time
+	Owner             map[string]handoverOwnerTurn
+	Announced         []string
 }
 type handoverChannelPush struct {
 	Answered, Notified map[string]time.Time
@@ -271,13 +264,9 @@ func registerHandoverParticipants(s *Service, reg *writerlease.HandoverRegistry)
 	reg.Register(writerlease.NewParticipant("card_reminders", func(context.Context) (int, []byte, error) {
 		now, out := time.Now(), map[string]handoverCardReminder{}
 		reg.ForEachDeferredCardReminder(now, func(c string, rem bool, at time.Time) { out[c] = handoverCardReminder{rem, at.UTC()} })
-		s.fleet.mu.Lock()
-		for id, p := range s.fleet.interactions {
-			if p != nil && !p.claimed && !p.graceEnded && (p.reminded || !p.remindAt.IsZero()) {
-				out[id] = handoverCardReminder{p.reminded, p.remindAt.UTC()}
-			}
+		for id, r := range s.fleet.cards.PlannedReminders() {
+			out[id] = handoverCardReminder{r.Sent(), r.Due().UTC()}
 		}
-		s.fleet.mu.Unlock()
 		raw, err := writerlease.MarshalHandoverJSON(writerlease.CapMap(out, lim))
 		return 1, raw, err
 	}, func(_ context.Context, ver int, raw []byte) error {
@@ -288,14 +277,7 @@ func registerHandoverParticipants(s *Service, reg *writerlease.HandoverRegistry)
 		now := time.Now()
 		// Never start reminder timers inside Restore (Stage-A probation has zero side effects).
 		for card, r := range in {
-			s.fleet.mu.Lock()
-			p, applied := s.fleet.interactions[card], false
-			if p != nil && !p.claimed && !p.graceEnded && r.Reminded {
-				p.reminded, p.remindAt, applied = true, time.Time{}, true
-				p.stopReminderLocked()
-			}
-			s.fleet.mu.Unlock()
-			if !applied {
+			if !r.Reminded || !s.fleet.cards.NoteReminded(card) {
 				reg.StoreCardReminder(card, r.Reminded, r.RemindAt, now)
 			}
 		}
@@ -404,10 +386,8 @@ func registerHandoverParticipants(s *Service, reg *writerlease.HandoverRegistry)
 		b.mu.Lock()
 		d := handoverRelayMem{
 			Sent: writerlease.PackPairTimes(b.sent, cut, lim, 64), A2A: writerlease.PackPairTimes(b.a2aSent, cut, lim, 64),
-			Doubted: writerlease.PruneTimeMap(b.doubted, cut, lim), Failed: writerlease.PruneTimeMap(b.failedAt, cut, lim),
 			Woke: writerlease.PruneTimeMap(b.woke, cut, lim), Quoted: writerlease.PruneTimeMap(b.quoted, cut, lim), Rnd: writerlease.PruneTimeMap(b.roundsFrom, cut, lim),
-			Gone: writerlease.CapMap(b.placeholderGone, lim), Perm: writerlease.CapMap(b.permanentFails, lim), Wait: writerlease.CapMap(b.placeholderWait, lim),
-			MsgFail: writerlease.PruneNestedTimeMap(b.msgFailedAt, cut, 64, lim), MsgBack: writerlease.CapNestedMap(b.msgBackoff, 64, lim), Owner: map[string]handoverOwnerTurn{},
+			DeliveryTries: b.tries.Snapshot(cut, lim, 64), Owner: map[string]handoverOwnerTurn{},
 		}
 		for k, ot := range b.ownerTurns {
 			if !ot.at.Before(cut) {
@@ -432,16 +412,10 @@ func registerHandoverParticipants(s *Service, reg *writerlease.HandoverRegistry)
 		defer b.mu.Unlock()
 		writerlease.UnpackPairTimes(&b.sent, d.Sent, cut)
 		writerlease.UnpackPairTimes(&b.a2aSent, d.A2A, cut)
-		writerlease.CopyMapInto(&b.doubted, writerlease.PruneTimeMap(d.Doubted, cut, lim))
-		writerlease.CopyMapInto(&b.failedAt, writerlease.PruneTimeMap(d.Failed, cut, lim))
 		writerlease.CopyMapInto(&b.woke, writerlease.PruneTimeMap(d.Woke, cut, lim))
 		writerlease.CopyMapInto(&b.quoted, writerlease.PruneTimeMap(d.Quoted, cut, lim))
 		writerlease.CopyMapInto(&b.roundsFrom, writerlease.PruneTimeMap(d.Rnd, cut, lim))
-		writerlease.CopyMapInto(&b.placeholderGone, d.Gone)
-		writerlease.CopyMapInto(&b.permanentFails, d.Perm)
-		writerlease.CopyMapInto(&b.placeholderWait, d.Wait)
-		writerlease.UnpackNestedTimeMap(&b.msgFailedAt, d.MsgFail, cut, 64)
-		writerlease.CloneNestedMap(&b.msgBackoff, d.MsgBack)
+		b.tries.Restore(d.DeliveryTries, cut, lim, 64)
 		for k, ot := range d.Owner {
 			if !ot.At.Before(cut) {
 				writerlease.SetMapEntry(&b.ownerTurns, k, ownerTurn{ot.Msg, ot.At, ot.Working, ot.SinceInput, ot.Agy})
@@ -458,18 +432,13 @@ func registerHandoverParticipants(s *Service, reg *writerlease.HandoverRegistry)
 		s.chans.mu.Lock()
 		ans, not := s.chans.mem.HandoverSnapshot(keep, lim)
 		s.chans.mu.Unlock()
-		sigsRaw, err := s.fleet.stopSigs.HandoverSnapshot()
+		sigsRaw, err := s.fleet.done.StopSigsSnapshot()
 		if err != nil {
 			return 1, nil, err
 		}
-		s.fleet.mu.Lock()
-		turns := s.fleet.turns
-		s.fleet.mu.Unlock()
-		var turnsRaw []byte
-		if turns != nil {
-			if turnsRaw, err = turns.HandoverSnapshot(now); err != nil {
-				return 1, nil, err
-			}
+		turnsRaw, err := s.fleet.done.HandoverSnapshot(now)
+		if err != nil {
+			return 1, nil, err
 		}
 		raw, err := writerlease.MarshalHandoverJSON(handoverChannelPush{ans, not, sigsRaw, turnsRaw})
 		return 1, raw, err
@@ -483,11 +452,11 @@ func registerHandoverParticipants(s *Service, reg *writerlease.HandoverRegistry)
 		s.chans.mu.Lock()
 		s.chans.mem.HandoverRestore(d.Answered, d.Notified, keep)
 		s.chans.mu.Unlock()
-		if err := s.fleet.stopSigs.HandoverRestore(d.StopSigs); err != nil {
+		if err := s.fleet.done.RestoreStopSigs(d.StopSigs); err != nil {
 			return err
 		}
 		if len(d.Turns) > 0 {
-			return s.turnsBook().HandoverRestore(d.Turns, now)
+			return s.fleet.done.HandoverRestore(d.Turns, now)
 		}
 		return nil
 	}))

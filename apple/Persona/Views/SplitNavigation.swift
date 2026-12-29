@@ -64,6 +64,10 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     /// The system's bars down the side (the open iPhone Duo on its side) beside the Sidebar layout's column: nothing is
     /// above the columns there (`topPad`, #4853).
     @Environment(\.splitSideBars) private var sideBars
+    /// Which horizontal edge carries the system's vertical side column on unfolded iPhone Duo landscape; nil elsewhere.
+    @Environment(\.splitSideBarEdge) private var sideBarEdge
+    /// Device-local opt-in preference (off by default) for moving New Chat / Search / Settings to `DuoTrailingActionRail`.
+    @StoredValue(DuoTrailingActionRailPrefs.enabledKey) private var duoTrailingActionRailEnabled = DuoTrailingActionRailPrefs.enabledByDefault
     /// Each column's settled top safe-area padding under side bars, computed from `SplitColumnState.topPad` (quantized,
     /// echo-guarded, and latched across interactive navigation transitions so `_UINavigationParallaxTransition` never
     /// triggers a safe-area feedback loop, #12777).
@@ -109,6 +113,8 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
         #if os(iOS)
             .environment(\.splitDrawer, nil)
             .environment(\.splitSideBars, false)
+            .environment(\.splitSideBarEdge, nil)
+            .environment(\.duoTrailingActionRailShown, false)
             // Set again on this split's own list column (`layout`); a split inside keeps its own.
             .environment(\.splitOpen, nil)
         #endif
@@ -116,83 +122,133 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
 
     @ViewBuilder private var layout: some View {
         if widthClass == .regular {
-            #if os(iOS)
-            let leadingRail = rootsSwap && columns == .detailOnly && unified != nil && unified?.part == .whole
+            regularLayout
+        } else {
+            compactLayout
+        }
+    }
+
+    #if os(iOS)
+    private var showsLeadingRail: Bool {
+        rootsSwap && columns == .detailOnly && unified != nil && unified?.part == .whole
+    }
+
+    private var trailingActionRailEdge: HorizontalEdge? {
+        DuoTrailingActionRailLayout.edge(
+            isEnabled: duoTrailingActionRailEnabled,
+            isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+            isRegularWidth: true,
+            sideBarEdge: sideBarEdge,
+            rootsSwap: rootsSwap,
+            sidebarPart: unified?.part
+        )
+    }
+
+    private func handleOverlaysChange(old: Bool?, now: Bool?) {
+        guard old == nil, now == true, rootsSwap else { return }
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
+            #if DEBUG
+            if UserDefaults.standard.pref(PrefKey<Bool>.debugOpenSidebar) {
+                columns = SplitColumns.shown
+                return
+            }
             #endif
-            HStack(spacing: Theme.Space.flush) {
-                #if os(iOS)
-                // Place `DuoLeadingIconRail` outside `NavigationSplitView` so UIKit's navigation bars, `.searchable`,
-                // and segmented controls stay strictly inside `x >= 56 pt` and the rail icons have 0 pt Y-jitter
-                // across all pages (P0-4).
-                if leadingRail, let unified {
-                    DuoLeadingIconRail(state: unified) {
-                        setSidebarVisible(true)
-                    }
+            if columns != .detailOnly {
+                columns = .detailOnly
+            }
+        }
+    }
+    #endif
+
+    private var regularSidebarColumn: some View {
+        // No stack of its own: a value link in the sidebar column replaces the detail column's stack. A sidebar
+        // stack that refused its pushes (a path binding that always read empty) first slid the list away, then
+        // back: the sidebar folded and unfolded on every tap.
+        sidebar
+            #if os(iOS)
+            // The list opens its pages through `path` (#12035). Set on the list only, below where the
+            // destinations are registered: the pages they build take the environment from there, without it.
+            .environment(\.splitOpen, opener.set { [path = $path] value in
+                var opened = NavigationPath()
+                opened.append(value)
+                path.wrappedValue = opened
+            })
+            #endif
+            .modifier(destinations)
+            #if os(iOS)
+            // Roots (#8603): the column has its own fold button and each root its own sidebar button
+            // (`ListButtonItem`; an Agent's chat its header's, or under side bars its side column's first item);
+            // the system's toggle was not drawn again after a root's drill-down was popped. Under side bars (the
+            // Duo on its side) too (#11636): there it was missing after a pop as well, and on an Agent's chat,
+            // which removes the bar's title row the toggle is drawn in, always.
+            .toolbar(removing: rootsSwap ? .sidebarToggle : nil)
+            .safeAreaPadding(.top, sideBars ? listPad : 0)
+            .background { readsSafeTop { recordListSafeTop($0) } }
+            #endif
+            // Last, on the column's root: under the top margin's padding the column's width no longer reached
+            // the split (on the Duo on its side).
+            #if os(iOS)
+            .overlay {
+                #if DEBUG
+                if UserDefaults.standard.pref(PrefKey<Bool>.debugShowSidebarCollapseOverlay) {
+                    SidebarCollapsePreviewOverlay()
                 }
                 #endif
-                NavigationSplitView(columnVisibility: $columns) {
-                    // No stack of its own: a value link in the sidebar column replaces the detail column's stack. A sidebar
-                    // stack that refused its pushes (a path binding that always read empty) first slid the list away, then
-                    // back: the sidebar folded and unfolded on every tap.
-                    sidebar
-                        #if os(iOS)
-                        // The list opens its pages through `path` (#12035). Set on the list only, below where the
-                        // destinations are registered: the pages they build take the environment from there, without it.
-                        .environment(\.splitOpen, opener.set { [path = $path] value in
-                            var opened = NavigationPath()
-                            opened.append(value)
-                            path.wrappedValue = opened
-                        })
-                        #endif
-                        .modifier(destinations)
-                        #if os(iOS)
-                        // Roots (#8603): the column has its own fold button and each root its own sidebar button
-                        // (`ListButtonItem`; an Agent's chat its header's, or under side bars its side column's first item);
-                        // the system's toggle was not drawn again after a root's drill-down was popped. Under side bars (the
-                        // Duo on its side) too (#11636): there it was missing after a pop as well, and on an Agent's chat,
-                        // which removes the bar's title row the toggle is drawn in, always.
-                        .toolbar(removing: rootsSwap ? .sidebarToggle : nil)
-                        .safeAreaPadding(.top, sideBars ? listPad : 0)
-                        .background { readsSafeTop { recordListSafeTop($0) } }
-                        #endif
-                        // Last, on the column's root: under the top margin's padding the column's width no longer reached
-                        // the split (on the Duo on its side).
-                        #if os(iOS)
-                        .overlay {
-                            #if DEBUG
-                            if UserDefaults.standard.bool(forKey: "showSidebarCollapseOverlay") {
-                                SidebarCollapsePreviewOverlay()
-                            }
-                            #endif
-                        }
-                        .modifier(SidebarWidth(customWidth: customSidebarWidth))
-                        #else
-                        .modifier(SidebarWidth())
-                        #endif
-                } detail: {
-                    #if os(iOS)
-                    NavigationStack(path: $path) {
-                        empty.modifier(destinations)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .overlay(alignment: .leading) {
-                        if listKey != nil, columns != .detailOnly, overlays != true {
-                            SidebarDividerHandle()
-                        }
-                    }
-                    .safeAreaPadding(.top, sideBars ? pagePad : 0)
-                    .background { readsSafeTop { recordPageSafeTop($0) } }
-                    .background { columnControl }
-                    .modifier(SplitPageMin())
-                    #else
-                    NavigationStack(path: $path) {
-                        empty.modifier(destinations)
-                    }
-                    #endif
-                }
-                .navigationSplitViewStyle(.balanced)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .modifier(SidebarWidth(customWidth: customSidebarWidth))
+            #else
+            .modifier(SidebarWidth())
+            #endif
+    }
+
+    private var regularDetailColumn: some View {
+        #if os(iOS)
+        NavigationStack(path: $path) {
+            empty.modifier(destinations)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .leading) {
+            if listKey != nil, columns != .detailOnly, overlays != true {
+                SidebarDividerHandle()
+            }
+        }
+        .safeAreaPadding(.top, sideBars ? pagePad : 0)
+        .background { readsSafeTop { recordPageSafeTop($0) } }
+        .background { columnControl }
+        .modifier(SplitPageMin())
+        #else
+        NavigationStack(path: $path) {
+            empty.modifier(destinations)
+        }
+        #endif
+    }
+
+    private var regularSplitContent: some View {
+        HStack(spacing: Theme.Space.flush) {
+            #if os(iOS)
+            // Place `DuoLeadingIconRail` outside `NavigationSplitView` so UIKit's navigation bars, `.searchable`,
+            // and segmented controls stay strictly inside `x >= 56 pt` and the rail icons have 0 pt Y-jitter
+            // across all pages (P0-4).
+            if showsLeadingRail, let unified {
+                DuoLeadingIconRail(state: unified) {
+                    setSidebarVisible(true)
+                }
+            }
+            #endif
+            NavigationSplitView(columnVisibility: $columns) {
+                regularSidebarColumn
+            } detail: {
+                regularDetailColumn
+            }
+            .navigationSplitViewStyle(.balanced)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var regularLayoutBase: some View {
+        regularSplitContent
             #if DEBUG
             // The perf UI tests' cue (`FrameProbe.toggleSidebar`): the Sidebar layout's column folded or brought back as
             // its buttons do it. Reads `$columns` dynamically so repeated toggles always see the live visibility.
@@ -225,14 +281,30 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
             }, hide: {
                 setSidebarVisible(false)
             }, hideOverlay: hideOverlay))
-            #if os(iOS)
+    }
+
+    @ViewBuilder private var regularLayout: some View {
+        #if os(iOS)
+        let leadingRail = showsLeadingRail
+        let trailingEdge = trailingActionRailEdge
+        regularLayoutBase
             .environment(\.duoRegularWindow, true)
             .environment(\.leadingIconRailShown, leadingRail)
+            .environment(\.duoTrailingActionRailShown, trailingEdge != nil)
             .environment(\.duoExpandedSafeBottom, DuoExpandedBottomLayout.isActive(
                 isPhone: UIDevice.current.userInterfaceIdiom == .phone,
                 isRegularWidth: true,
                 sideBars: sideBars
             ) ? windowSafeBottom : nil)
+            .overlay {
+                if let edge = trailingEdge, let unified {
+                    DuoTrailingActionRail(
+                        edge: edge,
+                        state: unified,
+                        bottomClearance: DuoExpandedBottomLayout.restingBottomClearance(windowSafeBottom: windowSafeBottom)
+                    )
+                }
+            }
             .background { readsSafeBottom { if abs(windowSafeBottom - $0) >= 1 { windowSafeBottom = $0 } } }
             .background {
                 if rootsSwap, let unified {
@@ -254,20 +326,7 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
             // On portrait overlay regular widths (unfolded Duo portrait 669 pt & iPad mini portrait 756 pt), default
             // to collapsed `DuoLeadingIconRail` (56 pt) so the page & `DuoMasterDetail` are immediately unobstructed.
             .onChange(of: overlays) { old, now in
-                guard old == nil, now == true, rootsSwap else { return }
-                var t = Transaction()
-                t.disablesAnimations = true
-                withTransaction(t) {
-                    #if DEBUG
-                    if UserDefaults.standard.bool(forKey: "openSidebar") {
-                        columns = SplitColumns.shown
-                        return
-                    }
-                    #endif
-                    if columns != .detailOnly {
-                        columns = .detailOnly
-                    }
-                }
+                handleOverlaysChange(old: old, now: now)
             }
             .onChange(of: sideBars) { _, on in
                 if !on {
@@ -276,22 +335,25 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
                     if pagePad != Theme.Space.l { pagePad = Theme.Space.l }
                 }
             }
-            #endif
+        #else
+        regularLayoutBase
+        #endif
+    }
+
+    @ViewBuilder private var compactLayout: some View {
+        #if os(iOS)
+        if let drawer {
+            drawerLayout(drawer)
         } else {
-            #if os(iOS)
-            if let drawer {
-                drawerLayout(drawer)
-            } else {
-                NavigationStack(path: $path) {
-                    sidebar.modifier(destinations)
-                }
-            }
-            #else
             NavigationStack(path: $path) {
                 sidebar.modifier(destinations)
             }
-            #endif
         }
+        #else
+        NavigationStack(path: $path) {
+            sidebar.modifier(destinations)
+        }
+        #endif
     }
 
     /// Unified sidebar visibility toggle: uses `SplitColumnState.animateToggle` when paired with `DuoLeadingIconRail`
@@ -581,7 +643,7 @@ struct SidebarWidth: ViewModifier {
             content.navigationSplitViewColumnWidth(w).background(edge)
         case .phone:
             #if DEBUG
-            let previewNarrow = UserDefaults.standard.bool(forKey: "showSidebarCollapseOverlay")
+            let previewNarrow = UserDefaults.standard.pref(.debugShowSidebarCollapseOverlay)
             let w = previewNarrow ? (Theme.Split.phoneCollapseThreshold - Theme.Space.l) : (customWidth ?? Theme.Size.sidebarPhone)
             #else
             let w = customWidth ?? Theme.Size.sidebarPhone
@@ -618,7 +680,7 @@ struct SidebarTopFill: ViewModifier {
             content
                 .onPreferenceChange(SidebarEdge.self) { edge = $0 }
                 .background(alignment: .topLeading) {
-                    (color ?? (AppStyle.current.usesGlass ? Theme.systemSidebar : Theme.pageBackground))
+                    (color ?? Theme.sidebarBackdrop)
                         .frame(width: shown ? max(edge, 0) : 0)
                         .animation(Theme.Motion.layout, value: shown)
                         .ignoresSafeArea()
@@ -665,6 +727,11 @@ extension EnvironmentValues {
     /// The system puts its bars down the side beside the next `SplitNavigation` (the Sidebar layout on the open iPhone Duo
     /// on its side): its columns take a top margin (#4853).
     @Entry var splitSideBars = false
+    /// The specific horizontal edge where iOS draws vertical side bars on unfolded iPhone Duo landscape; nil elsewhere.
+    @Entry var splitSideBarEdge: HorizontalEdge? = nil
+    /// True when unfolded iPhone Duo landscape hosts New Chat, Search, and Settings in `DuoTrailingActionRail` inside
+    /// the trailing system edge column, suppressing the left sidebar's bottom action footer.
+    @Entry var duoTrailingActionRailShown = false
     /// Measured window bottom safe-area inset on unfolded iPhone Duo in landscape (`DuoExpandedBottomLayout.isActive`);
     /// `nil` on folded outer Duo, compact iPhones, unfolded Duo portrait, and iPads so those layouts stay untouched.
     @Entry var duoExpandedSafeBottom: CGFloat? = nil
@@ -716,6 +783,14 @@ nonisolated enum DuoExpandedBottomLayout {
             return restingBottomClearance(windowSafeBottom: safeBottom) + Theme.Space.xxs
         }
         return isDuoRegularSidebar ? Theme.Space.s : Theme.Space.m
+    }
+
+    /// Bottom padding for the left sidebar column when `DuoTrailingActionRail` hosts New Chat / Search / Settings on
+    /// unfolded iPhone Duo landscape and the bottom `shellFooter` is omitted. Tightens the column cleanly to the shared
+    /// resting bottom clearance so the Agents list reclaims the footer's vertical room without clipping at display corners.
+    static func sidebarBottomPaddingWithoutFooter(duoLandscapeSafeBottom: CGFloat?) -> CGFloat {
+        guard let safeBottom = duoLandscapeSafeBottom else { return Theme.Space.flush }
+        return restingBottomClearance(windowSafeBottom: safeBottom)
     }
 
     /// Effective transcript overlap under a floating composer (`ChatView.underFooter`).
@@ -879,7 +954,7 @@ struct SplitListMemory: ViewModifier {
          state: SplitColumnState? = nil, keepOpenWhenEmpty: Bool = false) {
         _columns = columns
         self.key = key
-        _closed = StoredValue(wrappedValue: false, (key ?? "split.list") + ".closed")
+        _closed = StoredValue(.splitListClosed(listKey: key ?? "split.list"))
         self.overlays = overlays
         self.state = state
         self.keepOpenWhenEmpty = keepOpenWhenEmpty
@@ -889,7 +964,7 @@ struct SplitListMemory: ViewModifier {
     /// columns already say so as a slide out begins, so their change shows nothing as it ends).
     @MainActor static func keep(_ key: String?, shown: Bool, state: SplitColumnState) {
         guard let key, !state.dragging, state.split?.view.window != nil, state.fitsBeside == true else { return }
-        StoredValue(wrappedValue: false, key + ".closed").wrappedValue = !shown
+        StoredValue(.splitListClosed(listKey: key)).wrappedValue = !shown
         keptClosed[key] = !shown
     }
 
@@ -898,7 +973,7 @@ struct SplitListMemory: ViewModifier {
     static func startsClosed(_ key: String?) -> Bool {
         guard let key, UIDevice.current.userInterfaceIdiom == .pad || UIDevice.current.userInterfaceIdiom == .phone else { return false }
         if let kept = keptClosed[key] { return kept }
-        let kept = UserDefaults.standard.bool(forKey: key + ".closed")
+        let kept = UserDefaults.standard.pref(.splitListClosed(listKey: key))
         keptClosed[key] = kept
         return kept
     }
@@ -911,7 +986,7 @@ struct SplitListMemory: ViewModifier {
     static func savedWidth(_ key: String?) -> CGFloat? {
         guard let key, UIDevice.current.userInterfaceIdiom == .pad || UIDevice.current.userInterfaceIdiom == .phone else { return nil }
         if let cached = keptWidth[key] { return cached > 0 ? cached : nil }
-        let stored = CGFloat(UserDefaults.standard.double(forKey: key + ".width"))
+        let stored = CGFloat(UserDefaults.standard.pref(.splitListWidth(listKey: key)))
         let model = SidebarDragResizeModel.current(containerWidth: 0)
         if stored >= model.minWidth, stored <= model.maxWidth {
             keptWidth[key] = stored
@@ -926,7 +1001,7 @@ struct SplitListMemory: ViewModifier {
         let rounded = width.rounded()
         guard keptWidth[key] != rounded else { return }
         keptWidth[key] = rounded
-        UserDefaults.standard.set(Double(rounded), forKey: key + ".width")
+        UserDefaults.standard.setPref(Double(rounded), for: .splitListWidth(listKey: key))
     }
 
     private var shown: Bool { columns != .detailOnly }
@@ -965,7 +1040,7 @@ struct SplitListMemory: ViewModifier {
             // Over the page: a list that was out goes away (a launch upright too); it comes from its button.
             // Settings keeps its category directory open until the user picks a category (`keepOpenWhenEmpty`).
             #if DEBUG
-            if UserDefaults.standard.bool(forKey: "openSidebar") { return }
+            if UserDefaults.standard.pref(.debugOpenSidebar) { return }
             #endif
             if shown, !keepOpenWhenEmpty { columns = .detailOnly }
         } else if was == false {

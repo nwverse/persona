@@ -129,10 +129,32 @@ final class InboxStore {
         teachLarkSync()
     }
 
-    /// The current record, or the bare item array written before cursors were kept. One key keeps each pair atomic.
+    private nonisolated enum StoredPayload: Decodable {
+        case saved(Saved)
+        case legacy([InboxItem])
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let saved = try? container.decode(Saved.self) {
+                self = .saved(saved)
+            } else {
+                self = .legacy(try container.decode([InboxItem].self))
+            }
+        }
+
+        var saved: Saved {
+            switch self {
+            case .saved(let saved): saved
+            case .legacy(let items): Saved(items: items, cursor: nil, hub: nil)
+            }
+        }
+    }
+
+    /// The current record, or the bare item array written before cursors were kept. One key keeps each pair atomic
+    /// and decodes both formats from a single disk read.
     static func loadSaved(in folder: URL? = nil) -> Saved {
-        if let saved = StateCache.load(Self.stateName, as: Saved.self, in: folder) { return saved }
-        return Saved(items: StateCache.load(Self.stateName, as: [InboxItem].self, in: folder) ?? [], cursor: nil, hub: nil)
+        StateCache.load(Self.stateName, as: StoredPayload.self, in: folder)?.saved
+            ?? Saved(items: [], cursor: nil, hub: nil)
     }
 
     /// A locally edited or overlaid list deliberately has no cursor: the next launch then reads the whole hub list.
@@ -187,7 +209,7 @@ final class InboxStore {
         Task {
             defer { if epoch == historyEpoch { historyLoading = false } }
             do {
-                let page = try await asked.api.inboxDone(after: historyNext, connectors: Self.drawsConnectors)
+                let page = try await asked.api.inboxDone(after: historyNext, connectors: true)
                 guard epoch == historyEpoch else { return }
                 let items = Self.stamped(page.items, manager: asked.manager)
                 let known = Set(history.map(\.key))
@@ -246,7 +268,7 @@ final class InboxStore {
         let epoch = historyEpoch
         Task {
             do {
-                let days = try await asked.api.inboxDoneDays(zone: TimeZone.current.identifier, connectors: Self.drawsConnectors)
+                let days = try await asked.api.inboxDoneDays(zone: TimeZone.current.identifier, connectors: true)
                 if epoch == historyEpoch { doneDays = days }
             } catch let e as APIError where e.status == 404 || e.status == 405 || e.status == 400 {
                 guard epoch == historyEpoch else { return }
@@ -266,7 +288,7 @@ final class InboxStore {
         Task {
             defer { if epoch == historyEpoch { groupLoading.remove(key) } }
             do {
-                let page = try await asked.api.inboxDone(after: groupNext[key], before: range.end, connectors: Self.drawsConnectors)
+                let page = try await asked.api.inboxDone(after: groupNext[key], before: range.end, connectors: true)
                 guard epoch == historyEpoch else { return }
                 let items = Self.stamped(page.items, manager: asked.manager)
                 var complete = page.next == nil
@@ -408,7 +430,7 @@ final class InboxStore {
         }
         do {
             if withoutDeltas.contains(hub) {
-                let answer = try await api.inboxListing(connectors: Self.drawsConnectors, etag: held)
+                let answer = try await api.inboxListing(connectors: true, etag: held)
                 guard visit == hubVisit else { return }
                 if let listing = answer.listing {
                     apply(marks.lay(listing.items, seq: seq))
@@ -418,7 +440,7 @@ final class InboxStore {
                 listTag = answer.etag.map { (etag: $0, hub: hub, revision: itemsRevision) }
             } else {
                 let since = Self.since(cursor: cursor, for: hub)
-                let listing = try await api.inboxListing(connectors: Self.drawsConnectors, since: since)
+                let listing = try await api.inboxListing(connectors: true, since: since)
                 guard visit == hubVisit else { return }
                 let isDelta = listing.delta == true && since != InboxListing.noCursor
                 let baseUnchanged = itemsRevision == baseRevision && cursor?.hub == hub && cursor?.value == since
@@ -468,7 +490,7 @@ final class InboxStore {
             // as a failed refresh's do. An offline assistant is said on the page itself.
             var failed: String?
             do {
-                _ = try await api.manager(manager).refreshInbox(connectors: Self.drawsConnectors)
+                _ = try await api.manager(manager).refreshInbox(connectors: true)
             } catch {
                 if (error as? APIError)?.code != "assistant_offline" { failed = error.shown }
             }
@@ -480,9 +502,6 @@ final class InboxStore {
         }
     }
 
-    /// The connectors' items (GitHub…) are drawn on iOS and visionOS (#2611, #2736); the watch fetches its own (WatchModel, #2727).
-    private static let drawsConnectors = true
-
     private func fetch(_ api: APIClient, visit: UInt64) async {
         loading = true
         let seq = marks.beginList()
@@ -493,7 +512,7 @@ final class InboxStore {
             }
         }
         do {
-            let listing = try await api.refreshInbox(connectors: Self.drawsConnectors)
+            let listing = try await api.refreshInbox(connectors: true)
             guard visit == hubVisit else { return }
             apply(marks.lay(listing.items, seq: seq))
             if storedSources != listing.storedSources { storedSources = listing.storedSources }

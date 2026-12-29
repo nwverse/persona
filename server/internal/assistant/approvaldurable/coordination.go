@@ -11,6 +11,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -641,21 +642,6 @@ func BuildRepositoryAddDurable(
 	return &d
 }
 
-// MessageSendDeclineTargets returns the deduplicated bot-group targets whose standing-rule
-// counters should be reset when the owner declines a plain bot-group message_send card.
-func MessageSendDeclineTargets(plainBotGroup, needsPrivacy bool, target string, opts []assistantwire.InboxOutboundOption, validTarget func(string) bool) []string {
-	if !plainBotGroup || needsPrivacy {
-		return nil
-	}
-	out := []string{target}
-	for _, opt := range opts {
-		if opt.Connector == "larkcli" && validTarget(opt.DispatchTarget) && opt.DispatchTarget == target && !slices.Contains(out, opt.DispatchTarget) {
-			out = append(out, opt.DispatchTarget)
-		}
-	}
-	return out
-}
-
 // MapInboxOutboundSendResult maps an InboxOutboundSendResult into an AuditedSendSettlement plus
 // an optional refusal/unavailable error message (empty when delivered or uncertain).
 func MapInboxOutboundSendResult(out assistantwire.InboxOutboundSendResult) (settlement AuditedSendSettlement, failedMsg string, uncertain bool) {
@@ -799,10 +785,21 @@ func (a CardSendFactAction) Notice() string        { return a.notice }
 func (a CardSendFactAction) ShouldWake() bool      { return a.shouldWake }
 func (a CardSendFactAction) Private() bool         { return a.private }
 
+// PendingSends are the open approvals of outgoing messages, as a send fact is matched against them.
+func PendingSends(cards *cardbook.Book) []PendingCardMeta {
+	var out []PendingCardMeta
+	for _, a := range cards.SendApprovals("message_send") {
+		if meta, ok := PendingMessageSendMeta(a.Interaction(), a.Durable(), a.Kept()); ok {
+			out = append(out, meta)
+		}
+	}
+	return out
+}
+
 // ApplySendFactToPendingCards updates stored coordination notices and evaluates 10-minute deduped
 // cross-logical-conversation origin wakes for affected pending message_send cards.
 // When onLive is non-nil, it is invoked per matching card to confirm live non-terminal state under
-// the caller's fleet lock and invoke applyNotice atomically before reading the display snapshot;
+// the caller's cards' lock and invoke applyNotice atomically before reading the display snapshot;
 // returning false skips the card without recording a notice or consuming the 10m wake bucket.
 func (c *Component) ApplySendFactToPendingCards(
 	ev SendFactEvent,

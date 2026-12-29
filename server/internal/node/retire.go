@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -654,7 +655,7 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 		n.state.stopped(id, cause)
 	}
 	if exited {
-		n.readonlyRegistry().RevokeSession(id)
+		n.readonlyReports.Make().RevokeSession(id)
 	}
 	return stopped, nil
 }
@@ -669,12 +670,11 @@ func (n *Node) confirmHerdrPaneGone(ctx context.Context, id, pane string) error 
 	if err := n.refreshHostForPaneStrict(ctx, h, pane); err != nil {
 		return err
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if _, running := n.panes.AgentOK(id); running {
+	v := n.panes.View()
+	if _, running := v.AgentOK(id); running {
 		return orca.TerminalChangedRefusal()
 	}
-	l, _ := n.hostBook.LayoutOf(h.Kind())
+	l, _ := v.LayoutOf(h.Kind())
 	for p := range l.Panes() {
 		if p.PaneID == pane {
 			return orca.TerminalChangedRefusal()
@@ -1114,7 +1114,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		argv = insertBeforeDashDash(argv, readonlyReportArgs(n.bin))
 		defer func() {
 			if !keepReports {
-				n.readonlyRegistry().Revoke(reportToken)
+				n.readonlyReports.Make().Revoke(reportToken)
 			}
 		}()
 	}
@@ -1135,7 +1135,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 	// In an Orca terminal the resumed Codex keeps that terminal's hooks, as a new start there does (codex_start.go).
 	owner, _ := launch.(interface{ Kind() string })
 	isolateHooks := owner != nil && owner.Kind() == host.Orca
-	b, _ := json.Marshal(codexStartFile{Visitor: st.Visitor, Source: sourceSession(st.ModelSource, id), SourceHosts: sourceHostsFor(st.ModelSource), Argv: argv, Prompt: prompt, Agent: herdrAgentFor(launch, "codex"), IsolateHooks: isolateHooks, Dir: st.Cwd, ReadonlyReportToken: reportToken})
+	b, _ := json.Marshal(codexStartFile{Visitor: st.Visitor, Source: sourceSession(st.ModelSource, id), SourceHosts: modelswitch.SourceHostsFor(st.ModelSource), Argv: argv, Prompt: prompt, Agent: herdrAgentFor(launch, "codex"), IsolateHooks: isolateHooks, Dir: st.Cwd, ReadonlyReportToken: reportToken})
 	if err := os.WriteFile(file, b, 0o600); err != nil {
 		return err
 	}
@@ -1149,10 +1149,8 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		return err
 	}
 	pane := created.Pane.String()
-	n.mu.Lock()
 	opening := n.panes.MarkStarting(pane) // keep the resumed reporting grant live until Codex is observed
-	n.mu.Unlock()
-	defer func() { n.mu.Lock(); n.panes.EndStarting(opening); n.mu.Unlock() }()
+	defer n.panes.EndStarting(opening)
 	if err := n.settleShell(ctx, pane); err != nil {
 		if adoptedPane(ctx) != nil {
 			return err
@@ -1169,7 +1167,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 	}
 	defer typed.done()
 	n.bindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane runs this thread (kept in its state): no guessing another rollout for it
-	n.bindReadonlyReports(reportToken, pane, id)
+	n.panes.BindGrant(n.paneGrants(), reportToken, pane, id)
 	if src, ok := n.codexSource(id); ok && src.home != "" && n.codices != nil {
 		n.codices.mu.Lock()
 		if n.codices.byPane == nil {

@@ -702,7 +702,7 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 				return toastResp
 			}
 			r.Allow, r.Always, r.EditedText, r.AckHardBlocks, r.EditReason = &yes, always, edited, ack, editReason
-			if ix.DraftSHA256 != "" || ix.LintReport != nil {
+			if ix.DraftSHA256 != "" || ix.LintReport != nil || strings.TrimSpace(ix.EditableText) != "" || (ix.MessagePreview != nil && ix.MessagePreview.Editable) {
 				effective := ix.EditableText
 				if edited != "" {
 					effective = edited
@@ -1229,8 +1229,7 @@ func (s core) botStartAgent(machine, cwd, prompt, mode string) error {
 	}
 	s.rememberBotThread(mid, t, label)
 	if prompt != "" && mid != "" {
-		s.h.StartChannelRun(&channel.Run{ID: "fb_" + mid, Channel: channel.Feishu, ReplyTo: mid, MachineID: t.MachineID, SessionID: t.SessionID,
-			TargetKind: t.Kind, Label: label, Started: time.Now().UTC()})
+		botcard.FollowStart(ctx, &botMessage{s: s, id: mid}, t, label)
 	}
 	return nil
 }

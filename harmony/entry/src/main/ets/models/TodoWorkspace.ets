@@ -78,6 +78,7 @@ import type {
   ExternalEntityLike
 } from '../core/InboxSuggestionErrors';
 import type { CoreTasksSplitTab, TasksKernelManagerEntry } from '../core/TasksKernel';
+import { tasksCapabilityUnknown } from '../core/TasksKernel';
 import {
   parseActiveTodoBlockers,
   parsePrerequisiteEntries,
@@ -231,9 +232,40 @@ function itemWrite(owner: TodoDetachedOwner, method: 'POST' | 'PATCH' | 'DELETE'
       method, body
     };
   }
-  // legacy source: the manager/hub does not advertise the Core contract, so the wide /todos
-  // prefix remains the direct primary path (no /tasks probe on an old Hub).
+  if (owner.source === 'legacy' && workspaceWriteTargetsCanonicalTasks(owner) &&
+    !workspaceWriteHasPersonalScheduleFields(body)) {
+    // Capabilities are unknown (offline/missing target or not yet received), not proven old:
+    // try the canonical domain first; HubRepository's strict absence retry reaches /todos once
+    // with the same op. The Core boundary rejects the personal schedule fields (due_date,
+    // remind_at, someday_until, even null), so those writes stay on the legacy prefix until the
+    // target's capabilities are known. The legacy detail read below stays direct because it self-recovers.
+    return {
+      path: '/api/v1/tasks' + (id ? '/' + pathPart(id) : '') + managerQuery(owner.managerId),
+      method, body
+    };
+  }
+  // legacy source with an explicit older peer, or a schedule write the Core boundary rejects:
+  // the wide /todos prefix remains the direct path.
   return { path: '/api/v1/todos' + (id ? '/' + pathPart(id) : '') + managerQuery(owner.managerId), method, body };
+}
+
+function workspaceWriteHasPersonalScheduleFields(body: Record<string, Object> | undefined): boolean {
+  const fields = body || {};
+  // tododir.RejectPersonalFields rejects due_date/remind_at/someday_until on /tasks; due_at is
+  // accepted there, but the TaskWritten ack omits schedule scalars that the legacy-source due
+  // validation needs, so every schedule edit stays on the wide route while capability is unknown.
+  return ['due_date', 'due_at', 'remind_at', 'someday_until'].some((key: string): boolean =>
+    Object.prototype.hasOwnProperty.call(fields, key));
+}
+
+function workspaceWriteTargetsCanonicalTasks(owner: TodoDetachedOwner): boolean {
+  const defaultManager = owner.client.rosterDefaultId || owner.client.profile.manager || '';
+  return tasksCapabilityUnknown({
+    features: owner.client.features,
+    roster: taskManagerEntries(owner.client),
+    defaultManager,
+    targetManager: owner.managerId || defaultManager
+  });
 }
 
 export class TodoWorkspaceAgent {
@@ -506,6 +538,11 @@ export class TodoWorkspaceItem implements PrerequisiteTodoInput {
   spaces: TodoWorkspaceSpace[] = [];
   ask: Record<string, Object> = {};
   supervision: Record<string, Object> = {};
+  decisionReview: Record<string, Object> = {};
+  decisionLater: Record<string, Object> = {};
+  rolePipeline: Record<string, Object> = {};
+  quiet: boolean = false;
+  failedStartSuperseded: boolean = false;
   delivery: Record<string, Object> = {};
   check: Record<string, Object> = {};
   thread: Record<string, Object> = {};
@@ -513,6 +550,7 @@ export class TodoWorkspaceItem implements PrerequisiteTodoInput {
   brief: Record<string, Object> = {};
   lineage: Record<string, Object>[] = [];
   section: string = '';
+  phase: string = '';
   steps: string[] = [];
   scheduleOnly: boolean = false;
   somedayUntil: string = '';
@@ -577,6 +615,11 @@ export class TodoWorkspaceItem implements PrerequisiteTodoInput {
     this.spaces = Wire.rows(data, 'spaces').map((item: Record<string, Object>) => new TodoWorkspaceSpace(item));
     this.ask = Wire.object(data, 'ask');
     this.supervision = Wire.object(data, 'supervision');
+    this.decisionReview = Wire.object(data, 'decision_review');
+    this.decisionLater = Wire.object(data, 'decision_later');
+    this.rolePipeline = Wire.object(data, 'role_pipeline');
+    this.quiet = Wire.bool(data, 'quiet');
+    this.failedStartSuperseded = Wire.bool(data, 'failed_start_superseded');
     this.autoReviewRunning = Wire.bool(this.supervision, 'auto_review_running');
     this.autoReview = parseTodoAutoReview(Wire.object(this.supervision, 'auto_review'));
     this.delivery = Wire.object(data, 'delivery');
@@ -586,6 +629,7 @@ export class TodoWorkspaceItem implements PrerequisiteTodoInput {
     this.brief = Wire.object(data, 'brief');
     this.lineage = Wire.rows(data, 'lineage');
     this.section = Wire.text(data, 'section').trim();
+    this.phase = Wire.text(data, 'phase').trim();
     this.scheduleOnly = Wire.bool(data, 'schedule_only');
     this.somedayUntil = Wire.text(data, 'someday_until');
     const stepList: string[] = [];

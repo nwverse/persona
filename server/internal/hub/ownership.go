@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/assignment"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -384,16 +385,7 @@ func (h *Hub) entryOwnerKnown(mid string) (string, bool) {
 			break
 		}
 	}
-	if required && d.assignFailed {
-		return unknownMachineOwner, false
-	}
-	if o := d.assign[mid]; o != "" {
-		return o, true
-	}
-	if required {
-		return unknownMachineOwner, false
-	}
-	return h.devicesOwner(), true
+	return h.devices.owners.ForEntry(mid, h.devicesOwner(), required)
 }
 
 // sessionOwner is the manager session sid on machine mid belongs to: its machine's (a manager's own conversation runs
@@ -410,7 +402,7 @@ func (h *Hub) conversationOwner(sid string) string {
 
 // interactionOwner is the manager that reported pending interaction id; "" when it is not pending.
 func (h *Hub) interactionOwner(id string) string {
-	if ix, ok := h.pendingInteraction(id); ok {
+	if ix, ok := h.reported.cards.Find(id); ok {
 		return ix.Manager
 	}
 	return ""
@@ -446,7 +438,7 @@ func (h *Hub) reviewMachineScope(ctx context.Context, from string) (allowed, exc
 	for _, mc := range entries {
 		seen[mc.ID] = struct{}{}
 	}
-	for mid := range d.assign {
+	for _, mid := range h.devices.owners.MachineIDs() {
 		seen[mid] = struct{}{}
 	}
 	for mid := range d.kept {
@@ -492,7 +484,7 @@ func (h *Hub) byExecutionMachine(r *http.Request) (string, error) {
 		return h.requestManager(r)
 	}
 	if mid := routeowner.ExecutionMachine(r); mid != "" {
-		if owner, known := h.entryOwnerKnown(mid); known && owner != unknownMachineOwner {
+		if owner, known := h.entryOwnerKnown(mid); known && owner != assignment.Unavailable {
 			return owner, nil
 		}
 	}
