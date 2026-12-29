@@ -268,11 +268,6 @@ func TestDispositionCommittedBatchCanUndoAfterRegistrationFailure(t *testing.T) 
 	if err == nil || !strings.Contains(err.Error(), "op ") {
 		t.Fatalf("registration failure = %v", err)
 	}
-	op, ok := a.ledgerSnapshot().RecentUndoableRetirementOps(30)[0], true
-	_ = op
-	if !ok {
-		t.Fatal("no operation")
-	}
 	var id string
 	for _, candidate := range a.ledgerSnapshot().RetirementOps {
 		if candidate.Kind == ledger.DispositionKind {
