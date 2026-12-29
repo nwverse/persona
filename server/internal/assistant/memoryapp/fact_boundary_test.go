@@ -26,7 +26,7 @@ func TestFactTieFreshness(t *testing.T) {
 		rows = append(rows, Entry{record: wire.MemoryEntry{ID: id, Text: "orchard irrigation schedule " + id, UpdatedAt: "2026-01-" + id + "T00:00:00Z", SourceRef: "projects/field/memory.jsonl"}})
 	}
 	const q = "orchard irrigation schedule"
-	for _, got := range [][]Entry{RankedWorkerFacts(q, rows), FuseMainFacts(q, rows, nil)} {
+	for _, got := range [][]Entry{RankedWorkerFacts(q, rows), SelectLocalFacts(q, rows)} {
 		if len(got) == 0 || got[0].ID() != "02" {
 			t.Error("older first", len(got))
 		}

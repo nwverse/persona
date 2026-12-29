@@ -1483,6 +1483,8 @@ the hub's record of what was sent before looking at the client.
 - Bound the text automatic recall searches for, not only its deadline. Reranking cost grows with query length, so a
   long paste times out while a short question on the same engine succeeds, and its extra terms also hide local facts.
   Screen the complete message first, then focus it. Log delivered rounds too: zero-only logs cannot give a success rate.
+- Do not check a semantic engine's results again by shared words. A right answer often shares none with the question, and
+  two shared Chinese fragments are common between unrelated sentences, so the check dropped answers and kept old logs.
 
 ## A content revision is not a save counter (#40923)
 

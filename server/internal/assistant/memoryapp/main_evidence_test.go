@@ -25,7 +25,7 @@ func TestMainFactsVerificationCoverage(t *testing.T) {
 		}
 		rows = append(rows, row)
 	}
-	got := FuseMainFacts(query, rows, nil)
+	got := SelectLocalFacts(query, rows)
 	found := false
 	for i, row := range got {
 		if row.ID() == rows[2].ID() || row.ID() == rows[5].ID() {
@@ -57,7 +57,7 @@ func TestMainFactsAnswerBeforeProcess(t *testing.T) {
 			}
 			rows = append(rows, row)
 		}
-		got := FuseMainFacts(tc.query, rows, nil)
+		got := SelectLocalFacts(tc.query, rows)
 		if len(got) == 0 || got[0].ID() != rows[3].ID() {
 			t.Errorf("missing direct answer for %s", tc.source)
 		}
@@ -71,8 +71,7 @@ func TestMainFactsQuestionWordAlone(t *testing.T) {
 	if !ok {
 		t.Fatal("invalid fixture")
 	}
-	got := MainFactCandidates(query, []Entry{row})
-	if len(got) != 0 || len(FuseMainFacts(query, nil, []Entry{row})) != 0 {
+	if len(SelectLocalFacts(query, []Entry{row})) != 0 {
 		t.Error("question word alone admitted unrelated evidence")
 	}
 }
@@ -86,7 +85,7 @@ func TestLeaderProjectPriorityAndSnapshotDedup(t *testing.T) {
 		}
 		entries = append(entries, row)
 	}
-	got := FuseMainFacts("Water supply", nil, entries, "orchard")
+	got := SelectLocalFacts("Water supply", entries, "orchard")
 	if len(got) < 1 || got[0].ID() != "2" {
 		t.Fatal("bound project did not win")
 	}
@@ -155,45 +154,37 @@ func TestWorkerProjectNameIsNotTaskEvidence(t *testing.T) {
 	}
 }
 
-func TestFuseMainFactsInterfaceFeedback(t *testing.T) {
-	row, ok, _ := FromWire(wire.MemoryEntry{ID: "a", Layer: "fact", Status: "active", SourceRef: "projects/alpha/summary.md", Text: "Orchard irrigation schedule"})
-	if !ok {
-		t.Fatal("invalid fixture")
-	}
-	semantic := []Entry{row.AtSource("hindsight-memory", true, true)}
-	for _, query := range []string{"check it yourself, nothing there", "Watering", "看下图", "这里不对", "你自己点开看看 根本没有？？"} {
-		if got := FuseMainFacts(query, nil, semantic); len(got) != 0 {
-			t.Errorf("%q admitted unrelated facts", query)
+func TestOrderMainFactsKeepsEngineOrder(t *testing.T) {
+	row := func(id, text string, inferred bool) Entry {
+		w := wire.MemoryEntry{ID: id, Layer: "fact", Status: "active", SourceRef: "projects/example/summary.md", Text: text, Observation: inferred}
+		if inferred {
+			w.SourceRefs = []string{w.SourceRef}
 		}
-	}
-	if got := FuseMainFacts("Orchard", nil, semantic); len(got) != 1 || got[0].source != "hindsight-memory" {
-		t.Fatalf("lost semantic match or provider: %+v", got)
-	}
-}
-
-func TestFuseMainFactsShortAnchors(t *testing.T) {
-	for _, tc := range []struct {
-		query, text, subject string
-		want                 int
-	}{
-		{"[图片] 图里这个呢？", "图片压缩流程", "", 0}, // i18n-ignore
-		{"check it yourself, nothing there", "Check the orchard schedule", "", 0},
-		{"Persona?", "Persona release schedule", "", 1},
-		{"Atlas?", "Orchard schedule", "Atlas", 1},
-		{"订单怎么退款", "订单退款流程", "", 1},       // i18n-ignore
-		{"看下图，支付按钮在哪", "支付按钮在右侧", "", 1},  // i18n-ignore
-		{"記録", "Orchard schedule", "", 0}, // i18n-ignore
-	} {
-		w := wire.MemoryEntry{ID: "row", Layer: "fact", Status: "active", SourceRef: "projects/example/summary.md", Text: tc.text}
-		if tc.subject != "" {
-			w.Subjects = []string{tc.subject}
-		}
-		row, ok, _ := FromWire(w)
+		e, ok, _ := FromWire(w)
 		if !ok {
 			t.Fatal("invalid fixture")
 		}
-		if got := FuseMainFacts(tc.query, nil, []Entry{row}); len(got) != tc.want {
-			t.Errorf("%q: got %d, want %d", tc.query, len(got), tc.want)
+		return e
+	}
+	engine := []Entry{row("a", "Turn the red lever.", true), row("b", "Pressure is 2 bar.", false), row("c", "Ask Rowan first.", true), row("a2", "turn the red lever", false)}
+	local := []Entry{row("rule", "Drain the hose.", false), row("copy", "Pressure is 2 bar", false)}
+	for _, tc := range []struct {
+		engine, local []Entry
+		want          string
+	}{
+		{engine, nil, "a b c"},
+		{engine, local, "a b rule c"},
+		{engine, []Entry{local[0], row("second", "Check the gauge.", false)}, "a b rule c second"},
+		{engine[:1], local, "a rule copy"},
+		{nil, local, "rule copy"},
+		{nil, nil, ""},
+	} {
+		var got []string
+		for _, e := range OrderMainFacts(tc.engine, tc.local) {
+			got = append(got, e.ID())
+		}
+		if strings.Join(got, " ") != tc.want {
+			t.Errorf("got %v, want %q", got, tc.want)
 		}
 	}
 }

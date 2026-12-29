@@ -58,7 +58,7 @@ func TestRecallResultBoundaries(t *testing.T) {
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}))
-	main := semanticMainFacts(t.Context(), h.e, c.memorySource.(memorySearchReader), "warehouse delivery", "warehouse delivery", true)
+	main := semanticMainFacts(t.Context(), h.e, c.memorySource.(memorySearchReader), "warehouse delivery", true)
 	worker, _ := c.sharedFacts(t.Context(), h.e, "warehouse delivery", "atlas")
 	for name, entries := range map[string][]memoryapp.Entry{"owner": main.entries, "worker": worker} {
 		var safe bool

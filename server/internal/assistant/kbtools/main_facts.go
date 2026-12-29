@@ -27,7 +27,7 @@ import (
 
 const narrowLocalKBEnv = "PERSONA_MEMORY_NARROW_LOCAL_KB"
 
-// NarrowLocalKBEnabled also opts in to local fallback without a primary reader.
+// NarrowLocalKBEnabled opts in to local fallback without a primary reader.
 func NarrowLocalKBEnabled() bool {
 	return memorycontrols.RecallSwitchOn(os.Getenv(narrowLocalKBEnv))
 }
@@ -44,7 +44,7 @@ const (
 type semanticFacts struct {
 	completed bool
 	// filtered marks a provider answer that carried candidates but every one
-	// was removed by Core relevance, sensitivity or visibility checks.
+	// was removed by Core sensitivity, source or visibility checks.
 	filtered bool
 	entries  []memoryapp.Entry
 }
@@ -60,14 +60,6 @@ func (r semanticFacts) state() string {
 		return semanticConfirmedEmpty
 	}
 	return semanticHasResults
-}
-
-// narrowsLocal allows the high-confidence local KB narrowing only when the
-// provider source was genuinely empty or returned accepted facts. A batch
-// that Core filtered down to nothing is not evidence that the local KB is
-// the only trustworthy source.
-func (r semanticFacts) narrowsLocal() bool {
-	return r.completed && !r.filtered
 }
 
 const mainFactTimeout = memoryapp.MainReadTimeout
@@ -175,10 +167,9 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	ctx = withInjectTrace(ctx)
 	reader, ok := c.memorySource.(memorySearchReader)
 	query = strings.TrimSpace(query)
-	narrow := NarrowLocalKBEnabled()
 	personal, _ := ctx.Value(memoryPersonalKey{}).(bool)
 	if !ok || !reader.PrimaryMemoryConfigured() {
-		if !narrow || !personal {
+		if !NarrowLocalKBEnabled() || !personal {
 			noteInjectReason(ctx, injectCallerDenied)
 			return nil
 		}
@@ -238,12 +229,14 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 			noteInjectReason(ctx, injectTimeout)
 			return nil
 		}
-		subject := recentFactSubject(turns, asked)
-		if subject == "" {
+		if !safeRecentTurns(turns, asked) {
 			noteInjectReason(ctx, injectRecentUnavailable)
 			return nil
 		}
-		lookup = subject + " " + query
+		// An unresolved reference still searches with its own words.
+		if subject := recentFactSubject(turns, asked); subject != "" {
+			lookup = subject + " " + query
+		}
 	}
 	local, ok := reader.(interface{ LocalPrimaryMemory() bool })
 	if screen != nil && (!ok || !local.LocalPrimaryMemory()) && (!screen(ctx, asked) || ctx.Err() != nil) {
@@ -276,7 +269,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	if personal {
 		archive = readMainBranch(archiveCtx, func() []memoryapp.Entry { return search(archiveCtx, e, lookup) })
 	}
-	semantic := readMainBranch(semanticCtx, func() semanticFacts { return semanticMainFacts(semanticCtx, e, reader, query, lookup, personal) })
+	semantic := readMainBranch(semanticCtx, func() semanticFacts { return semanticMainFacts(semanticCtx, e, reader, query, personal) })
 	var rows []memoryapp.Entry
 	var result semanticFacts
 	trace.branchesStarted()
@@ -304,10 +297,11 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	}
 	out := result.entries
 	if personal {
-		if narrow && result.narrowsLocal() {
+		if result.completed {
+			// Ordinary summaries and logs only stand in for an engine that failed.
 			rows = memoryapp.HighConfidenceLocalFacts(lookup, rows)
 		}
-		out = memoryapp.FuseMainFacts(lookup, rows, out, project)
+		out = memoryapp.OrderMainFacts(out, memoryapp.SelectLocalFacts(lookup, rows, project))
 	}
 	if ctx.Err() != nil {
 		noteInjectReason(ctx, injectTimeout)
@@ -346,7 +340,7 @@ func readMainBranch[T any](ctx context.Context, read func() T) <-chan T {
 	return results
 }
 
-func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchReader, query, lookup string, personal bool) semanticFacts {
+func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchReader, query string, personal bool) semanticFacts {
 	if reader == nil {
 		return semanticFacts{}
 	}
@@ -366,10 +360,9 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 	var chats map[kbwire.SourceID]string
 	var out []memoryapp.Entry
 	// Any provider-accepted entry means the source was not empty even if
-	// Core relevance, sensitivity or visibility rules remove every candidate.
-	// That case must not justify narrowing the local KB to exact IDs.
+	// Core sensitivity, source or visibility rules remove every candidate.
 	sourceHadEntries := len(merged.Entries()) > 0
-	for _, entry := range merged.MainRecall(lookup) {
+	for _, entry := range merged.Entries() {
 		if ctx.Err() != nil {
 			noteInjectReason(ctx, injectTimeout)
 			return semanticFacts{}
@@ -412,12 +405,10 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 		noteInjectReason(ctx, injectTimeout)
 		return semanticFacts{}
 	}
-	out = memoryapp.MainFactCandidates(lookup, out)
 	filtered := len(out) == 0 && sourceHadEntries
 	if len(out) == 0 {
 		// Diagnostic only: the provider may have returned candidates that
-		// Core relevance/visibility rules removed. Such a branch does not
-		// confirm an empty source and must not narrow the local KB.
+		// Core safety or visibility rules removed.
 		noteInjectReason(ctx, injectCandidatesFiltered)
 	}
 	return semanticFacts{completed: true, filtered: filtered, entries: out}
@@ -505,6 +496,17 @@ var topicLead = lazyre.New(`^(?:我们|现在|刚才|目前|刚|先|这件事|�
 
 func recentTurnAvailable(recent []func(context.Context) []string) bool {
 	return len(recent) == 1 && recent[0] != nil
+}
+
+// safeRecentTurns refuses a reference that may point at a credential or private
+// detail in the recent window. Earlier turns themselves are never searched.
+func safeRecentTurns(asks []string, query string) bool {
+	for _, ask := range asks[max(0, len(asks)-historySafetyTurns-1):] {
+		if ask = strings.TrimSpace(ask); ask != "" && ask != query && !safeMemoryText(ask) {
+			return false
+		}
+	}
+	return true
 }
 
 func recentFactSubject(asks []string, query string) string {
@@ -801,7 +803,7 @@ func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp
 			}
 		}
 	}
-	return memoryapp.FuseMainFacts(query, rows, nil, bound)
+	return memoryapp.SelectLocalFacts(query, rows, bound)
 }
 
 type mainRulesKey struct{}
@@ -830,6 +832,6 @@ func mainWorkingFacts(ctx context.Context, query string) []memoryapp.Entry {
 			rules = append(rules, row.AtSource("archive", true, true))
 		}
 	}
-	out := memoryapp.FuseMainFacts(query, rules, nil)
+	out := memoryapp.SelectLocalFacts(query, rules)
 	return out[:min(2, len(out))]
 }

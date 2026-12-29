@@ -175,9 +175,6 @@ func preferCoverage(rows []Entry, coverage map[string]factCoverage) {
 	for i := 0; i < len(rows) && i < FactCount; i++ {
 		best := i
 		for j := i + 1; j < len(rows) && i > 0; j++ {
-			if rows[j].Inferred() != rows[i].Inferred() {
-				continue
-			}
 			if coverage[rows[j].ID()].novelty(used) > coverage[rows[best].ID()].novelty(used) {
 				best = j
 			}

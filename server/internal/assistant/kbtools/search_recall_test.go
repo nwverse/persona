@@ -698,7 +698,7 @@ func TestMainFactsLocalSemanticInferenceChecksAllSources(t *testing.T) {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}, true}
 	got := NewWithSync(h, local).MainFacts(t.Context(), "Vacation", func(context.Context, string) bool { t.Fatal("local query sent to remote screen"); return false })
-	if len(got) != 3 || strings.Contains(got[2].Assistant("").Text, "Inference from") || strings.Contains(got[2].Assistant("").Text, ref) || got[2].PromptText("en") == got[2].Assistant("").Text || !strings.HasSuffix(got[2].PromptText("en"), "Prefer rail") || got[1].Assistant("").Text != "Pack lightly" {
+	if len(got) != 3 || strings.Contains(got[0].Assistant("").Text, "Inference from") || strings.Contains(got[0].Assistant("").Text, ref) || got[0].PromptText("en") == got[0].Assistant("").Text || !strings.HasSuffix(got[0].PromptText("en"), "Prefer rail") || got[2].Assistant("").Text != "Pack lightly" {
 		t.Fatalf("ranked facts: %v", got)
 	}
 }
@@ -722,17 +722,6 @@ func TestMainFactsSkipsFillerAndCredentialRequests(t *testing.T) {
 }
 
 func TestMainFactsInterfaceFeedback(t *testing.T) {
-	h := newHost(t)
-	_, ref := archiveSemanticChat(t, h)
-	ctx := WithMemoryPersonal(t.Context(), true)
-	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
-		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "unrelated", Text: "Check the orchard irrigation schedule", Layer: "fact", Status: "active", SourceRef: ref}}}}
-	}))
-	for _, q := range []string{"check it yourself, nothing there", "你自己点开看看 根本没有？？", "看下图", "这里不对", "你再看看截图，还是找不到啊", "这个按钮在哪？", "怎么还是看不到", "如图，怎么回事", "这是什么？", "[图片] 图里这个呢？"} {
-		if got := c.MainFacts(ctx, q, nil); len(got) != 0 {
-			t.Fatalf("unexpected recall for %q", q)
-		}
-	}
 	for _, q := range []string{"截图", "图", "我在哪", "订单怎么退款", "看下图，支付按钮在哪", "Atlas 根本没有", "点开看看 #39757", "你自己点开看看 配送时间不对", "Go"} {
 		if skipFactTurn(q) {
 			t.Errorf("dropped topic %q", q)
@@ -799,7 +788,8 @@ func TestRecallExactIdentifiersAndDirectEvidence(t *testing.T) {
 		}
 		hits := c.searchRecall(t.Context(), h.e, tc.q, "", true, 10)
 		facts := c.MainFacts(t.Context(), tc.q, nil)
-		if len(hits) != want || len(facts) != want || hits[0].Text != tc.right || facts[0].Assistant("").Text != tc.right || strings.Contains(hits[want-1].Text, "Inference from") || strings.Contains(facts[want-1].Assistant("").Text, "Inference from") {
+		// Explicit search narrows to the exact number. Automatic recall keeps the engine's answer.
+		if len(hits) != want || len(facts) != 3 || hits[0].Text != tc.right || facts[0].Assistant("").Text != rows[0].Text || strings.Contains(hits[want-1].Text, "Inference from") || strings.Contains(facts[0].Assistant("").Text, "Inference from") {
 			t.Fatalf("query %q: hits=%v facts=%v", tc.q, hits, facts)
 		}
 	}
@@ -914,9 +904,6 @@ func TestMainFactsWeakRelevance(t *testing.T) {
 		rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(len(rows)), Text: text, Rank: 900 - len(rows), Layer: "fact", Status: "active", SourceRef: ref})
 	}
 	for _, q := range []string{"Which lens did we choose for the lunar telescope?", "之前给月球背面那台望远镜选了哪款镜头？"} { // i18n-ignore
-		if got := c.MainFacts(t.Context(), q, nil); len(got) != 0 {
-			t.Errorf("unrelated automatic facts: %d", len(got))
-		}
 		if got := c.searchRecall(t.Context(), h.e, q, "", true, 10); len(got) == 0 {
 			t.Error("explicit semantic search was gated")
 		}
@@ -935,48 +922,6 @@ func TestMainFactsWeakRelevance(t *testing.T) {
 		if got := c.MainFacts(t.Context(), tc.query, nil); len(got) != 1 {
 			t.Errorf("lost semantic match for %q", tc.query)
 		}
-	}
-}
-
-func TestMainFactsDeepEvidence(t *testing.T) {
-	testLateMainFact(t, "When did the orchard irrigation schedule change?", "Orchard irrigation changed on Thursday.", nil)
-}
-
-func TestMainFactsLateSubject(t *testing.T) {
-	testLateMainFact(t, "Which transport did we use last summer?", "We went by rail.", []string{"summer"})
-}
-
-func testLateMainFact(t *testing.T, query, answer string, subjects []string) {
-	t.Helper()
-	h := newHost(t)
-	_, ref := archiveSemanticChat(t, h)
-	var rows []wire.MemoryEntry
-	for i := 0; i < 9; i++ {
-		rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Rank: 900 - i, Layer: "fact", Status: "active", SourceRef: ref, Text: fmt.Sprintf("Review schedule item %d.", i)})
-	}
-	rows = append(rows, wire.MemoryEntry{ID: "answer", Rank: 800, Layer: "fact", Status: "active", SourceRef: ref, Text: answer, Subjects: subjects})
-	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
-		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
-	}))
-	got := c.MainFacts(t.Context(), query, nil)
-	if len(got) == 0 || got[0].Assistant("").Text != answer {
-		t.Fatalf("late answer did not lead %d candidates", len(got))
-	}
-}
-
-func TestMainFactsLateIncidentalWord(t *testing.T) {
-	h := newHost(t)
-	_, ref := archiveSemanticChat(t, h)
-	var rows []wire.MemoryEntry
-	for i := 0; i < 8; i++ {
-		rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Rank: 900 - i, Layer: "fact", Status: "active", SourceRef: ref, Text: fmt.Sprintf("Check inventory item %d.", i)})
-	}
-	rows = append(rows, wire.MemoryEntry{ID: "tail", Rank: 800, Layer: "fact", Status: "active", SourceRef: ref, Text: "Release the summer catalog."})
-	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
-		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
-	}))
-	if got := c.MainFacts(t.Context(), "Which transport did we use last summer?", nil); len(got) != 0 {
-		t.Fatal("incidental word promoted an unrelated tail result")
 	}
 }
 
@@ -1005,18 +950,20 @@ func TestMainFactsLocalFusion(t *testing.T) {
 	for _, v := range c.MainFacts(ctx, query, nil) {
 		text += v.Assistant("").Text
 	}
-	for _, word := range []string{"Thursday", "gravity", "inspections"} {
-		if !strings.Contains(text, word) {
-			t.Errorf("missing %s", word)
-		}
+	if !strings.Contains(text, "inspections") || strings.Contains(text, "Thursday") || strings.Contains(text, "gravity") {
+		t.Errorf("ordinary local text mixed with the engine: %q", text)
 	}
-	if got := c.MainFacts(ctx, "Lunar sculpture competition schedule", nil); len(got) != 0 {
+	down := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { return nil }))
+	if got := down.MainFacts(ctx, query, nil); len(got) != 2 {
+		t.Errorf("fallback facts: %d", len(got))
+	}
+	if got := down.MainFacts(ctx, "Lunar sculpture competition schedule", nil); len(got) != 0 {
 		t.Error("unrelated single term admitted")
 	}
 	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := c.MainFacts(ctx, query, nil); len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, "inspections") {
+	if got := down.MainFacts(ctx, query, nil); len(got) != 0 {
 		t.Error("sensitivity change ignored")
 	}
 }
@@ -1032,7 +979,10 @@ func TestMainFactsUnresolvedReferenceSkipsRead(t *testing.T) {
 
 func TestMainFactsFollowupUsesOnlyBoundRecentTurns(t *testing.T) {
 	h := newHost(t)
-	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard irrigation schedule starts Thursday."}}); err != nil {
+	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard overview"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.e.AppendProjectMemory("orchard", kb.ProjectMemoryRecord{Type: kb.ProjectMemoryDecision, ID: "choice", Question: "Orchard irrigation schedule?", Decision: "Did settle on Thursday", Verification: kb.ProjectMemoryAccepted}); err != nil {
 		t.Fatal(err)
 	}
 	const followup = "Did we settle on that one?"
@@ -1064,7 +1014,8 @@ func TestMainFactsFollowupUsesOnlyBoundRecentTurns(t *testing.T) {
 			t.Error("reused stale or private context")
 		}
 	}
-	if reads != 5 || calls != 2 {
+	// A stale or missing subject searches the message alone; a private one stops the read.
+	if reads != 5 || calls != 4 {
 		t.Errorf("history reads %d provider calls %d", reads, calls)
 	}
 	history = []string{"Orchard irrigation schedule"}
@@ -1076,7 +1027,7 @@ func TestMainFactsFollowupUsesOnlyBoundRecentTurns(t *testing.T) {
 	for _, q := range []string{"hello", "what about that one-time password?", "Read-only monitoring errors=0, no automatic rollback"} {
 		c.MainFacts(ctx, q, nil, recent)
 	}
-	if reads != 5 || calls != 2 {
+	if reads != 5 || calls != 4 {
 		t.Fatal("blocked query accessed history or provider")
 	}
 }
@@ -1183,7 +1134,7 @@ func TestMainFactsSummarySurvivesProcessFlood(t *testing.T) {
 		if len(rows) < 30 || len(rows) > 36 {
 			t.Fatalf("unexpected flood size: %d", len(rows))
 		}
-		ranked := memoryapp.FuseMainFacts(query, rows, nil)
+		ranked := memoryapp.SelectLocalFacts(query, rows)
 		for _, row := range ranked[:min(3, len(ranked))] {
 			if strings.Contains(row.Assistant("").Text, "Thursday") {
 				return true
@@ -1254,15 +1205,15 @@ func TestMainFactsFollowupSubjectAndIntent(t *testing.T) {
 	})) // i18n-ignore: reference fixture
 	for _, tc := range []struct {
 		previous, last string
-		want           bool
+		subject, want  bool
 	}{
-		{"先看 Atlas 入口", "要区分路由和构建", true}, {"先看 Atlas 入口", "再看 Boreal 的构建", false}, {"先看 Atlas 入口", "上条涉及验证码", false}, // i18n-ignore: reference fixtures
+		{"先看 Atlas 入口", "要区分路由和构建", true, true}, {"先看 Atlas 入口", "再看 Boreal 的构建", false, true}, {"先看 Atlas 入口", "上条涉及验证码", false, false}, // i18n-ignore: reference fixtures
 	} {
 		got := make(chan string, 1)
 		c.mainFacts(WithMemoryPersonal(t.Context(), true), "那条怎么判定？", nil, func(_ context.Context, _ *kb.Engine, q string) []memoryapp.Entry { got <- q; return nil }, func(context.Context) []string { return []string{tc.previous, tc.last} }) // i18n-ignore: reference fixture
 		select {
 		case q := <-got:
-			if !tc.want || !strings.Contains(q, "Atlas") || !strings.Contains(q, "构建") {
+			if !tc.want || strings.Contains(q, "Atlas") != tc.subject || strings.Contains(q, "构建") != tc.subject {
 				t.Error("lost or conflicting subject")
 			}
 		default:
@@ -1271,7 +1222,7 @@ func TestMainFactsFollowupSubjectAndIntent(t *testing.T) {
 			}
 		}
 	}
-	if calls != 1 {
+	if calls != 2 {
 		t.Errorf("provider attempts %d", calls)
 	}
 }
@@ -1285,7 +1236,7 @@ func TestMainFactsComplementaryEvidence(t *testing.T) {
 		}
 		rows = append(rows, r.AtSource("archive", true, true))
 	}
-	out := memoryapp.FuseMainFacts("orchard irrigation schedule", rows, nil)
+	out := memoryapp.SelectLocalFacts("orchard irrigation schedule", rows)
 	if len(out) != 2 || !strings.Contains(out[1].Assistant("").Text, "valves") {
 		t.Error("duplicate displacement")
 	}
@@ -1308,7 +1259,7 @@ func TestMainFactsDistinctDecisionDirections(t *testing.T) {
 		}
 		rows = append(rows, r.AtSource("archive", true, true))
 	}
-	if got := memoryapp.FuseMainFacts("orchard irrigation", rows, nil); len(got) != 2 {
+	if got := memoryapp.SelectLocalFacts("orchard irrigation", rows); len(got) != 2 {
 		t.Error("different decisions collapsed")
 	}
 }
@@ -1324,7 +1275,7 @@ func rankedArchiveText(t *testing.T, query string, lines ...string) []string {
 		rows = append(rows, row.AtSource("archive", true, true))
 	}
 	var result []string
-	for _, v := range memoryapp.FuseMainFacts(query, rows, nil) {
+	for _, v := range memoryapp.SelectLocalFacts(query, rows) {
 		result = append(result, v.Assistant("").Text)
 	}
 	return result
@@ -1613,7 +1564,7 @@ func TestMainFactsIncidentLogRequiresProjectAnchor(t *testing.T) {
 		}
 	}
 	rows := collectMainFacts(t.Context(), h.e, query, search)
-	got := memoryapp.FuseMainFacts(query, rows, nil)
+	got := memoryapp.SelectLocalFacts(query, rows)
 	if len(got) != 1 || got[0].SourceRef() != "projects/orchard/log.md" {
 		t.Fatalf("incident scope: %d results", len(got))
 	}
