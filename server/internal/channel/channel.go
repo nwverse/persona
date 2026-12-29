@@ -443,6 +443,9 @@ const (
 // CodeCannotSend: there is nowhere to send to yet (WeChat before the owner's first message).
 const CodeCannotSend = "cannot_send"
 
+// VerifiedOwner requires an explicit attestation, even for legacy IM messages.
+func (m Message) VerifiedOwner() bool { return m.Guest == nil && m.Owner != nil && *m.Owner }
+
 // Message is the owner's message, as a channel hands it to the hub.
 type Message struct {
 	ID          string   `json:"id"`

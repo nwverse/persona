@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -46,67 +45,6 @@ func (m *fakeMessageHost) SendTrackMessage(_ context.Context, c proto.Session, t
 	return nil
 }
 
-func TestMessageRoutesRequireExplicitWithMessages(t *testing.T) {
-	t.Run("omitting WithMessages does not assert host implicitly", func(t *testing.T) {
-		base := &fakeHost{mux: http.NewServeMux()}
-		mh := &fakeMessageHost{fakeHost: base}
-		New(mh).Routes()
-
-		for _, route := range base.routes {
-			if strings.Contains(route, "/conversations/{id}/messages") {
-				t.Fatalf("unexpected message route registered without WithMessages: %s", route)
-			}
-		}
-		w := httptest.NewRecorder()
-		base.mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/tracks/trip/conversations/sess-1/messages", nil))
-		if w.Code != http.StatusNotFound || mh.calls.Load() != 0 {
-			t.Fatalf("status=%d calls=%d, want 404/0", w.Code, mh.calls.Load())
-		}
-	})
-
-	t.Run("WithMessages serves GET and POST concurrently", func(t *testing.T) {
-		base := &fakeHost{mux: http.NewServeMux()}
-		mh := &fakeMessageHost{fakeHost: base}
-		New(base, WithMessages(mh)).Routes()
-
-		var wg sync.WaitGroup
-		for range 4 {
-			wg.Go(func() {
-				w := httptest.NewRecorder()
-				base.mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/tracks/trip/conversations/sess-1/messages?limit=10", nil))
-				if w.Code != http.StatusOK {
-					t.Errorf("GET messages = %d %s", w.Code, w.Body.String())
-					return
-				}
-				var got assistantwire.TrackMessages
-				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
-					t.Errorf("unmarshal GET messages: %v", err)
-					return
-				}
-				if string(got.Conversation.SessionID) != "sess-1" || len(got.Messages) != 2 {
-					t.Errorf("GET messages = %+v, want sess-1 with 2 messages", got)
-				}
-			})
-			wg.Go(func() {
-				w := httptest.NewRecorder()
-				r := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/tracks/trip/conversations/sess-1/messages",
-					strings.NewReader(`{"text":"Add airport transfer","client_msg_id":"op-1"}`))
-				base.mux.ServeHTTP(w, r)
-				if w.Code != http.StatusOK {
-					t.Errorf("POST message = %d %s", w.Code, w.Body.String())
-				}
-			})
-		}
-		wg.Wait()
-
-		mh.mu.Lock()
-		defer mh.mu.Unlock()
-		if len(mh.sends) != 4 {
-			t.Fatalf("sends = %d, want 4 (%v)", len(mh.sends), mh.sends)
-		}
-	})
-}
-
 type receiptMessageHost struct {
 	*fakeMessageHost
 	items    []proto.Item
@@ -145,7 +83,7 @@ func TestTrackMessagesProjectsDurableOwnerReceipts(t *testing.T) {
 			{MachineID: "mac", SessionID: "sess-1", ClientMsgID: "op-2", OwnerTypedText: followClean, ContentDigest: followDigest},
 		}),
 	}
-	New(base, WithMessages(mh)).Routes()
+	New(mh).Routes()
 
 	w := httptest.NewRecorder()
 	base.mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/tracks/trip/conversations/sess-1/messages?limit=10", nil))

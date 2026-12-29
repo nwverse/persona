@@ -64,6 +64,10 @@ func (h *trackAPIHost) SendTrackMessage(ctx context.Context, c proto.Session, te
 	return h.s.SendTrackMessage(ctx, c, text, op)
 }
 
+func (h *trackAPIHost) TrackOwnerReceipts(ctx context.Context, c proto.Session) conversationhistory.OwnerReceipts {
+	return h.s.TrackOwnerReceipts(ctx, c)
+}
+
 // TrackOwnerReceipts loads durable owner-direct send receipts for a space conversation read.
 func (s *Service) TrackOwnerReceipts(ctx context.Context, c proto.Session) conversationhistory.OwnerReceipts {
 	return s.conversationHistoryOptions(ctx, true).LoadOwnerReceipts(ctx, s.store(), c.MachineID, c.SessionID)

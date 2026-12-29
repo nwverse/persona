@@ -139,6 +139,11 @@ func (s *Service) deliverChannelAdmission(ctx context.Context, d *channelDeliver
 
 func (s *Service) executeChannelAdmission(ctx context.Context, binding threadBindingRef, d *channelDelivery) (*channel.Run, error) {
 	if turn := d.checkpoint.Turn; turn != nil {
+		if start := turn.Start; start != nil && start.Owner {
+			// Older checkpoints assumed an omitted owner flag meant true.
+			var payload channelAdmissionPayload
+			start.Owner = json.Unmarshal(d.row.Payload, &payload) == nil && payload.Message.VerifiedOwner()
+		}
 		return s.dispatchChannelTurn(ctx, binding, turn, true)
 	}
 	if d.checkpoint.SingleUse {
@@ -507,7 +512,7 @@ func (s *Service) dispatchChannelTurn(ctx context.Context, binding threadBinding
 		if start.Owner {
 			sharedelegation.RecordAssistantOwnerText(ctx, s.store(), sess.MachineID, sess.SessionID, "", start.Text)
 		}
-		run.MachineID, run.SessionID, run.Probe, run.Head = s.turnResumeComponent().AdoptChannelStart(sess.MachineID, sess.SessionID, run.Channel, run.ReplyTo, start.Text)
+		run.MachineID, run.SessionID, run.Probe, run.Head = s.turnResumeComponent().AdoptChannelStart(sess.MachineID, sess.SessionID, run.Channel, run.ReplyTo, start.Text, start.Owner)
 	} else {
 		err := s.sendOnce(ctx, run.MachineID, turn.Send)
 		if err != nil {

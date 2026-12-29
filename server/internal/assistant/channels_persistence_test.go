@@ -77,7 +77,7 @@ func TestChannelNewSaveFailurePreservesThread(t *testing.T) {
 	s.store().(*memStore).FailPuts(errors.New("synthetic thread reset write failure"))
 
 	ctx := context.Background()
-	message := channel.Message{ID: "reset", Thread: thread}
+	message := channel.Message{Owner: new(true), ID: "reset", Thread: thread}
 	if handled, rest := s.channelCommand(ctx, "examplechat", message, "/new next message"); !handled || rest != "" {
 		t.Fatalf("failed reset forwarded follow-up text: handled=%t rest=%q", handled, rest)
 	}

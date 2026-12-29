@@ -116,6 +116,7 @@ func (s core) handleInTurn(turn *feishuTurn, handle func()) {
 func (s core) feishuMessage(ev botcard.MessageEvent, st FeishuStatus, action string) {
 	ctx, cancel := s.inboundCtx(ev.Message.MessageID)
 	defer cancel()
+	ctx = botcard.WithMessageOwner(ctx, ev, st.Owner)
 	msg := ev.Message
 	if s.botRecalled(msg.MessageID) {
 		s.finishForward(msg.MessageID)

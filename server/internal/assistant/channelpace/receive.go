@@ -2,11 +2,17 @@ package channelpace
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
+
+func notOwners(m channel.Message) bool { return m.Guest != nil || m.Owner != nil && !*m.Owner }
+
+var errPluginAway = errors.New("the channel's plugin is not listed")
 
 // ReceiveBook is the locked ask book plus the command effects Receive needs. The root adapter owns every lock and
 // hub/DB/map boundary; the delivery-specific note/checkpoint/route/forward effects arrive as hooks because they name
@@ -66,10 +72,31 @@ func Receive(ctx context.Context, b ReceiveBook, binding Binding, m channel.Mess
 	id := binding.Channel()
 	var pluginErr error
 	plugin := sync.OnceValue(func() channel.View {
-		v, _, e := b.PluginView(ctx, id)
-		pluginErr = e
+		v, found, e := b.PluginView(ctx, id)
+		if pluginErr = e; e == nil && !found {
+			pluginErr = errPluginAway
+		}
 		return v
 	})
+	// Only the owner's message may run a command, answer a card or start a turn. A mention channel sits in other people's
+	// chats, so there the message has to say it is the owner's. Until its plugin is listed again the kind is unknown: the
+	// message waits, so a private chat loses nothing.
+	refused := notOwners(m)
+	if m.Owner == nil && !refused {
+		refused = plugin().Kind != channel.KindIM || strings.HasPrefix(strings.TrimSpace(m.Text), "/")
+		if pluginErr != nil {
+			return nil, false, NewRetry(pluginErr)
+		}
+	}
+	if refused {
+		return nil, false, errors.New(i18n.T(b.BotLang(ctx), "assistant-channels_plugin.mention_owner_required"))
+	}
+	// Older IM plugins may deliver ordinary text without an attestation.
+	// Never consume that text as an owner command or an answer to a pending card.
+	if !m.VerifiedOwner() {
+		run, err := hooks.forward(m, plugin())
+		return run, false, err
+	}
 	text := strings.TrimSpace(m.Text)
 	if strings.HasPrefix(text, "/") && len(m.Images) == 0 && len(m.Files) == 0 {
 		// The route hook owns the root binding and may reset a thread generation; fold the refreshed value back into

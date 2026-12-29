@@ -88,7 +88,7 @@ func TestArchiveThreadMessagesAuthorType(t *testing.T) {
 		}
 	}, func() bool { return false }, func() bool { return false }, 5, 30*24*time.Hour)
 
-	msgs, _, whole, err := arch.threadMessages(context.Background(), issuePayload, time.Time{}, "alice", &wire.ArchivePartial{})
+	msgs, _, whole, err := arch.threadMessages(context.Background(), issuePayload, time.Time{}, "alice")
 	if err != nil || !whole {
 		t.Fatalf("threadMessages: whole=%v err=%v", whole, err)
 	}

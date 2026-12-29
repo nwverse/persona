@@ -269,7 +269,7 @@ func TestThreadBindingQueuedNewKeepsAdmittedRoute(t *testing.T) {
 	receive := func(id, text string) {
 		t.Helper()
 		m := testDualThreadMessage()
-		m.ID, m.Text, m.Thread = id, text, ""
+		m.ID, m.Text, m.Thread, m.Owner = id, text, "", new(true)
 		raw, err := json.Marshal(m)
 		if err != nil {
 			t.Fatal(err)

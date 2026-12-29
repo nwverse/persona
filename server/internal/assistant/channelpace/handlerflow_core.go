@@ -32,7 +32,7 @@ func ReceiveMessage(raw json.RawMessage) (channel.Message, error) {
 	if m.ID == "" {
 		return m, errors.New("a message without an id")
 	}
-	if m.Owner != nil && !*m.Owner {
+	if notOwners(m) {
 		return m, ErrMessageNotOwner
 	}
 	if len(m.DefaultTags) > 0 {
