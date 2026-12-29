@@ -460,9 +460,13 @@ func (s *Service) sweepInboxAgents(ctx context.Context, cfg InboxAgentConfig, no
 			defer cancel()
 			v := s.settings(cctx)
 			inboxautoagent.RunTimeoutTurnCleanups(timeouts, func() string { return v.MachineID }, s.hub != nil,
-				func(sid string) bool { return sid == v.Main || sid == v.BackgroundSupervisor || slices.Contains(v.Leaders, sid) },
+				func(sid string) bool {
+					return sid == v.Main || sid == v.BackgroundSupervisor || slices.Contains(v.Leaders, sid)
+				},
 				s.inbox.TimedOutTurnStillFailed,
-				func(m, sid string) bool { return inboxautoagent.RejectTimedOutTurnInteractions(s.pendingInteractions(), m, sid, s.sameMachine, s.resolve) },
+				func(m, sid string) bool {
+					return inboxautoagent.RejectTimedOutTurnInteractions(s.pendingInteractions(), m, sid, s.sameMachine, s.resolve)
+				},
 				func(m, sid string) (proto.Session, bool, bool) { return s.inboxAgentSession(cctx, m, sid) },
 				func(m, sid string, _ proto.Session) {
 					if err := s.call(cctx, m, "session.interrupt", map[string]any{"session_id": sid}, nil); err != nil && !noderecovery.StillAtWork(err) {
