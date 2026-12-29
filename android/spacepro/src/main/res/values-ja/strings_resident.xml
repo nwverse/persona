@@ -47,6 +47,8 @@
     <string name="spacepro_resident_backlog_body">ヘッドセットを外している間に届きました。</string>
     <string name="spacepro_resident_anchor_setting">サイドアンカー</string>
     <string name="spacepro_resident_anchor_setting_hint">ウィンドウ横の小さなバーです。長押しで話し、ピンチで概要を開きます。</string>
+    <string name="spacepro_resident_boot_setting">起動時に接続</string>
+    <string name="spacepro_resident_boot_setting_hint">初期設定はオフです。オンにすると、ヘッドセットの再起動やアプリの更新後に Persona へ自動で接続します。マイクは使いません。</string>
     <string name="spacepro_resident_tools_setting">Persona にこのヘッドセットの操作を許可</string>
     <string name="spacepro_resident_tools_setting_hint">初期設定はオフです。オンにしても、下で有効にした操作だけを使えます。</string>
     <string name="spacepro_resident_tool_status">バッテリー、音量、ネットワークの確認</string>

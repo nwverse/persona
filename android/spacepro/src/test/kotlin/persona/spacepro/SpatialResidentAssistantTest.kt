@@ -82,6 +82,9 @@ class SpatialResidentAssistantTest {
     private class Prefs(var anchor: Boolean = true, var tools: HeadsetToolSwitches = HeadsetToolSwitches()) : SpatialResidentPrefs {
         override fun anchorEnabled() = anchor
         override fun setAnchorEnabled(enabled: Boolean) { anchor = enabled }
+        var bootStart = false
+        override fun bootStartEnabled() = bootStart
+        override fun setBootStartEnabled(enabled: Boolean) { bootStart = enabled }
         override fun toolSwitches() = tools
         override fun setToolSwitches(switches: HeadsetToolSwitches) { tools = switches }
     }
@@ -464,6 +467,17 @@ class SpatialResidentAssistantTest {
         assertFalse("FOREGROUND_SERVICE_MICROPHONE" in manifest)
     }
 
+    @Test
+    fun connectingAtStartupIsOffUntilSwitchedOn() = runTest {
+        val prefs = Prefs()
+        val rig = Rig(this, emptyList(), prefs)
+        assertFalse(rig.resident.state.value.bootStartEnabled)
+        rig.resident.setBootStartEnabled(true)
+        assertTrue(prefs.bootStart && rig.resident.state.value.bootStartEnabled)
+        rig.resident.setBootStartEnabled(false)
+        assertFalse(prefs.bootStart || rig.resident.state.value.bootStartEnabled)
+    }
+
     // ---- Headset tools ----
 
     @Test
@@ -490,7 +504,7 @@ class SpatialResidentAssistantTest {
         private const val BASE_MS = 1_800_000_000_000L
         private const val CREATED_AT = "2026-12-29T08:00:00.123456789Z"
 
-        /** The same literals are fed to the hub by `TestXRKotlinFramesHoldThePhone`. */
+        /** The same literals are fed to the hub by `TestXRHeadsetFirst`. */
         private const val SHOWN_FRAME =
             """{"type":"interaction_seen","interaction_id":"card-1","created_at":"$CREATED_AT","surface":"headset_card","engagement":"shown"}"""
         private const val WEARING_FRAME =

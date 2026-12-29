@@ -71,6 +71,8 @@ internal data class SpatialResidentState(
     /** A spoken instruction waits for its three-second undo window. */
     val undoPending: Boolean = false,
     val anchorEnabled: Boolean = true,
+    /** The connection service starts after the headset restarts or the app updates. */
+    val bootStartEnabled: Boolean = false,
     val tools: HeadsetToolSwitches = HeadsetToolSwitches(),
     val wakeConfig: WakeVoiceConfig = WakeVoiceConfig(wakeWordEnabled = false),
     /** The wake-word recorder is really running, not merely switched on. */
@@ -112,10 +114,12 @@ internal interface SpatialResidentHost {
     fun openPendingWork(context: Context, item: PopupItem?)
 }
 
-/** Persistence of the two headset-local choices: the side anchor and the tools the hub may call. */
+/** Persistence of the headset-local choices: the side anchor, connecting at startup and the tools the hub may call. */
 internal interface SpatialResidentPrefs {
     fun anchorEnabled(): Boolean
     fun setAnchorEnabled(enabled: Boolean)
+    fun bootStartEnabled(): Boolean
+    fun setBootStartEnabled(enabled: Boolean)
     fun toolSwitches(): HeadsetToolSwitches
     fun setToolSwitches(switches: HeadsetToolSwitches)
 }
@@ -239,6 +243,7 @@ internal class SpatialResidentAssistantCoordinator(
         _state.update {
             it.copy(
                 anchorEnabled = next.prefs.anchorEnabled(),
+                bootStartEnabled = next.prefs.bootStartEnabled(),
                 tools = next.prefs.toolSwitches().limitedTo(next.supportedTools),
             )
         }
@@ -304,6 +309,12 @@ internal class SpatialResidentAssistantCoordinator(
             windows.closeAnchor(current.context)
         }
         refreshWake()
+    }
+
+    fun setBootStartEnabled(enabled: Boolean) {
+        val prefs = device?.prefs ?: return
+        prefs.setBootStartEnabled(enabled)
+        _state.update { it.copy(bootStartEnabled = prefs.bootStartEnabled()) }
     }
 
     /**

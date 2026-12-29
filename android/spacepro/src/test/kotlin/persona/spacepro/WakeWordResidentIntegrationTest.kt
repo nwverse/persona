@@ -212,6 +212,8 @@ class WakeWordResidentIntegrationTest {
                     prefs = object : SpatialResidentPrefs {
                         override fun anchorEnabled() = true
                         override fun setAnchorEnabled(enabled: Boolean) = Unit
+                        override fun bootStartEnabled() = false
+                        override fun setBootStartEnabled(enabled: Boolean) = Unit
                         override fun toolSwitches() = HeadsetToolSwitches()
                         override fun setToolSwitches(switches: HeadsetToolSwitches) = Unit
                     },

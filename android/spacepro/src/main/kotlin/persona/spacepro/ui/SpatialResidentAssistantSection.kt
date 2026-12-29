@@ -38,7 +38,7 @@ private val WAKE_PHRASE_PRESETS = listOf(
     "你好助手", // i18n-ignore: spoken wake phrase
 )
 
-/** Settings for the resident headset assistant: the side anchor, hands-free wake, and the actions Persona may call. */
+/** Settings for the resident headset assistant: the side anchor, connecting at startup, hands-free wake, and the actions Persona may call. */
 @Composable
 internal fun SpatialResidentAssistantSection(
     resident: SpatialResidentAssistantCoordinator,
@@ -51,6 +51,12 @@ internal fun SpatialResidentAssistantSection(
             subtitle = stringResource(R.string.spacepro_resident_anchor_setting_hint),
             checked = state.anchorEnabled,
             onChange = resident::setAnchorEnabled,
+        )
+        SwitchRow(
+            title = stringResource(R.string.spacepro_resident_boot_setting),
+            subtitle = stringResource(R.string.spacepro_resident_boot_setting_hint),
+            checked = state.bootStartEnabled,
+            onChange = resident::setBootStartEnabled,
         )
         WakeWordSettings(state, resident)
         SwitchRow(

@@ -47,6 +47,8 @@
     <string name="spacepro_resident_backlog_body">都是没戴头显时收到的。</string>
     <string name="spacepro_resident_anchor_setting">侧边微锚点</string>
     <string name="spacepro_resident_anchor_setting_hint">窗口旁的小条：按住说话，轻捏打开概览。</string>
+    <string name="spacepro_resident_boot_setting">开机后自动连接</string>
+    <string name="spacepro_resident_boot_setting_hint">默认关闭。打开后，头显重启或应用更新后会自动连接 Persona，不会使用麦克风。</string>
     <string name="spacepro_resident_tools_setting">允许 Persona 控制这台头显</string>
     <string name="spacepro_resident_tools_setting_hint">默认关闭。开启后，Persona 也只能使用你在下面打开的操作。</string>
     <string name="spacepro_resident_tool_status">读取电量、音量和网络</string>

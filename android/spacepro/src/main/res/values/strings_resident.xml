@@ -47,6 +47,8 @@
     <string name="spacepro_resident_backlog_body">They came in while the headset was off.</string>
     <string name="spacepro_resident_anchor_setting">Side anchor</string>
     <string name="spacepro_resident_anchor_setting_hint">A small bar beside the window. Hold it to speak, pinch it to open Overview.</string>
+    <string name="spacepro_resident_boot_setting">Connect at startup</string>
+    <string name="spacepro_resident_boot_setting_hint">Off by default. When on, Persona reconnects after the headset restarts or the app updates. It does not use the microphone.</string>
     <string name="spacepro_resident_tools_setting">Let Persona control this headset</string>
     <string name="spacepro_resident_tools_setting_hint">Off by default. When on, Persona can use only the actions you switch on below.</string>
     <string name="spacepro_resident_tool_status">Read battery, volume and network</string>
