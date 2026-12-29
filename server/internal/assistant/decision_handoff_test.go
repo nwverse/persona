@@ -94,7 +94,7 @@ func TestDecisionTextAnswerAfterHandoff(t *testing.T) {
 		t.Fatalf("text answer after handoff: %d %s", rec.Code, rec.Body.String())
 	}
 	rows, err := st.ListTodoDecisions(context.Background(), todo.ID, false)
-	if err != nil || len(rows) != 1 || rows[0].Choice != "Wait until Monday and then deploy" {
+	if err != nil || len(rows) != 1 || rows[0].Choice != "Wait until Monday and then deploy" || rows[0].Source != db.DecisionCard || rows[0].SourceMessage != askID || rows[0].GrantsExecute {
 		t.Fatalf("text answer not recorded: %+v, %v", rows, err)
 	}
 	f.mu.Lock()

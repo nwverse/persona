@@ -72,65 +72,10 @@ const mainFactFinish = 150 * time.Millisecond
 // i18n-ignore: matches conversational filler in the original user query.
 var factFiller = lazyre.New(`^(?:(嗯+|哦+|啊+|在吗|嗨|哈+|好的呢|可以|没问题|明白了?|知道了|对[的啊]?|进展呢?|有进展吗|有结果吗|说说|接着说|再说说|还有吗|好[的啊吧呀]?|行|是的|收到|哈喽|早安|(?:早上|上午|下午|晚上)好|晚安|辛苦你?了?|谢谢你?|拜拜|回见|周末愉快|(?:晚点|回头|下次)再聊|(?:good)?(?:morning|afternoon|evening|night)|(?:thanks|thankyou)(?:alot|somuch)?|gotit|soundsgood|你好|继续[吧呢]?|然后呢?|[这那](个|事)?呢|[咋怎]么?样了?|如何了?|还有呢?|巡检(播报|通知|报告|结果)?|ok(ay)?|hi|hello|thanks|continue|goon|whatnext|howisitgoing)[呀啊啦哦呢吧]*)+$`)
 
-// i18n-ignore: matches credential requests in the original user query.
-var credentialTopic = lazyre.New(`密[码鑰钥碼匙]|秘[钥鑰匙]|授权码|认证头|鉴权(key|串|头|bearer)|authorizationbearer|bearerheader|appsecret|webhooksecret|sessionid|dbpwd|令牌|凭[证据]|口令|私钥|助记词|验证码|pass(word|code|phrase)|(api|private|secret|access|master|encryption|signing|ssh|certificate)key|(api|signing|auth)secret|(access|refresh|bearer|api|auth|login|登录|鉴权)token|clientsecret|recoverycode|one(timepassword|timecode)|seedphrase`)
+var credentialSyntax = outboundtext.CredentialSyntax
 
-// Punctuation is folded to spaces before matching. Keep boundaries around
-// the complete label, including when every letter was separated.
-var credentialWord = lazyre.New(credentialWordPattern())
-
-func credentialWordPattern() string {
-	labels := []string{"token", "tokens", "ak", "sk", "aksk", "passwd", "pwd", "jwt", "2fa", "totp", "cookie", "cookies", "bearer", "secret"}
-	for i, label := range labels {
-		labels[i] = strings.Join(strings.Split(label, ""), `\s*`)
-	}
-	return `(?i)\b(?:` + strings.Join(labels, "|") + `)\b`
-}
-
-// i18n-ignore: usage metrics are not authentication tokens.
-var tokenMetric = lazyre.New(`(?i)\btokens?\s*(用量|消耗|统计|usage\b)`)
-
-var credentialSyntax = lazyre.New(`(?i)\b[a-z][a-z0-9+.\-]*://[^/\s:@]+:[^/\s@]+@|\b(?:x[-_]?(?:auth|api|session)[-_]?key|authorization\s*:\s*basic)\b|\b(?:auth|basic)["']?\s*[:=]|\bcurl\b[^\r\n]*?\s(?:--(?:user|cookie)\b|-(?-i:[ub]))`)
-
-func credentialText(text string) bool {
-	text = strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		if r >= '！' && r <= '～' { // i18n-ignore: full-width ASCII
-			return r - ('！' - '!') // i18n-ignore
-		}
-		return r
-	}, text)
-	if credentialSyntax.MatchString(text) {
-		return true
-	}
-	// Keep word boundaries for short labels. Compact matching handles compound
-	// names, including qualified credentials disguised as usage metrics.
-	if credentialTopic.MatchString(compactQuery(text)) {
-		return true
-	}
-	words := strings.Map(func(r rune) rune {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			return r
-		}
-		return ' '
-	}, text)
-	return credentialWord.MatchString(tokenMetric.ReplaceAllString(words, " "))
-}
-
-func compactQuery(query string) string {
-	compact := strings.Map(func(r rune) rune {
-		if r >= '！' && r <= '～' {
-			r -= '！' - '!'
-		}
-		if unicode.IsLetter(r) || unicode.IsNumber(r) {
-			return unicode.ToLower(r)
-		}
-		return -1
-	}, query)
-	return compact
-}
+func credentialText(text string) bool { return outboundtext.CredentialText(text) }
+func compactQuery(text string) string { return outboundtext.CompactQuery(text) }
 
 func skipFactTurn(query string) bool {
 	compact := compactQuery(query)

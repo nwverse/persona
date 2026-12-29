@@ -413,7 +413,7 @@ func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, con
 		c.retainStatus(position, "unavailable")
 		return nil, c.supersedeSummary(ctx, consumer, event, ref)
 	}
-	if kind == kb.KindProject || kind == kb.KindPerson {
+	if kind == kb.KindProject || kind == kb.KindPerson || kind == kb.KindCardAnswer {
 		if kb.PrivateProfileLine(material.Content) || outboundtext.PrivacySignal(material.Content) {
 			c.retainStatus(position, "sensitive")
 			return nil, c.supersedeSummary(ctx, consumer, event, ref)

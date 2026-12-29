@@ -227,6 +227,9 @@ func searchSourceNotSensitive(e *kb.Engine, ref string) bool {
 		return false
 	}
 	if kind, id, ok := kb.SummarySourceEntity(ref); ok {
+		if kind == kb.KindCardAnswer {
+			return e.Store.PrivateAnswerCurrent(id)
+		}
 		return searchEntityVisible(e, kind, id)
 	}
 	if kind, id, ok := retainedSourceEntity(ref); ok {

@@ -291,6 +291,7 @@ type Item struct {
 
 // Store reads and writes the data dir. Writes of one entity are serialized; files are replaced atomically.
 type Store struct {
+	privateAnswers          map[string]kbwire.RetainMaterial // guarded by metaMu
 	historyMu               sync.Mutex
 	historyRevision         uint64
 	prompt                  atomic.Pointer[promptSnapshot]

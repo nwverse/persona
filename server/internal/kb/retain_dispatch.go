@@ -46,7 +46,7 @@ func (s *Store) retainClassification(material kbwire.RetainMaterial) ([]string, 
 	case kbwire.SourceSummary:
 		kind, id, ok := SummarySourceEntity(string(ref.SourceID))
 		switch kind {
-		case KindDoc, KindMeeting, KindEvent, KindTopic, KindRecording:
+		case KindCardAnswer, KindDoc, KindMeeting, KindEvent, KindTopic, KindRecording:
 			current, err := s.currentSummaryLocked(ref)
 			return current.Categories, current.Ref.Equal(ref) && current.ArchiveSource == material.ArchiveSource && current.Connector == material.Connector && !material.SharedWithWorkers && material.Project == "", err
 		}

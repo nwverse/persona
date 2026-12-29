@@ -693,6 +693,11 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 		Reason:   proof.Reason, Source: db.DecisionManual, SourceMachine: ref.MachineID, SourceSession: ref.SessionID,
 		SourceMessage: proof.SourceMessage, CreatedAt: at}
 	if a.Check == "" {
+		// A typed answer from the same verified owner route has the same
+		// round identity as a press, but can never carry an option grant.
+		if text != "" && row.SourceMessage == "" {
+			row = ownerDecisionProvenance(ctx, t, *a, DecisionOption{}, row)
+		}
 		result, _, err := s.takeRecordedDecisionAnswer(ctx, id, t, a, row, text, "")
 		if err != nil {
 			return FeedItem{}, acceptResult{}, err

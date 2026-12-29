@@ -271,7 +271,7 @@ func TestAcceptedDecisionSharedOnlyWhileCurrent(t *testing.T) {
 	if _, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0].Project != "orchard" || !got[0].SharedWithWorkers || !strings.Contains(got[0].Content, "Install drip irrigation") {
+	if len(got) != 1 || got[0].Project != "orchard" || !got[0].SharedWithWorkers || !strings.Contains(got[0].Content, "Agent or supervisor decision") || !strings.Contains(got[0].Content, "Install drip irrigation") {
 		t.Fatalf("expected one shared decision, got %d", len(got))
 	}
 

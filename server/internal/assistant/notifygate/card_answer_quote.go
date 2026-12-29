@@ -50,19 +50,8 @@ func (c *Component) verifyCardAnswerQuote(ctx context.Context, machine, session,
 	return "", used
 }
 
-// ownerAnsweredAskUser reports whether rec is an ask_user card the owner answered themselves: on a paired device of
-// theirs, or in a chat channel, whose press or reply the hub verified as the owner's. ended_by alone does not tell
-// (its "device" covers a scoped credential too), so a card whose answerer was not recorded, or was the hub's token,
-// an extension, a supervisor or a default, does not count. Neither does one dismissed, cancelled or answered late.
 func ownerAnsweredAskUser(rec db.InteractionRecord) bool {
-	r, via := rec.Resolution, rec.AnsweredVia
-	if rec.Interaction.ToolName != "ask_user" || rec.Status != "resolved" || rec.ResolvedAt == nil || r == nil || via == nil {
-		return false
-	}
-	if r.Outcome() != proto.OutcomeAnswered || r.Remembered || r.Late {
-		return false
-	}
-	return via.Owner || via.Kind == db.AnsweredInChannel
+	return rec.OwnerAnsweredAskUser()
 }
 
 // cardAnswerHolds reports whether one answer kept on rec holds quote. Only the answers' values are the owner's; the

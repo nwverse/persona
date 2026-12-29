@@ -12,6 +12,19 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+const credentialClause = `\b(?:1password|private\s+key|secret\s+key|password|passcode|2fa|two[-\s]factor|mfa|otp|sign\s+in|log\s+in)\b`
+
+var credentialPattern = lazyre.New(credentialClause)
+var credentialLiterals = []string{
+	"私钥", "私鑰", "密码", "密碼", "二步验证", "二步驗證", "验证码", "驗證碼", "扫码登录", "掃碼登錄", "掃碼登入", "秘密鍵", "パスワード", "二段階認証", // i18n-ignore: P0 credential/login safety boundary
+}
+
+// CredentialPrompt uses only the existing password and login safety boundary.
+func CredentialPrompt(text string) bool {
+	n := Normalize(text)
+	return credentialPattern.MatchString(n) || credentialPattern.MatchString(stripIntraWordPunct(n)) || containsAny(n, credentialLiterals...)
+}
+
 // p0ASCIIClauses mark unbreakable ASCII P0 red lines (send-as-user/personal identity, outbound external messages/emails,
 // permission/admin grants, prod/rollback/destructive actions, spending/payments, credentials/login) that agent.delegate
 // must never evaluate or auto-answer. Keeping CJK literals out of the regex lets Go's RE2 run a compact ASCII DFA.
@@ -26,17 +39,17 @@ var p0ASCIIClauses = []string{
 	// Spending, payments, subscriptions, and money transfers.
 	`\b(?:spend|purchase|buy|pay(?:ment|ing)?|paid|billing|charge|invoice|subscri(?:be|ption)|(?:billing|payment|cart|order)\s+checkout|transfer\s+money|wire\s+transfer)\b`,
 	// Credentials, private keys, and interactive logins / 2FA.
-	`\b(?:1password|private\s+key|secret\s+key|password|passcode|2fa|two[-\s]factor|mfa|otp|sign\s+in|log\s+in)\b`,
+	credentialClause,
 }
 
 // p0NonASCIILiterals are exact CJK/Japanese P0 red-line phrases matched with strings.Contains (skipped on pure ASCII).
-var p0NonASCIILiterals = []string{
+var p0NonASCIILiterals = append([]string{
 	"本人身份", "个人身份", "個人身份", "代我发", "代我發", "外发", "外發", "外部群", "对外", "對外", "发邮件", "發郵件", "私信", "メール送信", // i18n-ignore: P0 send-as-user and external outreach
 	"权限申请", "權限申請", "提权", "提權", "长期权限", "長期權限", "365天", "管理者権限", // i18n-ignore: P0 permission safety boundary
 	"线上", "線上", "回滚", "回滾", "强推", "強推", "强制推送", "強制推送", "删库", "刪庫", "删表", "刪表", "删掉", "刪掉", "清数据", "清數據", "清資料", "清空", "清表", "销毁", "銷毀", "本番", "ロールバック", "強制プッシュ", "完全削除", // i18n-ignore: P0 prod and destructive
 	"花钱", "花錢", "转账", "轉賬", "轉帳", "汇款", "匯款", "扣费", "扣費", "付款", "支付", "打款", "结算", "結算", "报销", "報銷", "課金", "決済", "送金", "支払い", // i18n-ignore: P0 spend safety boundary
-	"私钥", "私鑰", "密码", "密碼", "二步验证", "二步驗證", "验证码", "驗證碼", "扫码登录", "掃碼登錄", "掃碼登入", "秘密鍵", "パスワード", "二段階認証", // i18n-ignore: P0 credential/login safety boundary
-}
+
+}, credentialLiterals...)
 
 var (
 	redLineASCIIPattern = lazyre.New(strings.Join(p0ASCIIClauses, "|"))
