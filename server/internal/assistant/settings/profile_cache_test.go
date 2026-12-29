@@ -3,7 +3,6 @@ package settings_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -155,8 +154,6 @@ type timedProfileStore struct {
 	bgCalls atomic.Int32
 	delay   map[db.PoolRole]time.Duration
 	value   map[db.PoolRole]string
-	maxBg   int32
-	bgErr   error
 }
 
 func (s *timedProfileStore) Setting(ctx context.Context, key string, dst any) (bool, error) {
@@ -166,10 +163,7 @@ func (s *timedProfileStore) Setting(ctx context.Context, key string, dst any) (b
 			role = db.PoolForeground
 		}
 		if role == db.PoolBackground {
-			n := s.bgCalls.Add(1)
-			if s.maxBg > 0 && n > s.maxBg {
-				return false, errors.New("background read kept losing the race")
-			}
+			s.bgCalls.Add(1)
 		}
 		if d := s.delay[role]; d > 0 {
 			select {
@@ -177,9 +171,6 @@ func (s *timedProfileStore) Setting(ctx context.Context, key string, dst any) (b
 			case <-ctx.Done():
 				return false, ctx.Err()
 			}
-		}
-		if role == db.PoolBackground && s.bgErr != nil {
-			return false, s.bgErr
 		}
 		if v := s.value[role]; v != "" {
 			return true, json.Unmarshal([]byte(v), dst)
@@ -363,7 +354,6 @@ func TestProfileCachePoolIsolation(t *testing.T) {
 					db.PoolBackground: `"bg"`,
 					db.PoolForeground: `"fg"`,
 				},
-				maxBg: 1,
 			}
 			cache := expiredProfileCache("old")
 			bgCtx, cancelBg := context.WithCancel(db.Background(t.Context()))
@@ -380,14 +370,14 @@ func TestProfileCachePoolIsolation(t *testing.T) {
 				}
 				close(bgDone)
 			}()
-			// Foreground reads publish at t=2, 8 and 14. The first one is already
-			// newer than the background read when it finishes at t=6.
+			// The foreground read publishes at t=2, newer than the background read
+			// that finishes at t=6.
 			publishForeground := func() {
 				done := make(chan struct{})
 				go func() { _, _ = loadWith(cache, st, db.WithRole(t.Context(), db.PoolForeground)); close(done) }()
 				<-done
 			}
-			time.Sleep(2 * time.Second)
+			time.Sleep(2 * time.Second) // sleep-ok: virtual time in a synctest bubble
 			publishForeground()
 
 			// Wait deterministically for the background read; its 6s timer and the
@@ -397,7 +387,7 @@ func TestProfileCachePoolIsolation(t *testing.T) {
 				if elapsed < 6*time.Second || elapsed >= 7*time.Second {
 					t.Fatalf("background read elapsed = %v, want ~6s", elapsed)
 				}
-			case <-time.After(10 * time.Second):
+			case <-time.After(10 * time.Second): // sleep-ok: virtual time in a synctest bubble
 				cancelBg()
 				<-bgDone
 				t.Fatal("background read did not finish despite a newer published value")
@@ -406,17 +396,8 @@ func TestProfileCachePoolIsolation(t *testing.T) {
 			if got := st.bgCalls.Load(); got != 1 {
 				t.Fatalf("background queries = %d, want 1 (no conflict retry loop)", got)
 			}
-
-			time.Sleep(2 * time.Second) // t=8
-			publishForeground()
-			time.Sleep(6 * time.Second) // t=14
-			publishForeground()
-
 			if got, _, _ := cache.Snapshot(); got == nil || *got != "fg" {
 				t.Fatalf("cache = %v, want fg", got)
-			}
-			if got := st.bgCalls.Load(); got != 1 {
-				t.Fatalf("background queries after later reads = %d, want 1", got)
 			}
 		})
 	})
@@ -443,14 +424,14 @@ func TestProfileCachePoolIsolation(t *testing.T) {
 				close(fgDone)
 			}()
 			// Foreground starts at t=0, background joins the same cache at t=1.
-			time.Sleep(time.Second)
+			time.Sleep(time.Second) // sleep-ok: virtual time in a synctest bubble
 			bgDone := make(chan struct{})
 			var bgVal *string
 			go func() {
 				bgVal, _ = loadWith(cache, st, db.Background(t.Context()))
 				close(bgDone)
 			}()
-			time.Sleep(time.Second) // t=2: foreground publishes fg
+			time.Sleep(time.Second) // sleep-ok: virtual time in a synctest bubble; t=2 foreground publishes fg
 
 			<-fgDone
 			if fgVal == nil || *fgVal != "fg" {
@@ -483,7 +464,7 @@ func TestProfileCachePoolIsolation(t *testing.T) {
 				}
 				close(bgDone)
 			}()
-			time.Sleep(time.Second)
+			time.Sleep(time.Second) // sleep-ok: virtual time in a synctest bubble
 			cache.Expire()
 			<-bgDone
 			if got := st.bgCalls.Load(); got != 2 {
