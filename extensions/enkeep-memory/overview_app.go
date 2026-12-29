@@ -128,7 +128,7 @@ func (a *app) onPublish(st *store.State) {
 		a.pubMu.Unlock()
 		return
 	}
-	launch := a.enqueuePublishLocked(st, true)
+	launch := a.enqueuePublishLocked(st, true, !background)
 	a.pubMu.Unlock()
 	if launch {
 		go a.runPublishWorker()
@@ -161,7 +161,7 @@ func (a *app) scheduleConfigPublishRefresh() bool {
 		a.pubMu.Unlock()
 		return false
 	}
-	launch := a.enqueuePublishLocked(snap.State, false)
+	launch := a.enqueuePublishLocked(snap.State, false, true)
 	a.pubMu.Unlock()
 	if launch {
 		go a.runPublishWorker()
@@ -172,7 +172,7 @@ func (a *app) scheduleConfigPublishRefresh() bool {
 // enqueuePublishLocked performs the common coalescing, debounce and singleflight
 // worker-launch tail for onPublish and config-triggered refreshes. pubMu must be
 // held. The returned bool tells the caller to launch runPublishWorker after unlocking.
-func (a *app) enqueuePublishLocked(st *store.State, fromPublish bool) bool {
+func (a *app) enqueuePublishLocked(st *store.State, fromPublish, immediate bool) bool {
 	// A late callback from an older publish must not roll the pending state back
 	// after a newer Publish already swapped Live. Reading Live under pubMu pins the
 	// queue to at least the newest published snapshot; if Publish swaps after this
@@ -191,6 +191,7 @@ func (a *app) enqueuePublishLocked(st *store.State, fromPublish bool) bool {
 	}
 	a.pubLatest = st
 	a.pubDirty = true
+	a.pubImmediate = a.pubImmediate || immediate
 	a.pubGenQueued++
 	if a.isDraining() {
 		return false
@@ -279,6 +280,8 @@ func (a *app) runPublishWorker() {
 		}
 		st := a.pubLatest
 		gen := a.pubGenQueued
+		immediate := a.pubImmediate
+		a.pubImmediate = false
 		hook := a.onPublishRefreshHook
 		isStartup := st != nil && st == a.pubStartupState
 		startCfgGen := a.pubStartupCfgGen
@@ -287,7 +290,7 @@ func (a *app) runPublishWorker() {
 		a.pubDirty = false
 		a.pubMu.Unlock()
 
-		a.runPublishRefreshWithMode(st, isStartup, startCfgGen)
+		a.runPublishRefreshWithMode(st, isStartup, startCfgGen, immediate)
 		if hook != nil {
 			hook(st)
 		}
@@ -317,11 +320,7 @@ func (a *app) runPublishWorker() {
 	}
 }
 
-func (a *app) runPublishRefresh(st *store.State) {
-	a.runPublishRefreshWithMode(st, false, 0)
-}
-
-func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, startCfgGen uint64) {
+func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, startCfgGen uint64, immediate bool) {
 	if a.isClosed() || st == nil {
 		return
 	}
@@ -345,11 +344,11 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 	// Skip redundant startup sidecar refreshes when their persisted files and
 	// refresh-relevant configuration are unchanged.
 	if !startupInitial || ledChanged || ovDiskChanged || ptDiskChanged {
-		a.overviewRefreshCore(st, false, true)
+		a.overviewRefreshCore(st, false, !immediate)
 		if a.isClosed() {
 			return
 		}
-		a.portraitRefreshLightCore(st, false)
+		a.portraitRefreshLightCore(st, false, !immediate)
 		if a.isClosed() {
 			return
 		}

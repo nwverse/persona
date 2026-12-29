@@ -6,6 +6,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,7 +57,7 @@ func newServedPublishApp(t *testing.T, n int) (*app, *curate.Curator, *time.Time
 	memsrc.ClearPagePoolCache()
 	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
 	a, _, c, _ := newWithdrawalTestApp(t, servedPublishState(n, "old"))
-	c.OnPublish = func(*store.State) {}
+	c.OnPublish = a.onPublish
 	c.Now = func() time.Time { return now }
 	c.Cfg.StandingProfile = memsrc.StandingProfileApplicability
 	c.Cfg.ResidentBytes = memsrc.ApplicabilityMaxResidentBytes
@@ -82,6 +83,14 @@ func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 	a.waitWarmPool()
 }
 
+func publishServedStateBackground(a *app, c *curate.Curator, st *store.State) {
+	c.St.Lock()
+	defer c.St.Unlock()
+	c.St.Replace(st)
+	c.PublishBackground()
+	c.Publish()
+}
+
 func readServedPage(t *testing.T, a *app, p memsrc.Params) memsrc.Result {
 	t.Helper()
 	if p.Contribution == "" {
@@ -105,6 +114,16 @@ func resultIDs(res memsrc.Result) map[string]bool {
 	return out
 }
 
+func standingResultIDs(res memsrc.Result) map[string]bool {
+	out := make(map[string]bool)
+	for _, e := range res.Entries {
+		if e.Standing {
+			out[e.ID] = true
+		}
+	}
+	return out
+}
+
 type servedScene struct {
 	name string
 	p    memsrc.Params
@@ -116,6 +135,116 @@ func servedScenes() []servedScene {
 		{name: "supervisor", p: memsrc.Params{ResidentBytes: 16384, NonMainEntityRecallVerified: false, Space: "library"}},
 		{name: "space", p: memsrc.Params{ResidentBytes: 32768, NonMainEntityRecallVerified: true, Space: "orchard"}},
 		{name: "topic", p: memsrc.Params{ResidentBytes: 32768, NonMainEntityRecallVerified: true, Space: "orchard", TaskType: "research"}},
+	}
+}
+
+func TestPublishImmediateFlagCoalescesAndClearsOnTake(t *testing.T) {
+	a, c, _ := newServedPublishApp(t, 4)
+	st := c.Live.Snapshot().State
+	a.pubMu.Lock()
+	a.pubRunning = true
+	a.enqueuePublishLocked(st, false, false)
+	a.enqueuePublishLocked(st, true, true)
+	a.enqueuePublishLocked(st, false, false)
+	if !a.pubImmediate {
+		a.pubMu.Unlock()
+		t.Fatal("one immediate enqueue did not make the coalesced round immediate")
+	}
+	immediate := a.pubImmediate
+	a.pubImmediate = false
+	a.enqueuePublishLocked(st, false, false)
+	next := a.pubImmediate
+	a.pubDirty, a.pubLatest, a.pubRunning, a.pubImmediate = false, nil, false, false
+	a.pubMu.Unlock()
+	if !immediate || next {
+		t.Fatalf("immediate carry = %v, next round = %v; want true then false", immediate, next)
+	}
+}
+
+func TestServedPublishRandomizedRealOnPublish(t *testing.T) {
+	for seed := int64(1); seed <= 3; seed++ {
+		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
+			a, c, now := newServedPublishApp(t, 6)
+			a.pubDebounce = -1
+			var notifications atomic.Int32
+			a.memoryNotify.setSender(func(memoryChangedParams) error {
+				notifications.Add(1)
+				return nil
+			})
+			a.memoryNotify.debounce = time.Millisecond
+			rng := rand.New(rand.NewSource(seed))
+			withdrawn := false
+			withdrawalPublished := false
+			var lastVersion uint64
+			for step := 0; step < 12; step++ {
+				if rng.Intn(4) == 0 {
+					withdrawn = true
+				}
+				st := servedPublishState(6+step%3, fmt.Sprintf("random-%d-%d", seed, step))
+				if withdrawn {
+					delete(st.Entries, "synth-garden-01")
+				}
+				switch rng.Intn(5) {
+				case 0, 1:
+					c.St.Lock()
+					c.St.Replace(st)
+					if !withdrawn && rng.Intn(2) == 1 {
+						c.PublishBackground()
+					}
+					c.Publish()
+					c.St.Unlock()
+					withdrawalPublished = withdrawn
+				case 2:
+					scene := servedScenes()[rng.Intn(len(servedScenes()))]
+					res := readServedPage(t, a, scene.p)
+					ids := standingResultIDs(res)
+					if scene.verified && ids["synth-library-detail"] {
+						t.Fatalf("step %d leaked private detail", step)
+					}
+					if withdrawalPublished && ids["synth-garden-01"] {
+						t.Fatalf("step %d returned withdrawn standing entry", step)
+					}
+				case 3:
+					*now = now.Add(24 * time.Hour)
+				case 4:
+					a.DrainPublish()
+				}
+				a.pubMu.Lock()
+				cur := a.servedPub.published
+				floor := a.servedPub.floor
+				if cur != nil {
+					if cur.version < floor || cur.version < lastVersion {
+						t.Fatalf("step %d version=%d floor=%d last=%d", step, cur.version, floor, lastVersion)
+					}
+					lastVersion = cur.version
+				}
+				a.pubMu.Unlock()
+			}
+			for i := 0; i < 5; i++ {
+				a.DrainPublish()
+				a.waitRecallIndexBuild()
+				a.waitWarmPool()
+				a.pubMu.Lock()
+				caught := a.servedPub.published != nil && a.servedPub.published.version == a.servedPub.want &&
+					a.servedPub.published.params.AsOfDay == a.serviceAsOfDay()
+				a.pubMu.Unlock()
+				if caught {
+					break
+				}
+			}
+			a.pubMu.Lock()
+			cur, want := a.servedPub.published, a.servedPub.want
+			today := a.serviceAsOfDay()
+			a.pubMu.Unlock()
+			if cur == nil || cur.version != want || cur.params.AsOfDay != today {
+				t.Fatalf("changes did not settle: served=%+v want=%d today=%s", cur, want, today)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if !a.memoryNotify.waitIdle(ctx) || notifications.Load() == 0 {
+				t.Fatalf("no final Hub notification: count=%d", notifications.Load())
+			}
+		})
 	}
 }
 
@@ -157,25 +286,28 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 	}, nil)
 	defer restore()
 
-	publishServedState(a, c, servedPublishState(9, "new"))
-	a.servedChanged(false, "wire_places")
+	publishServedStateBackground(a, c, servedPublishState(9, "new"))
 	select {
 	case <-entered:
 	case <-time.After(15 * time.Second):
 		t.Fatal("background build did not start")
 	}
-	_, _, baseBefore := memsrc.PagePoolCacheStats()
+	fastBefore, hashBefore, baseBefore := memsrc.PagePoolCacheStats()
 	for i := 0; i < 4; i++ {
 		for _, scene := range servedScenes() {
 			res := readServedPage(t, a, scene.p)
 			if len(res.Entries) == 0 {
 				t.Fatalf("%s view empty during rebuild", scene.name)
 			}
+			if scene.verified && standingResultIDs(res)["synth-library-detail"] {
+				t.Fatalf("%s leaked private detail during rebuild", scene.name)
+			}
 		}
 	}
-	_, _, baseAfter := memsrc.PagePoolCacheStats()
-	if baseAfter != baseBefore {
-		t.Fatalf("foreground rebuilt the pool during background refresh: %d -> %d", baseBefore, baseAfter)
+	fastAfter, hashAfter, baseAfter := memsrc.PagePoolCacheStats()
+	if baseAfter != baseBefore || hashAfter != hashBefore || fastAfter == fastBefore {
+		t.Fatalf("foreground rebuilt rooms during background refresh: base %d->%d hash %d->%d fast %d->%d",
+			baseBefore, baseAfter, hashBefore, hashAfter, fastBefore, fastAfter)
 	}
 	close(release)
 	a.waitWarmPool()
@@ -185,13 +317,20 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 		t.Fatal("new served set did not receive an independent ViewSet")
 	}
 	builtAtSwap := builds.Load()
+	_, hashBeforeSwap, baseBeforeSwap := memsrc.PagePoolCacheStats()
 	for _, scene := range servedScenes() {
-		if res := readServedPage(t, a, scene.p); len(res.Entries) == 0 {
+		res := readServedPage(t, a, scene.p)
+		if len(res.Entries) == 0 {
 			t.Fatalf("%s view empty after swap", scene.name)
 		}
+		if scene.verified && standingResultIDs(res)["synth-library-detail"] {
+			t.Fatalf("%s leaked private detail after swap", scene.name)
+		}
 	}
-	if builds.Load() != builtAtSwap {
-		t.Fatal("a recently read view was not prebuilt before the swap")
+	_, hashAfterSwap, baseAfterSwap := memsrc.PagePoolCacheStats()
+	if builds.Load() != builtAtSwap || hashAfterSwap != hashBeforeSwap || baseAfterSwap != baseBeforeSwap {
+		t.Fatalf("recent views were not prebuilt: builds %d->%d hash %d->%d base %d->%d",
+			builtAtSwap, builds.Load(), hashBeforeSwap, hashAfterSwap, baseBeforeSwap, baseAfterSwap)
 	}
 }
 
@@ -511,6 +650,12 @@ func TestServedPublishDayRolloverAndColdStart(t *testing.T) {
 	if first == nil || first.params.AsOfDay != "2026-12-25" {
 		t.Fatalf("cold-start served day = %+v", first)
 	}
+	var notifications atomic.Int32
+	a.memoryNotify.setSender(func(memoryChangedParams) error {
+		notifications.Add(1)
+		return nil
+	})
+	a.memoryNotify.debounce = time.Millisecond
 	*now = now.Add(24 * time.Hour)
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -546,6 +691,11 @@ func TestServedPublishDayRolloverAndColdStart(t *testing.T) {
 	a.waitWarmPool()
 	if got := a.publishedServed(""); got == nil || got.params.AsOfDay != "2026-12-26" {
 		t.Fatalf("day rollover did not publish the new day: %+v", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !a.memoryNotify.waitIdle(ctx) || notifications.Load() == 0 {
+		t.Fatalf("day rollover did not notify Hub: notifications=%d", notifications.Load())
 	}
 }
 
@@ -621,12 +771,15 @@ func TestServedPublishRetriesAfterBuildFailure(t *testing.T) {
 	var calls atomic.Int32
 	first := make(chan struct{}, 1)
 	a.onWarmBuildError = func() error {
-		calls.Add(1)
+		n := calls.Add(1)
 		select {
 		case first <- struct{}{}:
 		default:
 		}
-		return fmt.Errorf("synthetic build failure")
+		if n == 1 {
+			return fmt.Errorf("synthetic build failure")
+		}
+		return nil
 	}
 	publishServedState(a, c, servedPublishState(5, "retry"))
 	a.servedChanged(false, "test")
@@ -660,10 +813,27 @@ func TestServedPublishRetriesAfterBuildFailure(t *testing.T) {
 	if wait := time.Until(retryAt); wait < 29*time.Second || wait > 31*time.Second {
 		t.Fatalf("first retry scheduled in %s, want about 30s", wait)
 	}
-	a.onWarmBuildError = nil
 	a.pubMu.Lock()
-	a.servedPub.retryDelay = 0
+	timer := a.servedPub.retryTimer
+	if timer != nil {
+		timer.Stop()
+		a.servedPub.retryAt = time.Now().Add(10 * time.Millisecond)
+		a.servedPub.retryDelay = 10 * time.Millisecond
+		a.servedPub.retryTimer = time.AfterFunc(10*time.Millisecond, a.resumeServedWorker)
+	}
 	a.pubMu.Unlock()
+	if timer == nil {
+		t.Fatal("failure did not schedule a retry timer")
+	}
+	select {
+	case <-first:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduled retry did not execute another build")
+	}
+	a.waitWarmPool()
+	if calls.Load() < 2 {
+		t.Fatalf("build calls after retry = %d, want at least 2", calls.Load())
+	}
 }
 
 func TestServedPublishOldSetAnswersAfterColdSegmentsDeleted(t *testing.T) {
@@ -698,6 +868,9 @@ func TestServedPublishOldSetAnswersAfterColdSegmentsDeleted(t *testing.T) {
 	old := a.publishedServed("")
 	if old == nil {
 		t.Fatal("no served set before cold deletion")
+	}
+	if entry := old.st.ColdEntryByID("synth-cold-0"); entry == nil {
+		t.Fatal("cold entry was not readable before segment deletion")
 	}
 	for _, seg := range man.Segments {
 		if err := os.Remove(filepath.Join(st.Dir, store.ColdDirName, seg.File)); err != nil && !os.IsNotExist(err) {

@@ -1652,14 +1652,16 @@ func (a *app) rememberServedView(room int, verified bool) {
 	v := servedView{room: room, verified: verified}
 	a.viewMu.Lock()
 	defer a.viewMu.Unlock()
-	for _, old := range a.recentViews {
+	for i, old := range a.recentViews {
 		if old == v {
-			return
+			a.recentViews = append(a.recentViews[:i], a.recentViews[i+1:]...)
+			break
 		}
 	}
-	if len(a.recentViews) < 8 {
-		a.recentViews = append(a.recentViews, v)
+	if len(a.recentViews) == memsrc.ServedViewSlots {
+		a.recentViews = a.recentViews[1:]
 	}
+	a.recentViews = append(a.recentViews, v)
 }
 
 // buildServedInputs assembles state, carriers, claims, extras and applicability inputs once.
@@ -1696,11 +1698,21 @@ func (a *app) buildServedInputs(snap *curate.Snapshot, asOfDay string) *servedIn
 		extrasGen = a.memCache.memExtrasGen
 	}
 	a.memCacheMu.RUnlock()
+	var selfCard *memsrc.SelfCardSurface
+	if a.selfcardAtlasEnabled() && a.c != nil && a.c.St != nil && strings.TrimSpace(a.c.St.Dir) != "" {
+		surface, err := a.frozenSelfCardSurfaceWithSnapshots(eff, asOfDay, extras, memGen, claimsIn, active, snaps)
+		if err != nil {
+			log.Printf("enkeep-memory: selfcard_atlas surface build failed; serving the standard standing set: %v", err)
+		} else {
+			selfCard = surface
+		}
+	}
 	cleanup()
 	wp := memsrc.Params{
 		Contribution: memorySourceID, AsOfDay: asOfDay, StandingProfile: profileName,
 		ResidentBytes: room, ExtrasGen: extrasGen, UnifiedLine: unified, Views: memsrc.NewViewSet(),
-		ActiveSources: snap.RetiredSources, WireApplicability: active,
+		SelfCardSurface: selfCard,
+		ActiveSources:   snap.RetiredSources, WireApplicability: active,
 		WireHubReincluded: reincluded, ExitQuarantine: a.currentExitQuarantine(),
 	}
 	if profileName == memsrc.StandingProfileNucleus4K {
@@ -1775,18 +1787,6 @@ func (a *app) loadServedForRead(ctx context.Context, requestedDay string) (*serv
 	}
 }
 
-func (a *app) servedSelfCard(s *servedInputs, claimsIn sharedClaimsInput) *memsrc.SelfCardSurface {
-	if !a.selfcardAtlasEnabled() {
-		return nil
-	}
-	surface, err := a.frozenSelfCardSurfaceWithSnapshots(s.st, s.params.AsOfDay, s.extras, s.memGen, claimsIn, s.params.WireApplicability, s.snaps)
-	if err != nil {
-		log.Printf("enkeep-memory: selfcard_atlas surface build failed; serving the standard standing set: %v", err)
-		return nil
-	}
-	return surface
-}
-
 // servedParams starts from the published common inputs and restores exactly
 // the fields owned by this particular request.
 func (a *app) servedParams(s *servedInputs, req memsrc.Params, claimsIn sharedClaimsInput) memsrc.Params {
@@ -1857,9 +1857,6 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 		}
 	}
 	p = a.servedParams(s, p, claimsIn)
-	if p.SelfCardSurface == nil {
-		p.SelfCardSurface = a.servedSelfCard(s, claimsIn)
-	}
 	a.rememberServedView(p.ResidentBytes, p.NonMainEntityRecallVerified)
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {

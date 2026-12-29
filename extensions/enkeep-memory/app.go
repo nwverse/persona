@@ -152,6 +152,7 @@ type app struct {
 	pubStartupCfgGen       uint64                // pubCfgGen captured when pubStartupState was enqueued
 	pubCfgGen              uint64                // monotonic counter bumped when UpdateConfig changes refresh-relevant settings
 	pubDirty               bool                  // true when pubLatest has not yet been picked up by runPublishWorker
+	pubImmediate           bool                  // a queued refresh must invalidate derived projections immediately
 	pubRunning             bool                  // true while the single runPublishWorker goroutine is active
 	pubClosed              bool                  // set by Close()/Stop() to prevent new timers/workers during shutdown
 	pubDebounce            time.Duration         // defaults to publishRefreshDebounceDefault; <0 skips debounce in tests
@@ -708,6 +709,9 @@ func (a *app) Close() {
 
 		a.pubMu.Lock()
 		a.pubClosed = true
+		if a.servedPub.retryTimer != nil {
+			a.servedPub.retryTimer.Stop()
+		}
 		if a.pubTimer != nil {
 			a.pubTimer.Stop()
 			a.pubTimer = nil
@@ -1531,9 +1535,6 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		}
 		log.Printf("enkeep-memory: wire_applicability is now %t (active=%t, reincluded=%t)",
 			enabled, active, reincluded)
-	}
-	if !publishRefresh && (claimsReadChanged || standingProfileChanged || wireApplicabilityChanged) && a.c != nil && a.c.OnPublish != nil {
-		a.invalidateMemoryCaches("config")
 	}
 	if cfg.PauseBackground {
 		log.Printf("enkeep-memory: pause_background enabled; automatic background tasks paused")
@@ -3831,7 +3832,7 @@ func (a *app) portraitRefreshLight(st *store.State) {
 	a.portraitRefreshLightCore(st, true)
 }
 
-func (a *app) portraitRefreshLightCore(st *store.State, checkDisk bool) {
+func (a *app) portraitRefreshLightCore(st *store.State, checkDisk bool, background ...bool) {
 	if a.readOnly || st == nil || a.c == nil || a.c.St == nil || a.c.St.Dir == "" {
 		return
 	}
@@ -3904,7 +3905,7 @@ func (a *app) portraitRefreshLightCore(st *store.State, checkDisk bool) {
 
 	notify := reloaded
 	notifyMemory := func() {
-		if !reloaded && !checkDisk {
+		if len(background) > 0 && background[0] && !reloaded && !checkDisk {
 			a.servedChanged(false, "portrait")
 		} else {
 			a.invalidateMemoryCaches("portrait")

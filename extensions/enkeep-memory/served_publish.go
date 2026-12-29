@@ -25,6 +25,7 @@ type servedPublisher struct {
 	published           *servedInputs
 	retryAt             time.Time
 	retryDelay          time.Duration
+	retryTimer          *time.Timer
 	running             bool
 	done                chan struct{}
 	build               *servedBuild
@@ -193,13 +194,13 @@ func (a *app) runServedBuild(b *servedBuild) {
 		s.version = b.version
 		if b.version >= p.floor && (p.published == nil || servedNewer(s.version, s.params.AsOfDay, p.published.version, p.published.params.AsOfDay)) {
 			p.published = s
+			p.retryAt, p.retryDelay = time.Time{}, 0
 			if s.version == p.want && s.params.AsOfDay == a.serviceAsOfDay() &&
 				servedNewer(s.version, s.params.AsOfDay, p.notifiedVersion, p.notifiedDay) {
 				p.notifiedVersion, p.notifiedDay = s.version, s.params.AsOfDay
 				notify, reason = true, p.reason
 			}
 		}
-		p.retryAt, p.retryDelay = time.Time{}, 0
 	} else if !errors.Is(err, errServedStale) && b.version >= p.floor && !closed {
 		now := time.Now()
 		if p.retryDelay <= 0 {
@@ -208,7 +209,7 @@ func (a *app) runServedBuild(b *servedBuild) {
 		delay := p.retryDelay
 		p.retryDelay = min(delay*2, 5*time.Minute)
 		p.retryAt = now.Add(delay)
-		time.AfterFunc(delay, a.resumeServedWorker)
+		p.retryTimer = time.AfterFunc(delay, a.resumeServedWorker)
 	}
 	if p.build == b {
 		p.build = nil

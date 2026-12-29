@@ -3699,8 +3699,11 @@ func (be *poolBaseEntry) addFastKey(fk poolFastKey) {
 }
 
 const (
+	// ServedViewSlots is the shared LRU capacity for recently used rooms,
+	// per-served pool views and per-served standing sets.
+	ServedViewSlots = 4
 	// maxPoolCache bounds per-base room views.
-	maxPoolCache = 2
+	maxPoolCache = ServedViewSlots
 	// maxPoolBaseCache keeps a single live pool base per active snapshot. The
 	// 4K/16K views share that base; switching snapshots atomically drops the
 	// previous base and state pointers instead of keeping two large bases.
@@ -3708,7 +3711,7 @@ const (
 	// maxStandingCacheSlots keeps up to 4 distinct standing-set slots per active
 	// snapshot (e.g. 4K, 16K, applicability, core15) so concurrent rooms or
 	// profiles never evict each other.
-	maxStandingCacheSlots = 4
+	maxStandingCacheSlots = ServedViewSlots
 
 	// DefaultSlowWaitLogThreshold logs poolViewSF / standingSF waits at or above this duration.
 	DefaultSlowWaitLogThreshold = 2 * time.Second
