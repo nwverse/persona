@@ -1,5 +1,6 @@
 package persona.spacepro.state
 
+import java.time.Instant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -16,6 +17,7 @@ import persona.core.contracts.InteractionResolvedEvent
 import persona.core.contracts.ItemsEvent
 import persona.core.contracts.MachinesEvent
 import persona.core.contracts.MessageSendStateEvent
+import persona.core.contracts.NotifyEvent
 import persona.core.contracts.Pong
 import persona.core.contracts.SavedPromptsEvent
 import persona.core.contracts.ServerEvent
@@ -34,6 +36,8 @@ import persona.core.hub.HubTerminalTransport
 import persona.core.hub.HttpInboxAssistantTransport
 import persona.core.hub.HttpMessageTransport
 import persona.core.hub.OkHttpHubConnection
+import persona.spacepro.ui.PopupDecision
+import persona.spacepro.ui.SpatialPopupCardRouter
 
 /**
  * Dispatches hub [ServerEvent] frames into [SpatialUiState] and coordinates coalesced live-snapshot
@@ -81,6 +85,13 @@ internal class SpatialServerEventDispatcher(
         childScope: CoroutineScope,
         reloadResolvedSession: Boolean,
     ) -> Unit,
+    /** Notified for every generation-current `NotifyEvent` (the event is never silently dropped). */
+    private val onNotifyEvent: ((NotifyEvent, Long) -> Unit)? = null,
+    /** Optional observer of the resident popup router's decisions. */
+    private val onPopupDecision: ((PopupDecision, Long) -> Unit)? = null,
+    /** Resident spatial popup state machine fed by interactions and hub `NotifyEvent` frames. */
+    internal val popupRouter: SpatialPopupCardRouter = SpatialPopupCardRouter(),
+    private val nowMillis: () -> Long = { System.currentTimeMillis() },
 ) {
     private var eventCollectorJob: Job? = null
     private var wsSnapshotRefreshJob: Job? = null
@@ -287,24 +298,36 @@ internal class SpatialServerEventDispatcher(
                     scheduleCoalescedParityRefresh(hubGen, liveConnection, activeScope)
                 }
             }
-            is InteractionEvent -> onUpdatePendingInteraction(
-                event.interaction.id,
-                event.interaction,
-                hubGen,
-                hubScope,
-                chatTransport,
-                activeScope,
-                false,
-            )
-            is InteractionResolvedEvent -> onUpdatePendingInteraction(
-                event.id,
-                null,
-                hubGen,
-                hubScope,
-                chatTransport,
-                activeScope,
-                false,
-            )
+            is InteractionEvent -> {
+                val now = nowMillis()
+                val decision = popupRouter.onInteractionEvent(
+                    event.interaction,
+                    nowMs = now,
+                    suppression = popupSuppressionAt(now),
+                )
+                onPopupDecision?.invoke(decision, hubGen)
+                onUpdatePendingInteraction(
+                    event.interaction.id,
+                    event.interaction,
+                    hubGen,
+                    hubScope,
+                    chatTransport,
+                    activeScope,
+                    false,
+                )
+            }
+            is InteractionResolvedEvent -> {
+                popupRouter.onInteractionResolved(event.id, nowMs = nowMillis())
+                onUpdatePendingInteraction(
+                    event.id,
+                    null,
+                    hubGen,
+                    hubScope,
+                    chatTransport,
+                    activeScope,
+                    false,
+                )
+            }
             is InteractionReansweredEvent -> synchronized(runtime.hubStorageLock) {
                 if (runtime.lifecycleGen != hubGen) return
                 runtime.recordInteractionReansweredLocked()
@@ -317,6 +340,17 @@ internal class SpatialServerEventDispatcher(
             is SavedPromptsEvent -> onSavedPromptsEvent(event.manager, hubGen)
             is StarredMessagesEvent -> onStarredMessagesEvent(event.manager, hubGen)
             is persona.core.contracts.HubUpdateEvent -> onHubUpdateEvent(event.update, event.redacted, hubGen)
+            is NotifyEvent -> {
+                val now = nowMillis()
+                val decision = popupRouter.onNotifyEvent(
+                    event = event,
+                    nowMs = now,
+                    pendingInteractions = state.value.pendingInteractions,
+                    suppression = popupSuppressionAt(now),
+                )
+                onNotifyEvent?.invoke(event, hubGen)
+                onPopupDecision?.invoke(decision, hubGen)
+            }
             else -> {
                 if (liveConnection == null) return
                 when (SpatialServerEventProjection.classifyRefreshSignal(event)) {
@@ -333,6 +367,12 @@ internal class SpatialServerEventDispatcher(
             }
         }
     }
+
+    private fun popupSuppressionAt(nowMs: Long): PopupSuppression =
+        SpatialNotificationsCoordinator.popupSuppression(
+            settings = state.value.serverSettings,
+            now = Instant.ofEpochMilli(nowMs),
+        )
 
     private fun scheduleCoalescedLiveSnapshotRefresh(
         hubGen: Long,
