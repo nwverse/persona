@@ -196,7 +196,7 @@ func rowApproxBytes(summary assistantwire.TaskSummary, title, notes string) int 
 		len(title) + len(notes)
 	if p := summary.Planning; p != nil {
 		n += int(unsafe.Sizeof(*p)) + len(p.After)*int(unsafe.Sizeof(assistantwire.TaskID(""))) +
-			len(p.Lineage)*int(unsafe.Sizeof(assistantwire.TaskPlanningLink{})) + len(p.PrerequisiteBlockers)*int(unsafe.Sizeof(""))
+			len(p.Lineage)*int(unsafe.Sizeof(assistantwire.TaskPlanningLink{})) + len(p.PrerequisiteBlockers)*int(unsafe.Sizeof(assistantwire.TaskPrerequisiteID("")))
 		for _, a := range p.Agents {
 			n += int(unsafe.Sizeof(a)) + len(a.Title) + len(a.Cwd) + len(a.MachineID) + len(a.SessionID) + len(a.StartError)
 		}

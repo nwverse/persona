@@ -469,6 +469,15 @@ value class TaskChatID(val raw: String) {
     override fun toString(): String = raw
 }
 
+/**
+ * The blocking task ID, or an empty string when the reader cannot see it. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class TaskPrerequisiteID(val raw: String) {
+    override fun toString(): String = raw
+}
+
 @Serializable
 data class TaskPlanningAgent(
     @SerialName("machine_id") val machineId: MachineID,
@@ -502,7 +511,7 @@ data class TaskPlanning(
     /**
      * A hidden blocker keeps its position as an empty string.
      */
-    @SerialName("prerequisite_blockers") val prerequisiteBlockers: List<String>,
+    @SerialName("prerequisite_blockers") val prerequisiteBlockers: List<TaskPrerequisiteID>,
     @SerialName("require_accepted_after") val requireAcceptedAfter: Boolean,
     /**
      * False when the reader cannot see all dependencies. Do not start dependent work or replace the dependency list

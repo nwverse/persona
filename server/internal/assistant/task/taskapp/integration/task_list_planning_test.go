@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -41,6 +42,77 @@ func planningList(t *testing.T, svc *assistant.Service, role, query string) (w.T
 		}
 	}
 	return list, body
+}
+
+func legacyTaskNotes(t *testing.T, svc *assistant.Service, role string) map[w.TaskID]string {
+	t.Helper()
+	var list struct {
+		Todos []struct {
+			ID    w.TaskID `json:"id"`
+			Notes string   `json:"notes"`
+		} `json:"todos"`
+	}
+	raw := windowHTTP(t, svc, role, http.MethodGet, "/api/v1/todos", "", 200)
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		t.Fatal(err)
+	}
+	notes := make(map[w.TaskID]string, len(list.Todos))
+	for _, row := range list.Todos {
+		notes[row.ID] = row.Notes
+	}
+	return notes
+}
+
+func checkPlanningSummaries(t *testing.T, plain, planned []w.TaskSummary, notes map[w.TaskID]string) {
+	t.Helper()
+	if len(plain) != len(planned) {
+		t.Fatalf("ordinary list has %d rows, planning has %d", len(plain), len(planned))
+	}
+	for i, row := range planned {
+		if want, ok := notes[row.ID]; !ok || row.Planning.Notes != want {
+			t.Errorf("%s planning notes %q differ from legacy list (present=%v, notes=%q)", row.ID, row.Planning.Notes, ok, want)
+		}
+		row.Planning = nil
+		if !reflect.DeepEqual(row, plain[i]) {
+			before, _ := json.Marshal(plain[i])
+			after, _ := json.Marshal(row)
+			t.Errorf("planning changed summary %s: %s -> %s", row.ID, before, after)
+		}
+	}
+}
+
+func TestTaskListPlanningStoryProgress(t *testing.T) {
+	for _, tc := range []struct{ name, criterion, brief string }{
+		{"request echo", "Publish the draft", `{"goal":"Release","request":{"text":"Publish the draft"},"started_by":"owner"}`},
+		{"different scope", "Check the links", `{"goal":"Release","done_when":["Read the draft"],"started_by":"owner"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			at := time.Now().UTC().Truncate(time.Second)
+			const id = "todo_supervised"
+			svc, _ := newToldManager(t, func(d *db.DB) {
+				mustSeedSetting(t, d.CreateTodo(ctx, db.TodoRow{ID: id, ItemType: db.ItemTypeTask, Title: "Release", Notes: "Keep this note",
+					Origin: apartChat, CreatedAt: at, UpdatedAt: at}))
+				mustSeedSetting(t, d.PutTodoSupervision(ctx, db.TodoSupervisionRow{
+					TodoID: id, Supervisor: apartChat, DoneWhen: []string{tc.criterion}, Reviews: []byte("[]"), UpdatedAt: at,
+					Criteria: []db.TodoCriterion{{Criterion: tc.criterion, State: "met", By: "judge", At: &at}},
+				}))
+				_, err := d.CreateTaskBrief(ctx, db.TaskBriefRow{ID: "brief", Brief: []byte(tc.brief), CreatedAt: at, UpdatedAt: at})
+				mustSeedSetting(t, err)
+				_, err = d.LinkTaskBriefTodo(ctx, db.TaskBriefTodoRow{BriefID: "brief", TodoID: id, LinkedAt: at})
+				mustSeedSetting(t, err)
+			})
+			plain, body := planningList(t, svc, "full", "")
+			if len(plain.Tasks) != 1 || plain.Counts.Open != 1 || plain.Tasks[0].StoryProgress == nil || plain.Tasks[0].StoryProgress.Criterion != tc.criterion {
+				t.Fatalf("expected progress from the open task's supervision ledger: %s", body)
+			}
+			planned, _ := planningList(t, svc, "full", "include=planning")
+			checkPlanningSummaries(t, plain.Tasks, planned.Tasks, legacyTaskNotes(t, svc, "full"))
+			if p := planned.Tasks[0].Planning; p.Notes != "Keep this note" || len(p.Lineage) != 1 || p.Lineage[0].TodoID != id {
+				t.Fatalf("missing notes or live brief link: %+v", p)
+			}
+		})
+	}
 }
 
 func TestTaskListPlanningColdHistory(t *testing.T) {
@@ -83,6 +155,7 @@ func TestTaskListPlanningColdHistory(t *testing.T) {
 		if last.NextCursor != "" || len(last.Tasks) != 1 || last.Tasks[0].Planning.Notes != "Stored notes todo_first" {
 			t.Fatalf("%s last page: %+v", role, last)
 		}
+		checkPlanningSummaries(t, plain.Tasks, slices.Concat(page.Tasks, last.Tasks), legacyTaskNotes(t, svc, role))
 		if _, after := planningList(t, svc, role, "include=owner_rows"); before != after || strings.Contains(after, "Stored notes") {
 			t.Fatalf("%s ordinary page changed: %s -> %s", role, before, after)
 		}
@@ -123,19 +196,19 @@ func TestTaskListPlanningExtensionPrerequisites(t *testing.T) {
 			}))
 		}
 	})
+	owner, _ := planningList(t, svc, "full", "")
 	full, _ := planningList(t, svc, "full", "include=planning")
+	checkPlanningSummaries(t, owner.Tasks, full.Tasks, legacyTaskNotes(t, svc, "full"))
 	if len(full.Tasks) != 8 {
 		t.Fatalf("owner rows = %d", len(full.Tasks))
 	}
 	// A request with a private piece is itself hidden by the legacy authorization rule.
-	var legacy struct {
-		Todos []struct {
-			ID w.TaskID `json:"id"`
-		} `json:"todos"`
+	legacy := legacyTaskNotes(t, svc, "extension")
+	if len(legacy) != 5 {
+		t.Fatalf("legacy visibility: %+v", legacy)
 	}
-	if err := json.Unmarshal([]byte(windowHTTP(t, svc, "extension", http.MethodGet, "/api/v1/todos", "", 200)), &legacy); err != nil || len(legacy.Todos) != 5 {
-		t.Fatalf("legacy visibility: %+v, %v", legacy.Todos, err)
-	}
+	plain, _ := planningList(t, svc, "extension", "")
+	var planned []w.TaskSummary
 	got := map[w.TaskID]w.TaskSummary{}
 	query := "include=planning&limit=1"
 	for {
@@ -143,32 +216,34 @@ func TestTaskListPlanningExtensionPrerequisites(t *testing.T) {
 		if names := namesAt(t, []byte(body), []string{hidden, "todo_dismissed", "Private work", "Private history", "private-session"}); len(names) != 0 {
 			t.Fatalf("hidden references %v: %s", names, body)
 		}
-		if len(page.Tasks) != 1 || page.Counts.Open != len(legacy.Todos) || got[page.Tasks[0].ID].ID != "" {
+		if len(page.Tasks) != 1 || page.Counts.Open != len(legacy) || got[page.Tasks[0].ID].ID != "" {
 			t.Fatalf("page: %s", body)
 		}
 		got[page.Tasks[0].ID] = page.Tasks[0]
+		planned = append(planned, page.Tasks[0])
 		if page.NextCursor == "" {
 			break
 		}
 		query = "include=planning&limit=1&cursor=" + url.QueryEscape(page.NextCursor.String())
 	}
-	for _, row := range legacy.Todos {
-		if got[row.ID].ID != row.ID || got[row.ID].PartOf != "" {
-			t.Errorf("missing task or visible private parent: %+v", got[row.ID])
+	checkPlanningSummaries(t, plain.Tasks, planned, legacy)
+	for id := range legacy {
+		if got[id].ID != id || got[id].PartOf != "" {
+			t.Errorf("missing task or visible private parent: %+v", got[id])
 		}
 	}
-	if len(got) != len(legacy.Todos) || got["todo_child"].SplitFrom != "" {
+	if len(got) != len(legacy) || got["todo_child"].SplitFrom != "" {
 		t.Fatalf("visible rows: %+v", got)
 	}
 	for _, tc := range []struct {
 		id       w.TaskID
 		after    []w.TaskID
 		complete bool
-		blockers []string
+		blockers []w.TaskPrerequisiteID
 	}{
-		{"todo_partial", []w.TaskID{"todo_visible"}, false, []string{"", "todo_visible"}},
-		{"todo_all", []w.TaskID{}, false, []string{""}},
-		{"todo_across", []w.TaskID{"todo_visible"}, true, []string{"todo_visible"}},
+		{"todo_partial", []w.TaskID{"todo_visible"}, false, []w.TaskPrerequisiteID{"", "todo_visible"}},
+		{"todo_all", []w.TaskID{}, false, []w.TaskPrerequisiteID{""}},
+		{"todo_across", []w.TaskID{"todo_visible"}, true, []w.TaskPrerequisiteID{"todo_visible"}},
 	} {
 		p := got[tc.id].Planning
 		if p == nil {

@@ -295,6 +295,15 @@ export function taskChatID(raw: string): TaskChatID {
   return raw as TaskChatID;
 }
 
+/**
+ * The blocking task ID, or an empty string when the reader cannot see it.
+ */
+export type TaskPrerequisiteID = string & { readonly __brand: "TaskPrerequisiteID" };
+/** A TaskPrerequisiteID from its raw string. */
+export function taskPrerequisiteID(raw: string): TaskPrerequisiteID {
+  return raw as TaskPrerequisiteID;
+}
+
 export interface TaskPlanningAgent {
   machine_id: MachineID;
   session_id: SessionID;
@@ -322,7 +331,7 @@ export interface TaskPlanning {
   after: TaskID[];
   agents: TaskPlanningAgent[];
   /** A hidden blocker keeps its position as an empty string. */
-  prerequisite_blockers: string[];
+  prerequisite_blockers: TaskPrerequisiteID[];
   require_accepted_after: boolean;
   /**
    * False when the reader cannot see all dependencies. Do not start dependent work or replace the dependency list in

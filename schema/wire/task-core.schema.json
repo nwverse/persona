@@ -134,6 +134,7 @@
     "TaskStartError": {"type": "string", "x-text": "TaskStartError", "description": "The recorded reason a task or session could not start."},
     "TaskStageKind": {"type": "string", "x-text": "TaskStageKind", "description": "The stored stage vocabulary, such as code or general."},
     "TaskChatID": {"type": "string", "x-id": "TaskChatID", "description": "The chat within the task's bound channel."},
+    "TaskPrerequisiteID": {"type": "string", "x-id": "TaskPrerequisiteID", "description": "The blocking task ID, or an empty string when the reader cannot see it."},
     "TaskPlanningAgent": {
       "type": "object",
       "additionalProperties": false,
@@ -176,7 +177,7 @@
         "notes": {"type": "string"},
         "after": {"type": "array", "items": {"$ref": "#/$defs/TaskID"}},
         "agents": {"type": "array", "items": {"$ref": "#/$defs/TaskPlanningAgent"}},
-        "prerequisite_blockers": {"type": "array", "items": {"type": "string"}, "description": "A hidden blocker keeps its position as an empty string."},
+        "prerequisite_blockers": {"type": "array", "items": {"$ref": "#/$defs/TaskPrerequisiteID"}, "description": "A hidden blocker keeps its position as an empty string."},
         "require_accepted_after": {"type": "boolean"},
         "dependencies_complete": {"type": "boolean", "description": "False when the reader cannot see all dependencies. Do not start dependent work or replace the dependency list in that case."},
         "start_error": {"$ref": "#/$defs/TaskStartError"},

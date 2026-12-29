@@ -417,6 +417,12 @@ type TaskChatID string
 // String returns the ID as it is on the wire.
 func (v TaskChatID) String() string { return string(v) }
 
+// TaskPrerequisiteID: the blocking task ID, or an empty string when the reader cannot see it.
+type TaskPrerequisiteID string
+
+// String returns the ID as it is on the wire.
+func (v TaskPrerequisiteID) String() string { return string(v) }
+
 type TaskPlanningAgent struct {
 	MachineID   wireids.MachineID `json:"machine_id"`
 	SessionID   wireids.SessionID `json:"session_id"`
@@ -444,8 +450,8 @@ type TaskPlanning struct {
 	After  []TaskID            `json:"after"`
 	Agents []TaskPlanningAgent `json:"agents"`
 	// A hidden blocker keeps its position as an empty string.
-	PrerequisiteBlockers []string `json:"prerequisite_blockers"`
-	RequireAcceptedAfter bool     `json:"require_accepted_after"`
+	PrerequisiteBlockers []TaskPrerequisiteID `json:"prerequisite_blockers"`
+	RequireAcceptedAfter bool                 `json:"require_accepted_after"`
 	// False when the reader cannot see all dependencies. Do not start dependent work or replace the dependency list in
 	// that case.
 	DependenciesComplete bool           `json:"dependencies_complete"`

@@ -251,8 +251,6 @@ func (c *HubHTTPClient) ListTasks(ctx context.Context, opts ListTasksOptions) (T
 type Task struct {
 	TaskSummary
 	Notes           string                     `json:"notes"`
-	DoneBy          string                     `json:"done_by,omitempty"`
-	DoneReason      string                     `json:"done_reason,omitempty"`
 	CancelledReason string                     `json:"cancelled_reason,omitempty"`
 	ReopenedAt      *time.Time                 `json:"reopened_at,omitempty"`
 	SeenAt          *time.Time                 `json:"seen_at,omitempty"`

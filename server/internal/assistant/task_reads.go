@@ -38,8 +38,8 @@ func (s *Service) taskManagerID() assistantwire.TaskManagerID {
 	return assistantwire.TaskManagerID(cmp.Or(s.id, assistantwire.AssistantID))
 }
 
-func (s *Service) readTaskListProjection(ctx context.Context, cfg Settings, planning bool) ([]listedTodo, todoProjection, error) {
-	rows, err := s.collectTodoReadRows(ctx, planning, false, nil, zoneOf(cfg.Timezone))
+func (s *Service) readTaskListProjection(ctx context.Context, cfg Settings) ([]listedTodo, todoProjection, error) {
+	rows, err := s.collectTodoReadRows(ctx, false, false, nil, zoneOf(cfg.Timezone))
 	if err != nil {
 		return nil, todoProjection{}, err
 	}
@@ -64,11 +64,7 @@ func (s *Service) readTaskListProjection(ctx context.Context, cfg Settings, plan
 }
 
 func taskConversationFields(row listedTodo) (string, string, string, string, string, string, string) {
-	supervisor := ""
-	if row.Supervision != nil {
-		supervisor = row.Supervision.Supervisor
-	}
-	return row.ID, row.Origin, row.ConversationID, supervisor, row.DirectionID, row.EffectiveDirectionID, row.PartOf
+	return row.ID, row.Origin, row.ConversationID, supervisorOf(row.Todo), row.DirectionID, row.EffectiveDirectionID, row.PartOf
 }
 
 func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
@@ -83,7 +79,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 	build := func(ctx context.Context) (routes.ListSnapshot, error) {
 		cfg := s.todoListSettings(ctx)
 		gen, writes := s.viewBook.Gen(), s.revision.Writes()
-		rows, p, err := s.readTaskListProjection(ctx, cfg, page.Planning())
+		rows, p, err := s.readTaskListProjection(ctx, cfg)
 		if err != nil {
 			return routes.ListSnapshot{}, err
 		}
@@ -107,6 +103,10 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 		hasCold := s.todos.window.Enabled() || s.todos.history.HasCold()
 		s.todos.mu.RUnlock()
 		shown, cardCtx := taskview.ShownTo(ext, rows, func(row listedTodo) string { return row.ID }), context.WithoutCancel(ctx)
+		var links briefLinks
+		if page.Planning() {
+			links = s.briefLinksWith(p.historicalEvidence) // Only lineage needs the links. Brief criteria must not change summary progress.
+		}
 		var related map[string]bool
 		if conversation := page.RelatedConversationID(); conversation != "" {
 			related = todolist.RelatedConversationIDs(rows, conversation, taskConversationFields)
@@ -125,7 +125,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 					for _, a := range row.Agents {
 						p.Agents = append(p.Agents, taskview.PlanningAgent(a.MachineID, a.SessionID, a.Title, a.Cwd, a.LinkedAt, a.ReleasedAt, a.DismissedAt, a.StartError))
 					}
-					for _, l := range row.Lineage {
+					for _, l := range s.lineageOf(row.ID, links.On()[links.Of()[row.ID]], links.cold) {
 						p.Lineage = append(p.Lineage, taskview.PlanningLink(l.TodoID, l.Continues, l.SupersededBy))
 					}
 					task.Planning = p

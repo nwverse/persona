@@ -204,7 +204,7 @@ func TestPlanningCursorProperties(t *testing.T) {
 		n := rapid.IntRange(2, 100).Draw(rt, "rows")
 		limit := rapid.IntRange(1, 200).Draw(rt, "limit")
 		width := rapid.IntRange(1, n).Draw(rt, "manager prefix")
-		plan := &TaskPlanning{After: []TaskID{}, Agents: []TaskPlanningAgent{}, PrerequisiteBlockers: []string{}, DependenciesComplete: true}
+		plan := &TaskPlanning{After: []TaskID{}, Agents: []TaskPlanningAgent{}, PrerequisiteBlockers: []TaskPrerequisiteID{}, DependenciesComplete: true}
 		rows := make([]TaskSummary, n)
 		for i := range rows {
 			rows[i] = TaskSummary{ID: TaskID(strconv.Itoa(i / 2)), Manager: TaskManagerID(strconv.Itoa(i % 2)), Phase: CoreTaskPhaseDone,

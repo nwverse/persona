@@ -333,7 +333,7 @@ func TestMergedRevisionPermutationProperties(t *testing.T) {
 func TestPlanningMergeStopsAtUnfinishedManager(t *testing.T) {
 	row := func(manager assistantwire.TaskManagerID, id assistantwire.TaskID, at int64, size int) assistantwire.TaskSummary {
 		return assistantwire.TaskSummary{ID: id, Manager: manager, Title: "Draft", UpdatedAt: time.Unix(at, 0).UTC(), Phase: assistantwire.CoreTaskPhaseDone,
-			Planning: &assistantwire.TaskPlanning{Notes: strings.Repeat("a", size), After: []assistantwire.TaskID{}, Agents: []assistantwire.TaskPlanningAgent{}, PrerequisiteBlockers: []string{}, DependenciesComplete: true}}
+			Planning: &assistantwire.TaskPlanning{Notes: strings.Repeat("a", size), After: []assistantwire.TaskID{}, Agents: []assistantwire.TaskPlanningAgent{}, PrerequisiteBlockers: []assistantwire.TaskPrerequisiteID{}, DependenciesComplete: true}}
 	}
 	a := []assistantwire.TaskSummary{row("a", "same", 4, 2<<20), row("a", "next", 3, 2<<20)}
 	b := []assistantwire.TaskSummary{row("b", "same", 2, 10), row("b", "tail", 1, 2<<20)}
@@ -372,7 +372,7 @@ func TestPlanningMergeRejectsInvalidRows(t *testing.T) {
 		status   int
 	}{
 		{nil, http.StatusBadGateway},
-		{&assistantwire.TaskPlanning{Notes: strings.Repeat("a", 3<<20), After: []assistantwire.TaskID{}, Agents: []assistantwire.TaskPlanningAgent{}, PrerequisiteBlockers: []string{}}, http.StatusRequestEntityTooLarge},
+		{&assistantwire.TaskPlanning{Notes: strings.Repeat("a", 3<<20), After: []assistantwire.TaskID{}, Agents: []assistantwire.TaskPlanningAgent{}, PrerequisiteBlockers: []assistantwire.TaskPrerequisiteID{}}, http.StatusRequestEntityTooLarge},
 	} {
 		row := assistantwire.TaskSummary{ID: "task", Manager: "a", Phase: assistantwire.CoreTaskPhaseDone, UpdatedAt: time.Unix(1, 0).UTC(), Planning: tc.planning}
 		rec := httptest.NewRecorder()

@@ -625,6 +625,31 @@ public nonisolated struct TaskChatID: RawRepresentable, Codable, Hashable, Senda
     }
 }
 
+/// The blocking task ID, or an empty string when the reader cannot see it.
+/// It encodes as the bare string.
+public nonisolated struct TaskPrerequisiteID: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
 public nonisolated struct TaskPlanningAgent: Codable, Hashable, Sendable {
     public var machineId: MachineID
     public var sessionId: SessionID
@@ -721,7 +746,7 @@ public nonisolated struct TaskPlanning: Codable, Hashable, Sendable {
     public var after: [TaskID]
     public var agents: [TaskPlanningAgent]
     /// A hidden blocker keeps its position as an empty string.
-    public var prerequisiteBlockers: [String]
+    public var prerequisiteBlockers: [TaskPrerequisiteID]
     public var requireAcceptedAfter: Bool
     /// False when the reader cannot see all dependencies. Do not start dependent work or replace the dependency list
     /// in that case.
@@ -735,7 +760,7 @@ public nonisolated struct TaskPlanning: Codable, Hashable, Sendable {
     public var thread: TaskPlanningThread?
     public var lineage: [TaskPlanningLink]?
 
-    public init(notes: String = "", after: [TaskID] = [], agents: [TaskPlanningAgent] = [], prerequisiteBlockers: [String] = [], requireAcceptedAfter: Bool = false, dependenciesComplete: Bool = false, startError: TaskStartError? = nil, stage: String? = nil, stageKind: TaskStageKind? = nil, prUrl: String? = nil, dueDate: String? = nil, thread: TaskPlanningThread? = nil, lineage: [TaskPlanningLink]? = nil) {
+    public init(notes: String = "", after: [TaskID] = [], agents: [TaskPlanningAgent] = [], prerequisiteBlockers: [TaskPrerequisiteID] = [], requireAcceptedAfter: Bool = false, dependenciesComplete: Bool = false, startError: TaskStartError? = nil, stage: String? = nil, stageKind: TaskStageKind? = nil, prUrl: String? = nil, dueDate: String? = nil, thread: TaskPlanningThread? = nil, lineage: [TaskPlanningLink]? = nil) {
         self.notes = notes
         self.after = after
         self.agents = agents
@@ -772,7 +797,7 @@ public nonisolated struct TaskPlanning: Codable, Hashable, Sendable {
         self.notes = try c.decode(String.self, forKey: .notes)
         self.after = try c.decode([TaskID].self, forKey: .after)
         self.agents = try c.decode([TaskPlanningAgent].self, forKey: .agents)
-        self.prerequisiteBlockers = try c.decode([String].self, forKey: .prerequisiteBlockers)
+        self.prerequisiteBlockers = try c.decode([TaskPrerequisiteID].self, forKey: .prerequisiteBlockers)
         self.requireAcceptedAfter = try c.decode(Bool.self, forKey: .requireAcceptedAfter)
         self.dependenciesComplete = try c.decode(Bool.self, forKey: .dependenciesComplete)
         self.startError = try c.decodeIfPresent(TaskStartError.self, forKey: .startError)

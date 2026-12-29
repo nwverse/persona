@@ -13,10 +13,13 @@ import (
 func Planning(notes string, after, blockers []string, accepted bool) *assistantwire.TaskPlanning {
 	p := &assistantwire.TaskPlanning{
 		Notes: notes, After: make([]assistantwire.TaskID, len(after)), Agents: []assistantwire.TaskPlanningAgent{},
-		PrerequisiteBlockers: append([]string{}, blockers...), RequireAcceptedAfter: accepted, DependenciesComplete: true,
+		PrerequisiteBlockers: make([]assistantwire.TaskPrerequisiteID, len(blockers)), RequireAcceptedAfter: accepted, DependenciesComplete: true,
 	}
 	for i, id := range after {
 		p.After[i] = assistantwire.TaskID(id)
+	}
+	for i, id := range blockers {
+		p.PrerequisiteBlockers[i] = assistantwire.TaskPrerequisiteID(id)
 	}
 	return p
 }
