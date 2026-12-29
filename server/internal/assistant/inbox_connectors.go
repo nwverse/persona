@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxrun"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
@@ -97,10 +98,10 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 	selected := make(map[move]*InboxItem, len(things))
 	recoveredOpen := map[string]*InboxItem{}
 	for _, t := range things {
-		selected[move{t.Thread, t.Last}] = nil
+		selected[move{inboxcontext.ActivityThread(t.Kind, t.Thread, t.URL, t.Tags), t.Last}] = nil
 	}
 	selectMove := func(it *InboxItem, last string) {
-		key := move{it.Connector.Thread, last}
+		key := move{it.ActivityThread(), last}
 		if prior, ok := selected[key]; ok && (prior == nil || ledger.NewerItem(it, prior)) {
 			selected[key] = it
 		}
@@ -109,7 +110,7 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 		if it.Source != id || it.Connector == nil || (!scoped && !it.Connector.Replay) {
 			return
 		}
-		thread := it.Connector.Thread
+		thread := it.ActivityThread()
 		selectMove(it, it.Last)
 		if it.LastAlias != "" {
 			selectMove(it, it.LastAlias)
@@ -125,8 +126,8 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			return "", false
 		}
 		if scoped {
-			_, lastSelected := selected[move{it.Connector.Thread, it.Last}]
-			_, aliasSelected := selected[move{it.Connector.Thread, it.LastAlias}]
+			_, lastSelected := selected[move{it.ActivityThread(), it.Last}]
+			_, aliasSelected := selected[move{it.ActivityThread(), it.LastAlias}]
 			if lastSelected || it.LastAlias != "" && aliasSelected {
 				return "", false // another selected move must not absorb this activity, even on a retry
 			}
@@ -135,7 +136,7 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			// An ordinary move must establish that it follows a recovered one before advancing it.
 			return "", false
 		}
-		return it.Connector.Thread, true
+		return it.ActivityThread(), true
 	}, nil)
 	for _, t := range things {
 		// Explicit migration can re-present an already persisted move under a new thread. Keep its original member.
@@ -150,7 +151,8 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 		if migratedDuplicate {
 			continue
 		}
-		open, done := index.OpenFor(t.Thread)
+		thread := inboxcontext.ActivityThread(t.Kind, t.Thread, t.URL, t.Tags)
+		open, done := index.OpenFor(thread)
 		if open != nil && inboxreconcile.CanAliasLast(t, open.Last, open.LastAlias, open.UpdatedAt, scoped,
 			len(open.MergedFrom) != 0 || len(open.VisibilityContentRefs) != 0) {
 			b.RoundWrite(open)
@@ -162,7 +164,7 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 		}
 		// Media enriches an exact saved move even when Done or a selected recovery
 		// takes an early return below. Completion and unread/count state stay intact.
-		for _, item := range []*InboxItem{open, done, selected[move{t.Thread, t.Last}]} {
+		for _, item := range []*InboxItem{open, done, selected[move{thread, t.Last}]} {
 			if item == nil || item.Connector == nil || !item.HoldsLast(t.Last) || len(t.PreviewMedia) == 0 ||
 				slices.Equal(item.Connector.PreviewMedia, t.PreviewMedia) {
 				continue
@@ -173,7 +175,7 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 				changed = append(changed, item)
 			}
 		}
-		if exact := selected[move{t.Thread, t.Last}]; exact != nil {
+		if exact := selected[move{thread, t.Last}]; exact != nil {
 			if !exact.HoldsLast(t.Last) {
 				continue // ordinary activity already advanced this recovered row in the same batch
 			}
@@ -194,7 +196,7 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			open, done = exact, nil
 		} else if scoped {
 			open = nil // only the exact selected message may be changed; keep the completed-thread guard
-		} else if recovered := recoveredOpen[t.Thread]; recovered != nil && recovered.DoneAt == nil &&
+		} else if recovered := recoveredOpen[thread]; recovered != nil && recovered.DoneAt == nil &&
 			recovered.Connector.Replay && t.At.After(recovered.UpdatedAt) &&
 			(open == nil || ledger.NewerItem(recovered, open)) &&
 			(done == nil || (!done.HoldsLast(t.Last) && t.At.After(done.UpdatedAt))) {
@@ -303,7 +305,7 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 		if t.Read || now.Sub(t.At) > inboxWindow || done != nil && (done.HoldsLast(t.Last) || !t.At.After(done.UpdatedAt)) {
 			continue
 		}
-		itemID := connectorInboxItemID(id, t.Thread, t.Last)
+		itemID := connectorInboxItemID(id, thread, t.Last)
 		if b.Has(itemID) {
 			continue // this move started an item already (one handled since): adding it again would replace that item
 		}
@@ -330,7 +332,7 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 		b.RoundNew(it)
 		index.Note(it)
 		if scoped {
-			selected[move{t.Thread, t.Last}] = it
+			selected[move{thread, t.Last}] = it
 		}
 		changed = append(changed, it)
 	}

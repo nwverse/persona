@@ -22,3 +22,21 @@ func FailureNotice(lang i18n.Lang, url, repo, branch, title, head, check, last s
 		Title: label + " · " + title, Sender: label, Tags: tags, At: at, URL: url, Preview: body, Context: body,
 		HeadOID: connectorwire.ConnectorCommitOID(head), ThreadState: "open", Tier: connector.TierAction, Why: label}
 }
+
+// ActivityThread keeps the connector's branch address intact while scoping
+// local grouping to the explicit PR. Two base branches can share a head.
+func ActivityThread(kind, thread, url string, tags []connector.Tag) string {
+	if kind != "ci_failed" {
+		return thread
+	}
+	for _, tag := range tags {
+		if tag.Key == connector.TagExternalObject && tag.Value != "" {
+			url = tag.Value
+			break
+		}
+	}
+	if !strings.Contains(url, "/pull/") {
+		return thread
+	}
+	return thread + "\n" + strings.ToLower(strings.TrimSuffix(url, "/"))
+}

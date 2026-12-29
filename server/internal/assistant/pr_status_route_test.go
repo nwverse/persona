@@ -147,9 +147,7 @@ func TestPREventsRouteSettingOffUnchanged(t *testing.T) {
 
 	// Unparked task: conflict raises sigPRConflict, CI failure does not emit sigPREvent, and bound Agent receives nothing.
 	unparkedStatus := TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-off-unparked", Conflicts: true, Checks: "failure", CheckedAt: now}
-	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), unparkedStatus); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), unparkedStatus))
 	if got := len(sentToAgent(f)) - before; got != 0 {
 		t.Fatalf("setting off still sent %d message(s) to bound Agent", got)
 	}
@@ -174,9 +172,7 @@ func TestPREventsRouteSettingOffUnchanged(t *testing.T) {
 		ChangesRequestedAt: &reviewAt, CheckedAt: at.Add(2 * time.Second),
 		actionableReview: prActionableReview{ID: 501, Author: "reviewer", State: "CHANGES_REQUESTED", Body: "Please fix nil check.", SubmittedAt: reviewAt},
 	}
-	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), parkedStatus); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), parkedStatus))
 	if got := len(sentToAgent(f)) - before; got != 3 {
 		t.Fatalf("parked task delivered %d messages, want conflict, CI failure, and review", got)
 	}
@@ -235,9 +231,7 @@ func TestParkedPREventsResumeBoundAgent(t *testing.T) {
 					status.State = "closed"
 				}
 				for range 2 {
-					if err := s.applyPRStatus(context.Background(), todoNow(s, task.ID), status); err != nil {
-						t.Fatal(err)
-					}
+					mustDo(t, s.applyPRStatus(context.Background(), todoNow(s, task.ID), status))
 					status.CheckedAt = status.CheckedAt.Add(time.Second)
 				}
 				_, event := pendingPREventSignal(s, task.ID, task.PRURL, kind)
@@ -313,9 +307,7 @@ func TestPREventsRouteIdleAgent(t *testing.T) {
 			}
 			tc.status.URL = task.PRURL
 			before := len(sentToAgent(f))
-			if err := s.applyPRStatus(ctx, todoNow(s, task.ID), tc.status); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), tc.status))
 			sent := sentToAgent(f)[before:]
 			if len(sent) != 1 {
 				t.Fatalf("bound idle Agent got %d messages, want 1: %q", len(sent), sent)
@@ -373,9 +365,7 @@ func TestPREventsRouteWorkingAgentQueues(t *testing.T) {
 		URL: task.PRURL, State: "open", HeadOID: "head-busy-1", Checks: "failure", CheckedAt: time.Now().UTC(),
 		failingCheck: prFailingCheck{ID: 42, Name: "unit-tests", Digest: "42"},
 	}
-	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), status))
 	if len(sentTexts) != 1 || !strings.Contains(sentTexts[0], "unit-tests") {
 		t.Fatalf("working Agent queued sends = %q, want 1 containing unit-tests", sentTexts)
 	}
@@ -415,9 +405,7 @@ func TestPREventsRouteStoppedAgentResumes(t *testing.T) {
 			status := TodoPRStatus{
 				URL: task.PRURL, State: "open", HeadOID: "head-resume-1", Conflicts: true, CheckedAt: time.Now().UTC(),
 			}
-			if err := s.applyPRStatus(ctx, todoNow(s, task.ID), status); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), status))
 			if resumedSession != "agent-stopped" || !resumeAuto {
 				t.Fatalf("resume call = session %q auto=%v, want agent-stopped auto=true", resumedSession, resumeAuto)
 			}
@@ -551,9 +539,7 @@ func TestPREventsRouteSupervisorFallback(t *testing.T) {
 				CheckedAt:    now,
 				failingCheck: prFailingCheck{ID: 55, Name: "ci-build", Digest: "ci-build"},
 			}
-			if err := s.applyPRStatus(ctx, todoNow(s, task.ID), unparkedStatus); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), unparkedStatus))
 			if got := len(sentToAgent(f)) - beforeSends; got != 0 {
 				t.Fatalf("unavailable Agent unexpectedly got %d sends", got)
 			}
@@ -592,9 +578,7 @@ func TestPREventsRouteSupervisorFallback(t *testing.T) {
 					ID: 77, Author: "reviewer", State: "CHANGES_REQUESTED", Body: "Needs tests", SubmittedAt: reviewAt,
 				},
 			}
-			if err := s.applyPRStatus(ctx, todoNow(s, task.ID), parkedStatus); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), parkedStatus))
 			if got := len(sentToAgent(f)) - beforeSends; got != 0 {
 				t.Fatalf("unavailable Agent unexpectedly got %d sends after park", got)
 			}
@@ -605,9 +589,7 @@ func TestPREventsRouteSupervisorFallback(t *testing.T) {
 			// If CI recovers before digest dispatch, stale sigPREvent is dropped cleanly.
 			parkedStatus.Checks = "success"
 			parkedStatus.CheckedAt = parkAt.Add(3 * time.Second)
-			if err := s.applyPRStatus(ctx, todoNow(s, task.ID), parkedStatus); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), parkedStatus))
 			if _, holds := s.digestEntry(ctx, ciSig, ""); holds {
 				t.Fatal("resolved CI failure still held in digestEntry")
 			}
@@ -628,9 +610,7 @@ func TestPREventsRouteUnparkedReviewFallback(t *testing.T) {
 			ID: 303, Author: "maintainer", State: "CHANGES_REQUESTED", Body: "Please split helper.", SubmittedAt: now,
 		},
 	}
-	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), status))
 	revSig, ok := pendingPREventSignal(s, task.ID, task.PRURL, prEventKindReview)
 	if !ok {
 		t.Fatal("unparked changes_requested fallback did not emit sigPREvent")
@@ -701,9 +681,7 @@ func TestPREventsRouteUncertainDeliveryPreservesSupervisionWakes(t *testing.T) {
 		URL: task.PRURL, State: "open", HeadOID: "head-uncertain-1", Conflicts: true, Checks: "failure", CheckedAt: baseNow,
 		failingCheck: prFailingCheck{ID: 71, Name: "ci-unit", Digest: "ci-unit"},
 	}
-	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), unparkedStatus); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), unparkedStatus))
 	if sendCalls != 2 {
 		t.Fatalf("pass 1 (unparked) send calls = %d, want 2", sendCalls)
 	}
@@ -726,9 +704,7 @@ func TestPREventsRouteUncertainDeliveryPreservesSupervisionWakes(t *testing.T) {
 		failingCheck:     prFailingCheck{ID: 71, Name: "ci-unit", Digest: "ci-unit"},
 		actionableReview: prActionableReview{ID: 81, Author: "reviewer", State: "CHANGES_REQUESTED", Body: "Fix edge case", SubmittedAt: reviewAt},
 	}
-	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), status))
 	if sendCalls != 3 {
 		t.Fatalf("pass 1b (parked review) send calls = %d, want 3", sendCalls)
 	}
@@ -759,9 +735,7 @@ func TestPREventsRouteUncertainDeliveryPreservesSupervisionWakes(t *testing.T) {
 
 	// Unparked pass 2 (task is reviewPending, not parked): conflict still raises sigPRConflict without resending.
 	status.CheckedAt = parkAt.Add(3 * time.Second)
-	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), status))
 	if sendCalls != 3 {
 		t.Fatalf("pass 2 (unparked) after uncertain routing re-sent to Agent: total sendCalls=%d, want 3", sendCalls)
 	}
@@ -1107,9 +1081,7 @@ func prRoleTasks(t *testing.T, sessions ...proto.Session) (*Service, *fakeHub, *
 			t.Fatal(err)
 		}
 		s.superviseTodo(t.Context(), task.ID, "conv1", []string{"The work is done."}, 0)
-		if err := s.linkTodoAgent(t.Context(), task.ID, "box", c.SessionID, c.SessionID, "/code/app", "claude"); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, s.linkTodoAgent(t.Context(), task.ID, "box", c.SessionID, c.SessionID, "/code/app", "claude"))
 		ids[c.SessionID] = task.ID
 	}
 	return s, f, store, ids
@@ -1994,9 +1966,7 @@ func TestPRFeedbackIssueCommentConcurrentAndRestartDedupAcrossHeads(t *testing.T
 		t.Fatal(err)
 	}
 	status.URL, status.CheckedAt = task.PRURL, now.Add(deployRecheck)
-	if err := s.applyPRStatus(ctx, task, status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, task, status))
 	before := len(sentToAgent(f))
 	st.fail.Store(true)
 	var group sync.WaitGroup
@@ -2024,9 +1994,7 @@ func TestPRFeedbackIssueCommentConcurrentAndRestartDedupAcrossHeads(t *testing.T
 	holdDigest(restarted)
 	turnPREventsRouteOn(t, restarted)
 	restarted.deploy.forge = forge
-	if err := restarted.ensureTodosLoaded(ctx); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, restarted.ensureTodosLoaded(ctx))
 	// Reload the bound task snapshot alongside the settings the in-memory store persisted.
 	restored := todoNow(s, task.ID)
 	restarted.todos.mu.Lock()
@@ -2075,14 +2043,10 @@ func TestPRFeedbackConcurrentAndRestartDedup(t *testing.T) {
 		t.Fatal(err)
 	}
 	status.URL, status.CheckedAt = task.PRURL, now.Add(deployRecheck)
-	if err := s.applyPRStatus(t.Context(), task, status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(t.Context(), task, status))
 	key := prFeedbackKey(task.ID, strings.ToUpper(task.PRURL)+"/?view=all")
 	otherStream := prFeedbackCursor{At: now.Add(-time.Minute), IDsAt: []string{"issue_comment:1"}}
-	if err := s.savePRFeedbackCursor(t.Context(), st, key, "issue_comments", otherStream); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.savePRFeedbackCursor(t.Context(), st, key, "issue_comments", otherStream))
 	before := len(sentToAgent(f))
 	stale := status
 	stale.CheckedAt = stale.CheckedAt.Add(-time.Second)
@@ -2110,9 +2074,7 @@ func TestPRFeedbackConcurrentAndRestartDedup(t *testing.T) {
 	restarted, rf := newQuietServiceOn(t, st)
 	holdDigest(restarted)
 	turnPREventsRouteOn(t, restarted)
-	if err := restarted.ensureTodosLoaded(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, restarted.ensureTodosLoaded(t.Context()))
 	// The settings fake keeps the cursor and receipts. Restore the task that a production store would load.
 	restored := todoNow(s, task.ID)
 	restarted.todos.mu.Lock()
@@ -2122,15 +2084,11 @@ func TestPRFeedbackConcurrentAndRestartDedup(t *testing.T) {
 	rf.setSessions(agent.MachineID, agent)
 	feedbackTestSendReceipt(rf, agentSendReply{Queued: true})
 	status.CheckedAt = now.Add(2 * deployRecheck)
-	if err := restarted.applyPRStatus(t.Context(), todoNow(restarted, task.ID), status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, restarted.applyPRStatus(t.Context(), todoNow(restarted, task.ID), status))
 	if _, ok := restarted.prFeedbackTarget(t.Context(), task.ID, status.URL, status.HeadOID, status.CheckedAt); !ok {
 		t.Fatalf("task or PR binding was not restored for feedback: %+v", todoNow(restarted, task.ID))
 	}
-	if err := restarted.routePRFeedback(t.Context(), task.ID, status, forge, observed); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, restarted.routePRFeedback(t.Context(), task.ID, status, forge, observed))
 	if sent := sentToAgent(rf); len(sent) != 0 {
 		t.Fatalf("restart replayed a queued review with a saved receipt: %q", sent)
 	}
@@ -2189,11 +2147,29 @@ func TestPREventsRouteStoppedAgentNotResumedForPlainCommentedReview(t *testing.T
 	}
 }
 
+type ciHandoffStore struct {
+	*inboxMemStore
+	cut bool
+}
+
+func (st *ciHandoffStore) UpdateSetting(ctx context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	st.imu.Lock()
+	cut := st.cut && strings.HasPrefix(key, "inbox.ci_failed.") && len(st.rows) > 0
+	if cut {
+		st.cut = false
+	}
+	st.imu.Unlock()
+	if cut {
+		return nil, errors.New("interrupted after Inbox commit")
+	}
+	return st.inboxMemStore.UpdateSetting(ctx, key, edit)
+}
+
 func TestInboxOwnedCIFailureDelivery(t *testing.T) {
-	for _, mode := range []string{"direct", "forward", "mute", "retry", "new-head", "recovered", "parked", "stopped", "shared", "external", "upgrade", "wait"} {
+	for _, mode := range []string{"direct", "forward", "mute", "retry", "new-head", "recovered", "parked", "stopped", "shared", "external", "upgrade", "wait", "switch", "notifyFirst", "notifyLater", "greenOnVerify", "addedCheck"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
-			st := newInboxMemStore()
+			st := &ciHandoffStore{inboxMemStore: newInboxMemStore(), cut: mode == "switch"}
 			agent := prWorker("worker-ci")
 			if mode == "stopped" {
 				agent = prWorker("worker-ci", proto.StopUser)
@@ -2201,15 +2177,13 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 			s, f, task := newBoundPRTask(t, st, agent)
 			in := newFakeInbox()
 			f.inbox, in.svc = in, s
-			if mode != "forward" {
+			if mode != "forward" && mode != "switch" && !strings.HasPrefix(mode, "notify") {
 				turnPREventsRouteOn(t, s)
 			}
 			if mode != "direct" {
 				turnInboxTodoForwardOn(t, s)
 			}
-			if err := s.inboxReady(ctx); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, s.inboxReady(ctx))
 			if mode == "parked" {
 				if _, err := reviewErr(s, task.ID, mergePark(task.PRURL)); err != nil {
 					t.Fatal(err)
@@ -2221,6 +2195,8 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 			s.deploy.forge = forge
 			want := 1
 			switch mode {
+			case "addedCheck":
+				p.CheckedAt = p.CheckedAt.Add(-time.Minute)
 			case "mute":
 				if _, _, err := s.inbox.AddMute(ctx, InboxMute{Source: "github", Tag: "repo", Value: "example/app", Name: "app"}); err != nil {
 					t.Fatal(err)
@@ -2229,28 +2205,26 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 			case "new-head":
 				forge.status.HeadOID = "next"
 				want = 0
-			case "recovered":
+			case "recovered", "greenOnVerify":
 				forge.status.Checks = "success"
 				want = 0
 			case "stopped":
 				want = 0
-			case "retry":
-				st.imu.Lock()
-				st.down = fmt.Errorf("offline")
-				st.imu.Unlock()
+			case "retry", "switch":
+				inboxWriteFails(st.inboxMemStore, mode == "retry")
 				if err := s.applyPRStatus(ctx, task, p); err == nil || len(sentToAgent(f)) != 0 {
 					t.Fatal("failed write advanced delivery")
 				}
-				st.imu.Lock()
-				st.down = nil
-				st.imu.Unlock()
-				if err := s.replayPRStatusClaims(ctx); err != nil {
-					t.Fatal(err)
+				inboxWriteFails(st.inboxMemStore, false)
+				if mode == "switch" {
+					if st.cut {
+						t.Fatal("did not interrupt after filing")
+					}
+					setSettings(t, s, func(v *Settings) { v.InboxTodoForward = new(bool) })
 				}
+				mustDo(t, s.replayPRStatusClaims(ctx))
 			case "external":
-				if err := s.applyPRStatusClaim(ctx, prStatusClaim{TodoID: task.ID, Status: p, ExternalOnly: true}); err != nil {
-					t.Fatal(err)
-				}
+				mustDo(t, s.applyPRStatusClaim(ctx, prStatusClaim{TodoID: task.ID, Status: p, ExternalOnly: true}))
 				if len(sentToAgent(f)) != 0 {
 					t.Fatal("wait-only claim routed")
 				}
@@ -2258,24 +2232,33 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 				feedbackTestSendReceipt(f, agentSendReply{OK: true, Queued: true})
 				old := p
 				old.Own = false
-				if err := s.applyPRStatus(ctx, task, old); err != nil {
-					t.Fatal(err)
-				}
+				mustDo(t, s.applyPRStatus(ctx, task, old))
 			case "wait":
-				if err := s.forwardInboxFailure(ctx, task, &TaskReview{AgentWait: &agentWaitState{}}, p, nil); err != nil {
-					t.Fatal(err)
-				}
+				mustDo(t, s.forwardInboxFailure(ctx, task, &TaskReview{AgentWait: &agentWaitState{}}, p, nil, true))
 				if len(sentToAgent(f)) != 0 {
 					t.Fatal("worker wait bypassed")
 				}
 			}
 			observe := func(task Todo) {
 				p.CheckedAt = p.CheckedAt.Add(time.Second)
-				if err := s.applyPRStatus(ctx, todoNow(s, task.ID), p); err != nil {
-					t.Fatal(err)
+				mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), p))
+			}
+			notify := func() {
+				s.inbox.forwarding.Lock()
+				defer s.inbox.forwarding.Unlock()
+				mustDo(t, s.InboxCollected(ctx, platformtest.CINotification(p.URL, p.CheckedAt.Add(time.Second))))
+				s.forwardInboxToTodos(ctx)
+			}
+			if mode == "notifyFirst" {
+				notify()
+				if len(sentToAgent(f)) != 1 {
+					t.Fatal("notification did not reach the worker")
 				}
 			}
 			observe(task)
+			if mode == "notifyLater" {
+				notify()
+			}
 			if mode == "shared" {
 				other := supervisedTodo(t, s, "second task")
 				s.setTaskStage(ctx, other.ID, "review", task.PRURL)
@@ -2309,7 +2292,22 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 			if _, ok := pendingPREventSignal(s, task.ID, p.URL, prEventKindCIFailure); ok != (mode == "stopped") {
 				t.Fatalf("fallback=%v", ok)
 			}
-			if mode == "forward" {
+			switch mode {
+			case "greenOnVerify":
+				forge.status.Checks = "failure"
+				observe(task)
+				observe(task)
+				check(2, 1)
+			case "addedCheck":
+				p.failingCheck.Digest = "lint,unit"
+				forge.status = p
+				notify()
+				check(2, 2)
+				p.CheckedAt = time.Now().UTC()
+				observe(task)
+				observe(task)
+				check(2, 2)
+			case "forward":
 				p.Checks = "success"
 				observe(task)
 				p.Checks = "failure"

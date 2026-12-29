@@ -68,3 +68,27 @@ func TestInboxActivitySettlesOnlyOlderFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestInboxActivitySameBranchDifferentPR(t *testing.T) {
+	b, _, st := loaded(t)
+	ctx := t.Context()
+	at := time.Now().UTC()
+	const thread = "ci:example/app@feature"
+	const other = "https://github.com/example/app/pull/13"
+	notice := &item{ID: "notification", Last: "notice", Source: "github", Kind: "ci_failed", StartedAt: at, UpdatedAt: at,
+		Connector: &assistantwire.InboxConnector{Thread: thread, Tags: []connector.Tag{{Key: connector.TagExternalObject, Value: other}}}}
+	failure := &item{ID: "poll", Last: "pr-ci:unit", Source: "github", Kind: "ci_failed", StartedAt: at, UpdatedAt: at,
+		Connector: &assistantwire.InboxConnector{Thread: thread, URL: "https://github.com/example/app/pull/12"}}
+	for _, it := range []*item{notice, failure} {
+		if _, err := b.RecordActivity(ctx, it, it == failure); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, _ = newBook(t, st)
+	if err := b.Ready(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.items[notice.ID]; len(b.items) != 2 || got == nil || !got.Open() || got.Last != "notice" || got.Connector.Tags[0].Value != other {
+		t.Fatal("another PR lost its open notification")
+	}
+}

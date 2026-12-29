@@ -40,7 +40,8 @@ const (
 )
 
 type prRoutedEvent struct {
-	Inbox       bool `json:",omitempty"`
+	Inbox       bool   `json:",omitempty"`
+	ActivityKey string `json:",omitempty"`
 	TodoID      string
 	PRURL       string
 	HeadSHA     string

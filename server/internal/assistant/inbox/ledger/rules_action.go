@@ -372,7 +372,7 @@ func (b *Book) RecordActivity(ctx context.Context, it *record.InboxItem, managed
 	w := NewWrite(it)
 	if it.Connector != nil {
 		for _, prior := range b.items {
-			if prior.Source == it.Source && prior.Kind == it.Kind && prior.Connector != nil && prior.Connector.Thread == it.Connector.Thread {
+			if prior.Source == it.Source && prior.Kind == it.Kind && prior.Connector != nil && prior.ActivityThread() == it.ActivityThread() {
 				if prior.Last == it.Last {
 					muted := prior.NowKey() == "done_muted"
 					b.mu.Unlock()

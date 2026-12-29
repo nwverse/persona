@@ -2,6 +2,7 @@ package record
 
 import (
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
@@ -291,4 +292,83 @@ func (it *InboxItem) TierChainNote(lang i18n.Lang) (InboxChainEntry, bool) {
 		func(c InboxChainEntry) string { return c.Kind },
 		func(c InboxChainEntry) string { return c.Text })
 	return e, needs
+}
+
+// SelfAuthored checks the event sender before falling back to object authors.
+func (it *InboxItem) SelfAuthored(owner string, ownEmails []string, postSource string) bool {
+	if it == nil {
+		return true
+	}
+	if it.Source == postSource && it.Kind != inboxcontext.DeploymentSkipKind {
+		return true
+	}
+	if it.DoneBy == connector.DoneReplied || it.DoneBy == "replied" {
+		return true
+	}
+	if it.RepliedOf != "" && it.Last != "" && it.RepliedOf == it.Last {
+		return true
+	}
+	if it.Agent != nil && it.Agent.SentOf != "" && it.Last != "" && it.Agent.SentOf == it.Last {
+		return true
+	}
+	if it.Connector != nil {
+		for _, tag := range it.Connector.Tags {
+			if strings.EqualFold(strings.TrimSpace(tag.Key), "self") && strings.EqualFold(strings.TrimSpace(tag.Value), "true") {
+				return true
+			}
+		}
+	}
+
+	mailAccount := ""
+	if it.Mail != nil {
+		mailAccount = it.AccountName
+	}
+	matchesOwn := inboxcontext.MatchOwnerAuthor(owner, ownEmails, mailAccount)
+
+	if matchesOwn(it.Sender) {
+		return true
+	}
+	if it.Lark != nil && matchesOwn(it.Lark.SenderID) {
+		return true
+	}
+	if it.Mail != nil {
+		if matchesOwn(it.Mail.From.Email) || matchesOwn(it.Mail.From.Name) {
+			return true
+		}
+	}
+	if it.Connector != nil {
+		// Prefer explicit event sender over object author tags (e.g., an MR's owner
+		// when another reviewer or CI posts an event on that MR).
+		hasExplicitSender := strings.TrimSpace(it.Sender) != ""
+		for _, tag := range it.Connector.Tags {
+			k := strings.ToLower(strings.TrimSpace(tag.Key))
+			if k == "sender" && strings.TrimSpace(tag.Value) != "" {
+				hasExplicitSender = true
+				if matchesOwn(tag.Value) {
+					return true
+				}
+			}
+		}
+		if !hasExplicitSender {
+			for _, tag := range it.Connector.Tags {
+				if strings.EqualFold(strings.TrimSpace(tag.Key), "author") && matchesOwn(tag.Value) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (it *InboxItem) ActivityThread() string {
+	c := it.Connector
+	return inboxcontext.ActivityThread(it.Kind, c.Thread, c.URL, c.Tags)
+}
+
+func (it *InboxItem) ForwardEnvelope(todoID, canonicalURL, matchKind, body string) string {
+	author := strings.TrimSpace(it.Sender)
+	if author == "" && it.Mail != nil {
+		author = strings.TrimSpace(it.Mail.From.Email)
+	}
+	return inboxcontext.ForwardEnvelope(it.Source, it.ID, author, it.Title, body, todoID, canonicalURL, matchKind)
 }

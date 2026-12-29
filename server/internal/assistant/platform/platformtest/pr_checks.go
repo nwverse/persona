@@ -6,6 +6,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector"
 )
 
 func CheckRunsServer(t *testing.T, head, reviews string, checkRuns func(page int) string, workflowRuns ...string) *httptest.Server {
@@ -88,4 +92,21 @@ func ConflictServer(t *testing.T) *httptest.Server {
 		}
 	}))
 	return srv
+}
+
+// CINotification mirrors a GitHub Actions notification with an explicit PR tag.
+func CINotification(url string, at time.Time) assistantwire.InboxRound {
+	thing := connector.InboxThing{
+		Thread: "ci:example/app@feature", Last: at.Format(time.RFC3339Nano), At: at,
+		Kind: "ci_failed", Label: "CI failed", Sender: "GitHub Actions", Tier: connector.TierAction,
+		Title: "CI failed on feature", URL: "https://github.com/example/app/actions?query=branch%3Afeature",
+		Tags: []connector.Tag{
+			{Key: connector.TagRepo, Value: "example/app"},
+			{Key: connector.TagBranch, Value: "feature"},
+			{Key: connector.TagExternalObject, Value: url},
+		},
+	}
+	return assistantwire.InboxRound{Epoch: "test", Seq: 1, Round: assistantwire.RoundPoll, Sources: []assistantwire.InboxSource{
+		{ID: "github", Name: "GitHub", Things: []connector.InboxThing{thing}},
+	}}
 }

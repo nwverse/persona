@@ -645,6 +645,8 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 	}
 	t = current
 	claim := s.newPRStatusClaim(t, status, held)
+	// Save the forwarding plan with the observation, before Inbox can archive it.
+	claim.InboxCI = status.Own && status.Checks == "failure" && s.inboxTodoForwardOn(ctx)
 	// The stage's PRs are checked under the stage lock first (below): an observation of a PR an Agent reply replaced
 	// while the request was in flight changes nothing, neither the facts nor the supervision.
 	b := &s.reports
@@ -810,7 +812,7 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 		}
 	}
 	if !claim.ExternalOnly && status.Own && status.State == "open" && status.HeadOID != "" && status.Checks == "failure" {
-		if err := s.forwardInboxFailure(ctx, t, held, status, claim.Previous); err != nil {
+		if err := s.forwardInboxFailure(ctx, t, held, status, claim.Previous, claim.InboxCI || s.inboxTodoForwardOn(ctx)); err != nil {
 			return err
 		}
 		eventStatus.Checks = "" // The Inbox claim owns the handoff, including direct mode.

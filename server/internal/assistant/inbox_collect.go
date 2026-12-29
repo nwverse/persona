@@ -137,7 +137,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 		for _, src := range r.Sources {
 			for _, thing := range src.Things {
 				b.Each(func(it *InboxItem) {
-					if it.Open() && it.Source == src.ID && it.Connector != nil && it.Connector.Thread == thing.Thread && it.HoldsLast(thing.Last) {
+					if it.Open() && it.Source == src.ID && it.Connector != nil && it.ActivityThread() == inboxcontext.ActivityThread(thing.Kind, thing.Thread, thing.URL, thing.Tags) && it.HoldsLast(thing.Last) {
 						batch.Select(it.ID)
 					}
 				})
@@ -385,6 +385,9 @@ func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSour
 	}
 	if !src.Counts {
 		things = inboxview.WithoutCounts(things)
+	}
+	if src.ID == "github" {
+		b.AliasActivityMoves(ctx, assistantwire.InboxSource{ID: src.ID, Things: things}, s.matchesCIActivity)
 	}
 	b.Hold()
 	changed = append(changed, b.applyConnector(src.ID, src.Name, things, time.Now())...)

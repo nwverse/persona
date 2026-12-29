@@ -58,6 +58,18 @@ func (b *Book) TaskArchiveID(id, version, task string) string {
 // SettleActivity closes older observations of an object after a new head,
 // recovery or handoff. A late observation cannot close a newer activity.
 func (b *Book) SettleActivity(ctx context.Context, kind, url, prefix string, at time.Time) error {
+	return b.settleMatching(ctx, at, func(it *record.InboxItem) bool {
+		return it.Kind == kind && it.Connector != nil && it.Connector.URL == url && strings.HasPrefix(it.Last, prefix) && !it.UpdatedAt.After(at)
+	})
+}
+
+// SettleMirror only files the exact notification that prompted the read.
+// A newer move or an activity that adopted this row must keep its own state.
+func (b *Book) SettleMirror(ctx context.Context, id, last string, at time.Time) error {
+	return b.settleMatching(ctx, at, func(it *record.InboxItem) bool { return it.ID == id && it.Last == last })
+}
+
+func (b *Book) settleMatching(ctx context.Context, at time.Time, matches func(*record.InboxItem) bool) error {
 	if err := b.Ready(ctx); err != nil {
 		return err
 	}
@@ -66,7 +78,7 @@ func (b *Book) SettleActivity(ctx context.Context, kind, url, prefix string, at 
 	b.mu.Lock()
 	var writes []*Write
 	for _, it := range b.items {
-		if !it.Open() || it.Kind != kind || it.Connector == nil || it.Connector.URL != url || !strings.HasPrefix(it.Last, prefix) || it.UpdatedAt.After(at) {
+		if !it.Open() || !matches(it) {
 			continue
 		}
 		w := BeginWrite(it)

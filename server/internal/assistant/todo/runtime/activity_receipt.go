@@ -15,10 +15,11 @@ type activityReceipt struct {
 	Muted     bool
 	Filed     bool
 	HandedOff bool
+	Resolved  bool
 }
 
 func (r activityReceipt) Observe(at, recovered time.Time) activityReceipt {
-	if r.First.IsZero() || recovered.After(r.Latest) {
+	if r.First.IsZero() || recovered.After(r.Latest) || r.Resolved && at.After(r.Latest) {
 		return activityReceipt{First: at, Latest: at}
 	}
 	if at.After(r.Latest) {
@@ -28,9 +29,9 @@ func (r activityReceipt) Observe(at, recovered time.Time) activityReceipt {
 }
 
 // RouteActivity pins the Inbox row before saving it and the recipient before
-// delivery. Both callbacks must be idempotent. They run outside transactions.
+// delivery. All callbacks must be idempotent. They run outside transactions.
 // The observation claim or the outbox can resume after either callback fails.
-func (o Outbox) RouteActivity(ctx context.Context, key string, at, recovered time.Time, owner string, filter bool, file func(time.Time) (bool, error), deliver func() error) error {
+func (o Outbox) RouteActivity(ctx context.Context, key string, at, recovered time.Time, owner string, filter bool, confirm func() (bool, error), file func(time.Time) (bool, error), deliver func() error) error {
 	var r activityReceipt
 	if _, err := o.settings.Setting(ctx, key, &r); err != nil {
 		return err
@@ -38,23 +39,15 @@ func (o Outbox) RouteActivity(ctx context.Context, key string, at, recovered tim
 	if at.Before(r.First) || r.Observe(at, recovered).HandedOff {
 		return nil
 	}
-	update := func(change func(*activityReceipt)) error {
-		raw, err := o.settings.UpdateSetting(ctx, key, func(raw json.RawMessage) (json.RawMessage, error) {
-			var current activityReceipt
-			if len(raw) > 0 {
-				if err := json.Unmarshal(raw, &current); err != nil {
-					return nil, err
-				}
-			}
-			if !at.Before(current.First) {
-				change(&current)
-			}
-			return json.Marshal(current)
-		})
-		if err != nil {
+	// A poll that raced the green verification may still report the old
+	// failure. Confirm a recurrence before allocating another Inbox row.
+	if r.Resolved && !recovered.After(r.Latest) {
+		if current, err := confirm(); err != nil || !current {
 			return err
 		}
-		return json.Unmarshal(raw, &r)
+	}
+	update := func(change func(*activityReceipt)) error {
+		return o.updateActivity(ctx, key, at, &r, change)
 	}
 	if err := update(func(v *activityReceipt) { *v = v.Observe(at, recovered) }); err != nil {
 		return err
@@ -96,4 +89,43 @@ func (o Outbox) RouteActivity(ctx context.Context, key string, at, recovered tim
 			v.HandedOff = true
 		}
 	})
+}
+
+// ResolveActivity remembers recovery seen only during dispatch, including
+// outbox replay. A delayed verification cannot resolve a newer observation.
+func (o Outbox) ResolveActivity(ctx context.Context, key string, at time.Time) error {
+	var r activityReceipt
+	return o.updateActivity(ctx, key, at, &r, func(v *activityReceipt) {
+		if !v.First.IsZero() && !v.Latest.After(at) {
+			v.Resolved = true
+		}
+	})
+}
+
+func (o Outbox) updateActivity(ctx context.Context, key string, at time.Time, r *activityReceipt, change func(*activityReceipt)) error {
+	raw, err := o.settings.UpdateSetting(ctx, key, func(raw json.RawMessage) (json.RawMessage, error) {
+		var current activityReceipt
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &current); err != nil {
+				return nil, err
+			}
+		}
+		if !at.Before(current.First) {
+			change(&current)
+		}
+		return json.Marshal(current)
+	})
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, r)
+}
+
+// HandedActivity identifies a completed handoff that can absorb a late mirror.
+func (o Outbox) HandedActivity(ctx context.Context, key string) (string, time.Time) {
+	var r activityReceipt
+	if _, err := o.settings.Setting(ctx, key, &r); err != nil || !r.HandedOff || r.Resolved {
+		return "", time.Time{}
+	}
+	return r.Owner, r.First
 }

@@ -122,18 +122,9 @@ func (s *Service) dispatchPREvent(ctx context.Context, box todoruntime.Outbox, e
 		}
 	}
 	if valid && d.Event.Inbox && d.Event.Kind == prEventKindCIFailure {
-		if m := ciPRURL.FindStringSubmatch(d.Event.PRURL); m != nil {
-			forge, ok := s.forge().(prStatusForge)
-			if !ok {
-				return prRouteAnswer{}, errors.New("CI verification unavailable")
-			}
-			number, _ := strconv.Atoi(m[2])
-			latest, err := forge.PRStatus(ctx, m[1], number)
-			if err != nil {
-				return prRouteAnswer{}, err
-			}
-			latest.FailureEpisodeAt = prFacts(t, d.Event.PRURL).FailureEpisodeAt
-			valid = latest.HeadOID == d.Event.HeadSHA && latest.State == "open" && latest.Checks == "failure" && latest.failureEvent(t.ID, false, nil).EventID == d.Event.EventID
+		valid, err = s.verifyInboxCI(ctx, box, d.Event, prFacts(t, d.Event.PRURL).FailureEpisodeAt)
+		if err != nil {
+			return prRouteAnswer{}, err
 		}
 	}
 	if !valid {
@@ -390,4 +381,29 @@ func (s *Service) replayPREvent(ctx context.Context, box todoruntime.Outbox, obs
 		return box.Discard(ctx, e)
 	}
 	return s.queuePRFallback(ctx, t, d.Event, answer)
+}
+
+func (s *Service) readInboxCI(ctx context.Context, match []string) (TodoPRStatus, error) {
+	forge, ok := s.forge().(prStatusForge)
+	if !ok {
+		return TodoPRStatus{}, errors.New("CI verification unavailable")
+	}
+	number, _ := strconv.Atoi(match[2])
+	return forge.PRStatus(ctx, match[1], number)
+}
+
+func (s *Service) verifyInboxCI(ctx context.Context, box todoruntime.Outbox, ev prRoutedEvent, episode time.Time) (bool, error) {
+	match := ciPRURL.FindStringSubmatch(ev.PRURL)
+	if match == nil {
+		return true, nil
+	}
+	latest, err := s.readInboxCI(ctx, match)
+	if err != nil || latest.HeadOID != ev.HeadSHA {
+		return false, err
+	}
+	if latest.Checks == "success" && ev.ActivityKey != "" {
+		return false, box.ResolveActivity(ctx, ev.ActivityKey, ev.CheckedAt)
+	}
+	latest.FailureEpisodeAt = episode
+	return latest.State == "open" && latest.Checks == "failure" && latest.failureEvent(ev.TodoID, false, nil).EventID == ev.EventID, nil
 }
