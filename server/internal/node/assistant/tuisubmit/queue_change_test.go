@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -57,5 +58,59 @@ func TestQueueReportScanAfterRestart(t *testing.T) {
 	inputs, err = readTUIInputs(QueuePath(path))
 	if err != nil || len(inputs) != 0 || sent != 1 {
 		t.Fatalf("scan sent %d reports, %d remain: %v", sent, len(inputs), err)
+	}
+}
+
+func TestQueueCleanupFailureReportsOriginalAfterSameTextEdit(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "journals")
+	path := filepath.Join(dir, "session.json")
+	stage := func(id string) func([]string) error {
+		t.Helper()
+		line, err := json.Marshal(map[string]any{"client_msg_id": id, "uuid": id, "sent_at": time.Now(), "text": "OK"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		finish, err := StageQueueChange(t.Context(), QueuePath(path), []json.RawMessage{line})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return finish
+	}
+	// The rewrite succeeded, but the node could not commit the cleanup.
+	finish := stage("original")
+	if err := os.Rename(dir, dir+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := finish(nil); err == nil {
+		t.Fatal("cleanup unexpectedly succeeded")
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir+".saved", dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage("different")(nil); err != nil {
+		t.Fatal(err)
+	}
+	sent := 0
+	for range 2 {
+		notice, err := FlushInputReports(t.Context(), path, func(_ context.Context, r devicewire.ModelInputReport) error {
+			if r.ClientMsgID != "original" || r.State != devicewire.ModelInputUnconfirmed {
+				t.Fatalf("report %+v", r)
+			}
+			sent++
+			return nil
+		})
+		if notice || err != nil {
+			t.Fatalf("exit warning %v, error %v", notice, err)
+		}
+	}
+	inputs, err := readTUIInputs(QueuePath(path))
+	if err != nil || len(inputs) != 0 || sent != 1 {
+		t.Fatalf("sent %d reports, %d remain: %v", sent, len(inputs), err)
 	}
 }
