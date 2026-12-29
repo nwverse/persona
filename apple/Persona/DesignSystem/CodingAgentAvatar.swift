@@ -430,14 +430,15 @@ struct CodingAgentAvatar: View {
                     decorative: decorative
                 )
             },
-            cornerBadge: effectiveEngine.map {
-                .engine($0, side: Self.badgeSide(for: side), ringColor: ringColor,
-                        offset: CGSize(width: badgeOffset, height: badgeOffset))
-            },
             accessibilityLabel: effectiveEngine == nil ? model.identity.name : model.spokenLabel,
             decorative: decorative,
             accessibilityID: "agent.mark"
-        )
+        ) {
+            if let engine = effectiveEngine {
+                HostingEngineBadge(engine: engine, side: Self.badgeSide(for: side), ringColor: ringColor)
+                    .offset(x: badgeOffset, y: badgeOffset)
+            }
+        }
     }
 }
 

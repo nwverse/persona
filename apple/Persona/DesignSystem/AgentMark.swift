@@ -161,7 +161,7 @@ nonisolated struct AgentKind: Equatable, Sendable {
 }
 
 /// Unified rendering primitive shared by `AgentMark`, `CodingAgentAvatar`, and `SessionAvatar`.
-struct AgentAvatarSurface: View {
+struct AgentAvatarSurface<CornerOverlay: View>: View {
     enum Content {
         case brand(asset: String?, letter: String, glyphSide: CGFloat, monochromeTint: Color,
                    letterFont: Font, showsTileBackground: Bool, clampDynamicType: Bool)
@@ -169,10 +169,6 @@ struct AgentAvatarSurface: View {
     }
 
     enum Backdrop { case none, circle, squircle }
-    enum CornerBadge {
-        case commandLine(side: CGFloat, offset: CGSize)
-        case engine(HostingEngine, side: CGFloat, ringColor: Color, offset: CGSize)
-    }
 
     struct StatusOverlay {
         var status: CodingAgentAvatar.Status
@@ -188,10 +184,10 @@ struct AgentAvatarSurface: View {
     var scaledFrame = true
     var backdrop: Backdrop = .none
     var statusOverlay: StatusOverlay? = nil
-    var cornerBadge: CornerBadge? = nil
     var accessibilityLabel: String? = nil
     var decorative = false
     var accessibilityID: String? = nil
+    @ViewBuilder var cornerOverlay: () -> CornerOverlay
 
     var body: some View {
         sizedCore
@@ -206,15 +202,7 @@ struct AgentAvatarSurface: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                switch cornerBadge {
-                case .commandLine(let badgeSide, let offset):
-                    CommandLineBadge(side: badgeSide).offset(x: offset.width, y: offset.height)
-                case .engine(let engine, let badgeSide, let ringColor, let offset):
-                    HostingEngineBadge(engine: engine, side: badgeSide, ringColor: ringColor)
-                        .offset(x: offset.width, y: offset.height)
-                case nil:
-                    EmptyView()
-                }
+                cornerOverlay()
             }
     }
 
@@ -256,6 +244,29 @@ struct AgentAvatarSurface: View {
     }
 }
 
+extension AgentAvatarSurface where CornerOverlay == EmptyView {
+    init(
+        content: Content,
+        side: CGFloat,
+        scaledFrame: Bool = true,
+        backdrop: Backdrop = .none,
+        statusOverlay: StatusOverlay? = nil,
+        accessibilityLabel: String? = nil,
+        decorative: Bool = false,
+        accessibilityID: String? = nil
+    ) {
+        self.content = content
+        self.side = side
+        self.scaledFrame = scaledFrame
+        self.backdrop = backdrop
+        self.statusOverlay = statusOverlay
+        self.accessibilityLabel = accessibilityLabel
+        self.decorative = decorative
+        self.accessibilityID = accessibilityID
+        self.cornerOverlay = { EmptyView() }
+    }
+}
+
 /// The mark of the agent in a session, in a square box of `side` points (scaled with the text size).
 /// Thin wrapper over `AgentAvatarSurface`.
 struct AgentMark: View {
@@ -270,11 +281,13 @@ struct AgentMark: View {
             content: .brand(asset: kind.brand, letter: kind.letter, glyphSide: side, monochromeTint: .secondary,
                             letterFont: Theme.Font.labelHeavy, showsTileBackground: true, clampDynamicType: false),
             side: side,
-            cornerBadge: kind.surface == .cli
-                ? .commandLine(side: side * 0.62, offset: CGSize(width: side * 0.22, height: side * 0.18)) : nil,
             accessibilityLabel: kind.spoken,
             accessibilityID: "agent.mark"
-        )
+        ) {
+            if kind.surface == .cli {
+                CommandLineBadge(side: side * 0.62).offset(x: side * 0.22, y: side * 0.18)
+            }
+        }
     }
 }
 
