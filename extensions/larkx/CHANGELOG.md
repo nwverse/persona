@@ -1,5 +1,9 @@
 # larkx changelog
 
+## 0.17.1 - 2026-12-29
+
+- Allow the owner to post an ordinary Inbox reply when the source verifies the numeric conversation ID, even if the chat falls outside the recent list or its metadata omits the open ID. The extension rechecks the exact chat before sending and never interprets this ID as a person.
+
 ## 0.17.0 - 2026-12-29
 
 - Add the confirmed `larkx_forward` action to forward one known Feishu message as the signed-in user into 1 to 5 distinct known target chats (`chat`, `message_id`, `to`) after phone confirmation. The confirmation card shows the source sender, text excerpt and every target chat's title and id. The result reports each new message id and names rejected or uncertain targets; an uncertain target is never retried, and when every target is certainly rejected the request id is released for a later retry.

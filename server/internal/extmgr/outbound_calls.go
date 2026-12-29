@@ -58,6 +58,10 @@ const (
 	// canonical_target, so a crafted or foreign reply_to (such as an om_ ID) is
 	// never misinterpreted as native to canonical_target.
 	outboundCrossChannelReplyMarker = "cross-channel-reply"
+
+	// Only the host can mark the second probe as a chat resolved by the
+	// original, in-process source. An extension-provided alias alone cannot.
+	outboundSourceChatReplyMarker = "source-chat-reply"
 )
 
 type outboundCandidate struct {
@@ -108,7 +112,7 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 	replyTo := strings.TrimSpace(p.ReplyTo)
 	if replyTo != "" {
 		replyTo = sanitizeOutboundReplyTo(replyTo)
-		if replyTo == "" {
+		if replyTo == "" || replyTo == outboundSourceChatReplyMarker {
 			return assistantwire.InboxOutboundPrepareResult{}, errors.New("outbound prepare received invalid reply_to")
 		}
 	}
@@ -193,6 +197,13 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 			phase2Req.Target = canonicalTarget
 			if phase2Req.ReplyTo != "" {
 				phase2Req.ReplyTo = outboundCrossChannelReplyMarker
+				for i, src := range results {
+					if !req.ReplyInThread && src.connectorID == p.Channel && !candidates[i].conn.Manifest().Proxy &&
+						src.canonicalTarget == canonicalTarget && isNativePhase1Target(src.options, sourceAccount, target) {
+						phase2Req.ReplyTo = outboundSourceChatReplyMarker
+						break
+					}
+				}
 			}
 			var wg2 sync.WaitGroup
 			for _, idx := range phase2Idx {

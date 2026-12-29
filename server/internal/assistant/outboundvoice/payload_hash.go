@@ -317,7 +317,7 @@ func FreezeMessageSendOptionPayloads(
 		}
 		sendReplyTo, sendReplyInThread := "", false
 		if replyTo != "" {
-			if OptionSupportsNativeReply(opt, target, replyTo) {
+			if OptionSupportsNativeReply(opt, channel, target, replyTo) {
 				sendReplyTo = replyTo
 				sendReplyInThread = replyInThread
 			} else if replyInThread {
@@ -786,7 +786,7 @@ func FilterMessageSendOptions(
 		if replyInThread {
 			threadReason := i18n.T(lang, "assistant-outbound.larkcli_cross_channel_thread_unsupported")
 			for i := range prepOptions {
-				if !prepOptions[i].Disabled && !OptionSupportsNativeReply(prepOptions[i], target, replyTo) {
+				if !prepOptions[i].Disabled && !OptionSupportsNativeReply(prepOptions[i], channel, target, replyTo) {
 					prepOptions[i].Disabled = true
 					prepOptions[i].UnavailableReason = threadReason
 					prepOptions[i].Hint = ""
@@ -795,7 +795,7 @@ func FilterMessageSendOptions(
 		}
 		hasNativeReply := false
 		for _, opt := range prepOptions {
-			if OptionSupportsNativeReply(opt, target, replyTo) {
+			if OptionSupportsNativeReply(opt, channel, target, replyTo) {
 				hasNativeReply = true
 				break
 			}
