@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -304,7 +303,52 @@ func TestDispositionErrorIncludesRuleID(t *testing.T) {
 	rule := dispRule("rule-missing", ledger.StatusActive)
 	a, _ := newDispositionApp(t, nil, rule)
 	_, err := callDecide(a, dispositionDecision{Action: "rewrite", RuleID: "rule-absent", Text: "x", ExpectedRevision: dispRev(0)})
-	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("rule-absent")) {
+	if err == nil || !strings.Contains(err.Error(), "rule-absent") {
 		t.Fatalf("missing rule error %v", err)
+	}
+}
+
+func TestSupervisorOriginLineDoesNotClaimCurrentUserConfirmation(t *testing.T) {
+	translate := tr{en: true}
+	r := dispRule("rule-a", ledger.StatusHard)
+	r.ConfirmedBy, r.HardReason = ledger.ConfirmedBySupervisor, ledger.HardSupervisorConfirmed
+	line := translate.hardOriginLine(r)
+	if !strings.Contains(line, "supervisor decision") || strings.Contains(line, "user_confirmed") ||
+		strings.Contains(line, "confirmed by you or the initial setup") {
+		t.Fatalf("plain supervisor label %q", line)
+	}
+	r.UserConfirmedText = "Synthetic original user wording"
+	line = translate.hardOriginLine(r)
+	if !strings.Contains(line, "User confirmed the original wording") || !strings.Contains(line, "supervisor revised it") {
+		t.Fatalf("historical user wording label %q", line)
+	}
+}
+
+func TestDispositionWithoutFastMarkerUsesRecentDay(t *testing.T) {
+	e := dispEntry("entry-a", "2026-12-26")
+	e.Flags = nil
+	a, _ := newDispositionApp(t, map[string]*entry.Entry{e.ID: e})
+	if _, err := callDecide(a, dispositionDecision{Action: "discard", CorrectionIDs: []string{e.ID}, Reason: "covered"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.c.St.S.Entries[e.ID].LatestDisposition().PendingDay; got != "2026-12-26" {
+		t.Fatalf("pending day %q", got)
+	}
+	entry.SetFastHot(a.c.St.S.Entries[e.ID], "2026-12-26")
+	if got := entry.FastHotDay(a.c.St.S.Entries[e.ID]); got != "" {
+		t.Fatalf("same-day replay recreated marker %q", got)
+	}
+}
+
+func TestRoutedHardRuleDoesNotKeepSupervisorHardReason(t *testing.T) {
+	r := dispRule("rule-a", ledger.StatusHard)
+	a, _ := newDispositionApp(t, nil, r)
+	if _, err := callDecide(a, dispositionDecision{Action: "route", RuleID: r.ID, Destination: "project", Target: "synth",
+		Landed: "synthetic project page written", ExpectedRevision: dispRev(0)}); err != nil {
+		t.Fatal(err)
+	}
+	got := a.ledgerSnapshot().Rules[r.ID]
+	if got.Status != ledger.StatusDemoted || got.HardReason != "" {
+		t.Fatalf("routed rule %+v", got)
 	}
 }
