@@ -101,6 +101,14 @@ func (t tr) hardOriginLine(r *ledger.LedgerRule) string {
 		return t.s("因近期多次不符合而自动调整为必须遵守，不是你明确确认的要求；可以一键改回日常要求。",
 			"Adjusted to required after repeated mismatches; this is not a requirement you confirmed explicitly. Change it back to everyday in one tap.")
 	}
+	if r.ConfirmedBy == ledger.ConfirmedBySupervisor || r.HardReason == ledger.HardSupervisorConfirmed {
+		if r.UserConfirmedText != "" {
+			return t.s("用户确认过原文，主管改过措辞；当前正文不是用户亲自编辑。",
+				"User confirmed the original wording; a supervisor revised it. The current text was not personally edited by the user.")
+		}
+		return t.s("必须遵守：主管核定，不代表用户本人确认。",
+			"Required: supervisor decision, not a confirmation by the user.")
+	}
 	who := strings.TrimSpace(r.HardReason)
 	if who == "" {
 		who = "user_confirmed"

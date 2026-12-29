@@ -495,15 +495,18 @@ func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.
 		}
 		// A user-confirmed seed or direct user confirmation upgrades a matched proposed/active rule.
 		if origin == OriginSeedConfirmed || origin == OriginUserAuthored || ev.UserConfirmed {
-			if r.Status == StatusProposed || r.Status == StatusDemoted {
+			supervisorRouted := r.Status == StatusDemoted && r.ConfirmedBy == ConfirmedBySupervisor
+			if !supervisorRouted && (r.Status == StatusProposed || r.Status == StatusDemoted) {
 				r.Status = StatusActive
 				res.Promoted = true
 			}
-			if ev.Hard && r.Status != StatusHard {
+			if !supervisorRouted && ev.Hard && r.Status != StatusHard {
 				r.Status = StatusHard
 				res.Promoted = true
 			}
-			applyAuthorityMetadata(r, origin, ev.Hard, ev.UserConfirmed, day)
+			if !supervisorRouted {
+				applyAuthorityMetadata(r, origin, ev.Hard, ev.UserConfirmed, day)
+			}
 		}
 		if ev.GuardrailExempt && r.Kind == KindGuardrail {
 			applyGuardrailAndSensitivity(r, true, ev.Categories, ev.OriginSpace)
@@ -1264,7 +1267,26 @@ func AccountFromEntryWithPolicy(s *State, st *store.State, e *entry.Entry, rel, 
 	return accountFromEntryWithPolicyOpts(s, st, e, rel, asOfDay, pol, true)
 }
 
-func accountFromEntryWithPolicyOpts(s *State, st *store.State, e *entry.Entry, rel, asOfDay string, pol Policy, deriveScenarioTags bool) AccountResult {
+type entryObservationOverride struct {
+	evidence *entry.Evidence
+	quote    string
+	ruleID   string
+}
+
+// AccountEntryToRuleWithPolicy accounts an entry through the normal builder but
+// forces an explicit target instead of text/provenance matching.
+func AccountEntryToRuleWithPolicy(s *State, st *store.State, e *entry.Entry, rel, asOfDay string, pol Policy, ruleID string) AccountResult {
+	return accountFromEntryWithPolicyOpts(s, st, e, rel, asOfDay, pol, true, entryObservationOverride{ruleID: ruleID})
+}
+
+// AccountEvidenceToRuleWithPolicy replays one exact backing evidence row through
+// the same observation builder and forces its ledger target.
+func AccountEvidenceToRuleWithPolicy(s *State, st *store.State, e *entry.Entry, ev entry.Evidence, quote, rel, asOfDay, ruleID string) AccountResult {
+	return accountFromEntryWithPolicyOpts(s, st, e, rel, asOfDay, DefaultPolicy(), true,
+		entryObservationOverride{evidence: &ev, quote: quote, ruleID: ruleID})
+}
+
+func accountFromEntryWithPolicyOpts(s *State, st *store.State, e *entry.Entry, rel, asOfDay string, pol Policy, deriveScenarioTags bool, overrides ...entryObservationOverride) AccountResult {
 	if s == nil || e == nil || !e.Live() {
 		return AccountResult{}
 	}
@@ -1297,7 +1319,13 @@ func accountFromEntryWithPolicyOpts(s *State, st *store.State, e *entry.Entry, r
 	}
 	var latestEv entry.Evidence
 	var quote string
-	if effectiveRel == RelViolation {
+	var override entryObservationOverride
+	if len(overrides) > 0 {
+		override = overrides[0]
+	}
+	if override.evidence != nil {
+		latestEv, quote = *override.evidence, override.quote
+	} else if effectiveRel == RelViolation {
 		latestEv, quote, _ = SelectObservationEvidence(st, e, "", "")
 	} else {
 		var matched bool
@@ -1321,9 +1349,12 @@ func accountFromEntryWithPolicyOpts(s *State, st *store.State, e *entry.Entry, r
 	if deriveScenarioTags {
 		scenarioTags = entry.DeriveEntryScenarioTags(e)
 	}
+	if len(overrides) == 0 {
+		override.ruleID = e.LedgerRef
+	}
 	obs := ObservationEvent{
 		EntryID:            e.ID,
-		LedgerRef:          e.LedgerRef,
+		LedgerRef:          override.ruleID,
 		Rel:                rel,
 		Kind:               kind,
 		Scope:              scope,
@@ -1547,11 +1578,16 @@ func (s *State) ConfirmRule(id, by, at string, hard bool) bool {
 	}
 	if hard {
 		r.Status = StatusHard
-		if r.HardReason == "" {
+		if by == ConfirmedBySupervisor {
+			r.HardReason = HardSupervisorConfirmed
+		} else if r.HardReason == "" {
 			r.HardReason = HardUserConfirmed
 		}
 	} else if r.Status != StatusHard {
 		r.Status = StatusActive
+		if by == ConfirmedBySupervisor {
+			r.HardReason = ""
+		}
 	}
 	if by != "" {
 		r.ConfirmedBy = by
@@ -1601,16 +1637,34 @@ func (s *State) RetireRule(id, at string) bool {
 	return s.RetireRuleWithTombstone(id, "ledger_retire", at, "retired")
 }
 
-// EditRuleText locks the rule wording as user-edited (T0); curation compression will not overwrite it.
-func (s *State) EditRuleText(id, newText, at string) bool {
+// EditRuleText locks user wording by default. A supervisor actor rewrites the
+// wording without claiming that the user personally edited or confirmed it.
+func (s *State) EditRuleText(id, newText, at string, actor ...string) bool {
 	r := s.Resolve(id)
 	newText = strings.TrimSpace(newText)
 	if r == nil || newText == "" {
 		return false
 	}
+	by := "user"
+	if len(actor) > 0 && strings.TrimSpace(actor[0]) != "" {
+		by = strings.TrimSpace(actor[0])
+	}
+	oldText := r.Text
 	r.Text = newText
 	r.CompactText = newText
-	r.UserEdited = true
+	r.UserEdited = by == "user"
+	if by == ConfirmedBySupervisor {
+		if r.UserConfirmedText == "" && oldText != newText &&
+			(r.ConfirmedBy == "user" || r.HardReason == HardUserConfirmed) {
+			r.UserConfirmedText = r.Text
+		}
+		r.ConfirmedBy = ConfirmedBySupervisor
+		if r.Status == StatusHard {
+			r.HardReason = HardSupervisorConfirmed
+		} else {
+			r.HardReason = ""
+		}
+	}
 	if at != "" {
 		s.UpdatedAt = at
 	}
@@ -1621,21 +1675,37 @@ func (s *State) EditRuleText(id, newText, at string) bool {
 // MergeRules folds dropIDs into keepID, preserving the union of evidence, days, scenes, violations,
 // and counters without overwriting a T0 UserEdited or hard rule's wording, and without merging away
 // UserEdited or hard rules.
-func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactText, exception string, poles []Pole, asOfDay string) error {
+// MergeOptions lets the explicit supervisor path name hard rules. Automatic
+// callers keep the original protection by leaving NamedHard false.
+type MergeOptions struct {
+	Actor     string
+	NamedHard bool
+}
+
+func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactText, exception string, poles []Pole, asOfDay string, opts ...MergeOptions) error {
 	keep := s.Resolve(keepID)
 	if keep == nil || keep.Status == StatusRetired {
 		return fmt.Errorf("ledger merge: keep rule %q not found", keepID)
+	}
+	var opt MergeOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	supervisor := opt.Actor == ConfirmedBySupervisor
+	if !supervisor && keep.ConfirmedBy == ConfirmedBySupervisor {
+		return nil
 	}
 	mergedCount := 0
 	droppedSet := map[string]bool{}
 	var inheritedSuperseded []string
 	for _, did := range dropIDs {
 		d := s.Resolve(did)
-		if d != nil && d.ID != keep.ID && d.Status == StatusHard {
+		if d != nil && d.ID != keep.ID && d.Status == StatusHard && !opt.NamedHard {
 			logHardPolicyEvent(d, "hard_merge_blocked", "status_hard")
 			continue
 		}
-		if d == nil || d.ID == keep.ID || d.Status == StatusRetired || d.UserEdited {
+		if d == nil || d.ID == keep.ID || d.Status == StatusRetired || d.UserEdited ||
+			(!supervisor && d.ConfirmedBy == ConfirmedBySupervisor) {
 			continue
 		}
 		droppedSet[d.ID] = true
@@ -1699,6 +1769,13 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 		}
 		d.Status = StatusRetired
 		d.MergedInto = keep.ID
+		if supervisor {
+			d.ConfirmedBy = ConfirmedBySupervisor
+			d.HardReason = ""
+			if asOfDay != "" {
+				d.ConfirmedAt = asOfDay
+			}
+		}
 		d.PendingPortraitRestore = nil
 		d.Revision++
 		mergedCount++
@@ -1731,12 +1808,23 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 	}
 	keep.CounterCount = max(keep.CounterCount, len(keep.CounterIDs))
 	keep.RecentViol14d = CountRecentViolations(keep, asOfDay, RecentViolationDays)
-	if !keep.UserEdited && keep.Status != StatusHard {
+	if !keep.UserEdited && (keep.Status != StatusHard || supervisor) {
 		if t := strings.TrimSpace(mergedText); t != "" {
 			keep.Text = t
 		}
 		if ct := strings.TrimSpace(compactText); ct != "" {
 			keep.CompactText = ct
+		}
+	}
+	if supervisor {
+		keep.ConfirmedBy = ConfirmedBySupervisor
+		if keep.Status == StatusHard {
+			keep.HardReason = HardSupervisorConfirmed
+		} else {
+			keep.HardReason = ""
+		}
+		if asOfDay != "" {
+			keep.ConfirmedAt = asOfDay
 		}
 	}
 	if ex := strings.TrimSpace(exception); ex != "" && keep.Exception == "" && !keep.UserEdited {

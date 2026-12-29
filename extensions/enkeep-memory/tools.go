@@ -107,6 +107,8 @@ var readTools = []tool{
 	{Name: "enkeep_rule_list", Description: "List managed rulebooks configured on the hub, or list active/archived/review-due " +
 		"rules and budget status for one rulebook directly from the hub assistant_entries ledger. Read-only.",
 		InputSchema: ruleListSchema()},
+	{Name: "enkeep_correction_list", Description: "List unresolved or decided user corrections with direct quotes, age, destination and operation ids; also query ordinary ledger rules by id for their current text, status, confirmer, revision and user-edit state. Read-only.",
+		InputSchema: correctionListSchema()},
 	{Name: "enkeep_rulebook_render", Description: "Deterministically group, sort, and render a managed rulebook's active " +
 		"rules (and optional archived history) into Markdown along with exact line/byte budget counts and SHA-256 digest. Read-only.",
 		InputSchema: rulebookRenderSchema()},
@@ -156,6 +158,8 @@ var writeTools = []tool{
 			"ids":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "1 to 20 entry ids (memory-extension:<id> or <id>)"},
 			"reason": map[string]any{"type": "string", "description": "why the entries are wrong (at most 300 characters)"},
 		}}},
+	{Name: "enkeep_correction_decide", Description: "Apply a batch of supervisor correction dispositions: harden, catalog, rewrite, merge, route after an external destination write, discard with a reason, or undo a recent batch. Records supervisor rather than user confirmation and refuses user-edited rules. A write: the hub confirms it unless allowed for the caller.",
+		InputSchema: correctionDecideSchema()},
 	{Name: "enkeep_overview_run", Description: "Run a pass of enkeep memory's periodic cross-event overview now, in the " +
 		"background: weekly (the week's cross-event synthesis, period YYYY-Www), monthly (consolidation and drift, period " +
 		"YYYY-MM), backtest (patterns built only from what came before the week YYYY-Www, checked against its real choices; " +
@@ -511,6 +515,18 @@ func (a *app) describe(name string, raw json.RawMessage) (string, error) {
 			return "enkeep 记忆：让模型盲判抽查最多 30 条在用的跨事模式，结果留给你在插件页上核对。不改模式，不发给任何人。", nil
 		}
 		return "enkeep 记忆：把 " + period + " 的周报重新推送到你的手机（短摘要，全文在插件页「定期总览」）。", nil
+	case "enkeep_correction_decide":
+		var in dispositionArgs
+		if err := strictDecode(raw, &in); err != nil {
+			return "", err
+		}
+		if in.UndoOpID != "" {
+			return "Undo the selected supervisor disposition batch, restoring only fields changed by that batch.", nil
+		}
+		if err := a.validateDispositions(a.ledgerSnapshot(), a.dispositionSnapshot(), in.Decisions); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Apply %d supervisor correction decisions to your enkeep memory, with before-images for undo. Nothing is sent to other people.", len(in.Decisions)), nil
 	case "enkeep_mark_wrong":
 		ids, reason, err := markArgs(raw)
 		if err != nil {
@@ -603,6 +619,8 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 	switch name {
 	case "enkeep_rule_list":
 		return a.ruleListTool(ctx, raw)
+	case "enkeep_correction_list":
+		return a.correctionListTool(raw)
 	case "enkeep_rulebook_render":
 		return a.rulebookRenderTool(ctx, raw)
 	case "enkeep_tension_brief":
@@ -615,6 +633,8 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 		return a.ruleImportTool(ctx, raw, requestID, callerSession)
 	case "enkeep_mark_wrong":
 		return a.markWrongTool(ctx, raw)
+	case "enkeep_correction_decide":
+		return a.dispositionWriteTool(ctx, raw)
 	case "enkeep_people_manage":
 		return a.peopleManageTool(ctx, raw)
 	case "enkeep_seed_import", "enkeep_seed_preview":
