@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -134,9 +135,7 @@ func TestRecoveredReplayQueuesCurrentRuleFallback(t *testing.T) {
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().SetPolicies([]InboxPolicy{{Source: "larkcli", Tag: connector.TagChat, Value: "oc_example", Twin: TwinFirst}})
 	h.Service.inbox.Release()
-	h.Service.inbox.srcMu.Lock()
-	h.Service.inbox.builtin["larkcli"] = true
-	h.Service.inbox.srcMu.Unlock()
+	h.Service.inbox.sources.Read(assistantwire.InboxRound{Replay: true, Sources: []assistantwire.InboxSource{{ID: "larkcli"}}})
 	at := time.Now().Add(-4 * 24 * time.Hour)
 	thing := replayWriteFailureThing("thread:rule-fallback", "last:rule-fallback", KindDM, "")
 	thing.At, thing.Context = at, "Synthetic selected direct request with a failed model"
@@ -197,12 +196,10 @@ func TestRecoveredReplayIncompleteTriageBlocksPreexistingAction(t *testing.T) {
 				// The sentinel is progress evidence for this pass, never blocked by the target's policy.
 				sentinel.Connector.Tags = nil
 				h.Service.inbox.Release()
-				h.Service.inbox.srcMu.Lock()
-				h.Service.inbox.builtin["larkcli"] = true
-				h.Service.inbox.srcMu.Unlock()
+				h.Service.inbox.sources.Read(assistantwire.InboxRound{Replay: true, Sources: []assistantwire.InboxSource{{ID: "larkcli"}}})
 				h.Service.inbox.handing.Lock()
 				t.Cleanup(func() { h.Service.inbox.handing.Unlock() })
-				h.Service.handleRecoveredInbox(ctx, []inboxMove{{target.ID, target.Last}, {sentinel.ID, sentinel.Last}})
+				h.Service.handleRecoveredInbox(ctx, []inboxMove{source.NewMove(target.ID, target.Last), source.NewMove(sentinel.ID, sentinel.Last)})
 				waitFor(t, "recovery reached escalation after incomplete triage", func() bool {
 					h.Service.inbox.Hold()
 					defer h.Service.inbox.Release()
@@ -220,7 +217,7 @@ func TestRecoveredReplayIncompleteTriageBlocksPreexistingAction(t *testing.T) {
 				if tc.mode == "busy" || tc.mode == "quota" {
 					pauseOver(t, client)
 				}
-				h.Service.handleRecoveredInbox(ctx, []inboxMove{{target.ID, target.Last}})
+				h.Service.handleRecoveredInbox(ctx, []inboxMove{source.NewMove(target.ID, target.Last)})
 				waitFor(t, "a later explicit recovery retried triage and honored policy", func() bool {
 					h.Service.inbox.Hold()
 					defer h.Service.inbox.Release()
@@ -257,10 +254,8 @@ func TestRecoveredReplayIncompleteTriageDoesNotStartLegacyQueuedItem(t *testing.
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[target.ID], h.Service.inbox.look().Items()[sentinel.ID] = target, sentinel
 	h.Service.inbox.Release()
-	h.Service.inbox.srcMu.Lock()
-	h.Service.inbox.builtin["larkcli"] = true
-	h.Service.inbox.srcMu.Unlock()
-	h.Service.handleRecoveredInbox(ctx, []inboxMove{{target.ID, target.Last}, {sentinel.ID, sentinel.Last}})
+	h.Service.inbox.sources.Read(assistantwire.InboxRound{Replay: true, Sources: []assistantwire.InboxSource{{ID: "larkcli"}}})
+	h.Service.handleRecoveredInbox(ctx, []inboxMove{source.NewMove(target.ID, target.Last), source.NewMove(sentinel.ID, sentinel.Last)})
 	waitFor(t, "the ready selected item reached the start pass", func() bool {
 		h.Service.inbox.Hold()
 		defer h.Service.inbox.Release()

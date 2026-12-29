@@ -92,14 +92,14 @@ func TestInboxReplyPolicyConcurrentClassificationCannotOverwriteDenialLegacySche
 	h.in.model = modelAt(t, srv.URL)
 
 	firstDone := make(chan error, 1)
-	go func() { firstDone <- h.Service.classifyInboxReplyPolicyItem(t.Context(), cfg, it) }()
+	go func() { firstDone <- h.Service.classifyInboxReplyPolicyItem(t.Context(), cfg, it.ID) }()
 	select {
 	case <-firstStarted:
 	case <-time.After(5 * time.Second):
 		t.Fatal("first classification did not reach its model call")
 	}
 	secondDone := make(chan error, 1)
-	go func() { secondDone <- h.Service.classifyInboxReplyPolicyItem(t.Context(), cfg, it) }()
+	go func() { secondDone <- h.Service.classifyInboxReplyPolicyItem(t.Context(), cfg, it.ID) }()
 	secondEarly := false
 	select {
 	case err := <-secondDone:
@@ -170,7 +170,7 @@ func TestInboxReplyPolicyFollowMergedIncludesMemberWhenSurvivorAlsoAdvancesLegac
 
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[member.ID] = survivor, member
-	changed := h.Service.inbox.applyConnector("synthetic", "Synthetic", []connector.InboxThing{
+	changed := h.Service.inbox.bare().ApplyConnector("synthetic", "Synthetic", []connector.InboxThing{
 		{Thread: "survivor-round", Kind: KindDM, Last: "survivor-1", At: base.Add(2 * time.Minute), Context: "Ordinary survivor update at the later timestamp"},
 		{Thread: "member-round", Kind: KindDM, Last: "member-1", At: base.Add(time.Minute), Context: memberMarker},
 	}, time.Now())
@@ -201,7 +201,7 @@ func TestInboxReplyPolicyConnectorRefreshRetainsMergedMemberEvidenceLegacySchema
 
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[member.ID] = survivor, member
-	changed := h.Service.inbox.applyConnector("synthetic", "Synthetic", []connector.InboxThing{
+	changed := h.Service.inbox.bare().ApplyConnector("synthetic", "Synthetic", []connector.InboxThing{
 		{Thread: "survivor-refresh", Kind: KindDM, Last: "survivor-1", At: base.Add(time.Minute), Context: "New ordinary survivor-only connector context"},
 	}, time.Now())
 	h.Service.inbox.FollowMerged(changed, time.Now())
@@ -323,7 +323,7 @@ func TestInboxReplyPolicyIncompleteMailFailsClosedLegacySchema(t *testing.T) {
 				h.in.mail.bodies[9] = assistantwire.InboxMailMessage{From: summary.From, To: summary.To, Subject: summary.Subject,
 					Text: strings.Repeat("ordinary coordination\n", 200) + restrictedSuffix}
 			}
-			items := h.Service.inbox.applyMail(account, []assistantwire.InboxMailSummary{summary}, now)
+			items := h.Service.inbox.sources.Mail(account, []assistantwire.InboxMailSummary{summary}, now)
 			if len(items) != 1 {
 				t.Fatalf("mail fixture produced %d items, want one", len(items))
 			}
@@ -332,7 +332,7 @@ func TestInboxReplyPolicyIncompleteMailFailsClosedLegacySchema(t *testing.T) {
 			it.Tier, it.TriagedAt = TierAction, it.Last
 			h.Service.inbox.Release()
 			if tc.clippedBody {
-				if !h.Service.readMailBody(t.Context(), account, it) {
+				if !h.Service.readMailBody(t.Context(), account, mailBodyOf(it)) {
 					t.Fatal("clipped-body fixture could not read its mail body")
 				}
 				if it.BodyOf != it.Last || strings.Contains(it.Context, restrictedSuffix) {
@@ -592,7 +592,7 @@ func TestInboxReplyPolicyFollowMergedIncludesMemberWhenSurvivorAlsoAdvances(t *t
 
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[member.ID] = survivor, member
-	changed := h.Service.inbox.applyConnector("synthetic", "Synthetic", []connector.InboxThing{
+	changed := h.Service.inbox.bare().ApplyConnector("synthetic", "Synthetic", []connector.InboxThing{
 		{Thread: "survivor-round", Kind: KindDM, Last: "survivor-1", At: base.Add(2 * time.Minute), Context: "Ordinary survivor update at the later timestamp"},
 		{Thread: "member-round", Kind: KindDM, Last: "member-1", At: base.Add(time.Minute), Context: memberMarker},
 	}, time.Now())
@@ -620,7 +620,7 @@ func TestInboxReplyPolicyConnectorRefreshRetainsMergedMemberEvidence(t *testing.
 
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[member.ID] = survivor, member
-	changed := h.Service.inbox.applyConnector("synthetic", "Synthetic", []connector.InboxThing{
+	changed := h.Service.inbox.bare().ApplyConnector("synthetic", "Synthetic", []connector.InboxThing{
 		{Thread: "survivor-refresh", Kind: KindDM, Last: "survivor-1", At: base.Add(time.Minute), Context: "New ordinary survivor-only connector context"},
 	}, time.Now())
 	h.Service.inbox.FollowMerged(changed, time.Now())
@@ -656,7 +656,7 @@ func TestInboxReplyPolicyIncompleteMailFailsClosed(t *testing.T) {
 				h.in.mail.bodies[9] = assistantwire.InboxMailMessage{From: summary.From, To: summary.To, Subject: summary.Subject,
 					Text: strings.Repeat("ordinary coordination\n", 200) + restrictedSuffix}
 			}
-			items := h.Service.inbox.applyMail(account, []assistantwire.InboxMailSummary{summary}, now)
+			items := h.Service.inbox.sources.Mail(account, []assistantwire.InboxMailSummary{summary}, now)
 			if len(items) != 1 {
 				t.Fatalf("mail fixture produced %d items, want one", len(items))
 			}
@@ -665,7 +665,7 @@ func TestInboxReplyPolicyIncompleteMailFailsClosed(t *testing.T) {
 			it.Tier, it.TriagedAt = TierAction, it.Last
 			h.Service.inbox.Release()
 			if tc.clippedBody {
-				if !h.Service.readMailBody(t.Context(), account, it) {
+				if !h.Service.readMailBody(t.Context(), account, mailBodyOf(it)) {
 					t.Fatal("clipped-body fixture could not read its mail body")
 				}
 				if it.BodyOf != it.Last || strings.Contains(it.Context, restrictedSuffix) {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -175,8 +176,9 @@ func TestInboxStaleGitHubLinkIsCleared(t *testing.T) {
 }
 
 func TestInboxScopeOf(t *testing.T) {
-	if sc := inboxScopeOf(&InboxItem{Source: "github", Connector: &InboxConnector{Tags: []connector.Tag{{Key: "repo", Value: "Example/Project"}}}}); sc.repo != "example/project" || len(sc.keys) != 0 || len(inboxScopeOf(&InboxItem{}).keys) != 0 {
-		t.Errorf("repo tag: %+v", sc) // the cases are with taskapp.ResolveInboxScope
+	repo, keys := inboxlink.Scope(&InboxItem{Source: "github", Connector: &InboxConnector{Tags: []connector.Tag{{Key: "repo", Value: "Example/Project"}}}})
+	if _, none := inboxlink.Scope(&InboxItem{}); repo != "example/project" || len(keys) != 0 || len(none) != 0 {
+		t.Errorf("repo tag: %s %v", repo, keys) // the cases are with taskapp.ResolveInboxScope
 	}
 	if !taskOfRepo(Todo{Agents: []TodoAgent{{Cwd: "/home/u/src/project-fix-12"}}}, "example/project") || taskOfRepo(Todo{Agents: []TodoAgent{{Cwd: "/home/u/src/other"}}}, "example/project") {
 		t.Error("taskOfRepo by working directory")

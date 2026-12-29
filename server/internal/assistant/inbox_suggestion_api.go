@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
@@ -334,7 +335,7 @@ func clearInboxDebouncesForCfg(ctx context.Context, s *Service, cfg InboxAgentCo
 	}
 	var among func(id, last string) bool
 	if len(only) > 0 {
-		among = func(id, last string) bool { return slices.Contains(only, inboxMove{id, last}) }
+		among = func(id, last string) bool { return slices.Contains(only, source.NewMove(id, last)) }
 	}
 	b.EndQuiet(ctx, now, func(it *InboxItem) bool { return inboxItemDebounceEnabled(b, it, cfg, now) }, among)
 }

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
@@ -55,7 +56,7 @@ func TestInboxGroupSkipsMergedMember(t *testing.T) {
 			h.collectInbox(context.Background(), roundPoll)
 			h.waitGrouping()
 
-			for _, event := range h.Service.groupEvents("lark", "chat:F1", "") {
+			for _, event := range h.Service.groupEvents("lark", "chat:F1", "", nil) {
 				if event.ID == member.ID {
 					t.Fatalf("merged member is a candidate: %+v", event)
 				}
@@ -103,7 +104,7 @@ func TestInboxGroupPutEventDoesNotReopenMergedMember(t *testing.T) {
 	survivor.Done(time.Now().Add(-time.Minute), "user")
 	batch := groupBatch()
 	batch.Group.New = []string{"m1060"}
-	plan := &groupPlan{events: []plannedEvent{{existing: member.ID, messages: []string{"m1060"}}}}
+	plan := source.RulePlan(nil, source.Plan(member.ID, "m1060"))
 
 	h.Service.writeGroup(context.Background(), sourceOf(g), *batch, plan)
 

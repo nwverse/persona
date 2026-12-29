@@ -32,7 +32,7 @@ func TestConnectorChatTriageSeparatesLatestFromStaleHistory(t *testing.T) {
 		At:      now, Last: "om_new_25957", CanReply: true,
 	}
 	h.Service.inbox.Hold()
-	h.Service.inbox.applyConnector("larkx", "LarkX", []connector.InboxThing{thing}, now)
+	h.Service.inbox.bare().ApplyConnector("larkx", "LarkX", []connector.InboxThing{thing}, now)
 	it := openItems(h)[0]
 	h.Service.inbox.Release()
 

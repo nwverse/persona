@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -117,7 +118,7 @@ func TestInboxListEncodesOnlyChangedItems(t *testing.T) {
 	encoded := func() int {
 		b.Hold()
 		defer b.Release()
-		return b.Held().Memo().TakeEncoded()
+		return b.look().Memo().TakeEncoded()
 	}
 	get := func(want int) []byte {
 		t.Helper()
@@ -198,7 +199,7 @@ func TestInboxChangesAreListedBeforeTheirSave(t *testing.T) {
 			listed()
 			moved := thing("b", time.Now())
 			moved.ID, moved.Preview = it.ID, "Moved"
-			h.Service.putEvent(assistantwire.InboxSource{ID: it.Source, Name: "Example"}, moved.Thread, plannedEvent{messages: []string{"b"}}, moved, false)
+			putEvent(h.Service, assistantwire.InboxSource{ID: it.Source, Name: "Example"}, moved.Thread, source.Plan("", "b"), moved, false)
 			return listed()
 		}, func(x InboxItem) bool { return x.Preview == "Moved" }},
 		{"Agent a handed-off conversation started", func(t *testing.T, h *inboxHub, c *replyRacingConnector, it *InboxItem, listed func() InboxItem) InboxItem {
@@ -239,7 +240,7 @@ func TestInboxChangesAreListedBeforeTheirSave(t *testing.T) {
 			h.collectInbox(context.Background(), roundPoll)
 			it := openItem(t, h)
 			listed := func() InboxItem { // the item as GET /api/v1/inbox?sources=all writes it
-				raws, _, _ := h.Service.inboxListRaw(true)
+				raws, _, _, _ := h.Service.inbox.ListBytes(inboxListing(true), false, nil)
 				for _, raw := range raws {
 					var x InboxItem
 					if json.Unmarshal(raw, &x) == nil && x.ID == it.ID {

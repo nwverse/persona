@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -160,13 +161,13 @@ func TestInboxChainMail(t *testing.T) {
 	date := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
 	a := assistantwire.InboxMailAccount{ID: "a1", Email: "me@example.com"}
 	b := newInbox()
-	b.applyMail(a, []assistantwire.InboxMailSummary{{UID: 3, Subject: "周报", From: MailAddress{Name: "李四"}, Snippet: "第一封", Date: date(-2 * time.Hour)}}, now)
+	b.sources.Mail(a, []assistantwire.InboxMailSummary{{UID: 3, Subject: "周报", From: MailAddress{Name: "李四"}, Snippet: "第一封", Date: date(-2 * time.Hour)}}, now)
 	var it *InboxItem
 	for _, x := range b.look().Items() {
 		it = x
 		b.NoteTierLocked(x)
 	}
-	b.applyMail(a, []assistantwire.InboxMailSummary{
+	b.sources.Mail(a, []assistantwire.InboxMailSummary{
 		{UID: 3, Subject: "周报", From: MailAddress{Name: "李四"}, Snippet: "第一封", Date: date(-2 * time.Hour)},
 		{UID: 5, Subject: "Re: 周报", From: MailAddress{Email: "wang@example.com"}, Snippet: "补充", Date: date(-time.Hour)},
 	}, now)
@@ -177,35 +178,6 @@ func TestInboxChainMail(t *testing.T) {
 	if e.Count != 1 || e.Link.UID != 5 || len(e.Messages) != 1 || e.Messages[0].Sender != "wang@example.com" || e.Messages[0].Text != "补充" ||
 		e.Text != "收到 1 封邮件 · wang@example.com" {
 		t.Fatalf("second batch: %+v", e)
-	}
-}
-
-// Noise is one event per atom: the noise a batch opens joins the conversation's open noise event (one event for it
-// all when there is none), and a noise event never takes what is sorted higher.
-func TestInboxNoiseOneEventPerAtom(t *testing.T) {
-	b := newHeldInbox()
-	b.look().Items()["n1"] = &InboxItem{ID: "n1", Tier: TierNoise, Group: &InboxGroup{Connector: "lark", Thread: "chat:g"}}
-	plan := &groupPlan{model: true, events: []plannedEvent{
-		{messages: []string{"m1"}, tier: TierNoise, title: "广告"},
-		{messages: []string{"m2"}, tier: TierNoise, title: "又一条广告"},
-		{existing: "n1", messages: []string{"m3"}, tier: TierAction, title: "有人问你"},
-		{messages: []string{"m4"}, tier: TierFYI, title: "进展"},
-	}}
-	b.foldNoise("lark", "chat:g", plan)
-	if len(plan.events) != 3 {
-		t.Fatalf("events: %+v", plan.events)
-	}
-	if e := plan.events[0]; e.existing != "n1" || len(e.messages) != 2 {
-		t.Fatalf("noise into the open noise event: %+v", e)
-	}
-	if e := plan.events[1]; e.existing != "" || e.tier != TierAction {
-		t.Fatalf("not escalated into the noise event: %+v", e)
-	}
-	// Another conversation has no noise event yet: its noise is one new event.
-	plan = &groupPlan{model: true, events: []plannedEvent{{messages: []string{"a"}, tier: TierNoise}, {messages: []string{"b"}, tier: TierNoise}}}
-	b.foldNoise("lark", "chat:other", plan)
-	if len(plan.events) != 1 || plan.events[0].existing != "" || len(plan.events[0].messages) != 2 {
-		t.Fatalf("one new noise event: %+v", plan.events)
 	}
 }
 
@@ -222,7 +194,7 @@ func TestInboxMergeFollowsHandledEvent(t *testing.T) {
 	h.Service.inbox.Release()
 	c := assistantwire.InboxSource{ID: "lark", Name: "飞书"}
 	thing := connector.InboxThing{ID: ev.ID, Thread: "chat:g", Kind: KindGroup, Title: "x", Last: "m2", At: time.Now()}
-	h.Service.putEvent(c, "chat:g", plannedEvent{existing: ev.ID, messages: []string{"m2"}, title: "闲聊", summary: "无关", tier: TierNoise}, thing, true)
+	putEvent(h.Service, c, "chat:g", source.Plan(ev.ID, "m2").Worded("闲聊", "无关", "").Ranked(TierNoise, "", false), thing, true)
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
 	if ev.Tier != TierAction || ev.Title != "报价" || ev.Summary != "客户要报价" || ev.Count != 2 {
@@ -254,7 +226,7 @@ func TestInboxRelatedAcrossAtoms(t *testing.T) {
 func TestInboxChainKeepsTheNewest(t *testing.T) {
 	b := newInbox()
 	it := &InboxItem{ID: "x", Lark: &InboxLark{FeedID: "f"}, Last: "1"}
-	b.noteReceived(it, inboxSeen{}, nil)
+	b.bare().NoteReceived(it, source.Seen{}, nil)
 	for range chainMax + 5 {
 		b.NoteSentLocked(it, time.Now())
 	}
@@ -274,7 +246,7 @@ func TestContextMessagesDropTheIDNote(t *testing.T) {
 		"[11-05 10:01] Bob（@了我）：can you check this (today) (id=om_2, 回复 om_1)\n" +
 		"[11-05 10:02] Alice：thread reply (id=om_3, 回复 om_2, 话题 om_0)\n" +
 		"[11-05 10:03] Bob：no notes here (just text)"
-	got := contextMessages(ctx, 4)
+	got := source.ContextMessages(ctx, 4)
 	want := []InboxChainMessage{
 		{Sender: "Alice", Text: "[Sticker]"},
 		{Sender: "Bob", Text: "can you check this (today)"},

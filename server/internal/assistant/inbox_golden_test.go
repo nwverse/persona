@@ -101,43 +101,41 @@ func TestGoldenInboxAgentPrompt(t *testing.T) {
 	for _, name := range []string{"dm", "doc_rows", "doc_plain", "moment", "mail_direct", "github_review", "imessage_dm"} {
 		h := goldenInbox(t)
 		h.f.hello.Owner = "示例用户"
-		golden(t, "inbox_agent."+name, h.Service.inbox.inboxAgentPrompt(items[name], h.Service.owner(ctx), h.Service.knowledge.ChatContext(ctx, h.Service.inbox.kbChatOf(items[name]))))
+		golden(t, "inbox_agent."+name, h.Service.inbox.inboxAgentPrompt(items[name], h.Service.owner(ctx), h.Service.knowledge.ChatContext(ctx, h.Service.inbox.sources.KBChat(items[name]))))
 	}
 	// With the knowledge base (the assistant's own): the chat's summary and projects follow.
 	h, e := newInboxHubKB(t)
 	h.Service.inboxReady(ctx)
 	goldenKB(t, e)
 	it := *items["mention"]
-	golden(t, "inbox_agent.mention_kb", h.Service.inbox.inboxAgentPrompt(&it, h.Service.owner(ctx), h.Service.knowledge.ChatContext(ctx, h.Service.inbox.kbChatOf(&it))))
+	golden(t, "inbox_agent.mention_kb", h.Service.inbox.inboxAgentPrompt(&it, h.Service.owner(ctx), h.Service.knowledge.ChatContext(ctx, h.Service.inbox.sources.KBChat(&it))))
 	// A chat in another Feishu account than lark.account: the prompt names it for lark_messages.
 	it = *items["dm"]
 	it.Lark = &InboxLark{AccountID: 2, FeedID: "f2"}
 	golden(t, "inbox_agent.dm_second_account", h.Service.inbox.inboxAgentPromptFor(&it, "示例用户", nil, nil, 1, time.UTC))
 	it = *items["mail_direct"]
 	it.Mail = &InboxMail{AccountID: "acc1", Mailbox: "INBOX", UIDs: []uint32{3}, From: MailAddress{Email: "Sender@Example.com"}}
-	golden(t, "inbox_agent.mail_kb", h.Service.inbox.inboxAgentPrompt(&it, "", h.Service.knowledge.ChatContext(ctx, h.Service.inbox.kbChatOf(&it))))
+	golden(t, "inbox_agent.mail_kb", h.Service.inbox.inboxAgentPrompt(&it, "", h.Service.knowledge.ChatContext(ctx, h.Service.inbox.sources.KBChat(&it))))
 
 	// A subscription's row (#6222): the subscription and the connector it reads, its link, and no reply line when it
 	// can't be replied to; its knowledge-base chat while its knowledge base is on.
 	h = goldenInbox(t)
 	h.f.hello.Owner = "示例用户"
-	h.Service.inbox.srcMu.Lock()
-	h.Service.inbox.names["sub_x"], h.Service.inbox.names["sub_gh"] = "学校通知", "我的 PR"
-	h.Service.inbox.vias["sub_x"] = inboxVia{connector: "example", source: "通知", chats: map[string]string{"sub:sub_x:t1": "tabc"}}
-	h.Service.inbox.vias["sub_gh"] = inboxVia{connector: "github", source: "通知"}
-	h.Service.inbox.srcMu.Unlock()
+	h.Service.inbox.sources.Read(assistantwire.InboxRound{Replay: true, Sources: []assistantwire.InboxSource{
+		{ID: "sub_x", Name: "学校通知", Extension: true, Via: "example", ViaSource: "通知", Chats: map[string]string{"sub:sub_x:t1": "tabc"}},
+		{ID: "sub_gh", Name: "我的 PR", Extension: true, Via: "github", ViaSource: "通知"}}})
 	it = *items["github_review"]
 	it.ID, it.Source, it.Kind, it.Title, it.Context = "sub_x:1", "sub_x", "sub_notice", "下周的答疑改到周三", "【下周的答疑改到周三】\n示例：地点不变"
 	it.Connector = &InboxConnector{Thread: "sub:sub_x:t1", Label: "学校通知", URL: "https://notices.example.com/n1", RuleTier: TierFYI}
 	golden(t, "inbox_agent.subscription", h.Service.inbox.inboxAgentPrompt(&it, h.Service.owner(ctx), nil))
-	if got := h.Service.inbox.kbChatOf(&it); got != kb.ChatID("sub_x", "tabc") {
+	if got := h.Service.inbox.sources.KBChat(&it); got != kb.ChatID("sub_x", "tabc") {
 		t.Errorf("a subscription's chat: %q", got)
 	}
 	gh := *items["github_review"]
 	gh.ID, gh.Source = "sub_gh:1", "sub_gh"
 	gh.Connector = &InboxConnector{Thread: "sub:sub_gh:example-org/example-repo#12", URL: gh.Connector.URL, ReplyTo: gh.Connector.ReplyTo, CanReply: true}
 	golden(t, "inbox_agent.subscription_github", h.Service.inbox.inboxAgentPrompt(&gh, h.Service.owner(ctx), nil))
-	if got := h.Service.inbox.kbChatOf(&gh); got != "" {
+	if got := h.Service.inbox.sources.KBChat(&gh); got != "" {
 		t.Errorf("a subscription whose knowledge base is off has a chat: %q", got)
 	}
 	// A connector's row that says nothing of replies: no empty reply line.

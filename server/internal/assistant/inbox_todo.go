@@ -82,24 +82,21 @@ func (s *Service) addInboxTodos(ctx context.Context, targets []inboxTodoTarget, 
 	var bulk []inboxBulkTarget
 	seen := map[string]bool{}
 	todoOf := map[string]string{}
-	b := &s.inbox
 	for _, t := range targets {
 		if seen[t.ID] {
 			continue
 		}
 		seen[t.ID] = true
-		b.Hold()
-		it, ok := b.Held().Items()[t.ID]
+		it, ok := s.inbox.ItemCopy(t.ID)
 		var title, notes string
 		var promise *connectorwire.OwnerPromise
 		var message string
 		if ok && it.Open() {
-			title, notes = todoFromItem(it, t.Title)
+			title, notes = todoFromItem(&it, t.Title)
 			if it.Connector != nil {
 				promise, message = it.Connector.OwnerPromise, it.Last
 			}
 		}
-		b.Release()
 		if title == "" {
 			bulk = append(bulk, inboxBulkTarget{ID: t.ID, Version: t.Version}) // reported as missing / unchanged by the filing
 			continue
@@ -251,20 +248,18 @@ func (s *Service) confirmTodo(ctx context.Context, it *InboxItem, text, due stri
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return InboxItem{}, errTodosUnavailable
 	}
-	b := &s.inbox
+	now := s.inbox.CopyOf(it)
 	var notes string
-	b.Hold()
 	if sourceNote != nil {
 		notes = *sourceNote
 	} else {
-		_, notes = todoFromItem(it, "")
+		_, notes = todoFromItem(&now, "")
 	}
 	var promise *connectorwire.OwnerPromise
-	message := it.Last
-	if it.Connector != nil {
-		promise = it.Connector.OwnerPromise
+	message := now.Last
+	if now.Connector != nil {
+		promise = now.Connector.OwnerPromise
 	}
-	b.Release()
 	td, newTodo, err := s.createTodoForInbox(ctx, it.ID, title, notes, inboxreconcile.PlanOfDue(due), fields, promise, message)
 	if err != nil {
 		return InboxItem{}, err

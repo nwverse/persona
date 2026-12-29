@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -47,15 +48,15 @@ func TestInboxMutedChain(t *testing.T) {
 						b.Hold()
 						batch := b.BeginRound(false)
 						batch.Stage(it, "")
+						kept, todo := b.bare().LetIn(nil, now)
 						b.EndRound()
-						kept, todo := b.sortBatch(batch, nil, now)
 						b.Release()
 						if len(kept) != 1 || len(todo) != 0 {
 							t.Fatalf("muted admission: kept=%d todo=%d", len(kept), len(todo))
 						}
 					case "putEvent":
-						it = h.Service.putEvent(assistantwire.InboxSource{ID: mute.Source}, "thread",
-							plannedEvent{messages: []string{"message"}, title: "Example", tier: TierAction},
+						it = putEvent(h.Service, assistantwire.InboxSource{ID: mute.Source}, "thread",
+							source.Plan("", "message").Worded("Example", "", "").Ranked(TierAction, "", false),
 							connector.InboxThing{ID: it.ID, Last: it.Last, At: now, Tags: tags}, true)
 						if it == nil {
 							t.Fatal("muted event was not kept")

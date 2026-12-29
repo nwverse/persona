@@ -289,9 +289,7 @@ func TestMuteChangesThatNeedNoWriteIgnoreStoreFailure(t *testing.T) {
 func TestInboxRepoMutesPersistFailure(t *testing.T) {
 	h, st, putMutesFail := newMuteFailHub(t)
 	ctx := context.Background()
-	h.Service.inbox.srcMu.Lock()
-	h.Service.inbox.names["github"] = "GitHub"
-	h.Service.inbox.srcMu.Unlock()
+	h.Service.inbox.sources.Read(assistantwire.InboxRound{Replay: true, Names: map[string]string{"github": "GitHub"}})
 	p := assistantwire.InboxRepoMutes{Source: "github", Set: true, Repos: []string{"example-org/repo-a"}}
 
 	*putMutesFail = true
@@ -320,9 +318,7 @@ func TestInboxRepoMutesPersistFailure(t *testing.T) {
 func TestInboxRepoMutes(t *testing.T) {
 	h := muteHub(t)
 	ctx := context.Background()
-	h.Service.inbox.srcMu.Lock()
-	h.Service.inbox.names["github"] = "GitHub"
-	h.Service.inbox.srcMu.Unlock()
+	h.Service.inbox.sources.Read(assistantwire.InboxRound{Replay: true, Names: map[string]string{"github": "GitHub"}})
 	if repos, err := h.Service.InboxRepoMutes(ctx, assistantwire.InboxRepoMutes{Source: "github", Set: true, Add: true, Repos: []string{"Example-Org/Old-Site"}}); err != nil ||
 		!slices.Equal(repos, []string{"Example-Org/Old-Site"}) {
 		t.Fatalf("moved: %v %v", repos, err)

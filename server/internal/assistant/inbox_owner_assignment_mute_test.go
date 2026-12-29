@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -224,7 +225,7 @@ func TestInboxOwnerAssignedWireFieldAndConnectorCopy(t *testing.T) {
 	}
 
 	item := &InboxItem{}
-	fillConnectorItem(item, roundTripped)
+	source.FillConnector(item, roundTripped)
 	if item.Connector == nil || !item.Connector.OwnerAssigned {
 		t.Fatalf("connector item did not retain owner assignment: %+v", item.Connector)
 	}

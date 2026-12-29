@@ -941,13 +941,11 @@ func (h *inboxHub) asExtension(id string, on bool) {
 	h.in.mu.Lock()
 	h.in.extension[id] = on
 	h.in.mu.Unlock()
-	h.Service.inbox.srcMu.Lock()
 	if on {
-		h.Service.inbox.extensions[id] = true
+		h.Service.inbox.sources.Extends([]string{id})
 	} else {
-		delete(h.Service.inbox.extensions, id)
+		h.Service.inbox.forgetSources() // the next round says the others again
 	}
-	h.Service.inbox.srcMu.Unlock()
 }
 
 // setConfig changes the hub's inbox settings; the inbox reads them again at once.
@@ -1708,11 +1706,7 @@ func goldenCall(t *testing.T, name string, c capturedCall) {
 func goldenInbox(t *testing.T) *inboxHub {
 	t.Helper()
 	h := agentHub(t)
-	h.Service.inbox.srcMu.Lock()
-	for kind, d := range map[string]string{"dm": "Telegram 里有人私聊用户，还没读", "mention": "Telegram 群里 @ 了用户，或回复了用户的消息"} {
-		h.Service.inbox.kinds["telegram/"+kind] = d
-	}
-	h.Service.inbox.srcMu.Unlock()
+	h.Service.inbox.sources.Read(assistantwire.InboxRound{Replay: true, Sources: []assistantwire.InboxSource{{ID: "telegram", Extension: true, Kinds: map[string]string{"dm": "Telegram 里有人私聊用户，还没读", "mention": "Telegram 群里 @ 了用户，或回复了用户的消息"}}}})
 	return h
 }
 

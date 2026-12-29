@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -372,14 +373,14 @@ func TestInboxMailSuggestionTargetReadRace(t *testing.T) {
 	h.in.mail = mail
 	h.Service.inbox.Hold()
 	it.Source, it.Account, it.Lark, it.Last = "mail", "a1", nil, "89"
-	it.Mail = &InboxMail{AccountID: "a1", Mailbox: "INBOX", UIDs: []uint32{88, 89}, Thread: mailThread("合同续签")}
+	it.Mail = &InboxMail{AccountID: "a1", Mailbox: "INBOX", UIDs: []uint32{88, 89}, Thread: source.MailThread("合同续签")}
 	h.Service.inbox.Release()
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"可以续签"}`); err != nil {
 		t.Fatal(err)
 	}
 
 	now := time.Now()
-	h.Service.inbox.applyMail(assistantwire.InboxMailAccount{ID: "a1", Email: "me@example.com"}, []assistantwire.InboxMailSummary{
+	h.Service.inbox.sources.Mail(assistantwire.InboxMailAccount{ID: "a1", Email: "me@example.com"}, []assistantwire.InboxMailSummary{
 		{UID: 88, Subject: "合同续签", Date: now.Add(-2 * time.Hour).Format(time.RFC3339)},
 		{UID: 89, Subject: "合同续签", Seen: true, Date: now.Add(-time.Hour).Format(time.RFC3339)},
 	}, now)
@@ -409,7 +410,7 @@ func TestInboxMailPreUpgradeSuggestionTarget(t *testing.T) {
 			h.in.mail = mail
 			h.Service.inbox.Hold()
 			it.Source, it.Account, it.Lark, it.Last = "mail", "a1", nil, "89"
-			it.Mail = &InboxMail{AccountID: "a1", Mailbox: "INBOX", UIDs: []uint32{88, 89}, Thread: mailThread("合同续签")}
+			it.Mail = &InboxMail{AccountID: "a1", Mailbox: "INBOX", UIDs: []uint32{88, 89}, Thread: source.MailThread("合同续签")}
 			g := &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "可以续签", At: time.Now()} // no MailTarget: stored before the upgrade
 			if handed {
 				g.Conversation = &SessionRef{MachineID: "server", SessionID: "handoff"}
@@ -418,7 +419,7 @@ func TestInboxMailPreUpgradeSuggestionTarget(t *testing.T) {
 			h.Service.inbox.Release()
 
 			now := time.Now()
-			h.Service.inbox.applyMail(assistantwire.InboxMailAccount{ID: "a1", Email: "me@example.com"}, []assistantwire.InboxMailSummary{
+			h.Service.inbox.sources.Mail(assistantwire.InboxMailAccount{ID: "a1", Email: "me@example.com"}, []assistantwire.InboxMailSummary{
 				{UID: 88, Subject: "合同续签", Date: now.Add(-2 * time.Hour).Format(time.RFC3339)},
 				{UID: 89, Subject: "合同续签", Seen: true, Date: now.Add(-time.Hour).Format(time.RFC3339)},
 			}, now)

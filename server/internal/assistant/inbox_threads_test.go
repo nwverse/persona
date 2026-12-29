@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -27,7 +28,7 @@ func TestApplyFindsThreads(t *testing.T) {
 		b := newHeldInbox()
 		b.look().Items()["other"] = &InboxItem{ID: "other", Source: "other", UpdatedAt: now, Last: "m0",
 			Connector: &InboxConnector{Thread: "t1"}}
-		changed := b.applyConnector("github", "GitHub", []connector.InboxThing{
+		changed := b.bare().ApplyConnector("github", "GitHub", []connector.InboxThing{
 			{Thread: "t1", Last: "m1", At: now},
 			{Thread: "t1", Last: "m2", At: now.Add(time.Second)},
 			{Thread: "t2", Last: "m1", At: now},
@@ -53,7 +54,7 @@ func TestApplyFindsThreads(t *testing.T) {
 			Lark: &InboxLark{AccountID: 1, FeedID: "f"}}
 		b.look().Items()["a2"] = &InboxItem{ID: "a2", Source: "lark", UpdatedAt: done, Last: "m1", DoneAt: &done,
 			Lark: &InboxLark{AccountID: 2, FeedID: "f"}}
-		b.applyMigrated("lark", []connector.InboxThing{
+		b.bare().ApplyMigrated("lark", []connector.InboxThing{
 			{Thread: "chat:f", Last: "m2", At: now, Extra: larkBlock(1, "f")},
 			{Thread: "chat:2:f", Last: "m1", At: now, Extra: larkBlock(2, "f")}, // done, nothing new: no item
 			{Thread: "chat:g", Last: "m1", At: now, Extra: larkBlock(1, "g")},
@@ -80,10 +81,10 @@ func TestApplyFindsThreads(t *testing.T) {
 	t.Run("mail", func(t *testing.T) { // the applyMail side (the hub's test had none): one account's threads only
 		b := newInbox()
 		other := &InboxItem{ID: "mail:a2:x", Source: "mail", Kind: KindMail, UpdatedAt: now, Last: "1",
-			Mail: &InboxMail{AccountID: "a2", Mailbox: "INBOX", Thread: mailThread("周报"), UIDs: []uint32{1}}}
+			Mail: &InboxMail{AccountID: "a2", Mailbox: "INBOX", Thread: source.MailThread("周报"), UIDs: []uint32{1}}}
 		b.look().Items()[other.ID] = other
 		at := now.UTC().Format(time.RFC3339)
-		b.applyMail(assistantwire.InboxMailAccount{ID: "a1", Email: "me@example.com"}, []assistantwire.InboxMailSummary{
+		b.sources.Mail(assistantwire.InboxMailAccount{ID: "a1", Email: "me@example.com"}, []assistantwire.InboxMailSummary{
 			{Mailbox: "INBOX", UID: 3, Subject: "周报", Date: at},
 			{Mailbox: "INBOX", UID: 5, Subject: "Re: 周报", Date: at},
 		}, now)
@@ -97,7 +98,7 @@ func TestApplyFindsThreads(t *testing.T) {
 			t.Fatalf("a1's items %+v, the other account's at %q, %d items", a1, other.Last, len(b.look().Items()))
 		}
 		// The next listing has one more: the open item gathers it.
-		b.applyMail(assistantwire.InboxMailAccount{ID: "a1", Email: "me@example.com"}, []assistantwire.InboxMailSummary{
+		b.sources.Mail(assistantwire.InboxMailAccount{ID: "a1", Email: "me@example.com"}, []assistantwire.InboxMailSummary{
 			{Mailbox: "INBOX", UID: 3, Subject: "周报", Date: at},
 			{Mailbox: "INBOX", UID: 5, Subject: "Re: 周报", Date: at},
 			{Mailbox: "INBOX", UID: 7, Subject: "Re: 周报", Date: at},
@@ -111,7 +112,7 @@ func TestApplyFindsThreads(t *testing.T) {
 		b := newHeldInbox()
 		b.look().Items()["x"] = &InboxItem{ID: "x", Source: "lark", UpdatedAt: now, Last: "m1",
 			Lark: &InboxLark{AccountID: 1, FeedID: "old"}}
-		b.applyMigrated("lark", []connector.InboxThing{
+		b.bare().ApplyMigrated("lark", []connector.InboxThing{
 			{Thread: "chat:old", Last: "m2", At: now, Extra: larkBlock(1, "new")}, // its block names chat:new now
 			{Thread: "chat:new", Last: "m3", At: now.Add(time.Second), Extra: larkBlock(1, "new")},
 			{Thread: "chat:old", Last: "m4", At: now.Add(2 * time.Second), Extra: larkBlock(1, "old")},
@@ -136,11 +137,11 @@ func TestApplyMigratedCost(t *testing.T) {
 		chats = append(chats, connector.InboxThing{Thread: fmt.Sprintf("chat:2:feed%d", i), Last: "m1", At: now,
 			Extra: &connector.ThingExtra{Lark: block}})
 	}
-	b.applyMigrated("lark", chats, now) // warm
+	b.bare().ApplyMigrated("lark", chats, now) // warm
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
-	b.applyMigrated("lark", chats, now)
+	b.bare().ApplyMigrated("lark", chats, now)
 	runtime.ReadMemStats(&after)
 	// A name for each item once, and each chat's own work (its blocks compared): linear, not items × chats.
 	items, most := len(b.look().Items()), uint64(4*len(b.look().Items())+100*len(chats))

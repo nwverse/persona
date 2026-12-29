@@ -58,7 +58,7 @@ func (h inboxHost) LoadBeside(ctx context.Context) bool {
 
 func (h inboxHost) Configure(ctx context.Context) {
 	cfg, b := h.s.inboxConfig(ctx), &h.s.inbox
-	b.knowExtensions(cfg.Extensions)
+	b.sources.Extends(cfg.Extensions)
 	b.larkAccount.Store(int64(cfg.LarkAccount))
 }
 

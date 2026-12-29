@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -48,7 +49,7 @@ func TestInboxTriagePreviewKeepsNothing(t *testing.T) {
 	}
 	model.mode.Store("quota")
 	if v := h.Service.InboxTriagePreview(context.Background(), assistantwire.InboxTriagePreview{Things: []connector.InboxThing{thing("x")}}); len(v) != 1 ||
-		v[0].Tier != "" || v[0].State != triagePaused || v[0].Why == "" {
+		v[0].Tier != "" || v[0].State != assist.Paused || v[0].Why == "" {
 		t.Errorf("a model out of quota says why: %+v", v)
 	}
 }

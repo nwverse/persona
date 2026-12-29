@@ -140,14 +140,3 @@ func (s *Service) inboxPolicyRoutes() {
 			})
 	})
 }
-
-// applyRuledPolicies gives the round's items its rules triaged (a connector's tier, no model to wait for) their
-// policy's tier; the ones the model sorts get it when it answers. Under b.mu.
-func (b *inboxBook) applyRuledPolicies(items []*InboxItem) {
-	for _, it := range items {
-		if it.Open() && it.Tier != "" && it.Tiered() && !it.Handled() {
-			b.RoundWrite(it)
-			b.ApplyPolicyTierLocked(it)
-		}
-	}
-}

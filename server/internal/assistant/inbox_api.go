@@ -77,7 +77,7 @@ func (s *Service) inboxRoutes() {
 			return
 		}
 		if q.Has("since") { // only what changed since a list it had (inbox_delta.go)
-			s.writeInboxSince(w, r, inboxShape{all: all, lean: q.Get("chain") == "last", omitFolded: omitFolded}, q.Get("since"))
+			s.writeInboxSince(w, r, all, q.Get("chain") == "last", omitFolded, q.Get("since"))
 			return
 		}
 		s.writeInboxList(w, r, all, omitFolded)
@@ -311,7 +311,7 @@ func writeInboxFiltered(
 	items, asOf := res.Items(), res.AsOf()
 	collected(len(items))
 	if lean {
-		inboxview.ReplaceItems(items, leanListed)
+		inboxview.ReplaceItems(items, (*InboxItem).Lean)
 	}
 	if s.projectInboxItems(w, r, items) {
 		apierr.WriteJSON(w, inboxListResponse{AsOf: asOf, Items: items, Triage: s.inboxTriage(), AIVisible: aiVisible})
@@ -320,17 +320,6 @@ func writeInboxFiltered(
 
 func inboxResponseLang(w http.ResponseWriter, r *http.Request) i18n.Lang {
 	return i18n.OfWriter(w).Or(i18n.FromRequest(r))
-}
-
-func inboxViewItem(it *InboxItem) inboxview.Item {
-	var forward, agent string
-	if it.TodoForward != nil {
-		forward = it.TodoForward.TodoID
-	}
-	if it.Agent != nil {
-		agent = it.Agent.TodoID
-	}
-	return inboxview.NewItem(it.ExternalPath, forward, agent).WithEntityContext(it.EntityContext())
 }
 
 func (s *Service) readInboxProjection(w http.ResponseWriter, r *http.Request, ids []string, hints inboxview.Hints) (map[string]assistantwire.InboxItemProjection, bool) {
@@ -350,7 +339,7 @@ func (s *Service) projectInboxItems(w http.ResponseWriter, r *http.Request, item
 	var hints inboxview.Hints
 	capture := func(item *InboxItem) {
 		ids = append(ids, item.ID)
-		hints.Capture(item.ID, inboxViewItem(item))
+		hints.Capture(item.ID, item.Viewed())
 	}
 	for i := range items {
 		capture(&items[i])
@@ -420,7 +409,7 @@ func (s *Service) inboxList(all bool) []InboxItem {
 // inboxListAt is inboxList and the moment it was read (as_of): everything listed arrived by then.
 func (s *Service) inboxListAt(all bool) ([]InboxItem, time.Time) {
 	if inboxMemoVerify { // tests: every list checks the bytes GET /api/v1/inbox keeps too (inbox_list_memo.go)
-		s.inboxListRaw(all)
+		s.inbox.ListBytes(inboxListing(all), false, nil)
 	}
 	res := s.inbox.List(ledger.NewListQuery(all))
 	return res.Items(), res.AsOf()
@@ -487,36 +476,27 @@ func (s *Service) inboxReport(ctx context.Context) *assistantwire.InboxReport {
 // GET /api/v1/inbox?since=<cursor> (#4740, docs/protocol/protocol.md "Inbox delta"): the items added or changed since
 // the list the cursor names, and the ids gone from it, instead of the whole list.
 
-type inboxShape struct {
-	all, lean, owner, omitFolded bool
-	lang                         i18n.Lang
-	read                         *inboxview.Read
-}
-
-func (s inboxShape) view() inboxview.Shape {
-	return inboxview.NewShape(s.all, s.lean, s.owner, s.omitFolded, s.lang)
-}
-
 // writeInboxSince answers GET /api/v1/inbox?since=: the delta from the list since names, or the whole list, either with
 // the cursor of the list now. Without the memo's bytes it answers the whole list as before, with no cursor (and every
 // chain whole).
-func (s *Service) writeInboxSince(w http.ResponseWriter, r *http.Request, shape inboxShape, since string) {
-	shape.owner, shape.lang = fullRole(r), inboxResponseLang(w, r).Or(i18n.Default)
-	shape.read = inboxview.StartRead(since == "0" && shape.all && !shape.lean && !shape.omitFolded && r.URL.Query().Get("first") == "50")
+func (s *Service) writeInboxSince(w http.ResponseWriter, r *http.Request, all, lean, omitFolded bool, since string) {
+	owner := fullRole(r)
+	read := inboxview.StartRead(since == "0" && all && !lean && !omitFolded && r.URL.Query().Get("first") == "50")
 	var hints inboxview.Hints
 	r, collected := inboxview.StartList(r)
-	raws, ids, asOf, ok := s.inboxListBytes(shape, true, &hints)
+	listing := inboxListing(all).Lean(lean).Owner(owner).WithoutFolded(omitFolded).In(inboxResponseLang(w, r).Or(i18n.Default)).Reading(read)
+	raws, ids, asOf, ok := s.inbox.ListBytes(listing, true, &hints)
 	collected(len(raws))
 	if !inboxListMemoOn || !ok {
-		s.writeInboxList(w, r, shape.all, shape.omitFolded)
+		s.writeInboxList(w, r, all, omitFolded)
 		return
 	}
-	shape.read.Listed()
-	if shape.owner && len(ids) != 0 && !shape.read.Projected(s.readInboxProjection(w, r, ids, hints)) {
+	read.Listed()
+	if owner && len(ids) != 0 && !read.Projected(s.readInboxProjection(w, r, ids, hints)) {
 		return
 	}
 	presence := s.inboxPresence(r)
-	shape.read.Answer(w, s.inbox.Answered(), shape.view(), since, ids, raws, asOf, s.inboxTriageJSON(), presence)
+	read.Answer(w, s.inbox.Answered(), listing.Shape(), since, ids, raws, asOf, s.inboxTriageJSON(), presence)
 }
 
 // inboxSendFailures is the shared typed table (see inboxsend.Failures).

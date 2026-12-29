@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -126,7 +127,7 @@ func TestInboxMailOffThePagePastTheWindowIsFiled(t *testing.T) {
 	h, it := offPageHub(t, TierFYI, time.Now().Add(-time.Hour))
 	h.leaves(nil) // the hub can't say: the window alone files it
 	h.Service.inbox.Hold()
-	it.UpdatedAt = time.Now().Add(-inboxWindow - time.Hour)
+	it.UpdatedAt = time.Now().Add(-source.Window - time.Hour)
 	h.Service.inbox.Release()
 	h.collectInbox(context.Background(), roundFull)
 	if open, read, by := h.itemState(it); open || !read || by != "read" {
@@ -142,7 +143,7 @@ func TestInboxMailOffThePageNeedsYouStaysOpen(t *testing.T) {
 		age  time.Duration
 	}{
 		{"gone", map[uint32]bool{}, 0},
-		{"past the window", nil, inboxWindow + time.Hour},
+		{"past the window", nil, source.Window + time.Hour},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h, it := offPageHub(t, TierAction, time.Now().Add(-time.Hour))
@@ -171,7 +172,7 @@ func TestInboxMailOffThePageLookupsAreBounded(t *testing.T) {
 		page = append(page, assistantwire.InboxMailSummary{Mailbox: "INBOX", UID: uid, Subject: fmt.Sprintf("Offer %d", uid),
 			From: MailAddress{Name: "Shop", Email: "shop@example.com"}, Date: now.Add(-time.Hour).Format(time.RFC3339)})
 	}
-	h.Service.inbox.applyMail(a, page, now)
+	h.Service.inbox.sources.Mail(a, page, now)
 	h.in.mail = &fakeMail{box: map[uint32]bool{}} // every one still unread in INBOX
 	for uid := uint32(1); uid <= items; uid++ {
 		h.in.mail.box[uid] = false
@@ -216,7 +217,7 @@ func TestInboxMailOpenItemsDoNotGrowWithTheMailbox(t *testing.T) {
 			h.in.mail.box[m.UID] = m.Seen
 		}
 		h.in.mu.Unlock()
-		h.Service.inbox.applyMail(a, slices.Clone(box[max(len(box)-page, 0):]), now)
+		h.Service.inbox.sources.Mail(a, slices.Clone(box[max(len(box)-page, 0):]), now)
 		h.Service.settleMailOffPage(ctx, a, now)
 		h.Service.inbox.Hold()
 		for _, it := range h.Service.inbox.look().Items() {

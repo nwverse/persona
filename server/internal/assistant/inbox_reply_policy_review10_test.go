@@ -133,7 +133,7 @@ func TestInboxReplyPolicyPublicationCommitCannotReturnReplacedDraftLegacySchema(
 		h.Service.inbox.onDemandDraftSaveHook = nil
 		// Hold the save queue after the pending row is durable. The publication clears its marker and then waits here;
 		// another device can reject the live mirror before the commit snapshots the row.
-		h.Service.inbox.HoldSaves()
+		h.Service.inbox.look().HoldSaves()
 		go func() {
 			deadline := time.Now().Add(3 * time.Second)
 			for {
@@ -145,7 +145,7 @@ func TestInboxReplyPolicyPublicationCommitCannotReturnReplacedDraftLegacySchema(
 					break
 				}
 				if time.Now().After(deadline) {
-					h.Service.inbox.ReleaseSaves()
+					h.Service.inbox.look().ReleaseSaves()
 					rejected <- errors.New("publication never cleared its pending marker")
 					return
 				}
@@ -160,11 +160,11 @@ func TestInboxReplyPolicyPublicationCommitCannotReturnReplacedDraftLegacySchema(
 				replaced := record.CurrentSuggestion(it) == nil
 				h.Service.inbox.Release()
 				if replaced {
-					h.Service.inbox.ReleaseSaves()
+					h.Service.inbox.look().ReleaseSaves()
 					return
 				}
 				if time.Now().After(deadline) {
-					h.Service.inbox.ReleaseSaves()
+					h.Service.inbox.look().ReleaseSaves()
 					return
 				}
 				runtime.Gosched()
@@ -223,7 +223,7 @@ func TestInboxReplyPolicyFollowMergedLaterRoundIncludesOlderMemberEvidenceLegacy
 
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[member.ID] = survivor, member
-	changed := h.Service.inbox.applyConnector("synthetic", "Synthetic", []connector.InboxThing{
+	changed := h.Service.inbox.bare().ApplyConnector("synthetic", "Synthetic", []connector.InboxThing{
 		{Thread: "member-later", Kind: KindDM, Last: "member-1", At: base.Add(time.Minute), Context: memberMarker},
 	}, time.Now())
 	memberChanged, survivorChanged := false, false
@@ -259,7 +259,7 @@ func TestInboxReplyPolicyFollowMergedOlderMemberPreservesSurvivorDisplay(t *test
 
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[member.ID] = survivor, member
-	changed := h.Service.inbox.applyConnector("synthetic", "Synthetic", []connector.InboxThing{
+	changed := h.Service.inbox.bare().ApplyConnector("synthetic", "Synthetic", []connector.InboxThing{
 		{Thread: "survivor-display", Kind: KindDM, Last: "survivor-1", At: newestDisplay, Context: "Newest survivor display event", Preview: "newest survivor preview", Sender: "survivor sender"},
 		{Thread: "member-display", Kind: KindDM, Last: "member-1", At: base.Add(time.Minute), Context: memberMarker, Preview: "older member preview", Sender: "older member sender"},
 	}, time.Now())
@@ -545,7 +545,7 @@ func TestInboxReplyPolicyPublicationCommitCannotReturnReplacedDraft(t *testing.T
 		h.Service.inbox.onDemandDraftSaveHook = nil
 		// Hold the save queue after the pending row is durable. The publication clears its marker and then waits here;
 		// another device can reject the live mirror before the commit snapshots the row.
-		h.Service.inbox.HoldSaves()
+		h.Service.inbox.look().HoldSaves()
 		go func() {
 			deadline := time.Now().Add(3 * time.Second)
 			for {
@@ -557,7 +557,7 @@ func TestInboxReplyPolicyPublicationCommitCannotReturnReplacedDraft(t *testing.T
 					break
 				}
 				if time.Now().After(deadline) {
-					h.Service.inbox.ReleaseSaves()
+					h.Service.inbox.look().ReleaseSaves()
 					rejected <- errors.New("publication never cleared its pending marker")
 					return
 				}
@@ -572,11 +572,11 @@ func TestInboxReplyPolicyPublicationCommitCannotReturnReplacedDraft(t *testing.T
 				replaced := record.CurrentSuggestion(it) == nil
 				h.Service.inbox.Release()
 				if replaced {
-					h.Service.inbox.ReleaseSaves()
+					h.Service.inbox.look().ReleaseSaves()
 					return
 				}
 				if time.Now().After(deadline) {
-					h.Service.inbox.ReleaseSaves()
+					h.Service.inbox.look().ReleaseSaves()
 					return
 				}
 				runtime.Gosched()
@@ -642,7 +642,7 @@ func TestInboxReplyPolicyFollowMergedLaterRoundIncludesOlderMemberEvidence(t *te
 
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[member.ID] = survivor, member
-	changed := h.Service.inbox.applyConnector("synthetic", "Synthetic", []connector.InboxThing{
+	changed := h.Service.inbox.bare().ApplyConnector("synthetic", "Synthetic", []connector.InboxThing{
 		{Thread: "member-later", Kind: KindDM, Last: "member-1", At: base.Add(time.Minute), Context: memberMarker},
 	}, time.Now())
 	memberChanged, survivorChanged := false, false

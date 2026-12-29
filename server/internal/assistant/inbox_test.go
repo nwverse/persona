@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -80,10 +81,10 @@ func TestInboxMailReplyTargetConflict(t *testing.T) {
 }
 
 func TestInboxMailThreads(t *testing.T) {
-	if mailThread("Re: 周报") != mailThread("周报") || mailThread("回复：[team] Fwd: 周报") != mailThread("周报") {
+	if source.MailThread("Re: 周报") != source.MailThread("周报") || source.MailThread("回复：[team] Fwd: 周报") != source.MailThread("周报") {
 		t.Fatal("reply prefixes should join the thread")
 	}
-	if mailThread("周报") == mailThread("月报") {
+	if source.MailThread("周报") == source.MailThread("月报") {
 		t.Fatal("different subjects")
 	}
 	now := time.Date(2026, 10, 27, 10, 0, 0, 0, time.UTC)
@@ -95,7 +96,7 @@ func TestInboxMailThreads(t *testing.T) {
 		{UID: 1, Subject: "已读的", Seen: true, Date: date(-3 * time.Hour)},
 	}
 	b := newInbox()
-	ch := b.applyMail(a, msgs, now)
+	ch := b.sources.Mail(a, msgs, now)
 	if len(ch) != 1 {
 		t.Fatalf("items = %d", len(ch))
 	}
@@ -103,13 +104,13 @@ func TestInboxMailThreads(t *testing.T) {
 	if it.Count != 2 || it.Sender != "李四" || !it.Mail.Direct || it.Last != "3" || len(it.Mail.UIDs) != 2 || it.AccountName != "me@example.com" {
 		t.Fatalf("item = %+v %+v", it, it.Mail)
 	}
-	if ch := b.applyMail(a, msgs, now); len(ch) != 0 {
+	if ch := b.sources.Mail(a, msgs, now); len(ch) != 0 {
 		t.Fatal("unchanged mail changed")
 	}
 	// Read in another client: an FYI is done, something that needs me stays.
 	it.Tier = TierFYI
 	msgs[0].Seen, msgs[1].Seen = true, true
-	if ch := b.applyMail(a, msgs, now); len(ch) != 1 || it.Open() || it.DoneBy != "read" {
+	if ch := b.sources.Mail(a, msgs, now); len(ch) != 1 || it.Open() || it.DoneBy != "read" {
 		t.Fatalf("read elsewhere: %+v", it)
 	}
 }
@@ -119,12 +120,12 @@ func TestInboxMailReadKeepsConclusionUntilGotIt(t *testing.T) {
 	a := assistantwire.InboxMailAccount{ID: "a1", Email: "me@example.com"}
 	msgs := []assistantwire.InboxMailSummary{{UID: 88, Subject: "周报", Date: now.Add(-time.Hour).Format(time.RFC3339)}}
 	b := newInbox()
-	it := b.applyMail(a, msgs, now)[0]
+	it := b.sources.Mail(a, msgs, now)[0]
 	it.Tier = TierFYI
 	it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestConclusion, Text: "只读结论", At: now}
 
 	msgs[0].Seen = true // opening the embedded body marks it seen; the next collection must not file the conclusion
-	changed := b.applyMail(a, msgs, now)
+	changed := b.sources.Mail(a, msgs, now)
 	if len(changed) != 1 || !it.Open() || !it.Read || it.DoneBy != "" || record.CurrentSuggestion(it) == nil {
 		t.Fatalf("the conclusion was filed before Got it: %+v", it)
 	}
@@ -297,13 +298,13 @@ func TestInboxKnowsThePluginsFromTheStart(t *testing.T) {
 	}
 	b := &h.Service.inbox
 	for _, source := range []string{"telegram", "later"} {
-		if got := b.ruleTier(&InboxItem{Source: source, Connector: &InboxConnector{Thread: "t"}}); got != "" {
+		if got := b.sources.RuleTier(&InboxItem{Source: source, Connector: &InboxConnector{Thread: "t"}}); got != "" {
 			t.Fatalf("%s's item without a model: %q", source, got)
 		}
 	}
 	h.addConnector(&inboxConnector{}, false)
 	h.collectInbox(ctx, roundPoll)
-	if got := b.ruleTier(&InboxItem{Source: "example", Connector: &InboxConnector{Thread: "t"}}); got != TierNoise {
+	if got := b.sources.RuleTier(&InboxItem{Source: "example", Connector: &InboxConnector{Thread: "t"}}); got != TierNoise {
 		t.Fatalf("a built-in connector's item: %q", got)
 	}
 }
@@ -560,10 +561,10 @@ func TestInboxSaveFailureRollback(t *testing.T) {
 		c := assistantwire.InboxSource{ID: "example", Name: "Example"}
 		thing := connector.InboxThing{Kind: KindGroup, Thread: "th", At: now, Last: "batch",
 			Group: &connector.ThingGroup{New: []string{"m1", "m2"}}, Context: "(m1)\n(m2)"}
-		plan := &groupPlan{model: true, events: []plannedEvent{
-			{existing: "example:th#m1", messages: []string{"m1"}, title: "T1", tier: TierFYI, reason: "r"},
-			{messages: []string{"m2"}, title: "T2", tier: TierFYI, reason: "r"},
-		}}
+		plan := source.ModelPlan(
+			source.Plan("example:th#m1", "m1").Worded("T1", "", "r").Ranked(TierFYI, "", false),
+			source.Plan("", "m2").Worded("T2", "", "r").Ranked(TierFYI, "", false),
+		)
 		st.failAll = true
 		h.Service.writeGroup(ctx, c, thing, plan)
 		if h.Service.inbox.look().Items()["example:th#m2"] == nil || old.Last != "batch" || st.hasRow("example:th#m1") {
@@ -586,9 +587,7 @@ func TestInboxSaveFailureRollback(t *testing.T) {
 		c := assistantwire.InboxSource{ID: "example", Name: "Example"}
 		thing := connector.InboxThing{Kind: KindGroup, Thread: "th", At: now, Last: "batch",
 			Group: &connector.ThingGroup{New: []string{"m1", "m2"}}, Context: "(m1)\n(m2)"}
-		plan := &groupPlan{model: true, events: []plannedEvent{
-			{existing: id, messages: []string{"m1", "m2"}, title: "T1", tier: TierFYI, reason: "r"},
-		}}
+		plan := source.ModelPlan(source.Plan(id, "m1", "m2").Worded("T1", "", "r").Ranked(TierFYI, "", false))
 		second := make(chan int, 1)
 		st.failOnce = map[string]bool{id: true}
 		st.failHook = func(failedID string) {
@@ -946,7 +945,7 @@ func TestInboxRoundRollsBackFailedRows(t *testing.T) {
 		old := thing("a", now)
 		old.Thread, old.Tier = "old:1", TierFYI
 		h.Service.inbox.Hold()
-		h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{old}, now)
+		h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{old}, now)
 		h.Service.inbox.Release()
 		it := itemOf(h, "example", old.Thread)
 		before := stateOf(h, it)
@@ -1366,7 +1365,7 @@ func TestInboxMailClippedFollowsTheBodyRead(t *testing.T) {
 			summary := assistantwire.InboxMailSummary{Mailbox: "INBOX", UID: 9, Subject: "Example", From: from, To: to,
 				Date: now.Add(-time.Hour).Format(time.RFC3339), Snippet: "A snippet"}
 			h.in.mail = &fakeMail{bodies: map[uint32]assistantwire.InboxMailMessage{9: {From: from, To: to, Subject: "Example", Date: summary.Date, Text: c.text}}}
-			items := h.Service.inbox.applyMail(account, []assistantwire.InboxMailSummary{summary}, now)
+			items := h.Service.inbox.sources.Mail(account, []assistantwire.InboxMailSummary{summary}, now)
 			if len(items) != 1 {
 				t.Fatalf("%d items, want one", len(items))
 			}
@@ -1374,7 +1373,7 @@ func TestInboxMailClippedFollowsTheBodyRead(t *testing.T) {
 			// An earlier read's answer must not outlive a read that stored no text.
 			stale := true
 			it.MailBodyTruncated = &stale
-			if !h.Service.readMailBody(t.Context(), account, it) {
+			if !h.Service.readMailBody(t.Context(), account, mailBodyOf(it)) {
 				t.Fatal("the body was not read")
 			}
 			out := mailClippedDetail(t, h.routes(), it.ID)

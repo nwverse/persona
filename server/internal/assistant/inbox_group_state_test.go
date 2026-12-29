@@ -727,23 +727,6 @@ func TestInboxGroupStateRoundSavesChange(t *testing.T) {
 	assertInboxGroupStateContent(t, before, &saved)
 }
 
-// A row stored before replied_of has only its self_replied entry, which still marks the position while the chain keeps
-// it; replied_of marks only its own position.
-func TestGroupStateHasSelfReplyReadsRepliedOf(t *testing.T) {
-	var older InboxItem
-	raw := `{"id":"event-older","last":"m10","chain":[{"id":"c1","kind":"self_replied","link":{"type":"source","position":"m10"}}]}`
-	if err := json.Unmarshal([]byte(raw), &older); err != nil {
-		t.Fatal(err)
-	}
-	if older.RepliedOf != "" || !groupStateHasSelfReply(&older, "m10") || groupStateHasSelfReply(&older, "m11") {
-		t.Fatalf("an older row's self_replied entry: replied_of %q", older.RepliedOf)
-	}
-	it := &InboxItem{RepliedOf: "m10"}
-	if !groupStateHasSelfReply(it, "m10") || groupStateHasSelfReply(it, "m11") || groupStateHasSelfReply(&InboxItem{}, "") {
-		t.Fatal("replied_of")
-	}
-}
-
 func TestGoldenInboxGroupStateNotes(t *testing.T) {
 	golden(t, "inbox_group_state.self_replied", prompts.RenderInboxHandlingNote(prompts.NoteSelfReplied,
 		prompts.InboxHandlingNote{Owner: "示例用户", Text: "2026-11-13 14:30"}))

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -63,8 +64,8 @@ func TestInboxGroupByTheModel(t *testing.T) {
 		t.Fatalf("%d model calls", len(calls))
 	}
 	sys := calls[0].System
-	quotaClause := "这个会话里还开着的事（最多 " + fmt.Sprint(groupOpenMax) + " 件）和 " +
-		fmt.Sprint(int(groupDoneFor/(24*time.Hour))) + " 天内处理过的事（最多 " + fmt.Sprint(groupDoneMax) +
+	quotaClause := "这个会话里还开着的事（最多 " + fmt.Sprint(source.GroupOpenMax) + " 件）和 " +
+		fmt.Sprint(int(source.GroupDoneFor/(24*time.Hour))) + " 天内处理过的事（最多 " + fmt.Sprint(source.GroupDoneMax) +
 		" 件），开着的在前（id、title、summary、tier、version、done、meta）"
 	for _, want := range []string{"示例 meta 说明：messages 是这件事的消息", "示例来源规则：接口变更都需要我", "noise（噪音）", "最多 4 次", quotaClause} {
 		if !strings.Contains(sys, want) {
@@ -212,7 +213,7 @@ func TestInboxGroupCorrectionSpendsAnAllowance(t *testing.T) {
 		g := &groupLark{batch: groupBatch(), placed: map[string]bool{}, fallback: connector.GroupFallbackResult{
 			New: []connector.GroupNew{{Key: "k1", Messages: []string{"m1060", "m1061"}, RuleTier: connector.TierFYI}}}}
 		h, _ := groupHub(t, g, client)
-		plan, why := h.Service.askGroup(context.Background(), sourceOf(g), *groupBatch(), h.Service.groupEvents("lark", "chat:F1", ""))
+		plan, why := h.Service.askGroup(context.Background(), sourceOf(g), *groupBatch(), h.Service.groupEvents("lark", "chat:F1", "", nil))
 		if plan != nil || !strings.Contains(why, "还要查") {
 			t.Fatalf("plan %+v, why %q", plan, why)
 		}
@@ -413,16 +414,17 @@ func TestInboxGroupTitlePrefixOnlyChangesFallbackNewEvents(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			g := &groupLark{placed: map[string]bool{}}
 			h, _ := groupHub(t, g, nil)
-			planned := plannedEvent{messages: []string{"m1060"}, title: tc.title, tier: TierFYI}
+			existing := ""
 			if tc.existing {
-				planned.existing = "lark:F1:1051"
+				existing = "lark:F1:1051"
 			}
-			thing, err := g.GroupAppend(context.Background(), connector.GroupAppend{Thread: "chat:F1", Event: planned.existing, Messages: planned.messages})
+			planned := source.Plan(existing, "m1060").Worded(tc.title, "", "").Ranked(TierFYI, "", false)
+			thing, err := g.GroupAppend(context.Background(), connector.GroupAppend{Thread: "chat:F1", Event: existing, Messages: planned.Messages()})
 			if err != nil {
 				t.Fatal(err)
 			}
 			thing.Tags = []connector.Tag{{Key: connector.TagChat, Name: tc.where}}
-			got := h.Service.putEvent(sourceOf(g), "chat:F1", planned, thing, tc.byModel)
+			got := putEvent(h.Service, sourceOf(g), "chat:F1", planned, thing, tc.byModel)
 			if got == nil || got.Title != tc.want {
 				t.Fatalf("event %+v, want title %q", got, tc.want)
 			}
@@ -587,7 +589,7 @@ func TestInboxGroupDoesNotReaskWhenNoCallsRemain(t *testing.T) {
 	bad := `{"assign":[{"message":"m1060","event":"lark:F1:1051"}],"events":[{"event":"lark:F1:1051","title":"示例","tier":"fyi"}]}`
 	model, client := newGroupModel(t, tool, tool, tool, tool, bad, groupAnswerOK)
 	h, _ := groupHub(t, g, client)
-	plan, why := h.Service.askGroup(context.Background(), sourceOf(g), *groupBatch(), h.Service.groupEvents("lark", "chat:F1", ""))
+	plan, why := h.Service.askGroup(context.Background(), sourceOf(g), *groupBatch(), h.Service.groupEvents("lark", "chat:F1", "", nil))
 	if plan != nil || !strings.Contains(why, "模型的结果不合格") {
 		t.Fatalf("plan %+v, why %q", plan, why)
 	}
@@ -659,7 +661,7 @@ func TestInboxGroupPassesOutputBudget(t *testing.T) {
 	g := &groupLark{batch: batch, placed: map[string]bool{}}
 	model, client := newGroupModel(t, answer)
 	h, _ := groupHub(t, g, client)
-	events := h.Service.groupEvents("lark", batch.Thread, "")
+	events := h.Service.groupEvents("lark", batch.Thread, "", nil)
 	plan, why := h.Service.askGroup(context.Background(), sourceOf(g), *batch, events)
 	if plan == nil || why != "" {
 		t.Fatalf("plan %+v, why %q", plan, why)
@@ -707,45 +709,8 @@ func TestInboxGroupAnswerChecks(t *testing.T) {
 	_ = json.Unmarshal([]byte(`{"assign":[{"message":"m1","event":"new:1"},{"message":"m2","event":"new:2"},{"message":"m3","event":"new:3"},
 		{"message":"m4","event":"new:4"}],"events":[`+ev("new:1", "fyi")+`,`+ev("new:2", "fyi")+`,`+ev("new:3", "fyi")+`,`+ev("new:4", "fyi")+`]}`), &a)
 	plan, err := checkGroupAnswer(a, []string{"m1", "m2", "m3", "m4"}, seen)
-	if err != nil || len(plan.events) != 4 {
+	if err != nil || len(plan.Events()) != 4 {
 		t.Errorf("four new events: plan %+v, err %v", plan, err)
-	}
-}
-
-// The events tool: the conversation's events only (not another chat whose id starts the same), open ones first,
-// recent done ones included and old done ones excluded; a query narrows them.
-func TestInboxGroupEvents(t *testing.T) {
-	h, _ := admitHub(t, nil)
-	now := time.Now()
-	long := now.Add(-4 * 24 * time.Hour)
-	add := func(id, thread, title string, done *time.Time, at time.Time) {
-		h.Service.inbox.look().Items()[id] = &InboxItem{ID: id, Title: title, UpdatedAt: at, DoneAt: done, Group: &InboxGroup{Connector: "lark", Thread: thread}}
-	}
-	add("a", "chat:F1", "示例甲", nil, now.Add(-time.Hour))
-	add("b", "chat:F1", "示例乙", &now, now)
-	add("c", "chat:F1", "示例丙", &long, long)
-	add("d", "chat:F10", "示例丁", nil, now)
-	add("e", "chat:F1#t1", "示例戊", nil, now.Add(-2*time.Hour))
-	for i := range 12 {
-		add(fmt.Sprintf("x%d", i), "chat:F2", "示例", nil, now)
-	}
-	ids := func(evs []groupEvent) (out []string) {
-		for _, e := range evs {
-			out = append(out, e.ID)
-		}
-		return out
-	}
-	if got := ids(h.Service.groupEvents("lark", "chat:F1", "")); !slices.Equal(got, []string{"a", "e", "b"}) {
-		t.Fatalf("events %v", got)
-	}
-	if got := ids(h.Service.groupEvents("lark", "chat:F1", "乙")); !slices.Equal(got, []string{"b"}) {
-		t.Fatalf("query %v", got)
-	}
-	if got := h.Service.groupEvents("lark", "chat:F2", ""); len(got) != groupOpenMax {
-		t.Fatalf("%d listed", len(got))
-	}
-	if got := h.Service.groupEvents("github", "chat:F1", ""); len(got) != 0 {
-		t.Fatalf("another connector's: %v", ids(got))
 	}
 }
 
@@ -758,120 +723,21 @@ func addGroupCandidate(h *inboxHub, id, title string, at time.Time, done bool) {
 	h.Service.inbox.look().Items()[id] = it
 }
 
+// putEvent writes one planned event.
+func putEvent(s *Service, c assistantwire.InboxSource, thread string, e source.Planned, thing connector.InboxThing, byModel bool) *InboxItem {
+	plan := source.RulePlan(nil, e)
+	if byModel {
+		plan = source.ModelPlan(e)
+	}
+	return s.inbox.sources.Grouping(c, connector.InboxThing{Thread: thread}, plan, false).Put(e, connector.GroupAppend{}, thing)
+}
+
 func groupCandidateIDs(events []groupEvent) []string {
 	ids := make([]string, 0, len(events))
 	for _, event := range events {
 		ids = append(ids, event.ID)
 	}
 	return ids
-}
-
-// Open and recently done events have independent quotas. Each retained group is newest first, with all open events first.
-func TestInboxGroupEventsIndependentQuotas(t *testing.T) {
-	tests := []struct {
-		name               string
-		open, done         int
-		wantOpen, wantDone int
-	}{
-		{name: "open events do not consume the done quota", open: 12, done: 4, wantOpen: groupOpenMax, wantDone: 4},
-		{name: "done events do not consume the open quota", open: 3, done: 9, wantOpen: 3, wantDone: groupDoneMax},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			h, _ := admitHub(t, nil)
-			now := time.Now()
-			add := func(prefix string, count int, done bool, start time.Time) []string {
-				ids := make([]string, 0, count)
-				for i := range count {
-					id := fmt.Sprintf("%s-%02d", prefix, i)
-					at := start.Add(-time.Duration(i) * time.Minute)
-					addGroupCandidate(h, id, "示例", at, done)
-					ids = append(ids, id)
-				}
-				return ids
-			}
-			open := add("open", tc.open, false, now)
-			done := add("done", tc.done, true, now.Add(-time.Hour))
-			want := slices.Clone(open[:tc.wantOpen])
-			want = append(want, done[:tc.wantDone]...)
-
-			got := h.Service.groupEvents("lark", "chat:F1", "")
-			if ids := groupCandidateIDs(got); !slices.Equal(ids, want) {
-				t.Fatalf("candidates %v, want %v", ids, want)
-			}
-			for i, event := range got {
-				if wantDone := i >= tc.wantOpen; event.Done != wantDone {
-					t.Errorf("candidate %d %s: done %v, want %v", i, event.ID, event.Done, wantDone)
-				}
-			}
-		})
-	}
-}
-
-// Equal activity times use the same id tie-break as NewerItem, so repeated candidate lists keep their exact order.
-func TestInboxGroupEventsEqualActivityOrder(t *testing.T) {
-	h, _ := admitHub(t, nil)
-	now := time.Now()
-	for _, id := range []string{"open-a", "open-b"} {
-		addGroupCandidate(h, id, "示例", now, false)
-	}
-	doneAt := now.Add(-time.Hour)
-	for _, id := range []string{"done-a", "done-b"} {
-		addGroupCandidate(h, id, "示例", doneAt, true)
-	}
-	want := []string{"open-b", "open-a", "done-b", "done-a"}
-	for range 20 {
-		if ids := groupCandidateIDs(h.Service.groupEvents("lark", "chat:F1", "")); !slices.Equal(ids, want) {
-			t.Fatalf("candidates %v, want the deterministic order %v", ids, want)
-		}
-	}
-}
-
-// Query filtering happens before either cap: newer non-matches take no slots, and both matching groups still truncate.
-func TestInboxGroupEventsQueryPrecedesIndependentCaps(t *testing.T) {
-	h, _ := admitHub(t, nil)
-	now := time.Now()
-	wantOpen := make([]string, 0, groupOpenMax)
-	for i := 0; i < groupOpenMax+2; i++ {
-		id := fmt.Sprintf("open-%02d", i)
-		title := "unrelated"
-		if i > 0 {
-			title = "needle open"
-			if i <= groupOpenMax {
-				wantOpen = append(wantOpen, id)
-			}
-		}
-		addGroupCandidate(h, id, title, now.Add(-time.Duration(i)*time.Minute), false)
-	}
-	wantDone := make([]string, 0, groupDoneMax)
-	for i := 0; i < groupDoneMax+2; i++ {
-		id := fmt.Sprintf("done-%02d", i)
-		title := "unrelated"
-		if i > 0 {
-			title = "needle done"
-			if i <= groupDoneMax {
-				wantDone = append(wantDone, id)
-			}
-		}
-		addGroupCandidate(h, id, title, now.Add(-time.Hour-time.Duration(i)*time.Minute), true)
-	}
-	want := append(wantOpen, wantDone...)
-
-	got := h.Service.groupEvents("lark", "chat:F1", "needle")
-	if ids := groupCandidateIDs(got); !slices.Equal(ids, want) {
-		t.Fatalf("query candidates %v, want %v", ids, want)
-	}
-	var open, done int
-	for _, event := range got {
-		if event.Done {
-			done++
-		} else {
-			open++
-		}
-	}
-	if open != groupOpenMax || done != groupDoneMax {
-		t.Fatalf("query retained %d open and %d done, want %d and %d", open, done, groupOpenMax, groupDoneMax)
-	}
 }
 
 // The fallback receives the same independently capped candidates as the model, including done events that an aggregate
@@ -881,14 +747,14 @@ func TestInboxGroupFallbackGetsIndependentCandidates(t *testing.T) {
 		New: []connector.GroupNew{{Key: "k1", Messages: []string{"m1060", "m1061"}, Title: "示例结构分组"}}}}
 	h, _ := groupHub(t, g, nil)
 	now := time.Now()
-	for i := 1; i < groupOpenMax; i++ {
+	for i := 1; i < source.GroupOpenMax; i++ {
 		addGroupCandidate(h, fmt.Sprintf("open-%02d", i), "示例", now.Add(-time.Duration(i+1)*time.Hour), false)
 	}
-	for i := 1; i <= groupDoneMax; i++ {
+	for i := 1; i <= source.GroupDoneMax; i++ {
 		at := now.Add(-24*time.Hour - time.Duration(i)*time.Hour)
 		addGroupCandidate(h, fmt.Sprintf("done-%02d", i), "示例", at, true)
 	}
-	want := h.Service.groupEvents("lark", "chat:F1", "")
+	want := h.Service.groupEvents("lark", "chat:F1", "", nil)
 	var open, done int
 	for _, event := range want {
 		if event.Done {
@@ -897,8 +763,8 @@ func TestInboxGroupFallbackGetsIndependentCandidates(t *testing.T) {
 			open++
 		}
 	}
-	if open != groupOpenMax || done != groupDoneMax {
-		t.Fatalf("fixture retained %d open and %d done, want %d and %d", open, done, groupOpenMax, groupDoneMax)
+	if open != source.GroupOpenMax || done != source.GroupDoneMax {
+		t.Fatalf("fixture retained %d open and %d done, want %d and %d", open, done, source.GroupOpenMax, source.GroupDoneMax)
 	}
 
 	h.pollAndGroup()
@@ -1029,19 +895,6 @@ func TestInboxGroupWithoutMeta(t *testing.T) {
 	}
 }
 
-// A batch's last_text is its newest message, which may belong to another event split from the batch: no event the hub
-// writes from it, new or existing, carries it, so watch rules match those events on the preview.
-func TestInboxGroupComposedEventsDropTheBatchLastText(t *testing.T) {
-	batch := chatBatch()
-	batch.LastText, batch.Mentioned = "Please review https://git.example.com/group/repo/-/merge_requests/1", true
-	s := withKnowledge(&Service{})
-	for _, a := range []connector.GroupAppend{{Messages: []string{"m2"}}, {Event: "examplechat:chat:C1#m1", Messages: []string{"m3"}}} {
-		if got := s.composeEvent("examplechat", *batch, a); got.LastText != "" || got.Mentioned || got.Preview != batch.Preview {
-			t.Fatalf("event for %v has last_text %q, mentioned %v and preview %q; want neither and the batch's preview", a.Messages, got.LastText, got.Mentioned, got.Preview)
-		}
-	}
-}
-
 // A connector without a tool: the model is told it is not there and goes on with what it has.
 func TestInboxGroupToolMissing(t *testing.T) {
 	g := &groupChat{batch: chatBatch(), noTool: true}
@@ -1146,10 +999,10 @@ func TestInboxGroupAnswerReopen(t *testing.T) {
 				t.Fatal(err)
 			}
 			plan, err := checkGroupAnswer(out, []string{"m1"}, seen)
-			if err != nil || len(plan.events) != 1 {
+			if err != nil || len(plan.Events()) != 1 {
 				t.Fatalf("plan %+v, err %v", plan, err)
 			}
-			got := plan.events[0].reopen
+			got := plan.Events()[0].Reopens()
 			if (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
 				t.Fatalf("reopen %v, want %v", got, tc.want)
 			}
@@ -1299,8 +1152,8 @@ func TestInboxGroupReopenReturnsToHandlingConversation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			planned := plannedEvent{existing: it.ID, messages: []string{"m1060"}, title: "示例重开", summary: "示例新进展", tier: tier, reason: "继续"}
-			if got := h.Service.putEvent(sourceOf(g), "chat:F1", planned, thing, true); got != it {
+			planned := source.Plan(it.ID, "m1060").Worded("示例重开", "示例新进展", "继续").Ranked(tier, "", false)
+			if got := putEvent(h.Service, sourceOf(g), "chat:F1", planned, thing, true); got != it {
 				t.Fatalf("putEvent %p, want %p", got, it)
 			}
 			if len(it.Agent.Pending) != 0 {
@@ -1325,8 +1178,7 @@ func TestInboxGroupAppendsToEventDoneMeanwhile(t *testing.T) {
 	it := h.Service.inbox.look().Items()["lark:F1:1051"]
 	now := time.Now()
 	it.DoneAt, it.DoneBy, it.Count = &now, "user", 1
-	plan := &groupPlan{model: true, events: []plannedEvent{{existing: it.ID, messages: []string{"m1060"},
-		title: "示例归档后继续", summary: "示例新进展", tier: TierFYI, reason: "补充"}}}
+	plan := source.ModelPlan(source.Plan(it.ID, "m1060").Worded("示例归档后继续", "示例新进展", "补充").Ranked(TierFYI, "", false))
 	h.Service.writeGroup(context.Background(), sourceOf(g), *groupBatch(), plan)
 
 	if len(g.appends) != 1 || g.appends[0].Event != it.ID || g.appends[0].Continues != "" {
@@ -1335,74 +1187,6 @@ func TestInboxGroupAppendsToEventDoneMeanwhile(t *testing.T) {
 	if h.Service.inbox.look().Items()["lark:F1:1060"] != nil || !it.Open() || it.DoneBy != "" || it.Title != "示例归档后继续" ||
 		!slices.Contains(chainKinds(it), ChainReopened) {
 		t.Fatalf("event done meanwhile %+v", it)
-	}
-}
-
-// Done noise and done stream events are not reopen candidates. Open events of the same shapes remain visible.
-func TestInboxGroupEventsSkipsDoneStreams(t *testing.T) {
-	h, _ := admitHub(t, nil)
-	now := time.Now()
-	add := func(id string, done bool, tier string, count int) {
-		it := &InboxItem{ID: id, UpdatedAt: now, Tier: tier, Count: count, Group: &InboxGroup{Connector: "lark", Thread: "chat:F1"}}
-		if done {
-			it.DoneAt = &now
-		}
-		h.Service.inbox.look().Items()[id] = it
-	}
-	add("done-noise", true, TierNoise, 1)
-	add("done-large", true, TierFYI, groupDoneCountMax)
-	add("done-ok", true, TierFYI, groupDoneCountMax-1)
-	add("open-noise", false, TierNoise, 1)
-	add("open-large", false, TierFYI, groupDoneCountMax)
-	got := map[string]bool{}
-	for _, e := range h.Service.groupEvents("lark", "chat:F1", "") {
-		got[e.ID] = true
-	}
-	for _, id := range []string{"done-ok", "open-noise", "open-large"} {
-		if !got[id] {
-			t.Errorf("%s missing from %v", id, got)
-		}
-	}
-	for _, id := range []string{"done-noise", "done-large"} {
-		if got[id] {
-			t.Errorf("%s should be excluded from %v", id, got)
-		}
-	}
-}
-
-// Noise folding leaves every plan entry aimed at a done event alone: it neither absorbs those messages nor redirects
-// them to a new event, while unrelated new noise still folds into the conversation's open noise event.
-func TestInboxGroupFoldNoiseSkipsDoneEvents(t *testing.T) {
-	h, _ := admitHub(t, nil)
-	now := time.Now()
-	add := func(id string, done bool, tier string) {
-		it := &InboxItem{ID: id, Tier: tier, Group: &InboxGroup{Connector: "lark", Thread: "chat:F1"}}
-		if done {
-			it.DoneAt = &now
-		}
-		h.Service.inbox.look().Items()[id] = it
-	}
-	add("open-noise", false, TierNoise)
-	add("done-noise", true, TierNoise)
-	add("done-action", true, TierAction)
-	add("done-noise-high", true, TierNoise)
-	plan := &groupPlan{events: []plannedEvent{
-		{existing: "done-noise", messages: []string{"m1"}, tier: TierNoise},
-		{messages: []string{"m2"}, tier: TierNoise},
-		{existing: "done-action", messages: []string{"m3"}, tier: TierNoise},
-		{existing: "done-noise-high", messages: []string{"m4"}, tier: TierAction},
-	}}
-	h.Service.inbox.Hold()
-	h.Service.inbox.foldNoise("lark", "chat:F1", plan)
-	h.Service.inbox.Release()
-
-	if len(plan.events) != 4 {
-		t.Fatalf("folded plan %+v", plan.events)
-	}
-	for i, id := range []string{"done-noise", "open-noise", "done-action", "done-noise-high"} {
-		if plan.events[i].existing != id || len(plan.events[i].messages) != 1 || plan.events[i].messages[0] != fmt.Sprintf("m%d", i+1) {
-			t.Errorf("plan %d %+v, want only %s's own message", i, plan.events[i], id)
-		}
 	}
 }
 
@@ -1460,7 +1244,7 @@ func TestInboxGroupFallbackReopensAnEventDoneMeanwhile(t *testing.T) {
 	it := h.Service.inbox.look().Items()["lark:F1:1051"]
 	now := time.Now()
 	it.DoneAt, it.DoneBy, it.Count = &now, "user", 1
-	plan := &groupPlan{events: []plannedEvent{{existing: it.ID, messages: []string{"m1060"}}}}
+	plan := source.RulePlan(nil, source.Plan(it.ID, "m1060"))
 	h.Service.writeGroup(context.Background(), sourceOf(g), *groupBatch(), plan)
 
 	if len(g.appends) != 1 || g.appends[0].Event != it.ID || g.appends[0].Continues != "" {
@@ -1478,8 +1262,7 @@ func TestInboxGroupReopenOnce(t *testing.T) {
 	h, _ := groupHub(t, g, nil)
 	it := h.Service.inbox.look().Items()["lark:F1:900"]
 	it.Count = 1
-	plan := &groupPlan{model: true, events: []plannedEvent{{existing: it.ID, messages: []string{"m1060"},
-		title: "示例重开", summary: "示例进展", tier: TierAction, reason: "继续"}}}
+	plan := source.ModelPlan(source.Plan(it.ID, "m1060").Worded("示例重开", "示例进展", "继续").Ranked(TierAction, "", false))
 	h.Service.writeGroup(context.Background(), sourceOf(g), *groupBatch(), plan)
 	h.Service.writeGroup(context.Background(), sourceOf(g), *groupBatch(), plan)
 	n := 0
@@ -1509,11 +1292,10 @@ func TestInboxGroupReopenDropsTheClosedNote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	planned := plannedEvent{existing: it.ID, messages: []string{"m1060", "m1061"}, title: "示例发布跟进",
-		summary: "对方补充了时间", tier: TierAction, reason: "继续追问"}
+	planned := source.Plan(it.ID, "m1060", "m1061").Worded("示例发布跟进", "对方补充了时间", "继续追问").Ranked(TierAction, "", false)
 	// The batch the connector hands over is the one groupBatch's messages make: the append's answer carries its last.
 	thing.Last = "1061"
-	if got := h.Service.putEvent(sourceOf(g), "chat:F1", planned, thing, true); got != it {
+	if got := putEvent(h.Service, sourceOf(g), "chat:F1", planned, thing, true); got != it {
 		t.Fatalf("putEvent %p, want %p", got, it)
 	}
 	h.Service.inbox.Hold()
@@ -1909,37 +1691,12 @@ func TestInboxGroupDMFallbackNewHandledKeepsTier(t *testing.T) {
 	}
 }
 
-// The events tool's quotas never hide an open event: ten open events stay ten when many done ones are eligible too, and
-// the done side fills its own six slots from the newest eligible ones, not from slots the open side left over.
-func TestInboxGroupEventsOpenQuotaSurvivesManyDone(t *testing.T) {
-	h, _ := admitHub(t, nil)
-	now := time.Now()
-	for i := range 10 {
-		addGroupCandidate(h, fmt.Sprintf("open-%02d", i), "示例", now.Add(-time.Duration(i)*time.Minute), false)
-	}
-	for i := range 12 {
-		at := now.Add(-24*time.Hour - time.Duration(i)*time.Minute)
-		addGroupCandidate(h, fmt.Sprintf("done-%02d", i), "示例", at, true)
-	}
-	got := h.Service.groupEvents("lark", "chat:F1", "")
-	want := make([]string, 0, groupOpenMax+groupDoneMax)
-	for i := range groupOpenMax {
-		want = append(want, fmt.Sprintf("open-%02d", i))
-	}
-	for i := range groupDoneMax {
-		want = append(want, fmt.Sprintf("done-%02d", i))
-	}
-	if ids := groupCandidateIDs(got); !slices.Equal(ids, want) {
-		t.Fatalf("candidates %v, want %v", ids, want)
-	}
-}
-
 // The prompt's numbers come from the constants: changing the constant changes the rendered prompt, and rendering zero
 // values (as a caller that forgets them would) shows the numbers unset rather than silently keeping the old sentence.
 func TestInboxGroupPromptNumbersBindToConstants(t *testing.T) {
 	text := prompts.RenderInboxGroup(prompts.InboxGroup{MaxCalls: groupCalls, NewMax: inboxreconcile.GroupNewMax,
-		OpenMax: groupOpenMax, DoneMax: groupDoneMax, DoneDays: int(groupDoneFor / (24 * time.Hour))})
-	want := fmt.Sprintf("还开着的事（最多 %d 件）和 %d 天内处理过的事（最多 %d 件）", groupOpenMax, int(groupDoneFor/(24*time.Hour)), groupDoneMax)
+		OpenMax: source.GroupOpenMax, DoneMax: source.GroupDoneMax, DoneDays: int(source.GroupDoneFor / (24 * time.Hour))})
+	want := fmt.Sprintf("还开着的事（最多 %d 件）和 %d 天内处理过的事（最多 %d 件）", source.GroupOpenMax, int(source.GroupDoneFor/(24*time.Hour)), source.GroupDoneMax)
 	if !strings.Contains(text, want) {
 		t.Fatalf("prompt lacks %q:\n%s", want, text)
 	}

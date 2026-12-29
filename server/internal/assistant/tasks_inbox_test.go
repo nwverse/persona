@@ -526,8 +526,8 @@ func TestTaskPlanSoftMatchTombstoneDoesNotDirtyInboxItem(t *testing.T) {
 		Sender: "Alice Example", Tier: TierAction, Last: "m-7", UpdatedAt: now, ArrivedAt: now}
 	e.s.inbox.Hold()
 	e.s.inbox.look().Items()[it.ID] = it
-	ver := e.s.inbox.softInboxVersion([]string{it.ID})
 	e.s.inbox.Release()
+	ver := e.s.inboxLinks().Version([]string{it.ID})
 	if _, err := st.TaskLinks().RejectInboxTaskLink(ctx, todo.ID, "link-soft-rej", it.ID, now); err != nil {
 		t.Fatal(err)
 	}

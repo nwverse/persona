@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
@@ -135,11 +136,11 @@ func TestInboxParentOffers(t *testing.T) {
 	defer b.Release()
 	it := h.Service.inbox.look().Items()["b"]
 	b.OfferParent(it, &InboxParent{Kind: ParentInbox, ID: "a", By: ParentByContinues})
-	b.OfferParent(it, thingParent(connector.InboxThing{Parent: &connector.ThingParent{Kind: "todo", ID: "t1"}}))
+	b.OfferParent(it, source.Parent(connector.InboxThing{Parent: &connector.ThingParent{Kind: "todo", ID: "t1"}}))
 	if *it.Parent != (InboxParent{Kind: ParentTodo, ID: "t1", By: ParentByConnector}) {
 		t.Fatalf("connector's did not replace continues: %+v", it.Parent)
 	}
-	b.OfferParent(it, thingParent(connector.InboxThing{Parent: &connector.ThingParent{Kind: "agent", ID: "gateway:agent/key"}}))
+	b.OfferParent(it, source.Parent(connector.InboxThing{Parent: &connector.ThingParent{Kind: "agent", ID: "gateway:agent/key"}}))
 	if *it.Parent != (InboxParent{Kind: ParentAgent, ID: "gateway:agent/key", By: ParentByConnector}) {
 		t.Fatalf("connector's personal Agent was not kept: %+v", it.Parent)
 	}
@@ -148,11 +149,11 @@ func TestInboxParentOffers(t *testing.T) {
 		t.Fatalf("continues replaced the connector's: %+v", it.Parent)
 	}
 	it.Parent = &InboxParent{Kind: ParentSession, ID: "m/s", By: ParentByUser}
-	b.OfferParent(it, thingParent(connector.InboxThing{Parent: &connector.ThingParent{Kind: "todo", ID: "t2"}}))
+	b.OfferParent(it, source.Parent(connector.InboxThing{Parent: &connector.ThingParent{Kind: "todo", ID: "t2"}}))
 	if it.Parent.By != ParentByUser {
 		t.Fatalf("the user's was replaced: %+v", it.Parent)
 	}
-	if p := thingParent(connector.InboxThing{Parent: &connector.ThingParent{Kind: "chat", ID: "x"}}); p != nil {
+	if p := source.Parent(connector.InboxThing{Parent: &connector.ThingParent{Kind: "chat", ID: "x"}}); p != nil {
 		t.Fatalf("bad kind kept: %+v", p)
 	}
 	h.Service.inbox.look().Items()["a"].Parent = &InboxParent{Kind: ParentInbox, ID: "b", By: ParentByUser}

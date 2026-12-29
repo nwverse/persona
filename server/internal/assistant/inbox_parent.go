@@ -8,7 +8,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/connector"
 )
 
 // An item's parent (#2128, docs/assistant/inbox.md "Relationships: parents and children"): what the item grew out of, so a thing that started in a chat, became
@@ -31,14 +30,6 @@ const (
 	ParentByConnector = ledger.ParentByConnector
 	ParentByUser      = ledger.ParentByUser
 )
-
-// thingParent is the parent a connector gave a thing, nil when it gave none or one that does not hold up.
-func thingParent(t connector.InboxThing) *InboxParent {
-	if t.Parent == nil || ledger.CheckParentRef(t.Parent.Kind, t.Parent.ID) != nil {
-		return nil
-	}
-	return &InboxParent{Kind: t.Parent.Kind, ID: t.Parent.ID, By: ParentByConnector}
-}
 
 // setInboxParent is the user's PUT on an item's parent: p, or nil to take it off.
 func (s *Service) setInboxParent(ctx context.Context, id string, p *InboxParent) (InboxItem, int, error) {

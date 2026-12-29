@@ -211,7 +211,7 @@ func TestInboxSavesFilingsAndRoundsInterleave(t *testing.T) {
 	h.Service.inbox.Hold()
 	for id, it := range h.Service.inbox.look().Items() {
 		live[id] = string(mustJSON(it))
-		if h.Service.inbox.Held().Filing(id) {
+		if h.Service.inbox.look().Filing(id) {
 			t.Errorf("%s still has a filing under way", id)
 		}
 	}

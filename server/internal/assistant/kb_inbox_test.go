@@ -194,7 +194,7 @@ func TestKBChatInboxEmptyAndVisibility(t *testing.T) {
 	}
 }
 
-// An item's page names its knowledge base chat, by its connector's thread or by the chat kbChatOf names, with the
+// An item's page names its knowledge base chat, by its connector's thread or by the chat the source directory names, with the
 // chat page's path; an item whose chat the knowledge base doesn't have names none.
 func TestInboxItemKBChat(t *testing.T) {
 	f := newKBInboxFixture(t)
@@ -231,7 +231,7 @@ func TestInboxItemKBChat(t *testing.T) {
 // A chat its connector files under another name (an archive source of its manifest, connectorwire.ChatBatch.Source)
 // is still its: the chat's page lists the connector's items of that thread, and such an item names the chat. A chat
 // of the same thread another connector wrote, under the same name, is neither; nor is a chat of another id, since
-// nothing in the connector protocol relates an Inbox thread to an archive chat of another id (only kbChatOf does, for
+// nothing in the connector protocol relates an Inbox thread to an archive chat of another id (only the source directory does, for
 // the sources it knows).
 func TestKBChatInboxArchiveSourceAlias(t *testing.T) {
 	f := newKBInboxFixture(t)

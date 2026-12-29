@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -137,7 +138,7 @@ func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
 				f.collect(t, w.InboxSource{ID: "github", Extension: tc.extension})
 			}
 			if tc.scoped {
-				path, err := externalbindingadapt.Path(githubExternalRef(connector.InboxThing{URL: url}))
+				path, err := externalbindingadapt.Path(source.GitHubRef(connector.InboxThing{URL: url}))
 				if err != nil {
 					t.Fatal(err)
 				}

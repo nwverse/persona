@@ -5,12 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"sort"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -91,24 +89,7 @@ func (s *Service) fileFolders(ctx context.Context) {
 	if !b.PathConfigSnapshot().Enabled() {
 		return
 	}
-	b.Hold()
-	cutoff := time.Now().Add(-ledger.KeepDone)
-	var todo []*InboxItem
-	for _, it := range b.Held().Items() {
-		if !it.VisibilityExcluded && it.Unfiled() && (it.DoneAt == nil || !it.DoneAt.Before(cutoff)) {
-			todo = append(todo, it)
-		}
-	}
-	b.Release()
-	sort.Slice(todo, func(i, j int) bool {
-		if todo[i].Open() != todo[j].Open() {
-			return todo[i].Open()
-		}
-		return todo[i].UpdatedAt.After(todo[j].UpdatedAt)
-	})
-	if len(todo) > folderPerPass {
-		todo = todo[:folderPerPass]
-	}
+	todo := b.Unplaced(folderPerPass)
 	for len(todo) > 0 && ctx.Err() == nil {
 		n := min(folderBatch, len(todo))
 		if err := s.fileBatch(ctx, todo[:n]); err != nil {
@@ -121,7 +102,7 @@ func (s *Service) fileFolders(ctx context.Context) {
 
 // fileBatch asks the model about one batch and files what it answered; an item it gave no usable folder is marked
 // as asked (FolderOf) so the same content is not asked about again.
-func (s *Service) fileBatch(ctx context.Context, batch []*InboxItem) error {
+func (s *Service) fileBatch(ctx context.Context, batch []string) error {
 	fullCfg, err := s.inboxConfigFresh(ctx)
 	if err != nil {
 		return err
@@ -129,18 +110,14 @@ func (s *Service) fileBatch(ctx context.Context, batch []*InboxItem) error {
 	s.quarantineInboxVisibility(ctx, fullCfg.Visibility)
 	b := &s.inbox
 	cfg := b.PathConfigSnapshot()
-	b.Hold()
-	in := prompts.InboxFoldersInput{Folders: folderLinesOf(b.PathAggregateLocked(true, fullCfg.Visibility, nil, true)), Examples: b.folderExamples(fullCfg.Visibility)}
-	asked := make(map[string]string, len(batch))
-	for _, it := range batch {
-		if b.VisibilityWithMembersExcludedLocked(it, fullCfg.Visibility) || !it.Unfiled() || b.Held().Items()[it.ID] != it {
-			continue
-		}
-		asked[it.ID] = it.Last
-		in.Items = append(in.Items, prompts.InboxFolderItem{ID: it.ID, Kind: it.Kind, Source: b.sourceName(it.Source), Title: oneLine(it.Title),
-			Sender: oneLine(it.Sender), Summary: oneLine(it.Summary), Preview: clip(oneLine(it.Preview), 300)})
+	q := b.AskPaths(batch, fullCfg.Visibility, folderExamples)
+	in := prompts.InboxFoldersInput{Folders: folderLinesOf(q.Paths())}
+	for _, it := range q.Placed() {
+		in.Examples = append(in.Examples, prompts.InboxFolderExample{Title: clip(oneLine(it.Title), 60), Sender: oneLine(it.Sender), Folder: it.Folder})
 	}
-	b.Release()
+	for _, it := range q.Items() {
+		in.Items = append(in.Items, folderItemOf(b, it, 300))
+	}
 	if len(in.Items) == 0 {
 		return nil
 	}
@@ -157,23 +134,7 @@ func (s *Service) fileBatch(ctx context.Context, batch []*InboxItem) error {
 	if err != nil {
 		return err
 	}
-	b.Hold()
-	var ws []*ledger.Write
-	for _, it := range batch {
-		last, ok := asked[it.ID]
-		if !ok || b.Held().Items()[it.ID] != it || !it.Unfiled() || it.Last != last {
-			continue // gone, filed by the user, or new messages came in meanwhile (the next pass asks again)
-		}
-		w := ledger.BeginWrite(it)
-		if f := record.NormalizePath(out.Folders[it.ID]); f != "" {
-			it.Folder, it.FolderBy = f, FolderByModel
-		}
-		it.FolderOf = last
-		b.Settle(w)
-		ws = append(ws, w)
-	}
-	b.Release()
-	s.saveWrites(ctx, ws, "its folder")
+	q.Answer(ctx, out.Folders, "its folder")
 	return nil
 }
 
@@ -188,25 +149,10 @@ func folderLinesOf(all []ledger.PathStat) []prompts.InboxFolderUse {
 	return out
 }
 
-// folderExamples are the visible items the user filed by hand, newest first: the model follows their habits. Both the
-// current configuration and the persistent quarantine marker apply; an excluded example must not accompany an allowed
-// item's classification prompt. Under b.mu.
-func (b *inboxBook) folderExamples(visibility *assistantwire.InboxVisibilityConfig) []prompts.InboxFolderExample {
-	var mine []*InboxItem
-	for _, it := range b.Held().Items() {
-		if it.FolderBy == FolderByUser && it.Folder != "" && !b.VisibilityWithMembersExcludedLocked(it, visibility) {
-			mine = append(mine, it)
-		}
-	}
-	sort.Slice(mine, func(i, j int) bool { return mine[i].UpdatedAt.After(mine[j].UpdatedAt) })
-	if len(mine) > folderExamples {
-		mine = mine[:folderExamples]
-	}
-	out := make([]prompts.InboxFolderExample, len(mine))
-	for i, it := range mine {
-		out[i] = prompts.InboxFolderExample{Title: clip(oneLine(it.Title), 60), Sender: oneLine(it.Sender), Folder: it.Folder}
-	}
-	return out
+// folderItemOf is an item as a model reads it, with preview characters of its preview.
+func folderItemOf(b *inboxBook, it InboxItem, preview int) prompts.InboxFolderItem {
+	return prompts.InboxFolderItem{ID: it.ID, Kind: it.Kind, Source: b.sourceName(it.Source), Title: oneLine(it.Title),
+		Sender: oneLine(it.Sender), Summary: oneLine(it.Summary), Preview: clip(oneLine(it.Preview), preview)}
 }
 
 // setInboxFolder is the user's move: folder files the item there ("" in no folder), nil hands it back to the model.

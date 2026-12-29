@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -49,7 +50,7 @@ func TestFillMigratedWhere(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			it := &InboxItem{ID: "lark:10:5", Source: "lark", Where: c.start}
-			fillMigrated(it, connector.InboxThing{Thread: "chat:10", Kind: KindDM, Title: "Latest message", Last: "5", Tags: c.tags,
+			source.FillMigrated(it, connector.InboxThing{Thread: "chat:10", Kind: KindDM, Title: "Latest message", Last: "5", Tags: c.tags,
 				Extra: &connector.ThingExtra{Source: "lark", Count: 1}})
 			if it.Where != c.want {
 				t.Fatalf("where %q, want %q", it.Where, c.want)
@@ -198,7 +199,7 @@ func TestConnectorItemWhere(t *testing.T) {
 		defer h.Service.inbox.Release()
 		th := thing(last, now)
 		th.Tags = tags
-		h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{th}, now)
+		h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{th}, now)
 		return openItems(h)[0]
 	}
 	repo := func(name string) []connector.Tag {
@@ -225,13 +226,13 @@ func TestConnectorItemWhere(t *testing.T) {
 // restore an old chat name, and the listed JSON carries the current one.
 func TestPutEventWhere(t *testing.T) {
 	h := newInboxHub(t)
-	source := assistantwire.InboxSource{ID: "lark", Name: "Chat"}
+	chat := assistantwire.InboxSource{ID: "lark", Name: "Chat"}
 	thing := connector.InboxThing{ID: "lark:10:5", Thread: "chat:10", Kind: KindGroup, At: time.Now(), Tags: chatTags("Example Group"),
 		Extra: &connector.ThingExtra{Source: "lark", Count: 1, Lark: rawJSON(InboxLark{FeedID: "10", IsGroup: true, StartPosition: "5"})}}
 	existing := ""
 	write := func(last, name, title string, byModel bool) *InboxItem {
 		thing.Last, thing.Title, thing.Tags = last, title, chatTags(name)
-		it := h.Service.putEvent(source, thing.Thread, plannedEvent{existing: existing, messages: []string{last}, title: title, tier: TierAction}, thing, byModel)
+		it := putEvent(h.Service, chat, thing.Thread, source.Plan(existing, last).Worded(title, "", "").Ranked(TierAction, "", false), thing, byModel)
 		existing = thing.ID
 		return it
 	}
@@ -270,7 +271,7 @@ func TestFillConnectorItemWhere(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			it := &InboxItem{Where: tc.start}
-			fillConnectorItem(it, connector.InboxThing{Tags: tc.tags})
+			source.FillConnector(it, connector.InboxThing{Tags: tc.tags})
 			if it.Where != tc.want {
 				t.Fatalf("where = %q, want %q", it.Where, tc.want)
 			}

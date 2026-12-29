@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -63,8 +64,9 @@ func TestGoldenInboxMigrationModelRoutes(t *testing.T) {
 			save("judge", onlyCall(t, calls()))
 
 			h, calls = makeHub(`{"state":"replied","reason":"result"}`)
-			how, _, _, _, answered := h.Service.askSettled(ctx, settleSnapshot{last: "100", title: "原題 #42", summary: "元の要約", context: "元の会話"}, []settleMsg{{Pos: "101", Text: "原文 reply", Mine: false, Sender: "Example sender", ReplyTo: "100", Thread: "topic_1"}})
-			if !answered || how != SettledOver {
+			asked, _ := source.SettlingOf(&InboxItem{Last: "100", Title: "原題 #42", Summary: "元の要約", Context: "元の会話", Lark: &InboxLark{}})
+			how, _, _, _, answered := h.Service.askSettled(ctx, asked, []settleMsg{{Pos: "101", Text: "原文 reply", Mine: false, Sender: "Example sender", ReplyTo: "100", Thread: "topic_1"}})
+			if !answered || how != source.SettledOver {
 				t.Fatalf("a model must not invent an owner reply: %q %v", how, answered)
 			}
 			save("settled", onlyCall(t, calls()))
@@ -73,7 +75,7 @@ func TestGoldenInboxMigrationModelRoutes(t *testing.T) {
 			h.Service.inbox.SetPathCfg(ledger.NewPathConfig(true, "既存のルール"))
 			it = &InboxItem{ID: "mail:1", Kind: KindMail, Title: "原題 #42", Context: "original", Summary: "元の要約", Preview: "原文", Last: "9", UpdatedAt: time.Now()}
 			h.Service.inbox.look().Items()[it.ID] = it
-			if err := h.Service.fileBatch(ctx, []*InboxItem{it}); err != nil {
+			if err := h.Service.fileBatch(ctx, []string{it.ID}); err != nil {
 				t.Fatal(err)
 			}
 			save("folders", onlyCall(t, calls()))

@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -110,9 +111,9 @@ func TestInboxGroupSettledFilesTheEvent(t *testing.T) {
 	for _, tc := range []struct {
 		name, settled, tier, doneBy, kind string
 	}{
-		{"over", SettledOver, TierFYI, doneByManager, ChainDone},
-		{"replied", SettledReplied, TierNoise, "replied", ChainSelfReplied},
-		{"still needs you", SettledOver, TierAction, "", ""},
+		{"over", source.SettledOver, TierFYI, doneByManager, ChainDone},
+		{"replied", source.SettledReplied, TierNoise, "replied", ChainSelfReplied},
+		{"still needs you", source.SettledOver, TierAction, "", ""},
 		{"unknown value", "maybe", TierFYI, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -263,7 +264,7 @@ func TestInboxSettleDirectReply(t *testing.T) {
 	// Reopened by hand: the same reply doesn't file it again.
 	h.Service.inbox.Hold()
 	it.DoneAt, it.DoneBy = nil, ""
-	h.Service.inbox.settleAsked = map[string]time.Time{}
+	judgeAllAgain(&h.Service.inbox)
 	h.Service.inbox.Release()
 	h.settleAndWait()
 	if !it.Open() {
@@ -273,7 +274,7 @@ func TestInboxSettleDirectReply(t *testing.T) {
 	c.set(`{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},{"id":"m1052","pos":"1052","sender":"我","text":"示例：下午三点","mine":true},
 		{"id":"m1053","pos":"1053","sender":"我","text":"示例：已经部署了","mine":true}]}`)
 	h.Service.inbox.Hold()
-	h.Service.inbox.settleAsked = map[string]time.Time{}
+	judgeAllAgain(&h.Service.inbox)
 	h.Service.inbox.Release()
 	h.settleAndWait()
 	if it.Open() || it.DoneBy != "replied" || it.SettledOf != "1053" {
@@ -305,7 +306,7 @@ func TestInboxSettleCommittedReplyOffersATodo(t *testing.T) {
 	}
 	h.Service.inbox.Hold()
 	it.Suggestion = nil // dismissed by hand
-	h.Service.inbox.settleAsked = map[string]time.Time{}
+	judgeAllAgain(&h.Service.inbox)
 	h.Service.inbox.Release()
 	h.settleAndWait()
 	mu.Lock()
@@ -406,7 +407,7 @@ func TestInboxSettleSkips(t *testing.T) {
 		saved := *it
 		lark := *it.Lark
 		change(it)
-		h.Service.inbox.settleAsked = map[string]time.Time{}
+		judgeAllAgain(&h.Service.inbox)
 		h.Service.inbox.Release()
 		h.settleAndWait()
 		h.Service.inbox.Hold()
@@ -441,7 +442,7 @@ func TestInboxSettleAsksTheModelOncePerNews(t *testing.T) {
 	h, it := settleHub(t, c, model, true)
 	look := func() int {
 		h.Service.inbox.Hold()
-		h.Service.inbox.settleAsked = map[string]time.Time{}
+		judgeAllAgain(&h.Service.inbox)
 		h.Service.inbox.Release()
 		h.settleAndWait()
 		mu.Lock()
@@ -461,7 +462,7 @@ func TestInboxSettleAsksTheModelOncePerNews(t *testing.T) {
 	}
 	// A second pass within a minute of the last does nothing.
 	h.Service.inbox.Hold()
-	h.Service.inbox.settleAsked = map[string]time.Time{}
+	judgeAllAgain(&h.Service.inbox)
 	h.Service.inbox.settlePass = time.Now()
 	h.Service.inbox.Release()
 	asks := len(c.asks)
@@ -490,10 +491,7 @@ func TestInboxGroupInputNamesTheDirectChat(t *testing.T) {
 			model, client := newGroupModel(t, groupAnswerOK)
 			h, _ := groupHub(t, g, client)
 			setGroupConversationKind(g, h, kind)
-			h.Service.inbox.srcMu.Lock()
-			h.Service.inbox.kinds["lark/"+KindBot] = "示例：机器人或应用发来的私聊"
-			h.Service.inbox.kinds["lark/"+KindGroup] = "示例：群消息"
-			h.Service.inbox.srcMu.Unlock()
+			h.Service.inbox.sources.Read(assistantwire.InboxRound{Replay: true, Sources: []assistantwire.InboxSource{{ID: "lark", Kinds: map[string]string{KindBot: "示例：机器人或应用发来的私聊", KindGroup: "示例：群消息"}}}})
 			h.collectInbox(context.Background(), roundPoll)
 			h.waitGrouping()
 			calls := model.asked()
@@ -544,8 +542,8 @@ func TestInboxRetriageSkipsAndRetries(t *testing.T) {
 	if n := len(m.asked()); n != 1 || !strings.Contains(m.asked()[0].User, "在吗") {
 		t.Fatalf("%d calls, want only the stale one", n)
 	}
-	if stale.Tier != TierAction || h.Service.inbox.retriaged[stale.ID] {
-		t.Fatalf("a busy model: item %+v, tried %v", stale, h.Service.inbox.retriaged[stale.ID])
+	if stale.Tier != TierAction { // tried again below, once the model is back
+		t.Fatalf("a busy model: item %+v", stale)
 	}
 	back, client2 := newTriageModel(t, "ok", `{"tier":"fyi","summary":"示例","reason":"示例"}`)
 	h.in.mu.Lock()
@@ -650,7 +648,7 @@ func TestInboxSettleReviewCases(t *testing.T) {
 		h, it := settleHub(t, c, model, true)
 		for range 2 {
 			h.Service.inbox.Hold()
-			h.Service.inbox.settleAsked = map[string]time.Time{}
+			judgeAllAgain(&h.Service.inbox)
 			h.Service.inbox.Release()
 			h.settleAndWait()
 		}
@@ -675,20 +673,6 @@ func TestInboxGroupSettledSurvivesNoiseFolding(t *testing.T) {
 	h.waitGrouping()
 	if it := h.Service.inbox.look().Items()["lark:F1:1051"]; it.Open() || it.DoneBy != doneByManager {
 		t.Fatalf("settled event %+v", it)
-	}
-}
-
-// What the manager filed an event on counts as the connector's reply report at or before that position: reopened by
-// hand, a repeated report doesn't file it again; a report at a newer position, or mail / to-do evidence, doesn't count.
-func TestGroupStateHasSelfReplyReadsSettledOf(t *testing.T) {
-	it := &InboxItem{SettledOf: "1052"}
-	if !groupStateHasSelfReply(it, "1051") || !groupStateHasSelfReply(it, "1052") || groupStateHasSelfReply(it, "1053") {
-		t.Fatal("conversation evidence")
-	}
-	for _, ev := range []string{"todo:t1", "mail:7", ""} {
-		if groupStateHasSelfReply(&InboxItem{SettledOf: ev}, "1") {
-			t.Fatalf("%q counted", ev)
-		}
 	}
 }
 
@@ -823,7 +807,7 @@ func TestInboxSettleReplyDraftSettledRepliedAndOver(t *testing.T) {
 			it.DoneAt, it.DoneBy = nil, ""
 			it.SuggestSeq++
 			it.Suggestion = &InboxSuggestion{Version: it.SuggestSeq, Kind: SuggestReply, Text: "示例：重开后新草稿"}
-			h.Service.inbox.settleAsked = map[string]time.Time{}
+			judgeAllAgain(&h.Service.inbox)
 			h.Service.inbox.Release()
 			h.settleAndWait()
 			h.Service.inbox.Hold()
@@ -873,9 +857,9 @@ func TestInboxSettleReplyDraftCommittedReplacesWithTodoIdempotently(t *testing.T
 				t.Fatalf("superseded draft fields leaked: draft=%q instr=%+v", draft, replyInstr)
 			}
 
-			// A later pass while SuggestTodo is waiting must not touch it or clear settleSeen.
+			// A later pass while SuggestTodo is waiting must not touch it or have it judged again.
 			h.Service.inbox.Hold()
-			h.Service.inbox.settleAsked = map[string]time.Time{}
+			judgeAllAgain(&h.Service.inbox)
 			h.Service.inbox.Release()
 			h.settleAndWait()
 			h.Service.inbox.Hold()
@@ -888,7 +872,7 @@ func TestInboxSettleReplyDraftCommittedReplacesWithTodoIdempotently(t *testing.T
 			// Dismissing the SuggestTodo must not re-ask the model for the same message position 1052.
 			h.Service.inbox.Hold()
 			it.Suggestion = nil
-			h.Service.inbox.settleAsked = map[string]time.Time{}
+			judgeAllAgain(&h.Service.inbox)
 			h.Service.inbox.Release()
 			h.settleAndWait()
 
@@ -916,7 +900,7 @@ func TestInboxSettleReplyDraftOpenKeepsDraft(t *testing.T) {
 
 	for range 2 {
 		h.Service.inbox.Hold()
-		h.Service.inbox.settleAsked = map[string]time.Time{}
+		judgeAllAgain(&h.Service.inbox)
 		h.Service.inbox.Release()
 		h.settleAndWait()
 	}
@@ -935,7 +919,7 @@ func TestInboxSettleReplyDraftOpenKeepsDraft(t *testing.T) {
 	}
 }
 
-// Ungrouped Lark direct chats respect secondary account thread keys, settlePerPass quota, settleEvery/settleSpacing
+// Ungrouped Lark direct chats respect secondary account thread keys, source.SettlePerPass quota, settleEvery/settleSpacing
 // throttling, and fail-closed visibility boundaries before any connector or model call.
 func TestInboxSettleUngroupedDirectChatQuotaAccountAndVisibility(t *testing.T) {
 	t.Run("secondary account thread and bounded quota", func(t *testing.T) {
@@ -948,7 +932,7 @@ func TestInboxSettleUngroupedDirectChatQuotaAccountAndVisibility(t *testing.T) {
 		}
 		now := time.Now()
 		h.Service.inbox.Hold()
-		for i := range settlePerPass + 4 {
+		for i := range source.SettlePerPass + 4 {
 			id := "lark:DM" + string(rune('A'+i)) + ":1050"
 			feed := "DM" + string(rune('A'+i))
 			acc := 1
@@ -968,8 +952,8 @@ func TestInboxSettleUngroupedDirectChatQuotaAccountAndVisibility(t *testing.T) {
 		h.Service.inbox.Release()
 
 		h.settleAndWait()
-		if len(c.asks) != settlePerPass {
-			t.Fatalf("got %d connector calls, want bounded settlePerPass=%d", len(c.asks), settlePerPass)
+		if len(c.asks) != source.SettlePerPass {
+			t.Fatalf("got %d connector calls, want bounded source.SettlePerPass=%d", len(c.asks), source.SettlePerPass)
 		}
 		sawAcc2 := false
 		for _, ask := range c.asks {
@@ -988,18 +972,18 @@ func TestInboxSettleUngroupedDirectChatQuotaAccountAndVisibility(t *testing.T) {
 		h.Service.settleInbox(context.Background())
 		h.Service.inbox.settling.Lock()
 		h.Service.inbox.settling.Unlock() //nolint:staticcheck // waiting for pass
-		if len(c.asks) != settlePerPass {
-			t.Fatalf("spacing ignored: got %d asks, want %d", len(c.asks), settlePerPass)
+		if len(c.asks) != source.SettlePerPass {
+			t.Fatalf("spacing ignored: got %d asks, want %d", len(c.asks), source.SettlePerPass)
 		}
 
 		// Next pass after spacing scans only the remaining 4 items; the first 8 stay throttled by settleEvery.
 		h.settleAndWait()
-		if len(c.asks) != settlePerPass+4 {
-			t.Fatalf("got %d asks after second pass, want %d", len(c.asks), settlePerPass+4)
+		if len(c.asks) != source.SettlePerPass+4 {
+			t.Fatalf("got %d asks after second pass, want %d", len(c.asks), source.SettlePerPass+4)
 		}
 		h.settleAndWait()
-		if len(c.asks) != settlePerPass+4 {
-			t.Fatalf("settleEvery violated: got %d asks, want %d", len(c.asks), settlePerPass+4)
+		if len(c.asks) != source.SettlePerPass+4 {
+			t.Fatalf("settleEvery violated: got %d asks, want %d", len(c.asks), source.SettlePerPass+4)
 		}
 	})
 
@@ -1047,18 +1031,17 @@ func TestInboxSettleUngroupedDirectChatQuotaAccountAndVisibility(t *testing.T) {
 		attachReplyDraft(it, "twin")
 		h.Service.inbox.look().Items()["lark:F1:1055"] = &InboxItem{ID: "lark:F1:1055", Source: "lark", Kind: KindDM, Tier: TierFYI, Last: "1055",
 			Lark: &InboxLark{AccountID: 1, FeedID: "F1", IsGroup: false, ReplyTo: "m1055"}}
-		snap, ok := h.Service.inbox.settleSnapshotLocked(it)
+		snap, ok := h.Service.inbox.bare().Conversation(it)
 		h.Service.inbox.Release()
-		if !ok || !slices.Contains(snap.others, "1055") {
-			t.Fatalf("ungrouped snapshot missed sibling open item: ok=%v others=%v", ok, snap.others)
+		if !ok || !slices.Contains(snap.Others(), "1055") {
+			t.Fatalf("ungrouped snapshot missed sibling open item: ok=%v others=%v", ok, snap.Others())
 		}
 		msgs := settleMessages(raw)
-		if how, at, newest := settleVerdict(snap, msgs); how != "" || at != "" || newest != "1056" {
+		if how, at, newest := snap.Verdict(settleIn(msgs)); how != "" || at != "" || newest != "1056" {
 			t.Fatalf("settleVerdict with sibling open item = (%q, %q, %q), want (\"\", \"\", \"1056\")", how, at, newest)
 		}
-		noOthers := snap
-		noOthers.others = nil
-		if how, at, newest := settleVerdict(noOthers, msgs); how != SettledReplied || at != "1056" || newest != "1056" {
+		noOthers, _ := source.SettlingOf(it)
+		if how, at, newest := noOthers.Verdict(settleIn(msgs)); how != source.SettledReplied || at != "1056" || newest != "1056" {
 			t.Fatalf("settleVerdict without sibling open item = (%q, %q, %q), want (replied, 1056, 1056)", how, at, newest)
 		}
 
@@ -1075,7 +1058,7 @@ func TestInboxSettleUngroupedDirectChatQuotaAccountAndVisibility(t *testing.T) {
 	})
 }
 
-// Non-Grouper sources do not spam failing messages_around RPCs or consume settlePerPass quota: sources reporting
+// Non-Grouper sources do not spam failing messages_around RPCs or consume source.SettlePerPass quota: sources reporting
 // Group=false via InboxCollected are skipped until Group turns on, and unsupported/does-not-relate-batches errors
 // short-circuit the rest of the current pass and stay cached for subsequent passes.
 func TestInboxSettleNonGrouperSourceSkippedAndReenabled(t *testing.T) {
@@ -1090,7 +1073,7 @@ func TestInboxSettleNonGrouperSourceSkippedAndReenabled(t *testing.T) {
 		}
 		now := time.Now()
 		h.Service.inbox.Hold()
-		for i := range settlePerPass {
+		for i := range source.SettlePerPass {
 			id := "lark:NG" + string(rune('A'+i)) + ":1050"
 			it := &InboxItem{
 				ID: id, Source: "lark", Kind: KindDM, Title: "示例私聊", Summary: "示例",
@@ -1131,14 +1114,14 @@ func TestInboxSettleNonGrouperSourceSkippedAndReenabled(t *testing.T) {
 			Sources: []assistantwire.InboxSource{{ID: "lark", Name: "飞书", Group: true}},
 		})
 		h.settleAndWait()
-		if got := len(c.askedCalls()); got != settlePerPass {
-			t.Fatalf("after Group=true got %d messages_around calls, want %d", got, settlePerPass)
+		if got := len(c.askedCalls()); got != source.SettlePerPass {
+			t.Fatalf("after Group=true got %d messages_around calls, want %d", got, source.SettlePerPass)
 		}
 		mu.Lock()
 		calls := *n
 		mu.Unlock()
-		if calls != settlePerPass+1 {
-			t.Fatalf("model calls=%d, want %d", calls, settlePerPass+1)
+		if calls != source.SettlePerPass+1 {
+			t.Fatalf("model calls=%d, want %d", calls, source.SettlePerPass+1)
 		}
 	})
 
@@ -1175,8 +1158,8 @@ func TestInboxSettleNonGrouperSourceSkippedAndReenabled(t *testing.T) {
 				t.Fatalf("pass 1 made %d RPCs, want 1 (short-circuited remaining items)", got)
 			}
 			h.Service.inbox.Hold()
-			cached := h.Service.inbox.settleNoGroup["lark"]
-			h.Service.inbox.settleAsked = map[string]time.Time{}
+			cached := !h.Service.inbox.sources.Groups("lark")
+			judgeAllAgain(&h.Service.inbox)
 			h.Service.inbox.Release()
 			if !cached {
 				t.Fatal("settleNoGroup did not cache unsupported connector")
@@ -1252,13 +1235,12 @@ func TestInboxSettleConcurrentDraftRaceAndTellSoon(t *testing.T) {
 		h.settleAndWait()
 		h.Service.inbox.Hold()
 		open1, sug1 := it.Open(), record.CurrentSuggestion(it)
-		_, stillAsked := h.Service.inbox.settleAsked[it.ID]
 		h.Service.inbox.Release()
-		if !open1 || sug1 == nil || sug1.Version != 3 || sug1.Text != "示例：并发新草稿" || stillAsked {
-			t.Fatalf("concurrent draft not protected: open=%v sug=%+v stillAsked=%v", open1, sug1, stillAsked)
+		if !open1 || sug1 == nil || sug1.Version != 3 || sug1.Text != "示例：并发新草稿" {
+			t.Fatalf("concurrent draft not protected: open=%v sug=%+v", open1, sug1)
 		}
 
-		// Because settleAgain cleared settleAsked, the very next pass re-evaluates and settles v3.
+		// Because the race left it to be judged again, the very next pass re-evaluates and settles v3.
 		h.settleAndWait()
 		h.Service.inbox.Hold()
 		open2, sug2 := it.Open(), record.CurrentSuggestion(it)
@@ -1306,7 +1288,7 @@ func TestInboxSettleConcurrentDraftRaceAndTellSoon(t *testing.T) {
 }
 
 // An item carrying connector OwnerResponse evidence is owned by ownerResponseCandidate; settleCandidate skips it so
-// settleOne and judgeOwnerResponse never ping-pong settleSeen.
+// settleOne and judgeOwnerResponse never undo each other.
 func TestInboxSettleNoPingPongWithOwnerResponse(t *testing.T) {
 	c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}}
 	c.set(`{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
@@ -1319,15 +1301,15 @@ func TestInboxSettleNoPingPongWithOwnerResponse(t *testing.T) {
 	it.OwnerResponse = &connectorwire.OwnerResponse{
 		Kind: connectorwire.OwnerResponseReaction, Position: "reaction:m1051:THUMBSUP", Reaction: "THUMBSUP", At: time.Now(),
 	}
-	cand := settleCandidate(it)
+	cand := source.SettleCandidate(it)
 	h.Service.inbox.Release()
 	if cand {
-		t.Fatal("settleCandidate returned true for item with OwnerResponse")
+		t.Fatal("SettleCandidate returned true for item with OwnerResponse")
 	}
 
 	for range 3 {
 		h.Service.inbox.Hold()
-		h.Service.inbox.settleAsked = map[string]time.Time{}
+		judgeAllAgain(&h.Service.inbox)
 		h.Service.inbox.Release()
 		h.settleAndWait()
 	}
@@ -1360,8 +1342,8 @@ func TestSettledAtOrAfterBoundaries(t *testing.T) {
 		{"", "10", false},
 		{"10", "", false},
 	} {
-		if got := settledAtOrAfter(tc.settledOf, tc.pos); got != tc.want {
-			t.Errorf("settledAtOrAfter(%q, %q) = %v, want %v", tc.settledOf, tc.pos, got, tc.want)
+		if got := source.SettledAtOrAfter(tc.settledOf, tc.pos); got != tc.want {
+			t.Errorf("source.SettledAtOrAfter(%q, %q) = %v, want %v", tc.settledOf, tc.pos, got, tc.want)
 		}
 	}
 }

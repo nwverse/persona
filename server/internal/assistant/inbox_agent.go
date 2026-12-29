@@ -14,11 +14,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/feed"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxsend"
-	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/noderecovery"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
@@ -27,7 +27,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -200,7 +199,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 	clearInboxDebouncesForCfg(ctx, s, fullCfg.Agent, now, only...)
 	var among func(id, last string) bool
 	if len(only) > 0 {
-		among = func(id, last string) bool { return slices.Contains(only, inboxMove{id, last}) }
+		among = func(id, last string) bool { return slices.Contains(only, source.NewMove(id, last)) }
 	}
 	starts, adopted := b.ReserveStarts(ctx, agentConcurrency(cfg), ledger.NewReplyRules(fullCfg.ReplyPolicy, fullCfg.Visibility),
 		func(id string) (SessionRef, bool) { ref, ok := byEvent[id]; return ref, ok }, among, now)
@@ -235,7 +234,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 			continue
 		}
 		item, timing := first.Item(), first.Timing()
-		todoID, chat := item.Agent.TodoID, b.kbChatOf(item)
+		todoID, chat := item.Agent.TodoID, b.sources.KBChat(item)
 		promptAgent := b.inboxAgentForIn(item, owner, linked[todoID], larkDefault, loc, language)
 		promptAgent.ResponseTier = string(item.ResponseTier)
 		promptAgent.ReplyPolicy = record.ReplyPolicyApplies(jobCfg.ReplyPolicy, item)
@@ -328,22 +327,6 @@ func recentChatMatters(filed []InboxItem, it *InboxItem, now time.Time, window t
 		func(o InboxItem) (string, string, string, string, string, string, time.Time, bool) {
 			return o.ID, key, o.Title, o.Summary, o.Recap, o.DoneBy, *o.DoneAt, true
 		})
-}
-
-// kbChatOf is the knowledge base's chat of an item: Feishu, mail, subscription archive, or connector chat.
-func (b *inboxBook) kbChatOf(it *InboxItem) string {
-	switch {
-	case it.Lark != nil:
-		return kb.ChatID("lark", it.Lark.FeedID)
-	case it.Mail != nil:
-		return kb.ChatID("mail", it.Mail.AccountID+"-"+strings.ToLower(it.Mail.From.Email))
-	case it.Connector != nil:
-		b.srcMu.RLock()
-		defer b.srcMu.RUnlock()
-		via, isSub := b.vias[it.Source]
-		return inboxview.ConnectorKBChat(it.Source, it.Connector.Thread, it.Connector.Tags, via.chats[it.Connector.Thread], isSub)
-	}
-	return ""
 }
 
 // startInboxAgentAuthorized receives the exact authorization tuple captured under the same lock as the prompt. Device

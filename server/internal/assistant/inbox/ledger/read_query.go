@@ -28,6 +28,13 @@ func (b *Book) ItemCopy(id string) (record.InboxItem, bool) {
 	return inboxread.Clone(*it), true
 }
 
+// CopyOf is a copy of it as it is now, also of one that is not let in yet.
+func (b *Book) CopyOf(it *record.InboxItem) record.InboxItem {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return inboxread.Clone(*it)
+}
+
 // ReadItem projects one item for the read tools. The caller holds mu.
 func (b *Book) readItemLocked(it *record.InboxItem) inboxreconcile.ReadItem {
 	body := it.Body

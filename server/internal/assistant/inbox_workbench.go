@@ -48,7 +48,7 @@ func (s *Service) workbenchInbox(ctx context.Context, lang i18n.Lang, projectLim
 	ids = ids[:0]
 	for i := range readable {
 		ids = append(ids, readable[i].ID)
-		hints.Capture(readable[i].ID, inboxViewItem(&readable[i]))
+		hints.Capture(readable[i].ID, readable[i].Viewed())
 	}
 	if len(ids) == 0 {
 		return out

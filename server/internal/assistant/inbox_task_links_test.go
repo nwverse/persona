@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -386,9 +387,9 @@ func TestInboxTaskURLRoutingRestoresOnlyPendingLinks(t *testing.T) {
 	}
 	loaded := again.inbox.look().Items()[it.ID]
 	again.inbox.Hold()
-	prev := seenOf(loaded)
+	prev := source.SeenOf(loaded)
 	loaded.Last, loaded.Count, loaded.UpdatedAt = "2", loaded.Count+2, time.Now()
-	again.inbox.noteReceived(loaded, prev, nil)
+	again.inbox.bare().NoteReceived(loaded, prev, nil)
 	again.inbox.Release()
 	again.handPass(ctx)
 	if g, ok := pendingInbox(again, todo.ID); !ok || g.Inbox.Count != 3 || g.Key != it.ID+"@2" {

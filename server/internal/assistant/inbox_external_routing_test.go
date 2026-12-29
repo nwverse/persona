@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxrun"
+	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -21,7 +23,7 @@ import (
 )
 
 func externalPushRef() w.ExternalRef {
-	return w.ExternalRef{Provider: "push", Container: externalNode("source", "push")}
+	return w.ExternalRef{Provider: "push", Container: inboxview.ExternalNode("source", "push")}
 }
 
 func externalPush(thread, cursor, summary string) connector.InboxThing {
@@ -43,7 +45,7 @@ func TestExternalInboxLegacyForwardCutoverAndRollback(t *testing.T) {
 	thing := connector.InboxThing{
 		Thread: "example/repo#83", Kind: "review_requested", Last: "comment:1", URL: link, Title: "Review", Sender: "Reviewer", Preview: "Review feedback",
 	}
-	path, err := externalbindingadapt.Path(githubExternalRef(thing))
+	path, err := externalbindingadapt.Path(source.GitHubRef(thing))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +91,7 @@ func TestExternalInboxLarkTopicKeepsNativeOwnerMessageAndRoutesNewUpdatesOnce(t 
 	needsLarkLayer(t)
 	f := newExternalRoutingFixture(t)
 	target := f.todo(t, "todo_topic", "topic_agent")
-	ref := w.ExternalRef{Provider: "lark", Container: externalNode("chat", testChat), Item: externalNode("thread", testThread)}
+	ref := w.ExternalRef{Provider: "lark", Container: inboxview.ExternalNode("chat", testChat), Item: inboxview.ExternalNode("thread", testThread)}
 	thread := TodoThread{Channel: "feishu", ChatID: testChat, ThreadID: testThread}
 	if _, err := f.Service.bindThread(t.Context(), string(target.ID), thread, nil); err != nil {
 		t.Fatal(err)
@@ -140,7 +142,7 @@ func TestExternalInboxMostSpecificAndConservativeDefaults(t *testing.T) {
 	b := f.todo(t, "todo_item", "item_agent")
 	container := externalPushRef()
 	item := container
-	item.Item = externalNode("item", "alert")
+	item.Item = inboxview.ExternalNode("item", "alert")
 	f.bind(t, item, b, w.ExternalPolicy{})
 	f.Service.inbox.externalTriage = func(_ context.Context, in externalTriageInput) ([]externalVerdict, error) {
 		if len(in.Candidates) != 1 || in.Candidates[0].ExternalInboxTarget != b || !strings.Contains(in.Summaries[0], "Warning for @me") {
@@ -200,7 +202,7 @@ func TestExternalInboxGitHubRolesDedupAndRestart(t *testing.T) {
 			}
 		}
 		thing := connector.InboxThing{Thread: "example/repo#17" + suffix, Last: "comment:1", URL: link, Title: "Review", Preview: "Review feedback", At: time.Now(), Tier: connector.TierAction}
-		path, err := externalbindingadapt.Path(githubExternalRef(thing))
+		path, err := externalbindingadapt.Path(source.GitHubRef(thing))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -240,7 +242,7 @@ func TestExternalInboxTriageCoalescesWithLiveOwner(t *testing.T) {
 		thing.URL = "https://github.com/example/project/pull/17"
 		return f.collect(t, w.InboxSource{ID: "github", Things: []connector.InboxThing{thing}})
 	}
-	scope := w.ExternalRef{Provider: "github", Container: externalNode("repository", "example/project"), Item: externalNode("pull_request", "17")}
+	scope := w.ExternalRef{Provider: "github", Container: inboxview.ExternalNode("repository", "example/project"), Item: inboxview.ExternalNode("pull_request", "17")}
 	f.bind(t, scope, a, externalRealtime())
 	f.bind(t, scope, b, externalRealtime())
 	f.bind(t, scope, fyi, w.ExternalPolicy{Mode: new(w.ExternalForwardMode("realtime"))})
@@ -368,7 +370,7 @@ func externalCodeSignal(f externalRoutingFixture, t *testing.T, kind string) tim
 func TestExternalInboxWorkerFindsAnItemCommittedByAnotherManager(t *testing.T) {
 	f := newExternalRoutingFixture(t)
 	target := f.todo(t, "todo_delivery", "delivery_agent")
-	ref := w.ExternalRef{Provider: "github", Container: externalNode("repository", "example/project"), Item: externalNode("pull_request", "17")}
+	ref := w.ExternalRef{Provider: "github", Container: inboxview.ExternalNode("repository", "example/project"), Item: inboxview.ExternalNode("pull_request", "17")}
 	f.bind(t, ref, target, externalRealtime())
 	next := New(Options{Hub: f.hub, Store: func() Store { return f.store }, Logf: testLogf(t)})
 	if err := next.inboxReady(t.Context()); err != nil {
@@ -387,7 +389,7 @@ func TestExternalInboxWorkerFindsAnItemCommittedByAnotherManager(t *testing.T) {
 func TestExternalInboxDirectionReusesTheSupervisorConversation(t *testing.T) {
 	f := newExternalRoutingFixture(t)
 	target := externalTarget{Kind: "direction", ID: "dir_source"}
-	ref := w.ExternalRef{Provider: "github", Container: externalNode("repository", "example/project"), Item: externalNode("pull_request", "17")}
+	ref := w.ExternalRef{Provider: "github", Container: inboxview.ExternalNode("repository", "example/project"), Item: inboxview.ExternalNode("pull_request", "17")}
 	f.bind(t, ref, target, externalRealtime())
 	f.hub.mu.Lock()
 	f.hub.hello.Locale = "zh-Hans"
@@ -408,13 +410,13 @@ func TestExternalInboxGroupedEventsWithASharedCursor(t *testing.T) {
 		return []externalVerdict{{Disposition: "assign", Owner: &todo}}, nil
 	}
 	f.collect(t)
-	source := w.InboxSource{ID: "push", Group: true}
+	push := w.InboxSource{ID: "push", Group: true}
 	batch := externalPush("group", "shared_cursor", "A grouped message")
 	batch.Group = &connector.ThingGroup{Batch: "batch", New: []string{"one", "two"}}
-	f.Service.writeGroup(t.Context(), source, batch, &groupPlan{events: []plannedEvent{
-		{messages: []string{"one"}, title: "First request"},
-		{messages: []string{"two"}, title: "Second request"},
-	}})
+	f.Service.writeGroup(t.Context(), push, batch, source.RulePlan(nil,
+		source.Plan("", "one").Worded("First request", "", ""),
+		source.Plan("", "two").Worded("Second request", "", ""),
+	))
 	f.sweep(t, time.Now())
 	if got := f.feed(t, todo); len(got) != 2 || len(f.sent()) != 0 {
 		t.Fatalf("expected two distinct feed entries for the shared cursor: %+v", got)
@@ -423,7 +425,7 @@ func TestExternalInboxGroupedEventsWithASharedCursor(t *testing.T) {
 
 func TestCommandFilterControlsFirstExternalCapture(t *testing.T) {
 	b := newHeldInbox()
-	b.externalCapture = true
+	b.sources.Capture(true, source.EntityStates{})
 	now := time.Now()
 	for _, tc := range []struct {
 		name, done          string
@@ -435,7 +437,7 @@ func TestCommandFilterControlsFirstExternalCapture(t *testing.T) {
 		{"escalate", "", connector.TierAction, true, true},
 	} {
 		thing := connector.InboxThing{Kind: "command", Thread: tc.name, Last: tc.name, At: now, Done: tc.done, Tier: tc.tier, Why: "Checked"}
-		got := b.applyConnector("command", "Updates", []connector.InboxThing{thing}, now)
+		got := b.bare().ApplyConnector("command", "Updates", []connector.InboxThing{thing}, now)
 		if len(got) != 1 || got[0].Open() != tc.wantOpen || (len(got[0].CapturedMoves()) > 0) != tc.wantEvent || got[0].Reason != "Checked" {
 			t.Fatalf("%s: unexpected first capture: %+v", tc.name, got)
 		}
@@ -471,7 +473,7 @@ func TestExternalSupervisorFirstScreening(t *testing.T) {
 				want = "action"
 			}
 			now := f.collect(t, w.InboxSource{ID: "push", Things: []connector.InboxThing{thing}})
-			id := connectorInboxItemID("push", thing.Thread, thing.Last)
+			id := source.ItemID("push", thing.Thread, thing.Last)
 			s := f.Service
 			read := func() InboxItem { s.inbox.Hold(); defer s.inbox.Release(); return *s.inbox.look().Items()[id] }
 			s.releaseInboxAgents(t.Context()) // Disabling the Inbox twin must not release a supervisor's review.
@@ -518,11 +520,11 @@ func TestExternalSupervisorFirstScreening(t *testing.T) {
 func TestCommandFilterConcurrentCollectionWins(t *testing.T) {
 	b, now := newHeldInbox(), time.Now()
 	thing := connector.InboxThing{Kind: "command", Thread: "source/move", Last: "move", At: now, Tier: connector.TierAction, Why: "Already reviewed"}
-	it := b.applyConnector("command", "Updates", []connector.InboxThing{thing}, now)[0]
+	it := b.bare().ApplyConnector("command", "Updates", []connector.InboxThing{thing}, now)[0]
 	thing.Tier, thing.Why = connector.TierFYI, "Stale script decision"
 	for _, done := range []string{"", connector.DoneRead} {
 		thing.Done = done
-		b.applyConnector("command", "Updates", []connector.InboxThing{thing}, now)
+		b.bare().ApplyConnector("command", "Updates", []connector.InboxThing{thing}, now)
 		if !it.Open() || it.Tier != TierAction || it.Reason != "Already reviewed" {
 			t.Fatalf("overwrote existing item: %+v", it)
 		}
@@ -556,14 +558,14 @@ func TestExternalReviewMirrorDoesNotTimeOut(t *testing.T) {
 	policy := externalRealtime()
 	policy.DeliveryRoute = new(w.ExternalDeliverySupervisorFirst)
 	move := connector.InboxThing{Thread: "example/repo#17", Last: "comment:1", URL: "https://github.com/example/repo/pull/17", Title: "Review", Preview: "Review feedback", At: time.Now()}
-	ref := w.ExternalRef{Provider: "github", Container: externalNode("repository", "example/repo"), Item: externalNode("pull_request", "17")}
+	ref := w.ExternalRef{Provider: "github", Container: inboxview.ExternalNode("repository", "example/repo"), Item: inboxview.ExternalNode("pull_request", "17")}
 	f.bind(t, ref, externalTarget{Kind: "direction", ID: "dir_source"}, policy)
 	f.collect(t, w.InboxSource{ID: "github", Things: []connector.InboxThing{move}})
 	f.collect(t, w.InboxSource{ID: "mirror", Via: "github", Things: []connector.InboxThing{move}})
-	id := connectorInboxItemID("mirror", move.Thread, move.Last)
+	id := source.ItemID("mirror", move.Thread, move.Last)
 	b := &f.Service.inbox
 	b.Hold()
-	original, duplicate := b.look().Items()[connectorInboxItemID("github", move.Thread, move.Last)].ExternalReview, *b.look().Items()[id]
+	original, duplicate := b.look().Items()[source.ItemID("github", move.Thread, move.Last)].ExternalReview, *b.look().Items()[id]
 	b.Release()
 	if original == nil || duplicate.ExternalReview != nil || duplicate.Handling != nil {
 		t.Fatalf("primary=%+v duplicate=%+v", original, duplicate.ExternalReview)

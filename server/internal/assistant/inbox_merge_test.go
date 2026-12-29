@@ -388,7 +388,7 @@ func TestMergedRowTitle(t *testing.T) {
 		mergeItems(h)
 		merge(h, `{"id":"a"},{"id":"b"}`)
 		h.Service.inbox.titling.Wait()
-		if !keepsWords(h.Service.inbox.look().Items()["b"]) {
+		if !h.Service.inbox.look().Items()["b"].KeepsWords() {
 			t.Fatal("grouping would rewrite the merged title")
 		}
 		// a late answer: the row was undone meanwhile

@@ -169,7 +169,7 @@ func TestInboxVisibilityGroupingFiltersHistoricalMixedMerge(t *testing.T) {
 	survivor.Title = "SECRET-MIXED-MERGE-GROUP-TITLE"
 	survivor.Group = &InboxGroup{Connector: "lark", Thread: "chat:F1"}
 	linkVisibilityTestMerge(h, survivor, visibilityTestMergeMember(survivor))
-	events := h.Service.groupEventsWithVisibility("lark", "chat:F1", "", nil)
+	events := h.Service.groupEvents("lark", "chat:F1", "", nil)
 	for _, event := range events {
 		if event.ID == survivor.ID || strings.Contains(event.Title, "SECRET-MIXED-MERGE") {
 			t.Fatalf("a quarantined merged member kept its survivor in grouping: %+v", event)
@@ -350,7 +350,7 @@ func TestInboxVisibilityFolderPathsAndCountsExcludeMergedMembers(t *testing.T) {
 	if strings.Contains(out, "SECRET-PRIVATE-FOLDER") || !strings.Contains(out, "ordinary/folder (1, 1 open)") {
 		t.Fatalf("folder paths or counts include excluded items: %s", out)
 	}
-	if err := h.Service.fileBatch(t.Context(), []*InboxItem{allowed}); err != nil {
+	if err := h.Service.fileBatch(t.Context(), []string{allowed.ID}); err != nil {
 		t.Fatal(err)
 	}
 	got := calls()

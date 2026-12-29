@@ -136,7 +136,7 @@ func TestInboxReplyPolicyCollectionFollowMergedAppliesBothMembersNewestFirst(t *
 		MergedInto: survivor.ID, Connector: &InboxConnector{Thread: "old-member"}}
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[newer.ID], h.Service.inbox.look().Items()[older.ID] = survivor, newer, older
-	changed := h.Service.inbox.applyConnector("synthetic", "Synthetic", []connector.InboxThing{
+	changed := h.Service.inbox.bare().ApplyConnector("synthetic", "Synthetic", []connector.InboxThing{
 		{Thread: "new-member", Last: "new-1", At: base.Add(2 * time.Minute), Context: "Restricted newest member update"},
 		{Thread: "old-member", Last: "old-1", At: base.Add(time.Minute), Context: "Restricted older member update"},
 	}, time.Now())

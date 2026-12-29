@@ -1686,7 +1686,7 @@ func TestAnInboxItemIsAboutItsOwnPR(t *testing.T) {
 	waitOnPR(s, ids["waiter"], "https://github.com/example/app/issues/60", now.Add(-time.Minute)) // nor to a task waiting on the issue
 	forwardInboxNow(s)
 	if s.linkInboxTaskURLs(ctx); forwardReceipts(s)[KindMail+"@mail:pr62"] != nil || linkedTo(s, mention) != "" || forwardReceipts(s)[KindMail+"@mail:ci64"] != nil || linkedTo(s, ci) != "" ||
-		s.inboxForeignPR(ctx, todoNow(s, ids["both"]), "github:pr61", s.inboxItemLinksNow("github:pr61", "", pr(62))) {
+		s.inboxForeignPR(ctx, todoNow(s, ids["both"]), "github:pr61", s.inboxLinks().PRsNow("github:pr61", "", pr(62))) {
 		t.Errorf("another PR's mail that mentions the task's PR or issue went or linked to it (or to a task waiting on the issue), or a tag (or a stale signal) moved its own: %+v", forwardReceipts(s))
 	}
 	for stage, item := range map[string]string{"https://ghe.example.com/Team/App/pull/945": "https://ghe.example.com/team/app/pull/945#issuecomment-1",

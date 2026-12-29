@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -18,9 +19,7 @@ func TestInboxMailFolderUIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.in.mail = &fakeMail{bodies: map[uint32]assistantwire.InboxMailMessage{9000: {Text: "build result"}}}
-	h.Service.inbox.Hold()
-	h.Service.inbox.mailBaselines = map[string]uint32{"a1": 9000}
-	h.Service.inbox.Release()
+	h.Service.inbox.sources.KnowBaselines(map[string]uint32{"a1": 9000})
 	mailPage := func(box string, uid uint32, seen bool) assistantwire.InboxMailSummary {
 		m := seenMail(uid, "CI failed", seen, time.Minute, "me@example.test")
 		m.Mailbox = box
@@ -33,7 +32,7 @@ func TestInboxMailFolderUIDs(t *testing.T) {
 	}
 	inbox := []assistantwire.InboxMailSummary{mailPage("INBOX", 9000, false)}
 	round(inbox, nil)
-	legacyID := "mail:a1:" + mailThread("CI failed") + ":9000"
+	legacyID := "mail:a1:" + source.MailThread("CI failed") + ":9000"
 	if h.Service.inbox.look().Items()[legacyID] == nil {
 		t.Fatal("legacy INBOX item ID changed")
 	}
@@ -125,7 +124,7 @@ func TestInboxMailFolderTranslation(t *testing.T) {
 	}
 	msg := seenMail(1, "Receipt", false, time.Minute, "me@example.test")
 	a := assistantwire.InboxMailAccount{ID: "acc", Folders: []assistantwire.InboxMailFolder{{Name: "Receipts", Messages: []assistantwire.InboxMailSummary{msg}}}}
-	items := h.Service.inbox.applyMail(a, nil, time.Now())
+	items := h.Service.inbox.sources.Mail(a, nil, time.Now())
 	if len(items) != 1 {
 		t.Fatal(items)
 	}
@@ -148,7 +147,7 @@ func TestInboxMailFolderBelowCompletedThread(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := assistantwire.InboxMailAccount{ID: "acc", Messages: []assistantwire.InboxMailSummary{seenMail(9000, "CI failed", false, time.Minute, "me@example.test")}}
-	items := h.Service.inbox.applyMail(a, a.Messages, now)
+	items := h.Service.inbox.sources.Mail(a, a.Messages, now)
 	if len(items) != 1 {
 		t.Fatalf("got %d INBOX items", len(items))
 	}
@@ -157,26 +156,12 @@ func TestInboxMailFolderBelowCompletedThread(t *testing.T) {
 	for _, name := range []string{"Rules/GitHub", "Rules/github"} {
 		a.Folders = append(a.Folders, assistantwire.InboxMailFolder{Name: name, Messages: []assistantwire.InboxMailSummary{msg}})
 	}
-	items = h.Service.inbox.applyMail(a, a.Messages, now)
+	items = h.Service.inbox.sources.Mail(a, a.Messages, now)
 	if len(items) != 2 || items[0].ID == items[1].ID || items[0].AtomKey() == items[1].AtomKey() || !items[0].Open() || !items[1].Open() {
 		t.Fatalf("expected independent items in case-sensitive folders, got %+v", items)
 	}
 	a.ID, a.Messages = "other", nil
-	if other := h.Service.inbox.applyMail(a, nil, now); len(other) != 2 || other[0].ID == items[0].ID {
+	if other := h.Service.inbox.sources.Mail(a, nil, now); len(other) != 2 || other[0].ID == items[0].ID {
 		t.Fatalf("other account = %+v", other)
-	}
-}
-
-// A pre-upgrade INBOX baseline has no known UIDVALIDITY. Keep its existing lower-page recovery at migration.
-func TestInboxMailFolderBaselineUpgrade(t *testing.T) {
-	b := newInbox()
-	b.mailBaselines = map[string]uint32{"acc": 9000}
-	f := assistantwire.InboxMailFolder{Name: "INBOX", UIDValidity: 12, Messages: []assistantwire.InboxMailSummary{{UID: 50}}}
-	if baseline, since, gen := b.mailBaseline("acc", f); baseline != 50 || since || gen != 0 {
-		t.Fatalf("upgraded baseline = %d, %v, generation %d", baseline, since, gen)
-	}
-	f.Messages = nil // With the same known validity, an empty page can also mean a user cleared the mailbox.
-	if baseline, since, gen := b.mailBaseline("acc", f); baseline != 50 || !since || gen != 0 {
-		t.Fatalf("cleared mailbox reset its baseline: %d, %v, generation %d", baseline, since, gen)
 	}
 }

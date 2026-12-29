@@ -181,7 +181,7 @@ func TestOwnerReplyPromisingWorkKeepsTheItemOpen(t *testing.T) {
 	// The connector reports the same reply on every collect: the offered to-do keeps the item open.
 	collectAndAdmit(h)
 	h.Service.inbox.Hold()
-	h.Service.inbox.settleAsked = map[string]time.Time{}
+	judgeAllAgain(&h.Service.inbox)
 	h.Service.inbox.Release()
 	h.settleAndWait()
 	h.Service.inbox.Hold()
@@ -205,7 +205,7 @@ func TestOwnerReplyReportedAgainChangesNothing(t *testing.T) {
 	if it.OwnerResponse == nil {
 		t.Fatal("the reply was not held")
 	}
-	if changed := h.Service.inbox.applyConnector("example", "", []connector.InboxThing{again}, time.Now()); len(changed) != 0 {
+	if changed := h.Service.inbox.bare().ApplyConnector("example", "", []connector.InboxThing{again}, time.Now()); len(changed) != 0 {
 		t.Fatalf("the same reply changed %d items", len(changed))
 	}
 	if !it.Open() {
@@ -265,7 +265,7 @@ func TestOwnerReplyThatResolvesFilesAndStaysReopened(t *testing.T) {
 	}
 	collectAndAdmit(h) // the connector reports the same reply again
 	h.Service.inbox.Hold()
-	h.Service.inbox.settleAsked = map[string]time.Time{}
+	judgeAllAgain(&h.Service.inbox)
 	h.Service.inbox.Release()
 	h.settleAndWait()
 	h.Service.inbox.Hold()
@@ -278,7 +278,7 @@ func TestOwnerReplyThatResolvesFilesAndStaysReopened(t *testing.T) {
 	lark.things = []connector.InboxThing{replied(at, "已经发你了", "3")}
 	collectAndAdmit(h)
 	h.Service.inbox.Hold()
-	h.Service.inbox.settleAsked = map[string]time.Time{}
+	judgeAllAgain(&h.Service.inbox)
 	h.Service.inbox.Release()
 	h.settleAndWait()
 	h.Service.inbox.Hold()
@@ -324,7 +324,7 @@ func TestOwnerReactionToARealRequestStaysOpen(t *testing.T) {
 	collectAndAdmit(h)
 	h.settleAndWait()
 	h.Service.inbox.Hold()
-	h.Service.inbox.settleAsked = map[string]time.Time{}
+	judgeAllAgain(&h.Service.inbox)
 	h.Service.inbox.Release()
 	h.settleAndWait()
 	h.Service.inbox.Hold()
@@ -449,7 +449,7 @@ func TestOwnerReplyWithReplyDraftJudgesAndClearsDraft(t *testing.T) {
 
 			collectAndAdmit(h)
 			h.Service.inbox.Hold()
-			h.Service.inbox.settleAsked = map[string]time.Time{}
+			judgeAllAgain(&h.Service.inbox)
 			h.Service.inbox.Release()
 			h.settleAndWait()
 			h.Service.inbox.Hold()
@@ -499,7 +499,7 @@ func TestOwnerReplyWithReplyDraftJudgesAndClearsDraft(t *testing.T) {
 		h.settleAndWait()
 		collectAndAdmit(h)
 		h.Service.inbox.Hold()
-		h.Service.inbox.settleAsked = map[string]time.Time{}
+		judgeAllAgain(&h.Service.inbox)
 		h.Service.inbox.Release()
 		h.settleAndWait()
 
@@ -545,7 +545,7 @@ func TestOwnerReplyWithReplyDraftCommittedReplacesWithTodoIdempotently(t *testin
 			// Repeat collect + settle pass while SuggestTodo is waiting: no re-ask, SuggestTodo untouched.
 			collectAndAdmit(h)
 			h.Service.inbox.Hold()
-			h.Service.inbox.settleAsked = map[string]time.Time{}
+			judgeAllAgain(&h.Service.inbox)
 			h.Service.inbox.Release()
 			h.settleAndWait()
 			h.Service.inbox.Hold()
@@ -558,7 +558,7 @@ func TestOwnerReplyWithReplyDraftCommittedReplacesWithTodoIdempotently(t *testin
 			// Dismiss the SuggestTodo manually; repeating the same reply position must not re-ask or re-offer.
 			h.Service.inbox.Hold()
 			it.Suggestion = nil
-			h.Service.inbox.settleAsked = map[string]time.Time{}
+			judgeAllAgain(&h.Service.inbox)
 			h.Service.inbox.Release()
 			collectAndAdmit(h)
 			h.settleAndWait()
@@ -635,7 +635,7 @@ func TestOwnerReactionWithReplyDraftIsJudged(t *testing.T) {
 		collectAndAdmit(h)
 		h.settleAndWait()
 		h.Service.inbox.Hold()
-		h.Service.inbox.settleAsked = map[string]time.Time{}
+		judgeAllAgain(&h.Service.inbox)
 		h.Service.inbox.Release()
 		h.settleAndWait()
 
@@ -776,7 +776,7 @@ func TestOwnerReplyRealSuggestionRejectAndInstructNotFiledByRepeat(t *testing.T)
 		// Repeating the same DoneReplied report while the rejection turn is running must NOT file the item.
 		collectAndAdmit(h)
 		h.Service.inbox.Hold()
-		h.Service.inbox.settleAsked = map[string]time.Time{}
+		judgeAllAgain(&h.Service.inbox)
 		h.Service.inbox.Release()
 		h.settleAndWait()
 
@@ -843,7 +843,7 @@ func TestOwnerReplyRealSuggestionRejectAndInstructNotFiledByRepeat(t *testing.T)
 			// Repeat collect while the rejection / rewrite turn runs: must NOT fall through to settleThing.
 			collectAndAdmit(h)
 			h.Service.inbox.Hold()
-			h.Service.inbox.settleAsked = map[string]time.Time{}
+			judgeAllAgain(&h.Service.inbox)
 			h.Service.inbox.Release()
 			h.settleAndWait()
 
@@ -1087,7 +1087,7 @@ func TestOwnerResponseOnDemandDraftRejectedHistoryAndTombstones(t *testing.T) {
 }
 
 // If a fresh /draft replaces the suggestion version while judgeOwnerResponse waits on the model, the stale verdict is
-// discarded, the newer draft stays intact, and settleAgain schedules re-evaluation on the next pass.
+// discarded, the newer draft stays intact, and the item is left for re-evaluation on the next pass.
 func TestOwnerResponseConcurrentDraftDuringJudgeDiscardsStaleVerdict(t *testing.T) {
 	h, lark, m, it, at := ownerHub(t, `{"state":"replied","reason":"已答复"}`)
 	h.Service.inbox.Hold()
@@ -1109,13 +1109,12 @@ func TestOwnerResponseConcurrentDraftDuringJudgeDiscardsStaleVerdict(t *testing.
 	h.settleAndWait()
 	h.Service.inbox.Hold()
 	open1, sug1 := it.Open(), record.CurrentSuggestion(it)
-	_, stillAsked := h.Service.inbox.settleAsked[it.ID]
 	h.Service.inbox.Release()
-	if !open1 || sug1 == nil || sug1.Version != 3 || sug1.Text != "示例：并发新草稿" || stillAsked {
-		t.Fatalf("concurrent draft overwritten: open=%v sug=%+v stillAsked=%v", open1, sug1, stillAsked)
+	if !open1 || sug1 == nil || sug1.Version != 3 || sug1.Text != "示例：并发新草稿" {
+		t.Fatalf("concurrent draft overwritten: open=%v sug=%+v", open1, sug1)
 	}
 
-	// Next pass runs immediately because settleAgain cleared settleAsked, and settles v3 cleanly.
+	// Next pass runs immediately because the race left it to be judged again, and settles v3 cleanly.
 	h.settleAndWait()
 	h.Service.inbox.Hold()
 	open2, sug2 := it.Open(), record.CurrentSuggestion(it)

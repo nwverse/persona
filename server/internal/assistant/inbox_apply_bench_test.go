@@ -53,12 +53,12 @@ func BenchmarkInboxApply(b *testing.B) {
 	chats, threads := benchCollection(now)
 	b.Run("feishu", func(b *testing.B) {
 		for b.Loop() {
-			ib.applyMigrated("lark", chats, now)
+			ib.bare().ApplyMigrated("lark", chats, now)
 		}
 	})
 	b.Run("connector", func(b *testing.B) {
 		for b.Loop() {
-			ib.applyConnector("github", "GitHub", threads, now)
+			ib.bare().ApplyConnector("github", "GitHub", threads, now)
 		}
 	})
 }

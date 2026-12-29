@@ -38,7 +38,7 @@ func TestLarkCLIDMTriageSeparatesLatestMessageFromResolvedHistory(t *testing.T) 
 						Sender: "Example peer", Preview: preview, Context: text, At: at, Last: last, CanReply: true}
 				}
 				h.Service.inbox.Hold()
-				h.Service.inbox.applyConnector("larkcli", "Lark", []connector.InboxThing{
+				h.Service.inbox.bare().ApplyConnector("larkcli", "Lark", []connector.InboxThing{
 					thing("om_old", "Thanks, I can see it.", history, now.Add(-time.Hour)),
 				}, now)
 				it := openItems(h)[0]
@@ -49,7 +49,7 @@ func TestLarkCLIDMTriageSeparatesLatestMessageFromResolvedHistory(t *testing.T) 
 				}
 
 				h.Service.inbox.Hold()
-				h.Service.inbox.applyConnector("larkcli", "Lark", []connector.InboxThing{
+				h.Service.inbox.bare().ApplyConnector("larkcli", "Lark", []connector.InboxThing{
 					thing("om_new", tc.latest, history+"\nExample peer: "+tc.latest, now),
 				}, now)
 				items := openItems(h)
@@ -151,7 +151,7 @@ func TestLarkDMLatestPreviewDoesNotChangeNonTriageInputs(t *testing.T) {
 				Agent:     &InboxAgent{State: AgentQueued, Task: "Check the screenshot"}}
 			h.Service.inbox.look().Items()[it.ID] = it
 			plain := prompts.InboxItem{Language: answerLanguage(locale), Source: it.Source, Kind: it.Kind, Context: it.Context,
-				Described: h.Service.inbox.kindWords(it.Source, it.Kind)}
+				Described: h.Service.inbox.sources.KindWords(it.Source, it.Kind)}
 
 			model, calls := captureModel(t, "I will check.")
 			h.in.models[purposeDraft] = model

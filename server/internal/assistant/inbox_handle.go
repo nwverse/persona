@@ -13,12 +13,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext/history"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
 	"github.com/nwverse/persona/server/internal/assistant/task/links/linksadapt"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -51,9 +53,6 @@ func inboxItemDebounceEnabled(b *inboxBook, it *InboxItem, cfg InboxAgentConfig,
 	return it != nil && inboxautoagent.ChatDebounceDuration(it.Kind, it.Lark != nil, it.Lark != nil && it.Lark.IsGroup,
 		it.Group != nil, it.Mail != nil, it.Doc != nil, it.Moment != nil, inboxItemCooldownRemaining(b, it, cfg, now), cfg) > 0
 }
-func (b *inboxBook) noteOwnerChatActive(it *InboxItem, at, now time.Time) {
-	b.activeChats.Record(it.ChatKey(), at, now)
-}
 
 // escalate hands the manager its work, under b.mu: a newly triaged Needs you event (recent) gets a processing
 // conversation (queued); new content of an event that has one — being handled, or triaged Needs you again — is sent into
@@ -70,7 +69,7 @@ func (b *inboxBook) escalateWithPolicy(since, now time.Time, policy record.Reply
 func (b *inboxBook) escalateWithPolicyAndDebounce(since, now time.Time, policy record.ReplyPolicySpec, rawPolicy *assistantwire.InboxReplyPolicyConfig, cfg InboxAgentConfig, only ...inboxMove) (changed, taskWrites []*ledger.Write) {
 	var among func(id, last string) bool
 	if len(only) > 0 {
-		among = func(id, last string) bool { return slices.Contains(only, inboxMove{id, last}) }
+		among = func(id, last string) bool { return slices.Contains(only, source.NewMove(id, last)) }
 	}
 	return b.Escalate(since, now, policy, rawPolicy, cfg, func(it *InboxItem) time.Duration { return inboxItemCooldownRemaining(b, it, cfg, now) }, among)
 }
@@ -184,7 +183,7 @@ func (s *Service) deliverNotes(ctx context.Context, it *InboxItem) {
 	}
 	defer d.Close(ctx)
 	// Reauthorize the current item and merged members after any quarantine rollback.
-	allowed, visibilityErr := s.inboxVisibilityModelAllowed(ctx, it)
+	allowed, visibilityErr := s.inboxItemModelAllowed(ctx, it.ID)
 	if visibilityErr != nil || !allowed || ctx.Err() != nil {
 		return
 	}
@@ -494,17 +493,12 @@ func inboxDraftContext(ctx context.Context, s *Service, snap inboxcontext.ItemSn
 // handling it; a model that fails leaves the event unlinked. w is the item's write not saved yet (nil: none): the link
 // joins that write while the item still holds it (a concurrent move keeps the write from being undone over it).
 func (s *Service) linkTaskFor(ctx context.Context, it *InboxItem, tasks []prompts.InboxTask, w *ledger.Write) bool {
-	b := &s.inbox
-	b.Hold()
-	if it.Agent == nil || it.ExternallyRouted() || !it.TaskLinkEligible() {
-		b.Release()
+	j, ok := s.inboxLinks().Judging(it)
+	if !ok {
 		return false
 	}
-	priorTodo, version := it.Agent.TodoID, it.Last
-	src, title, rawURL, prov := inboxItemLinkMeta(it)
-	b.Release()
-	if priorTodo != "" {
-		if t, ok := s.todoNow(priorTodo); ok && taskOpen(t) {
+	if j.Prior() != "" {
+		if t, ok := s.todoNow(j.Prior()); ok && taskOpen(t) {
 			return false
 		}
 	}
@@ -516,43 +510,17 @@ func (s *Service) linkTaskFor(ctx context.Context, it *InboxItem, tasks []prompt
 		}
 		return false
 	}
-	if id == "" {
+	if id == "" || !s.inboxLinks().Judges(j) {
 		return false
 	}
-	linkStale := func() bool {
-		return b.Held().Items()[it.ID] != it || !it.Open() || it.Last != version || it.Agent == nil ||
-			it.Agent.TodoID != priorTodo || it.ExternallyRouted() || !it.TaskLinkEligible()
-	}
-	b.Hold()
-	stale := linkStale()
-	b.Release()
-	if stale {
-		return false
-	}
+	src, title, rawURL, prov := j.Ref().Parts()
 	_, blocked, preserved, persistErr := taskapp.PersistGovernedInboxLink(ctx, s.store(), id, it.ID, src, title, rawURL, prov,
 		links.SourceKindJudge(), links.AuthorityAutomatic(), linksadapt.ConfidenceFromRaw(conf), time.Now().UTC())
 	if persistErr != nil {
 		s.logf("inbox: persist judged link %s -> %s: %v", it.ID, id, persistErr)
 		return false
 	}
-	if blocked {
-		return false
-	}
-	b.Hold()
-	defer b.Release()
-	if linkStale() {
-		return false
-	}
-	b.Relist(it.ID)
-	if preserved {
-		held := w != nil && b.Holds(w)
-		it.Agent.TodoID, it.Agent.TaskMatchOf, it.Agent.TaskMatchHigh = id, "", false
-		if held {
-			b.Settle(w)
-		}
-	}
-	// Unconfirmed judge suggestions stay in task_links only and never populate it.Agent.TodoID.
-	return true
+	return !blocked && s.inboxLinks().Judged(j, id, preserved, w)
 }
 
 // judgeInboxTask is the task the judge links item it to, among tasks (inbox_task_scope.go).
@@ -562,19 +530,16 @@ func (s *Service) judgeInboxTask(ctx context.Context, it *InboxItem, tasks []pro
 }
 
 func (s *Service) judgeInboxAssociation(ctx context.Context, it *InboxItem, tasks []prompts.InboxTask, routing bool, operation string) (string, string, bool, error) {
-	b := &s.inbox
-	b.Hold()
-	if !it.TaskLinkEligible() {
-		b.Release()
+	asked := s.inbox.CopyOf(it)
+	if !asked.TaskLinkEligible() {
 		return "", "", false, nil
 	}
-	sc := inboxScopeOf(it)
-	prs, _ := inboxItemPRs(it)
-	b.Release()
-	if tasks = s.scopeInboxTasks(sc, tasks); len(tasks) == 0 {
+	repo, keys := inboxlink.Scope(&asked)
+	prs, _ := inboxlink.PRs(&asked)
+	if tasks = s.scopeInboxTasks(repo, keys, tasks); len(tasks) == 0 {
 		return "", "", false, nil
 	}
-	allowed, visibilityErr := s.inboxVisibilityModelAllowed(ctx, it)
+	allowed, visibilityErr := s.inboxItemModelAllowed(ctx, it.ID)
 	if visibilityErr != nil {
 		return "", "", false, visibilityErr
 	}
@@ -583,10 +548,9 @@ func (s *Service) judgeInboxAssociation(ctx context.Context, it *InboxItem, task
 	}
 	hello := s.hello(ctx)
 	language := answerLanguage(hello.Locale)
-	b.Hold()
-	input := prompts.RenderInboxJudgeInput(prompts.InboxJudgeInput{Language: language, Summary: it.Summary, Item: b.promptItemIn(it, language), Tasks: tasks})
-	eventText := taskapp.FoldSpace(strings.Join([]string{it.Title, it.Preview, it.Context}, "\n"))
-	b.Release()
+	asked = s.inbox.CopyOf(it)
+	input := prompts.RenderInboxJudgeInput(prompts.InboxJudgeInput{Language: language, Summary: asked.Summary, Item: s.inbox.promptItemIn(&asked, language), Tasks: tasks})
+	eventText := taskapp.FoldSpace(strings.Join([]string{asked.Title, asked.Preview, asked.Context}, "\n"))
 	system := prompts.RenderInboxJudge(prompts.InboxJudge{Language: language, Owner: inboxPromptOwner(hello),
 		Rules: s.inboxConfig(ctx).AgentRules, Routing: routing})
 	var out struct {

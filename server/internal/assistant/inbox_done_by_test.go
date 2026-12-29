@@ -153,7 +153,7 @@ func TestInboxConnectorDoneBy(t *testing.T) {
 				Connector: &InboxConnector{Thread: "t1"}}
 			h.Service.inbox.Hold()
 			h.Service.inbox.look().Items()[it.ID] = it
-			changed := h.Service.inbox.settleThing(it, connector.InboxThing{Thread: "t1", Kind: "review_requested", Last: "1", Done: tc.done}, now)
+			changed := h.Service.inbox.bare().SettleThing(it, connector.InboxThing{Thread: "t1", Kind: "review_requested", Last: "1", Done: tc.done}, now)
 			h.Service.inbox.Release()
 			if !changed || it.DoneBy != tc.done {
 				t.Fatalf("settled=%v done_by=%q chain=%+v", changed, it.DoneBy, it.Chain)

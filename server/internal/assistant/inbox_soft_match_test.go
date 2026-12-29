@@ -454,10 +454,8 @@ func TestInboxInferredHandoffCannotOverwriteConcurrentTaskLink(t *testing.T) {
 	if task.InboxItem != it.ID {
 		t.Fatalf("matching handoff not selected: %+v", task)
 	}
-	s.inbox.Hold()
-	defer s.inbox.Release()
 	it.Agent = &InboxAgent{TodoID: "another-task"}
-	if err := s.inbox.checkTaskInbox("chat", task); err == nil {
+	if err := s.inboxLinks().Check("chat", inboxPlanOf(task)); err == nil {
 		t.Fatal("inferred handoff accepted a task link acquired after matching")
 	}
 }
@@ -500,9 +498,7 @@ func TestInboxInferredHandoffKeepsEquivalentTopicSelection(t *testing.T) {
 	if task.InboxItem != it.ID || task.InboxMatch == "" {
 		t.Fatalf("matching handoff lost: %+v", task)
 	}
-	s.inbox.Hold()
-	defer s.inbox.Release()
-	if err := s.inbox.checkTaskInbox("chat", task); err != nil {
+	if err := s.inboxLinks().Check("chat", inboxPlanOf(task)); err != nil {
 		t.Fatalf("equivalent topic rejected: %v", err)
 	}
 }

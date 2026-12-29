@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -2718,7 +2719,7 @@ func TestInboxReplyPolicyRecoveredQueueUsesSelectedActivity(t *testing.T) {
 	h.Service.inbox.Release()
 
 	policy := record.CompileReplyPolicy(cfg)
-	only := []inboxMove{{selected.ID, selected.Last}, {unrelated.ID, "obsolete"}}
+	only := []inboxMove{source.NewMove(selected.ID, selected.Last), source.NewMove(unrelated.ID, "obsolete")}
 	h.Service.gateReplyPolicyQueue(context.Background(), policy, time.Time{}, only...)
 	writes := h.Service.inbox.escalateWithPolicy(time.Time{}, time.Now(), policy, only...)
 	if calls() != 1 || selected.ReplyPolicy == nil || unrelated.ReplyPolicy != nil {
@@ -2917,7 +2918,7 @@ func replyPolicyRefreshedMailSurvivor(t *testing.T, readBody bool) *InboxItem {
 	survivor := &InboxItem{ID: "mail:review11:survivor", Source: "mail", Kind: KindMail, Account: account.ID,
 		Last: "8", BodyOf: "8", TriagedAt: "8", Context: "Original ordinary survivor body\n\n" + memberMarker,
 		Count: 2, StartedAt: base, UpdatedAt: base, Tier: TierAction,
-		Mail:                &InboxMail{AccountID: account.ID, Mailbox: "INBOX", UIDs: []uint32{8}, Thread: mailThread(subject, from.Email)},
+		Mail:                &InboxMail{AccountID: account.ID, Mailbox: "INBOX", UIDs: []uint32{8}, Thread: source.MailThread(subject, from.Email)},
 		MergedFrom:          []InboxMergeRef{{ID: "mail:review11:member", Source: "mail"}},
 		ReplyContentSources: []string{"mail"}}
 	member := &InboxItem{ID: "mail:review11:member", Source: "mail", Kind: KindMail, Account: account.ID,
@@ -2929,14 +2930,14 @@ func replyPolicyRefreshedMailSurvivor(t *testing.T, readBody bool) *InboxItem {
 	h.in.mail = &fakeMail{bodies: map[uint32]assistantwire.InboxMailMessage{9: message}}
 	summary := assistantwire.InboxMailSummary{Mailbox: "INBOX", UID: 9, Subject: subject, From: from, To: to,
 		Date: message.Date, Snippet: "Ordinary survivor-only snippet"}
-	changed := h.Service.inbox.applyMail(account, []assistantwire.InboxMailSummary{summary}, now)
+	changed := h.Service.inbox.sources.Mail(account, []assistantwire.InboxMailSummary{summary}, now)
 	h.Service.inbox.Hold()
 	h.Service.inbox.FollowMerged(changed, now)
 	h.Service.inbox.Release()
 	if survivor.Last != "9" {
 		t.Fatalf("mail fixture did not refresh the survivor: last=%q", survivor.Last)
 	}
-	if readBody && !h.Service.readMailBody(t.Context(), account, survivor) {
+	if readBody && !h.Service.readMailBody(t.Context(), account, mailBodyOf(survivor)) {
 		t.Fatal("mail fixture could not read the refreshed survivor body")
 	}
 	return survivor
@@ -3037,8 +3038,8 @@ func TestInboxReplyPolicyMetadataOnlyMemberUpdateDoesNotReopenSurvivor(t *testin
 		Tier: TierAction, TriagedAt: "member-1", MergedInto: survivor.ID, Connector: &InboxConnector{Thread: "member"}}
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[member.ID] = survivor, member
-	changed := h.Service.inbox.applyConnector("synthetic", "Renamed connector", nil, time.Now())
-	if !containsItem(changed, survivor) || !containsItem(changed, member) || member.TakeReceived() {
+	changed := h.Service.inbox.bare().ApplyConnector("synthetic", "Renamed connector", nil, time.Now())
+	if !source.Contains(changed, survivor) || !source.Contains(changed, member) || member.TakeReceived() {
 		h.Service.inbox.Release()
 		t.Fatalf("test setup did not create a metadata-only update for both rows: changed=%+v", changed)
 	}
@@ -3076,7 +3077,7 @@ func TestInboxReplyPolicyClippedSurvivorRefreshStaysTruncated(t *testing.T) {
 		t.Helper()
 		h.Service.inbox.Hold()
 		defer h.Service.inbox.Release()
-		h.Service.inbox.applyConnector("synthetic", "", []connector.InboxThing{{Thread: "survivor", Kind: KindDM, Title: "Synthetic thread",
+		h.Service.inbox.bare().ApplyConnector("synthetic", "", []connector.InboxThing{{Thread: "survivor", Kind: KindDM, Title: "Synthetic thread",
 			Sender: "Example contact", Preview: context, Context: context, At: at, Last: last}}, time.Now())
 		if survivor.Last != last || !strings.HasPrefix(survivor.Context, member.Context) {
 			t.Fatalf("test setup: the survivor was not refreshed to %s with its member text first: last=%s", last, survivor.Last)
@@ -3111,12 +3112,12 @@ func TestInboxReplyPolicyCompleteMailBodyWithHeadersIsNotTruncated(t *testing.T)
 	const bodyRunes = 2950
 	body := strings.Repeat("x", bodyRunes)
 	h.in.mail = &fakeMail{bodies: map[uint32]assistantwire.InboxMailMessage{9: {From: from, To: to, Subject: subject, Date: summary.Date, Text: body}}}
-	items := h.Service.inbox.applyMail(account, []assistantwire.InboxMailSummary{summary}, now)
+	items := h.Service.inbox.sources.Mail(account, []assistantwire.InboxMailSummary{summary}, now)
 	if len(items) != 1 {
 		t.Fatalf("mail fixture produced %d items, want one", len(items))
 	}
 	it := items[0]
-	if !h.Service.readMailBody(t.Context(), account, it) || it.BodyOf != it.Last || utf8.RuneCountInString(it.Context) <= 3000 {
+	if !h.Service.readMailBody(t.Context(), account, mailBodyOf(it)) || it.BodyOf != it.Last || utf8.RuneCountInString(it.Context) <= 3000 {
 		t.Fatalf("test setup did not create a complete body whose formatted context exceeds the limit: body_of=%q last=%q context_runes=%d",
 			it.BodyOf, it.Last, utf8.RuneCountInString(it.Context))
 	}
@@ -3360,10 +3361,8 @@ func TestInboxReplyPolicyInitiallyOutOfScopeQueueStaysLegacy(t *testing.T) {
 	it.Agent = &InboxAgent{State: AgentQueued}
 	h.Service.inbox.look().Items()[it.ID] = it
 	policy := record.CompileReplyPolicy(cfg)
-	h.Service.inbox.Hold()
-	needs := h.Service.inbox.needsReplyPolicyQueueCheckLocked(it, policy, time.Now().Add(-time.Hour))
+	needs := len(h.Service.inbox.UnjudgedQueue(policy, time.Now().Add(-time.Hour), nil)) > 0
 	allowed := record.ReplyPolicyAllowsQueue(it, policy)
-	h.Service.inbox.Release()
 	if needs || !allowed || it.ReplyPolicy != nil || calls() != 0 {
 		t.Fatalf("initially out-of-scope queue lost legacy behavior: needs=%t allowed=%t snapshot=%+v classifier_calls=%d", needs, allowed, it.ReplyPolicy, calls())
 	}
@@ -3522,17 +3521,14 @@ func TestInboxReplyPolicyHandledTruncatedRowStillNeedsQueueClassification(t *tes
 	h := agentHub(t)
 	it := replyPolicyTestItem("lark:review13-handled-truncated", "100", "Synthetic already-handled truncated row")
 	it.Agent = &InboxAgent{State: AgentSkipped, SessionID: "s1", Of: it.Last}
-	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[it.ID] = it
 	it.SetHandling(HandlingDone, "", time.Now().UTC())
 	policy := record.CompileReplyPolicy(replyPolicyTestConfig())
-	if h.Service.inbox.needsReplyPolicyQueueCheckLocked(it, policy, time.Now().Add(-time.Hour)) {
+	if len(h.Service.inbox.UnjudgedQueue(policy, time.Now().Add(-time.Hour), nil)) > 0 {
 		t.Fatal("test setup did not make the complete handled row ineligible for queue classification")
 	}
 	it.ReplyContextTruncated = true
-	needs := h.Service.inbox.needsReplyPolicyQueueCheckLocked(it, policy, time.Now().Add(-time.Hour))
-	h.Service.inbox.Release()
-	if !needs {
+	if len(h.Service.inbox.UnjudgedQueue(policy, time.Now().Add(-time.Hour), nil)) != 1 {
 		t.Fatal("already-handled truncated row skipped the queue classification pass")
 	}
 }

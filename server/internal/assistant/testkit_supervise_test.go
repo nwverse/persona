@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
@@ -1321,9 +1322,9 @@ func linkedItem(s *Service, id, todo, last, preview string, count int) *InboxIte
 
 // receive puts a new batch of count messages into it, as a source's round does (noteReceived), and the twin's pass takes it (escalate: Of). Under b.mu.
 func receive(b *inboxBook, it *InboxItem, last, preview string, count int) {
-	prev := seenOf(it)
+	prev := source.SeenOf(it)
 	it.Last, it.Preview, it.Count, it.TriagedAt = last, preview, it.Count+count, last
-	b.noteReceived(it, prev, nil)
+	b.bare().NoteReceived(it, prev, nil)
 	it.Agent.Of = last
 }
 

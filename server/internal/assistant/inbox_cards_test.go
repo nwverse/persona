@@ -162,7 +162,7 @@ func TestMessageCardsFromSourceReplyAreFiled(t *testing.T) {
 	}
 	at := time.Now().Add(time.Second).UTC()
 	h.Service.inbox.Hold()
-	settled := h.Service.inbox.settleThing(it, connector.InboxThing{Done: connector.DoneReplied}, at)
+	settled := h.Service.inbox.bare().SettleThing(it, connector.InboxThing{Done: connector.DoneReplied}, at)
 	h.Service.inbox.Release()
 	if !settled {
 		t.Fatal("source reply did not file the item")

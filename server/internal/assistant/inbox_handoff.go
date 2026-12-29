@@ -309,24 +309,16 @@ func (s *Service) handoffLarkMentions(ctx context.Context, only ...string) {
 }
 
 func (s *Service) forwardLarkMentions(ctx context.Context, only ...string) {
-	b := &s.inbox
 	type pending struct{ id, text, op string }
 	var todo []pending
-	b.Hold()
-	for _, it := range b.Held().Items() {
-		if len(only) > 0 && !slices.Contains(only, it.ID) {
-			continue
-		}
-		if it.Source != "larkcli" || it.Kind != "bot_handoff" || !it.Open() || it.Context == "" {
-			continue
-		}
+	for _, it := range s.inbox.sources.Copies(func(it *InboxItem) bool {
+		return (len(only) == 0 || slices.Contains(only, it.ID)) && it.Source == "larkcli" && it.Kind == "bot_handoff" && it.Open() && it.Context != ""
+	}) {
 		op := namedClientID("lark bot handoff\n" + it.ID + "\n" + it.Last)
-		if handoffOp(it, op) == nil {
+		if handoffOp(&it, op) == nil {
 			todo = append(todo, pending{it.ID, prompts.RenderLarkBotHandoff(it.Context), op})
 		}
 	}
-	b.Release()
-	slices.SortFunc(todo, func(a, b pending) int { return strings.Compare(a.id, b.id) })
 	for _, p := range todo {
 		if ctx.Err() != nil {
 			return
@@ -437,11 +429,9 @@ func (b *inboxBook) agentSourceRefLocked(it *InboxItem, larkDefault int) inboxco
 		return inboxcontext.NewMomentAgentSourceRef(it.Moment.PostID)
 	case it.Connector != nil:
 		var name, via, viaSource string
-		b.srcMu.RLock()
-		if v, ok := b.vias[it.Source]; ok {
-			name, via, viaSource = b.names[it.Source], v.connector, v.source
+		if v, ok := b.sources.Subscription(it.Source); ok {
+			name, via, viaSource = b.sources.Said(it.Source), v.Connector(), v.Source()
 		}
-		b.srcMu.RUnlock()
 		return inboxcontext.NewConnectorAgentSourceRef(it.Source, it.Connector.URL, it.Connector.ReplyTo, name, via, viaSource)
 	case it.Mail != nil && len(it.Mail.UIDs) > 0:
 		return inboxcontext.NewMailAgentSourceRef(it.Mail.AccountID, it.Mail.Mailbox, it.Mail.UIDs[len(it.Mail.UIDs)-1])

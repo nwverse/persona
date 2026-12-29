@@ -53,9 +53,9 @@ func filed(t *testing.T, do func(t *testing.T, file func(*Book, *item) (failed b
 	})
 	t.Run("many", func(t *testing.T) {
 		do(t, func(b *Book, it *item) bool {
-			b.Hold()
+			b.mu.Lock()
 			w := b.stage(it, "user")
-			b.Release()
+			b.mu.Unlock()
 			return b.SaveFilings(t.Context(), []*Filing{w})[it.ID]
 		})
 	})
@@ -80,10 +80,10 @@ func TestInboxFilingRollbackPrecedesQueuedHandlingSave(t *testing.T) {
 			once.Do(func() {
 				go func() {
 					defer close(saved)
-					b.Hold()
+					b.mu.Lock()
 					it.Title = "Concurrent title"
 					it.Agent.QueueNote(record.InboxNote{Name: prompts.NoteNewMessages, Text: "Queued update"})
-					b.Release()
+					b.mu.Unlock()
 					close(queued)
 					b.Save(context.Background(), []*item{it})
 				}()
@@ -112,8 +112,8 @@ func TestInboxFilingFailureKeepsConcurrentUpdates(t *testing.T) {
 		b, h, st := loaded(t, it)
 		agent, suggestion := it.Agent, it.Suggestion
 		st.put = func(context.Context, string, []byte) error {
-			b.Hold()
-			defer b.Release()
+			b.mu.Lock()
+			defer b.mu.Unlock()
 			it.Title, it.Recap = "Concurrent title", "Concurrent recap"
 			suggestion.Changes[0].Value = "review"
 			agent.QueueNote(record.InboxNote{Name: prompts.NoteNewMessages, Text: "Concurrent message"})
@@ -145,11 +145,11 @@ func TestInboxFilingFailureRestoresCappedChain(t *testing.T) {
 	filed(t, func(t *testing.T, file func(*Book, *item) bool) {
 		it := handled("item")
 		b, _, st := loaded(t, it)
-		b.Hold()
+		b.mu.Lock()
 		for len(it.Chain) < record.ChainMax {
 			b.ChainAdd(it, record.InboxChainEntry{Kind: record.ChainInstructed, Text: "Existing instruction"})
 		}
-		b.Release()
+		b.mu.Unlock()
 		before := b.state(it)
 		st.put = func(context.Context, string, []byte) error { return errDown }
 		if !file(b, it) || b.state(it) != before {
@@ -173,8 +173,8 @@ func TestInboxFilingSuccessKeepsNewerHandling(t *testing.T) {
 				var once sync.Once
 				st.put = func(_ context.Context, id string, data []byte) error {
 					once.Do(func() {
-						b.Hold()
-						defer b.Release()
+						b.mu.Lock()
+						defer b.mu.Unlock()
 						if it.Suggestion == nil || !it.Agent.Wake {
 							t.Error("the closure showed before its row was stored")
 						}
@@ -213,12 +213,12 @@ func TestInboxUnrelatedSaveExcludesPendingFilings(t *testing.T) {
 			b, _, st := loaded(t, it)
 			var pending []*Filing
 			// Hold the requests just before their save turn, without relying on mutex waiter scheduling.
-			b.Hold()
+			b.mu.Lock()
 			for range count {
 				pending = append(pending, b.stage(it, "user"))
 			}
 			it.Title = "Unrelated saved title"
-			b.Release()
+			b.mu.Unlock()
 			b.Save(t.Context(), []*item{it})
 			row := st.row(t, "item")
 			if !row.Open() || row.Title != "Unrelated saved title" || row.Suggestion == nil || !row.Agent.Wake || len(row.Chain) != 1 || row.ChainSeq != 1 {
@@ -238,9 +238,9 @@ func TestInboxUnrelatedSaveExcludesPendingFilings(t *testing.T) {
 func TestInboxNewerFilingCommitSupersedesOlderPendingWrite(t *testing.T) {
 	it := handled("item")
 	b, _, st := loaded(t, it)
-	b.Hold()
+	b.mu.Lock()
 	older, newer := b.stage(it, "user"), b.stage(it, "dismissed")
-	b.Release()
+	b.mu.Unlock()
 	if len(b.SaveFilings(t.Context(), []*Filing{newer})) != 0 {
 		t.Fatal("the newer filing failed")
 	}
@@ -259,13 +259,13 @@ func TestInboxFilingPreservesHandlingChangedBeforeSave(t *testing.T) {
 		t.Run(fmt.Sprint("fail=", fail), func(t *testing.T) {
 			it := handled("item")
 			b, h, st := loaded(t, it)
-			b.Hold()
+			b.mu.Lock()
 			w := b.stage(it, "user")
 			// A newer result lands after the request's action, before its row snapshot can acquire saving.
 			it.Agent = &record.InboxAgent{State: record.AgentDrafted, MachineID: "server", SessionID: "new-conversation", Draft: "New", Wake: true}
 			it.Suggestion = &record.InboxSuggestion{Version: 8, Kind: record.SuggestReply, Text: "New", At: time.Now().UTC()}
 			it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "server", SessionID: "new-conversation"}
-			b.Release()
+			b.mu.Unlock()
 			if fail {
 				st.put = func(context.Context, string, []byte) error { return errDown }
 			}
