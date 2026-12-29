@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"testing"
 )
 
@@ -69,24 +71,34 @@ func TestSharedProjectGrantBoundaries(t *testing.T) {
 }
 
 func TestSharedProjectCursorIsolation(t *testing.T) {
-	_, e := newFake(t)
-	for _, name := range []string{"first", "second"} {
-		retainComplete(t, e, fixtureGlobalRetain(name, "Global "+name, "shared_with_workers"))
-	}
+	f, e := newFake(t)
+	first := retainComplete(t, e, fixtureGlobalRetain("first", "Global first", "shared_with_workers"))
+	retainComplete(t, e, fixtureGlobalRetain("second", "Global second", "shared_with_workers"))
+	// The cursor includes ranking. Keep the fake's map iteration order out of the test.
+	f.mu.Lock()
+	f.recallOrder = slices.Sorted(maps.Keys(f.banks[first.BankID].units))
+	f.mu.Unlock()
 	env := entriesV2Params("", nil, "global")
 	env.Scope, env.Visibility, env.AllSharedProjects, env.Limit = "worker", "shared", true, 1
 	page, err := e.answerEntries(t.Context(), env)
-	if err != nil || !page.HasMore || !page.AllSharedProjects || page.After == "" {
+	if err != nil || len(page.Entries) != 1 || !page.HasMore || !page.AllSharedProjects || page.After == "" {
 		t.Fatal(page, err)
 	}
 	env.After = page.After
 	next, err := e.answerEntries(t.Context(), env)
-	if err != nil || !next.AllSharedProjects || len(next.Entries) != 1 {
+	if err != nil || !next.AllSharedProjects || len(next.Entries) != 1 || next.Entries[0].ID == page.Entries[0].ID {
 		t.Fatal(next, err)
 	}
 	// Both reads would see the same global facts. Only the grant changed.
 	env.AllSharedProjects = false
 	if _, err := e.answerEntries(t.Context(), env); err == nil {
 		t.Fatal("reused a cross-project cursor without the grant")
+	}
+	env.AllSharedProjects = true
+	f.mu.Lock()
+	slices.Reverse(f.recallOrder)
+	f.mu.Unlock()
+	if _, err := e.answerEntries(t.Context(), env); err == nil {
+		t.Fatal("reused a cursor after the provider changed the ranking")
 	}
 }
