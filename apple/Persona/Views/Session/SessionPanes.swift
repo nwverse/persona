@@ -195,6 +195,7 @@ struct TerminalPanel: View {
             #if os(iOS)
             feed.wantsNativeVT = TerminalPrefs.nativeVTRequested(stored: DeviceFeatureChannel.on(TerminalPrefs.nativeVT, feature: DeviceFeatureChannel.nativeTerminal))
             #endif
+            uploads.applyDebugSampleIfNeeded()
             #if DEBUG
             // `-terminalPages N`: load N pages of history once the screen is there (what scrolling up does).
             let pages = UserDefaults.standard.integer(forKey: "terminalPages")
@@ -907,7 +908,7 @@ private struct TerminalFeedFrame<Frame: View>: View {
 /// Sends what goes to the terminal in order, one request at a time; what is typed while one is out goes in the next
 /// (KeyBatcher), so fast typing costs a few requests, not one per key, and nothing overtakes anything.
 @MainActor final class KeyStream {
-    private var batch = KeyBatcher()
+    private lazy var batch = KeyBatcher()
     private var running = false
 
     func push(_ e: TerminalInputEvent, post: @escaping (_ keys: [String], _ text: String) async -> Void) {
