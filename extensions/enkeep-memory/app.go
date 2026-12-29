@@ -1875,9 +1875,11 @@ func (a *app) tick(ctx context.Context) {
 		a.startPass(ctx, kindOverview, lastWeek)
 		return
 	}
-	if weeklyDue && !pressureBlocked {
+	if weeklyDue {
 		if month := a.monthDue(monday, lastWeek); month != "" {
-			a.startPass(ctx, kindOverviewMonth, month)
+			if !pressureBlocked {
+				a.startPass(ctx, kindOverviewMonth, month)
+			}
 			return
 		}
 	}

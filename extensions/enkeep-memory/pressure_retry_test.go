@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/pressure"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
 )
@@ -132,6 +133,73 @@ func TestPressureHighSkipsSynthButAppliesRerunRequest(t *testing.T) {
 	a.c.St.Unlock()
 	if len(queued) != 1 || queued[0] != day {
 		t.Fatalf("applied rerun queue = %v, want [%s]", queued, day)
+	}
+}
+
+func TestPressureHighDefersMonthlyOverviewBeforeWeeklyReport(t *testing.T) {
+	a, pid, _ := overviewApp(t)
+	h := &notifyHub{}
+	a.hubAPI = h
+	a.hubLoc = time.UTC
+	a.c.OnPublish = nil
+	a.c.Cfg.DailyAt, a.c.Cfg.WeeklyAt = "", "03:00"
+	a.c.Cfg.FastMinutes, a.c.Cfg.BackfillDays, a.c.Cfg.RerunRange = 0, 0, ""
+	a.hubLoc = time.UTC
+
+	now := time.Date(2026, 11, 2, 9, 0, 0, 0, time.UTC) // first Monday; W44 needs the October overview.
+	a.c.Now = func() time.Time { return now }
+	lastWeek := curate.ISOWeek("2026-11-01")
+	actualMonday := time.Now().UTC().AddDate(0, 0, -int((time.Now().UTC().Weekday()+6)%7))
+	actualWeek := curate.ISOWeek(actualMonday.AddDate(0, 0, -1).Format("2006-01-02"))
+
+	a.c.St.Lock()
+	a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun(lastWeek))
+	if actualWeek != lastWeek {
+		a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun(actualWeek))
+	}
+	a.c.St.Unlock()
+	if err := a.ov.Update(func(s *overview.State) (bool, error) {
+		s.Weeks[lastWeek] = &overview.Run{Changed: []string{pid}}
+		s.Weeks[actualWeek] = &overview.Run{Changed: []string{pid}}
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if month := a.monthDue(time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC), lastWeek); month != "2026-10" {
+		t.Fatalf("monthDue = %q, want 2026-10", month)
+	}
+
+	src := &switchPressure{}
+	src.high.Store(true)
+	a.c.Pressure = src
+	var starts []string
+	a.startPassForTest = func(_ context.Context, kind, period string) bool {
+		starts = append(starts, kind+" "+period)
+		if kind == kindOverviewMonth {
+			if err := a.ov.Update(func(s *overview.State) (bool, error) {
+				s.Months[period] = &overview.Run{Changed: []string{pid}}
+				return true, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return true
+	}
+
+	a.tick(t.Context())
+	if len(starts) != 0 || len(h.sent) != 0 {
+		t.Fatalf("pressure high started work or sent report: starts=%v reports=%d", starts, len(h.sent))
+	}
+
+	src.high.Store(false)
+	a.tick(t.Context())
+	if len(starts) != 1 || starts[0] != kindOverviewMonth+" 2026-10" || len(h.sent) != 0 {
+		t.Fatalf("pressure release did not run monthly before report: starts=%v reports=%d", starts, len(h.sent))
+	}
+
+	a.tick(t.Context())
+	if len(starts) != 1 || len(h.sent) == 0 {
+		t.Fatalf("weekly report did not follow monthly completion: starts=%v reports=%d", starts, len(h.sent))
 	}
 }
 
