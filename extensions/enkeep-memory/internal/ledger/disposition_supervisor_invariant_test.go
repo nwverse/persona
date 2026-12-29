@@ -19,21 +19,22 @@ const (
 )
 
 type supInvSnapshot struct {
-	Text        string
-	CompactText string
-	Status      RuleStatus
-	ConfirmedBy string
-	HardReason  string
-	Scope       string
-	MergedInto  string
-	UserEdited  bool
+	Text                string
+	CompactText         string
+	Status              RuleStatus
+	ConfirmedBy         string
+	HardReason          string
+	Scope               string
+	MergedInto          string
+	UserEdited          bool
+	SupervisorDecidedAt string
 }
 
 func supInvSnap(r *LedgerRule) supInvSnapshot {
 	return supInvSnapshot{
 		Text: r.Text, CompactText: r.CompactText, Status: r.Status,
 		ConfirmedBy: r.ConfirmedBy, HardReason: r.HardReason, Scope: r.Scope,
-		MergedInto: r.MergedInto, UserEdited: r.UserEdited,
+		MergedInto: r.MergedInto, UserEdited: r.UserEdited, SupervisorDecidedAt: r.SupervisorDecidedAt,
 	}
 }
 
@@ -61,6 +62,12 @@ type supInvOutcome struct {
 	name           string
 	expectConflict bool
 	apply          func(t *testing.T, s *State, r *LedgerRule)
+}
+
+func supInvApply(t *testing.T, s *State, r *LedgerRule, outcome supInvOutcome) {
+	t.Helper()
+	outcome.apply(t, s, r)
+	r.SupervisorDecidedAt = supInvDecisionDay
 }
 
 func supInvOutcomes() []supInvOutcome {
@@ -130,7 +137,7 @@ func TestSupervisorInvariantDailyAccounting(t *testing.T) {
 				r.EvidenceCount = 1
 
 				before := s.Clone()
-				outcome.apply(t, s, r)
+				supInvApply(t, s, r, outcome)
 				// Rewrite normally refreshes compact text. Empty it after the decision so
 				// the daily fill-if-empty path is exercised for every outcome.
 				r.CompactText = ""
@@ -184,7 +191,7 @@ func TestSupervisorInvariantMapModelCompacts(t *testing.T) {
 			ordinary.ConfirmedBy = "evidence_auto"
 			ordinary.CompactText = ""
 			s := dispLedgerState(r, ordinary)
-			outcome.apply(t, s, r)
+			supInvApply(t, s, r, outcome)
 			r.CompactText = ""
 			before := supInvSnap(r)
 
@@ -223,7 +230,7 @@ func TestSupervisorInvariantDeterministicCompacts(t *testing.T) {
 				ordinary.ConfirmedBy = "evidence_auto"
 				ordinary.CompactText = ""
 				s := dispLedgerState(r, ordinary)
-				outcome.apply(t, s, r)
+				supInvApply(t, s, r, outcome)
 				r.CompactText = ""
 				before := supInvSnap(r)
 
@@ -254,7 +261,7 @@ func TestSupervisorInvariantAutomaticMerge(t *testing.T) {
 				ordinary.Origin = OriginExtracted
 				ordinary.ConfirmedBy = "evidence_auto"
 				s := dispLedgerState(supervised, ordinary)
-				outcome.apply(t, s, supervised)
+				supInvApply(t, s, supervised, outcome)
 				supervisedBefore := supInvSnap(supervised)
 				ordinaryBefore := supInvSnap(ordinary)
 
@@ -319,7 +326,7 @@ func TestSupervisorInvariantConflictSupersession(t *testing.T) {
 		t.Run(outcome.name, func(t *testing.T) {
 			target := supInvRule("lr-supervisor-conflict")
 			s, winner, st := supInvConflictState(target)
-			outcome.apply(t, s, target)
+			supInvApply(t, s, target, outcome)
 			before := supInvSnap(target)
 
 			props := s.ResolveConflicts(st, supInvAsOf)

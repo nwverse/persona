@@ -93,6 +93,7 @@ func TestDispositionHardMergeRequiresNamedOption(t *testing.T) {
 func TestRoutedDemotedRuleDoesNotReturnActiveOnDirectEvidence(t *testing.T) {
 	r := dispLedgerRule("rule-a", StatusDemoted)
 	r.ConfirmedBy = ConfirmedBySupervisor
+	r.SupervisorDecidedAt = "2026-12-29T00:00:00Z"
 	r.Scope = "project:synth"
 	e := &entry.Entry{ID: "entry-a", Facet: entry.Interaction, Type: "correction", Text: "Synthetic direct evidence",
 		Origin: entry.SelfReport, LedgerRef: r.ID, Last: "2026-12-29"}
@@ -157,6 +158,7 @@ func TestUndoNewRuleWithLaterEvidenceRefusesDeletion(t *testing.T) {
 func TestSupervisorHardSurvivesRollbackAndCountsExplicit(t *testing.T) {
 	r := dispLedgerRule("rule-a", StatusHard)
 	r.ConfirmedBy = ConfirmedBySupervisor
+	r.SupervisorDecidedAt = "2026-12-29T00:00:00Z"
 	r.HardReason = HardSupervisorConfirmed
 	r.PromotionBasis = &PromotionBasis{Method: PromotionMethod2w2sRelaxed}
 	s := dispLedgerState(r)

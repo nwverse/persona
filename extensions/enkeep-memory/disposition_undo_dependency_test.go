@@ -17,7 +17,15 @@ func depHarden(t *testing.T, a *app, r *ledger.LedgerRule, correctionID string, 
 		d.CorrectionIDs = []string{correctionID}
 	}
 	if len(drops) > 0 {
+		d.Action = "merge"
+		d.KeepID = r.ID
+		d.RuleID = ""
 		d.DropIDs = drops
+		d.ExpectedRevision = nil
+		d.ExpectedRevisions = map[string]uint64{}
+		for _, id := range append([]string{r.ID}, drops...) {
+			d.ExpectedRevisions[id] = a.ledgerSnapshot().Rules[id].Revision
+		}
 	}
 	out, err := callDecide(a, d)
 	if err != nil {
@@ -105,7 +113,7 @@ func TestUndoDependencyThreeBatchesNewestFirst(t *testing.T) {
 	before := a.ledgerSnapshot().Clone().Rules
 	opA := depHarden(t, a, r1, e.ID)
 	opB := depHarden(t, a, r2, e.ID, r1.ID)
-	opC := depHarden(t, a, r1, e.ID, r2.ID)
+	opC := depHarden(t, a, r2, e.ID)
 	depBlocked(t, a, opA, opC, opB)
 	if err := callUndo(a, opC); err != nil {
 		t.Fatal(err)
