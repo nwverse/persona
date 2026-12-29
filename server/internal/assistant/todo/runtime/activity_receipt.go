@@ -1,0 +1,99 @@
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+)
+
+// activityReceipt is shared by all tasks observing the same pull request and
+// failing checks. Their local episode clocks can start on different polls.
+type activityReceipt struct {
+	First     time.Time
+	Latest    time.Time
+	Owner     string
+	Muted     bool
+	Filed     bool
+	HandedOff bool
+}
+
+func (r activityReceipt) Observe(at, recovered time.Time) activityReceipt {
+	if r.First.IsZero() || recovered.After(r.Latest) {
+		return activityReceipt{First: at, Latest: at}
+	}
+	if at.After(r.Latest) {
+		r.Latest = at
+	}
+	return r
+}
+
+// RouteActivity pins the Inbox row before saving it and the recipient before
+// delivery. Both callbacks must be idempotent. They run outside transactions.
+// The observation claim or the outbox can resume after either callback fails.
+func (o Outbox) RouteActivity(ctx context.Context, key string, at, recovered time.Time, owner string, filter bool, file func(time.Time) (bool, error), deliver func() error) error {
+	var r activityReceipt
+	if _, err := o.settings.Setting(ctx, key, &r); err != nil {
+		return err
+	}
+	if at.Before(r.First) || r.Observe(at, recovered).HandedOff {
+		return nil
+	}
+	update := func(change func(*activityReceipt)) error {
+		raw, err := o.settings.UpdateSetting(ctx, key, func(raw json.RawMessage) (json.RawMessage, error) {
+			var current activityReceipt
+			if len(raw) > 0 {
+				if err := json.Unmarshal(raw, &current); err != nil {
+					return nil, err
+				}
+			}
+			if !at.Before(current.First) {
+				change(&current)
+			}
+			return json.Marshal(current)
+		})
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(raw, &r)
+	}
+	if err := update(func(v *activityReceipt) { *v = v.Observe(at, recovered) }); err != nil {
+		return err
+	}
+	if at.Before(r.First) || r.HandedOff {
+		return nil
+	}
+	first := r.First
+	muted := r.Muted
+	if !r.Filed {
+		var err error
+		muted, err = file(first)
+		if err != nil {
+			return err
+		}
+	}
+	if err := update(func(v *activityReceipt) {
+		if !first.Equal(v.First) || v.HandedOff {
+			return
+		}
+		if !v.Filed {
+			v.Filed, v.Muted = true, muted
+		}
+		if v.Owner == "" {
+			v.Owner = owner
+			v.HandedOff = filter && v.Muted
+		}
+	}); err != nil {
+		return err
+	}
+	if r.HandedOff || !r.First.Equal(first) || owner == "" || r.Owner != owner {
+		return nil
+	}
+	if err := deliver(); err != nil {
+		return err
+	}
+	return update(func(v *activityReceipt) {
+		if first.Equal(v.First) {
+			v.HandedOff = true
+		}
+	})
+}

@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
@@ -52,4 +53,30 @@ func (b *Book) TaskArchiveID(id, version, task string) string {
 		return ""
 	}
 	return it.ArchiveIDForTask(task)
+}
+
+// SettleActivity closes older observations of an object after a new head,
+// recovery or handoff. A late observation cannot close a newer activity.
+func (b *Book) SettleActivity(ctx context.Context, kind, url, prefix string, at time.Time) error {
+	if err := b.Ready(ctx); err != nil {
+		return err
+	}
+	b.HoldRounds()
+	defer b.ReleaseRounds()
+	b.mu.Lock()
+	var writes []*Write
+	for _, it := range b.items {
+		if !it.Open() || it.Kind != kind || it.Connector == nil || it.Connector.URL != url || !strings.HasPrefix(it.Last, prefix) || it.UpdatedAt.After(at) {
+			continue
+		}
+		w := BeginWrite(it)
+		b.File(it, at, record.DoneByManager)
+		b.Settle(w)
+		writes = append(writes, w)
+	}
+	b.mu.Unlock()
+	if len(b.SaveWrites(ctx, writes, "settle activity")) > 0 {
+		return ErrNotPersisted
+	}
+	return nil
 }

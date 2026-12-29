@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"time"
 )
 
 // ReadTaskPR also retains the branch for Inbox correlation. Ordinary ready
@@ -40,25 +39,4 @@ func ReadTaskPR(ctx context.Context, get Getter, repo string, number int, feedba
 		}
 	}
 	return st, fb, details.Head.Ref, err
-}
-
-// FailureReceipt is shared by all tasks observing the same pull request and
-// failing checks. Their local episode clocks can start on different polls.
-type FailureReceipt struct {
-	First     time.Time
-	Latest    time.Time
-	Owner     string
-	Muted     bool
-	Filed     bool
-	HandedOff bool
-}
-
-func (r FailureReceipt) Observe(at, recovered time.Time) FailureReceipt {
-	if r.First.IsZero() || recovered.After(r.Latest) {
-		return FailureReceipt{First: at, Latest: at}
-	}
-	if at.After(r.Latest) {
-		r.Latest = at
-	}
-	return r
 }

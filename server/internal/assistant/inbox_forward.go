@@ -1600,65 +1600,38 @@ func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskRev
 	key := "inbox.ci_failed." + namedClientID(link.CanonicalURL+"\n"+p.HeadOID+"\n"+prfacts.CIFailureEventID(f.Digest, f.ID, f.Name, time.Time{}))
 	s.prEventLocks.acquire(key)
 	defer s.prEventLocks.release(key)
-	st := s.store()
-	if st == nil {
+	box, ok := s.todoOutbox()
+	if !ok {
 		return errors.New("missing CI receipt store")
-	}
-	var prior prfacts.FailureReceipt
-	if _, err := st.Setting(ctx, key, &prior); err != nil {
-		return err
-	}
-	if p.CheckedAt.Before(prior.First) {
-		return nil
 	}
 	var recovered time.Time
 	if previous != nil && previous.Checks != "" && previous.Checks != "failure" {
 		recovered = previous.CheckedAt
 	}
-	r := prior.Observe(p.CheckedAt, recovered)
-	if r.HandedOff {
-		return nil
-	}
 	forward := s.inboxTodoForwardOn(ctx)
 	parked := parkedPREvent(held, p)
 	waiting := held != nil && held.AgentWait != nil && held.AgentWait.Outcome == ""
 	eligible := t.Supervision != nil && !waiting && !needsUserWakeEligible(t) && (forward || parked || s.prEventsRouteToAgentOn(ctx)) && (forward || parked || p.URL == t.PRURL)
-	if !r.Filed {
-		// Reserve the row identity before its independent write. A later poll
-		// can retry it even if the first claim has not been replayed yet.
-		if err := st.PutSetting(ctx, key, r); err != nil {
-			return err
-		}
-		thing := inboxcontext.FailureNotice(s.lang(ctx), link.CanonicalURL, identity.Path, f.Branch, cmp.Or(p.Title, p.URL), p.HeadOID, f.Name, namedClientID(key+r.First.UTC().Format(time.RFC3339Nano)), r.First)
+	file := func(at time.Time) (bool, error) {
+		thing := inboxcontext.FailureNotice(s.lang(ctx), link.CanonicalURL, identity.Path, f.Branch, cmp.Or(p.Title, p.URL), p.HeadOID, f.Name, namedClientID(key+at.UTC().Format(time.RFC3339Nano)), at)
 		it := &InboxItem{ID: connectorInboxItemID(identity.Provider, thing.Thread, thing.Last), Source: identity.Provider, Account: identity.Provider, StartedAt: thing.At, Count: 1}
 		fillConnectorItem(it, thing)
-		r.Muted, err = s.inbox.RecordActivity(ctx, it, eligible || waiting)
-		if err != nil {
+		return s.inbox.RecordActivity(ctx, it, eligible || waiting)
+	}
+	owner := ""
+	if eligible {
+		owner = t.ID
+	}
+	return box.RouteActivity(ctx, key, p.CheckedAt, recovered, owner, forward, file, func() error {
+		if err := s.settleInboxFailure(ctx, p); err != nil {
 			return err
 		}
-		r.Filed = true
-		r.HandedOff = forward && r.Muted
-	}
-	if eligible && r.Owner == "" && !(forward && r.Muted) {
-		r.Owner = t.ID
-	}
-	if r != prior {
-		if err := st.PutSetting(ctx, key, r); err != nil {
-			return err
-		}
-	}
-	if !eligible || r.Owner != t.ID || forward && r.Muted {
-		return nil
-	}
-	ev := p.failureEvent(t.ID, parked, held)
-	ev.Inbox = forward
-	answer, err := s.routePREvent(ctx, t, ev, held)
-	if err == nil && answer.cause != nil {
-		err = s.queuePRFallback(ctx, t, ev, answer)
-	}
-	if err != nil {
-		return err
-	}
-	r.HandedOff = true
-	return st.PutSetting(ctx, key, r)
+		ev := p.failureEvent(t.ID, parked, held)
+		ev.Inbox = forward
+		return s.deliverPRFeedback(ctx, t, ev)
+	})
+}
+
+func (s *Service) settleInboxFailure(ctx context.Context, p TodoPRStatus) error {
+	return s.inbox.SettleActivity(ctx, "ci_failed", p.URL, "pr-ci:", p.CheckedAt)
 }

@@ -39,7 +39,24 @@ const (
 	prEventNotice = inboxcontext.PREventNotice
 )
 
-type prRoutedEvent inboxcontext.PREvent
+type prRoutedEvent struct {
+	Inbox       bool `json:",omitempty"`
+	TodoID      string
+	PRURL       string
+	HeadSHA     string
+	Kind        string
+	EventID     string
+	ReviewState string
+	Author      string
+	Body        string
+	EventURL    string
+	CheckName   string
+	CheckCount  int
+	Summary     string
+	CheckedAt   time.Time // the observation that selected the feedback
+	Feedback    []prFeedbackRecord
+	ParkAt      time.Time `json:",omitzero"`
+}
 
 func parkedPREvent(held *TaskReview, status TodoPRStatus) bool {
 	return held != nil && !held.At.IsZero() && !status.CheckedAt.Before(held.At) &&
@@ -207,7 +224,7 @@ func (d prFeedbackDelivery) event(todoID string, status TodoPRStatus) prRoutedEv
 		EventID: first.ID, EventURL: first.URL, Author: first.Author, Body: first.Preview,
 		Kind: prEventKindComment,
 	}
-	if !first.IsIssueComment() {
+	if !first.isIssueComment() {
 		ev.Kind, ev.ReviewState = prEventKindReview, "COMMENTED"
 	}
 	if len(d.Records) == 1 && !d.Fallback {
@@ -216,9 +233,9 @@ func (d prFeedbackDelivery) event(todoID string, status TodoPRStatus) prRoutedEv
 	ev.Feedback = d.Records
 	ev.EventURL, ev.Author, ev.Body, ev.ReviewState = status.URL, "", "", ""
 	ev.EventID = "batch:" + first.ID
-	if slices.ContainsFunc(d.Records, func(r prFeedbackRecord) bool { return !r.IsIssueComment() }) {
+	if slices.ContainsFunc(d.Records, func(r prFeedbackRecord) bool { return !r.isIssueComment() }) {
 		ev.Kind = prEventKindBatch
-		if slices.ContainsFunc(d.Records, prFeedbackRecord.IsIssueComment) {
+		if slices.ContainsFunc(d.Records, prFeedbackRecord.isIssueComment) {
 			ev.Kind = prEventKindDiscussionBatch
 		}
 	}
@@ -228,14 +245,14 @@ func (d prFeedbackDelivery) event(todoID string, status TodoPRStatus) prRoutedEv
 	} else if d.HeadSHA != status.HeadOID && ev.Kind == prEventKindDiscussionBatch {
 		// Keep the original delivery ID across retries. Old reviews apply to the old diff.
 		ev.Feedback = slices.DeleteFunc(slices.Clone(d.Records), func(r prFeedbackRecord) bool {
-			return !r.IsIssueComment()
+			return !r.isIssueComment()
 		})
 	}
 	return ev
 }
 
 func prEventFallbackSignal(todoID string, ev prRoutedEvent, cause error) superviseSignal {
-	detail := inboxcontext.PREvent(ev).Fallback(cause)
+	detail := ev.message().Fallback(cause)
 	signal := superviseSignal{
 		Todo:   todoID,
 		Kind:   sigPREvent,
@@ -419,10 +436,19 @@ func (s *Service) deliverPREventToAgent(ctx context.Context, t Todo, ev prRouted
 	return todoNodeReceipt{agentSendReply: agentSendReply{OK: true, Queued: contextFull(lastStopped)}}, nil
 }
 
-func (ev prRoutedEvent) feedbackContent() string { return inboxcontext.PREvent(ev).FeedbackContent() }
+func (ev prRoutedEvent) message() inboxcontext.PREvent {
+	msg := inboxcontext.NewPREvent(ev.Kind, ev.PRURL, ev.HeadSHA, ev.EventURL).
+		Review(ev.ReviewState, ev.Author, ev.Body).Checks(ev.CheckName, ev.CheckCount, ev.Summary)
+	for _, r := range ev.Feedback {
+		msg.AddFeedback(r.isIssueComment(), r.Author, r.URL, r.Preview)
+	}
+	return msg
+}
+
+func (ev prRoutedEvent) feedbackContent() string { return ev.message().FeedbackContent() }
 
 func formatPREventForAgent(t Todo, ev prRoutedEvent) string {
-	return inboxcontext.PREvent(ev).ForAgent(t.Title, t.ID)
+	return ev.message().ForAgent(t.Title, t.ID)
 }
 
 func (status TodoPRStatus) failureEvent(id string, parked bool, held *TaskReview) prRoutedEvent {

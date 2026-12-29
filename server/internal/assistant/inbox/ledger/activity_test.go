@@ -52,3 +52,19 @@ func TestInboxActivityRestartAndMirror(t *testing.T) {
 		})
 	}
 }
+
+func TestInboxActivitySettlesOnlyOlderFailures(t *testing.T) {
+	b, _, _ := loaded(t)
+	ctx := t.Context()
+	at := time.Now().UTC()
+	const url = "https://github.com/example/app/pull/1"
+	it := &item{ID: "pending", Kind: "ci_failed", Last: "pr-ci:one", UpdatedAt: at, StartedAt: at, Connector: &assistantwire.InboxConnector{URL: url}}
+	if _, err := b.RecordActivity(ctx, it, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, when := range []time.Time{at.Add(-time.Second), at.Add(time.Second)} {
+		if err := b.SettleActivity(ctx, it.Kind, url, "pr-ci:", when); err != nil || it.Open() != when.Before(at) {
+			t.Fatalf("open=%t err=%v", it.Open(), err)
+		}
+	}
+}

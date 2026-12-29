@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/prfacts"
 	"testing"
-	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/prfacts"
 )
 
 func TestReadTaskPROwnFailureOnReadyPR(t *testing.T) {
@@ -31,16 +31,5 @@ func TestReadTaskPROwnFailureOnReadyPR(t *testing.T) {
 		if err != nil || branch != "feature" || st.Own() != own || st.Checks() != "failure" {
 			t.Fatalf("branch=%s own=%v checks=%s error=%v", branch, st.Own(), st.Checks(), err)
 		}
-	}
-}
-
-func TestInboxCISharedEpisode(t *testing.T) {
-	now := time.Now().UTC()
-	r := prfacts.FailureReceipt{First: now, Latest: now, Owner: "one", HandedOff: true}
-	if got := r.Observe(now.Add(time.Second), now.Add(-time.Second)); got.Owner != "one" || !got.HandedOff {
-		t.Fatal("second poll stole the receipt")
-	}
-	if got := r.Observe(now.Add(2*time.Second), now.Add(time.Second)); got.Owner != "" || got.HandedOff {
-		t.Fatal("new failure lost")
 	}
 }
