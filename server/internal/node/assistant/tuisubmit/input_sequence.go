@@ -12,6 +12,9 @@ import (
 // InputBoundary reads the last reservation before the node starts a bridge.
 // Zero includes legacy files. A nil boundary retains legacy launch behavior.
 func InputBoundary(path string) *uint64 {
+	if path == "" {
+		return nil
+	}
 	var n uint64
 	raw, err := os.ReadFile(path + ".seq")
 	if !errors.Is(err, os.ErrNotExist) {

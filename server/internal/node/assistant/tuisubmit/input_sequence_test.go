@@ -88,7 +88,7 @@ func TestBridgeInputBoundary(t *testing.T) {
 				f.timed("A", now, time.Time{})
 				boundary := InputBoundary(f.journal)
 				b := f.timed("B", now.Add(step), now.Add(-time.Hour))
-				j, replay, out, err := PrepareBridgeInputs(t.Context(), f.journal, boundary)
+				j, replay, out, err := PrepareBridgeInputs(t.Context(), f.journal, boundary, now)
 				if err != nil {
 					t.Fatal(err)
 				}

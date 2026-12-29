@@ -93,12 +93,12 @@ func OpenInputJournalContext(ctx context.Context, path string) (*InputJournal, e
 // PrepareInputJournal leaves the bridge holding the journal only when it can
 // safely track new inputs. The bridge can start without recovery on error.
 func PrepareInputJournal(ctx context.Context, path string) (*InputJournal, [][]byte, []devicewire.ModelInputReport, error) {
-	return PrepareBridgeInputs(ctx, path, nil)
+	return PrepareBridgeInputs(ctx, path, nil, time.Time{})
 }
 
 // PrepareBridgeInputs leaves inputs reserved after launch for stdin, including
 // when the interactive launch fails and print mode takes over.
-func PrepareBridgeInputs(ctx context.Context, path string, boundary *uint64) (*InputJournal, [][]byte, []devicewire.ModelInputReport, error) {
+func PrepareBridgeInputs(ctx context.Context, path string, boundary *uint64, started time.Time) (*InputJournal, [][]byte, []devicewire.ModelInputReport, error) {
 	begun := time.Now()
 	j, err := OpenInputJournalContext(ctx, path)
 	if err != nil {
@@ -116,6 +116,9 @@ func PrepareBridgeInputs(ctx context.Context, path string, boundary *uint64) (*I
 		}
 		_ = j.Close()
 		return nil, nil, nil, err
+	}
+	if boundary == nil {
+		lines = SentBefore(lines, started)
 	}
 	return j, lines, outcomes, nil
 }
