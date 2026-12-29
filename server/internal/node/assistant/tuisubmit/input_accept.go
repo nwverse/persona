@@ -77,6 +77,9 @@ func AcceptInput(path string, line []byte) error {
 	if err := os.MkdirAll(acceptedDir(path), 0o700); err != nil {
 		return err
 	}
+	if err := reserveInput(path, &in); err != nil {
+		return err
+	}
 	raw, err := json.Marshal(in)
 	if err != nil {
 		return err
@@ -127,7 +130,7 @@ func (j *InputJournal) accepted() []tuiPendingInput {
 		in.Waiting = true
 		out = append(out, in)
 	}
-	slices.SortStableFunc(out, func(a, b tuiPendingInput) int { return a.Sent.Compare(b.Sent) })
+	orderInputs(out)
 	return out
 }
 
@@ -143,14 +146,16 @@ func HasInputs(path string) bool {
 	return len(files) != 0
 }
 
-// SentBefore keeps the replays an earlier process left. A message accepted for this one comes on its stdin.
+// SentBefore handles legacy launch specs only. An earlier hub receipt can
+// rescue a send after a clock rollback, but clock skew makes this approximate.
+// New launches use the reservation boundary instead.
 func SentBefore(lines [][]byte, start time.Time) [][]byte {
 	if start.IsZero() {
 		return lines
 	}
 	return slices.DeleteFunc(lines, func(l []byte) bool {
 		in, ok := ownedInput(l)
-		return ok && !in.Sent.Before(start)
+		return ok && !in.Sent.Before(start) && (in.HubAt.IsZero() || !in.HubAt.Before(start))
 	})
 }
 

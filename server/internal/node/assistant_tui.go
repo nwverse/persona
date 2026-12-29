@@ -59,9 +59,10 @@ type tuiSpec struct {
 	Print        []string `json:"print"`
 	// SubmitConfirm is the manager's tui_submit_confirm value for the bridge;
 	// nil means the dual-evidence confirmation default (on), false rolls back.
-	SubmitConfirm *bool  `json:"submit_confirm,omitempty"`
-	InputJournal  string `json:"input_journal,omitempty"`
-	// Started tells the replays an earlier process left from the messages accepted for this one, which come on stdin.
+	SubmitConfirm *bool   `json:"submit_confirm,omitempty"`
+	InputJournal  string  `json:"input_journal,omitempty"`
+	InputBoundary *uint64 `json:"input_boundary,omitempty"`
+	// Started is the fallback for bridges without a sequence boundary.
 	Started time.Time `json:"started,omitzero"`
 }
 
@@ -78,6 +79,9 @@ func tuiArgs(args []string) []string { return assistant.TUIArgs(args) }
 // start is print (both from assistantCLICommand), and the spec line to write first on its stdin.
 func (n *Node) assistantTUICommand(spec tuiSpec, tui, print *exec.Cmd) (*exec.Cmd, []byte) {
 	spec.TUI, spec.Print, spec.Started = tui.Args, print.Args, time.Now()
+	if spec.InputJournal != "" {
+		spec.InputBoundary = tuisubmit.InputBoundary(spec.InputJournal)
+	}
 	if spec.Cwd == "" {
 		spec.Cwd = print.Dir
 	}

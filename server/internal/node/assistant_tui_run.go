@@ -22,11 +22,14 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 	defer cancel()
 	b.tr = tuisubmit.NewTranslator()
 	if b.spec.InputJournal != "" {
-		journal, replay, outcomes, err := tuisubmit.PrepareInputJournal(ctx, b.spec.InputJournal)
+		journal, replay, outcomes, err := tuisubmit.PrepareBridgeInputs(ctx, b.spec.InputJournal, b.spec.InputBoundary)
 		switch {
 		case err == nil:
 			defer journal.Close()
-			b.inputJournal, b.replayInputs = journal, tuisubmit.SentBefore(replay, b.spec.Started)
+			if b.spec.InputBoundary == nil {
+				replay = tuisubmit.SentBefore(replay, b.spec.Started)
+			}
+			b.inputJournal, b.replayInputs = journal, replay
 			b.emitInputOutcomes(outcomes)
 			if journal.Quarantined() {
 				b.inputRecoveryWarning("preserved a damaged pending input journal")
