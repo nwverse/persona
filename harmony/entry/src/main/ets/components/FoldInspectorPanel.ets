@@ -686,6 +686,20 @@ export struct FoldInspectorPanel {
     });
   }
 
+  @Computed private get cachedFleetCounts(): FleetPulseCounts {
+    return this.fleetCounts();
+  }
+
+  @Computed private get relayActionableCount(): number {
+    const counts = this.cachedFleetCounts;
+    return counts.needsYou + counts.unread;
+  }
+
+  @Computed private get relayHasPending(): boolean {
+    const counts = this.cachedFleetCounts;
+    return (counts.needsYou + counts.unread + counts.working) > 0;
+  }
+
   private fleetCounts(): FleetPulseCounts {
     const rows = this.activeFleetSessions();
     if (!rows.length) {
@@ -1105,6 +1119,7 @@ export struct FoldInspectorPanel {
           .fontColor(count > 0 ? Colors.ink : Colors.secondary)
           .maxLines(1)
       }
+      .alignItems(VerticalAlign.Center)
       Text(tr(labelKey))
         .fontSize(Tokens.typeSize('label', this.isCompactPane))
         .minFontScale(Tokens.typeMinScale('label'))
@@ -1112,13 +1127,15 @@ export struct FoldInspectorPanel {
         .fontColor(Colors.secondary)
         .textAlign(TextAlign.Center)
         .maxLines(2)
+        .lineHeight(Tokens.typeLineHeightVp('label', this.env.fontScale, this.isCompactPane))
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .layoutWeight(1)
-    .constraintSize({ minHeight: 58 })
-    .justifyContent(FlexAlign.Center)
+    .align(Alignment.Top)
+    .constraintSize(this.env.fontScale >= 1.25 ? { minHeight: 74 } : { minHeight: 58 })
+    .justifyContent(FlexAlign.Start)
     .alignItems(HorizontalAlign.Center)
-    .padding({ left: 2, right: 2, top: Tokens.spaceS, bottom: Tokens.spaceS })
+    .padding({ left: 6, right: 6, top: 10, bottom: 10 })
     .backgroundColor(count > 0 && tint === Colors.needs ? Colors.needsWash : Colors.control)
     .borderRadius(Tokens.radiusControl)
     .accessibilityGroup(true)
@@ -1233,10 +1250,10 @@ export struct FoldInspectorPanel {
         Circle()
           .width(7)
           .height(7)
-          .fill(this.fleetCounts().needsYou > 0 ? Colors.needs : this.fleetCounts().unread > 0 ? Colors.unread : this.fleetCounts().working > 0 ? Colors.working : Colors.positive)
+          .fill(this.cachedFleetCounts.needsYou > 0 ? Colors.needs : this.cachedFleetCounts.unread > 0 ? Colors.unread : this.cachedFleetCounts.working > 0 ? Colors.working : Colors.positive)
         Text(
-          (this.fleetCounts().needsYou + this.fleetCounts().unread) > 0
-            ? tr('fold_relay_queue').replace('{count}', String(this.fleetCounts().needsYou + this.fleetCounts().unread))
+          this.relayActionableCount > 0
+            ? tr('fold_relay_queue').replace('{count}', String(this.relayActionableCount))
             : tr('fold_relay_clear')
         )
           .fontSize(Tokens.typeSize('label', this.isCompactPane))
@@ -1244,30 +1261,41 @@ export struct FoldInspectorPanel {
           .maxFontScale(Tokens.typeMaxScale('label'))
           .fontFeature(Tokens.tabularNumerals)
           .fontWeight(600)
-          .fontColor((this.fleetCounts().needsYou + this.fleetCounts().unread) > 0 ? Colors.ink : Colors.secondary)
+          .fontColor(this.relayActionableCount > 0 ? Colors.ink : Colors.secondary)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }.layoutWeight(1).alignItems(VerticalAlign.Center)
 
       Button({ type: ButtonType.Capsule }) {
-        SymbolGlyph(Symbols.collapse).fontSize('12vp').fontColor([Colors.ink])
+        SymbolGlyph(Symbols.collapse)
+          .fontSize('12vp')
+          .fontColor([this.relayHasPending ? Colors.link : Colors.secondary])
       }
       .width(32)
       .height(28)
       .padding(0)
       .responseRegion(ButtonStyles.touchRegion(32))
-      .backgroundColor(Colors.control)
-      .enabled((this.fleetCounts().needsYou + this.fleetCounts().unread + this.fleetCounts().working) > 0)
-      .scale(ButtonStyles.springScale(this.pressedActionId === 'fold.relay.prev'))
+      .backgroundColor(this.relayHasPending ? Colors.selection : Colors.control)
+      .border({ width: 0.75, color: Colors.divider, radius: Tokens.radiusCapsule })
+      .focusable(this.relayHasPending)
+      .stateEffect(this.relayHasPending)
+      .scale(ButtonStyles.springScale(this.relayHasPending && this.pressedActionId === 'fold.relay.prev'))
       .animation(Motion.release(this.env.reduceMotion))
       .onTouch((event: TouchEvent) => {
+        if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+          if (this.pressedActionId === 'fold.relay.prev') this.pressedActionId = '';
+          return;
+        }
+        if (!this.relayHasPending) return;
         ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
           this.pressedActionId = pressed ? 'fold.relay.prev' : '';
         });
       })
       .accessibilityText(tr('fold_relay_prev'))
+      .accessibilityStateDescription(this.relayHasPending ? '' : tr('fold_relay_clear'))
       .bindTips(tr('fold_relay_prev'))
       .onClick(() => {
+        if (!this.relayHasPending) return;
         Haptics.selection();
         this.onStepRelay(-1);
       })
@@ -1279,30 +1307,39 @@ export struct FoldInspectorPanel {
             .fontSize(Tokens.typeSize('label', this.isCompactPane))
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
-            .fontWeight(FontWeight.Medium)
-            .fontColor((this.fleetCounts().needsYou + this.fleetCounts().unread + this.fleetCounts().working) > 0 ? Colors.link : Colors.secondary)
+            .fontWeight(this.relayHasPending ? FontWeight.Bold : FontWeight.Medium)
+            .fontColor(this.relayHasPending ? Colors.link : Colors.secondary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
           SymbolGlyph(Symbols.expand)
             .fontSize('11vp')
-            .fontColor([(this.fleetCounts().needsYou + this.fleetCounts().unread + this.fleetCounts().working) > 0 ? Colors.link : Colors.secondary])
+            .fontColor([this.relayHasPending ? Colors.link : Colors.secondary])
         }
       }
       .constraintSize({ minHeight: 28 })
       .padding({ left: 10, right: 9, top: 5, bottom: 5 })
       .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
-      .backgroundColor((this.fleetCounts().needsYou + this.fleetCounts().unread) > 0 ? Colors.needsWash : Colors.control)
-      .enabled((this.fleetCounts().needsYou + this.fleetCounts().unread + this.fleetCounts().working) > 0)
-      .scale(ButtonStyles.springScale(this.pressedActionId === 'fold.relay.next'))
+      .backgroundColor(this.relayActionableCount > 0 ? Colors.needsWash : this.relayHasPending ? Colors.selection : Colors.control)
+      .border({ width: 0.75, color: Colors.divider, radius: Tokens.radiusCapsule })
+      .focusable(this.relayHasPending)
+      .stateEffect(this.relayHasPending)
+      .scale(ButtonStyles.springScale(this.relayHasPending && this.pressedActionId === 'fold.relay.next'))
       .animation(Motion.release(this.env.reduceMotion))
       .onTouch((event: TouchEvent) => {
+        if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+          if (this.pressedActionId === 'fold.relay.next') this.pressedActionId = '';
+          return;
+        }
+        if (!this.relayHasPending) return;
         ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
           this.pressedActionId = pressed ? 'fold.relay.next' : '';
         });
       })
       .accessibilityText(tr('fold_relay_next'))
+      .accessibilityStateDescription(this.relayHasPending ? '' : tr('fold_relay_clear'))
       .bindTips(tr('fold_relay_next'))
       .onClick(() => {
+        if (!this.relayHasPending) return;
         Haptics.selection();
         this.onStepRelay(1);
       })
@@ -1357,18 +1394,22 @@ export struct FoldInspectorPanel {
           })
           .id('fold.inspector.float_pulse')
         }
-        if (this.fleetCounts().total > 0) {
-          PersonaStatusPill({ tone: 'neutral', label: String(this.fleetCounts().total) })
+        if (this.cachedFleetCounts.total > 0) {
+          PersonaStatusPill({ tone: 'neutral', label: String(this.cachedFleetCounts.total) })
         }
       }.width('100%')
 
-      Row({ space: Tokens.spaceSm }) {
-        this.pulseCounterTile(this.fleetCounts().needsYou, 'needs_you', Colors.needs, 'fold.inspector.count.needs')
-        this.pulseCounterTile(this.fleetCounts().working, 'working', Colors.working, 'fold.inspector.count.working')
-        this.pulseCounterTile(this.fleetCounts().unread, 'agent_group_unread', Colors.unread, 'fold.inspector.count.unread')
+      Flex({
+        direction: FlexDirection.Row,
+        alignItems: ItemAlign.Stretch,
+        space: { main: LengthMetrics.vp(Tokens.spaceSm) }
+      }) {
+        this.pulseCounterTile(this.cachedFleetCounts.needsYou, 'needs_you', Colors.needs, 'fold.inspector.count.needs')
+        this.pulseCounterTile(this.cachedFleetCounts.working, 'working', Colors.working, 'fold.inspector.count.working')
+        this.pulseCounterTile(this.cachedFleetCounts.unread, 'agent_group_unread', Colors.unread, 'fold.inspector.count.unread')
       }.width('100%')
 
-      if (this.fleetCounts().needsYou === 0 && this.fleetCounts().working === 0 && this.fleetCounts().unread === 0) {
+      if (!this.relayHasPending) {
         Row({ space: Tokens.spaceSm }) {
           SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.positive])
           Text(tr('live_view_all_caught_up'))
@@ -1430,7 +1471,7 @@ export struct FoldInspectorPanel {
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                   }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                  SymbolGlyph(Symbols.expand).fontSize('11vp').fontColor([Colors.tertiary])
+                  SymbolGlyph(Symbols.expand).fontSize('11vp').fontColor([Colors.secondary])
                 }.width('100%').padding({ left: 10, right: 10, top: Tokens.spaceS, bottom: Tokens.spaceS })
               }
               .layoutWeight(1)
@@ -1552,7 +1593,7 @@ export struct FoldInspectorPanel {
 
         SymbolGlyph(Symbols.expand)
           .fontSize('12vp')
-          .fontColor([Colors.tertiary])
+          .fontColor([Colors.secondary])
       }
       .width('100%')
       .padding(14)

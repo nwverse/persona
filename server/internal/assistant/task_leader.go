@@ -856,7 +856,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		}
 	}
 	if err := taskapp.CleanCheckArtifacts(a.Checks, func(in []assistantwire.CriterionArtifact) ([]assistantwire.CriterionArtifact, error) {
-		return cleanCriterionArtifacts(t, lead.MachineID, in)
+		return cleanCriterionArtifactsForSession(t, lead.MachineID, "", in, s.settings(ctx).PRValidation)
 	}); err != nil {
 		return "", err
 	}
@@ -1094,7 +1094,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 			s.sendsAccepted(ctx, t.ID, time.Now()) // what was sent its agent before is answered: closed already, too (#7539)
 		}
 		if verdict == reviewCancelled {
-			s.revokeCompositeOneShotsForTodo(t.ID)
+			s.oneShot.RevokeTodo(t.ID)
 			settleCancelledTask(ctx, s, t, lead.SessionID, note)
 			return fmt.Sprintf("Worker task %s is cancelled and closed; its conversation stays usable until its Agent is idle "+
 				"and the user has been inactive for 10 minutes, then it is stopped and archived (its terminal stays).", t.ID), nil

@@ -185,13 +185,24 @@ with each setting, and the setting's row on the Settings page:
 
 A full Agent page or a non-main Persona conversation that belongs to an Inbox item shows **Back to “&lt;item title&gt;”**
 (or **Back to this Inbox item** when its title is not loaded) in the same strip position. A hand-off strip takes
-precedence; side panels, Team panels and the main conversation do not show this Inbox strip. The item is identified from data
-already in the client, in this order: the current runtime session's `origin: "inbox"` and `origin_ref`; up to three
-`origin: "spawned"` parent-session links, resolving each parent through the session or assistant-conversation lists; then
-an exact computer-and-session match in an item's `chain` session link or `handling`, choosing the matching item with the
-newest `updated_at`. The title comes from the Inbox list or loaded Done history. Opening a non-item route through
+precedence; side panels, Team panels and the main conversation do not show this Inbox strip. The item is identified
+from data already in the client, in this order: the current runtime session's `origin: "inbox"` and `origin_ref`; up to
+three `origin: "spawned"` parent-session links, resolving each parent through the session or assistant-conversation
+lists; then an exact computer-and-session match in an item's `chain` session link or `handling`, choosing the matching
+item with the newest `updated_at`. That last reverse lookup is a legacy fallback for older sessions without an origin
+stamp and never applies to a direction's persistent conversation: an item handed off to a direction, or handled in it,
+links the direction's session in its handling/chain without making that conversation the item's page. The title comes
+from the Inbox list or loaded Done history. Opening a non-item route through
 `openFromInbox` records the item's address in the new history entry: the strip goes Back when that address names the same
-item, and otherwise pushes the item's route. ✕ dismisses the strip only for that mounted conversation page.
+item, and otherwise pushes the item's route. ✕ hides the strip for that conversation and item in this browser, so
+opening the conversation directly again keeps it hidden; opening the conversation from the item itself offers it
+again, and a changed item shows it anew.
+
+The strips under a conversation header — the automatic section notice, the Inbox and hand-off way-back strips and the
+pinned outline's slim bar — share one visual grammar (`views/chat/conversation-subbar.ts`): a full-width compact
+hairline row on the header's inline padding grid, `bg-page` with a `border-line` bottom border and 12px secondary text.
+Their leading controls start on the header's padding edge and their trailing controls end on it, so stacked strips form
+one aligned column instead of a centered card in the reading column.
 
 **An Agent opened from inside a page is a drill-down** (#12055, the rule of #9971; iOS #12006, Android `openedFrom`): a
 to-do's Agent rows and Hand to Agent's existing Agent (`views/Todos.tsx`), the requests graph's Agent lines
@@ -2124,6 +2135,12 @@ original transcript record before opening and reads it again at the final jump, 
 has not detected a same-size rewrite. If a rewrite reuses that line, the replacement can be starred separately. The old snapshot stays available for Copy and Unstar and shows that its original is
 unavailable. Older snapshots without a fingerprint for a line position also stay readable. Star is offered for
 positional messages only when their node supplies the fingerprint.
+
+A numeric user input can carry a generation tied to the exact block. The disk reader uses a native entry ID
+when available, or keeps the observed file generation across an append after checking the previous contents.
+Without a native ID, a cold read after an unobserved append cannot establish continuity. A saved link with
+a different generation or an unverifiable change of time keeps its snapshot. Jump opens the reading panel
+for an older pin without a timestamp or a generation. The Unix epoch is a real timestamp.
 
 The manager keeps up to 300 text snapshots, at most 4,000 Unicode characters each, with a count of text
 left out. New saves retain the visible message text, title, author, and original time when available.

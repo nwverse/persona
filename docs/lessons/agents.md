@@ -1,12 +1,28 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## A meeting update can finish silently (#48850)
+
+Antigravity can return a successful `end_turn` with only whitespace when a room update asks for silence.
+Replaying the input can turn that success into a model error. Check the attested guest kind, the first
+message source and the delivery ID together. A question heard in the room also has a meeting source,
+and an ordinary photo still requires a tool call. Count prompt sends in the regression test.
+
+## A Codex startup review can precede the first user message (#48770)
+
+In isolated Codex 0.177.4 terminals, both eight and thirteen sample hooks stopped the CLI before it wrote a turn.
+After the owner chose to continue without trust, the CLI submitted its original argument once. Pasting it again
+would duplicate the task. A prepared thread follows a different path and still needs its first turn after review.
+Test both paths with the owner acting in the terminal while an app answer is in flight.
+
 ## A history refresh cannot update a saved address (#48658)
 
 Test a changed item ID against both the browser's reading anchors and the manager's saved snapshots.
 Open the original by its old position and verify the block and timestamp before rebinding. An unavailable
 original keeps its saved text. Replaying an answer or saving another with the same words cannot prove identity.
 An exact numeric ID can belong to Cursor or a light transcript. A reparse can change the fallback time on
-the same record. Require time evidence only when following an explicit alias to a different ID (#48734).
+the same record (#48734). Save the input generation before a rewrite. A changed time and identical words
+cannot distinguish another prompt from an append. The 4,000-code-point snapshot and omitted count check
+the displayed content only. Keep an unverified snapshot and never use a missing time as the epoch (#48781).
 
 ## A submitted Orca row can move after handover (#48621)
 
@@ -76,6 +92,10 @@ Never include the account diagnostic in that text.
 An empty package hash can pass in a source checkout and fail during the handshake after packaging.
 For an origin or availability check, give the simulated companion the current package hash. Keep a different
 instance when checking external access, and exercise outdated companions in their own refusal tests.
+
+Run `bash scripts/ci/dist_budget_check.sh` for companion changes, including small fixes (#48870).
+The release check measures all packed runtimes together. Moving self-contained helpers from the runtime
+entry point into the existing source build can save space while keeping their implementation readable.
 
 ## Reconnect a fresh node when testing the first message (#34460)
 

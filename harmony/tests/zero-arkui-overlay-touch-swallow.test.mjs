@@ -279,7 +279,7 @@ test('InboxWorkspacePage uses Stack + HitTestMode.None overlays for status choic
   const choiceBar = src.slice(choiceBarStart, choiceBarEnd);
   assert.match(choiceBar, /Stack\(\{\s*alignContent:\s*Alignment\.Center\s*\}\)\s*\{\s*Scroll\(this\.choiceScroller\)/);
   assert.match(choiceBar, /this\.choiceEdgeOverlay\(\)/);
-  assert.match(choiceBar, /\.layoutWeight\(1\)\.height\(PhoneStyle\.sidebarMetric\(44,\s*this\.environment\.fontScale\)\)/);
+  assert.match(choiceBar, /\.layoutWeight\(1\)\.height\(Math\.max\(44,\s*PhoneStyle\.sidebarMetric\(44,\s*this\.environment\.fontScale\)\)\)/);
   assert.doesNotMatch(choiceBar, /\.overlay\(/);
 
   // Inbox list Refresh + inboxBottomScrim wrapped in Stack({ alignContent: Alignment.Bottom })
@@ -290,7 +290,8 @@ test('InboxWorkspacePage uses Stack + HitTestMode.None overlays for status choic
   assert.ok(scrimStart > 0, 'inboxBottomScrim builder not found');
   const scrimBlock = src.slice(scrimStart, scrimStart + 320);
   assert.match(scrimBlock, /SmoothstepScrim\(/);
-  assert.match(scrimBlock, /scrimHeight:\s*14/);
+  assert.match(scrimBlock, /scrimHeight:\s*24/);
+  assert.match(scrimBlock, /solidFraction:\s*0\.2\b/);
 });
 
 test('ProjectsPage keeps GridCol direct under GridRow with shrink-safe stretch-pinned spaceFooter, and CraftSpecularTopRim has explicit 1vp height', () => {
