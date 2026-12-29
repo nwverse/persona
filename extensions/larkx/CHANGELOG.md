@@ -1,8 +1,12 @@
 # larkx changelog
 
-## 0.15.1 - 2026-12-29
+## 0.15.2 - 2026-12-29
 
 - Report the original topic root for guest requests inside a private chat topic when the root is stored in that chat. This lets the owner continue the same conversation after a visitor follows up. Main-stream quotes keep their own request IDs.
+
+## 0.15.1 - 2026-12-29
+
+- Omit Feishu's `Typing` pseudo-reaction from reaction counts and the signed-in user's own reaction keys, so it never appears as an emoji reaction in message lists, context or emotion results.
 
 ## 0.15.0 - 2026-12-29
 
