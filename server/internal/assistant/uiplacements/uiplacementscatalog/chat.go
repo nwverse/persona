@@ -100,11 +100,13 @@ func chatRegionDecls() []regionDecl {
 				"ios:compact": {
 					ConversationOverview, ConversationNewChat, ConversationShare,
 					ConversationFiles, "core/conversation.rename", ConversationTerminal,
-					"core/conversation.knowledge",
+					"core/conversation.knowledge", ConversationFind,
+					"core/conversation.context-details",
 				},
 				"ios:regular": {
 					ConversationOverview, ConversationShare, ConversationFiles,
 					"core/conversation.rename", ConversationTerminal, "core/conversation.knowledge",
+					ConversationFind, "core/conversation.context-details",
 				},
 				"harmony:compact": {
 					ConversationNewChat, ConversationShare, "core/conversation.ask-on-side",
@@ -130,7 +132,15 @@ func chatRegionDecls() []regionDecl {
 					recAt("harmony:compact", pinned).
 					recAt("ios:compact", pinned, "ios").webVariant("icon"),
 				hostedEntry(ConversationShare, more, "web", "android", "harmony", "ios"),
-				hostedEntry(ConversationFind, more, "web", "android"),
+				hostedEntry(ConversationFind, more, "web", "android").
+					recAt("ios:compact", hidden, "ios").
+					scopePreAdoption("ios:compact", more).
+					recAt("ios:regular", hidden, "ios").
+					scopePreAdoption("ios:regular", more),
+				scopedOnlyEntry("core/conversation.context-details", "ios:regular", hidden, "ios").
+					recAt("ios:compact", hidden, "ios").
+					scopePreAdoption("ios:compact", more).
+					scopePreAdoption("ios:regular", more),
 				hostedEntry("core/conversation.knowledge", more, "web", "android", "ios"),
 				hostedEntry("core/conversation.ask-on-side", more, "web", "harmony"),
 				hostedEntry("core/conversation.rename", more, "web", "android", "ios"),

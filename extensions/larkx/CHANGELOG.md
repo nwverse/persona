@@ -1,8 +1,15 @@
 # larkx changelog
 
-## 0.13.4 - 2026-12-29
+## 0.14.1 - 2026-12-29
 
 - Report the original topic root for guest requests inside a private chat topic when the root is stored in that chat. This lets the owner continue the same conversation after a visitor follows up. Main-stream quotes keep their own request IDs.
+
+## 0.14.0 - 2026-12-29
+
+- Add opt-in Owner Perspective guidance (`perspective_enabled`, default `false`) to `larkx` advanced settings so owners can model Decision-before-Style replies across four layers (`Persona`, `Perspective`, `Relationship`, `Style`) with zero behavior change when disabled.
+- Add `perspective_mode` (`draft_confirm` default / `direct`), `perspective_profile_file` (bounded safe relative Markdown file loader under the extension data directory with traversal, symlink, permission, and secret-file rejection, capped at 8,000 characters), `perspective_inline_notes` (bounded inline notes up to 4,000 characters), and `perspective_use_memory_hints` (default `true` when enabled, coordinating cleanly with available `enkeep-memory` and `outbound-style` capabilities without cross-extension imports).
+- Inject the Owner Perspective advisory block strictly after immutable security, context, and trusted-requester notices on `/agent` turns while preserving guest-DM wire airlock invariants, `guest_dm_review` / confirmation gates, and configured AI disclosure suffixes.
+- Add `en`, `zh-Hans`, and `ja` localization entries, `assistant/perspective-guide.md`, and `README.md` documentation for the 4-layer Perspective format, history distillation, blind testing, and draft-edit calibration.
 
 ## 0.13.3 - 2026-12-29
 

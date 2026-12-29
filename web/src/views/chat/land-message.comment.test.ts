@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Item } from "../../lib/types";
-import { landComment, landSearchHit } from "./land-message";
+import { landComment, landMessage, landSearchHit } from "./land-message";
+import { savedInputTarget } from "../../lib/message-pin-store";
+import { pinMessage, resetMessagePinsForTests } from "../../lib/message-pins";
+import { sha256HexSync } from "../../lib/sha256";
 import type { Transcript } from "./useTranscript";
 
 const mocks = vi.hoisted(() => ({ fullItem: vi.fn(), loadFold: vi.fn(), toast: vi.fn() }));
@@ -43,11 +46,61 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetMessagePinsForTests();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
 describe("comment jumps through transcript history", () => {
+  it("opens an exact numeric ID when reparsing changes only its fallback time", async () => {
+    const item: Item = { id: "8#0", seq: 8, kind: "text", role: "user", ts: "2026-12-10T01:01:00Z", text: "Train" };
+    const h = harness([item]);
+    const opened = vi.fn(() => true);
+    const ts = "2026-12-10T01:00:00Z";
+    pinMessage({ mid: "demo", sid: "chat", id: item.id, role: "user", ts }, "Train");
+    const target = savedInputTarget(item.id, item.role, ts);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => { f(0); return 1; });
+    await landMessage({ ...h.options, target, view: { ...h.options.view, openDetached: opened } });
+    expect(opened).toHaveBeenCalledWith(item.id, undefined);
+    expect(mocks.fullItem).not.toHaveBeenCalled();
+    const star = savedInputTarget(item.id, item.role, ts, sha256HexSync("Train"));
+    await landMessage({ ...h.options, target: star, view: { ...h.options.view, openDetached: opened } });
+    expect(opened).toHaveBeenCalledTimes(2);
+    h.transcript.items = [{ ...item, text: "A different message" }];
+    mocks.fullItem.mockResolvedValue(h.transcript.items[0]);
+    for (const link of [target, star]) {
+      await landMessage({ ...h.options, target: link, view: { ...h.options.view, openDetached: opened } });
+    }
+    expect(opened).toHaveBeenCalledTimes(2);
+    expect(mocks.toast).toHaveBeenCalledTimes(2);
+  });
+
+  it("locates the precise saved block and refuses a different user message at a reused position", async () => {
+    const item: Item = { id: "orca-msg-YW5zd2Vy#0", previous_item_id: "8#0", seq: 8, kind: "text",
+      role: "user", ts: "2026-12-10T01:00:00Z", text: "Train" };
+    const h = harness([{ ...item, id: "another", previous_item_id: "8#1" }, item]);
+    const opened = vi.fn(() => true);
+    const target = savedInputTarget("8#0", "user", item.ts);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => { f(0); return 1; });
+    const options = { ...h.options, target, view: { ...h.options.view, openDetached: opened } };
+    await landMessage(options);
+    expect(opened).toHaveBeenCalledWith(item.id, undefined);
+    expect(mocks.fullItem).not.toHaveBeenCalled();
+    h.transcript.items = [{ ...item, id: "replacement", ts: "2026-12-10T01:00:01Z" }];
+    mocks.fullItem.mockResolvedValue(h.transcript.items[0]);
+    await landMessage(options);
+    expect(mocks.fullItem).toHaveBeenCalledWith("demo", "chat", "8#0");
+    expect(opened).toHaveBeenCalledTimes(1);
+    expect(mocks.toast).toHaveBeenCalledOnce();
+
+    h.transcript.items = [];
+    mocks.fullItem.mockResolvedValue(item);
+    await landMessage({ ...options, view: { ...options.view, openEarlierItem: async () => true } });
+    expect(opened).toHaveBeenCalledTimes(2);
+    expect(opened).toHaveBeenLastCalledWith(item.id, undefined);
+    await landMessage({ ...options, target: savedInputTarget("8#0", "user") });
+    expect(opened).toHaveBeenCalledTimes(2);
+  });
   it("opens a fold found after paging and highlights the whole reply if the displayed words changed", async () => {
     mocks.fullItem.mockResolvedValue(old);
     const h = harness([reply("latest#0", 100, "Newer reply")], true);

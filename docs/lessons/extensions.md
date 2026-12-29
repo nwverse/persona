@@ -307,6 +307,10 @@
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
 
+- A model with unchanged usage can still lead yesterday's ranking (#48705).
+  Select the previous local date before counting. Check a query just after
+  a 23-hour day and one late on a 25-hour day.
+
 - Subtracting one month from March 31 can land in March again (#45147). Find the last
   date of the previous month using day zero in the reporting time zone. Test both sides
   of local midnight and count a date with records from two computers only once.
@@ -421,6 +425,10 @@
   (#45417). Select matching records before truncating and use the same
   filter for the preceding period. An explicit empty launcher selects
   terminal sessions, while an absent one includes every launcher.
+
+- A model can lead in requests yet fall outside a short list by tokens
+  (#48706). Sort the complete matching breakdown before limiting the list.
+  Use equal request counts with different token totals to test the name tie-break.
 
 - Rank changes over the union of model names in both periods (#45095). A model missing
   from the recent records can explain the largest decline. Keep both signs even when they cancel.
