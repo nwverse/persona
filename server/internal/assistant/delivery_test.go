@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -151,7 +153,7 @@ func TestVerificationLabelUsesRecordedDelivery(t *testing.T) {
 		{deliveryOff, "默认关着"}, // i18n-ignore: localized label assertions
 		{deliveryLive, "已部署"}, // i18n-ignore: localized label assertions
 	} {
-		title := verdictText(i18n.ZhHans, &acceptAsk{}, &TodoDelivery{State: tc.state})
+		title := verdictText(i18n.ZhHans, &acceptance.Ask{}, &TodoDelivery{State: tc.state})
 		if !strings.Contains(title, tc.want) {
 			t.Errorf("delivery %s: label %q lacks %q", tc.state, title, tc.want)
 		}
@@ -187,7 +189,7 @@ func TestDeliveryReplyDoesNotAdvanceExplicitCompletionMode(t *testing.T) {
 	ctx := t.Context()
 	if _, err := s.applyScope(ctx, task, scopeChange{
 		Change:       "Complete after verification",
-		taskContract: taskContract{CompletionMode: assistantwire.CompletionModeVerified},
+		TaskContract: briefs.TaskContract{CompletionMode: assistantwire.CompletionModeVerified},
 	}); err != nil {
 		t.Fatal(err)
 	}

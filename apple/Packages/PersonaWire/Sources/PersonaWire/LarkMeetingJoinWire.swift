@@ -138,11 +138,12 @@ public nonisolated enum LarkMeetingJoinState: Codable, Hashable, Sendable {
 /// (it is wrong or has expired). bot_busy: the bot is in another meeting; it can be in one at a time. meeting_full,
 /// meeting_locked, not_allowed (this meeting does not let the bot in), security_blocked (a security policy forbids
 /// it). password_required, password_wrong, password_attempts (too many wrong passwords). agents_not_allowed: the host
-/// has not turned on AI Summary and Allow agents to join meetings. no_permission: the bot's app lacks the meeting
-/// permission (offer Enable meeting permissions). meeting_unavailable: the meeting cannot be joined in its state
-/// (ended or cancelled). rate_limited: Feishu asked to slow down. not_started_timeout: the meeting did not start
-/// before the hub stopped waiting. join_failed: anything else (the network, Feishu unavailable, a request Feishu
-/// calls invalid). action and retryable on the answer say what to offer, so a client never maps reasons itself.
+/// has not turned on AI Summary and Allow agents to join meetings. ai_summary_off: AI Summary is off in this meeting;
+/// the host can turn it on during the meeting. no_permission: the bot's app lacks the meeting permission (offer
+/// Enable meeting permissions). meeting_unavailable: the meeting cannot be joined in its state (ended or cancelled).
+/// rate_limited: Feishu asked to slow down. not_started_timeout: the meeting did not start before the hub stopped
+/// waiting. join_failed: anything else (the network, Feishu unavailable, a request Feishu calls invalid). action and
+/// retryable on the answer say what to offer, so a client never maps reasons itself.
 /// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
 public nonisolated enum LarkMeetingJoinReason: Codable, Hashable, Sendable {
     case notStarted
@@ -156,6 +157,7 @@ public nonisolated enum LarkMeetingJoinReason: Codable, Hashable, Sendable {
     case passwordWrong
     case passwordAttempts
     case agentsNotAllowed
+    case aiSummaryOff
     case noPermission
     case meetingUnavailable
     case rateLimited
@@ -164,7 +166,7 @@ public nonisolated enum LarkMeetingJoinReason: Codable, Hashable, Sendable {
     /// A value this app does not know, kept as it came.
     case unknown(String)
 
-    public static let all: [LarkMeetingJoinReason] = [.notStarted, .meetingNotFound, .botBusy, .meetingFull, .meetingLocked, .notAllowed, .securityBlocked, .passwordRequired, .passwordWrong, .passwordAttempts, .agentsNotAllowed, .noPermission, .meetingUnavailable, .rateLimited, .notStartedTimeout, .joinFailed]
+    public static let all: [LarkMeetingJoinReason] = [.notStarted, .meetingNotFound, .botBusy, .meetingFull, .meetingLocked, .notAllowed, .securityBlocked, .passwordRequired, .passwordWrong, .passwordAttempts, .agentsNotAllowed, .aiSummaryOff, .noPermission, .meetingUnavailable, .rateLimited, .notStartedTimeout, .joinFailed]
 
     public init(rawValue: String) {
         switch rawValue {
@@ -179,6 +181,7 @@ public nonisolated enum LarkMeetingJoinReason: Codable, Hashable, Sendable {
         case "password_wrong": self = .passwordWrong
         case "password_attempts": self = .passwordAttempts
         case "agents_not_allowed": self = .agentsNotAllowed
+        case "ai_summary_off": self = .aiSummaryOff
         case "no_permission": self = .noPermission
         case "meeting_unavailable": self = .meetingUnavailable
         case "rate_limited": self = .rateLimited
@@ -201,6 +204,7 @@ public nonisolated enum LarkMeetingJoinReason: Codable, Hashable, Sendable {
         case .passwordWrong: "password_wrong"
         case .passwordAttempts: "password_attempts"
         case .agentsNotAllowed: "agents_not_allowed"
+        case .aiSummaryOff: "ai_summary_off"
         case .noPermission: "no_permission"
         case .meetingUnavailable: "meeting_unavailable"
         case .rateLimited: "rate_limited"
@@ -546,20 +550,44 @@ public nonisolated enum LarkMeetingJoinErrorCode: Codable, Hashable, Sendable {
 public nonisolated struct LarkMeetingJoinError: Codable, Hashable, Sendable {
     public var error: String
     public var code: LarkMeetingJoinErrorCode
+    /// True only on a 503 lark_calendar_grant_unavailable refusal when the bot could not register the OAuth redirect
+    /// automatically: the owner must add redirect_uri to the app's allowed redirect URLs in console_url before
+    /// opening authorize_url. Absent on every other refusal.
+    public var manual: Bool?
+    /// The OAuth callback URL the owner must register in the Feishu console when manual is true. Absent otherwise.
+    public var redirectUri: String?
+    /// The Feishu developer-console page where redirect_uri is added when manual is true. Absent when the hub knows
+    /// no console URL.
+    public var consoleUrl: String?
+    /// The browser OAuth URL the owner opens after registering redirect_uri when manual is true; it carries a
+    /// one-time OAuth state, and the hub never logs it. Absent otherwise.
+    public var authorizeUrl: String?
 
-    public init(error: String = "", code: LarkMeetingJoinErrorCode = .unknown("")) {
+    public init(error: String = "", code: LarkMeetingJoinErrorCode = .unknown(""), manual: Bool? = nil, redirectUri: String? = nil, consoleUrl: String? = nil, authorizeUrl: String? = nil) {
         self.error = error
         self.code = code
+        self.manual = manual
+        self.redirectUri = redirectUri
+        self.consoleUrl = consoleUrl
+        self.authorizeUrl = authorizeUrl
     }
 
     enum CodingKeys: String, CodingKey {
         case error
         case code
+        case manual
+        case redirectUri = "redirect_uri"
+        case consoleUrl = "console_url"
+        case authorizeUrl = "authorize_url"
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.error = (try? c.decodeIfPresent(String.self, forKey: .error)) ?? ""
         self.code = (try? c.decodeIfPresent(LarkMeetingJoinErrorCode.self, forKey: .code)) ?? .unknown("")
+        self.manual = try? c.decodeIfPresent(Bool.self, forKey: .manual)
+        self.redirectUri = try? c.decodeIfPresent(String.self, forKey: .redirectUri)
+        self.consoleUrl = try? c.decodeIfPresent(String.self, forKey: .consoleUrl)
+        self.authorizeUrl = try? c.decodeIfPresent(String.self, forKey: .authorizeUrl)
     }
 }

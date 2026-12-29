@@ -119,6 +119,17 @@ features:
     stored: {field: main_context_menu}
     beta_since: 2026-12-17
     refs: [30067]
+  - id: main_tray_exclude_directions
+    summary: Hide tasks owned by resident directions from the main conversation's task tray while keeping owner escalations visible.
+    stage: dev
+    audience: assistant
+    scope: manager
+    clients: [server, web]
+    kind: replaces
+    cost: none
+    data_when_off: no_data
+    stored: {field: main_tray_exclude_directions}
+    refs: [25810]
   # Graduated in #35466 (Phase 3B of #28869): the permanent direction timeline bar is gone and its
   # background rounds fold into the stream by default; the old hide-bar switch has no surface left.
   - id: hide_leader_view_bar
@@ -226,26 +237,22 @@ features:
     stored: {field: covered_by_task}
     beta_since: 2026-12-17
     refs: [31238, 31265]
+  # Graduated in #47663: strength training muscle maps and exercise catalog links stay available when Health is
+  # enabled without a Labs switch. The stored health_strength_atlas field stays decoded for N-1 compatibility
+  # (featurechanneladapt retiredSettingNames).
   - id: health_strength_atlas
     summary: Reference pictures for strength exercises in Health.
-    stage: beta
-    audience: assistant
-    scope: manager
-    clients: [web]
-    stored: {field: health_strength_atlas}
-    requires: {modules: [health]}
-    beta_since: 2026-12-17
-    refs: [31013]
+    stage: removed
+    removed: {graduated: true}
+    refs: [31013, 47663]
+  # Graduated in #41320: sidebar layout is configured through UI placements (core/navigation.sidebar-conversations
+  # variant, default "default"). The stored sidebar_derived_nav field stays readable for N-1 compatibility so
+  # existing opt-in users keep the three-column sidebar until they save an explicit placement variant.
   - id: sidebar_derived_nav
     summary: A three-tab Assistant sidebar and derived work navigation.
-    stage: beta
-    audience: assistant
-    scope: manager
-    clients: [web]
-    kind: replaces
-    stored: {field: sidebar_derived_nav}
-    beta_since: 2026-12-17
-    refs: [25221, 29552, 38646]
+    stage: removed
+    removed: {graduated: true}
+    refs: [25221, 29552, 38646, 41320]
   - id: intelligent_ui_v1
     summary: Visual answers in a borderless container that takes the chat's theme colors.
     stage: beta
@@ -336,24 +343,15 @@ features:
     removed: {graduated: true}
     refs: [38552, 40162]
   - id: health_workspace
-    summary: Keep Health conversations beside the dashboard.
-    stage: beta
-    audience: assistant
-    scope: device
-    clients: [web]
-    stored: {local: persona.labs.health_workspace}
-    beta_since: 2026-12-17
-    refs: [30935, 30936]
+    summary: Keep Health conversations beside the dashboard, withdrawn after built-in Web Health retirement.
+    stage: removed
+    removed: {graduated: false}
+    refs: [30935, 30936, 41609]
   - id: health_dashboard
-    summary: A new Health dashboard layout.
-    stage: beta
-    audience: assistant
-    scope: device
-    clients: [web]
-    stored: {local: persona.labs.health_dashboard}
-    requires: {features: [health_workspace], modules: [health]}
-    beta_since: 2026-12-17
-    refs: [32279]
+    summary: A new Health dashboard layout, withdrawn after built-in Web Health retirement.
+    stage: removed
+    removed: {graduated: false}
+    refs: [32279, 41609]
 
   # On-device experiments on the iPhone.
   - id: terminal_native_vt

@@ -93,6 +93,10 @@ private struct SecretTextField: UIViewRepresentable {
         context.coordinator.field = self
         f.accessibilityIdentifier = identifier
         f.tintColor = UIColor(Theme.accent)
+        let enabled = context.environment.isEnabled
+        f.isEnabled = enabled
+        f.revealButton?.isEnabled = enabled
+        if !enabled && f.isFirstResponder { f.resignFirstResponder() }
         // `.multilineTextAlignment` as on a SwiftUI field: a form row's value sits on the trailing side.
         f.textAlignment = switch context.environment.multilineTextAlignment {
         case .leading: .natural

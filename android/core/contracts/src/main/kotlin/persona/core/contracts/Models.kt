@@ -10,6 +10,7 @@ import persona.core.contracts.generated.AgentView
 import persona.core.contracts.generated.VoiceLintEditReason
 import persona.core.contracts.generated.VoiceLintReport
 import kotlinx.serialization.SerialName
+import kotlinx.serialization.Transient
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.KeepGeneratedSerializer
 import kotlinx.serialization.json.Json
@@ -507,6 +508,11 @@ data class SessionCapabilities(
     @SerialName("queue_edit") val queueEdit: Boolean? = null,
     /** Queued messages can be sent immediately through `POST …/queue/send-now`; null from an older node. */
     @SerialName("queue_send_now") val queueSendNow: Boolean? = null,
+    /**
+     * A model picked while the Agent works waits for the turn to end instead of being refused (`model_queue`,
+     * docs/protocol/protocol.md "Queuing a model change"); null from an older node: the app keeps its busy rule.
+     */
+    @SerialName("model_queue") val modelQueue: Boolean? = null,
     @SerialName("stop_cause") val stopCause: String? = null,
 )
 
@@ -734,7 +740,17 @@ data class Session(
      * Distinct from [model], which is what the latest reply reported answering with.
      */
     @SerialName("requested_model") val requestedModel: String? = null,
+    /**
+     * Configured provider pick -> expected upstream echoed model ID mappings for this session's launcher (#43195).
+     * Null when no alias expectation is configured or on older hubs.
+     */
+    @SerialName("reported_models") val reportedModels: Map<String, String>? = null,
     @SerialName("permission_mode") val permissionMode: String? = null,
+    /**
+     * Queued permission mode change waiting for a safe boundary (docs/protocol/protocol.md "Session mode changes"):
+     * carried separately from [permissionMode] (the effective mode). Never implies a grant; omitted once resolved.
+     */
+    @SerialName("pending_permission_mode") val pendingPermissionMode: String? = null,
     /**
      * The agent's process can take Allow Everything while it runs (its start flags put the mode in its cycle, read off the
      * process by the node; #1379, #3957). False while unknown and from older hubs: then Allow Everything is a start's choice.
@@ -754,6 +770,8 @@ data class Session(
     @SerialName("assistant") val assistant: Boolean = false,
     /** The hub says the session matches an Agent directory hide rule. Older hubs leave this out. */
     @SerialName("hidden_by_directory") val hiddenByDirectory: Boolean = false,
+    /** Conversation-dispatched Agent hidden from the Agents list while remaining under its owning conversation (#40686). */
+    @SerialName("hidden_in_agents") val hiddenInAgents: Boolean = false,
     /** A conversation put away in the archive (kept, not listed in active history). */
     @SerialName("archived") val archived: Boolean = false,
     /** When archive state last changed; absent on older hubs. */
@@ -971,6 +989,11 @@ data class Session(
      * waits. [launcher] stays the one it runs on until then. Summary rows leave it out.
      */
     @SerialName("pending_switch") val pendingSwitch: PendingSwitch? = null,
+    /**
+     * A model picked while this Agent works, waiting for the turn to end (`model_queue`, docs/protocol/protocol.md
+     * "Queuing a model change"); null: none waits. Summary rows leave it out; `keepingDetails` keeps the held row's pick.
+     */
+    @SerialName("pending_model") val pendingModel: QueuedModel? = null,
     /** Active conversation switch and pending input reported by the hub for rewind/edit (#22457). */
     val switching: Boolean = false,
     @SerialName("pending_input") val pendingInput: Boolean = false,
@@ -988,6 +1011,12 @@ data class Session(
     @SerialName("execution_machine_id") val executionMachineId: String? = null,
     /** Optional driver capability descriptor for this session's family; omitted by older hubs. */
     @SerialName("driver") val driver: DriverDescriptorWire? = null,
+    /** The Orca bot that owns this session, when the hub stamps it (#42034); null for every other session and older hubs. */
+    @SerialName("bot") val bot: SessionBot? = null,
+    /** The runtime explicitly marked this turn unread again, even if the phone saw it before. */
+    @SerialName("runtime_marked_unread") val runtimeMarkedUnread: Boolean = false,
+    /** Read-only history returned by /info. Local to an open page, never a list row or a wire flag. */
+    @Transient val unlisted: Boolean = false,
 ) {
     val key: SessionKey get() = SessionKey(machineId, sessionId)
     /** True for an archived non-assistant Agent session kept outside the active list. */
@@ -1160,7 +1189,7 @@ data class Session(
      * "Delete conversation" is offered: not running (offline, finished, seen or unknown), not still starting, not the assistant's (those
      * archive). The hub accepts and then hides exactly these (server/internal/hub/deleted_sessions.go `stillDeleted`).
      */
-    val canDelete: Boolean get() = !assistant && !starting && status in setOf("offline", "done", "idle", "unknown", "interrupted")
+    val canDelete: Boolean get() = !unlisted && !assistant && !starting && status in setOf("offline", "done", "idle", "unknown", "interrupted")
     val updated: Instant? get() = parseTime(updatedAt)
     /**
      * Its workflows still running, newest first. On a summary row (`summary=1`, one with [waiting]) its [workflowProgress],
@@ -1292,7 +1321,7 @@ data class Item(
     @SerialName("seq") val seq: Int = 0,
     @WireTime @SerialName("ts") val ts: String? = null,
     @SerialName("role") val role: String = "",
-    @WireEnum("text", "thinking", "tool_use", "tool_result", "notice", "recap", "image", "fold", "turn_duration", "unknown")
+    @WireEnum("text", "thinking", "tool_use", "tool_result", "notice", "recap", "image", "fold", "turn_duration", "visualization", "unknown")
     @SerialName("kind") val kind: String = "unknown",
     @SerialName("text") val text: String? = null,
     @SerialName("tool_use_id") val toolUseId: String? = null,
@@ -1364,7 +1393,29 @@ data class Item(
     @SerialName("branch_group") val branchGroup: BranchGroup? = null,
     /** Durable-copy completeness marker for an oversized/truncated history row (#36137); absent when complete. */
     @SerialName("stored") val stored: StoredItem? = null,
+    /** On a `visualization` item: the HTML page the reply shows there. */
+    val visualization: Visualization? = null,
 )
+
+/** The `client_hello` / `X-Persona-Features` feature that says this app draws a reply's HTML pages ([Visualization]). */
+const val VisualizationsFeature = "visualizations"
+
+/**
+ * An HTML page a reply shows (`proto.Visualization`, docs/android/android.md "Pages in a reply (#41216)"): the page's
+ * file on the session's computer. The page itself is read when it is drawn (`ChatRepository.loadVisualization`).
+ * [mode] is the room it was made for, `regular` when the wire names none; the chat gives every page its own width.
+ */
+@Serializable
+data class Visualization(
+    val path: String = "",
+    @WireEnum("regular", "wide", "unknown") val mode: String = "regular",
+    val title: String? = null,
+) {
+    /** What the page is called: its title on one line, else its file name. */
+    val name: String get() = title.orEmpty().trim().replace(blankRuns, " ").ifEmpty { path.substringAfterLast('/').substringAfterLast('\\') }
+}
+
+private val blankRuns = Regex("\\s+")
 
 /**
  * Wire `proto.StoredItem`: [complete] is false when the persisted row is truncated, so its arguments cannot prove an
@@ -1526,6 +1577,22 @@ data class PendingSwitch(
 
 object PendingSwitchSerializer : WireSerializer<PendingSwitch>(PendingSwitch.generatedSerializer())
 
+/**
+ * A model picked while the Agent works, waiting for the turn to end (server proto.QueuedModel): the target [model],
+ * the [effort] it runs with (null: the model's own), when it was picked, and [error] when the node dropped it after a
+ * failed switch (a failed pick is shown, never applied).
+ */
+@KeepGeneratedSerializer
+@Serializable(with = QueuedModelSerializer::class)
+data class QueuedModel(
+    val model: String = "",
+    val effort: String? = null,
+    @WireTime val at: String? = null,
+    val error: String? = null,
+)
+
+object QueuedModelSerializer : WireSerializer<QueuedModel>(QueuedModel.generatedSerializer())
+
 /** The session and cutoff of one earlier stretch of an Agent conversation. */
 @KeepGeneratedSerializer
 @Serializable(with = EngineLegSerializer::class)
@@ -1557,6 +1624,7 @@ data class MessageSource(
     val title: String? = null,
     @SerialName("owner_subscribed") val ownerSubscribed: Boolean = false,
     @SerialName("owner_quoted") val ownerQuoted: Boolean = false,
+    @SerialName("reaction_id") val reactionId: String? = null,
 ) {
     val ownerVisible: Boolean get() = ownerSubscribed || ownerQuoted
 }
@@ -1693,6 +1761,42 @@ data class SenderOption(
     val isBotIdentity: Boolean get() = identity == "bot"
 }
 
+/** Quoted reply shown with an outward message preview (`message_preview.reply_preview`). Every field is optional. */
+@Serializable
+data class MessagePreviewReply(
+    val sender: String? = null,
+    val text: String? = null,
+)
+
+/**
+ * Human-readable content of one outward message a permission card asks to send (`proto.ApprovalMessagePreview`).
+ * Every field is optional and additive over older hubs, so a legacy payload without `message_preview` decodes
+ * unchanged and unknown nested keys are ignored. The canonical body is [body] (see U1-V1 through U1-V7).
+ */
+@Serializable
+data class MessagePreview(
+    @SerialName("target_name") val targetName: String? = null,
+    @SerialName("target_id") val targetId: String? = null,
+    @SerialName("target_kind") val targetKind: String? = null,
+    @SerialName("mentions") val mentions: List<String>? = null,
+    @SerialName("body") val body: String? = null,
+    @SerialName("truncated") val truncated: Boolean? = null,
+    @SerialName("channel") val channel: String? = null,
+    @SerialName("operation") val operation: String? = null,
+    @SerialName("subject") val subject: String? = null,
+    @SerialName("reply_to") val replyTo: String? = null,
+    @SerialName("reply_preview") val replyPreview: MessagePreviewReply? = null,
+    @SerialName("body_format") val bodyFormat: String? = null,
+    @SerialName("body_sha256") val bodySha256: String? = null,
+    @SerialName("sender_key") val senderKey: String? = null,
+    @SerialName("sender_label") val senderLabel: String? = null,
+    @SerialName("sender_identity") val senderIdentity: String? = null,
+    @SerialName("attachments") val attachments: List<String>? = null,
+    @SerialName("editable") val editable: Boolean? = null,
+    @SerialName("original_runes") val originalRunes: Int? = null,
+    @SerialName("truncation_reason") val truncationReason: String? = null,
+)
+
 /** The context the assistant filled in when it left a question to the user (`proto.Delegate`). */
 @KeepGeneratedSerializer
 @Serializable(with = DelegateSerializer::class)
@@ -1806,6 +1910,10 @@ data class Interaction(
     @SerialName("delegate") val delegate: Delegate? = null,
     /** True when the card has no interactive computer terminal or UI to hand back to; absent/false keeps "Leave to computer". */
     @SerialName("no_hand_back") val noHandBack: Boolean = false,
+    /** Card to read: only the place that asked takes its answer; hub refuses /resolve (#41220). */
+    @SerialName("terminal_only") val terminalOnly: Boolean? = null,
+    /** Optional app id with [terminalOnly] (e.g. `"orca"`), omitted when the agent's own terminal takes the answer (#41220). */
+    @SerialName("answer_in") val answerIn: String? = null,
     /** The authoritative interaction whose display-only copy this is; absent on the authoritative card. */
     @SerialName("mirror_of") val mirrorOf: String? = null,
     /** The hub sets this for terminal Codex questions whose answers can be queued. */
@@ -1839,6 +1947,19 @@ data class Interaction(
     @SerialName("outward_write") val outwardWrite: Boolean? = null,
     /** Server-stamped classification for built-in approvals; absent on older hubs and ordinary tool cards. */
     @SerialName("decision_class") val decisionClass: String? = null,
+    /**
+     * The manager requires the owner to open the complete card before Allow is offered (#28614), e.g. an
+     * `ix_tone_proposal_` tone proposal. Absent or false keeps the existing quick-Allow behavior; the same flag is
+     * mirrored on the generated `PendingCard` shape (`card.requires_review`).
+     */
+    @SerialName("requires_review") val requiresReview: Boolean = false,
+    /** Canonical outward message preview (`proto.ApprovalMessagePreview`); additive and absent on older hubs (U1-V3). */
+    @SerialName("message_preview") val messagePreview: MessagePreview? = null,
+    /**
+     * Client-only outward channel remembered when [degradeOutboundPreview] drops `message_preview`; never serialized
+     * and never sent on the wire. Keeps a degraded channel-only outward card fail-closed without a preview payload.
+     */
+    @kotlinx.serialization.Transient val degradedPreviewChannel: String? = null,
 ) {
     /** True when this card is an independent review card (`persona_session_review`). */
     val isSessionReview: Boolean get() = kind == "question" && toolName == SESSION_REVIEW_TOOL
@@ -1860,6 +1981,10 @@ data class Interaction(
     val isDelegating: Boolean get() = kind == "question" && delegating
     /** A non-question card held by a task's supervisor (`delegating: true`): not the owner's until escalated (#17453). */
     val isSupervisorHeld: Boolean get() = delegating && kind != "question"
+    /** True when only the terminal or another app takes the answer (#41220). */
+    val isTerminalOnly: Boolean get() = terminalOnly == true
+    /** Normalized lowercase app id when [isTerminalOnly] names a specific app (e.g. `"orca"`), null otherwise (#41220). */
+    val answerInApp: String? get() = if (isTerminalOnly) answerIn?.trim()?.lowercase()?.takeIf(String::isNotEmpty) else null
     /** A supported following mode; absent, plan and unknown values keep the legacy approval choices (#3784). */
     val recordedPlanThen: String?
         get() = when (planThen) {
@@ -2087,7 +2212,37 @@ object WorkflowSerializer : WireSerializer<Workflow>(Workflow.generatedSerialize
 object WorkflowAgentSerializer : WireSerializer<WorkflowAgent>(WorkflowAgent.generatedSerializer())
 object WorkflowPhaseStatsSerializer : WireSerializer<WorkflowPhaseStats>(WorkflowPhaseStats.generatedSerializer())
 object WorkflowToolSerializer : WireSerializer<WorkflowTool>(WorkflowTool.generatedSerializer())
-object SessionSerializer : WireSerializer<Session>(Session.generatedSerializer())
+/** The Orca bot that owns a session, when the hub stamps it (`Session.bot`, #42034). [home] marks the bot's open Home Chat. */
+@KeepGeneratedSerializer
+@Serializable(with = SessionBotSerializer::class)
+data class SessionBot(
+    val id: String = "",
+    val name: String = "",
+    val home: Boolean = false,
+)
+object SessionBotSerializer : WireSerializer<SessionBot>(SessionBot.generatedSerializer())
+object SessionSerializer : WireSerializer<Session>(Session.generatedSerializer()) {
+    override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): Session {
+        val session = super.deserialize(decoder)
+        var result = session
+        val raw = result.bot
+        if (raw != null) {
+            val id = raw.id.trim()
+            val name = raw.name.trim()
+            val normalized = if (id.isEmpty() && name.isEmpty()) null else SessionBot(id = id, name = name, home = raw.home)
+            if (normalized != raw) result = result.copy(bot = normalized)
+        }
+        val pending = result.pendingModel
+        if (pending != null) {
+            val model = pending.model.trim()
+            val effort = pending.effort?.trim()?.takeIf(String::isNotEmpty)
+            val error = pending.error?.trim()?.takeIf(String::isNotEmpty)
+            val normalized = if (model.isEmpty()) null else QueuedModel(model = model, effort = effort, at = pending.at, error = error)
+            if (normalized != pending) result = result.copy(pendingModel = normalized)
+        }
+        return result
+    }
+}
 object WorkStateSerializer : WireSerializer<WorkState>(WorkState.generatedSerializer())
 object WorkAgentSerializer : WireSerializer<WorkAgent>(WorkAgent.generatedSerializer())
 object ImagePayloadSerializer : WireSerializer<ImagePayload>(ImagePayload.generatedSerializer())

@@ -3,9 +3,12 @@ package readonlycmd
 import (
 	"encoding/json"
 	"io"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -465,10 +468,47 @@ func (policy scope) scratchMaskState(name, root string) (string, bool) {
 		if policy.logicalRoot != "" && policy.scratchLexState != "" && within(name, policy.logicalRoot) {
 			return policy.scratchLexState, true
 		}
-		return "", false
+		return policy.scratchAliasState(name)
 	}
 	if state, _, ok := managedScratchState(root); ok && within(name, root) {
 		return state, true
+	}
+	return "", false
+}
+
+// scratchAliasState recognizes an alternate lexical alias (such as macOS /var -> /private/var
+// combined with a symlinked $HOME, or a second symlink to the same home directory) that resolves
+// physically to both the verified policy.scratchState and policy.root.
+func (policy scope) scratchAliasState(name string) (string, bool) {
+	if !policy.local() || policy.scratchState == "" || !filepath.IsAbs(name) || hasDotDotSegment(name) {
+		return "", false
+	}
+	relRoot, err := filepath.Rel(policy.scratchState, policy.root)
+	if err != nil || !filepath.IsLocal(relRoot) || relRoot == "." {
+		return "", false
+	}
+	cleanName := filepath.Clean(name)
+	slash := filepath.ToSlash(cleanName)
+	needle := "/" + filepath.ToSlash(relRoot)
+	for off := 0; off < len(slash); {
+		rel := strings.Index(slash[off:], needle)
+		if rel < 0 {
+			return "", false
+		}
+		idx := off + rel
+		end := idx + len(needle)
+		if end == len(slash) || slash[end] == '/' {
+			candState := filepath.FromSlash(slash[:idx])
+			candRoot := filepath.Join(candState, relRoot)
+			if candState != "" && filepath.IsAbs(candState) && within(cleanName, candRoot) {
+				if physState, ok := physicalPath(candState); ok && physState == policy.scratchState {
+					if physRoot, ok := physicalPath(candRoot); ok && physRoot == policy.root {
+						return candState, true
+					}
+				}
+			}
+		}
+		off = idx + 1
 	}
 	return "", false
 }
@@ -484,7 +524,11 @@ func (policy scope) managedStateFor(root string) string {
 }
 
 func (policy scope) inRootScope(target string) bool {
-	return within(target, policy.root) || policy.logicalRoot != "" && within(target, policy.logicalRoot)
+	if within(target, policy.root) || policy.logicalRoot != "" && within(target, policy.logicalRoot) {
+		return true
+	}
+	_, aliased := policy.scratchAliasState(target)
+	return aliased
 }
 
 func localScope(cwd string, stateDirs ...string) (scope, bool) {
@@ -583,6 +627,242 @@ func within(target, root string) bool {
 	return err == nil && filepath.IsLocal(rel)
 }
 
+// HasProtectedPathArgument detects protected paths in literal argv, including
+// path values embedded in options and URLs.
+func HasProtectedPathArgument(arg string) bool {
+	for _, candidate := range protectedPathCandidates(arg) {
+		if protectedArgumentPath(candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+// protectedPathCandidates enumerates every value that can carry a path inside
+// one argv token: decoded shell-delimited fields, the local path of embedded
+// file: URLs, and each suffix of a clustered short option (an attached value may
+// belong to any option in the cluster, not only the first one).
+func protectedPathCandidates(arg string) []string {
+	if decoded, err := url.PathUnescape(arg); err == nil {
+		arg = decoded
+	}
+	var candidates []string
+	candidates = append(candidates, fileURLPaths(arg)...)
+	for _, value := range strings.FieldsFunc(arg, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("=,:@\"'{}[];|&?#", r)
+	}) {
+		candidates = append(candidates, value)
+		candidates = append(candidates, attachedShortOptionSuffixes(value)...)
+	}
+	return candidates
+}
+
+// fileURLPaths returns the local path of every file: URL embedded in arg. The
+// scheme is extracted before field splitting because ":" is itself a field
+// delimiter, so "file://localhost/etc/passwd" otherwise arrives as an
+// authority-relative "//localhost/etc/passwd" token that hides "/etc".
+func fileURLPaths(arg string) []string {
+	var paths []string
+	for off := 0; ; {
+		idx := indexASCIIFold(arg[off:], "file:")
+		if idx < 0 {
+			break
+		}
+		start := off + idx
+		end := len(arg)
+		for i := start + len("file:"); i < len(arg); i++ {
+			r := rune(arg[i])
+			if unicode.IsSpace(r) || strings.ContainsRune("\"'{}[];|&,?#", r) {
+				end = i
+				break
+			}
+		}
+		if u, err := url.Parse(arg[start:end]); err == nil && strings.EqualFold(u.Scheme, "file") {
+			p := u.Path
+			if p == "" {
+				p = u.Opaque
+			}
+			if p != "" {
+				paths = append(paths, p)
+			}
+		}
+		off = end
+	}
+	return paths
+}
+
+// indexASCIIFold returns the byte offset of an ASCII substring matched
+// case-insensitively, keeping offsets in the original UTF-8 string correct.
+func indexASCIIFold(s, sub string) int {
+	if len(sub) == 0 || len(s) < len(sub) {
+		return -1
+	}
+	for i := 0; i+len(sub) <= len(s); i++ {
+		matched := true
+		for j := 0; j < len(sub); j++ {
+			a := s[i+j]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if a != sub[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+// attachedShortOptionSuffixes lists every suffix of a short-option cluster
+// that could be an attached option value. For example "-vf.ssh/config" yields
+// "f.ssh/config" and ".ssh/config"; scanning only the first suffix leaves the
+// credential segment hidden behind the second option's value.
+func attachedShortOptionSuffixes(value string) []string {
+	if len(value) <= 2 || value[0] != '-' || value[1] == '-' {
+		return nil
+	}
+	var suffixes []string
+	for i := 1; i < len(value); i++ {
+		if suffix := value[i+1:]; suffix != "" {
+			suffixes = append(suffixes, suffix)
+		}
+	}
+	return suffixes
+}
+
+// externalArgsTouchProtected resolves path operands of an externally classified
+// read-only command against the node filesystem. An external owner's allowed
+// verdict bypasses the built-in segment resolver, so without this screen a
+// relative ".." traversal or a workspace symlink to a protected target passes
+// lexical checks that cannot see cwd or links. Only node-local scopes resolve
+// paths; card/remote scopes keep their historical lexical behavior.
+func (policy scope) externalArgsTouchProtected(segment []string, cwd string) bool {
+	if !policy.local() || len(segment) == 0 {
+		return false
+	}
+	for _, arg := range externalCommandOperands(segment) {
+		for _, candidate := range protectedPathCandidates(arg) {
+			if policy.externalPathTouchProtected(candidate, cwd) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// externalCommandOperands returns the words that name operands of an externally
+// classified command. An optional leading "env" wrapper is skipped together
+// with its prefix assignments and the wrapped executable word: the external
+// classifier identity-checks that executable, and its location may lie outside
+// the workspace root even for an allowed invocation.
+func externalCommandOperands(segment []string) []string {
+	if !isEnvWrapperWord(segment[0]) {
+		return segment[1:]
+	}
+	i := 1
+	for i < len(segment) && isEnvAssignmentWord(segment[i]) {
+		i++
+	}
+	if i < len(segment) {
+		i++ // wrapped executable word
+	}
+	return segment[i:]
+}
+
+func isEnvWrapperWord(word string) bool {
+	base := word
+	if i := strings.LastIndexAny(word, `/\`); i >= 0 {
+		base = word[i+1:]
+	}
+	return base == "env" || base == "env.exe"
+}
+
+func isEnvAssignmentWord(word string) bool {
+	name, _, ok := strings.Cut(word, "=")
+	return ok && validEnvNameRaw(name)
+}
+
+func (policy scope) externalPathTouchProtected(candidate, cwd string) bool {
+	// Mirrors policy.resolve: empty/NUL/backslash operands are rejected.
+	if candidate == "" || strings.ContainsRune(candidate, '\x00') || strings.ContainsRune(candidate, '\\') {
+		return true
+	}
+	candidate = normalizeReadonlySlash(candidate)
+	target := candidate
+	switch {
+	case strings.HasPrefix(target, "~/"):
+		if policy.home == "" {
+			return protectedArgumentPath(target)
+		}
+		// Concatenate rather than filepath.Join: Join cleans ".." lexically
+		// before physicalPath, which would bypass a symlink component whose
+		// ".." is interpreted relative to the link destination.
+		target = policy.home + string(filepath.Separator) + target[2:]
+	case !filepath.IsAbs(target):
+		if cwd == "" {
+			return protectedArgumentPath(target)
+		}
+		// Bare names are concatenated too, so a workspace symlink without a
+		// slash (for example a link named "escape") is still followed.
+		target = cwd + string(filepath.Separator) + target
+	}
+	masked := policy.mask(target)
+	if protectedArgumentPath(masked) || protected(masked) {
+		return true
+	}
+	physical, ok := physicalPath(target)
+	if !ok {
+		// Dangling links, permission failures and ".." through a missing
+		// component cannot be proven safe; policy.resolve fails closed here.
+		return true
+	}
+	maskedPhysical := policy.mask(physical)
+	if protectedArgumentPath(maskedPhysical) || protected(maskedPhysical) {
+		return true
+	}
+	// Workspace/scratch/space boundaries guard real filesystem objects. A
+	// missing operand such as an API endpoint ("/me") or an unmatched URL has no
+	// object to cross the boundary, so containment is not applied to it; the
+	// unconditional protected/state screens above still run.
+	if info, err := os.Stat(physical); err == nil && (info.IsDir() || info.Mode().IsRegular()) {
+		if policy.strictWorkspace && !within(physical, policy.root) {
+			return true
+		}
+		if policy.scratchState != "" && policy.inRootScope(target) && !within(physical, policy.root) {
+			return true
+		}
+		if sp := identity.SpaceAt(physical); sp != "" && sp != policy.space {
+			return true
+		}
+	}
+	for _, dir := range policy.state {
+		if within(physical, dir) && !(policy.managedStateFor(policy.root) == dir && within(physical, policy.root)) {
+			return true
+		}
+	}
+	return false
+}
+
+func protectedArgumentPath(value string) bool {
+	value = normalizeReadonlySlash(value)
+	if protected(value) {
+		return true
+	}
+	slash := "/" + strings.ToLower(value) + "/"
+	if strings.Contains(slash, "/proc/") && strings.Contains(slash, "/environ/") {
+		return true
+	}
+	for _, seg := range strings.Split(value, "/") {
+		if readonlyCredentialSegment(seg) || strings.EqualFold(seg, ".lark-cli") || strings.EqualFold(seg, ".envrc") {
+			return true
+		}
+	}
+	return false
+}
+
 func protected(name string) bool {
 	if readonlyGuardedDir(name) {
 		return true
@@ -674,8 +954,36 @@ func (policy scope) readPath(arg, cwd string, recursive bool) (allowed bool) {
 	if strings.ContainsRune(arg, '*') && !strings.ContainsAny(arg, "?[]{}$~\\") {
 		return policy.readGlobPath(arg, cwd, recursive)
 	}
+	return policy.readLiteralPath(arg, cwd, recursive)
+}
+
+func (policy scope) readLiteralPath(arg, cwd string, recursive bool) bool {
 	if !policy.validPathSyntax(arg, cwd, true) {
 		return false
+	}
+	return policy.readResolvedPath(arg, cwd, recursive)
+}
+
+func (policy scope) readExpandedPath(arg, cwd string, recursive bool) bool {
+	if arg == "" || strings.ContainsRune(arg, '\x00') || hasWindowsDrivePrefix(arg) || isUnsafeCrossOSOrUNCPath(arg) {
+		return false
+	}
+	if readonlyGuardedDir(policy.mask(cwd)) || readonlyGuardedTarget(policy.mask(arg), policy.mask(cwd)) {
+		return false
+	}
+	for _, seg := range strings.Split(normalizeReadonlySlash(policy.mask(arg)), "/") {
+		if seg == ".." || readonlyCredentialSegment(seg) {
+			return false
+		}
+	}
+	return policy.readResolvedPath(arg, cwd, recursive)
+}
+
+func (policy scope) readResolvedPath(arg, cwd string, recursive bool) bool {
+	for _, seg := range strings.Split(normalizeReadonlySlash(arg), "/") {
+		if seg != "." && seg != ".." && (strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ")) {
+			return false
+		}
 	}
 	target, ok := policy.resolve(arg, cwd)
 	if !ok || !recursive {
@@ -705,17 +1013,25 @@ func (policy scope) readPath(arg, cwd string, recursive bool) (allowed bool) {
 }
 
 // readGlobPath validates a non-leading `*`-only glob pattern on the local
-// filesystem, refusing credential patterns/segments and requiring every
-// matched file to satisfy policy.readPath.
+// filesystem, refusing credential patterns/segments, protected ancestors,
+// unreadable directories, and unsafe unmatched suffixes, and requiring every
+// matched path (and traversed intermediate directory) to satisfy policy.readPath.
 func (policy scope) readGlobPath(arg, cwd string, recursive bool) bool {
 	if arg == "" || strings.ContainsRune(arg, '\x00') || strings.HasPrefix(arg, "-") ||
 		strings.HasPrefix(arg, "*") || hasWindowsDrivePrefix(arg) || isUnsafeCrossOSOrUNCPath(arg) {
 		return false
 	}
 	norm := normalizeReadonlySlash(arg)
+	isAbs := strings.HasPrefix(norm, "/")
 	segs := strings.Split(norm, "/")
 	for i, seg := range segs {
 		if seg == ".." {
+			return false
+		}
+		if seg == "" {
+			if i == 0 && isAbs {
+				continue
+			}
 			return false
 		}
 		if seg == "." && i == 0 {
@@ -733,40 +1049,180 @@ func (policy scope) readGlobPath(arg, cwd string, recursive bool) bool {
 			}
 		}
 	}
-	// Resolve the static parent directory prefix before the first wildcard segment.
-	var prefixSegs []string
-	for _, seg := range segs {
+	// Resolve the static parent directory prefix before the first wildcard segment,
+	// preserving "/" when a root-anchored glob starts with a wildcard component.
+	firstWild := -1
+	for i, seg := range segs {
 		if strings.ContainsRune(seg, '*') {
+			firstWild = i
 			break
 		}
-		prefixSegs = append(prefixSegs, seg)
 	}
-	dir := strings.Join(prefixSegs, "/")
-	if dir == "" {
+	if firstWild < 0 {
+		return false
+	}
+	var dir string
+	if isAbs {
+		if firstWild <= 1 {
+			dir = "/"
+		} else {
+			dir = strings.Join(segs[:firstWild], "/")
+		}
+	} else if firstWild == 0 {
 		dir = "."
+	} else {
+		dir = strings.Join(segs[:firstWild], "/")
 	}
 	if !policy.readPath(dir, cwd, false) {
 		return false
 	}
-	absPattern := arg
-	if !filepath.IsAbs(absPattern) {
-		absPattern = filepath.Join(cwd, arg)
+	resolvedDir, ok := policy.resolve(dir, cwd)
+	if !ok {
+		return false
 	}
-	matches, err := filepath.Glob(absPattern)
-	if err != nil {
+	if policy.protectedAncestor(resolvedDir) ||
+		within(filepath.Join(policy.home, ".config", "gh"), resolvedDir) ||
+		within(filepath.Join(policy.home, "Library", "Keychains"), resolvedDir) {
+		return false
+	}
+	wildSegs := segs[firstWild:]
+	relPrefix := dir
+	if !isAbs && relPrefix == "." {
+		relPrefix = ""
+	}
+	matches, ok := policy.expandReadonlyGlob(resolvedDir, relPrefix, cwd, wildSegs)
+	if !ok {
 		return false
 	}
 	if len(matches) == 0 {
-		// Unmatched glob is allowed only when its leaf has a fixed non-credential suffix (e.g. `*.go`).
-		leaf := segs[len(segs)-1]
-		return leaf != "*" && strings.Contains(leaf, ".")
+		// Unmatched globs are only allowed for a single leaf segment with a fixed,
+		// non-wildcard, non-credential suffix (e.g. `*.go`).
+		if len(wildSegs) != 1 {
+			return false
+		}
+		return safeUnmatchedGlobLeaf(wildSegs[0])
 	}
 	for _, m := range matches {
-		if !policy.readPath(m, cwd, recursive) {
+		if !policy.readExpandedPath(m, cwd, recursive) {
 			return false
 		}
 	}
 	return true
+}
+
+func safeUnmatchedGlobLeaf(leaf string) bool {
+	dot := strings.LastIndexByte(leaf, '.')
+	if dot < 0 || dot == len(leaf)-1 {
+		return false
+	}
+	suffix := leaf[dot:]
+	if strings.ContainsRune(suffix, '*') {
+		return false
+	}
+	return !readonlyCredentialSegment("x" + suffix)
+}
+
+// expandReadonlyGlob expands wildcard segments directly beneath resolvedDir
+// without passing cwd through filepath.Glob (so glob metacharacters like `[id]`
+// in cwd are treated literally) and fails closed on directory read errors or
+// unsafe intermediate directories.
+func (policy scope) expandReadonlyGlob(resolvedDir, relPrefix, cwd string, wildSegs []string) ([]string, bool) {
+	const maxGlobEntries = 10000
+	remaining := maxGlobEntries
+	var matches []string
+	var walk func(curDir, relDir string, idx int) bool
+	walk = func(curDir, relDir string, idx int) bool {
+		seg := wildSegs[idx]
+		isLast := idx == len(wildSegs)-1
+		if !strings.ContainsRune(seg, '*') {
+			next := filepath.Join(curDir, seg)
+			relNext := seg
+			if relDir != "" {
+				relNext = filepath.Join(relDir, seg)
+			}
+			if _, err := os.Lstat(next); err != nil {
+				return os.IsNotExist(err)
+			}
+			if isLast {
+				remaining--
+				if remaining < 0 {
+					return false
+				}
+				matches = append(matches, relNext)
+				return true
+			}
+			if !policy.readExpandedPath(relNext, cwd, false) {
+				return false
+			}
+			info, err := os.Stat(next)
+			if err != nil {
+				return os.IsNotExist(err)
+			}
+			if !info.IsDir() {
+				return true
+			}
+			return walk(next, relNext, idx+1)
+		}
+		entries, err := os.ReadDir(curDir)
+		if err != nil {
+			// Only an initially absent static parent directory may produce zero matches;
+			// EACCES or unreadable intermediate directories fail closed.
+			return idx == 0 && os.IsNotExist(err)
+		}
+		remaining -= len(entries)
+		if remaining < 0 {
+			return false
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			matched, err := path.Match(seg, name)
+			if err != nil {
+				return false
+			}
+			if !matched {
+				continue
+			}
+			next := filepath.Join(curDir, name)
+			relNext := name
+			if relDir != "" {
+				relNext = filepath.Join(relDir, name)
+			}
+			if isLast {
+				matches = append(matches, relNext)
+				continue
+			}
+			if entry.Type()&os.ModeSymlink != 0 {
+				if !policy.readExpandedPath(relNext, cwd, false) {
+					return false
+				}
+				info, err := os.Stat(next)
+				if err != nil {
+					return false
+				}
+				if !info.IsDir() {
+					continue
+				}
+				if !walk(next, relNext, idx+1) {
+					return false
+				}
+				continue
+			}
+			if !entry.IsDir() {
+				continue
+			}
+			if !policy.readExpandedPath(relNext, cwd, false) {
+				return false
+			}
+			if !walk(next, relNext, idx+1) {
+				return false
+			}
+		}
+		return true
+	}
+	if !walk(resolvedDir, relPrefix, 0) {
+		return nil, false
+	}
+	return matches, true
 }
 
 // Limit both directory fan-out and depth. Never treat a partial scan,

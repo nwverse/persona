@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { formatXiaoYiError } from '../core/XiaoYiActions';
+import type { XiaoYiDelivery } from '../core/XiaoYiDelivery';
 import { tr } from '../design/Strings';
 import { HeadlessHubFailure, HeadlessHubService } from './HeadlessHubService';
 
@@ -28,6 +29,16 @@ export class XiaoYiRuntimeContext {
       throw new HeadlessHubFailure('xiaoyi_not_paired');
     }
     return new HeadlessHubService(ctx);
+  }
+
+  static deliveryText(state: XiaoYiDelivery | 'draft' | 'answer_pending'): string {
+    if (state === 'waiting') return tr('xiaoyi_delivery_waiting');
+    if (state === 'failed') return tr('xiaoyi_delivery_failed');
+    if (state === 'unknown') return tr('xiaoyi_delivery_unknown');
+    if (state === 'pending') return tr('xiaoyi_delivery_pending');
+    if (state === 'draft') return tr('xiaoyi_delivery_draft');
+    if (state === 'answer_pending') return tr('xiaoyi_delivery_answer_pending');
+    return '';
   }
 
   static formatError(error: Error | HeadlessHubFailure): string {
@@ -65,6 +76,7 @@ function fallbackErrorText(key: string): string {
     case 'xiaoyi_nothing_to_send': return 'Nothing to send.';
     case 'xiaoyi_water_not_enabled': return 'First add Water tracking in Health inside Persona.';
     case 'xiaoyi_recording_module_off': return 'Meeting recording is off on this hub.';
+    case 'personal_todos_module_off': return 'Personal To-dos is turned off on this server.';
     case 'xiaoyi_timeout': return 'The Hub is taking longer than expected. Open Persona to view progress.';
     case 'xiaoyi_rate_limited': return 'Too many items pushed recently. Try again later.';
     case 'xy2_watch_not_found': return 'Could not find a matching watch rule.';

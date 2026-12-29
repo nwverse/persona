@@ -13,16 +13,20 @@ import (
 func (a *app) listCollections(ctx context.Context) ([]collection, error) {
 	a.mu.RLock()
 	cached, at := a.cols, a.colsAt
+	c := a.api
 	a.mu.RUnlock()
 	if !at.IsZero() && time.Since(at) <= 2*time.Minute {
 		return cached, nil
 	}
-	items, err := a.read(ctx, func() ([]collection, error) { return a.api.collections(ctx) })
+	items, err := a.read(c, func() ([]collection, error) { return c.collections(ctx) })
 	if err != nil {
 		return nil, err
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.api != c {
+		return items, nil
+	}
 	if !a.colsAt.IsZero() && time.Since(a.colsAt) <= 2*time.Minute {
 		return a.cols, nil
 	}

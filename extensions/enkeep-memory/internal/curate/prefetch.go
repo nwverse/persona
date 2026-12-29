@@ -59,6 +59,7 @@ func recordWatermark(cur, peak *atomic.Int64, delta int64) {
 type prefetchOpts struct {
 	windowSize int            // <=0: default 3*W (12 at W=4)
 	probe      *prefetchProbe // nil in production (uses internal probe logged on Close())
+	lang       string         // non-empty on a resumed pass: the frozen Stage 1 language
 }
 
 // prefetchSnap holds the pre-Stage-2 immutable snapshot taken on the main goroutine so background
@@ -133,6 +134,7 @@ type prefetchWindow struct {
 	day      string
 	next     *model.Metered
 	rawModel model.Model
+	buffered *bufferedUsage // next's usage sink when workers may write to it: each call is noted as it completes
 	workers  int
 	winSize  int
 	probe    *prefetchProbe
@@ -176,13 +178,7 @@ type prefetchWindow struct {
 func (c *Curator) newPrefetchWindow(ctx context.Context, day string, metered *model.Metered,
 	admitted []triage.Decision, byRef map[string]*Unit, b *graph.Builder, owner []string, k *known,
 	sharedLexicon, sharedLedger *string, prior *forcedDayDone, opts prefetchOpts) *prefetchWindow {
-	w := c.Workers
-	if w > model.LimitConcurrent {
-		w = model.LimitConcurrent
-	}
-	if w < 1 {
-		w = 1
-	}
+	w := c.workers()
 	winSize := opts.windowSize
 	if winSize <= 0 {
 		winSize = 3 * w
@@ -225,9 +221,13 @@ func (c *Curator) newPrefetchWindow(ctx context.Context, day string, metered *mo
 			}
 		}
 	}
+	stageLang := opts.lang
+	if stageLang == "" {
+		stageLang = c.language()
+	}
 	snap := prefetchSnap{
 		cfg:              c.Config(),
-		lang:             c.language(),
+		lang:             stageLang,
 		regTypes:         regTypes,
 		regPreds:         regPreds,
 		stageLedger:      stageLedger,
@@ -260,6 +260,9 @@ func (c *Curator) newPrefetchWindow(ctx context.Context, day string, metered *mo
 		startTime:   now,
 		lastLog:     now,
 		unitsTotal:  len(admitted),
+	}
+	if metered != nil {
+		p.buffered, _ = metered.Usage.(*bufferedUsage)
 	}
 	p.cacheSystem = model.BatchCache("daily", len(admitted) >= 2)
 	p.warmFirst = p.cacheSystem && model.ModelSupportsCacheSystem(metered)
@@ -568,6 +571,11 @@ func (p *prefetchWindow) runWorker() {
 		p.incInFlight()
 		resp, err := p.rawModel.Complete(p.pctx, req)
 		p.decInFlight()
+		if err == nil && p.buffered != nil {
+			// Noted (and journaled) when the call completes, not when its reply is used: a pass whose process ends in
+			// between has paid for it all the same.
+			p.buffered.RecordCache(p.next.Day, s.step, resp.InTokens, resp.OutTokens, resp.CacheReadTokens, resp.CacheWriteTokens)
+		}
 
 		req = model.Request{}
 		p.decLiveReq()
@@ -612,9 +620,8 @@ func (p *prefetchWindow) finishSlot(s *prefetchSlot, resp model.Response, err er
 }
 
 // Complete serves a prefetched daily response when its requestKey matches an active window slot;
-// misses (unreadable splits, rewrites, live registry changes, or non-refusal prefetch errors) pass
-// straight through to the underlying metered model. A prefetched content-policy refusal (ErrRefused)
-// is returned directly without re-sending the refused input. Main goroutine only.
+// misses (including smaller requests after an unreadable reply) use the underlying metered model.
+// Prefetched refusals and unreadable replies go to the batch's failure handling. Main goroutine only.
 func (p *prefetchWindow) Complete(ctx context.Context, r model.Request) (model.Response, error) {
 	p.drainPendingUsage()
 
@@ -687,7 +694,7 @@ func (p *prefetchWindow) Complete(ctx context.Context, r model.Request) (model.R
 	p.mu.Unlock()
 
 	if err != nil {
-		if errors.Is(err, model.ErrRefused) {
+		if errors.Is(err, model.ErrRefused) || errors.Is(err, model.ErrUnreadableOutput) {
 			return model.Response{}, err
 		}
 		return p.next.Complete(ctx, r)
@@ -756,8 +763,10 @@ func (p *prefetchWindow) noteUnitProgress(unitsDone int) {
 func (p *prefetchWindow) recordUsage(step string, inTokens, outTokens, cacheRead, cacheWrite int) {
 	if p.next != nil {
 		p.next.Calls++
-		model.RecordUsage(p.next.Usage, p.next.Day, step, model.Response{
-			InTokens: inTokens, OutTokens: outTokens, CacheReadTokens: cacheRead, CacheWriteTokens: cacheWrite})
+		if p.buffered == nil {
+			model.RecordUsage(p.next.Usage, p.next.Day, step, model.Response{
+				InTokens: inTokens, OutTokens: outTokens, CacheReadTokens: cacheRead, CacheWriteTokens: cacheWrite})
+		}
 	}
 	p.mu.Lock()
 	p.completed++

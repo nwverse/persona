@@ -148,8 +148,8 @@ func TestDirectionBadgeDefaultsHiddenAndAdoptsPerScope(t *testing.T) {
 		compact       assistantwire.UIPlacementScope    = "web:compact"
 	)
 
-	// 1. Fresh install initializes the direction badge as pinned on both Web form factors
-	// (one-in-one-out swap with conversation-row-machine=hidden) while native scopes stay hidden.
+	// 1. A fresh install keeps the direction badge and the machine out of the row on both Web form factors (#44011), and the
+	// badge out of native lists (unified pinning retires it, #44826).
 	freshStore := &platformtest.MemStore{}
 	freshMux := http.NewServeMux()
 	Routes(muxBinder(freshMux), "carrier", func() Store { return freshStore }, nil, nil)
@@ -157,8 +157,8 @@ func TestDirectionBadgeDefaultsHiddenAndAdoptsPerScope(t *testing.T) {
 		uiPlacementRequest(freshMux, http.MethodGet, assistantwire.UIPlacementsPath, hub, "full", nil), http.StatusOK)
 	for _, scope := range []assistantwire.UIPlacementScope{regular, compact} {
 		got := placementsOn(fresh.Effective, scope, conversations, "web")
-		if !slices.Contains(got, badge.String()+"=pinned") {
-			t.Fatalf("%s fresh install placements = %v, want %s=pinned", scope, got, badge)
+		if !slices.Contains(got, badge.String()+"=hidden") {
+			t.Fatalf("%s fresh install placements = %v, want %s=hidden", scope, got, badge)
 		}
 		if !slices.Contains(got, "core/navigation.conversation-row-machine=hidden") {
 			t.Fatalf("%s fresh install placements = %v, want conversation-row-machine=hidden", scope, got)
@@ -340,5 +340,74 @@ func TestCreateDirectionDefaultsHiddenWebOnlyAndAdoptsPerScope(t *testing.T) {
 	}
 	if got := placementsOn(after.Effective, compact, conversations, "web"); !slices.Equal(got, wantBefore) {
 		t.Fatalf("%s after regular-only adoption = %v, want %v", compact, got, wantBefore)
+	}
+}
+
+func TestSidebarConversationsDefaultVariantAndHarmonyVariantChoices(t *testing.T) {
+	const (
+		hub                                             = "example-hub"
+		conversations assistantwire.UIPlacementRegionID = "core/navigation.sidebar-conversations"
+	)
+	store := &platformtest.MemStore{}
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, nil)
+
+	state := response[assistantwire.UIPlacementState](t,
+		uiPlacementRequest(mux, http.MethodGet, presentationPath, hub, "full", nil), http.StatusOK)
+
+	// Fresh Web scopes default to single-column ("default"), not "three-column" (#41320).
+	for _, scope := range []assistantwire.UIPlacementScope{"web:compact", "web:regular"} {
+		bucket := composerBucket(state.Effective, scope, conversations)
+		if bucket.Variant != "default" {
+			t.Fatalf("%s fresh default variant = %q, want %q", scope, bucket.Variant, "default")
+		}
+	}
+
+	// Both Web and HarmonyOS advertise sidebar conversation variant choices on the negotiated view.
+	wantChoices := map[assistantwire.UIPlacementScope][]assistantwire.UIPlacementVariantID{
+		"web:regular":     {"default", "compact", "three-column"},
+		"web:compact":     {"default", "compact", "three-column"},
+		"harmony:compact": {"default", "three-column"},
+		"harmony:regular": {"default", "three-column"},
+	}
+	for scope, want := range wantChoices {
+		idx := slices.IndexFunc(state.Recommendation.VariantChoices, func(choice assistantwire.UIPlacementVariantChoices) bool {
+			return choice.Scope == scope && choice.RegionID == conversations
+		})
+		if idx < 0 || !slices.Equal(state.Recommendation.VariantChoices[idx].Variants, want) {
+			t.Fatalf("%s VariantChoices = %+v, want %v", scope, state.Recommendation.VariantChoices, want)
+		}
+	}
+
+	// HarmonyOS can explicitly persist "three-column" and switch back to "default" via set_variant.
+	target := assistantwire.UIPlacementTarget{Scope: "harmony:regular", RegionID: conversations}
+	patch := assistantwire.UIPlacementPatch{
+		Owner:    state.Layout.Owner,
+		Revision: state.Layout.Revision,
+		Operations: []assistantwire.UIPlacementOp{{
+			Op:      assistantwire.UIPlacementOpSetVariant,
+			Target:  &target,
+			Variant: "three-column",
+		}},
+	}
+	receipt := response[assistantwire.UIPlacementReceipt](t,
+		uiPlacementRequest(mux, http.MethodPatch, presentationPath, hub, "full", encode(t, patch)), http.StatusOK)
+	after := response[assistantwire.UIPlacementState](t,
+		uiPlacementRequest(mux, http.MethodGet, presentationPath, hub, "full", nil), http.StatusOK)
+	if got := composerBucket(after.Effective, "harmony:regular", conversations).Variant; got != "three-column" {
+		t.Fatalf("harmony:regular variant after set_variant = %q, want three-column", got)
+	}
+	if got := composerBucket(after.Effective, "harmony:compact", conversations).Variant; got != "" {
+		t.Fatalf("harmony:compact variant changed unexpectedly: %q", got)
+	}
+
+	patch.Revision = receipt.Layout.Revision
+	patch.Operations[0].Variant = "default"
+	response[assistantwire.UIPlacementReceipt](t,
+		uiPlacementRequest(mux, http.MethodPatch, presentationPath, hub, "full", encode(t, patch)), http.StatusOK)
+	afterReset := response[assistantwire.UIPlacementState](t,
+		uiPlacementRequest(mux, http.MethodGet, presentationPath, hub, "full", nil), http.StatusOK)
+	if got := composerBucket(afterReset.Effective, "harmony:regular", conversations).Variant; got != "default" {
+		t.Fatalf("harmony:regular variant after switching back = %q, want default", got)
 	}
 }

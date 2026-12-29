@@ -57,14 +57,32 @@ class PublishPolicyTests(unittest.TestCase):
         # A main push is already reviewed and must not require a manual boolean.
         self.assertNotIn('GITHUB_EVENT_NAME" = "push"', gate)
 
-    def test_gate_requires_current_main_tip_to_block_stale_reruns(self):
+    def test_gate_requires_current_main_tip_or_unchanged_extension_paths(self):
         gate = job(self.text, "gate")
         self.assertIn("GH_TOKEN: ${{ github.token }}", gate)
         self.assertIn("gh api repos/nwverse/persona/git/ref/heads/main --jq .object.sha", gate)
         self.assertIn("grep -Eq '^[0-9a-f]{40}$'", gate)
-        self.assertIn('[ "$GITHUB_SHA" != "$main_sha" ]', gate)
-        tip_check = gate.split("Require the checked-out commit to be the current main tip", 1)[1]
-        self.assertIn("exit 1", tip_check)
+        # Fast path skips git checkout/diff when GITHUB_SHA already equals refs/heads/main.
+        self.assertIn('id: main-tip', gate)
+        self.assertIn('if [ "$GITHUB_SHA" = "$main_sha" ]; then', gate)
+        self.assertIn('echo "exact_match=true" >> "$GITHUB_OUTPUT"', gate)
+        self.assertIn('echo "exact_match=false" >> "$GITHUB_OUTPUT"', gate)
+        self.assertEqual(gate.count("if: steps.main-tip.outputs.exact_match != 'true'"), 2)
+        self.assertIn("uses: actions/checkout@v4", gate)
+        self.assertIn("fetch-depth: 0", gate)
+        self.assertIn("filter: blob:none", gate)
+        self.assertIn("persist-credentials: false", gate)
+        # Slow path fetches main_sha bloblessly, proves main ancestry, and fails closed on any extension path diff.
+        freshness = gate.split("Verify extension publish paths match the current main tip", 1)[1]
+        self.assertIn("MAIN_SHA: ${{ steps.main-tip.outputs.main_sha }}", freshness)
+        self.assertIn('git fetch --no-tags --filter=blob:none origin "$MAIN_SHA"', freshness)
+        self.assertIn('git merge-base --is-ancestor "$GITHUB_SHA" "$MAIN_SHA"', freshness)
+        self.assertIn('git diff --name-only "$GITHUB_SHA" "$MAIN_SHA" --', freshness)
+        for path in ("extensions", "pluginkit", "catalog/l10n.json", "scripts/extensions",
+                     ".github/workflows/extensions-publish.yml"):
+            self.assertIn(path, freshness)
+        self.assertIn('if [ -n "$changed" ]; then', freshness)
+        self.assertGreaterEqual(freshness.count("exit 1"), 2)
 
     def test_packages_job_runs_for_push_or_manual_packages_phase(self):
         packages = job(self.text, "packages")
@@ -130,7 +148,7 @@ class PublishPolicyTests(unittest.TestCase):
         self.assertIn("github.event_name == 'push'", mirror)
         self.assertIn("inputs.mirror_to_distribution_repo == true", mirror)
         self.assertIn("secrets.EXTENSION_INDEX_DEPLOY_KEY", mirror)
-        self.assertIn("trap cleanup EXIT", mirror)
+        self.assertIn("""trap 'rm -f "$key_file"' EXIT""", mirror)
         self.assertIn('git push origin "HEAD:main"', mirror)
         self.assertIn("protected branch|repository rule|ruleset", mirror)
         self.assertIn('branch="catalog/sync-${GITHUB_SHA:0:10}-${GITHUB_RUN_ID}"', mirror)
@@ -160,6 +178,29 @@ class PublishPolicyTests(unittest.TestCase):
         self.assertIn("refusing to overwrite a concurrent update", guard)
 
 
+    def test_packages_job_fetches_prior_commit_and_reports_skipped_extensions(self):
+        packages = job(self.text, "packages")
+        self.assertIn(
+            "Fetch last published source commit and deferred baselines for change detection",
+            packages)
+        self.assertIn('generation.get("deferred_extensions", {})', packages)
+        self.assertIn('git fetch --no-tags --filter=blob:none origin "$sha"', packages)
+        self.assertIn("publish-oci.py report", packages)
+        # The packages summary is warn-only: a partial failure must still allow the catalog phase.
+        self.assertNotIn("--fail", packages.split("publish-oci.py report", 1)[1].split("\n", 2)[0])
+
+    def test_anonymous_job_recomputes_plan_and_fails_only_after_catalog_sync(self):
+        anonymous = job(self.text, "anonymous")
+        self.assertIn(
+            "Fetch last published source commit and deferred baselines for plan recomputation",
+            anonymous)
+        self.assertIn('generation.get("deferred_extensions", {})', anonymous)
+        mirror = anonymous.split("Mirror signed catalog", 1)[1]
+        final_report = mirror.split("Fail after catalog sync if any extension was skipped", 1)[1]
+        self.assertIn("publish-oci.py report --plan \"$PLAN_PATH\" --fail", final_report)
+        self.assertIn("if: always()", final_report)
+
+
 class ExtensionsCiWiringTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -168,6 +209,16 @@ class ExtensionsCiWiringTests(unittest.TestCase):
     def test_publish_workflow_changes_trigger_extensions_ci(self):
         self.assertIn("- '.github/workflows/extensions-publish.yml'", self.text)
         self.assertIn('".github/workflows/extensions-publish.yml"', self.text)
+
+    def test_version_downgrade_guard_runs_against_pr_base(self):
+        guards = job(self.text, "guards")
+        self.assertIn("Reject extension version downgrades against the PR base", guards)
+        self.assertIn("github.event.pull_request.base.sha", guards)
+        self.assertIn('git fetch --no-tags --filter=blob:none origin "$BASE_SHA"', guards)
+        self.assertIn("manifest.py check-bump \"$BASE_SHA\"", guards)
+
+    def test_every_changed_extension_must_report_its_packaged_version(self):
+        self.assertIn('python3 -I scripts/extensions/check-program-version.py "$EXT_ID"', job(self.text, "test-extension"))
 
     def test_publisher_catalog_and_policy_tests_run_in_guards(self):
         guards = job(self.text, "guards")

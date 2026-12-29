@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -23,7 +24,7 @@ import (
 // taskNotice is what happened to task t (state: done, needs, interrupted): a supervised task's supervisor gets a
 // signal, any other quiet task's conversation its notice.
 func (s *Service) taskNotice(ctx context.Context, t Todo, machine, state, ask, text string) {
-	s.taskNoticeOf(ctx, t, machine, state, ask, text, 0, nil)
+	s.taskNoticeOfStart(ctx, t, machine, state, ask, text, 0, nil, nil, false, "")
 }
 
 // A stop with launcher recovery guidance goes straight to supervision.
@@ -36,7 +37,7 @@ func (s *Service) taskInterruptedNotice(ctx context.Context, t Todo, machine str
 		s.taskNotice(ctx, t, machine, state, "", text)
 		return
 	}
-	s.taskNoticeOfStart(ctx, t, machine, "interrupted", "", strings.TrimSpace(body.Summary+" "+body.Error), 0, nil, nil, true)
+	s.taskNoticeOfStart(ctx, t, machine, "interrupted", "", strings.TrimSpace(body.Summary+" "+body.Error), 0, nil, nil, true, "")
 }
 
 // taskStartFailed is taskNotice for task t's start that failed (reason) after start's retries (nil: none). Each
@@ -47,7 +48,7 @@ func (s *Service) taskStartFailed(ctx context.Context, t Todo, machine string, s
 	if start != nil {
 		attempt = start.Attempt
 	}
-	s.taskNoticeOfStart(ctx, t, machine, "failed", "", reason, attempt, nil, start, false)
+	s.taskNoticeOfStart(ctx, t, machine, "failed", "", reason, attempt, nil, start, false, "")
 }
 
 // failedStartLauncher snapshots what actually failed, including a launcher selected by a tier or policy and recorded
@@ -66,14 +67,8 @@ func (s *Service) failedStartLauncher(ctx context.Context, t Todo) string {
 	return ""
 }
 
-// taskNoticeOf is taskNotice; attempt is a failed start's retries so far, and files what a done turn handed over to
-// its conversation's computer (task_files.go, #10511), which a notice lists outside its text's clip.
-func (s *Service) taskNoticeOf(ctx context.Context, t Todo, machine, state, ask, text string, attempt int, files []taskFile) {
-	s.taskNoticeOfStart(ctx, t, machine, state, ask, text, attempt, files, nil, false)
-}
-
 // taskNoticeOfStart also carries the failed start's remedy state; every other task notice passes nil.
-func (s *Service) taskNoticeOfStart(ctx context.Context, t Todo, machine, state, ask, text string, attempt int, files []taskFile, start *StartRemedy, launcherRecovery bool) {
+func (s *Service) taskNoticeOfStart(ctx context.Context, t Todo, machine, state, ask, text string, attempt int, files []taskFile, start *StartRemedy, launcherRecovery bool, cardID string) {
 	// A reporting conversation keeps its own quiet notice even though main now supervises the task (#5732). Main's own
 	// quiet tasks use only the supervision digest, so they are not told twice.
 	if t.Quiet && t.Origin != "" {
@@ -131,15 +126,15 @@ func (s *Service) taskNoticeOfStart(ctx context.Context, t Todo, machine, state,
 		}
 		return
 	case "needs":
-		b := &s.supervise
-		b.mu.Lock()
-		b.init()
-		b.asks[t.ID] = ask
-		b.mu.Unlock()
 		if !t.Quiet {
+			b := &s.supervise
+			b.mu.Lock()
+			b.init()
+			b.asks[t.ID] = ask
+			b.mu.Unlock()
 			return // the user was pushed: the supervisor hears of it if it waits (watchSignals)
 		}
-		g.Kind, g.Key, g.Ask, g.Detail = sigNeedsYou, "ask@"+time.Now().UTC().Format(time.RFC3339), ask, ""
+		g.Kind, g.Key = sigNeedsYou, "ask@"+cardID
 	default:
 		return // done: the judge's verdict says what follows (superviseJudged)
 	}
@@ -147,8 +142,11 @@ func (s *Service) taskNoticeOfStart(ctx context.Context, t Todo, machine, state,
 }
 
 // superviseJudged: supervised task t's agents all stopped after work since work, and the judge said c (err: it could
-// not). Finished: the task waits for review. Not finished: the supervisor hears it stopped short.
-func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c taskDoneCheck, err error) {
+// not). Finished: the task waits for review. Not finished: the supervisor hears it stopped short. followed false: that
+// could not be read or saved, and is still owed (followJudgment). A second time a task that waits for review stays so,
+// and a message the turn has on the ledger already is not told again (turnSignalled).
+func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c taskDoneCheck, err error) (followed bool) {
+	followed = true
 	if current, ok := s.todoNow(t.ID); ok {
 		if p := current.Supervision.parking(); p != nil && p.Evidence != nil && p.Evidence.Kind == "watch" {
 			// A reply is not a watch observation and must not move the park; still reconcile a stale resumed_at
@@ -182,7 +180,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 		if blocked, detail := s.rolePipelineBlocksReview(ctx, t); blocked {
 			s.logf("task %s: %s", t.ID, detail)
 			s.noteProgress(ctx, t.ID, TaskProgress{Kind: upReportProgress, Text: detail, At: time.Now().UTC()})
-			return
+			return detail != rolepipeline.ReviewHeldUnread
 		}
 	}
 	// #18675: a deterministic whole-reply "No response requested." sentinel owns its own bounded recovery episode.
@@ -199,7 +197,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 				if st != reviewParked {
 					var started bool
 					if started, skip = s.autoReviewBegin(ctx, t, work, c.Reason, guard); started {
-						return // the independent review owns this judgment until it ends
+						return skip == "" // the independent review owns this judgment until it ends; with why not: not known yet
 					}
 				}
 				if skip != "" {
@@ -223,7 +221,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 				reviewHeld = true
 				return false // An owner check may have started while evaluating review eligibility.
 			}
-			if unavailReason != "" {
+			if a := v.AutoReview; unavailReason != "" && !(v.state(t) == reviewPending && a != nil && a.Work == key && a.Error == unavailReason) {
 				now := time.Now().UTC()
 				v.AutoReview = &AutoReview{ID: "rv_" + randomHex(6), State: autoFailed, Work: key, Round: v.Round, Judged: clip(oneLine(c.Reason), 300), StartedAt: now, EndedAt: &now, Outcome: assistantwire.AutoReviewOutcomeUnavailable, Error: unavailReason}
 			} else if v.state(t) == reviewPending && v.Waits == nil && v.ResumedAt == nil {
@@ -235,7 +233,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 		switch {
 		case uerr != nil:
 			s.logf("task %s: pending review: %v", t.ID, uerr)
-			return
+			return false
 		case reviewHeld:
 			return
 		case closed:
@@ -249,8 +247,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 	}
 	if st == reviewNeedsUser && c.Verdict != verdictNeedsUser {
 		clearSupervisionResumed(ctx, s, t.ID, work, c.run)
-		s.needsUserAgentTurn(ctx, t, c, err)
-		return
+		return s.needsUserAgentTurn(ctx, t, c, err)
 	}
 	if st == reviewNeedsUser || st == reviewParked {
 		clearSupervisionResumed(ctx, s, t.ID, work, c.run)
@@ -272,8 +269,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 		// An explicit owner action is deterministic evidence, even when the model call carrying the rest of the
 		// judgment failed (#5732). It is not an unjudged stop and must still reach the owner.
 		s.logf("task %s: judged %s (%s)", t.ID, cmp.Or(c.Verdict, "unknown"), clip(oneLine(c.Reason), 200))
-		s.noteOwnerWait(ctx, t, work, c.Reason, c.run)
-		return
+		return s.noteOwnerWait(ctx, t, work, c.Reason, c.run)
 	}
 	clearSupervisionResumed(ctx, s, t.ID, work, c.run)
 	if err != nil {
@@ -296,6 +292,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 	}
 	detail := taskapp.FormatJudgeStopDetail(verdictWords[c.Verdict], c.Reason, false, held, label, gate)
 	s.signal(superviseSignal{Todo: t.ID, Kind: sigIdle, Key: key, Detail: detail, Unfinished: c.Verdict == verdictNotDone && c.reasonKey == ""})
+	return
 }
 
 // settleSupervisedExecution moves an open todo's canonical execution back to idle once all linked agents stop.
@@ -353,16 +350,21 @@ func (s *Service) noteOwnerWait(ctx context.Context, t Todo, work time.Time, rea
 	if len(runs) > 0 {
 		run = runs[0]
 	}
+	g := superviseSignal{Todo: t.ID, Kind: sigIdle, Key: work.UTC().Format(time.RFC3339Nano), Detail: ownerWaitDetail(reason)}
+	if directiveAt := s.turnDirectiveAt(ctx, g); !directiveAt.IsZero() && !work.After(directiveAt) {
+		return true
+	}
 	e, ok := s.turnOf(ctx, t.ID)
-	closed, keepAutoHold := false, false
+	closed, keepAutoHold, untold := false, false, false
 	_, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(current Todo) bool {
 		// task_review writes its terminal ledger before closing the todo. Check both at this single write boundary:
 		// otherwise a late judgment can recreate Waits after acceptance and then be closed with that wait still live.
 		closed = current.DoneAt != nil || reviewClosedSince(current.Supervision, work)
 		keepAutoHold = ok && e.State == turnDone && e.Work.Equal(work) && current.automaticReviewFollowsTurn(e.RecoveredEndAt, work)
-		return !closed && (current.Supervision.state(current) != reviewNeedsUser || !s.currentDecisionCardPending(current))
+		return !closed && (current.Supervision.state(current) != reviewNeedsUser || !s.accept.DecisionPending(current.ID, taskFacts(current)))
 	}, func(v *Supervision) bool {
 		if v.State == reviewUserCheck || v.Waits != nil && v.Waits.Work.Equal(work) && v.ResumedAt == nil {
+			untold = v.State != reviewUserCheck && ok && e.State == turnDone && e.Work.Equal(work) && !e.Signal.matches(g) // a manager stopped right after saving it
 			return false
 		}
 		v.Waits = &OwnerWait{Work: work.UTC(), At: time.Now().UTC(), Reason: clip(oneLine(reason), 200)}
@@ -383,8 +385,7 @@ func (s *Service) noteOwnerWait(ctx context.Context, t Todo, work time.Time, rea
 		s.logf("task %s: owner wait dropped: its work was reviewed or closed", t.ID)
 		return false
 	}
-	if changed {
-		g := superviseSignal{Todo: t.ID, Kind: sigIdle, Key: work.UTC().Format(time.RFC3339Nano), Detail: ownerWaitDetail(reason)}
+	if changed || untold {
 		if current, ok := s.todoNow(t.ID); ok && !s.ownerCardSuppressesIdle(current, g) {
 			s.signal(g)
 		}
@@ -424,6 +425,7 @@ func checkStaleAccept(ctx context.Context, s *Service, tp *Todo, verdict string,
 	if verdict != reviewAccepted || tp.Supervision == nil || tp.DoneAt != nil {
 		return nil, nil
 	}
+	ctx = roundbind.WithAcceptJudge(ctx)
 	uKey, suppressed := unconfirmedStart(ctx, s, tp.ID, "", false, false)
 	active, activeDetail := false, ""
 	detailErr := func() error {
@@ -452,9 +454,12 @@ func checkStaleAccept(ctx context.Context, s *Service, tp *Todo, verdict string,
 		func() (func() bool, bool) { return s.resumedReview(ctx, *tp) })
 }
 
-// staleAcceptRefusalAtWork revalidates the round ledger and work edge while the
-// caller holds completionMu (the same lock taskWorks takes before publishing a
-// new working edge), closing the snapshot-to-write TOCTOU (#33827 P1 review).
+func (s *Service) acceptWriteRefusal(t Todo, open bool, at *time.Time, stillStopped func() bool) error {
+	_, pending := unconfirmedStart(context.Background(), s, t.ID, "", false, false)
+	return roundbind.AcceptWriteRefusal(t.ID, t.DoneAt == nil || open, pending, at, stillStopped, func() error { return s.staleAcceptRefusalAtWork(t.ID, reviewAccepted, t.DoneAt == nil, open, at) })
+}
+
+// Revalidate the ledger and working edge at precheck and again under completionMu (#33827).
 func (s *Service) staleAcceptRefusalAtWork(id, verdict string, snap, now bool, at *time.Time) error {
 	e, ok := s.turnOf(context.Background(), id)
 	closed := ok && (e.State == turnDone || e.State == turnInterrupted)
@@ -471,7 +476,7 @@ func (s *Service) supervisedWorking(ctx context.Context, t Todo) {
 	s.autoReviewWorking(ctx, t)
 	// Retire the previous stop before any early return or outbox deletion. Exact-key retraction owns every idle form;
 	// a later signal-id sweep could erase a newer idle admitted while the old one's final write was in flight.
-	if !s.retractSupervisedIdle(ctx, t.ID) {
+	if !s.retractSupervisedIdle(ctx, t) {
 		s.logf("task %s: could not retire the previous stretch's idle; its durable forms stay for retry", t.ID)
 	}
 	b := &s.supervise
@@ -562,7 +567,7 @@ func (s *Service) notifyTaskFailed(ctx context.Context, t Todo, machine, reason 
 	l := s.lang(ctx)
 	title := i18n.T(l, "assistant-tasks.task_failed_title", i18n.Args{"name": t.Title})
 	// the lock screen does not name a task whose push says something sensitive (usage.go, scene 4)
-	if space, _ := s.selfSpace(ctx, t.Origin); s.exitPolicy(ctx, t.Title+"\n"+reason, t.Origin, space).Redact {
+	if space, _ := s.selfSpace(ctx, t.Origin); s.exitPolicy(ctx, t.Title+"\n"+reason, t.Origin, space).Redacts() {
 		title = i18n.T(l, "assistant-tasks.task_failed_title_health")
 	}
 	r := strings.TrimRight(strings.TrimSpace(reason), ".。") // i18n-ignore: trailing full stops trimmed, not text

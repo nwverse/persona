@@ -124,6 +124,19 @@ func handleCodeExecCall(ctx context.Context, rawArgs json.RawMessage, conversati
 		return res, nil
 	}
 	caller := codemode.CallerFunc(func(callCtx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+		// Scripts need one JSON value. Direct MCP calls keep the coverage line and text.
+		if name == "kb_search" {
+			// Decode over the default so an explicit format always wins.
+			fields := map[string]json.RawMessage{"format": json.RawMessage(`"structured"`)}
+			if err := json.Unmarshal(args, &fields); err != nil {
+				return nil, err
+			}
+			var err error
+			args, err = json.Marshal(fields)
+			if err != nil {
+				return nil, err
+			}
+		}
 		res, callErr := callTool(callCtx, name, args)
 		if callErr != nil {
 			if errors.Is(callErr, context.DeadlineExceeded) || errors.Is(callErr, context.Canceled) {
@@ -147,7 +160,7 @@ func handleCodeExecCall(ctx context.Context, rawArgs json.RawMessage, conversati
 		}
 		return extractToolResultPayload(res), nil
 	})
-	opts := make([]codemode.Option, 0, 2)
+	opts := make([]codemode.Option, 0, 3)
 	if codemode.AllowsWrite(level) {
 		hook := codeModeWriteHook{call: func(ctx context.Context, name string, args json.RawMessage) (proto.ToolResult, error) {
 			res, _, err := invokeTool(ctx, toolInvokeParams{Name: compat.MCPToolIdentity(name), Arguments: args,
@@ -155,6 +168,14 @@ func handleCodeExecCall(ctx context.Context, rawArgs json.RawMessage, conversati
 			return res, err
 		}}
 		opts = append(opts, codemode.WithWriteHook(hook), codemode.WithPlanHook(hook))
+		// A nil slice means an older manager omitted the projection; keep the
+		// runtime hook as the compatibility gate instead of rejecting every write.
+		if snap.CodeWriteTargets != nil {
+			opts = append(opts, codemode.WithWriteTargets(snap.CodeWriteTargets...))
+		}
+		if snap.CodePlanTargets != nil {
+			opts = append(opts, codemode.WithPlanTargets(snap.CodePlanTargets...))
+		}
 	}
 	exec := codemode.NewExecutor(caller, snap.CodeCatalog, opts...)
 	outcome, err := exec.Execute(ctx, req)

@@ -394,7 +394,7 @@ func (c *Component) LauncherCandidates(ctx context.Context, id string) ([]assist
 	if len(backups) == 0 {
 		return []assistantwire.ModelBinding{primary}, nil
 	}
-	providers := c.ModelProviders(ctx)
+	providers := c.launcherProviders(ctx)
 	candidates := c.buildLauncherCandidateBindings(ctx, p, primary, backups, providers)
 	if len(candidates) <= 1 {
 		return candidates, nil
@@ -567,6 +567,9 @@ func (c *Component) launcherCandidateEligible(
 			break
 		}
 	}
+	if managedEntry != nil && !c.RegisteredOn(*managedEntry, machine) {
+		managedEntry = nil // a local launcher not registered there: the computer's own by that name, if any
+	}
 	if managedEntry != nil {
 		if managedEntry.Kind == proto.KindFallback || (managedEntry.Kind == "api" && !MessagesAPI(managedEntry.API)) {
 			return "", false
@@ -637,7 +640,7 @@ func (c *Component) selectLauncherBackupCandidate(ctx context.Context, p ModelPu
 	if len(backups) == 0 || primary.Provider == "" {
 		return primary, launcherBackupSelection{}
 	}
-	providers := c.ModelProviders(ctx)
+	providers := c.launcherProviders(ctx)
 	candidates := c.buildLauncherCandidateBindings(ctx, p, primary, backups, providers)
 	if len(candidates) <= 1 {
 		return primary, launcherBackupSelection{}
@@ -663,7 +666,7 @@ func (c *Component) selectLauncherBackupCandidate(ctx context.Context, p ModelPu
 	primaryHere, primaryHereKnown := here, hereKnown
 	if primaryName, ok := strings.CutPrefix(strings.TrimSpace(primary.Provider), "launcher."); ok && primaryName != "" && slices.Contains(hidden, primaryName) {
 		primaryCtx = withAddedUnhidden(ctx, primaryName)
-		primaryProviders = c.ModelProviders(primaryCtx)
+		primaryProviders = c.launcherProviders(primaryCtx)
 		if machine != "" {
 			primaryHere, primaryHereKnown = c.LaunchersHere(primaryCtx, machine)
 		}

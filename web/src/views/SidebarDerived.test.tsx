@@ -206,7 +206,7 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
     act(() => { setSidebarTimeSort("off"); });
     await flush();
     expect(order()).toEqual(["/persona/older", "/persona/lead"]);
-    expect(recent.querySelectorAll("[data-arrange-row]")).toHaveLength(1);
+    expect([...recent.querySelectorAll("[data-arrange-row]")].map((row) => row.getAttribute("data-arrange-row"))).toEqual(["older", "lead"]);
   });
 
   it("preserves classic when unset and toggles cleanly between classic Sidebar and 3-tab SidebarDerived", async () => {
@@ -237,7 +237,7 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
     expect(host.querySelectorAll("[data-primary-tab]").length).toBe(0);
   });
 
-  it("follows assistant.sidebar_derived_nav from the server over stale localStorage", async () => {
+  it("preserves three-column when either server sidebar_derived_nav or legacy localStorage was enabled, defaulting to single-column when neither is set", async () => {
     await refreshAssistant();
     writeSidebarDerivedNav(true);
 
@@ -246,9 +246,12 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
       root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
     });
     await flush();
-    expect(host.querySelectorAll("[data-primary-tab]").length).toBe(0);
+    expect([...host.querySelectorAll<HTMLElement>("[data-primary-tab]")].map((el) => el.getAttribute("data-primary-tab"))).toEqual([
+      "chats", "dispatched", "local",
+    ]);
 
     await act(async () => {
+      writeSidebarDerivedNav(null);
       patchAssistant({ sidebar_derived_nav: true });
     });
     await flush();
@@ -482,11 +485,11 @@ describe("SidebarDerived pinned directions and expansion", () => {
     // Pinned continuation stays under Mine -> Pinned rather than spawning a Continuations tab.
     expect(chatsPanel.querySelector('[data-chat-sub-tab="continuations"]')).toBeNull();
 
-    // Disclosure button on the pinned direction expands inline to show tasks and launched agents without opening popover.
+    // Disclosure button on the pinned direction expands inline to show flattened sub-Agents directly without opening popover.
     const dir = chatsPanel.querySelector<HTMLElement>('[data-direction="lead-1"]')!;
     const expandBtn = dir.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
     expect(expandBtn.getAttribute("aria-expanded")).toBe("false");
-    expect(dir.querySelector('a[href^="/todos?id="]')).toBeNull();
+    expect(dir.querySelector("[data-conversation-agent]")).toBeNull();
 
     act(() => {
       expandBtn.click();
@@ -494,17 +497,11 @@ describe("SidebarDerived pinned directions and expansion", () => {
     await settle();
 
     expect(expandBtn.getAttribute("aria-expanded")).toBe("true");
-    expect(dir.querySelector('a[href^="/todos?id=todo-1"]')?.getAttribute("href")).toBe("/todos?id=todo-1&standalone=1");
+    expect(dir.querySelector('a[href^="/todos?id="]')).toBeNull();
+    expect(dir.querySelector("[data-direction-view-all]")).toBeNull();
     expect(document.body.querySelector('[aria-haspopup="dialog"][aria-expanded="true"]')).toBeNull();
-
-    const taskExpandBtn = dir.querySelector<HTMLButtonElement>(`button[aria-label="${t("sidebar.task_agents", { name: "Rebalance ETFs" })}"]`)!;
-    act(() => {
-      taskExpandBtn.click();
-    });
-    await settle();
-
-    expect(dir.querySelector('a[href="/s/mac/agent-1"]')?.textContent).toContain("Portfolio worker");
-    expect(dir.querySelector('a[href="/s/mac/agent-2"]')?.textContent).toContain("Sub analyst");
+    expect(dir.querySelector('[data-conversation-agent][href="/s/mac/agent-1"]')?.textContent).toContain("Portfolio worker");
+    expect(dir.querySelector('[data-conversation-agent][href="/s/mac/agent-2"]')?.textContent).toContain("Sub analyst");
 
     // Clicking the pinned conversation row link itself still toggles DerivedChatsPopover on desktop.
     const convLink = dir.querySelector<HTMLAnchorElement>('a[href="/persona/lead-1"]')!;

@@ -64,7 +64,7 @@ func storyReplayCases() []struct {
 	cannot.PendingDecisionKnown = true
 	cannot.PendingDecision = PendingDecision(assistantwire.TodoDecisionAsk{Outcome: "cannot", AskedAt: t3,
 		Headline: "Could not deliver", Summary: "The upstream service is unavailable", Verdict: "Could not deliver"})
-	cannot.AskWaiting, cannot.AskAskedAt = true, t3
+	cannot.AskWaiting, cannot.AskWaitingCannot, cannot.AskAskedAt = true, true, t3
 
 	return []struct {
 		name  string
@@ -162,9 +162,20 @@ func storyReplayCases() []struct {
 			}
 			// Answered or expired rounds are filtered by the host before the projection.
 			cleared := in
-			cleared.PendingDecision, cleared.PendingDecisionKnown, cleared.AskWaiting, cleared.AskAskedAt = nil, true, false, time.Time{}
+			cleared.PendingDecision, cleared.PendingDecisionKnown, cleared.AskWaiting, cleared.AskWaitingCannot, cleared.AskAskedAt = nil, true, false, false, time.Time{}
 			if answered := Build(cleared).Story; answered.PendingDecision != nil || answered.NextAction.Action != assistantwire.TodoJourneyActionClosed {
 				t.Fatalf("answered or expired cannot conclusion exposed: %+v", answered)
+			}
+			// Scoped and extension reads withhold the decision details but keep the host's wait facts: the next action
+			// stays answer_decision and no ask evidence or wording leaks.
+			withheld := Input{Now: in.Now, Todo: in.Todo, PendingDecisionKnown: false, AskWaiting: true, AskWaitingCannot: true, AskAskedAt: t3}
+			withheldStory := Build(withheld).Story
+			if withheldStory.NextAction.Action != assistantwire.TodoJourneyActionAnswerDecision || withheldStory.PendingDecision != nil ||
+				withheldStory.PendingDecisionKnown ||
+				slices.ContainsFunc(withheldStory.NextAction.Evidence, func(evidence assistantwire.TodoStoryEvidence) bool {
+					return evidence.Kind == assistantwire.TodoStoryEvidenceAsk
+				}) || withheldStory.LatestChange != nil && withheldStory.LatestChange.Code == assistantwire.TodoJourneyEventDecisionAsked {
+				t.Fatalf("withheld cannot conclusion replay = %+v / %+v", withheldStory.NextAction, withheldStory.LatestChange)
 			}
 			// An ordinary closed task never exposes a pending decision.
 			ordinary := Input{Now: in.Now, Todo: Todo{ID: "ordinary-closed", Title: "Ordinary closed", CreatedAt: t0, UpdatedAt: t2, DoneAt: t2, DoneBy: "review"}}

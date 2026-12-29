@@ -321,30 +321,6 @@ model = "gpt-home"
 	})
 }
 
-func TestChoosesProvider(t *testing.T) {
-	cases := []struct {
-		args []string
-		want bool
-	}{
-		{[]string{"codex", "-c", "model_provider=custom"}, true},
-		{[]string{"codex", "--config=model_provider=custom"}, true},
-		{[]string{"codex", "-cmodel_provider=custom"}, true},
-		{[]string{"codex", "-c", "profile=work"}, true},
-		{[]string{"codex", "-c=model_provider=custom"}, true},
-		{[]string{"codex", "-p", "work"}, true},
-		{[]string{"codex", "--profile", "work"}, true},
-		{[]string{"codex", "--oss"}, true},
-		{[]string{"codex", "-c", "model=gpt-x"}, false},
-		{[]string{"codex", "exec", "--", "-c", "model_provider=custom"}, false},
-		{[]string{"codex", "exec"}, false},
-	}
-	for _, tc := range cases {
-		if got := ChoosesProvider(tc.args); got != tc.want {
-			t.Errorf("ChoosesProvider(%v)=%v want %v", tc.args, got, tc.want)
-		}
-	}
-}
-
 func TestBuildNativeCodexSpec(t *testing.T) {
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "codex.exe")
@@ -540,3 +516,96 @@ func slicesContains(s []string, want string) bool {
 type errSentinel string
 
 func (e errSentinel) Error() string { return string(e) }
+
+func TestCodexRunProviderDefaultLayers(t *testing.T) {
+	dir := t.TempDir()
+	system := filepath.Join(dir, "system.toml")
+	user := filepath.Join(dir, "config.toml")
+	write := func(path, data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(managed bool, flags ...string) modelhttp.CodexConfigTree {
+		t.Helper()
+		args := append([]string{"codex"}, flags...)
+		_, cfg, err := codexRunProvider(append(args, "exec"), nil, dir, system, managed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	check := func(cfg modelhttp.CodexConfigTree, id string) modelhttp.CodexConfigTree {
+		t.Helper()
+		providers, _ := cfg["model_providers"].(modelhttp.CodexConfigTree)
+		provider, _ := providers[id].(modelhttp.CodexConfigTree)
+		if len(cfg) != 2 || cfg["model_provider"] != id || len(providers) != 1 || provider == nil || provider["model_catalog_url"] != nil {
+			t.Fatalf("unexpected isolated config: %#v", cfg)
+		}
+		return provider
+	}
+	write(user, `model_provider = "relay"
+model = "ignored"
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+web_search = "live"
+[hooks]
+[agents]
+[tools]
+[mcp_servers.bad]
+command = "never"
+[model_providers.relay]
+env_key = "USER_KEY"
+requires_openai_auth = false
+[model_providers.unused]
+name = "unused"
+`)
+	if p := check(run(false), "relay"); p["requires_openai_auth"] != false || p["env_key"] != "USER_KEY" {
+		t.Fatal(p)
+	}
+	write(system, `model_provider = "system"
+[model_providers.system]
+experimental_bearer_token = "fixture"
+[model_providers.relay]
+model_catalog_url = "ignored"
+env_key = "SYSTEM_KEY"
+base_url = "https://example.com/v1"
+[profiles.work]
+model_provider = "relay"
+[profiles.work.model_providers.relay]
+env_key = "PROFILE_KEY"
+`)
+	if p := check(run(false), "relay"); p["env_key"] != "USER_KEY" || p["base_url"] != "https://example.com/v1" {
+		t.Fatal(p)
+	}
+	if len(run(true)) != 0 {
+		t.Fatal("managed launcher inherited ambient configuration")
+	}
+	if p := check(run(true, "-c", "model_provider=relay"), "relay"); p["base_url"] != nil || p["env_key"] != "USER_KEY" {
+		t.Fatal(p)
+	}
+	write(user, `profile = "work"
+[model_providers.relay.auth]
+command = "fixture"
+`)
+	if p := check(run(false), "relay"); p["env_key"] != "PROFILE_KEY" || p.Tree("auth")["command"] != "fixture" {
+		t.Fatal(p)
+	}
+	if p := check(run(false, "-c", "model_providers.relay.env_key=CLI_KEY"), "relay"); p["env_key"] != "CLI_KEY" {
+		t.Fatal(p)
+	}
+	if err := os.Remove(user); err != nil {
+		t.Fatal(err)
+	}
+	if p := check(run(false), "system"); p["experimental_bearer_token"] != "fixture" {
+		t.Fatal(p)
+	}
+	write(system, "[broken")
+	if _, _, err := codexRunProvider([]string{"codex", "exec"}, nil, dir, system, false); err == nil {
+		t.Fatal("invalid system layer silently ignored")
+	}
+	if len(run(true)) != 0 {
+		t.Fatal("managed launcher read broken system layer")
+	}
+}

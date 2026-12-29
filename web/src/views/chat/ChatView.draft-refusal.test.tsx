@@ -162,7 +162,9 @@ it.each(["disconnected", "terminal-ready"] as const)(
   },
 );
 
-it.each([false, true])("keeps the read-only or stopped footer and restores the saved draft on recovery (terminal %s)", async (terminal) => {
+// A stopped Agent that can be resumed keeps the composer, and its next message resumes it (#40706); one that cannot gets
+// the read-only footer. The draft survives both.
+it.each([false, true])("keeps the saved draft while the Agent is stopped and on recovery (resumable %s)", async (terminal) => {
   answering();
   const writable = captured.session;
   const render = async () => {
@@ -175,7 +177,10 @@ it.each([false, true])("keeps the read-only or stopped footer and restores the s
   captured.session = { ...writable, status: "offline", state: "offline", capabilities: { read: true, send: false, terminal } };
   await render();
   await flush();
-  expect(box()).toBeNull();
+  if (terminal) {
+    expect(box().value).toBe("keep this draft");
+    await saved(); // the composer is still open, so the draft is stored by its own timer, not by closing
+  } else expect(box()).toBeNull();
   expect(storedValue(DRAFT_KEY)).toBe("keep this draft");
   captured.session = writable;
   await render();
@@ -465,6 +470,23 @@ describe("Clear and send after the computer's box refused a send (input_draft, #
     pressEnter();
     await flush();
     expect(posts()).toHaveLength(2);
+  });
+
+  // A folded paste is one line, and the node still cannot clear it: no `clearable`, and no reason made up for it.
+  it("sends the user to the computer, without calling the draft multi-line, when it cannot be cleared from here", async () => {
+    const paste = "[Pasted text #1 +12 lines]";
+    answering(() => new Response(JSON.stringify({ error: "There is a draft in the terminal.", code: "input_draft", delivered: "none", draft: paste }), { status: 409, headers: { "Content-Type": "application/json" } }));
+    act(() => root.render(<ChatView mid="hub" sid="c1" />));
+    await flush();
+    typeInto("hello");
+    act(() => sendButton().click());
+    await flush();
+
+    const dialog = openDialog();
+    expect(dialog?.querySelector("pre")?.textContent).toBe(paste);
+    expect(dialog?.querySelector("p")?.textContent).toBe(t("chat-chatview.draft_on_computer"));
+    expect(clearAndSend()).toBeUndefined();
+    expect(bubbleClearAndSend()).toBeUndefined();
   });
 
   it("keeps what was typed in the box while the dialog was open", async () => {

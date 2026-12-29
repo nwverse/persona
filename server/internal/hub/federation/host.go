@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/peercount"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -40,6 +38,12 @@ type CenterStore interface {
 	ImportDeviceTokens(ctx context.Context, list []db.ExportedToken) (int, error)
 	RevokedAppTokens(ctx context.Context) ([]db.ExportedToken, error)
 	ApplyRevokedTokens(ctx context.Context, list []db.ExportedToken) ([]string, error)
+}
+
+// RecordStore persists mesh topology epochs and records in the hub settings store.
+type RecordStore interface {
+	Setting(ctx context.Context, key string, dst any) (bool, error)
+	PutSetting(ctx context.Context, key string, v any) error
 }
 
 // Host is the root Hub as the peer subsystem sees it. The root federationPort
@@ -78,34 +82,28 @@ type Host interface {
 	StoreDB() *db.DB
 	PeerStore() PeerStore
 	CenterStore() CenterStore
+	RecordStore() RecordStore
 
 	IsDeviceRevoked(id string) bool
 	ForgetToken(id string)
 	ForgetUnknownTokens(hashes []string)
-	RevokePeerAuth(list []db.ExportedToken)
 	Revoked(id string)
 
-	Group() Group
-	CenterID() string
-	IsCenter() bool
-	IsMember() bool
-	LeftGroup()
 	FleetRegroup()
-	InstallGroup(cur, next Group, why string)
-	ProposeGroupLocked(cur, g Group, promote bool) (Group, error)
+	GroupChanged(oldCenter, newCenter string)
 	DRSelfFenced() bool
+	DRInstance() string
 	DRCenterInstance() string
+	EnterDRSelfFence(ctx context.Context, localTerm, observedTerm int64, observedFrom, reason string)
 	RememberDRCenterInstance(hubID, instance string)
 	CheckDRPeerHello(peerHubID string, hello Hello) error
 	ApplyDRPeerHello(l *Link) error
 
-	MeshTouch()
+	BuildRecord() *Record
 	MeshRebuild()
-	MeshPublish(force bool)
-	MeshPersist(force bool)
-	MeshRecord(from *Link, rec *Record)
-	View() View
-	RecordOf(id string) *Record
+	BeginMeshPersist(onDefer func()) (end func(), ok bool)
+	MaybeSyncCenterRevocations(from *Link, rec *Record)
+	View() *TopologyView
 	// IndexPeerMachines records this hub's current machines in the peer-count index for the admin peer list.
 	IndexPeerMachines(idx *peercount.Index)
 	// RouteMachines is the local-computer rows of the admin routing picture, with their reported paths.
@@ -127,11 +125,19 @@ type Host interface {
 	MeshHandleArtifactsDraftSettled(ctx context.Context, from string, params json.RawMessage) (any, error)
 	MeshHandleArtifactsStateSettled(ctx context.Context, from string, params json.RawMessage) (any, error)
 
-	MarkTunnelGraceful()
-	SetTunnelHandler(h http.Handler)
-	HasMeshMembers() bool
+	// AdmitFallback authenticates a request this member may answer in the center's stead and returns the
+	// admitted request, whether the credential was local and whether it was signed. A nil request means the
+	// fallback replay already answered.
+	AdmitFallback(w http.ResponseWriter, r *http.Request, verified *PeerIdentity, unreachable bool, replay func()) (admitted *http.Request, local, signed bool)
+	// ServeLocalRequest handles an already-admitted request on this hub's local API. It drops a manager
+	// this hub does not know unless the credential was signed; when local is true it runs through next,
+	// otherwise through the local authed API with request traffic observation.
+	ServeLocalRequest(w http.ResponseWriter, r *http.Request, next http.Handler, local, signed bool)
+	// ServeLocalAPI serves an internal, server-originated read against the local authed API without
+	// recording client request traffic. The fallback uses it to read the local extension list.
+	ServeLocalAPI(w http.ResponseWriter, r *http.Request)
+	// ManagerKnownForRequest reports whether r names no manager or one this hub knows locally.
+	ManagerKnownForRequest(r *http.Request) bool
+
 	StopHandoverRetry()
-	DecodeJSONBody(w http.ResponseWriter, r *http.Request, v any, limit int64) error
-	WriteBodyErr(w http.ResponseWriter, err, bad error)
-	PersistGroup(ctx context.Context, queryRow func(context.Context, string, ...any) pgx.Row, self string, g Group, promote bool) (Group, error)
 }

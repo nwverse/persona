@@ -53,7 +53,7 @@ runtime budget enforcing every notification.
 
 | Capability | Source |
 | --- | --- |
-| Assistant / directions | [`assistant/service.go`](../../server/internal/assistant/service.go), [`directions.go`](../../server/internal/assistant/directions.go), [`direction_tree.go`](../../server/internal/assistant/direction_tree.go), [`direction_progress.go`](../../server/internal/assistant/direction_progress.go) |
+| Assistant / directions | [`assistant/service.go`](../../server/internal/assistant/service.go), [`conversation/direction`](../../server/internal/assistant/conversation/direction/doc.go) (records, roles and reports), [`directions.go`](../../server/internal/assistant/directions.go), [`direction_tree.go`](../../server/internal/assistant/direction_tree.go), [`direction_progress.go`](../../server/internal/assistant/direction_progress.go) |
 | Work / supervision | [`tasks.go`](../../server/internal/assistant/tasks.go), [`delegate.go`](../../server/internal/assistant/delegate.go), [`supervise.go`](../../server/internal/assistant/supervise.go) |
 | Memory | [`kb/`](../../server/internal/kb/), [knowledge guide](../assistant/knowledge.md) |
 | Inputs | [`assistant/`](../../server/internal/assistant/), [`connector/`](../../server/internal/connector/), [feature map](../feature-map.md) |
@@ -358,7 +358,7 @@ Implementation: [Agent states](../protocol/agent-states.md),
 [scoped workers](../../server/internal/assistant/task_spawn.go),
 [usage](../../server/internal/proto/usage.go),
 [terminal send guards](../../server/internal/node/sendsafe.go) and
-[workspace stop evidence](../../server/internal/node/workspace_inventory.go).
+[workspace stop evidence](../../server/internal/node/workspace_local.go).
 
 </details>
 

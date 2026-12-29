@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch/claudemodelpick"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -47,14 +48,14 @@ func (n *Node) takeAwaitedModel(id string) {
 	}
 	now := time.Now()
 	size := a.Checked
-	if now.Sub(a.At) <= awaitedModelTTL {
+	if now.Sub(a.At) <= modelswitch.AwaitedModelTTL {
 		st, err := os.Stat(a.Path)
 		if err != nil || st.Size() == a.Checked {
 			return
 		}
-		recorded, read := modelRecorded(a.Path, a.Offset, a.Model)
+		recorded, read := modelswitch.ModelRecorded(a.Path, a.Offset, a.Model)
 		if !read {
-			if st.Size()-a.Offset <= modelRecordMost {
+			if st.Size()-a.Offset <= modelswitch.ModelRecordMost {
 				return // not read this time: looked at again
 			}
 			// Too much written since: its record is not looked for any more.
@@ -140,7 +141,7 @@ func (n *Node) noteModel(id, model, from string) {
 }
 
 // setModel switches a running Claude Code session to model.
-func (n *Node) setModel(ctx context.Context, id, model string, queued *queuedModel) error {
+func (n *Node) setModel(ctx context.Context, id, model string, queued *recordwire.QueuedModel) error {
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return err
 	}
@@ -156,7 +157,7 @@ func (n *Node) setModel(ctx context.Context, id, model string, queued *queuedMod
 			model = cmp.Or(n.claudeModelArg(st.Launcher, rawModel), "default")
 		}
 	}
-	cmd, err := modelCommand(model)
+	cmd, err := modelswitch.ModelCommand(model)
 	if err != nil {
 		return err
 	}
@@ -228,7 +229,7 @@ func (n *Node) setModel(ctx context.Context, id, model string, queued *queuedMod
 
 type modelCommandPort struct{ claudeSpeedDeps }
 
-func (p modelCommandPort) InputReady(ctx context.Context, id, pane string, q *queuedModel) (string, error) {
+func (p modelCommandPort) InputReady(ctx context.Context, id, pane string, q *recordwire.QueuedModel) (string, error) {
 	return p.n.terminalEdits().InputReady(ctx, id, pane, q)
 }
 
@@ -246,7 +247,7 @@ func (p modelCommandPort) NotifySessions() { p.n.notifySessions() }
 
 // setModelAndModes applies a request of session.modes: the model first (the efforts a model takes depend on it),
 // then the mode and effort.
-func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort string, queueEffort bool, queued *queuedModel) (pending, changed bool, applied string, err error) {
+func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort string, queueEffort bool, queued *recordwire.QueuedModel) (pending, changed bool, applied string, err error) {
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return false, false, "", err
 	}
@@ -302,7 +303,7 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 						m = cmp.Or(n.claudeModelArg(st.Launcher, m), "default")
 					}
 				}
-				if _, err := modelCommand(m); err != nil {
+				if _, err := modelswitch.ModelCommand(m); err != nil {
 					return false, false, "", err
 				}
 			}
@@ -369,7 +370,7 @@ func (n *Node) adoptClaudeTerminalModel(s *proto.Session, m quickMeta, pass *cod
 		return
 	}
 	model := "" // "default": the launcher's
-	if !isDefaultAlias(m.claudeModelSet) {
+	if !modelswitch.IsDefaultAlias(m.claudeModelSet) {
 		model = n.claudeModelArg(st.Launcher, m.claudeModelSet)
 	}
 	pending, pendingAt := "", time.Time{}
@@ -385,11 +386,7 @@ func (n *Node) adoptClaudeTerminalModel(s *proto.Session, m quickMeta, pass *cod
 	if started, _ := procinfo.StartTime(pid); !claudemodelpick.Current(m.claudeModelSetAt, started) {
 		return // pid 0 (no running claude) has no start time
 	}
-	n.state.update(id, func(v *sessionState) bool {
-		changed := v.Model != model || v.ModelFingerprint != ""
-		v.Model, v.ModelFingerprint = model, ""
-		return changed
-	})
+	n.state.claimTerminalModel(id, model)
 	n.noteSwitchedModel(id, proto.PendingSwitch{Model: model}) // the app's pick in memory is this one, or none
 	s.RequestedModel = &model
 }

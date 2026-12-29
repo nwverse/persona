@@ -8,12 +8,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/link"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sqlitecli"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -227,9 +228,9 @@ func TestCodexAppHistoryRebuildsLegacyMarks(t *testing.T) {
 	if err := os.WriteFile(p, []byte(legacy), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	mark, size := readCodexHistoryMark(p)
+	mark, size := codexhistory.ReadMark(p)
 	mark.Version, mark.Size = 0, size
-	if err := writeCodexHistoryMark(p, mark); err != nil {
+	if err := codexhistory.WriteMark(p, mark); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.refreshCodexAppHistory(id); err != nil {
@@ -239,7 +240,7 @@ func TestCodexAppHistoryRebuildsLegacyMarks(t *testing.T) {
 	if err != nil || !strings.Contains(string(rebuilt), withImage) {
 		t.Fatalf("a legacy mark kept the image-less history: %v; %s", err, rebuilt)
 	}
-	if got, _ := readCodexHistoryMark(p); got.Version != codexAppHistoryVersion {
+	if got, _ := codexhistory.ReadMark(p); got.Version != codexhistory.Version {
 		t.Fatalf("the rebuilt history did not advance its mark: %+v", got)
 	}
 }
@@ -279,7 +280,7 @@ func TestCodexAppHistoryPath(t *testing.T) {
 				}
 			}
 			if tc.lineage != "" {
-				if err := writeCodexHistoryMark(history, codexHistoryMark{Lineage: tc.lineage}); err != nil {
+				if err := codexhistory.WriteMark(history, codexhistory.Mark{Lineage: tc.lineage}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -607,46 +608,46 @@ func TestWatchedCodexAppHistoryShowsTheLatestActiveReply(t *testing.T) {
 	const segmentID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 	segment := strings.TrimSuffix(base, ".jsonl") + "_" + segmentID + ".jsonl"
 	header := fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"history_base":{"thread_id":%q,"end_ordinal_exclusive":1}}}`+"\n", appChat, appChat)
-	writeCodexApp(t, home, project, codexAppSchema+
-		codexAppRow(appChat, segment, project, "Desktop conversation", time.Now(), 0)+
-		`ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated';`)
+	writeCodexApp(t, home, project, codexAppSchema+codexAppRow(appChat, segment, project, "Desktop conversation", time.Now(), 0)+`ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated';`)
 	first := strings.Repeat("x", 32768) + " Checking the details"
 	turns := []historyTurn{
 		{thread: appChat, id: "old", status: "completed", ordinal: 0, items: [][2]string{answerItem("old", "Previous reply")}},
 		{thread: appChat, id: "abandoned", status: "inProgress", ordinal: 1, items: [][2]string{answerItem("abandoned", "Abandoned reply")}},
 		{thread: segmentID, id: "current", status: "inProgress", ordinal: 2, items: [][2]string{userItem("input", "Please check"), answerItem("first", first)}},
 	}
-	var running atomic.Bool
-	running.Store(true)
-	n.codices.scan = func() []codexProcess {
-		if running.Load() {
-			return []codexProcess{{home: home, desktop: true}}
-		}
-		return nil
-	}
 	writeCodexHistory(t, home, turns)
-	sqliteWrite(t, codexHistoryDBPath(home), "UPDATE thread_items SET created_at_ms = CAST(strftime('%s','now') AS INTEGER) * 1000;")
 	id, hub := n.registerCodex(home, appChat, segment), withHub(t, n)
 	if err := n.watch(id, 0); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id)
-	waitFor(t, "the unverified continuation to have no preview", func() bool { return slices.Equal(hub.liveTextEvents(), []string{""}) })
+	if err := n.refreshCodexAppHistory(id); err == nil || strings.Contains(historyText(hub.got()), "Abandoned reply") {
+		t.Fatalf("unverified continuation leaked history: err=%v items=%s", err, historyText(hub.got()))
+	}
 	writeFile(t, segment, header)
-	waitFor(t, "the stored live reply", func() bool {
-		return slices.Contains(hub.liveTextEvents(), first) && !strings.Contains(historyText(hub.got()), first)
+	waitFor(t, "running turn items projected", func() bool {
+		g := historyText(hub.got())
+		return strings.Contains(g, "user:text:Please check") && strings.Contains(g, "assistant:text:"+first) && !strings.Contains(g, "Abandoned reply")
 	})
-
+	src, _, _ := n.codexAppHistoryChat(id)
+	projected, beforeAppend := n.codexAppHistoryFile(src), statOf(t, n.codexAppHistoryFile(src))
+	turns[2].items = append(turns[2].items, userItem("steer", "Also verify edge cases"), answerItem("step2", "Checked edge cases"))
+	writeCodexHistory(t, home, turns)
+	waitFor(t, "incremental open-turn append", func() bool {
+		g := historyText(hub.got())
+		return strings.Contains(g, "user:text:Also verify edge cases") && strings.Contains(g, "assistant:text:Checked edge cases") && os.SameFile(beforeAppend, statOf(t, projected))
+	})
 	second := first + " The details look right"
 	turns[2].items[1] = answerItem("first", second)
-	turns[2].items = append(turns[2].items, [2]string{"reasoning", `{"id":"thinking","summary":["Private reasoning"]}`})
 	writeCodexHistory(t, home, turns)
-	waitFor(t, "the replacement live reply", func() bool { return slices.Contains(hub.liveTextEvents(), second) })
-	running.Store(false)
-	waitFor(t, "the abandoned turn to clear", func() bool { return slices.Equal(hub.liveTextEvents(), []string{"", first, second, ""}) })
+	waitFor(t, "in-place edit rebuilds transcript", func() bool { return strings.Contains(historyText(hub.got()), second) })
+	beforeClose := statOf(t, projected)
 	turns[2].status = "completed"
 	writeCodexHistory(t, home, turns)
-	waitFor(t, "the final transcript", func() bool { return strings.Contains(historyText(hub.got()), second) })
+	waitFor(t, "completion appends task_complete in place", func() bool {
+		raw, _ := os.ReadFile(projected)
+		return strings.Count(string(raw), `"type":"task_complete"`) == 2 && os.SameFile(beforeClose, statOf(t, projected))
+	})
 }
 
 func closeLikeTheApp(t *testing.T, db string) {
@@ -654,7 +655,7 @@ func closeLikeTheApp(t *testing.T, db string) {
 	sqliteWrite(t, db, "PRAGMA journal_mode=WAL; PRAGMA wal_checkpoint(TRUNCATE);")
 	os.Remove(db + "-wal")
 	os.Remove(db + "-shm")
-	if codexDBTarget(db) == db {
+	if sqlitecli.Target(db) == db {
 		t.Fatalf("%s is not left as the App leaves it", db)
 	}
 }

@@ -142,6 +142,11 @@ export function pageHeight(width: number, scale: number): number {
   return Math.floor(Math.min(MAX_PIXELS, MAX_BYTES / (4 * width * scale)) / scale);
 }
 
+/** Keep one long image intact. Only lower its resolution when the measured sheet exceeds a page's canvas budget. */
+export function singleImageScale(width: number, height: number, scale: number): number {
+  return Math.min(scale, MAX_PIXELS / Math.max(width, height), Math.sqrt(MAX_BYTES / (4 * width * height)));
+}
+
 /** The heading's second line: the day (or days) the messages are from, and who answers. */
 export function exportSubtitle(messages: readonly ExportMessage[], agent: string, locale?: string): string {
   const times = messages.map((m) => (m.time ? Date.parse(m.time) : NaN)).filter((x) => !Number.isNaN(x));

@@ -131,13 +131,14 @@ func activeProposal(p *store.Proposal) bool {
 
 // reviewGroupsClassify classifies the queue in stored order. It is a pure read:
 // callers decide locking and snapshots.
-func reviewGroupsClassify(st *store.State) reviewGroups {
+func (a *app) reviewGroupsClassify(st *store.State) reviewGroups {
 	var g reviewGroups
 	if st == nil {
 		return g
 	}
+	archive := a.c.ReviewArchive()
 	for _, p := range st.Proposals {
-		if !activeProposal(p) {
+		if !activeProposal(p) || archive.Proposal(p) {
 			continue
 		}
 		g.All = append(g.All, p)
@@ -639,8 +640,7 @@ func (a *app) reviewFeedbackSection(t tr, fbID string) wire.Section {
 // batch confirmation step. version decides whether the group switch is a
 // segmented control (UI v2+) or plain rows (UI v1, whose host drops segmented).
 func (a *app) reviewPage(t tr, s *page, version int) *wire.View {
-	st, done := a.readWithLedgers(store.LedgerDomainProposals, store.LedgerDomainApplied)
-	g := reviewGroupsClassify(st)
+	st, done, _ := a.readWithLedgersChecked(store.LedgerDomainProposals, store.LedgerDomainApplied)
 	v := &wire.View{Title: t.s("待确认", "Review")}
 	if head := a.reviewStatusHead(t, st); len(head.Items) > 0 {
 		v.Sections = append(v.Sections, head)
@@ -648,6 +648,11 @@ func (a *app) reviewPage(t tr, s *page, version int) *wire.View {
 	if sec := a.reviewFeedbackSection(t, s.FB); len(sec.Items) > 0 {
 		v.Sections = append(v.Sections, sec)
 	}
+	if st == nil || st.ProposalsSlimmed() {
+		done()
+		return v
+	}
+	g := a.reviewGroupsClassify(st)
 
 	// Build sections while the read snapshot is held, release it, and only then
 	// mark shown: TryMarkShown takes the store lock, so calling it while the read
@@ -959,6 +964,9 @@ func batchPagerSection(t tr, w pagerWindow) wire.Section {
 // marked and excluded. The confirmation list pages in place; only the displayed
 // page is marked shown.
 func (a *app) batchConfirmSections(t tr, st *store.State, s page) ([]wire.Section, []string) {
+	if st == nil || st.ProposalsSlimmed() {
+		return nil, nil
+	}
 	action := s.BatchAct
 	if action != reviewBatchReject {
 		action = reviewBatchAccept
@@ -1154,7 +1162,7 @@ func (a *app) reviewAction(ctx context.Context, s *page, r *ext.UIRequest, t tr)
 		// Create the session up front so the returned state carries a BID and the
 		// picker's first cross-page merge can reuse it.
 		st, done := a.readWithLedgers(store.LedgerDomainProposals, store.LedgerDomainApplied)
-		candidates := batchCandidates(reviewGroupsClassify(st))
+		candidates := batchCandidates(a.reviewGroupsClassify(st))
 		s.BID = a.putReviewBatch(&reviewBatchSession{SourceGroup: s.ReturnGroup, SourceSub: s.BaseSub, PickerSub: "0", CandidateN: len(candidates), CandidateHash: candidateHash(candidates)})
 		done()
 		return "", true, nil
@@ -1211,7 +1219,7 @@ func (a *app) reviewConfirmCount(s page) int {
 func (a *app) batchPagerAction(s *page, r *ext.UIRequest, t tr) string {
 	st, done := a.readWithLedgers(store.LedgerDomainProposals, store.LedgerDomainApplied)
 	defer done()
-	candidates := batchCandidates(reviewGroupsClassify(st))
+	candidates := batchCandidates(a.reviewGroupsClassify(st))
 	if a.mergeCurrentBatchPage(s, r.Multi(reviewIDsField), candidates) == nil {
 		return expiredSelection(s, t)
 	}
@@ -1263,7 +1271,7 @@ func (a *app) mergeCurrentBatchPage(s *page, submitted []string, candidates []*s
 func (a *app) startBatchConfirm(s *page, r *ext.UIRequest, act string, t tr) (string, bool, error) {
 	st, done := a.readWithLedgers(store.LedgerDomainProposals, store.LedgerDomainApplied)
 	defer done()
-	g := reviewGroupsClassify(st)
+	g := a.reviewGroupsClassify(st)
 	ids := r.Multi(reviewIDsField)
 	if ids == nil {
 		// Missing or malformed input must not add any checks.
@@ -1386,7 +1394,7 @@ func batchOutcomeReason(t tr, outcome curate.BatchOutcome, msg string) string {
 func (a *app) currentGroups() reviewGroups {
 	st, done := a.readWithLedgers(store.LedgerDomainProposals, store.LedgerDomainApplied)
 	defer done()
-	return reviewGroupsClassify(st)
+	return a.reviewGroupsClassify(st)
 }
 
 // isReviewBrowseAction reports read-only review actions that must stay usable

@@ -4,8 +4,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n, t } from "../../i18n";
 import { setToken } from "../../lib/api";
+import { evidenceAuthorLabel } from "../../lib/evidence-author";
 import { CriterionLine } from "./CriterionLine";
 import { reset } from "../../lib/store";
+import { todoReadsChanged } from "../../lib/todo-read-changes";
+import { invalidateDomainDetailCache } from "../../lib/domain-detail-cache";
 import type { TaskGlance } from "../../lib/task-glance";
 import { taskStory, type TaskStory as TaskStoryData } from "../../lib/task-story";
 import type { TodoJourney } from "../../lib/task-story-journey";
@@ -115,7 +118,7 @@ function TaskStoryCriteria({ story }: { story: TaskStoryData; todo: Todo }) {
         : entry.mark === "met" && confidence === "unknown" ? t("task-story.criterion_met_unknown")
           : entry.mark === "met" ? t("task-story.criterion_verified_short") : t(`criterion-review.acceptance_${entry.mark}`);
     return <CriterionLine key={index} text={entry.criterion} mark={entry.mark} state={state} evidence={entry.evidence}
-      confidence={confidence} byline={t(`task-story.confidence_${confidence}`)} bylineAt={entry.at} />;
+      confidence={confidence} byline={evidenceAuthorLabel(entry.by)} bylineAt={entry.at} />;
   })}</ul></section>;
 }
 
@@ -150,7 +153,7 @@ describe("Task Story evidence presentation", () => {
     expect(criterion.querySelector("button .text-green")).toBeNull();
     act(() => criterion.querySelector<HTMLButtonElement>("button")!.click());
     expect(criterion.textContent).toContain("The Agent said it checked");
-    expect(criterion.textContent).toContain("Reported only; not verified");
+    expect(criterion.querySelector("[data-task-story-criterion-source]")?.textContent).toMatch(/^Agent · /);
   });
 
   it("links a merged change while keeping deployment unknown or reported separate", () => {
@@ -175,6 +178,12 @@ describe("Task Story evidence presentation", () => {
     expect(host.querySelector("[data-task-story-as-of-unknown]")?.textContent).toBe("As of unknown");
     expect(host.querySelector("[data-task-story-latest]")?.textContent).toContain("Latest verified change: unknown");
     expect(host.querySelector("[data-task-story-as-of]")).toBeNull();
+  });
+
+  it("keeps the worker count separate from an unknown latest change in a full summary", () => {
+    const row = todo({ agents: ["one", "two"].map((session_id) => ({ machine_id: "demo", session_id, linked_at: at(2) })) });
+    render(<TaskStorySummary todo={row} glance={glance} />);
+    expect(host.querySelector("[data-task-story-latest]")?.textContent).toContain("unknown 2 workers");
   });
 
   it("orders the scene, folds origin/prior decisions and keeps raw history out of material Journey", async () => {
@@ -383,6 +392,39 @@ describe("Task Story evidence presentation", () => {
     expect(host.textContent).toContain("PR after retry");
     expect(host.textContent).not.toContain("PR before error");
     expect(host.querySelector("[role=alert]")).toBeNull();
+  });
+
+  it("rereads only matching detail updates and discards late evidence from a superseded read", async () => {
+    const row = todo({ manager: "team", card_version: "one" });
+    const late = deferred<TodoJourney>();
+    const fresh = { ...journey, events: [{ ...journey.events[2], params: { pr_title: "PR #18" }, url: "https://example.com/pull/18" }] };
+    vi.mocked(fetchTodoJourney).mockResolvedValueOnce(journey).mockImplementationOnce(() => late.promise).mockResolvedValue(fresh);
+    render(journeyScene(row));
+    await flush();
+    act(() => {
+      todoReadsChanged({ id: row.id, manager: "other" });
+      todoReadsChanged({ id: "other", manager: row.manager });
+    });
+    expect(fetchTodoJourney).toHaveBeenCalledTimes(1);
+    act(() => todoReadsChanged({ id: row.id, manager: row.manager }));
+    expect(fetchTodoJourney).toHaveBeenCalledTimes(2);
+    render(journeyScene({ ...row, card_version: "two" }));
+    await flush();
+    expect(host.textContent).toContain("PR #18 merged");
+    late.resolve(journey);
+    await flush();
+    expect(host.textContent).not.toContain("PR #17");
+    act(() => todoReadsChanged("detail"));
+    await flush();
+    expect(fetchTodoJourney).toHaveBeenCalledTimes(4);
+    act(() => todoReadsChanged());
+    expect(fetchTodoJourney).toHaveBeenCalledTimes(4);
+    invalidateDomainDetailCache();
+    act(() => todoReadsChanged({ id: "other", manager: row.manager }));
+    expect(fetchTodoJourney).toHaveBeenCalledTimes(4);
+    act(() => todoReadsChanged());
+    await flush();
+    expect(fetchTodoJourney).toHaveBeenCalledTimes(5);
   });
 
   it("keeps served criterion evidence visible with default settings", async () => {

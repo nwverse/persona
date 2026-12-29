@@ -65,6 +65,32 @@ func (g *loopGeneration) wait(ctx context.Context) bool {
 	}
 }
 
+func (g *loopGeneration) waitBoth(ctx, runCtx context.Context) error {
+	if g == nil {
+		return nil
+	}
+	select {
+	case <-g.done:
+		return nil
+	default:
+	}
+	var ctxDone, runDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	if runCtx != nil {
+		runDone = runCtx.Done()
+	}
+	select {
+	case <-g.done:
+		return nil
+	case <-ctxDone:
+		return ctx.Err()
+	case <-runDone:
+		return runCtx.Err()
+	}
+}
+
 func stopRequested(stop <-chan struct{}) bool {
 	if stop == nil {
 		return false
@@ -168,6 +194,13 @@ func (svc *service) runTellLoop(ctx context.Context, generation *loopGeneration,
 		if stopRequested(generation.stop) || ctx.Err() != nil {
 			return
 		}
+		if !svc.tellDeliveryAllowed(ctx) {
+			// Health disabled or the host state lookup failed: do not send and do
+			// not record attempts. Re-check on a short interval so re-enablement
+			// resumes the oldest received tell without a restart.
+			timer.Reset(min(interval, 10*time.Second))
+			continue
+		}
 		// One attempt per round keeps stop responsive and preserves oldest-first
 		// ordering: DeliverPending skips completed entries and stops on the first
 		// unresolved delivery. A failure backs off without a second scheduler.
@@ -233,13 +266,14 @@ func (svc *service) resumeBackground(ctx context.Context) (wire.DrainResult, err
 	svc.runtimeMu.Lock()
 	runCtx := svc.runContext
 	qualified := svc.runtimeQualified
+	paused := svc.loopsPaused
 	generation := svc.loops
 	svc.runtimeMu.Unlock()
-	if runCtx != nil {
-		ctx = runCtx
+	if !paused && generation != nil && !generation.stopped() {
+		return svc.drainResult(true), nil
 	}
-	if generation != nil && !generation.wait(ctx) {
-		return svc.drainResult(false), context.DeadlineExceeded
+	if err := generation.waitBoth(ctx, runCtx); err != nil {
+		return svc.drainResult(false), err
 	}
 
 	svc.runtimeMu.Lock()

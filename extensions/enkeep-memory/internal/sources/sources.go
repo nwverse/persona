@@ -88,43 +88,47 @@ type Source struct {
 	Machine map[string]string
 	// Dump, when set, is given every unit day this package makes (replays keep them beside their reports).
 	Dump func(ref, day string, lines []string)
+	// ProvenanceRules hot-reloads optional local session-provenance-rules.json from stateDir.
+	ProvenanceRules *entry.SessionProvenanceRulesLoader
 
-	mu             sync.Mutex
-	day            string // the day the pass reads (Begin)
-	switches       map[string]entry.SwitchSetting
-	cursors        map[string]string // committed (State.Cursors)
-	pending        map[string]string // advanced by this pass, committed at End
-	status         map[string]*entry.SourceStatus
-	counted        map[string]bool // "<code>|<ref>@<day>": a unit counted once per pass
-	sessions       map[string]hubapi.Session
-	seen           map[string]store.SeenSession // sessions known before this pass (State.SeenSessions, cursors, admitted units)
-	listed         map[string]store.SeenSession // sessions this pass found in the hub's list: kept at End
-	first          map[string]string            // the day of a session's first item, read from the start this pass
-	diag           map[string]sessionDiag       // per-session v0.5 read diagnostics and classification this pass
-	fromHist       map[string]bool              // sessions only the hub's session history listed this pass
-	hist           *store.HistoryRead           // how this pass could list the day's sessions from history (nil: not asked)
-	histAt         time.Time                    // the window's start history was asked for
-	folds          map[string]*foldPage
-	foldCache      map[string]*foldCacheEntry      // cross-day fold cache reused across Backfill/Rerun passes
-	foldCacheOrder []string                        // insertion order for bounded foldCache eviction
-	cards          map[string][]hubapi.Interaction // day → the cards of the day
-	cardErr        map[string]error
-	todos          map[string]hubapi.Todo
-	decided        map[string][]hubapi.Decision
-	about          string
-	memories       map[string]hubapi.MemoryFile
-	ledgers        map[string][]hubapi.LedgerEntry
-	sentSeen       map[int64]bool
-	sentNoID       map[string]bool
-	private        map[string]bool // recordings marked private
-	srcOf          map[string]string
-	days           map[string]wire.KBDayResult
-}
+	mu         sync.Mutex
+	day        string // the day the pass reads (Begin)
+	switches   map[string]entry.SwitchSetting
+	cursors    map[string]string // committed (State.Cursors)
+	pending    map[string]string // advanced by this pass, committed at End
+	rewritten  map[string]bool   // agent cursors reset by a transcript rewrite this pass (by cursorKey)
+	rewriteGen map[string]uint64 // ItemsCache rewrite generation per rewritten agent cursor (by cursorKey)
+	emptyAgent map[string]bool   // agent unit refs ("agents/<m>/<id>") read completely with 0 lines this pass
+	status     map[string]*entry.SourceStatus
+	counted    map[string]bool // "<code>|<ref>@<day>": a unit counted once per pass
+	sessions   map[string]hubapi.Session
+	seen       map[string]store.SeenSession // sessions known before this pass (State.SeenSessions, cursors, admitted units)
+	listed     map[string]store.SeenSession // sessions this pass found in the hub's list: kept at End
+	first      map[string]string            // the day of a session's first item, read from the start this pass
+	diag       map[string]sessionDiag       // per-session v0.5 read diagnostics and classification this pass
+	fromHist   map[string]bool              // sessions only the hub's session history listed this pass
+	hist       *store.HistoryRead           // how this pass could list the day's sessions from history (nil: not asked)
+	histAt     time.Time                    // the window's start history was asked for
+	folds      map[string]*ItemsView
+	items      *ItemsCache                     // shared with CloneForFast; not part of a pass
+	reader     ItemsReader                     // what the passes of this source are
+	itemsStats ItemsStats                      // read since the last LogItemReads
+	agents     AgentFilter                     // SetAgents
+	cards      map[string][]hubapi.Interaction // day → the cards of the day
+	cardErr    map[string]error
+	todos      map[string]hubapi.Todo
+	decided    map[string][]hubapi.Decision
+	about      string
+	memories   map[string]hubapi.MemoryFile
+	ledgers    map[string][]hubapi.LedgerEntry
+	sentSeen   map[int64]bool
+	sentNoID   map[string]bool
+	private    map[string]bool // recordings marked private
+	srcOf      map[string]string
+	days       map[string]wire.KBDayResult
 
-type foldPage struct {
-	base      int // the after_seq it was read from
-	items     []hubapi.Item
-	truncated bool
+	agentAliases map[string]bool // physical refs superseded by a logical root
+	itemOrigins  map[string]hubapi.ItemsOrigin
 }
 
 type sessionDiag struct {
@@ -216,25 +220,14 @@ func MergeSessionClass(prev, next store.SeenSession, meta SessionMergeMeta) (sto
 		prev.SessionClass != entry.SessionDispatchedTask &&
 		prev.SessionClass != entry.SessionScheduled
 
-	if meta.FromStart && firstOrigin != "" {
-		// Full read from item seq 0: allow empty firstRelay to clear a stale
-		// historical relay tag (except on a protected non-automated correction
-		// that must not be re-tainted by automated signals).
-		if !prevProtectedHuman || meta.ExplicitOverride {
-			merged.FirstMsgOrigin = firstOrigin
-			merged.FirstMsgRelay = firstRelay
-		}
-	} else {
-		if firstOrigin != "" && merged.FirstMsgOrigin == "" && (!prevProtectedHuman || meta.ExplicitOverride || !strings.EqualFold(firstOrigin, "notice")) {
-			merged.FirstMsgOrigin = firstOrigin
-		}
-		if firstRelay != "" && merged.FirstMsgRelay == "" && (!prevProtectedHuman || meta.ExplicitOverride || (!strings.EqualFold(firstRelay, "persona_strong") && !strings.EqualFold(firstRelay, "persona"))) {
-			merged.FirstMsgRelay = firstRelay
-		}
-	}
-
 	// Correction exit 1: explicit user/supervisor override always wins.
 	if meta.ExplicitOverride {
+		if firstOrigin != "" {
+			merged.FirstMsgOrigin = firstOrigin
+		}
+		if firstRelay != "" || (meta.FromStart && firstOrigin != "") {
+			merged.FirstMsgRelay = firstRelay
+		}
 		reason := NormalizeExplicitOverrideReason(meta.ExplicitReason)
 		merged.SessionClass = next.SessionClass
 		merged.SessionClassReason = reason
@@ -315,63 +308,40 @@ func MergeSessionClass(prev, next store.SeenSession, meta SessionMergeMeta) (sto
 	// corrected session must not be reverted by a subsequent non-override sync
 	// carrying ByPersona=true or re-derived automated classifications.
 	if prevProtected {
+		if !prevProtectedHuman {
+			merged.FirstMsgOrigin = entry.StrongerFirstMsgOrigin(prev.FirstMsgOrigin, firstOrigin)
+			merged.FirstMsgRelay = entry.StrongerFirstMsgRelay(prev.FirstMsgRelay, firstRelay)
+		}
 		merged.ByPersona = prev.ByPersona
 		merged.SessionClass = prev.SessionClass
 		merged.SessionClassReason = prev.SessionClassReason
-		if prevProtectedHuman {
-			merged.FirstMsgOrigin = prev.FirstMsgOrigin
-			merged.FirstMsgRelay = prev.FirstMsgRelay
-		}
 		return merged, nil
 	}
 
-	// Normal sticky merge.
+	// Normal monotonic merge by evidence strength (independent of read order or rewrite).
+	merged.FirstMsgOrigin = entry.StrongerFirstMsgOrigin(prev.FirstMsgOrigin, firstOrigin)
+	merged.FirstMsgRelay = entry.StrongerFirstMsgRelay(prev.FirstMsgRelay, firstRelay)
 	merged.ByPersona = prev.ByPersona || next.ByPersona
-	prevStrong := prev.SessionClass.Valid() && IsStrongSessionReason(prev.SessionClassReason)
-	nextStrong := next.SessionClass.Valid() && IsStrongSessionReason(next.SessionClassReason)
-	nextWeak := IsWeakSessionReason(next.SessionClassReason)
+	if IsWeakSessionReason(next.SessionClassReason) {
+		// Weak signals never stick and never overwrite an existing class or revocation marker.
+		return merged, nil
+	}
 
+	prevRank, nextRank := entry.SessionClassStrength(prev.SessionClass), entry.SessionClassStrength(next.SessionClass)
 	switch {
-	case nextWeak:
-		// Weak signals never stick and never overwrite an existing class.
-		if !prev.SessionClass.Valid() {
-			merged.SessionClass = ""
-			merged.SessionClassReason = ""
-		}
-	case prevStrong && !nextStrong:
-		// Strong sticky prev is never overwritten by non-strong next.
-	case nextStrong:
-		if prevStrong && prev.SessionClass == entry.SessionScheduled && next.SessionClass != entry.SessionScheduled {
-			// Keep strong scheduled class over a secondary dispatched tag.
-		} else {
-			merged.SessionClass = next.SessionClass
-			merged.SessionClassReason = next.SessionClassReason
-		}
-	case next.SessionClass.Valid():
-		// Non-strong class (direct_human / coding_agent / meta_dev): adopt when
-		// reading from the start of the session or when prev had no valid class.
-		if meta.FromStart || !prev.SessionClass.Valid() {
-			merged.SessionClass = next.SessionClass
-			merged.SessionClassReason = next.SessionClassReason
-		}
+	case nextRank > prevRank:
+		merged.SessionClass = next.SessionClass
+		merged.SessionClassReason = next.SessionClassReason
+	case nextRank == prevRank && nextRank == 1 && meta.FromStart && (next.SessionClass != prev.SessionClass || strings.TrimSpace(next.SessionClassReason) != ""):
+		// Same-tier swap between direct_human and coding_agent only on full read from start.
+		merged.SessionClass = next.SessionClass
+		merged.SessionClassReason = next.SessionClassReason
+	case nextRank == prevRank && nextRank >= 2 && strings.TrimSpace(prev.SessionClassReason) == "" && strings.TrimSpace(next.SessionClassReason) != "":
+		merged.SessionClassReason = next.SessionClassReason
+	case prevRank == 0 && strings.TrimSpace(next.SessionClassReason) != "":
+		merged.SessionClassReason = next.SessionClassReason
 	}
 	return merged, nil
-}
-
-type foldCacheEntry struct {
-	cursor  string
-	updated time.Time
-	page    *foldPage
-}
-
-const maxFoldCacheEntries = 64
-
-// ClearFoldCache clears the in-memory cross-day folded page cache.
-func (s *Source) ClearFoldCache() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.foldCache = map[string]*foldCacheEntry{}
-	s.foldCacheOrder = nil
 }
 
 // With adds the hub's other sources to src.
@@ -379,14 +349,15 @@ func With(src kbsrc.Source, hub hubapi.Hub, loc *time.Location) *Source {
 	if loc == nil {
 		loc = time.UTC
 	}
-	s := &Source{Source: src, Hub: hub, Loc: loc}
+	s := &Source{Source: src, Hub: hub, Loc: loc, items: NewItemsCache(), reader: ReadDaily}
 	s.reset()
 	return s
 }
 
 // CloneForFast returns an independent *Source sharing the underlying kbsrc.Source and hubapi.Hub
 // with fresh per-pass scratch maps so RunFast can read today's units concurrently with RunDaily/RunWeekly
-// without contending on or overwriting the background pass's cursors and session buffers.
+// without contending on or overwriting the background pass's cursors and session buffers. The two share only the
+// session items cache, which has its own lock.
 func (s *Source) CloneForFast() *Source {
 	if s == nil {
 		return nil
@@ -394,11 +365,111 @@ func (s *Source) CloneForFast() *Source {
 	cp := With(s.Source, s.Hub, s.Loc)
 	cp.Logf = s.Logf
 	cp.Machine = maps.Clone(s.Machine)
+	cp.ProvenanceRules = s.ProvenanceRules
+	cp.items, cp.reader = s.items, ReadFast
 	return cp
+}
+
+// SessionItems is the cache the sessions' items are read through, for the signals to share what the pass read.
+func (s *Source) SessionItems() *ItemsCache { return s.items }
+
+// UnitRewritten reports whether an agent unit ("agents/<machine>/<session>") had its transcript rewritten this pass.
+func (s *Source) UnitRewritten(ref string) bool {
+	id, ok := strings.CutPrefix(ref, KindAgents+"/")
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rewritten[cursorKey(id)]
+}
+
+// RewrittenAgentRefs returns the agent unit refs ("agents/<machine>/<session>") whose transcript was rewritten this pass.
+func (s *Source) RewrittenAgentRefs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.rewritten) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.rewritten))
+	for k := range s.rewritten {
+		if id, ok := strings.CutPrefix(k, entry.SrcAgent+"/"); ok {
+			out = append(out, KindAgents+"/"+id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// UnitTruncated reports whether an agent unit ("agents/<machine>/<session>") was read with a truncated page this pass.
+func (s *Source) UnitTruncated(ref string) bool {
+	id, ok := strings.CutPrefix(ref, KindAgents+"/")
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.diag[id].truncated
+}
+
+// EmptyAgentRefs returns the agent unit refs ("agents/<machine>/<session>") read completely (not truncated)
+// with zero lines for this pass's day.
+func (s *Source) EmptyAgentRefs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.emptyAgent) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.emptyAgent))
+	for ref := range s.emptyAgent {
+		out = append(out, ref)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// CommitRewrites notifies the shared ItemsCache that this pass durably committed its post-rewrite
+// positions. When refs is nil, every rewritten agent unit from this pass is committed; otherwise only
+// the refs present in refs (each "agents/<machine>/<session>") are committed.
+func (s *Source) CommitRewrites(refs map[string]bool) {
+	if s == nil || s.items == nil {
+		return
+	}
+	s.mu.Lock()
+	gens := maps.Clone(s.rewriteGen)
+	reader := s.reader
+	s.mu.Unlock()
+	for k, gen := range gens {
+		if gen == 0 {
+			continue
+		}
+		id, ok := strings.CutPrefix(k, entry.SrcAgent+"/")
+		if !ok {
+			continue
+		}
+		if refs != nil && !refs[KindAgents+"/"+id] {
+			continue
+		}
+		if machine, session, ok := strings.Cut(id, "/"); ok {
+			s.items.CommitRewrite(reader, machine, session, gen, "")
+		}
+	}
+}
+
+// LogItemReads logs how much was read of the agent sessions' items since the last call.
+func (s *Source) LogItemReads(day string) {
+	s.mu.Lock()
+	stats := s.itemsStats
+	s.itemsStats = ItemsStats{}
+	s.mu.Unlock()
+	stats.Log(s.logf, s.reader, day)
 }
 
 func (s *Source) reset() {
 	s.pending = map[string]string{}
+	s.rewritten = map[string]bool{}
+	s.rewriteGen = map[string]uint64{}
+	s.emptyAgent = map[string]bool{}
 	s.counted = map[string]bool{}
 	s.sessions = map[string]hubapi.Session{}
 	s.seen = map[string]store.SeenSession{}
@@ -406,11 +477,10 @@ func (s *Source) reset() {
 	s.first = map[string]string{}
 	s.diag = map[string]sessionDiag{}
 	s.fromHist = map[string]bool{}
+	s.agentAliases = map[string]bool{}
+	s.itemOrigins = map[string]hubapi.ItemsOrigin{}
 	s.hist = nil
-	s.folds = map[string]*foldPage{}
-	if s.foldCache == nil {
-		s.foldCache = map[string]*foldCacheEntry{}
-	}
+	s.folds = map[string]*ItemsView{}
 	s.cards = map[string][]hubapi.Interaction{}
 	s.cardErr = map[string]error{}
 	s.todos = map[string]hubapi.Todo{}
@@ -520,8 +590,17 @@ func (s *Source) End(st *store.State, day string, units int) {
 		st.Cursors = map[string]string{}
 	}
 	for k, v := range s.pending {
-		if later(v, st.Cursors[k]) {
+		if s.rewritten[k] || later(v, st.Cursors[k]) {
 			st.Cursors[k] = v
+		}
+	}
+	if s.items != nil && len(s.rewriteGen) > 0 {
+		for k, gen := range s.rewriteGen {
+			if id, ok := strings.CutPrefix(k, entry.SrcAgent+"/"); ok {
+				if machine, session, ok := strings.Cut(id, "/"); ok {
+					s.items.CommitRewrite(s.reader, machine, session, gen, st.Cursors[k])
+				}
+			}
 		}
 	}
 	if len(s.listed) > 0 && st.SeenSessions == nil {
@@ -619,6 +698,9 @@ func (s *Source) End(st *store.State, day string, units int) {
 		s.cursors[k] = v
 	}
 	s.pending = map[string]string{}
+	s.rewritten = map[string]bool{}
+	s.rewriteGen = map[string]uint64{}
+	s.emptyAgent = map[string]bool{}
 }
 
 // baseRows are the sources card's rows that are always there (S8 has a row per connected source as it is read).
@@ -727,6 +809,22 @@ func (s *Source) bounds(day string) (time.Time, time.Time, error) {
 	return start, start.AddDate(0, 0, 1), nil
 }
 
+// PerRPCBoundedRecent marks Source as bounding each source/RPC individually via kbsrc.ReadHooks.
+func (*Source) PerRPCBoundedRecent() {}
+
+// PerPageBoundedList marks Source as forwarding per-page bounded List calls.
+func (*Source) PerPageBoundedList() {}
+
+// PerPageBoundedDay marks Source as forwarding per-page bounded Day calls.
+func (*Source) PerPageBoundedDay() {}
+
+// ClearProbeCache releases any in-memory conversation probe cache held by the wrapped source.
+func (s *Source) ClearProbeCache() {
+	if c, ok := s.Source.(interface{ ClearProbeCache() }); ok {
+		c.ClearProbeCache()
+	}
+}
+
 // Recent adds, to what the knowledge base and the conversations list, the units of this package active in
 // [since, until): agent sessions, the day's cards, to-dos, and "about me" and memory files new or changed since
 // last read. Recordings follow K11 and their private mark. Nothing here fails the day.
@@ -764,27 +862,7 @@ func (s *Source) RecentForKinds(ctx context.Context, since, until time.Time, kin
 
 	var out []wire.KBEntry
 	if all || len(kbKinds) > 0 {
-		var (
-			in  []wire.KBEntry
-			err error
-		)
-		if all {
-			in, err = s.Source.Recent(ctx, since, until)
-		} else if kr, ok := s.Source.(interface {
-			RecentForKinds(context.Context, time.Time, time.Time, []string) ([]wire.KBEntry, error)
-		}); ok {
-			in, err = kr.RecentForKinds(ctx, since, until, kbKinds)
-		} else {
-			raw, rerr := s.Source.Recent(ctx, since, until)
-			err = rerr
-			if err == nil {
-				for _, e := range raw {
-					if want[e.Kind] {
-						in = append(in, e)
-					}
-				}
-			}
-		}
+		in, err := kbsrc.RecentForKinds(ctx, s.Source, since, until, kbKinds)
 		if err != nil {
 			return in, err
 		}
@@ -802,72 +880,73 @@ func (s *Source) RecentForKinds(ctx context.Context, since, until time.Time, kin
 
 	day := since.In(s.Loc).Format("2006-01-02")
 	_, end, _ := s.bounds(day)
-	if all || want[KindAgents] {
-		out = append(out, s.agentEntries(ctx, since, end)...)
-	}
-	if all || want[KindAsks] {
-		out = append(out, s.askEntries(ctx, day)...)
-	}
-	if all || want[KindTodos] {
-		out = append(out, s.todoEntries(ctx, since, end)...)
-	}
-	if all || want[KindAbout] {
-		out = append(out, s.aboutEntries(ctx, since)...)
-	}
-	if all || want[KindMemory] {
-		out = append(out, s.memoryEntries(ctx, since, end)...)
-	}
-	if all || want[KindLedger] {
-		out = append(out, s.ledgerEntries(ctx, day, since, end)...)
+	for _, opt := range []struct {
+		kind string
+		fn   func(context.Context) []wire.KBEntry
+	}{
+		{KindAgents, func(c context.Context) []wire.KBEntry { return s.agentEntries(c, since, end) }},
+		{KindAsks, func(c context.Context) []wire.KBEntry { return s.askEntries(c, day) }},
+		{KindTodos, func(c context.Context) []wire.KBEntry { return s.todoEntries(c, since, end) }},
+		{KindAbout, func(c context.Context) []wire.KBEntry { return s.aboutEntries(c, since) }},
+		{KindMemory, func(c context.Context) []wire.KBEntry { return s.memoryEntries(c, since, end) }},
+		{KindLedger, func(c context.Context) []wire.KBEntry { return s.ledgerEntries(c, day, since, end) }},
+	} {
+		if !all && !want[opt.kind] {
+			continue
+		}
+		if err := kbsrc.CheckYield(ctx); err != nil {
+			return out, err
+		}
+		t0 := time.Now()
+		es, pages, _ := kbsrc.RunSource(ctx, opt.kind, false, func(c context.Context) ([]wire.KBEntry, error) { return opt.fn(c), c.Err() })
+		kbsrc.Logf(ctx, "source=%s count=%d pages=%d elapsed=%.2fs", opt.kind, len(es), pages, time.Since(t0).Seconds())
+		if err := kbsrc.CheckYield(ctx); err != nil {
+			return out, err
+		}
+		out = append(out, es...)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Updated.After(out[j].Updated) })
 	return out, nil
 }
 
-// filterRecordings drops recordings when K11 is off and those marked private (the hub's meeting-private mark, when
-// it ships: "private": true, or a "private" / "私密" tag).
+// filterRecordings drops recordings when K11 is off and those already known or tagged private.
+// Detail-level privacy metadata is enforced by Source.Get so listing never fetches details.
 func (s *Source) filterRecordings(ctx context.Context, in []wire.KBEntry) []wire.KBEntry {
+	t0 := time.Now()
 	s.mu.Lock()
 	on := entry.On(s.switches, entry.K11Recordings)
 	s.mu.Unlock()
 	out := in[:0:0]
-	off := false
+	var off bool
+	var total, kept int
 	for _, e := range in {
 		if e.Kind != "recordings" {
 			out = append(out, e)
 			continue
 		}
+		total++
 		if !on {
 			off = true
 			continue
 		}
-		if s.isPrivate(ctx, e) {
+		s.mu.Lock()
+		priv := s.private[e.ID]
+		s.mu.Unlock()
+		if !priv && slices.ContainsFunc(e.Tags, func(t string) bool { return strings.EqualFold(t, "private") || t == "私密" }) {
+			s.markPrivate(e.ID)
+			priv = true
+		}
+		if priv {
 			continue
 		}
+		kept++
 		out = append(out, e)
 	}
 	if off {
 		s.off(entry.SrcRecording, "recordings", entry.K11Recordings)
 	}
+	kbsrc.Logf(ctx, "source=recordings.filter count=%d kept=%d dropped=%d elapsed=%.2fs", total, kept, total-kept, time.Since(t0).Seconds())
 	return out
-}
-
-func (s *Source) isPrivate(ctx context.Context, e wire.KBEntry) bool {
-	for _, t := range e.Tags {
-		if strings.EqualFold(t, "private") || t == "私密" {
-			s.markPrivate(e.ID)
-			return true
-		}
-	}
-	d, err := s.Source.Get(ctx, e.Kind, e.ID)
-	if err != nil {
-		return false
-	}
-	priv := privateMeta(d.Meta)
-	if priv {
-		s.markPrivate(e.ID)
-	}
-	return priv
 }
 
 func privateMeta(raw json.RawMessage) bool {
@@ -1097,12 +1176,15 @@ func workspaceShortName(project string) string {
 func (s *Source) Day(ctx context.Context, chat, day string) (wire.KBDayResult, error) {
 	kind, id, _ := strings.Cut(chat, "/")
 	if !DayKind(kind) {
-		r, err := s.Source.Day(ctx, chat, day)
+		r, err := kbsrc.DayCall(ctx, s.Source, chat, day)
 		if err == nil {
 			s.countDay(chat, day, r)
 			s.recordSent(chat, day, r)
 		}
 		return r, err
+	}
+	if kind == KindAgents && s.agentAlias(ctx, id) {
+		return wire.KBDayResult{}, kbsrc.ErrNotFound
 	}
 	s.mu.Lock()
 	r, ok := s.days[chat+"@"+day]

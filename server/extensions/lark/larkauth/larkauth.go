@@ -33,6 +33,8 @@ type (
 	AppID           = wire.AppID
 	Grant           = wire.Grant
 	Credentials     = wire.Credentials
+	BotInfo         = wire.BotInfo
+	Endpoint        = wire.Endpoint
 	Token           = wire.Token
 	DeviceChallenge = wire.DeviceChallenge
 	DevicePoll      = wire.DevicePoll
@@ -41,6 +43,17 @@ type (
 	RedirectReport  = wire.RedirectReport
 	Error           = wire.Error
 	CLIIdentity     = wire.CLIIdentity
+)
+
+// What a caller asks for, and what it can tell failures apart by.
+const (
+	GrantAuthorizationCode = wire.GrantAuthorizationCode
+	GrantRefreshToken      = wire.GrantRefreshToken
+
+	ErrKindAuth         = wire.ErrKindAuth
+	ErrKindInvalidGrant = wire.ErrKindInvalidGrant
+	ErrKindRateLimited  = wire.ErrKindRateLimited
+	ErrKindTransient    = wire.ErrKindTransient
 )
 
 // Client uses the host's HTTP client, clock and optional grant provider.

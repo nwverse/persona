@@ -1,9 +1,10 @@
 // Registered UI placement host for `core/tasks.direction-okr` (`module/task-workspace/direction-okr`, #39544).
-// Renders the direction OKR & attribution board by default while the opt-in task-workspace module is enabled,
+// Renders the direction OKR board by default while the opt-in task-workspace module is enabled,
 // and hides it immediately when the user overrides the placement to hidden in Settings › Interface Layout.
 import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
 import {
   TASKS_DIRECTION_OKR,
+  TASKS_DIRECTION_OKR_COLLECTION,
   projectTasksDirectionOkr,
 } from "../../../views/tasks/tasks-direction-okr-placements";
 import { DirectionOkrSection } from "./DirectionOkrSection";
@@ -41,6 +42,8 @@ export function DirectionOkrSlot({
           owner={owner}
           canWrite={canWrite}
           refreshTick={refreshTick}
+          collectionVisible={okrPlacement.collectionShown}
+          collectionPlacement={TASKS_DIRECTION_OKR_COLLECTION}
         />
       )}
     </>

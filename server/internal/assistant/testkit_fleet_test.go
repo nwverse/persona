@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -116,10 +117,10 @@ func (d *fleetDevs) add(id, name string) *fleetNode {
 func (d *fleetDevs) setSessions(id string, list []proto.Session) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for i := range list {
-		list[i].MachineID = id
+	d.machines[id].sessions = slices.Clone(list)
+	for i := range d.machines[id].sessions {
+		d.machines[id].sessions[i].MachineID = id
 	}
-	d.machines[id].sessions = list
 }
 
 func (d *fleetDevs) callsTo(id, method string) []json.RawMessage {
@@ -475,7 +476,7 @@ func (m *fleetMem) InsertInteraction(ctx context.Context, ix proto.Interaction) 
 		if m.recs[i].Interaction.ID != ix.ID {
 			continue
 		}
-		same := sameDurableApprovalOccurrence(ix, m.recs[i].Interaction)
+		same := askround.SameDurableOccurrence(ix, m.recs[i].Interaction)
 		startupRelist := same && !ix.Resumable && m.recs[i].Status == "cancelled" && m.recs[i].Resolution == nil
 		if ix.CreatedAt.After(m.recs[i].Interaction.CreatedAt) || startupRelist {
 			m.recs[i] = db.InteractionRecord{Interaction: ix, Status: "pending"}
@@ -708,7 +709,7 @@ func (m *fleetMem) FinishInteractionOccurrence(ctx context.Context, ix proto.Int
 		if m.recs[i].Interaction.ID != ix.ID {
 			continue
 		}
-		if !sameDurableApprovalOccurrence(ix, m.recs[i].Interaction) {
+		if !askround.SameDurableOccurrence(ix, m.recs[i].Interaction) {
 			return false, m.status[ix.ID] != "pending", nil
 		}
 		if m.status[ix.ID] == "pending" {
@@ -1102,16 +1103,8 @@ func (ft *fleetTest) pushesOf(kind string, n int, wait time.Duration) []Notifica
 	}
 }
 
-// endFleetQueue ends s's fleet queue (inOrder) when a synctest bubble's test ends, once the rest has settled: it lives
-// as long as the Service, and a bubble's goroutines must all end with its test.
-func endFleetQueue(t *testing.T, s *Service) {
-	t.Cleanup(func() {
-		synctest.Wait()
-		q := &s.fleet.q
-		q.once.Do(func() { q.ch = make(chan func()) }) // never started: none may start now
-		close(q.ch)
-	})
-}
+// The event worker exits on idle. Wait for the bubble's remaining activity.
+func endFleetQueue(t *testing.T, _ *Service) { t.Cleanup(synctest.Wait) }
 
 // fleetBubble runs fn on a newFleetTestNoStore in a synctest bubble, where the finished push's delay and the windows
 // pushesOf waits pass on the bubble's clock: a window that is to see no push ends only once nothing in the bubble can
@@ -1449,7 +1442,7 @@ func (e *unpinEnv) delivered() {
 		return strings.Contains(all, "interaction_id="+unpinCard) && strings.Contains(all, unpinReport)
 	})
 	settleService(e.t, e.s)
-	if _, ok := e.s.routedTo(unpinCard, "conv1", false); !ok {
+	if _, ok := e.s.fleet.cards.AnswersFrom(unpinCard, "conv1", false); !ok {
 		e.t.Error("the card kept its route to lead1")
 	}
 	all := strings.Join(e.f.noticesTo("conv1"), "\n")

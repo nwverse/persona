@@ -11,10 +11,17 @@ extension ChatLines {
         var slots: [Slot] = []
         var blocks: [MessageProcessBlock: [ChatLine]] = [:]
         var liveReply = false
+        var answered = false
 
         func add(_ block: MessageProcessBlock, _ rows: [ChatLine]) {
             slots.append(.process(block))
             blocks[block] = rows
+        }
+
+        // The answer is its words and the HTML pages it shows (#41217): they stay together wherever it stands.
+        func addToAnswer(_ line: ChatLine) {
+            if blocks[.answer] == nil { add(.answer, []) }
+            blocks[.answer]?.append(line)
         }
 
         for line in lines {
@@ -52,15 +59,20 @@ extension ChatLines {
                     if !work.isEmpty { add(.workSteps, work) }
                 }
             case .row(.assistant):
-                add(.answer, [line])
+                answered = true
+                addToAnswer(line)
+            case .row(.page):
+                addToAnswer(line)
             case .turnChanges:
                 add(.turnChanges, [line])
             default:
                 slots.append(.other(line))
             }
         }
-        // The live text is still its existing lazy row. An empty answer slot supplies its place in this exchange.
-        if liveReply, reordered, blocks[.answer] == nil { add(.answer, []) }
+        // The live text is still its existing lazy row. The answer's slot supplies its place in this exchange, after the
+        // pages shown so far.
+        let placesLive = liveReply && reordered && !answered
+        if placesLive, blocks[.answer] == nil { add(.answer, []) }
 
         var ordered = layout.order.filter { blocks[$0] != nil }.makeIterator()
         var out: [ChatLine] = []
@@ -70,9 +82,8 @@ extension ChatLines {
             case .other(let line): out.append(line)
             case .process(let original):
                 let block = reordered ? ordered.next() ?? original : original
-                let rows = blocks[block] ?? []
-                if rows.isEmpty { liveIndex = out.count }
-                out += rows
+                out += blocks[block] ?? []
+                if placesLive, block == .answer { liveIndex = out.count }
             }
         }
         if let liveIndex, out.indices.contains(liveIndex) { out[liveIndex].liveReplyBefore = true }

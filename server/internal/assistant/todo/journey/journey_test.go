@@ -769,7 +769,7 @@ func TestBuildStoryCannotConclusionPendingDecision(t *testing.T) {
 	// Real production state: the supervisor's accepted review closes the to-do before askConclusion writes the cannot
 	// conclusion, so the pending decision lives on a closed task.
 	closed := Input{Now: t3, Todo: Todo{ID: "cannot-task", Title: "Cannot task", CreatedAt: t0, UpdatedAt: t2, DoneAt: t2, DoneBy: "review"},
-		PendingDecision: cannot, PendingDecisionKnown: true, AskWaiting: true, AskAskedAt: t2}
+		PendingDecision: cannot, PendingDecisionKnown: true, AskWaiting: true, AskWaitingCannot: true, AskAskedAt: t2}
 	story := Build(closed).Story
 	if story == nil || !story.PendingDecisionKnown || story.PendingDecision == nil || story.PendingDecision.Ask.Outcome != "cannot" {
 		t.Fatalf("closed cannot conclusion lost its pending decision: %+v", story)
@@ -787,7 +787,7 @@ func TestBuildStoryCannotConclusionPendingDecision(t *testing.T) {
 	assertStoryEvidence(t, story)
 	// An answered or expired round is filtered by the host before the projection: no pending decision is passed.
 	answered := closed
-	answered.PendingDecision, answered.AskWaiting = nil, false
+	answered.PendingDecision, answered.AskWaiting, answered.AskWaitingCannot = nil, false, false
 	if answeredStory := Build(answered).Story; answeredStory.PendingDecision != nil || answeredStory.NextAction.Action != assistantwire.TodoJourneyActionClosed {
 		t.Fatalf("answered or expired cannot conclusion exposed: %+v", answeredStory)
 	}
@@ -810,6 +810,33 @@ func TestBuildStoryCannotConclusionPendingDecision(t *testing.T) {
 	if openStory := Build(open).Story; openStory.PendingDecision == nil || openStory.NextAction.Action != assistantwire.TodoJourneyActionAnswerDecision {
 		t.Fatalf("open cannot conclusion lost its pending decision: %+v", openStory)
 	}
+	// Scoped and extension reads withhold the decision details (PendingDecision nil) but keep the host's wait facts, so
+	// the next action still answers the decision and no ask evidence or details leak.
+	withheld := Input{Now: t3, Todo: closed.Todo, PendingDecisionKnown: false, AskWaiting: true, AskWaitingCannot: true, AskAskedAt: t2}
+	withheldStory := Build(withheld).Story
+	if withheldStory.NextAction.Action != assistantwire.TodoJourneyActionAnswerDecision || withheldStory.NextAction.AgeSeconds != story.NextAction.AgeSeconds ||
+		withheldStory.PendingDecision != nil || withheldStory.PendingDecisionKnown ||
+		slices.ContainsFunc(withheldStory.NextAction.Evidence, func(evidence assistantwire.TodoStoryEvidence) bool {
+			return evidence.Kind == assistantwire.TodoStoryEvidenceAsk
+		}) || withheldStory.LatestChange != nil && withheldStory.LatestChange.Code == assistantwire.TodoJourneyEventDecisionAsked {
+		t.Fatalf("withheld closed cannot conclusion diverged or leaked: %+v", withheldStory)
+	}
+	// Wait facts alone never mark a task: ordinary closed, cancelled, or non-waiting rounds stay closed.
+	for _, test := range []struct {
+		name  string
+		input Input
+	}{
+		{"not waiting", Input{Now: t3, Todo: closed.Todo, AskWaitingCannot: true, AskAskedAt: t2}},
+		{"not a cannot round", Input{Now: t3, Todo: closed.Todo, AskWaiting: true, AskAskedAt: t2}},
+		{"cancelled", Input{Now: t3, Todo: func() Todo { t := closed.Todo; t.CancelledAt = t2; return t }(), AskWaiting: true, AskWaitingCannot: true, AskAskedAt: t2}},
+		{"by cancelled", Input{Now: t3, Todo: func() Todo { t := closed.Todo; t.DoneBy = "cancelled"; return t }(), AskWaiting: true, AskWaitingCannot: true, AskAskedAt: t2}},
+		{"stale before reopen", Input{Now: t3, Todo: func() Todo { t := closed.Todo; t.ReopenedAt = t2.Add(time.Second); return t }(), AskWaiting: true, AskWaitingCannot: true, AskAskedAt: t2}},
+		{"plain closed", Input{Now: t3, Todo: Todo{ID: "plain", CreatedAt: t0, UpdatedAt: t2, DoneAt: t2, DoneBy: "review"}}},
+	} {
+		if got := Build(test.input).Story; got.PendingDecision != nil || got.NextAction.Action != assistantwire.TodoJourneyActionClosed {
+			t.Fatalf("%s exposed answer_decision: %+v", test.name, got.NextAction)
+		}
+	}
 }
 
 func TestRapidStoryPendingDecisionGate(t *testing.T) {
@@ -820,6 +847,7 @@ func TestRapidStoryPendingDecisionGate(t *testing.T) {
 		reopened := rapid.Bool().Draw(t, "reopened")
 		staleAsk := rapid.Bool().Draw(t, "staleAsk")
 		waiting := rapid.Bool().Draw(t, "waiting")
+		withheld := rapid.Bool().Draw(t, "withheld")
 		outcome := rapid.SampledFrom([]string{"decide", "cannot"}).Draw(t, "outcome")
 		todo := Todo{ID: "rapid-task", Title: "Rapid task", CreatedAt: t0, UpdatedAt: t1}
 		if done {
@@ -838,24 +866,34 @@ func TestRapidStoryPendingDecisionGate(t *testing.T) {
 		if reopened && staleAsk {
 			askedAt = t1 // before ReopenedAt
 		}
-		in := Input{Now: t3, Todo: todo, PendingDecisionKnown: true, AskWaiting: waiting, AskAskedAt: askedAt,
-			PendingDecision: PendingDecision(assistantwire.TodoDecisionAsk{Outcome: outcome, AskedAt: askedAt, Question: "Proceed?"})}
+		in := Input{Now: t3, Todo: todo, PendingDecisionKnown: !withheld, AskWaiting: waiting, AskAskedAt: askedAt,
+			AskWaitingCannot: waiting && outcome == "cannot"}
+		if !withheld {
+			in.PendingDecision = PendingDecision(assistantwire.TodoDecisionAsk{Outcome: outcome, AskedAt: askedAt, Question: "Proceed?"})
+		}
 		open := taskOpen(todo)
 		stale := reopened && askedAt.Before(todo.ReopenedAt)
-		wantPending := !stale && (open || outcome == "cannot" && waiting && todo.CancelledAt.IsZero() && todo.DoneBy != "cancelled")
+		cancelledTask := !todo.CancelledAt.IsZero() || todo.DoneBy == "cancelled"
+		wantAnswer := !open && !stale && !cancelledTask && waiting && outcome == "cannot"
+		wantPending := !withheld && !stale && (open || outcome == "cannot" && waiting && !cancelledTask)
 		story := Build(in).Story
 		if got := story.PendingDecision != nil; got != wantPending {
-			t.Fatalf("done=%v cancelled=%v byCancelled=%v reopened=%v staleAsk=%v waiting=%v outcome=%q: pending=%v want %v",
-				done, cancelled, byCancelled, reopened, staleAsk, waiting, outcome, got, wantPending)
+			t.Fatalf("done=%v cancelled=%v byCancelled=%v reopened=%v staleAsk=%v waiting=%v withheld=%v outcome=%q: pending=%v want %v",
+				done, cancelled, byCancelled, reopened, staleAsk, waiting, withheld, outcome, got, wantPending)
 		}
 		if story.PendingDecision != nil && len(story.PendingDecision.Evidence) == 0 {
 			t.Fatalf("pending decision missing evidence: %+v", story.PendingDecision)
 		}
-		if !open && wantPending && story.NextAction.Action != assistantwire.TodoJourneyActionAnswerDecision {
-			t.Fatalf("closed answerable cannot round next action = %+v", story.NextAction)
+		if !open && wantAnswer && story.NextAction.Action != assistantwire.TodoJourneyActionAnswerDecision {
+			t.Fatalf("closed answerable cannot round next action = %+v (withheld=%v)", story.NextAction, withheld)
 		}
-		if !open && !wantPending && story.NextAction.Action != assistantwire.TodoJourneyActionClosed {
-			t.Fatalf("closed task without pending decision next action = %+v", story.NextAction)
+		if !open && !wantAnswer && story.NextAction.Action != assistantwire.TodoJourneyActionClosed {
+			t.Fatalf("closed task without answerable cannot round next action = %+v (withheld=%v)", story.NextAction, withheld)
+		}
+		if withheld && slices.ContainsFunc(story.NextAction.Evidence, func(evidence assistantwire.TodoStoryEvidence) bool {
+			return evidence.Kind == assistantwire.TodoStoryEvidenceAsk
+		}) {
+			t.Fatalf("withheld read kept ask evidence: %+v", story.NextAction.Evidence)
 		}
 		if !wantPending && story.LatestChange != nil && story.LatestChange.Code == assistantwire.TodoJourneyEventDecisionAsked {
 			t.Fatalf("hidden pending decision reported as latest change: %+v", story.LatestChange)

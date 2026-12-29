@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -31,7 +32,7 @@ func TestManagedEnvDropsATrailingV1FromMessagesBases(t *testing.T) {
 			if got := managedSettingsEnv(c.l)[c.key]; got != c.want {
 				t.Errorf("settings env %+v: %s=%q, want %q", c.l, c.key, got, c.want)
 			}
-			if got := providerEnv(c.l, "", "", true)[c.key]; got != c.want {
+			if got := modelswitch.ProviderEnv(c.l, "", "", true)[c.key]; got != c.want {
 				t.Errorf("main conversation %+v: %s=%q, want %q", c.l, c.key, got, c.want)
 			}
 		}
@@ -44,7 +45,7 @@ func TestManagedEnvDropsATrailingV1FromMessagesBases(t *testing.T) {
 func TestEnvClearFor(t *testing.T) {
 	n := &Node{}
 	n.setManaged([]proto.ManagedLauncher{{Name: "p", Kind: "api"}})
-	if c, _ := n.launcherEnv("p")["clear"].([]string); !slices.Equal(c, providerEnvClear) {
+	if c, _ := n.launcherEnv("p")["clear"].([]string); !slices.Equal(c, modelswitch.ProviderEnvClear) {
 		t.Errorf("launcher.env clear: %q", c)
 	}
 }

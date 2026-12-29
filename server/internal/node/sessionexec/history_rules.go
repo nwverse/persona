@@ -14,6 +14,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -97,6 +98,26 @@ func FinalizeAssistantHistoryAnswer(ans historywire.Answer) historywire.Answer {
 	return ans
 }
 
+// AssistantHistoryRuntimeKeep classifies a normalized runtime history row as
+// an assistant conversation. The runtime's own assistant marker takes priority;
+// otherwise a host pane excludes the row, an assistant directory includes it,
+// and the caller's fallback predicate resolves state-tracked runtime rows.
+func AssistantHistoryRuntimeKeep(s *proto.Session, isRuntimeAssistant func(string) bool) bool {
+	if s.IsAssistantSubagent() {
+		return false
+	}
+	if s.Assistant {
+		return true
+	}
+	if s.PaneID != "" {
+		return false
+	}
+	if identity.IsAssistantDir(s.Cwd) {
+		return true
+	}
+	return isRuntimeAssistant != nil && isRuntimeAssistant(s.SessionID)
+}
+
 // SessionProbeInventoryMaxAge bounds how long a completed node inventory can
 // answer sessions.exists. The normal publisher refreshes it every second; a
 // missing or stale inventory is uncertain, never proof of absence.
@@ -136,7 +157,11 @@ func ProbePublication(previous, list []proto.Session, incomplete bool, now time.
 // FreshProbeInventory reports whether an inventory stamped at at is recent
 // enough to answer existence.
 func FreshProbeInventory(at, now time.Time) bool {
-	return !at.IsZero() && now.Sub(at) <= SessionProbeInventoryMaxAge
+	if at.IsZero() {
+		return false
+	}
+	elapsed := now.Sub(at)
+	return elapsed >= 0 && elapsed <= SessionProbeInventoryMaxAge
 }
 
 // InventoryContains reports whether id names any row's primary id or alias,

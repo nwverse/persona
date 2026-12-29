@@ -107,9 +107,16 @@ func TestSessionClassMeta(t *testing.T) {
 		{"scheduled name beats S1 default", SessionClassInput{Ref: "chats/persona-x", Name: "scheduled job check", S1Lines: S1LinesNotAllCron}, entry.SessionScheduled, false},
 		{"valid tag wins", SessionClassInput{Ref: "chats/x", Tags: []string{"session_class:dispatched_task"}}, entry.SessionDispatchedTask, false},
 		{"uppercase tag normalized", SessionClassInput{Ref: "chats/x", Tags: []string{"session_class:DIRECT_HUMAN"}}, entry.SessionDirectHuman, false},
-		{"invalid tag ignored then S1 checked lines", SessionClassInput{Ref: "chats/persona-x", Tags: []string{"session_class:bogus"}, S1Lines: S1LinesNotAllCron}, entry.SessionDirectHuman, false},
+		{"invalid tag ignored then S1 without hub_origin stays unverified", SessionClassInput{Ref: "chats/persona-x", Tags: []string{"session_class:bogus"}, S1Lines: S1LinesNotAllCron}, "", false},
+		{"S1 hub_origin:user with non-cron lines -> direct_human", SessionClassInput{Ref: "chats/persona-x", Tags: []string{"hub_origin:user"}, S1Lines: S1LinesNotAllCron}, entry.SessionDirectHuman, false},
+		{"S1 hub_origin:channel with non-cron lines stays unverified", SessionClassInput{Ref: "chats/persona-x", Tags: []string{"hub_origin:channel"}, S1Lines: S1LinesNotAllCron}, "", false},
+		{"S1 hub_origin:extension alone stays unverified for this unit", SessionClassInput{Ref: "chats/persona-x", Tags: []string{"hub_origin:extension"}, S1Lines: S1LinesNotAllCron}, "", false},
+		{"S1 hub_origin:spawned alone stays unverified for this unit", SessionClassInput{Ref: "chats/persona-x", Tags: []string{"hub_origin:spawned"}, S1Lines: S1LinesNotAllCron}, "", false},
+		{"S1 hub_origin:aside alone stays unverified for this unit", SessionClassInput{Ref: "chats/persona-x", Tags: []string{"hub_origin:aside"}, S1Lines: S1LinesNotAllCron}, "", false},
+		{"S1 SeenByPersona beats hub_origin:user", SessionClassInput{Ref: "chats/persona-x", Tags: []string{"hub_origin:user"}, S1Lines: S1LinesNotAllCron, SeenByPersona: true}, entry.SessionDispatchedTask, false},
+		{"S1 SeenClass meta_dev beats hub_origin:user", SessionClassInput{Ref: "chats/persona-x", Tags: []string{"hub_origin:user"}, S1Lines: S1LinesNotAllCron, SeenClass: entry.SessionMetaDev}, entry.SessionMetaDev, false},
 		{"S1 all cron lines -> scheduled", SessionClassInput{Ref: "chats/persona-x", S1Lines: S1LinesAllCron}, entry.SessionScheduled, false},
-		{"S1 unchecked lines -> empty (no guess)", SessionClassInput{Ref: "chats/persona-x", S1Lines: S1LinesUnknown}, "", false},
+		{"S1 unchecked lines -> empty (no guess)", SessionClassInput{Ref: "chats/persona-x", Tags: []string{"hub_origin:user"}, S1Lines: S1LinesUnknown}, "", false},
 		{"segments prefix is coding agent", SessionClassInput{Ref: "segments/x"}, entry.SessionCodingAgent, false},
 		{"segments kind is coding agent", SessionClassInput{Ref: "chats/x", Kind: "segments"}, entry.SessionCodingAgent, false},
 		{"by_persona on plain chat stays empty (matches preclean)", SessionClassInput{Ref: "chats/synth-dm", Kind: "dm", Tags: []string{"by_persona"}}, "", false},
@@ -169,5 +176,64 @@ func TestDeriveOmitsEmptyAndHonorsProvidedClass(t *testing.T) {
 	})
 	if pProvided == nil || pProvided.SessionClass != string(entry.SessionCodingAgent) {
 		t.Fatalf("provided session class not normalized/kept: %+v", pProvided)
+	}
+}
+
+func TestDirectHumanSourceClass(t *testing.T) {
+	cases := []struct {
+		source string
+		ref    string
+		want   string
+	}{
+		{entry.SrcAssistant, "chats/persona-conv-1", entry.SrcAssistant},
+		{entry.SrcAssistant, "agents/host-a/sess-asst", entry.SrcAssistant},
+		{"", "chats/persona-conv-2", entry.SrcAssistant},
+		{entry.SrcAsk, "asks/2026-12-12", entry.SrcAsk},
+		{"", "asks/2026-12-12", entry.SrcAsk},
+		{entry.SrcChat, "chats/lark-dm-1", entry.SrcChat},
+		{entry.SrcChat, "chats/larksync-grp-1", entry.SrcChat},
+		{entry.SrcChat, "chats/openwechat-room-1", entry.SrcChat},
+		{entry.SrcChat, "chats/wechat-dm-1", entry.SrcChat},
+		{entry.SrcChat, "chats/imessage-1", entry.SrcChat},
+		{"", "chats/lark-dm-2", entry.SrcChat},
+		// Rejected channels: S3 agents, code hosting, mail, ledger, unknown.
+		{entry.SrcAgent, "agents/host-a/sess-1", ""},
+		{entry.SrcAgent, "chats/persona-spoof", ""},
+		{"", "agents/host-a/sess-legacy", ""},
+		{entry.SrcChat, "chats/github-org-repo-42", ""},
+		{entry.SrcChat, "chats/gh-org-repo-42", ""},
+		{entry.SrcChat, "chats/mail-inbox-1", ""},
+		{entry.SrcChat, "chats/moments-1", ""},
+		{entry.SrcChat, "chats/unknown-feed-1", ""},
+		{entry.SrcChat, "chats/lark", ""},
+		{entry.SrcLedger, "ledger/2026-12-12", ""},
+		{entry.SrcTodo, "todos/t-1", ""},
+		{entry.SrcMemory, "memory/note.md", ""},
+		{entry.SrcChat, "", ""},
+	}
+	for _, tc := range cases {
+		if got := DirectHumanSourceClass(tc.source, tc.ref); got != tc.want {
+			t.Errorf("DirectHumanSourceClass(%q, %q) = %q, want %q", tc.source, tc.ref, got, tc.want)
+		}
+	}
+}
+
+func TestIsAgentSessionEvidence(t *testing.T) {
+	cases := []struct {
+		source string
+		ref    string
+		want   bool
+	}{
+		{entry.SrcAgent, "agents/host-a/sess-1", true},
+		{entry.SrcAgent, "", true},
+		{"", "agents/host-a/sess-2", true},
+		{entry.SrcAssistant, "agents/host-a/sess-asst", false},
+		{entry.SrcChat, "chats/lark-dm-1", false},
+		{"", "chats/persona-1", false},
+	}
+	for _, tc := range cases {
+		if got := IsAgentSessionEvidence(tc.source, tc.ref); got != tc.want {
+			t.Errorf("IsAgentSessionEvidence(%q, %q) = %v, want %v", tc.source, tc.ref, got, tc.want)
+		}
 	}
 }

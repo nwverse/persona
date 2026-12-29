@@ -78,10 +78,7 @@ func TestOrcaKeptCloseRechecksAfterLookup(t *testing.T) {
 				if after, kept := isKept(n, c.Pane.String()); !kept || !after.Equal(until) {
 					t.Errorf("recovery did not release the original expiry: kept %v, until %v, was %v", kept, after, until)
 				}
-				n.mu.Lock()
-				bound := n.panes[c.Pane.String()]
-				n.mu.Unlock()
-				if bound != sidA {
+				if bound := boundTo(n, c.Pane.String()); bound != sidA {
 					t.Errorf("lost recovered binding: %q", bound)
 				}
 				// Exercise the existing expiry callback: a released, bound pane remains open at expiry as well.
@@ -110,9 +107,7 @@ func TestOrcaKeptCloseRechecksCachedTerminal(t *testing.T) {
 				t.Fatal(err)
 			}
 			if inventory {
-				n.mu.Lock()
-				n.agents[sidA] = host.Agent{Agent: "claude", PaneID: created.Pane.String()}
-				n.mu.Unlock()
+				seedLiveAgent(n, sidA, host.Agent{Agent: "claude", PaneID: created.Pane.String()})
 			} else {
 				n.bindPane(created.Pane.String(), sidA)
 			}

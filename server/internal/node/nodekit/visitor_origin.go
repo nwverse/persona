@@ -1,6 +1,7 @@
 package nodekit
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"sync"
@@ -105,9 +106,9 @@ func Select[K comparable, V any](m map[K]V, ok func(V) bool) (out map[K]V) {
 }
 
 // OwnPi says whether a runtime is a Pi of its own (a terminal's, or one a program runs), not pi-web, whose one process
-// runs many sessions, or its companion.
+// runs many sessions, or its companion. A runtime that names no agent runs the one its own id says.
 func OwnPi(agent, runtime string) bool {
-	return agent == "pi" && runtime != "pi-web" && runtime != "pi-files"
+	return cmp.Or(agent, runtime) == "pi" && runtime != "pi-web" && runtime != "pi-files"
 }
 
 // Below is line up to the first of node.

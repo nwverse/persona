@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -191,15 +192,7 @@ func TestMarkAgyExitedKeepsAReachableTerminalSendable(t *testing.T) {
 	n, _, home := herdrNode(t)
 	root := filepath.Join(home, "agy")
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", root)
-	sweep := agyPresenceLockSweep
-	agyPresenceLockSweep = func(paths []string) []agyLockState {
-		states := make([]agyLockState, len(paths))
-		for i := range states {
-			states[i] = agyLockHeld
-		}
-		return states
-	}
-	t.Cleanup(func() { agyPresenceLockSweep = sweep })
+	withAgyPresenceHooks(t, func(string) agyLockState { return agyLockHeld }, nil)
 	fakeAgyTerminal(t, "tok-1", http.StatusOK)
 
 	caps := &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true}
@@ -219,102 +212,6 @@ func TestMarkAgyExitedKeepsAReachableTerminalSendable(t *testing.T) {
 	}
 }
 
-// Two agy processes that both claim a conversation leave it out: which one has it open cannot be told.
-func TestAgyOutsideHoldersDropATwiceClaimedConversation(t *testing.T) {
-	oldProcs, oldToken, oldOf := agyListProcs, agyServerToken, agyPresenceOf
-	t.Cleanup(func() { agyListProcs, agyServerToken, agyPresenceOf = oldProcs, oldToken, oldOf })
-	agyListProcs = func(context.Context) (map[int]proc, error) {
-		return map[int]proc{1: {cmd: "agy"}, 2: {cmd: "agy"}, 3: {cmd: "agy"}}, nil
-	}
-	agyServerToken = func(context.Context, int) string { return "t" }
-	agyPresenceOf = func(_ context.Context, pid int) string {
-		if pid == 3 {
-			return agyOtherTestID
-		}
-		return agyTestID
-	}
-	got := agyOutsideHolders(context.Background())
-	if _, ok := got[agyTestID]; ok || got[agyOtherTestID].pid != 3 {
-		t.Fatalf("holders %+v", got)
-	}
-}
-
-func TestAgyOutsideReachablePreservesCacheAndTTLOnProbeError(t *testing.T) {
-	t.Run("preserves_last_scan_on_listProcs_error", func(t *testing.T) {
-		n, _, _ := herdrNode(t)
-		fakeAgyTerminal(t, "tok-1", http.StatusOK)
-		withAgyBrainOpen(t, map[string][]int{agyTestID: {4242}}, true)
-		if !n.agyOutsideReachable(agyTestID) {
-			t.Fatal("not reachable after initial whole scan")
-		}
-		var calls int
-		agyListProcs = func(context.Context) (map[int]proc, error) {
-			calls++
-			return nil, errors.New("ps failed")
-		}
-		n.agyOutside.at = time.Time{} // expire TTL
-		if !n.agyOutsideReachable(agyTestID) {
-			t.Fatal("transient listProcs error wiped cached reachable holder")
-		}
-		if !n.agyOutsideReachable(agyTestID) {
-			t.Fatal("second call within TTL lost cached reachable holder")
-		}
-		if calls != 1 {
-			t.Fatalf("listProcs calls within TTL = %d, want 1", calls)
-		}
-	})
-
-	t.Run("preserves_last_scan_on_brain_probe_failure", func(t *testing.T) {
-		n, _, _ := herdrNode(t)
-		fakeAgyTerminal(t, "tok-1", http.StatusOK)
-		withAgyBrainOpen(t, map[string][]int{agyTestID: {4242}}, true)
-		if !n.agyOutsideReachable(agyTestID) {
-			t.Fatal("not reachable after initial whole scan")
-		}
-		withAgyBrainOpen(t, nil, false)
-		n.agyOutside.at = time.Time{} // expire TTL
-		if !n.agyOutsideReachable(agyTestID) {
-			t.Fatal("transient brain probe failure wiped cached reachable holder")
-		}
-	})
-
-	t.Run("honors_ttl_after_cold_probe_error", func(t *testing.T) {
-		n, _, _ := herdrNode(t)
-		oldProcs := agyListProcs
-		t.Cleanup(func() { agyListProcs = oldProcs })
-		var calls int
-		agyListProcs = func(context.Context) (map[int]proc, error) {
-			calls++
-			return nil, errors.New("ps failed")
-		}
-		if n.agyOutsideReachable(agyTestID) {
-			t.Fatal("unexpected reachable on failed cold scan")
-		}
-		if n.agyOutsideReachable(agyOtherTestID) {
-			t.Fatal("unexpected reachable on second cold-error lookup")
-		}
-		if calls != 1 {
-			t.Fatalf("cold listProcs error bypassed TTL: calls = %d, want 1", calls)
-		}
-	})
-
-	t.Run("clears_cache_when_valid_empty_scan_succeeds", func(t *testing.T) {
-		n, _, _ := herdrNode(t)
-		fakeAgyTerminal(t, "tok-1", http.StatusOK)
-		withAgyBrainOpen(t, map[string][]int{agyTestID: {4242}}, true)
-		if !n.agyOutsideReachable(agyTestID) {
-			t.Fatal("not reachable after initial whole scan")
-		}
-		agyListProcs = func(context.Context) (map[int]proc, error) {
-			return map[int]proc{}, nil
-		}
-		n.agyOutside.at = time.Time{} // expire TTL
-		if n.agyOutsideReachable(agyTestID) {
-			t.Fatal("still reachable after valid empty scan")
-		}
-	})
-}
-
 // A call that went out and got no answer may have reached agy: it is said as maybe delivered, so the echo record stays
 // and nothing resends it; any other failure is a refusal with nothing delivered.
 func TestAgyOutsideErrorSaysWhatMayHaveArrived(t *testing.T) {
@@ -323,23 +220,6 @@ func TestAgyOutsideErrorSaysWhatMayHaveArrived(t *testing.T) {
 	}
 	if err := agyOutsideError(errors.New("HTTP 401, unauthenticated")); refusalCode(err) != notDelivered || maybeDelivered(err) {
 		t.Fatalf("a refused call: %v", err)
-	}
-}
-
-// A list scan cut short by its deadline keeps the last whole one instead of listing the terminal's row view only.
-func TestAgyOutsideReachableKeepsTheLastWholeScan(t *testing.T) {
-	n, _, _ := herdrNode(t)
-	fakeAgyTerminal(t, "tok-1", http.StatusOK)
-	if !n.agyOutsideReachable(agyTestID) {
-		t.Fatal("not reachable after a whole scan")
-	}
-	agyListProcs = func(ctx context.Context) (map[int]proc, error) {
-		<-ctx.Done()
-		return map[int]proc{}, nil
-	}
-	n.agyOutside.at = time.Time{} // the TTL has passed
-	if !n.agyOutsideReachable(agyTestID) {
-		t.Fatal("a scan cut short replaced the last whole one")
 	}
 }
 
@@ -379,10 +259,10 @@ func TestAgyOutsideTerminalWaitsForTheCompanionsTurn(t *testing.T) {
 	finish := n.runtimes.agyWorkBegin(companion, "session.send", acpRow)
 	refused("during the companion's turn")
 	finish(nil, true)
-	now = now.Add(agyExportSettleWindow / 2)
+	now = now.Add(panebind.ExportSettleWindow / 2)
 	refused("in the settle window")
 
-	now = now.Add(agyExportSettleWindow)
+	now = now.Add(panebind.ExportSettleWindow)
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": acpRow, "text": "x", "client_msg_id": "c-after"}); err != nil {
 		t.Fatalf("send after the companion's turn settled: %v", err)
 	}

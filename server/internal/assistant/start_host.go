@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -42,8 +43,14 @@ func (s *Service) startResolved(ctx context.Context, r assistantwire.ResolvedLau
 		s.setPlanThen(ctx, string(r.Machine), params, r.Capability)
 	}
 	mid, companion := string(r.Machine), r.Host == "companion"
+	if err := s.enforceStartBoundarySupport(ctx, mid, &r, params); err != nil {
+		return proto.Session{}, err
+	}
 	var res struct {
 		Session proto.Session `json:"session"`
+	}
+	if err := agentdelivery.PassToSuccessor(ctx); err != nil { // an owner's answer that this start takes with it
+		return proto.Session{}, err
 	}
 	err := s.call(ctx, mid, DeviceSessionStart, params, &res)
 	if custody.confirmed == nil && companionAway(err, companion) && params["permission_mode"] != "plan" && params["enforce_readonly"] != true {
@@ -78,22 +85,10 @@ func (s *Service) recordCustodyResolvedLaunch(ctx context.Context, machine, sess
 		r.Todo = meta.TodoID
 	}
 	toolscope.Bind(&r, meta.TodoID, meta.A2ATaskID)
-	machine, cp := s.canonical(machine), r
-	s.fleet.subagentsMu.Lock()
-	if s.fleet.subagents == nil {
-		s.fleet.subagents = map[[2]string]subagentLink{}
-	}
-	key := [2]string{machine, session}
-	cur := s.fleet.subagents[key]
-	cur.ResolvedLaunch, cur.Origin, cur.A2ATaskID = &cp, cmp.Or(cur.Origin, meta.Origin), cmp.Or(cur.A2ATaskID, meta.A2ATaskID)
-	// Only genuine subagent origins (a2a, dispatch, spawned) fold under a parent in the
-	// sidebar; top-level launches (assistant_start, task_plan, task_successor, review) keep
-	// their custody row in DB without setting ParentSession on the subagent fold index.
-	if isSubagentOrigin(meta.Origin) && cur.ParentSession == "" && meta.ParentSession != "" {
-		cur.ParentMachine, cur.ParentSession = meta.ParentMachine, meta.ParentSession
-	}
-	s.fleet.subagents[key] = cur
-	s.fleet.subagentsMu.Unlock()
+	machine = s.canonical(machine)
+	s.fleet.subagents.NoteResolvedLaunch(machine, session, r, meta.Origin, meta.A2ATaskID,
+		meta.ParentMachine, meta.ParentSession, isSubagentOrigin(meta.Origin))
+	s.larkModule().AskSessionVerified(machine, []string{session})
 	raw, err := json.Marshal(r)
 	if meta.ParentSession == "" || err != nil {
 		return
@@ -132,11 +127,9 @@ func (s *Service) resolvedLaunchWithOrigin(ctx context.Context, machine, session
 			}
 		}
 	}
-	s.fleet.subagentsMu.RLock()
-	link, ok := s.fleet.subagents[[2]string{machine, session}]
-	s.fleet.subagentsMu.RUnlock()
-	if ok && link.ResolvedLaunch != nil && link.ResolvedLaunch.Runtime != "" {
-		return *link.ResolvedLaunch, link.Origin, true
+	_, _, _, origin, launch, ok := s.fleet.subagents.Get(machine, session)
+	if ok && launch != nil && launch.Runtime != "" {
+		return *launch, origin, true
 	}
 	return assistantwire.ResolvedLaunchWire{}, "", false
 }

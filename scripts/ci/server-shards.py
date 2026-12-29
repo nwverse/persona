@@ -18,7 +18,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/test"))
 import go_partitions  # noqa: E402  (the partitioned packages' split, shared with the release build)
-SHARDS = ("node", "managers", "other")
+SHARDS = ("node", "managers", "managers-large", "other")
 # scripts/ci/affected.sh: the packages a change affects (--packages-file), not a fixed shard.
 AFFECTED = "affected"
 
@@ -35,9 +35,8 @@ GROUP_KILL_CONFIRM_SECONDS = 5.0
 # The conventional timeout exit status: run_grouped returns it after the group has been reaped.
 GROUP_TIMEOUT_EXIT = 124
 # The warm pre-compile covers only the non-partitioned ("rest") packages; the partitioned giant packages are warmed
-# by their own concurrent `go test -list` calls. The defaults grew with the package tree (the managers shard held 169
-# packages on 2026-12-07: 166 rest plus internal/assistant, internal/hub and internal/modules/voice), and both budgets
-# are overridable with validated positive-integer environment variables for slower gate runners.
+# by their own serial `go test -list` calls. Both budgets are overridable with validated positive-integer environment
+# variables for slower gate runners.
 DEFAULT_WARM_TIMEOUT_SECONDS = 1200
 DEFAULT_LISTING_TIMEOUT_SECONDS = 900
 WARM_TIMEOUT_ENV = "PERSONA_SERVER_WARM_TIMEOUT_SECONDS"
@@ -76,7 +75,7 @@ LISTING_TIMEOUT_SECONDS = listing_timeout_seconds()
 # compiled, and the package's run waits for it: for internal/assistant that is on the test build's critical path.
 # --vetted is the caller saying that its job also runs a full `go vet` over the same packages, test files included,
 # for the same GOOS and with no build tag: scripts/ci/affected.sh, and scripts/ci/server.sh with every lane or as a
-# lane of a scripts/ci/full.sh run with server-build. Their warm, listing and test commands then pass -vet=off.
+# lane of a scripts/ci/full.sh or hosted run with the build lane. Their listing and test commands then pass -vet=off.
 # internal/assistant's shard tags only leave test files out (docs/operations/testing.md, "Shard tags for the assistant
 # root package's tests"), so each of its groups compiles files that vet has read. go test keeps its vet for --guards'
 # packages that are not among them, for every package under --race (the race tag adds files, race_test.go), and when
@@ -91,7 +90,7 @@ def go_test_vet_off(vetted, race=False):
 
 
 def build_flags(race=False, vet_off=False):
-    """The flags a shard's warm, listing and test commands add for --race and for go_test_vet_off."""
+    """The flags a shard's listing and test commands add for --race and for go_test_vet_off."""
     return (("-race",) if race else ()) + (("-vet=off",) if vet_off else ())
 
 # Lane-log phase markers are deliberately plain key=value lines so a memory sample can be aligned to the second:
@@ -254,36 +253,48 @@ def reap_group(process, grace=GROUP_TERM_GRACE_SECONDS):
     """Terminate a process started by spawn_group together with its whole group.
 
     POSIX: SIGTERM the group, then wait until EVERY group member is gone up to grace (not just the direct child);
-    if members remain, SIGKILL the group and poll until the group is confirmed empty. Non-POSIX hosts degrade to
-    terminate()/kill() on the direct child. Returns the direct child exit code and is safe to call on an
-    already-reaped process.
+    if members remain, SIGKILL the group and poll until the group is confirmed empty. Safe even when the direct child
+    already exited while descendants remain in its group. Non-POSIX hosts degrade to terminate()/kill() on the direct
+    child. Returns the direct child exit code and is safe to call on an already-reaped process.
     """
     try:
-        if process.poll() is not None:
-            return process.returncode
         if os.name == "posix":
-            pgid = process.pid  # start_new_session makes the direct child the group leader with PGID == PID
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            if not _wait_group_empty(process, pgid, time.monotonic() + grace):
+            pgid = getattr(process, "pid", None)  # start_new_session makes the direct child group leader (PGID == PID)
+            if process.poll() is not None and (pgid is None or not group_has_members(pgid)):
+                return process.returncode
+            if pgid is not None:
                 try:
-                    os.killpg(pgid, signal.SIGKILL)
-                except ProcessLookupError:
+                    os.killpg(pgid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
                     pass
-                _wait_group_empty(process, pgid, time.monotonic() + GROUP_KILL_CONFIRM_SECONDS)
+                if not _wait_group_empty(process, pgid, time.monotonic() + grace):
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    _wait_group_empty(process, pgid, time.monotonic() + GROUP_KILL_CONFIRM_SECONDS)
             try:
-                process.wait()
+                process.wait(timeout=GROUP_KILL_CONFIRM_SECONDS)
             except subprocess.TimeoutExpired:
                 pass
             return process.returncode
-        process.terminate()
+        if process.poll() is not None:
+            return process.returncode
+        try:
+            process.terminate()
+        except (ProcessLookupError, PermissionError):
+            pass
         try:
             return process.wait(timeout=grace)
         except subprocess.TimeoutExpired:
-            process.kill()
-            return process.wait()
+            try:
+                process.kill()
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                return process.wait(timeout=GROUP_KILL_CONFIRM_SECONDS)
+            except subprocess.TimeoutExpired:
+                return process.returncode
     finally:
         _unregister_process(process)
 
@@ -402,7 +413,11 @@ def shard_for(package):
     for name in ("node", "hub", "voice", "modules/voice", "assistant"):
         suffix = "/internal/" + name
         if package.endswith(suffix) or suffix + "/" in package:
-            return "node" if name == "node" else "managers"
+            if name == "node":
+                return "node"
+            # The partitioned packages (internal/assistant, internal/hub and internal/modules/voice) have a shard of their
+            # own: beside the 600 other packages, their partitions ran into Go's ten-minute limit on 4 CPUs.
+            return "managers-large" if go_partitions.is_partitioned(package) else "managers"
     return "other"
 
 
@@ -447,9 +462,11 @@ def list_patterns(package, database_file, race=False, vet_off=False):
                                        run_listing=run_listing)
 
 
-def warm_packages(packages, shard, database_file, race=False, timeout=None, vet_off=False):
-    """Pre-compile a large non-partitioned package set with go test -list ^$ through server_test_env.py so
+def warm_packages(packages, shard, database_file, race=False, timeout=None):
+    """Pre-compile a large non-partitioned package set with go list -export -test through server_test_env.py so
     cold-GOCACHE runs do not duplicate dependency builds or thrash parallel compilers across concurrent rest batches.
+    It compiles the packages and their tests as go test does and links nothing: Go never caches a test binary, so the
+    links of a `go test -list` here were all made again by the test runs. -e: one broken package stops no other.
 
     Only the non-partitioned ("rest") packages belong here: the partitioned giant packages are compiled by the
     serial listing calls in run_main with the same wrapper and flags, so warming them here too compiled each giant
@@ -467,9 +484,10 @@ def warm_packages(packages, shard, database_file, race=False, timeout=None, vet_
     # phase below the giant-package peak. This does not change the test-runner -p in go_test().
     workers = {"node": 1, "managers": 2, "other": 4, AFFECTED: 3}[shard]
     command = server_test_env(database_file) + [
-        "go", "test", *build_flags(race, vet_off), "-p", str(workers), "-list", "^$", *packages]
+        "go", "list", "-e", "-export", "-test", *build_flags(race), "-p", str(workers), "-f", "{{.ImportPath}}",
+        *packages]
     with tempfile.TemporaryFile(prefix="persona-warm-") as warm_log:
-        status = run_grouped(command, label="warm-packages go test -list", timeout=timeout,
+        status = run_grouped(command, label="warm-packages go list -export", timeout=timeout,
                              cwd=ROOT / "server", stdout=warm_log, stderr=subprocess.STDOUT)
         if status == GROUP_TIMEOUT_EXIT:
             warm_log.seek(0)
@@ -482,7 +500,7 @@ def warm_packages(packages, shard, database_file, race=False, timeout=None, vet_
 
 def go_test(shard, database_file, race=False, vet_off=False):
     """The go test command line a shard's processes start with, before their packages."""
-    workers = {"node": 1, "managers": 3, "other": 4, AFFECTED: 3}[shard]
+    workers = {"node": 1, "managers": 3, "managers-large": 3, "other": 4, AFFECTED: 3}[shard]
     command = [sys.executable, str(ROOT / "scripts/test/server_test_env.py"), "--database-file", database_file,
                "--", "go", "test", "-json", "-p", str(workers), "-count=1", "-timeout=10m"]
     command.extend(build_flags(race, vet_off))
@@ -549,9 +567,9 @@ def affected_budgets(packages, guards=False):
 
 def commands(packages, shard, database_file, partitions=None, race=False, vet_off=False):
     """The go test processes a shard runs at once: one or more batches for its other packages, and one more per
-    partition of each partitioned package it has (go_partitions: internal/node in the node shard, internal/assistant
-    and internal/hub in the managers shard, internal/devices, internal/extmgr and internal/db in the other shard; the
-    same split as the release build). partitions maps such a package to its -run patterns or to tag-group partitions.
+    partition of each partitioned package it has (go_partitions: internal/node in the node shard, internal/assistant,
+    internal/hub and internal/modules/voice in the managers-large shard, internal/devices, internal/extmgr and
+    internal/db in the other shard; the same split as the release build). partitions maps such a package to its -run patterns or to tag-group partitions.
     Each process keeps -p and -timeout; a tag-group process also gets its merged -tags value."""
     prefix = go_test(shard, database_file, race=race, vet_off=vet_off)
     rest, parts = go_partitions.split(packages)
@@ -1020,7 +1038,7 @@ def run_main():
         # listings below with the same wrapper and flags; warming them here too was a second, contention-heavy
         # compile of the same test binaries that the old 600s warm budget could not cover for the managers shard.
         with phase_span("warm") as phase:
-            warm_status = warm_packages(rest, args.shard, args.database_file, race=args.race, vet_off=vet_off)
+            warm_status = warm_packages(rest, args.shard, args.database_file, race=args.race)
             if warm_status == GROUP_TIMEOUT_EXIT:
                 phase["status"] = "timeout"
                 print(f"Server shard {args.shard}: package warming timed out and its process group was reaped; "

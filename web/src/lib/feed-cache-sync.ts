@@ -5,7 +5,7 @@ import { containsCredential, feedCacheScope, rememberMemoryPage, validFeed, vali
 import { conversationDeleted } from "./conversation-deleted";
 import { hasPrivateRefusal } from "./refusal-public";
 import type { Item, ItemsPage } from "./types";
-import { mergeItems, withoutFolded } from "./turns";
+import { fromLoaded, mergeItems, withoutFolded } from "./turns";
 
 type IDBModule = typeof import("./feed-cache-idb");
 let idbLoad: Promise<IDBModule | undefined> | undefined;
@@ -23,7 +23,7 @@ export async function discardFeedCacheSync(scope: string, raw: string | null, mi
     const page = raw ? JSON.parse(raw) as FeedCache : null;
     if (page?.machineID && page?.sessionID) { machine = page.machineID; session = page.sessionID; }
   } catch { /* malformed record: remove the whole scope */ }
-  dropQueuedWrites((w) => w.scope === scope && (!machine || !session || (w.source.machineID === machine && w.source.sessionID === session)));
+  dropQueuedWrites((w) => w.scope === scope && (!machine || !session || (w.machineID === machine && w.sessionID === session)));
   const idbScope = currentIDBScope(scope);
   const idb = await loadIDB();
   if (machine && session) await idb?.deleteFeedCachePage(idbScope, machine, session);
@@ -32,7 +32,7 @@ export async function discardFeedCacheSync(scope: string, raw: string | null, mi
 
 /** Remove one cached page. */
 export async function deleteCachedPage(scope: string, mid: string, sid: string): Promise<void> {
-  dropQueuedWrites((w) => w.scope === scope && w.source.machineID === mid && w.source.sessionID === sid);
+  dropQueuedWrites((w) => w.scope === scope && w.machineID === mid && w.sessionID === sid);
   const idbScope = currentIDBScope(scope);
   const idb = await loadIDB();
   await idb?.deleteFeedCachePage(idbScope, mid, sid);
@@ -40,7 +40,7 @@ export async function deleteCachedPage(scope: string, mid: string, sid: string):
 
 /** Remove every cached page of one conversation. */
 export async function deleteCachedConversation(mid: string, sid: string): Promise<void> {
-  dropQueuedWrites((w) => w.source.machineID === mid && w.source.sessionID === sid);
+  dropQueuedWrites((w) => w.machineID === mid && w.sessionID === sid);
   const idb = await loadIDB();
   await idb?.deleteFeedCacheConversation(mid, sid);
 }
@@ -92,7 +92,9 @@ function validateFeedPage(page: FeedCache): FeedCache | null {
 // several writes to run together inside a later switch; a page being hidden writes whatever is still queued. The tab's
 // memory page, which makes switching back instant, is written by the caller (useTranscript's save) before it asks.
 interface QueuedWrite { scope: string; source: FeedCache; done: ((written: boolean) => void)[] }
+interface ActiveWrite { scope: string; machineID: string; sessionID: string; stale: boolean }
 const queuedWrites = new Map<string, QueuedWrite>();
+const activeWrites = new Set<ActiveWrite>();
 let idleQueued = false;
 
 const queuedKey = (scope: string, mid: string, sid: string) => JSON.stringify([scope, mid, sid]);
@@ -125,12 +127,15 @@ export function flushQueuedWrites(): void {
   for (const write of writes) void finishWrite(write);
 }
 
-/** Forgets queued writes `drop` matches, answering them as not written, so a removed page is not written back. */
-function dropQueuedWrites(drop: (write: QueuedWrite) => boolean): void {
+/** Forgets queued writes and fences in-flight writes `drop` matches so a removed page is not written back. */
+function dropQueuedWrites(drop: (write: { scope: string; machineID: string; sessionID: string }) => boolean): void {
   for (const [key, write] of queuedWrites) {
-    if (!drop(write)) continue;
+    if (!drop({ scope: write.scope, machineID: write.source.machineID, sessionID: write.source.sessionID })) continue;
     queuedWrites.delete(key);
     for (const done of write.done) done(false);
+  }
+  for (const write of activeWrites) {
+    if (drop(write)) write.stale = true;
   }
 }
 
@@ -150,6 +155,11 @@ export function writeCachedFeedPage(
   if (rev !== undefined) source.rev = rev;
   if (updatedAt !== undefined) source.updatedAt = updatedAt;
   return new Promise((resolve) => {
+    for (const write of activeWrites) {
+      if (write.scope === scope && write.machineID === source.machineID && write.sessionID === source.sessionID) {
+        write.stale = true;
+      }
+    }
     const key = queuedKey(scope, source.machineID, source.sessionID);
     const earlier = queuedWrites.get(key)?.done ?? [];
     queuedWrites.set(key, { scope, source, done: [...earlier, resolve] });
@@ -158,22 +168,30 @@ export function writeCachedFeedPage(
 }
 
 async function writeNow(scope: string, source: FeedCache): Promise<boolean> {
-  if (scope !== feedCacheScope() || conversationDeleted(source.machineID, source.sessionID)) return false;
-  const idbScope = currentIDBScope(scope);
-  const idb = await loadIDB();
-  if (!idb) {
-    writeMemoryPage(scope, source);
-    return false;
-  }
-  if (scope !== feedCacheScope() || conversationDeleted(source.machineID, source.sessionID)) return false;
-  const prepared = idb.prepareFeedCachePage(idbScope, source);
-  const page = prepared && validateFeedPage(prepared);
-  if (!page || scope !== feedCacheScope() || conversationDeleted(page.machineID, page.sessionID)) return false;
-  rememberMemoryPage(scope, page);
+  const active: ActiveWrite = { scope, machineID: source.machineID, sessionID: source.sessionID, stale: false };
+  const current = () => !active.stale && scope === feedCacheScope() && !conversationDeleted(source.machineID, source.sessionID);
+  if (!current()) return false;
+  activeWrites.add(active);
   try {
-    return await idb.writePreparedFeedCachePage(idbScope, page, () => scope === feedCacheScope() && !conversationDeleted(page.machineID, page.sessionID));
-  } catch {
-    return false;
+    const idbScope = currentIDBScope(scope);
+    const idb = await loadIDB();
+    if (!current()) return false;
+    if (!idb) {
+      writeMemoryPage(scope, source);
+      return false;
+    }
+    const prepared = idb.prepareFeedCachePage(idbScope, source);
+    const page = prepared && validateFeedPage(prepared);
+    if (!page || !current()) return false;
+    rememberMemoryPage(scope, page);
+    try {
+      const written = await idb.writePreparedFeedCachePage(idbScope, page, current);
+      return written && current();
+    } catch {
+      return false;
+    }
+  } finally {
+    activeWrites.delete(active);
   }
 }
 
@@ -202,7 +220,8 @@ export async function hydrateCachedFeedPage(
       if (!valid) void idb.deleteFeedCachePage(idbScope, mid, sid).catch(() => {});
       return null;
     }
-    rememberMemoryPage(scope, valid);
+    // A Persona chat's copy (it names its manager) that may miss turns is there to read once, not to start from again.
+    if (valid.whole || valid.manager === undefined) rememberMemoryPage(scope, valid);
     return valid;
   } catch {
     return null;
@@ -246,8 +265,11 @@ function reconcileCachedResponse(
     if (item.seq < firstSeq) firstSeq = item.seq;
     if (item.seq > lastSeq) lastSeq = item.seq;
   }
-  // A returned item cannot start past the next expected line: that is a hole the cached tail cannot bridge.
-  if (got.length > 0 && firstSeq > cached.covered + 1) return { status: "authoritative", reason: "range" };
+  // An answer that starts past what the cached tail covers leaves a hole. The hub says where it starts, and counts the
+  // lines that are no messages. An older hub does not: its first item has to be on the very next line. So has that of an
+  // answer cut short: the chat is far behind then, and its newest page comes first.
+  const from = page.more_after ? undefined : page.from_seq;
+  if (got.length > 0 && (from ?? firstSeq - 1) > cached.covered) return { status: "authoritative", reason: "range" };
   // The declared window end must cover every returned item (folds may make to_seq higher, never lower).
   if (page.to_seq !== undefined && got.length > 0 && page.to_seq < lastSeq) {
     return { status: "authoritative", reason: "range" };
@@ -262,7 +284,8 @@ function reconcileCachedResponse(
   if (page.to_seq !== undefined && page.to_seq < cached.covered) {
     return { status: "authoritative", reason: "shrink" };
   }
-  page.items = got.length ? mergeItems(withoutFolded(latest, got), got) : latest;
+  const joins = fromLoaded(latest, latestMore, got);
+  page.items = joins.length ? mergeItems(withoutFolded(latest, joins), joins) : latest;
   page.history = page.history || cached.history;
   page.has_more = latestMore;
   // The shrink case above already rejected a lower authoritative end; this max now only grows the cursor.

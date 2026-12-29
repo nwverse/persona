@@ -240,6 +240,8 @@ type Provider struct {
 	Sync larksyncwire.Provider
 	// NewSyncService constructs the manager's user sync service (routes, connector, scheduler and state).
 	NewSyncService func(host SyncHost) SyncService
+	// SyncSuccessor names the verified extension that may take the sync capability and its connector.
+	SyncSuccessor larksyncwire.SyncSuccessorDecl
 	// NewMeetingService constructs the manager's meeting session service (nil falls back to NopMeetingService).
 	NewMeetingService func(host MeetingHost) MeetingService
 }
@@ -265,6 +267,14 @@ func InBuild() bool { return provided != nil }
 // manager asks before it makes anything of the port (the constructors below are called only after it). A switched-off
 // module is absent exactly as one built out.
 func Available(s moduleswitch.Set) bool { return provided != nil && switched.On(s) }
+
+// SyncSuccessorDeclaration reports the verified extension that may take the sync over, when the build declares one.
+func SyncSuccessorDeclaration() (larksyncwire.SyncSuccessorDecl, bool) {
+	if provided == nil || provided.SyncSuccessor.ExtensionID == "" {
+		return larksyncwire.SyncSuccessorDecl{}, false
+	}
+	return provided.SyncSuccessor, true
+}
 
 // ErrUnavailable: this build has no bot client (the lark module is left out).
 var ErrUnavailable = errors.New("the Feishu / Lark bot is not part of this build")
@@ -318,15 +328,6 @@ func NewUserAuth(accounts, open string, httpClient *http.Client) larksyncwire.Us
 		return nil
 	}
 	return provided.Sync.NewUserAuth(accounts, open, httpClient)
-}
-
-// NewSyncer is one binding's reader of the user sync (nil when the module is not provided); now is the clock (nil:
-// time.Now).
-func NewSyncer(httpClient *http.Client, now func() time.Time) larksyncwire.Syncer {
-	if provided == nil || provided.Sync.NewSyncer == nil {
-		return nil
-	}
-	return provided.Sync.NewSyncer(httpClient, now)
 }
 
 // NewSyncService constructs the Lark user sync service for host (nil when the module is not provided).

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatDate, t } from "../../i18n";
 import { errorText } from "../../lib/api";
 import { addFiles } from "../../lib/composer-files";
@@ -6,7 +6,7 @@ import { devRecorder, startDevMode, webBuild } from "../../lib/dev-mode";
 import { buildPackage, DEV_CATEGORIES, thisDevice, type DevCategory } from "../../lib/dev-package";
 import { sendDraft } from "../../lib/drafts";
 import { bytes } from "../../lib/format";
-import { forwardBlocks, keyOf, targetTitle } from "../../lib/forward-targets";
+import { forwardBlocks, keyOf, orderKey, targetTitle } from "../../lib/forward-targets";
 import { whenComposer } from "../../lib/link-more";
 import { navigate } from "../../lib/router";
 import { getState } from "../../lib/store";
@@ -48,26 +48,50 @@ export function DevExportDialog({ since, size, onClose }: { since: string | null
   const [busy, setBusy] = useState<"send" | "download" | "">("");
   const [file, setFile] = useState<File | null>(null);
   const [query, setQuery] = useState("");
+  const mountedRef = useRef(true);
+  const opSeqRef = useRef(0);
+  const busyRef = useRef<"send" | "download" | "">("");
+
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      opSeqRef.current += 1;
+      busyRef.current = "";
+    };
+  }, []);
+
   const when = since ? formatDate(since, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "–";
   const device = useMemo(() => thisDevice(webBuild(), getState().version), []);
   const system = [device.browser, device.os && `${device.os}${device.os_version ? ` ${device.os_version}` : ""}`].filter(Boolean).join(" · ");
 
   const make = async (way: "send" | "download"): Promise<File | null> => {
+    if (!mountedRef.current || busyRef.current !== "") return null;
+    const seq = ++opSeqRef.current;
+    busyRef.current = way;
     setBusy(way);
     try {
       const r = devRecorder() ?? startDevMode();
       await r.flush();
-      return await buildPackage(r.store, picked, since, device);
+      if (!mountedRef.current || opSeqRef.current !== seq) return null;
+      const pkg = await buildPackage(r.store, picked, since, device);
+      if (!mountedRef.current || opSeqRef.current !== seq) return null;
+      return pkg;
     } catch (e) {
-      toast(t("settings-devmode.failed", { error: errorText(e) }), "error");
+      if (mountedRef.current && opSeqRef.current === seq) {
+        toast(t("settings-devmode.failed", { error: errorText(e) }), "error");
+      }
       return null;
     } finally {
-      setBusy("");
+      if (opSeqRef.current === seq) {
+        busyRef.current = "";
+        if (mountedRef.current) setBusy("");
+      }
     }
   };
   const download = async () => {
     const f = await make("download");
-    if (!f) return;
+    if (!f || !mountedRef.current) return;
     const url = URL.createObjectURL(f);
     const a = document.createElement("a");
     a.href = url;
@@ -77,7 +101,7 @@ export function DevExportDialog({ since, size, onClose }: { since: string | null
   };
   const send = async () => {
     const f = await make("send");
-    if (f) setFile(f);
+    if (f && mountedRef.current) setFile(f);
   };
 
   if (file) return <SendTo file={file} since={when} query={query} setQuery={setQuery} onClose={onClose} onBack={() => setFile(null)} />;
@@ -112,6 +136,7 @@ export function DevExportDialog({ since, size, onClose }: { since: string | null
                 type="button"
                 role="checkbox"
                 aria-checked={on}
+                disabled={Boolean(busy)}
                 data-dev-category={c}
                 className="flex items-start gap-2.5 rounded-control px-1 py-2 text-left enabled:hover:bg-hover"
                 onClick={() => setPicked((p) => {
@@ -152,7 +177,7 @@ export function DevExportDialog({ since, size, onClose }: { since: string | null
 function SendTo({ file, since, query, setQuery, onClose, onBack }: { file: File; since: string; query: string; setQuery: (q: string) => void; onClose: () => void; onBack: () => void }) {
   const held = useMemo(() => ({ sessions: heldSessions(), machines: getState().machines, assistant: getState().assistant, order: sidebarOrderNow() }), []);
   const a = held.assistant;
-  const main = a?.main ? `${a.machine_id}/${a.main}` : undefined;
+  const main = a?.main ? orderKey({ machine_id: a.machine_id, session_id: a.main }) : undefined;
   // what is typed also asks the hub for the Agents the page does not hold, as Forward to does
   const hub = useHubAgentSearch({ query, on: true, loaded: held.sessions });
   const found = useMemo(() => hub.finds.map((f) => f.s), [hub.finds]);
@@ -192,7 +217,7 @@ function SendTo({ file, since, query, setQuery, onClose, onBack }: { file: File;
           {blocks.map((block) => (
             <Block key={block.id} block={block}>
               {(group) => group.sessions.map((s) => (
-                <TargetRow key={keyOf(s)} s={s} title={targetTitle(s, held.order.conversationTitle)} machine={machineOf(s, group)} busy={false} disabled={false} onClick={() => pick({ kind: "session", s })} />
+                <TargetRow key={orderKey(s)} s={s} title={targetTitle(s, held.order.conversationTitle)} machine={machineOf(s, group)} busy={false} disabled={false} onClick={() => pick({ kind: "session", s })} />
               ))}
             </Block>
           ))}

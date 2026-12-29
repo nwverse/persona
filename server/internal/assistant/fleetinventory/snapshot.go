@@ -1,6 +1,7 @@
 package fleetinventory
 
 import (
+	"context"
 	"encoding/json"
 	"slices"
 	"time"
@@ -38,7 +39,7 @@ func ChangedMachines(old, now map[string]assistantwire.SessionView) []string {
 // Direction changes are published by the direction tree.
 func SameListView(a, b assistantwire.SessionView) bool {
 	return a.MachineID == b.MachineID && a.Title == b.Title && a.Archived == b.Archived && a.ListedInAgents == b.ListedInAgents &&
-		a.Origin == b.Origin && a.OriginRef == b.OriginRef && a.OpenedBy == b.OpenedBy && a.Supervising == b.Supervising &&
+		a.Origin == b.Origin && a.OriginRef == b.OriginRef && a.OpenedBy == b.OpenedBy && a.Supervising == b.Supervising && a.UpdatesPausedCount == b.UpdatesPausedCount &&
 		(a.Direction != nil) == (b.Direction != nil) &&
 		slices.Equal(a.Tags, b.Tags) && slices.Equal(a.Queued, b.Queued) &&
 		slices.EqualFunc(a.Undelivered, b.Undelivered, sameUndelivered) && sameModelPick(a.ModelPick, b.ModelPick)
@@ -261,4 +262,21 @@ func IndexTodoSnapshot(t *assistantwire.TodoReport) (
 		quiet[[2]string{q.MachineID, q.SessionID}] = true
 	}
 	return links, completed, quiet, t.Origins
+}
+
+type ownerProfileKey struct{}
+
+// ProfileSeedContext lets the full owner's default conversation list use the
+// session book before task links arrive. Scoped views keep their usual checks.
+func ProfileSeedContext(ctx context.Context, full bool, extension, space string) context.Context {
+	if !full || extension != "" || space != "" {
+		return ctx
+	}
+	return context.WithValue(ctx, ownerProfileKey{}, true)
+}
+
+// SeedLinksNow leaves absent link maps unset for the next publisher. Never
+// replace an unknown link set with an authoritative empty one.
+func SeedLinksNow(ctx context.Context, loaded func() bool) bool {
+	return ctx.Value(ownerProfileKey{}) == nil || loaded()
 }

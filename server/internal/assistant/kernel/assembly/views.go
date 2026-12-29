@@ -26,10 +26,8 @@ type ViewsPorts = viewsPorts
 
 type viewsPorts struct {
 	AgentCallerSpace                     func(ctx context.Context, machine string, self string) string
-	ArmPageRoutine                       func(ctx context.Context, id string, routineID string, now time.Time)
 	AssistantID                          func() string
 	BroadcastFeedItem                    func(ctx context.Context, conversation string, item assistantwire.FeedItem)
-	BusyTaskRun                          func(ctx context.Context, id string, err error) (proto.Session, bool)
 	CanonicalMachine                     func(machine string) string
 	ConfirmOutboundOrErr                 func(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error
 	ConversationAvailable                func(ctx context.Context, machine string, id string) error
@@ -50,19 +48,11 @@ type viewsPorts struct {
 	OutwardReader                        func(ctx context.Context, machine string, session string) bool
 	OwnerInterjects                      func(id string, params map[string]any)
 	OwnerWordsProgress                   func() modapi.OwnerWordsProgressPort
-	PageRoutineAccessChanged             func(ctx context.Context)
-	PageRoutineDeleted                   func(ctx context.Context, id string, routineID string)
-	PageRoutineGrant                     func(ctx context.Context, machine string, session string, id string, routinePage string, action string, pageID string, listing bool) (*db.AssistantPageRow, string, string, string, error)
-	PageRoutineOf                        func(ctx context.Context, machine string, session string) (string, string, bool, error)
-	PageRoutineRemoved                   func(ctx context.Context, id string, routineID string)
-	PageRoutineRestored                  func(ctx context.Context, id string, routineID string)
-	PageRoutineRule                      func(ctx context.Context, id string, l i18n.Lang) string
-	PageRoutineTimes                     func(ctx context.Context, id string) (time.Time, time.Time, time.Time, bool)
+	PageRoutines                         func() views.PageRoutines
 	PendingInteractionsForSession        func(machine string, session string) []proto.Interaction
 	PushPageAlert                        func(ctx context.Context, n assistantwire.Notification)
 	ReadTimelineImportanceItems          func(ctx context.Context, machine string, sid string, wantHistory string, wantTurns int, allowLiveFallback bool) (string, []proto.Item, bool)
 	RedactedNotice                       func(ctx context.Context, l i18n.Lang, space string) (string, string)
-	RoutineConversation                  func(ctx context.Context, machine string, session string) (bool, error)
 	RunTaskNow                           func(ctx context.Context, id string, now time.Time) (proto.Session, error)
 	SameMachine                          func(a string, b string) bool
 	SendModel                            func(ctx context.Context, machine string, sid string, p map[string]any, lang i18n.Lang) error
@@ -82,9 +72,21 @@ type viewsPorts struct {
 	ModelPaused    func(err error) (paused, quota bool)
 }
 
-// NewViews constructs the views component on the root's narrow ports.
+// NewViews constructs the views component on the root's narrow ports. Required collaborator and authorization ports
+// are verified at construction time so none can be silently dropped.
 func NewViews(base platform.Base, routes platform.Routes, sessions platform.SessionLookup, p ViewsPorts) *views.Component {
+	requireViewsPorts(base, routes, sessions, p)
 	return views.New(viewsHost{Base: base, Routes: routes, SessionLookup: sessions, viewsPorts: p})
+}
+
+func requireViewsPorts(base platform.Base, routes platform.Routes, sessions platform.SessionLookup, p ViewsPorts) {
+	requirePorts("NewViews",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"SessionLookup", sessions != nil},
+		portCheck{"PageRoutines", p.PageRoutines != nil},
+		portCheck{"StartingPageScope", p.StartingPageScope != nil},
+	)
 }
 
 type viewsHost struct {
@@ -94,34 +96,16 @@ type viewsHost struct {
 	viewsPorts
 }
 
-var (
-	_ views.Host = viewsHost{}
-	// The page tool and the owner pause/resume action reach these through optional assertions, so the main Host does
-	// not require them. The old root adapter implemented both and they must stay present.
-	_ interface {
-		StartingPageScope(ctx context.Context, machine, session string) (outward, routine, starting bool)
-	} = viewsHost{}
-	_ interface {
-		PageRoutineAccessChanged(ctx context.Context)
-	} = viewsHost{}
-)
+var _ views.Host = viewsHost{}
 
 func (h viewsHost) AgentCallerSpace(ctx context.Context, machine string, self string) string {
 	return h.viewsPorts.AgentCallerSpace(ctx, machine, self)
-}
-
-func (h viewsHost) ArmPageRoutine(ctx context.Context, id string, routineID string, now time.Time) {
-	h.viewsPorts.ArmPageRoutine(ctx, id, routineID, now)
 }
 
 func (h viewsHost) AssistantID() string { return h.viewsPorts.AssistantID() }
 
 func (h viewsHost) BroadcastFeedItem(ctx context.Context, conversation string, item assistantwire.FeedItem) {
 	h.viewsPorts.BroadcastFeedItem(ctx, conversation, item)
-}
-
-func (h viewsHost) BusyTaskRun(ctx context.Context, id string, err error) (proto.Session, bool) {
-	return h.viewsPorts.BusyTaskRun(ctx, id, err)
 }
 
 func (h viewsHost) CanonicalMachine(machine string) string {
@@ -208,36 +192,12 @@ func (h viewsHost) OwnerWordsProgress() modapi.OwnerWordsProgressPort {
 	return h.viewsPorts.OwnerWordsProgress()
 }
 
-func (h viewsHost) PageRoutineAccessChanged(ctx context.Context) {
-	h.viewsPorts.PageRoutineAccessChanged(ctx)
-}
-
-func (h viewsHost) PageRoutineDeleted(ctx context.Context, id string, routineID string) {
-	h.viewsPorts.PageRoutineDeleted(ctx, id, routineID)
-}
-
-func (h viewsHost) PageRoutineGrant(ctx context.Context, machine string, session string, id string, routinePage string, action string, pageID string, listing bool) (*db.AssistantPageRow, string, string, string, error) {
-	return h.viewsPorts.PageRoutineGrant(ctx, machine, session, id, routinePage, action, pageID, listing)
-}
-
-func (h viewsHost) PageRoutineOf(ctx context.Context, machine string, session string) (string, string, bool, error) {
-	return h.viewsPorts.PageRoutineOf(ctx, machine, session)
-}
-
-func (h viewsHost) PageRoutineRemoved(ctx context.Context, id string, routineID string) {
-	h.viewsPorts.PageRoutineRemoved(ctx, id, routineID)
-}
-
-func (h viewsHost) PageRoutineRestored(ctx context.Context, id string, routineID string) {
-	h.viewsPorts.PageRoutineRestored(ctx, id, routineID)
-}
-
-func (h viewsHost) PageRoutineRule(ctx context.Context, id string, l i18n.Lang) string {
-	return h.viewsPorts.PageRoutineRule(ctx, id, l)
-}
-
-func (h viewsHost) PageRoutineTimes(ctx context.Context, id string) (time.Time, time.Time, time.Time, bool) {
-	return h.viewsPorts.PageRoutineTimes(ctx, id)
+func (h viewsHost) PageRoutines() views.PageRoutines {
+	pr := h.viewsPorts.PageRoutines()
+	if pr == nil {
+		panic("assembly.viewsHost: nil PageRoutines collaborator")
+	}
+	return pr
 }
 
 func (h viewsHost) PendingInteractionsForSession(machine string, session string) []proto.Interaction {
@@ -254,10 +214,6 @@ func (h viewsHost) ReadTimelineImportanceItems(ctx context.Context, machine stri
 
 func (h viewsHost) RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string) {
 	return h.viewsPorts.RedactedNotice(ctx, l, space)
-}
-
-func (h viewsHost) RoutineConversation(ctx context.Context, machine string, session string) (bool, error) {
-	return h.viewsPorts.RoutineConversation(ctx, machine, session)
 }
 
 func (h viewsHost) RunTaskNow(ctx context.Context, id string, now time.Time) (proto.Session, error) {

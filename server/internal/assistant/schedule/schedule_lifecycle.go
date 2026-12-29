@@ -22,6 +22,8 @@ func historyResponse(runs []ScheduleRun) map[string]any {
 	for i := range runs {
 		runs[i].Of, runs[i].WatchExtendedUntil = time.Time{}, time.Time{}
 		runs[i].StreakDeferred = false
+		runs[i].StateClaim = runStateClaim{}
+		runs[i].QuestionChecks = checkBatch{}
 		if !runs[i].Phase.Unresolved() && !runs[i].DeliveryUnknown {
 			final = append(final, runs[i])
 		}
@@ -105,14 +107,29 @@ func (c *Component) runSucceeded(ctx context.Context, run ScheduleRun, s proto.S
 	if reason := runClosureFailure(s, items); reason != "" {
 		return reject(reason)
 	}
+	if key != "" && !matchesRun(items, run, key) {
+		if idx, _ := latestRunPromptFor(items, key, run.ID); idx < 0 {
+			if window := c.readTaskStateHistoryWindow(ctx, run.MachineID, run.SessionID, key, run.ID); window.read && len(window.items) > 0 {
+				if turn, current := currentRunEvidenceSliceFor(window.items, key, run.ID); current && len(turn) > 0 {
+					items = turn
+					if turnAPIError(items) != "" {
+						return reject("reply_api_error")
+					}
+					if reason := runClosureFailure(s, items); reason != "" {
+						return reject(reason)
+					}
+				}
+			}
+		}
+	}
 	if matchesRun(items, run, key) {
 		if !runOutput(items) {
 			return reject("missing_output")
 		}
 	} else if key == "" {
 		return reject("prompt_mismatch")
-	} else if !currentRunSuccessOutput(items, key) {
-		if _, current := currentRunEvidenceSlice(items, key); !current {
+	} else if !currentRunSuccessOutputFor(items, key, run.ID) {
+		if _, current := currentRunEvidenceSliceFor(items, key, run.ID); !current {
 			return reject("prompt_mismatch")
 		}
 		return reject("incomplete_output")
@@ -303,6 +320,12 @@ func (c *Component) ReconcileRun(ctx context.Context, machine, sid string) {
 		}
 		if !c.stillEnded(ctx, machine, sid, items) {
 			return
+		}
+		if text == "" && runOutput(items) {
+			var known bool
+			if text, known = c.questionCheckFailure(ctx, r); !known {
+				return
+			}
 		}
 		r.DeliveryUnknown = false // the exact injected prompt and its end prove delivery
 		switch {

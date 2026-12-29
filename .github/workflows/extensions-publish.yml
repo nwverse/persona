@@ -72,7 +72,8 @@ jobs:
             echo "Manual publication requires confirm_cutover=true." >&2
             exit 1
           fi
-      - name: Require the checked-out commit to be the current main tip
+      - name: Check whether the checked-out commit is already the current main tip
+        id: main-tip
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -82,8 +83,38 @@ jobs:
             echo "Unexpected refs/heads/main tip SHA: '$main_sha'." >&2
             exit 1
           fi
-          if [ "$GITHUB_SHA" != "$main_sha" ]; then
-            echo "Publication must run from the current refs/heads/main tip ($main_sha), got $GITHUB_SHA." >&2
+          echo "main_sha=$main_sha" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_SHA" = "$main_sha" ]; then
+            echo "exact_match=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exact_match=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.main-tip.outputs.exact_match != 'true'
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Verify extension publish paths match the current main tip
+        if: steps.main-tip.outputs.exact_match != 'true'
+        env:
+          MAIN_SHA: ${{ steps.main-tip.outputs.main_sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --filter=blob:none origin "$MAIN_SHA"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "$MAIN_SHA"; then
+            echo "Publication commit $GITHUB_SHA is not an ancestor of refs/heads/main ($MAIN_SHA)." >&2
+            exit 1
+          fi
+          changed="$(git diff --name-only "$GITHUB_SHA" "$MAIN_SHA" -- \
+            extensions \
+            pluginkit \
+            catalog/l10n.json \
+            scripts/extensions \
+            .github/workflows/extensions-publish.yml)"
+          if [ -n "$changed" ]; then
+            echo "Extension publication paths changed between $GITHUB_SHA and refs/heads/main ($MAIN_SHA):" >&2
+            printf '%s\n' "$changed" >&2
             exit 1
           fi
 
@@ -116,6 +147,24 @@ jobs:
         run: |
           curl -fsSL https://raw.githubusercontent.com/nwverse/persona-extensions/main/persona-extensions.json \
             -o persona-extensions.json
+      - name: Fetch last published source commit and deferred baselines for change detection
+        run: |
+          set -euo pipefail
+          # Partial publishes carry per-extension baseline commits older than generation.source_commit;
+          # diff detection must reach each one so a failed extension keeps its retry window.
+          shas=$(python3 -I -c '
+          import json
+          w = json.load(open("persona-extensions.json"))
+          generation = json.loads(w["payload"]).get("generation", {})
+          values = [generation.get("source_commit", "")]
+          values += [baseline for baseline in generation.get("deferred_extensions", {}).values() if baseline]
+          print("\n".join(sorted(set(values))))')
+          for sha in $shas; do
+            if [ -n "$sha" ]; then
+              # Blobless fetch provides the prior tree; diff only needs names and fetches blobs on demand.
+              git fetch --no-tags --filter=blob:none origin "$sha"
+            fi
+          done
       - name: Verify extension manifests and layout
         run: |
           python3 -I scripts/extensions/check-layout.py
@@ -133,6 +182,11 @@ jobs:
             --confirm-cutover \
             --mode "$MODE" \
             --output "$RUNNER_TEMP/packages"
+      - name: Report skipped extensions in the job summary
+        if: always()
+        run: |
+          python3 -I scripts/extensions/publish-oci.py report \
+            --plan "$RUNNER_TEMP/packages/plan.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -171,6 +225,23 @@ jobs:
         run: |
           curl -fsSL https://raw.githubusercontent.com/nwverse/persona-extensions/main/persona-extensions.json \
             -o persona-extensions.json
+      - name: Fetch last published source commit and deferred baselines for plan recomputation
+        run: |
+          set -euo pipefail
+          # Partial publishes carry per-extension baseline commits older than generation.source_commit;
+          # plan recomputation must reach each one so a failed extension keeps its retry window.
+          shas=$(python3 -I -c '
+          import json
+          w = json.load(open("persona-extensions.json"))
+          generation = json.loads(w["payload"]).get("generation", {})
+          values = [generation.get("source_commit", "")]
+          values += [baseline for baseline in generation.get("deferred_extensions", {}).values() if baseline]
+          print("\n".join(sorted(set(values))))')
+          for sha in $shas; do
+            if [ -n "$sha" ]; then
+              git fetch --no-tags --filter=blob:none origin "$sha"
+            fi
+          done
       - name: Resolve package plan run id
         id: package-run
         env:
@@ -282,8 +353,7 @@ jobs:
             exit 1
           fi
           key_file="$RUNNER_TEMP/deploy_key"
-          cleanup() { rm -f "$key_file"; }
-          trap cleanup EXIT
+          trap 'rm -f "$key_file"' EXIT
           printf '%s\n' "$EXTENSION_INDEX_DEPLOY_KEY" > "$key_file"
           chmod 600 "$key_file"
           export GIT_SSH_COMMAND="ssh -i $key_file -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
@@ -327,3 +397,11 @@ jobs:
           echo "Direct distribution push failed for a non-ruleset reason:" >&2
           cat "$RUNNER_TEMP/dist-push.log" >&2
           exit "$push_status"
+      # Healthy extensions have already been signed and mirrored above. Only now fail the run so
+      # per-extension build/push failures are visible without blocking the healthy catalog sync.
+      - name: Fail after catalog sync if any extension was skipped
+        if: always()
+        env:
+          PLAN_PATH: ${{ runner.temp }}/package-plan/plan.json
+        run: |
+          python3 -I scripts/extensions/publish-oci.py report --plan "$PLAN_PATH" --fail

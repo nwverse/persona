@@ -452,8 +452,10 @@ test('Wave43D Area 3: Blocked claude_bg archive/delete (#26069), optimistic arch
   assert.match(archivedSheetSrc, /setConversationArchived\?\.\(row\.machine,\s*id,\s*false\)/);
   assert.match(archivedSheetSrc, /setConversationArchived\?\.\(row\.machine,\s*id,\s*true\)/);
   const autoSheetSrc = readEts('components/AutoConversationsSheet.ets');
-  assert.match(autoSheetSrc, /setConversationArchived\?\.\(row\.machine,\s*sid,\s*true\)/);
-  assert.match(autoSheetSrc, /setConversationArchived\?\.\(row\.machine,\s*sid,\s*false\)/);
+  assert.match(autoSheetSrc, /await this\.actions\.archive\(this\.targetOf\(row\)\)/);
+  assert.match(autoSheetSrc, /this\.actions\.undoEntry\(undoEntry\)/);
+  assert.doesNotMatch(autoSheetSrc, /owner\.repo\(\)\.call\(/);
+  assert.doesNotMatch(autoSheetSrc, /setConversationArchived/);
   const allActionsSrc = readEts('models/AllChatActions.ets');
   assert.match(allActionsSrc, /setConversationArchived\?\.\(target\.machine,target\.session,true\)/);
   assert.match(allActionsSrc, /setConversationArchived\?\.\(target\.machine,target\.session,false\)/);
@@ -488,6 +490,7 @@ test('Wave43D Area 3: Blocked claude_bg archive/delete (#26069), optimistic arch
   const m1 = ResourceRow.from({ id: 'm1', manager: 'work', name: 'M1', online: true, trust: 'personal' }, 'machine');
   const wsClient = {
     connected: true,
+    viewerRole: 'full',
     demo: false,
     profile: { id: 'hub-1', manager: 'work' },
     machines: [m1],

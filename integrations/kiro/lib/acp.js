@@ -26,10 +26,11 @@ export function acpArgs(effort, agent) {
 }
 
 export class KiroAcp {
-  constructor({ bin, args = ACP_ARGS, cwd, env, onUpdate, onNotify, onPermission, onExit }) {
+  constructor({ bin, args = ACP_ARGS, before = [], cwd, env, onUpdate, onNotify, onPermission, onExit }) {
     this.processGroup = process.platform !== 'win32'
     const { command, args: commandArgs } = launch(bin, args)
-    const child = spawn(command, commandArgs, {
+    const argv = [...before, command, ...commandArgs] // before: what the node puts in front (rt.visitorRun)
+    const child = spawn(argv.shift(), argv, {
       cwd, env, detached: this.processGroup, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     })
     this.child = child
@@ -182,9 +183,17 @@ export class KiroAcp {
   signal(signal) {
     const pid = this.child.pid
     if (!pid) return
+    if (this.processGroup) {
+      try {
+        process.kill(-pid, signal)
+        return
+      } catch (error) {
+        if (error.code === 'ESRCH') return
+        if (error.code !== 'EPERM') throw error
+      }
+    }
     try {
-      if (this.processGroup) process.kill(-pid, signal)
-      else this.child.kill(signal)
+      this.child.kill(signal)
     } catch (error) {
       if (error.code !== 'ESRCH') throw error
     }

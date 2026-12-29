@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { sessionRowKey } from "./child-sessions";
 import { forgetForwards } from "./forward-memory";
-import { forwardBlocks, takesForward, targetDetail, targetTitle, type TargetBlock } from "./forward-targets";
+import { forwardBlocks, keyOf, takesForward, targetDetail, targetTitle, type TargetBlock } from "./forward-targets";
 import type { SidebarGroupOrder } from "./sidebar-order";
 import type { Session } from "./types";
 
@@ -30,11 +30,11 @@ const machines = [
 const at = (id: string) => all.find((s) => s.session_id === id)!;
 const byLatest = (a: Session, b: Session) => (b.updated_at ?? "").localeCompare(a.updated_at ?? "");
 
-const blocks = (o: { agents?: SidebarGroupOrder[] | null; persona?: Parameters<typeof forwardBlocks>[0]["persona"]; query?: string; sessions?: Session[] } = {}) =>
+const blocks = (o: { agents?: SidebarGroupOrder[] | null; persona?: Parameters<typeof forwardBlocks>[0]["persona"]; query?: string; sessions?: Session[]; from?: string; main?: string } = {}) =>
   forwardBlocks({
     all: o.sessions ?? all,
-    from: "macbook/here",
-    main: "server/main",
+    from: o.from ?? "macbook/here",
+    main: o.main ?? "server/main",
     persona: o.persona ?? { groups: [], rest: [] },
     agents: o.agents ?? null,
     machines,
@@ -66,6 +66,25 @@ describe("Forward to's lists", () => {
     });
     expect(titles(b, "agents")).toEqual(["Pinned"]);
     expect(ids(b, "agents")).toEqual(["a/worker", "worker"]);
+  });
+
+  it("match source and main by canonical identity for colliding slash ids, leaving out only themselves", () => {
+    const source = session("studio/eu", "writer", 100);
+    const other = session("studio", "eu/writer", 200);
+    const canonical = sessionRowKey("studio/eu", "writer", "");
+    expect(keyOf(source)).toBe(keyOf(other));
+    // only the source chat is left out; the colliding worker still takes the forward
+    expect(ids(blocks({ sessions: [source, other], from: canonical }))).toEqual(["eu/writer"]);
+    expect(takesForward(source, canonical, false, () => true)).toBe(false);
+    expect(takesForward(other, canonical, false, () => true)).toBe(true);
+    // both colliding workers are listed when the forward comes from another chat
+    expect(ids(blocks({ sessions: [source, other, session("macbook", "src", 300)], from: "macbook/src" }))).toEqual(["eu/writer", "writer"]);
+    // the main chat is matched canonically too, so its colliding chat stays listed
+    const main = session("studio/eu", "writer", 100, { assistant: true });
+    const colliding = session("studio", "eu/writer", 90, { assistant: true });
+    expect(ids(blocks({ sessions: [main, colliding], main: canonical }))).toEqual(["eu/writer"]);
+    // a non-slash raw key still matches (backward compatibility)
+    expect(takesForward(all[1], "macbook/here", false, () => true)).toBe(true);
   });
 
   it("leave out this chat, the main chat, Health, archived, read-only and an ended or offline computer's Agent, and a group left empty", () => {

@@ -427,8 +427,10 @@ func (s *Store) PublishedGen() uint64 {
 // duplicating cold historical domains. Call with the store's lock held.
 func (s *Store) ReadProjection(now time.Time) *State {
 	s.publishedGen++
+	s.S.ensureReadCacheLocked()
 	out := s.S.ReadProjection(now)
 	out.readOnlyProjection = true
+	out.fastSeenSaveSeq = s.saveSeq
 	if out.Graph != nil {
 		out.Graph.SealSnapshot()
 	}
@@ -437,6 +439,60 @@ func (s *Store) ReadProjection(now time.Time) *State {
 		out.Items = map[string]*Item{}
 	}
 	return out
+}
+
+// ReadProjectionNoPublish returns a read-only projection without advancing publishedGen, tagged with
+// Store.saveSeq (used by RunFast when no published Live snapshot exists yet). Call with the store's lock held.
+func (s *Store) ReadProjectionNoPublish(now time.Time) *State {
+	if s == nil || s.S == nil {
+		return &State{Version: Version}
+	}
+	out := s.S.ReadProjection(now)
+	out.fastSeenSaveSeq = s.saveSeq
+	return out
+}
+
+// ReadServeProjection returns the immutable snapshot published to serving
+// readers. When lazy ledgers are active, it enforces the heavy-ledger boundary:
+// the hot graph index is refreshed before clearing the full graph, items are
+// omitted, and proposals are reduced to lightweight display summaries marked as
+// slimmed (review pages load full proposals on demand). Non-lazy stores keep
+// the full ReadProjection behavior unchanged. Call with the store lock held.
+func (s *Store) ReadServeProjection(now time.Time) *State {
+	if !s.LazyLedgersActive() {
+		return s.ReadProjection(now)
+	}
+	if s.S.Graph != nil && s.openOpts.BuildGraphHotIndex != nil {
+		s.refreshGraphHotIndexFromLoadedLocked()
+	}
+	out := s.ReadProjection(now)
+	out.Graph = nil
+	out.Items = nil
+	out.proposalsSlimmed = true
+	if len(out.Proposals) > 0 {
+		summaries := make([]*Proposal, len(out.Proposals))
+		for i, p := range out.Proposals {
+			summaries[i] = proposalSummary(p)
+		}
+		out.Proposals = summaries
+	}
+	return out
+}
+
+// proposalSummary copies the display metadata of a proposal while dropping
+// the large payloads (change parameters, evidence, free-form detail and apply
+// logs) that belong to the lazily loaded proposal ledger.
+func proposalSummary(p *Proposal) *Proposal {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Change = nil
+	cp.Detail = ""
+	cp.LastEvidenceAt = max(p.LastEvidenceAt, EvidenceDay(p.Evidence))
+	cp.Evidence = nil
+	cp.ApplyLog = ""
+	return &cp
 }
 
 // MutateEntry returns a writable *entry.Entry for id under the Copy-on-Write contract:
@@ -458,9 +514,11 @@ func (s *Store) MutateEntry(id string) *entry.Entry {
 	s.HydrateEntryFullLocked(id)
 	e = s.S.Entries[id]
 	if s.publishedGen == 0 || e.Gen() > s.publishedGen {
+		e.ClearFullTextPrivacyHints()
 		return e
 	}
 	cp := e.Clone()
+	cp.ClearFullTextPrivacyHints()
 	cp.SetGen(s.publishedGen + 1)
 	s.S.Entries[id] = cp
 	s.propagateEntryLazyPtrLocked(id, e, cp)
@@ -474,6 +532,7 @@ func (s *Store) PutNewEntry(e *entry.Entry) {
 		return
 	}
 	s.deleteEntryLazyKeysLocked(e.ID)
+	e.ClearFullTextPrivacyHints()
 	if s.publishedGen > 0 {
 		e.SetGen(s.publishedGen + 1)
 	}
@@ -634,6 +693,8 @@ func (s *State) ReadProjection(now time.Time) *State {
 		AuthoritativeReadEpochs: maps.Clone(s.AuthoritativeReadEpochs),
 		SessionBackfillVersion:  s.SessionBackfillVersion,
 		ProvenanceCacheVersion:  s.ProvenanceCacheVersion,
+		DomainRelabelVersion:    s.DomainRelabelVersion,
+		privacyIdx:              s.privacyIdx,
 		Readings:                slices.Clone(s.Readings),
 		Exits:                   CloneExits(s.Exits),
 		Contacts:                s.Contacts,
@@ -650,6 +711,7 @@ func (s *State) ReadProjection(now time.Time) *State {
 		msLazy:                  s.msLazy,
 		coldLazy:                s.coldLazy,
 		transient:               &serveTransientCache{},
+		readCache:               s.readCache,
 		graphHot:                s.graphHot,
 		latestFunnelDay:         s.latestFunnelDay,
 		latestFunnelToks:        maps.Clone(s.latestFunnelToks),

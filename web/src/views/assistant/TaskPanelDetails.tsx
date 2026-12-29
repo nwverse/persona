@@ -4,12 +4,14 @@ import { useTodoCompletion } from "../../features/tasks/todo-actions";
 import { useReachableTask } from "../../features/tasks/todo-reads";
 import { t } from "../../i18n";
 import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
+import { closeGuardMessageKey, closeGuardOf } from "../../lib/close-guard";
 import { useSidebarDerivedNav } from "../../lib/labs";
 import { defaultManager } from "../../lib/manager-choice";
 import { href, onLinkClick } from "../../lib/router";
 import { resolveTodoOriginConversation, sessionRelationRoute } from "../../lib/session-relations";
 import { useStore } from "../../lib/store";
-import { openMergePRs, triage, checksAsOpen } from "../../lib/todo-triage";
+import { openMergePRs, triage } from "../../lib/todo-triage";
+import { checksAsOpen } from "../../lib/todo-blockers";
 import type { Todo } from "../../lib/todos";
 import { Button } from "../../ui/atoms";
 import { DisclosureSection } from "../../ui/DisclosureSection";
@@ -120,25 +122,6 @@ export default function TaskPanelDetails({ todo, glance, current, decision, veri
       </TaskStoryScene>
     </div>
   );
-}
-
-function closeGuardOf(todo: Todo) {
-  return todo.close_guard ?? todo.view?.close_guard;
-}
-
-function closeGuardMessageKey(code: string): string {
-  switch (code) {
-    case "outside_decision_pending":
-      return "assistant-taskpanel.close_guard_outside_decision";
-    case "investigation_review_required":
-      return "assistant-taskpanel.close_guard_investigation_review";
-    case "investigation_findings_open":
-      return "assistant-taskpanel.close_guard_investigation_findings";
-    case "investigation_handoff_open":
-      return "assistant-taskpanel.close_guard_investigation_handoff";
-    default:
-      return "assistant-taskpanel.close_guard_generic";
-  }
 }
 
 /** A folded section's one line: its name, with room for a finger. */

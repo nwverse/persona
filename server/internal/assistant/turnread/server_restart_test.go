@@ -256,3 +256,82 @@ func TestFetchLastTurnsNeutralServerRestartEndToEnd(t *testing.T) {
 		})
 	}
 }
+
+func TestFetchLastTurnsRejectsPartialOrFallbackPages(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC)
+	tDone := t0.Add(5 * time.Minute)
+	tRestart := tDone.Add(time.Minute)
+	const fullRestart = "All your subagents and background tasks have been stopped due to server restart."
+	restartItem := proto.Item{
+		ID: "3@x#0", Seq: 3, Role: "system", Kind: proto.KindNotice, Text: fullRestart, TS: tRestart,
+		Task: &proto.TaskNote{Kind: "task", Status: "", Title: fullRestart, Detail: "[Notice] " + fullRestart},
+	}
+	onePrompt := []proto.Item{
+		{ID: "1@x#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Fix.", TS: t0},
+		{ID: "2@x#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "Fixed.", TS: tDone},
+		{ID: "2@x#turn_duration", Seq: 2, Role: "system", Kind: "turn_duration", TS: tDone, TurnDuration: &proto.TurnDuration{Source: "agy_turn_end"}},
+		restartItem,
+	}
+	twoPromptsTail := []proto.Item{
+		{ID: "3@x#0", Seq: 3, Role: "user", Kind: proto.KindText, Text: "Follow up.", TS: tDone.Add(-time.Minute)},
+		{ID: "4@x#0", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "Done.", TS: tDone},
+		{ID: "4@x#turn_duration", Seq: 4, Role: "system", Kind: "turn_duration", TS: tDone, TurnDuration: &proto.TurnDuration{Source: "agy_turn_end"}},
+		{ID: "5@x#0", Seq: 5, Role: "system", Kind: proto.KindNotice, Text: fullRestart, TS: tRestart,
+			Task: &proto.TaskNote{Kind: "task", Status: "", Title: fullRestart, Detail: "[Notice] " + fullRestart}},
+	}
+	twoPromptsEarlier := []proto.Item{
+		{ID: "1@x#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Start.", TS: t0},
+		{ID: "2@x#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "First done.", TS: t0.Add(time.Minute)},
+		{ID: "2@x#turn_duration", Seq: 2, Role: "system", Kind: "turn_duration", TS: t0.Add(time.Minute), TurnDuration: &proto.TurnDuration{Source: "agy_turn_end"}},
+	}
+
+	for _, tc := range []struct {
+		name             string
+		firstPartial     bool
+		firstFallback    bool
+		backfillFallback bool
+	}{
+		{"first_page_partial", true, false, false},
+		{"first_page_fallback", false, true, false},
+		{"backfill_page_fallback", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := platformtest.NewBase(t)
+			base.SetSessions("box", proto.Session{
+				MachineID: "box", SessionID: "agy-1", Agent: "agy",
+				Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: tRestart,
+			})
+			base.HandleCalls(func(_ context.Context, _ string, method string, params any) (any, error) {
+				if method != assistantwire.DeviceSessionItems {
+					return nil, fmt.Errorf("unexpected method %s", method)
+				}
+				raw, _ := json.Marshal(params)
+				var p struct {
+					BeforeSeq int `json:"before_seq"`
+				}
+				_ = json.Unmarshal(raw, &p)
+				if tc.backfillFallback {
+					if p.BeforeSeq > 0 {
+						return map[string]any{"items": twoPromptsEarlier, "has_more": false, "history": "h1", "fallback": true}, nil
+					}
+					return map[string]any{"items": twoPromptsTail, "has_more": true, "history": "h1"}, nil
+				}
+				return map[string]any{
+					"items":    onePrompt,
+					"has_more": false,
+					"history":  "h1",
+					"partial":  tc.firstPartial,
+					"fallback": tc.firstFallback,
+				}, nil
+			})
+
+			_, items, err := turnread.FetchLastTurns(t.Context(), base, "box", "agy-1", 1)
+			if err != nil {
+				t.Fatalf("FetchLastTurns: %v", err)
+			}
+			if !transcript.HasOpenTurn(items) {
+				t.Fatalf("%s: restart notice must NOT be dropped on partial/fallback page (items=%d)", tc.name, len(items))
+			}
+		})
+	}
+}

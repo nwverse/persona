@@ -393,3 +393,316 @@ func TestResolveNeutralServerRestartPaged(t *testing.T) {
 		})
 	}
 }
+
+func TestSendMessageChildrenIncompleteReceiptFailsClosed(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC)
+	tDone := t0.Add(10 * time.Minute)
+	tRestart := tDone.Add(time.Minute)
+	const child1 = "22222222-3333-4444-8555-666666666666"
+	const child2 = "33333333-4444-4555-8666-777777777777"
+	const fullRestart = "All your subagents and background tasks have been stopped due to server restart."
+
+	restartItem := proto.Item{
+		ID: "r1", Seq: 9, Role: "system", Kind: proto.KindNotice, Text: fullRestart, TS: tRestart,
+		Task: &proto.TaskNote{Kind: "task", Status: "", Title: fullRestart, Detail: "[Notice] " + fullRestart},
+	}
+
+	// Base: child1 launched and completed, then parent sends to @children before turn ends and server restarts.
+	buildTranscript := func(recipientArg string, receipt proto.Item, extraAfter ...proto.Item) []proto.Item {
+		items := []proto.Item{
+			{ID: "1@x#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Run worker.", TS: t0},
+			{ID: "2@x#0", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Agent", ToolUseID: "c1", TS: t0.Add(time.Second)},
+			{ID: "3@x#0", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "c1",
+				Text: "Created the following subagent:\n{\"conversationId\":\"" + child1 + "\"}\nThe subagent will send you a message when it has completed.", TS: t0.Add(2 * time.Second)},
+			{ID: "4@x#0", Seq: 4, Role: "system", Kind: proto.KindNotice, Text: "Subagent done", Task: &proto.TaskNote{Kind: "agent", Status: "completed", TaskID: child1}, TS: t0.Add(time.Minute)},
+			{ID: "5@x#0", Seq: 5, Role: "assistant", Kind: proto.KindToolUse, ToolName: "send_message", ToolUseID: "s1",
+				ToolInput: json.RawMessage(fmt.Sprintf(`{"Recipient":%s,"Message":"resume"}`, recipientArg)), TS: t0.Add(2 * time.Minute)},
+			receipt,
+		}
+		items = append(items, extraAfter...)
+		items = append(items,
+			proto.Item{ID: "8@x#0", Seq: 8, Role: "assistant", Kind: proto.KindText, Text: "Sent resume.", TS: tDone},
+			proto.Item{ID: "8@x#turn_duration", Seq: 8, Role: "system", Kind: "turn_duration", TS: tDone, TurnDuration: &proto.TurnDuration{Source: "agy_turn_end"}},
+			restartItem,
+		)
+		return items
+	}
+
+	for _, tc := range []struct {
+		name      string
+		recipient string
+		receipt   proto.Item
+		extra     []proto.Item
+		wantOpen  bool
+	}{
+		{
+			name:      "children_receipt_clipped_full_size_refuses",
+			recipient: `"@children"`,
+			receipt: proto.Item{
+				ID: "6@x#0", Seq: 6, Role: "user", Kind: proto.KindToolResult, ToolUseID: "s1",
+				Text: "Message sent to 2 subagents: " + child1 + ", ...", FullSize: 30000, TS: t0.Add(3 * time.Minute),
+			},
+			wantOpen: true,
+		},
+		{
+			name:      "children_receipt_truncated_notice_refuses",
+			recipient: `"\"@children\""`,
+			receipt: proto.Item{
+				ID: "6@x#0", Seq: 6, Role: "user", Kind: proto.KindToolResult, ToolUseID: "s1",
+				Text: "The tool's output was truncated due to being too long.", TS: t0.Add(3 * time.Minute),
+			},
+			wantOpen: true,
+		},
+		{
+			name:      "children_receipt_unparseable_refuses",
+			recipient: `"@children"`,
+			receipt: proto.Item{
+				ID: "6@x#0", Seq: 6, Role: "user", Kind: proto.KindToolResult, ToolUseID: "s1",
+				Text: "Delivered to active children.", TS: t0.Add(3 * time.Minute),
+			},
+			wantOpen: true,
+		},
+		{
+			name:      "children_receipt_count_short_refuses",
+			recipient: `"@children"`,
+			receipt: proto.Item{
+				ID: "6@x#0", Seq: 6, Role: "user", Kind: proto.KindToolResult, ToolUseID: "s1",
+				Text: "Message sent to 2 subagents: " + child1 + ".", TS: t0.Add(3 * time.Minute),
+			},
+			extra: []proto.Item{
+				{ID: "7@x#0", Seq: 7, Role: "system", Kind: proto.KindNotice, Text: "Subagent 1 done again", Task: &proto.TaskNote{Kind: "agent", Status: "completed", TaskID: child1}, TS: t0.Add(4 * time.Minute)},
+			},
+			wantOpen: true,
+		},
+		{
+			name:      "children_receipt_zero_delivered_accepts",
+			recipient: `"@children"`,
+			receipt: proto.Item{
+				ID: "6@x#0", Seq: 6, Role: "user", Kind: proto.KindToolResult, ToolUseID: "s1",
+				Text: "Message sent to 0 subagents.", TS: t0.Add(3 * time.Minute),
+			},
+			wantOpen: false,
+		},
+		{
+			name:      "children_receipt_complete_and_both_reported_accepts",
+			recipient: `"@children"`,
+			receipt: proto.Item{
+				ID: "6@x#0", Seq: 6, Role: "user", Kind: proto.KindToolResult, ToolUseID: "s1",
+				Text: "Output:\nMessage sent to 2 subagents: " + child1 + ", " + child2 + ".", TS: t0.Add(3 * time.Minute),
+			},
+			extra: []proto.Item{
+				{ID: "7a@x#0", Seq: 7, Role: "system", Kind: proto.KindNotice, Text: "Subagent 1 done", Task: &proto.TaskNote{Kind: "agent", Status: "completed", TaskID: child1}, TS: t0.Add(4 * time.Minute)},
+				{ID: "7b@x#0", Seq: 7, Role: "system", Kind: proto.KindNotice, Text: "Subagent 2 done", Task: &proto.TaskNote{Kind: "agent", Status: "completed", TaskID: child2}, TS: t0.Add(5 * time.Minute)},
+			},
+			wantOpen: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := buildTranscript(tc.recipient, tc.receipt, tc.extra...)
+			resolved := ResolveNeutralServerRestart(context.Background(), items, false, "h1", nil, nil)
+			if got := HasOpenTurn(resolved); got != tc.wantOpen {
+				t.Fatalf("%s: HasOpenTurn = %v, want %v", tc.name, got, tc.wantOpen)
+			}
+		})
+	}
+}
+
+func TestAgyShortTaskIDAndCortexStepStatus(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC)
+	tDone := t0.Add(5 * time.Minute)
+	tRestart := tDone.Add(time.Minute)
+	const convID = "11111111-2222-4333-8444-555555555555"
+	const fullRestart = "All your subagents and background tasks have been stopped due to server restart."
+	restartItem := proto.Item{
+		ID: "7@x#0", Seq: 7, Role: "system", Kind: proto.KindNotice, Text: fullRestart, TS: tRestart,
+		Task: &proto.TaskNote{Kind: "task", Status: "", Title: fullRestart, Detail: "[Notice] " + fullRestart},
+	}
+
+	buildTaskCase := func(toolCall, toolRes proto.Item) []proto.Item {
+		return []proto.Item{
+			{ID: "1@x#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Run build.", TS: t0},
+			{ID: "2@x#0", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "b1", TS: t0.Add(time.Second)},
+			{ID: "3@x#0", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "b1",
+				Text: "Created At: 2026-12-20T11:00:02Z\nTool is running as a background task with task id: " + convID + "/task-1\nTask Description: build", TS: t0.Add(2 * time.Second)},
+			toolCall,
+			toolRes,
+			{ID: "6@x#0", Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "Build handled.", TS: tDone},
+			{ID: "6@x#turn_duration", Seq: 6, Role: "system", Kind: "turn_duration", TS: tDone, TurnDuration: &proto.TurnDuration{Source: "agy_turn_end"}},
+			restartItem,
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		call     proto.Item
+		res      proto.Item
+		wantOpen bool
+	}{
+		{
+			name: "short_task_id_with_cortex_step_status_done_clears",
+			call: proto.Item{ID: "4@x#0", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolName: "manage_task", ToolUseID: "m1",
+				ToolInput: json.RawMessage(`{"Action":"status","TaskId":"task-1"}`), TS: t0.Add(time.Minute)},
+			res: proto.Item{ID: "5@x#0", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "m1",
+				Text: "Created At: 2026-12-20T11:01:00Z\nCompleted At: 2026-12-20T11:01:00Z\nOutput:\nTask: task-1\nStatus: CORTEX_STEP_STATUS_DONE\nLogs:\nok", TS: t0.Add(time.Minute)},
+			wantOpen: false,
+		},
+		{
+			name: "short_task_id_kill_clears",
+			call: proto.Item{ID: "4@x#0", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolName: "manage_task", ToolUseID: "m1",
+				ToolInput: json.RawMessage(`{"Action":"\"kill\"","TaskId":"\"task-1\""}`), TS: t0.Add(time.Minute)},
+			res: proto.Item{ID: "5@x#0", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "m1",
+				Text: "Task killed.", TS: t0.Add(time.Minute)},
+			wantOpen: false,
+		},
+		{
+			name: "short_task_id_with_cortex_step_status_running_refuses",
+			call: proto.Item{ID: "4@x#0", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolName: "manage_task", ToolUseID: "m1",
+				ToolInput: json.RawMessage(`{"Action":"status","TaskId":"task-1"}`), TS: t0.Add(time.Minute)},
+			res: proto.Item{ID: "5@x#0", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "m1",
+				Text: "Output:\nTask: task-1\nStatus: CORTEX_STEP_STATUS_RUNNING\nLogs:\nworking", TS: t0.Add(time.Minute)},
+			wantOpen: true,
+		},
+		{
+			name: "short_task_id_unrelated_bash_output_refuses",
+			call: proto.Item{ID: "4@x#0", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "m1",
+				ToolInput: json.RawMessage(`{"command":"cat plan/task-1.txt"}`), TS: t0.Add(time.Minute)},
+			res: proto.Item{ID: "5@x#0", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "m1",
+				Text: "Task: task-1\nStatus: done\n", TS: t0.Add(time.Minute)},
+			wantOpen: true,
+		},
+		{
+			name: "short_task_id_unrelated_read_output_refuses",
+			call: proto.Item{ID: "4@x#0", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Read", ToolUseID: "m1",
+				ToolInput: json.RawMessage(`{"file_path":"plan.txt"}`), TS: t0.Add(time.Minute)},
+			res: proto.Item{ID: "5@x#0", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "m1",
+				Text: "Output:\nTask: task-1\nStatus: completed\nOwner: me", TS: t0.Add(time.Minute)},
+			wantOpen: true,
+		},
+		{
+			name: "short_task_id_status_mismatched_task_id_refuses",
+			call: proto.Item{ID: "4@x#0", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolName: "manage_task", ToolUseID: "m1",
+				ToolInput: json.RawMessage(`{"Action":"status","TaskId":"task-9"}`), TS: t0.Add(time.Minute)},
+			res: proto.Item{ID: "5@x#0", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "m1",
+				Text: "Task: task-1\nStatus: CORTEX_STEP_STATUS_DONE", TS: t0.Add(time.Minute)},
+			wantOpen: true,
+		},
+		{
+			name: "short_task_id_kill_not_found_refuses",
+			call: proto.Item{ID: "4@x#0", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolName: "manage_task", ToolUseID: "m1",
+				ToolInput: json.RawMessage(`{"Action":"kill","TaskId":"task-1"}`), TS: t0.Add(time.Minute)},
+			res: proto.Item{ID: "5@x#0", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "m1",
+				Text: "Task task-1 not found.", TS: t0.Add(time.Minute)},
+			wantOpen: true,
+		},
+		{
+			name: "short_task_id_kill_failure_refuses",
+			call: proto.Item{ID: "4@x#0", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolName: "manage_task", ToolUseID: "m1",
+				ToolInput: json.RawMessage(`{"Action":"kill","TaskId":"task-1"}`), TS: t0.Add(time.Minute)},
+			res: proto.Item{ID: "5@x#0", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "m1",
+				Text: "Could not kill task-1: permission denied", TS: t0.Add(time.Minute)},
+			wantOpen: true,
+		},
+		{
+			name: "short_task_id_kill_empty_output_refuses",
+			call: proto.Item{ID: "4@x#0", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolName: "manage_task", ToolUseID: "m1",
+				ToolInput: json.RawMessage(`{"Action":"kill","TaskId":"task-1"}`), TS: t0.Add(time.Minute)},
+			res: proto.Item{ID: "5@x#0", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "m1",
+				Text: "", TS: t0.Add(time.Minute)},
+			wantOpen: true,
+		},
+		{
+			name: "full_task_id_kill_not_found_keeps_main_behavior",
+			call: proto.Item{ID: "4@x#0", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolName: "manage_task", ToolUseID: "m1",
+				ToolInput: json.RawMessage(`{"Action":"kill","TaskId":"` + convID + `/task-1"}`), TS: t0.Add(time.Minute)},
+			res: proto.Item{ID: "5@x#0", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "m1",
+				Text: "Task " + convID + "/task-1 not found.", TS: t0.Add(time.Minute)},
+			wantOpen: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := buildTaskCase(tc.call, tc.res)
+			resolved := ResolveNeutralServerRestart(context.Background(), items, false, "h1", nil, nil)
+			if got := HasOpenTurn(resolved); got != tc.wantOpen {
+				t.Fatalf("%s: HasOpenTurn = %v, want %v", tc.name, got, tc.wantOpen)
+			}
+		})
+	}
+}
+
+func TestAgyShortTaskIDAmbiguousAcrossConversations(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC)
+	tDone := t0.Add(5 * time.Minute)
+	tRestart := tDone.Add(time.Minute)
+	const ownConv = "11111111-2222-4333-8444-555555555555"
+	const otherConv = "99999999-2222-4333-8444-555555555555"
+	const fullRestart = "All your subagents and background tasks have been stopped due to server restart."
+
+	// Two conversations both launched task-2; ownConv/task-2 ended while otherConv/task-2 is still running.
+	buildTwoConvCase := func(call, res proto.Item) []proto.Item {
+		return []proto.Item{
+			{ID: "1@x#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Run tasks.", TS: t0},
+			{ID: "2@x#0", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "b1", TS: t0.Add(time.Second)},
+			{ID: "3@x#0", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "b1",
+				Text: "Tool is running as a background task with task id: " + otherConv + "/task-2\nTask Description: build-other", TS: t0.Add(2 * time.Second)},
+			{ID: "4@x#0", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "b2", TS: t0.Add(3 * time.Second)},
+			{ID: "5@x#0", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "b2",
+				Text: "Tool is running as a background task with task id: " + ownConv + "/task-2\nTask Description: build-own", TS: t0.Add(4 * time.Second)},
+			{ID: "6@x#0", Seq: 6, Role: "system", Kind: proto.KindNotice, Text: "done",
+				Task: &proto.TaskNote{Kind: "task", TaskID: ownConv + "/task-2", Status: "completed"}, TS: t0.Add(30 * time.Second)},
+			call,
+			res,
+			{ID: "9@x#0", Seq: 9, Role: "assistant", Kind: proto.KindText, Text: "Checked.", TS: tDone},
+			{ID: "9@x#turn_duration", Seq: 9, Role: "system", Kind: "turn_duration", TS: tDone, TurnDuration: &proto.TurnDuration{Source: "agy_turn_end"}},
+			{ID: "10@x#0", Seq: 10, Role: "system", Kind: proto.KindNotice, Text: fullRestart, TS: tRestart,
+				Task: &proto.TaskNote{Kind: "task", Status: "", Title: fullRestart, Detail: "[Notice] " + fullRestart}},
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		call     proto.Item
+		res      proto.Item
+		wantOpen bool
+	}{
+		{
+			name: "short_status_after_one_ended_keeps_other_running_task",
+			call: proto.Item{ID: "7@x#0", Seq: 7, Role: "assistant", Kind: proto.KindToolUse, ToolName: "manage_task", ToolUseID: "m1",
+				ToolInput: json.RawMessage(`{"Action":"status","TaskId":"task-2"}`), TS: t0.Add(time.Minute)},
+			res: proto.Item{ID: "8@x#0", Seq: 8, Role: "user", Kind: proto.KindToolResult, ToolUseID: "m1",
+				Text: "Task: task-2\nStatus: CORTEX_STEP_STATUS_DONE", TS: t0.Add(time.Minute)},
+			wantOpen: true,
+		},
+		{
+			name: "short_kill_after_one_ended_keeps_other_running_task",
+			call: proto.Item{ID: "7@x#0", Seq: 7, Role: "assistant", Kind: proto.KindToolUse, ToolName: "manage_task", ToolUseID: "m1",
+				ToolInput: json.RawMessage(`{"Action":"kill","TaskId":"task-2"}`), TS: t0.Add(time.Minute)},
+			res: proto.Item{ID: "8@x#0", Seq: 8, Role: "user", Kind: proto.KindToolResult, ToolUseID: "m1",
+				Text: "Task killed.", TS: t0.Add(time.Minute)},
+			wantOpen: true,
+		},
+		{
+			name: "full_status_for_ended_conv_with_short_reply_keeps_other_running_task",
+			call: proto.Item{ID: "7@x#0", Seq: 7, Role: "assistant", Kind: proto.KindToolUse, ToolName: "manage_task", ToolUseID: "m1",
+				ToolInput: json.RawMessage(`{"Action":"status","TaskId":"` + ownConv + `/task-2"}`), TS: t0.Add(time.Minute)},
+			res: proto.Item{ID: "8@x#0", Seq: 8, Role: "user", Kind: proto.KindToolResult, ToolUseID: "m1",
+				Text: "Task: task-2\nStatus: CORTEX_STEP_STATUS_DONE", TS: t0.Add(time.Minute)},
+			wantOpen: true,
+		},
+		{
+			name: "full_status_for_running_conv_clears_it",
+			call: proto.Item{ID: "7@x#0", Seq: 7, Role: "assistant", Kind: proto.KindToolUse, ToolName: "manage_task", ToolUseID: "m1",
+				ToolInput: json.RawMessage(`{"Action":"status","TaskId":"` + otherConv + `/task-2"}`), TS: t0.Add(time.Minute)},
+			res: proto.Item{ID: "8@x#0", Seq: 8, Role: "user", Kind: proto.KindToolResult, ToolUseID: "m1",
+				Text: "Task: " + otherConv + "/task-2\nStatus: CORTEX_STEP_STATUS_DONE", TS: t0.Add(time.Minute)},
+			wantOpen: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := buildTwoConvCase(tc.call, tc.res)
+			resolved := ResolveNeutralServerRestart(context.Background(), items, false, "h1", nil, nil)
+			if got := HasOpenTurn(resolved); got != tc.wantOpen {
+				t.Fatalf("%s: HasOpenTurn = %v, want %v", tc.name, got, tc.wantOpen)
+			}
+		})
+	}
+}

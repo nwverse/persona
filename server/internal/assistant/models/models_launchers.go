@@ -41,6 +41,7 @@ type launcherMeta struct {
 	Shell    string    `json:"shell,omitempty"`
 	RCFile   string    `json:"rc_file,omitempty"`
 	SyncedAt time.Time `json:"synced_at"`
+	Partial  bool      `json:"partial,omitempty"`
 }
 
 // LauncherSync is how one machine's launchers came in this time, for Settings › Model providers (docs/integrations/launchers.md, “Sync state”):
@@ -149,6 +150,9 @@ type LauncherView struct {
 	// "Launchers are aliases"): clients show it read-only and edit it through the channel, as the launcher routes
 	// refuse to change it on its own (err_alias_read_only). Empty for a launcher of its own.
 	Channel string `json:"channel,omitempty"`
+	// Local and Program (managed): the computer's own CLI and the program it runs (proto.ManagedLauncher).
+	Local   bool   `json:"local,omitempty"`
+	Program string `json:"program,omitempty"`
 	// Managed only: the device scope (docs/integrations/launchers.md "Device scope and on-demand delivery"). LegacyScope:
 	// saved before scopes, read as all (work computers too) + push + use. KeyMachines: the computers with a key of their own.
 	Share         string   `json:"share,omitempty"`
@@ -200,8 +204,8 @@ func launcherView(l StoredLauncher) LauncherView {
 		Models: l.Models, OpusModel: l.OpusModel, SonnetModel: l.SonnetModel, HaikuModel: l.HaikuModel, FableModel: l.FableModel,
 		SubagentForce: l.SubagentForce, HasHeaders: l.HeadersSealed != "", HasEnv: l.EnvSealed != "", Proxy: l.Proxy, NoProxy: l.NoProxy, TimeoutMS: l.TimeoutMS,
 		CompactWindow: l.CompactWindow, MaxContext: l.MaxContext, DisableOneMillionSuffix: l.DisableOneMillionSuffix, Effort: l.Effort, Origin: l.Source,
-		Channel: l.ChannelAlias,
-		Share:   l.share(), ScopeMachines: l.ScopeMachines, RemoteBaseURL: l.RemoteBaseURL, MachineBaseURLs: l.MachineBaseURLs, Delivery: l.delivery(), OwnService: l.ownService(), LegacyScope: l.Share == "",
+		Channel: l.ChannelAlias, Local: l.Local, Program: l.Program,
+		Share: l.share(), ScopeMachines: l.ScopeMachines, RemoteBaseURL: l.RemoteBaseURL, MachineBaseURLs: l.MachineBaseURLs, Delivery: l.delivery(), OwnService: l.ownService(), LegacyScope: l.Share == "",
 		Pi: l.PiAPI() != "" && l.share() != ShareNone, ViaMachine: l.ViaMachine, keySealed: l.KeySealed}
 	if l.Kind == proto.KindFallback {
 		v.Share, v.Delivery, v.OwnService, v.LegacyScope, v.Pi = "", "", "", false, false
@@ -332,6 +336,9 @@ var errManagedLaunchersRead = errors.New("managed provider configuration unavail
 // errChannelsRead: the managed channels, whose aliases are managed launchers too, could not be read.
 var errChannelsRead = errors.New("managed channels unavailable")
 
+// errRuntimeCapsRead: assistant.execution's custom runtimes, which make some channel aliases, could not be read.
+var errRuntimeCapsRead = errors.New("runtime capabilities unavailable")
+
 // ReadStoredLaunchers preserves every raw sealed record for mutation decisions. A missing setting is empty;
 // storage and JSON failures abort the operation. Decryption belongs to consumers that need credentials,
 // so an explicitly replaced or removed corrupt credential remains repairable.
@@ -352,7 +359,11 @@ func (c *Component) ReadStoredLaunchers(ctx context.Context) (list []StoredLaunc
 	if !ok {
 		return nil, errChannelsRead
 	}
-	return WithChannelAliases(list, catalog, c.RuntimeCaps(ctx)), nil
+	caps, ok := c.runtimeCapsKnown(ctx)
+	if !ok {
+		return nil, errRuntimeCapsRead
+	}
+	return WithChannelAliases(list, catalog, caps), nil
 }
 
 // readHiddenLaunchers reads launchers.hidden from the store itself (never a request's memo) for a change to it, made

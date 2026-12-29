@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -124,10 +125,7 @@ func TestOwnershipClaimWriteProtectionAndMemberHubRefusal(t *testing.T) {
 	}
 
 	// 4. Member hub refuses BOTH GET and POST ownership-claim with 409 member_hub (both via memberForward and direct mux).
-	h.mesh.mu.Lock()
-	h.mesh.running = true
-	h.mesh.group = meshGroup{Center: "center-hub-other", Term: 1}
-	h.mesh.mu.Unlock()
+	h.peerComponent().SetRunningGroup(true, federation.Group{Center: "center-hub-other", Term: 1})
 
 	for _, method := range []string{http.MethodGet, http.MethodPost} {
 		req := httptest.NewRequest(method, target, strings.NewReader(`{"verification_id":"v","verification_version":"v","confirmed":true}`))
@@ -146,10 +144,7 @@ func TestOwnershipClaimWriteProtectionAndMemberHubRefusal(t *testing.T) {
 	}
 
 	// Reset to center hub, revoke device -> POST rejected with 403 owner_enrollment_required.
-	h.mesh.mu.Lock()
-	h.mesh.running = false
-	h.mesh.group = meshGroup{}
-	h.mesh.mu.Unlock()
+	h.peerComponent().SetRunningGroup(false, federation.Group{})
 	if _, err := store.WithdrawOwner(ctx, issuer, credID, "admin", "revoked", 1); err != nil {
 		t.Fatal(err)
 	}
@@ -366,10 +361,7 @@ func TestShareBindTurnProofOneTimeAndVerifyDelegationBusHandler(t *testing.T) {
 	}
 
 	// Member hub refuses sharing.verify_delegation!
-	h.mesh.mu.Lock()
-	h.mesh.running = true
-	h.mesh.group = meshGroup{Center: "center-hub-other", Term: 1}
-	h.mesh.mu.Unlock()
+	h.peerComponent().SetRunningGroup(true, federation.Group{Center: "center-hub-other", Term: 1})
 	verAnyMem, _ := h.busRequest(ctx, conn, devicewire.MethodShareVerifyDelegation, verifyParams)
 	verJSONMem, _ := json.Marshal(verAnyMem)
 	var verResMem devicewire.ShareVerifyDelegationResult
@@ -379,10 +371,7 @@ func TestShareBindTurnProofOneTimeAndVerifyDelegationBusHandler(t *testing.T) {
 	}
 
 	// Revoking the device between proof minting and bind_conversation_turn fails live AdmitOwner!
-	h.mesh.mu.Lock()
-	h.mesh.running = false
-	h.mesh.group = meshGroup{}
-	h.mesh.mu.Unlock()
+	h.peerComponent().SetRunningGroup(false, federation.Group{})
 	proofBeforeRevoke := h.mintTurnStartProof(devicesOwner, hashToken(rawTok), devicewire.Caller{
 		Kind: devicewire.CallerKindDevice, Issuer: issuer, CredentialID: devicewire.CredentialID(credID),
 		OwnerSubject: subjA, BindingRevision: 1, AdmissionID: "adm-start-2",
@@ -1096,8 +1085,7 @@ func TestSharePlanStartGrantHubAndPathBAndThreats(t *testing.T) {
 
 	g1 := issued.Grants[1]
 	// First check member hub refuses grant verification without consuming!
-	h.mesh.running = true
-	h.mesh.group = meshGroup{Center: "other-center", Term: 1}
+	h.peerComponent().SetRunningGroup(true, federation.Group{Center: "other-center", Term: 1})
 	_, err = (assistantLink{h}).deviceCallFrom(ctx, devicesOwner, assistantwire.DeviceCall{
 		Device: boxNew,
 		Method: "session.start",
@@ -1117,8 +1105,7 @@ func TestSharePlanStartGrantHubAndPathBAndThreats(t *testing.T) {
 		t.Fatalf("member hub must not verify plan_start grant, got caller=%+v", gotNC.Caller)
 	}
 	// Restore center hub -> Path B consumes g1 cleanly as ShareCreationDirect with Submission==nil!
-	h.mesh.running = false
-	h.mesh.group = meshGroup{}
+	h.peerComponent().SetRunningGroup(false, federation.Group{})
 	_, err = (assistantLink{h}).deviceCallFrom(ctx, devicesOwner, assistantwire.DeviceCall{
 		Device: boxNew,
 		Method: "session.start",

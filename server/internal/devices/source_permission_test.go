@@ -64,8 +64,10 @@ func TestSourcePermissionUsesReservedDeliveryOnlyForNewNodes(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.TrimPrefix(calls[0], "node.info ")), &query); err != nil {
 		t.Fatalf("invalid initial capability announcement: %v", err)
 	}
-	if !slices.Contains(query.ManagerFeatures, nodeproto.SourcePermissions) {
-		t.Fatalf("the manager did not announce source permissions: %v", query.ManagerFeatures)
+	for _, feature := range []string{nodeproto.SourcePermissions, nodeproto.NotifyFirstTry} {
+		if !slices.Contains(query.ManagerFeatures, feature) {
+			t.Fatalf("the manager did not announce %s: %v", feature, query.ManagerFeatures)
+		}
 	}
 	proof := proto.SourcePermission{At: time.Now(), Session: "sender", Generation: "generation", Class: "bypass", Digest: strings.Repeat("a", 64)}
 	ctx := devicewire.WithSourcePermission(context.Background(), proof)

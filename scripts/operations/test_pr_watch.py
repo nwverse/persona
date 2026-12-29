@@ -2422,6 +2422,55 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(env["PERSONA_PRIVACY_ROOT"], "/tmp/pr-checkout")
         self.assertNotIn("GH_TOKEN", env)
 
+    def test_privacy_environment_loads_default_home_config_and_private_words_without_xdg(self):
+        import pr_watch_test_guards
+        with tempfile.TemporaryDirectory(prefix="pr-watch-privacy-default-") as directory:
+            root = Path(directory)
+            maintainer_home = root / "maintainer"
+            config_dir = maintainer_home / ".config" / "persona"
+            config_dir.mkdir(parents=True)
+            (config_dir / "private-words.txt").write_text("SyntheticSecretWord99\n", encoding="utf-8")
+            (maintainer_home / "extra-config.json").write_text(
+                json.dumps({"hub": {"url": "https://synthetic-extra-host.internal"}}), encoding="utf-8",
+            )
+            checkout = root / "checkout"
+            checkout.mkdir()
+            git_env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                           GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+                           GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com")
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=checkout, env=git_env, check=True)
+            (checkout / "a.txt").write_text("clean\n", encoding="utf-8")
+            subprocess.run(["git", "add", "a.txt"], cwd=checkout, env=git_env, check=True)
+            subprocess.run(["git", "commit", "-qm", "base"], cwd=checkout, env=git_env, check=True)
+            base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=checkout, env=git_env,
+                                      capture_output=True, text=True, check=True).stdout.strip()
+            (checkout / "leak.txt").write_text("leaked SyntheticSecretWord99 and synthetic-extra-host.internal\n",
+                                               encoding="utf-8")
+            subprocess.run(["git", "add", "leak.txt"], cwd=checkout, env=git_env, check=True)
+            subprocess.run(["git", "commit", "-qm", "add leak"], cwd=checkout, env=git_env, check=True)
+            head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=checkout, env=git_env,
+                                      capture_output=True, text=True, check=True).stdout.strip()
+
+            base_env = {"PATH": os.environ.get("PATH", ""), "HOME": str(maintainer_home),
+                        "PERSONA_CONFIG": "~/extra-config.json", "GH_TOKEN": "not-for-scanner"}
+            with patch.dict(os.environ, base_env, clear=True):
+                env = pr_watch_test_guards.privacy_environment(checkout)
+
+            self.assertEqual(env["XDG_CONFIG_HOME"], str(maintainer_home / ".config"))
+            self.assertEqual(env["PERSONA_CONFIG"], str(maintainer_home / "extra-config.json"))
+            self.assertNotEqual(env["HOME"], str(maintainer_home))
+            self.assertNotIn("GH_TOKEN", env)
+
+            scanner = Path(pr_watch_test_guards.ROOT) / "scripts" / "privacy_check.py"
+            res = subprocess.run(
+                [sys.executable, "-I", str(scanner), "--range", base_sha + ".." + head_sha],
+                cwd=checkout, env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(res.returncode, 0, "privacy_check must catch private-words.txt and ~/PERSONA_CONFIG hits")
+            combined = res.stdout + res.stderr
+            self.assertIn("private-words.txt", combined)
+            self.assertIn("config hub.url", combined)
+
     def test_production_privacy_scan_uses_maintainer_environment_with_pr_root(self):
         calls = []
         def check(name, argv, root, timeout, environ=None, cwd=None):
@@ -4399,6 +4448,74 @@ class WatcherTests(unittest.TestCase):
                     self.assertTrue(final["review_posted"])
                     self.assertEqual(pr_watch.manual_repair_blocking_findings(final["findings"]),
                                      [legacy_p1])
+
+    def test_merge_finding_lists_keeps_manual_parking_on_anchor_collision(self):
+        code = {"path": "x.py", "line": 2, "severity": "P1", "category": "code",
+                "summary": "local bug", "suggestion": "fix"}
+        for manual_category in ("architecture", "admission", "product"):
+            manual = {"path": "x.py", "line": 2, "severity": "P1", "category": manual_category,
+                      "summary": "manual gap", "suggestion": "stop for maintainers"}
+            for first, second in (([code], [manual]), ([manual], [code]),
+                                  ([code, manual], []), ([], [code, manual])):
+                with self.subTest(category=manual_category,
+                                  first=[item["category"] for item in first],
+                                  second=[item["category"] for item in second]):
+                    before = (json.loads(json.dumps(first)), json.loads(json.dumps(second)))
+                    merged = pr_watch.merge_finding_lists(first, second)
+                    self.assertEqual(len(merged), 1)
+                    self.assertEqual(merged[0]["category"], manual_category)
+                    self.assertEqual(merged[0]["summary"],
+                                     (first or second)[0]["summary"])
+                    self.assertEqual((first, second), before)
+        product = {"path": "x.py", "line": 2, "severity": "P1", "category": "product",
+                   "summary": "product gap", "suggestion": "decide"}
+        admission = dict(product, category="admission")
+        architecture = dict(product, category="architecture")
+        for pair, expected in (([product, admission], "admission"),
+                               ([admission, architecture], "architecture"),
+                               ([product, architecture], "architecture")):
+            with self.subTest(priority=[item["category"] for item in pair]):
+                self.assertEqual(pr_watch.merge_finding_lists(pair, [])[0]["category"], expected)
+
+    def test_merge_finding_lists_keeps_legacy_uncategorized_p1_manual_on_collision(self):
+        code = {"path": "x.py", "line": 2, "severity": "P1", "category": "code",
+                "summary": "local bug", "suggestion": "fix"}
+        legacy = {"path": "x.py", "line": 2, "severity": "P1",
+                  "summary": "legacy manual gap", "suggestion": "resolve manually"}
+        for first, second in (([code], [legacy]), ([legacy], [code]),
+                              ([code, legacy], []), ([], [code, legacy])):
+            with self.subTest(first=[item.get("category") for item in first],
+                              second=[item.get("category") for item in second]):
+                before = (json.loads(json.dumps(first)), json.loads(json.dumps(second)))
+                merged = pr_watch.merge_finding_lists(first, second)
+                self.assertEqual(len(merged), 1)
+                self.assertIsNone(pr_watch.finding_category(merged[0]))
+                self.assertEqual(pr_watch.manual_repair_blocking_findings(merged), merged)
+                self.assertEqual((first, second), before)
+
+    def test_same_anchor_code_and_architecture_findings_stop_for_manual_resolution(self):
+        code = {"path": "x.py", "line": 2, "severity": "P1", "category": "code",
+                "summary": "local bug", "suggestion": "fix"}
+        manual = {"path": "x.py", "line": 2, "severity": "P1", "category": "architecture",
+                  "summary": "architecture gap", "suggestion": "redesign"}
+        with patch.object(pr_watch, "pr_snapshot", return_value=pr()), \
+                patch.object(pr_watch, "semantic_review", return_value=[code, manual]) as review, \
+                patch.object(pr_watch, "verify") as verify, \
+                patch.object(self.watcher, "repair_findings") as repair, \
+                patch.object(pr_watch, "run",
+                             return_value=subprocess.CompletedProcess([], 0, "{}", "")) as api, \
+                patch.object(self.watcher, "merge", return_value=True) as merge:
+            self.watcher.process("example/one", 7)
+        review.assert_called_once()
+        verify.assert_not_called()
+        repair.assert_not_called()
+        merge.assert_not_called()
+        self.assertIn("require author or maintainer resolution",
+                      api.call_args_list[0].kwargs["input_text"])
+        stopped = self.watcher.state.get("example/one", 7)
+        self.assertEqual(stopped["outcome"], "findings")
+        self.assertEqual(len(stopped["findings"]), 1)
+        self.assertEqual(stopped["findings"][0]["category"], "architecture")
 
     def test_old_head_grouped_publication_failure_is_attempted_once_per_poll(self):
         p1 = {"path": "x.py", "line": 2, "severity": "P1", "category": "code",

@@ -13,34 +13,110 @@ import (
 	"time"
 )
 
-// What a file takes out of the environment it was given is not the agent's, however the function set it (#40403).
+// What a file takes out of the environment it was given is not the agent's, however the function set it (#40403). gone
+// holds only what is certainly taken out, since callers then read the default config directory for it; anything the
+// text does not settle leaves the function's value out and marks the environment unsure.
 func TestLauncherProbeOverWhatAFileDrops(t *testing.T) {
 	fn := map[string]string{"A": "fn", "B": "fn"}
+	onlyB, none := map[string]string{"B": "fn"}, map[string]string{}
 	shell := map[string]string{"A": "sh", "C": "sh"}
 	text := func(head string) (string, error) { return head, nil } // the path is the text
+	const run = "\nexec claude \"$@\""
 	for _, c := range []struct {
-		name, head   string
-		script, want map[string]string
-		gone         []string
-		unsure       bool
+		name, head, helper string
+		fnUnset            []string
+		script, want       map[string]string
+		gone               []string
+		unsure             bool
 	}{
 		{name: "nothing", head: `exec claude "$@"`, want: fn},
-		{name: "unset", head: "unset A B\nexec claude \"$@\"", want: map[string]string{}, gone: []string{"A"}, unsure: true},
-		{name: "unset in a branch", head: "if [ -n \"$X\" ]; then unset A; fi\nexec claude \"$@\"", want: map[string]string{"B": "fn"}, gone: []string{"A"}, unsure: true},
-		{name: "env -u", head: `exec env -u A claude "$@"`, want: map[string]string{"B": "fn"}, gone: []string{"A"}, unsure: true},
-		{name: "env -u joined and --unset=", head: `exec /usr/bin/env -uA --unset=B claude "$@"`, want: map[string]string{}, gone: []string{"A"}, unsure: true},
-		{name: "env -i", head: `exec env -i claude "$@"`, want: map[string]string{}, gone: []string{"A", "C"}, unsure: true},
-		{name: "exec -c", head: `exec -c claude "$@"`, want: map[string]string{}, gone: []string{"A", "C"}, unsure: true},
+
+		// unset, and what brings a variable back afterwards.
+		{name: "unset", head: "unset A B" + run, want: none, gone: []string{"A"}, unsure: true},
+		{name: "unset on the agent's line", head: `unset A; exec claude "$@"`, want: onlyB, gone: []string{"A"}, unsure: true},
+		{name: "unset, then set again", head: "unset A\nexport A=new" + run, script: map[string]string{"A": "new"}, want: map[string]string{"A": "new", "B": "fn"}, unsure: true},
+		{name: "unset, then exported unreadably", head: "unset A C\nexport A=\"$HOME/x\"; export C=\"$HOME\"" + run, want: onlyB, unsure: true},
+		{name: "unset, then assigned", head: "unset A\nA=1" + run, want: onlyB, unsure: true},
+		{name: "unset, then assigned in front of the agent", head: "unset A\nA=\"$HOME\" exec claude \"$@\"", want: onlyB, unsure: true},
+		{name: "unset, then declared", head: "unset A\ndeclare -x A=\"$HOME\"" + run, want: onlyB, unsure: true},
+		{name: "unset, then command export", head: "unset A\ncommand export A=\"$HOME\"" + run, want: onlyB, unsure: true},
+		{name: "unset, then export without a value", head: "unset A\nexport A" + run, want: onlyB, gone: []string{"A"}, unsure: true},
+		{name: "export of two, one naked", head: "unset A C\nexport A C=1" + run, script: map[string]string{"C": "1"}, want: map[string]string{"B": "fn", "C": "1"}, gone: []string{"A"}, unsure: true},
+		{name: "unset, then a sourced file", head: "unset A\n. \"$HOME/env\"" + run, fnUnset: []string{"C"}, want: onlyB, unsure: true},
+		{name: "unset, then eval", head: "unset A\neval \"$SETUP\"" + run, want: onlyB, unsure: true},
+		{name: "the function's unset, set unreadably", head: "export C=\"$HOME\"" + run, fnUnset: []string{"C"}, want: fn, unsure: true},
+		{name: "the function's unset, set", head: "export C=1" + run, fnUnset: []string{"C"}, script: map[string]string{"C": "1"}, want: map[string]string{"A": "fn", "B": "fn", "C": "1"}},
+
+		// Where it stands: only what certainly runs, before the agent, counts as taken out.
+		{name: "unset in a branch", head: "if [ -n \"$X\" ]; then unset A; fi" + run, want: onlyB, unsure: true},
+		{name: "unset in a one-line branch, then set in one", head: "unset A\nif x; then A=1; fi" + run, want: onlyB, unsure: true},
+		{name: "unset after &&", head: "true && unset A" + run, want: onlyB, unsure: true},
+		{name: "unset after ||", head: "test -n \"$X\" || unset A" + run, want: onlyB, unsure: true},
+		{name: "unset before &&", head: "unset A && true" + run, want: onlyB, gone: []string{"A"}, unsure: true},
+		{name: "after a guard that exits", head: "[ -n \"$X\" ] || exit 1\nunset A" + run, want: onlyB, gone: []string{"A"}, unsure: true},
+		{name: "unset in a subshell", head: "(unset A)" + run, want: onlyB, unsure: true},
+		{name: "unset in a pipeline", head: "unset A | cat" + run, want: onlyB, unsure: true},
+		{name: "unset in the background", head: "unset A &" + run, want: onlyB, unsure: true},
+		{name: "unset in a case", head: "case \"$X\" in\n  a) unset A ;;\nesac" + run, want: onlyB, unsure: true},
+		{name: "unset in a loop", head: "for x in 1; do unset A; done" + run, want: onlyB, unsure: true},
+		{name: "unset in a function", head: "f() { local C; unset A; }\nf" + run, want: onlyB, unsure: true},
+		{name: "unset in braces", head: "{ unset A; }" + run, want: onlyB, gone: []string{"A"}, unsure: true},
+		{name: "unset after the agent", head: "exec claude \"$@\"\nunset A", want: fn},
+
+		// How it is written.
+		{name: "command unset", head: "command unset A" + run, want: onlyB, gone: []string{"A"}, unsure: true},
+		{name: "a continued line", head: "unset \\\n  A" + run, want: onlyB, gone: []string{"A"}, unsure: true},
+		{name: "quoted words", head: "'unset' \"A\"" + run, want: onlyB, gone: []string{"A"}, unsure: true},
+		{name: "unset in quotes is text", head: "echo \"unset A\"; echo 'unset B'" + run, want: fn},
+		{name: "unset in a here-document", head: "cat <<EOF\nunset A\nEOF" + run, want: fn},
+		{name: "unset -v", head: "unset -v A" + run, want: onlyB, gone: []string{"A"}, unsure: true},
+		{name: "unset -f", head: "unset -f A" + run, want: fn},
+		{name: "unset of a name in a variable", head: "unset \"$NAME\"" + run, want: fn, unsure: true},
+		{name: "unset of a pattern", head: "unset -m 'A*'" + run, want: fn, unsure: true},
+		{name: "assigned without export", head: "A=/one" + run, want: fn, unsure: true},
+		{name: "declared without export", head: "declare A=/one" + run, want: fn, unsure: true},
+		{name: "typeset -x", head: "typeset -x A=/one" + run, want: fn, unsure: true},
+		{name: "appended to", head: "A+=x" + run, want: fn, unsure: true},
+		{name: "appended to and exported", head: "export A+=x" + run, want: fn, unsure: true},
+		{name: "a variable it was not given", head: "D=/one\nexport E=\"$HOME\"" + run, want: fn},
+		{name: "exported, then appended to", head: "export A=/one\nA+=x" + run, script: map[string]string{"A": "/one"}, want: map[string]string{"A": "/one", "B": "fn"}, unsure: true},
+		{name: "exported, then typeset", head: "export A=/one\ntypeset -x A=/two" + run, script: map[string]string{"A": "/one"}, want: map[string]string{"A": "/one", "B": "fn"}, unsure: true},
+		{name: "exported, then assigned", head: "export A=/one\nA=/two" + run, script: map[string]string{"A": "/two"}, want: map[string]string{"A": "/two", "B": "fn"}},
+		{name: "export -n", head: "export -n A" + run, want: onlyB, unsure: true},
+
+		// env and exec, on the agent's command only.
+		{name: "env -u", head: `exec env -u A claude "$@"`, want: onlyB, gone: []string{"A"}, unsure: true},
+		{name: "env -u joined and --unset=", head: `exec /usr/bin/env -uA --unset=B claude "$@"`, want: none, gone: []string{"A"}, unsure: true},
+		{name: "env -u on a path to the agent", head: `exec env -u A "$BIN/claude" "$@"`, want: onlyB, gone: []string{"A"}, unsure: true},
+		{name: "env -u on what exec hands over to in a variable", head: `exec env -u A "$BIN" "$@"`, want: onlyB, gone: []string{"A"}, unsure: true},
+		{name: "env -u on a command in a variable", head: "env -u A \"$BIN\" \"$@\"" + run, want: onlyB, unsure: true},
+		{name: "env -u on another command first", head: "env -u A helper \"$@\"" + run, want: fn},
+		{name: "env -u on a codex that is not the last", head: "env -u A codex \"$@\"\nexec claude \"$@\"", want: fn},
+		{name: "env -u on the last codex", head: `env -u A codex "$@"`, want: onlyB, gone: []string{"A"}, unsure: true},
+		{name: "a call that forwards nothing", head: "env -u A claude --version" + run, want: fn},
+		{name: "env -i", head: `exec env -i claude "$@"`, want: none, gone: []string{"A", "C"}, unsure: true},
+		{name: "exec -c", head: `exec -c claude "$@"`, want: none, gone: []string{"A", "C"}, unsure: true},
 		{name: "env -i, then set", head: `exec env -i A=new claude "$@"`, script: map[string]string{"A": "new"}, want: map[string]string{"A": "new"}, gone: []string{"C"}, unsure: true},
-		{name: "env -i, then set to what the text does not say", head: `exec env -i A="$X" claude "$@"`, want: map[string]string{}, gone: []string{"C"}, unsure: true},
-		{name: "unset, then set again", head: "unset A\nexport A=new\nexec claude \"$@\"", script: map[string]string{"A": "new"}, want: map[string]string{"A": "new", "B": "fn"}, unsure: true},
-		{name: "set over by the file", head: `A=new exec claude "$@"`, script: map[string]string{"A": "new"}, want: map[string]string{"A": "new", "B": "fn"}},
+		{name: "env -i, then set to what the text does not say", head: `exec env -i A="$X" claude "$@"`, want: none, gone: []string{"C"}, unsure: true},
+		{name: "env -i, then passed on", head: `exec env -i A="$A" C="$C" claude "$@"`, want: none, unsure: true},
 		{name: "set to what the text does not say", head: `C="$HOME/bin:$C" exec claude "$@"`, want: fn, unsure: true},
-		{name: "env -i, then passed on", head: `exec env -i A="$A" C="$C" claude "$@"`, want: map[string]string{}, unsure: true},
+		{name: "set over by the file", head: `A=new exec claude "$@"`, script: map[string]string{"A": "new"}, want: map[string]string{"A": "new", "B": "fn"}},
 		{name: "a comment and another command's env -i", head: "# unset B\nT=$(env -i helper)\nenv -u B helper\nexec claude \"$@\"", want: fn},
+
+		// A helper the file execs, and a head cut short.
+		{name: "env -u in front of the helper", head: `exec env -u A /x/helper "$@"`, helper: `exec claude "$@"`, want: onlyB, gone: []string{"A"}, unsure: true},
+		{name: "env -i in front of another program", head: `exec env -i /x/other "$@"`, want: none, gone: []string{"A", "C"}, unsure: true},
+		{name: "the helper unsets", head: `exec /x/helper "$@"`, helper: "unset A" + run, want: onlyB, gone: []string{"A"}, unsure: true},
+		{name: "after an exec of the helper", head: "exec /x/helper \"$@\"\nunset A", want: fn},
+		{name: "cut short after the agent", head: "unset A" + run + "\nif true; then", want: onlyB, gone: []string{"A"}, unsure: true},
+		{name: "cut short before the agent", head: "unset A\nif true; then", want: onlyB, gone: []string{"A"}, unsure: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			over, gone, unsure := LauncherProbeOver(fn, c.script, shell, nil, text, "#!/bin/sh\n"+c.head)
+			files := []string{"#!/bin/sh\n" + c.head}
+			if c.helper != "" {
+				files = append(files, "#!/bin/sh\n"+c.helper)
+			}
+			over, gone, unsure := LauncherProbeOver(fn, c.script, shell, c.fnUnset, text, files...)
 			if !maps.Equal(over, c.want) || !slices.Equal(gone, c.gone) || unsure != c.unsure {
 				t.Errorf("env %v, unset %v, unsure %v", over, gone, unsure)
 			}
@@ -154,7 +230,7 @@ func TestLauncherProbeDoesNotRunAFile(t *testing.T) {
 				}
 			})
 
-			for _, call := range []string{`command -p mycc "$@"`, `command -- mycc "$@"`, `command -p -- mycc "$@"`} {
+			for _, call := range []string{`command -- mycc "$@"`} {
 				t.Run(call, func(t *testing.T) {
 					_, file, args, _, _, _, called, script := probe(t, "function mycc { "+call+"; }")
 					if file != script || !called || !slices.Equal(args, probeArgs) {
@@ -171,6 +247,54 @@ func TestLauncherProbeDoesNotRunAFile(t *testing.T) {
 					}
 				})
 			}
+
+			for _, body := range []string{
+				`A=1 command mycc "$@"`, `true; command mycc "$@"`, `true && command mycc "$@"`, `false || command mycc "$@"`,
+				"command \\\n mycc \"$@\"", `\command mycc "$@"`, `'command' mycc "$@"`, `command 'mycc' "$@"`,
+				`command command mycc "$@"`, `command -- command -p -- mycc "$@" || command mycc "$@"`,
+				`env A=1 mycc "$@"`, `command env mycc "$@"`,
+			} {
+				t.Run(body, func(t *testing.T) {
+					_, file, args, _, _, _, called, script := probe(t, "function mycc { "+body+"; }")
+					if file != script || !called || !slices.Equal(args, probeArgs) {
+						t.Errorf("file %q, called %v, args %q", file, called, args)
+					}
+				})
+			}
+
+			if shell == "zsh" {
+				for _, body := range []string{`noglob command mycc "$@"`, `nocorrect command mycc "$@"`} {
+					t.Run(body, func(t *testing.T) {
+						_, file, args, _, _, _, called, script := probe(t, "function mycc { "+body+"; }")
+						if file != script || !called || !slices.Equal(args, probeArgs) {
+							t.Errorf("file %q, called %v, args %q", file, called, args)
+						}
+					})
+				}
+			}
+
+			// `command -p` looks on the system's default path, whatever PATH holds; a getconf of the test's names it.
+			defaultPath := `mkdir "$HOME/default"; printf '#!/bin/sh\necho "$HOME/default"\n' >"$HOME/bin/getconf"; chmod +x "$HOME/bin/getconf"
+`
+			t.Run("command -p finds the file on the default path", func(t *testing.T) {
+				for _, body := range []string{`command -p mycc "$@"`, `command -p -- mycc "$@"`, `command command -p mycc "$@"`} {
+					_, file, args, env, _, _, called, script := probe(t, defaultPath+`cp "$HOME/bin/mycc" "$HOME/default/mycc"
+function mycc { `+body+`; }`)
+					want := filepath.Join(filepath.Dir(filepath.Dir(script)), "default", "mycc")
+					if file != want || !called || !slices.Equal(args, probeArgs) || env["PATH"] != "" {
+						t.Errorf("%s: file %q, called %v, args %q, PATH %q", body, file, called, args, env["PATH"])
+					}
+				}
+			})
+
+			t.Run("command -p with no file on the default path", func(t *testing.T) {
+				for _, body := range []string{`command -p mycc "$@" || claude "$@"`, `command -p -- mycc "$@" || claude "$@"`} {
+					agent, file, _, _, _, _, _, _ := probe(t, defaultPath+"function mycc { "+body+"; }")
+					if agent != "claude" || file != "" {
+						t.Errorf("%s: agent %q, file %q", body, agent, file)
+					}
+				}
+			})
 
 			t.Run("a lookup of its own name is the shell's", func(t *testing.T) {
 				agent, _, _, env, _, _, _, script := probe(t,

@@ -66,7 +66,7 @@ func TestClientImpactCoverageFlagsLastEntryLockout(t *testing.T) {
 	en := got.Render(i18n.En)
 	for _, want := range []string{
 		"last management", "bundled web interface", "personad upgrade check",
-		"--allow-client-incompat", "paired recovery manifest",
+		"--allow-client-incompat", "previous Hub program",
 		"Not observed by this inventory", "CLI and automation", "Extensions are checked",
 	} {
 		if !strings.Contains(en, want) {
@@ -74,7 +74,7 @@ func TestClientImpactCoverageFlagsLastEntryLockout(t *testing.T) {
 		}
 	}
 	zh := got.Render(i18n.ZhHans)
-	for _, want := range []string{"锁死最后一个管理入口", "Web 界面", "personad upgrade check", "成对恢复清单"} {
+	for _, want := range []string{"锁死最后一个管理入口", "Web 界面", "personad upgrade check", "此前版本的 Hub 程序"} {
 		if !strings.Contains(zh, want) {
 			t.Errorf("Chinese report missing %q:\n%s", want, zh)
 		}
@@ -121,6 +121,10 @@ func TestClientImpactCoverageEmptyInventoryHasNoLockoutAndRendersNothing(t *test
 	}
 	if got.Blocking() || got.LastEntryLockout() {
 		t.Fatalf("empty inventory must not block or lock out: %+v", got.Coverage())
+	}
+	// A known registered credential without any report is still an unobserved manageable entry.
+	if got.Coverage().UnobservedManageable() != 1 {
+		t.Fatalf("UnobservedManageable = %d, want 1", got.Coverage().UnobservedManageable())
 	}
 	if got.Render(i18n.En) != "" {
 		t.Fatal("non-blocking report must render empty")

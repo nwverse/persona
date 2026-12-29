@@ -295,20 +295,25 @@ func CheckCoversAt(resumedAt *time.Time, hasCheck bool, checkVerdict string, che
 	return false, time.Time{}
 }
 
+func unresolvedSend(resumedAt, lastSendAt, turnEndedAt time.Time) bool {
+	return !lastSendAt.IsZero() && lastSendAt.After(resumedAt) && !turnEndedAt.After(lastSendAt)
+}
+
 // CanReconcileStoppedResumed reports whether task_review(accepted) may reconcile a stopped task's
 // resumed_at marker instead of refusing immediately. A delivered send after resumedAt keeps
-// refusal active until a subsequent turn ends after that send.
-func CanReconcileStoppedResumed(resumedAt *time.Time, turnStartHeard bool, progressKind string, progressAt, lastSendAt, turnEndedAt time.Time, checkCoversResumed bool) bool {
+// refusal active until a subsequent turn ends after that send. An observed start
+// without a done report or check needs confirmed absence before transcript recovery.
+func CanReconcileStoppedResumed(resumedAt *time.Time, turnStartHeard bool, progressKind string, progressAt, lastSendAt, turnEndedAt time.Time, checkCoversResumed, confirmedUnlisted bool) bool {
 	if resumedAt == nil {
 		return false
 	}
-	if !lastSendAt.IsZero() && lastSendAt.After(*resumedAt) && !turnEndedAt.After(lastSendAt) {
+	if unresolvedSend(*resumedAt, lastSendAt, turnEndedAt) {
 		return false
 	}
 	if checkCoversResumed || progressKind == "done" && !progressAt.Before(*resumedAt) {
 		return true
 	}
-	return !turnStartHeard
+	return !turnStartHeard || confirmedUnlisted
 }
 
 // ShouldFinishOpenForAccept reports whether recoverUnjudgedResumedIn (in forAccept mode) may clear
@@ -790,6 +795,22 @@ func SetTimeFlag(m *map[string]time.Time, key string, at time.Time) bool {
 	return true
 }
 
+// AcceptWriteRefusal rechecks the marker read under completionMu. A list-only
+// start can appear after precheck without changing resumed_at or a stop proof.
+func AcceptWriteRefusal(id string, open, pending bool, at *time.Time, stillStopped func() bool,
+	ledgerRefusal func() error) error {
+	if !open {
+		return nil
+	}
+	if pending {
+		return taskapp.ResumedWorkErrorWithDetail(id, UnconfirmedAcceptWaitDetail(nil))
+	}
+	if at == nil || stillStopped != nil && stillStopped() {
+		return nil
+	}
+	return ledgerRefusal()
+}
+
 // CheckStaleAcceptWithFallback runs the active-work and unconfirmed-start guards first, checks
 // whether session evidence already proves no new work ran in the resumed round (avoiding redundant
 // reconciliation or re-judging of pre-resumed turns), then falls back to stopped-round
@@ -851,16 +872,17 @@ func CheckStaleAcceptWithFallback(
 }
 
 // ResumedReviewStillCurrent reports whether a resumed-round review snapshot still holds at the write boundary.
+// A concurrent ledger interruption or unconfirmed start invalidates the snapshot regardless of strict mode.
 func ResumedReviewStillCurrent(
 	found, hasSup bool, curResumed *time.Time, at time.Time,
-	sameActive, sameArchive, startInFlight, settling, workCurrent, strict, done, cancelled, heard, timer, unconf, autoRunning bool,
+	sameActive, sameArchive, startInFlight, settling, workCurrent, interrupted, strict, done, cancelled, heard, timer, unconf, autoRunning bool,
 	followedUpAt *time.Time, lastRev time.Time, extraSends []time.Time,
 ) bool {
 	if !found || !hasSup || curResumed == nil || !curResumed.Equal(at) ||
-		!sameActive || !sameArchive || startInFlight || settling || !workCurrent {
+		!sameActive || !sameArchive || startInFlight || settling || !workCurrent || interrupted || unconf {
 		return false
 	}
-	return !strict || !done && !cancelled && !heard && !timer && !unconf && !autoRunning &&
+	return !strict || !done && !cancelled && !heard && !timer && !autoRunning &&
 		!LastSendAfterReview(followedUpAt, lastRev, extraSends...).After(at)
 }
 
@@ -971,6 +993,7 @@ func ResumedTurnHasNoNewWork(
 
 // RecoveredPeersBlockClear reports whether any listed peer other than target prevents multi-agent
 // accept recovery from clearing resumed_at on target's matched prior turn or covering check.
+// A non-empty peer transcript needs a matching hub round-start baseline; its node clock is not round evidence.
 func RecoveredPeersBlockClear(
 	agents []proto.Session, target proto.Session, resumedAt time.Time, checkCovers bool, checkAt time.Time, roundLink RoundLink,
 	readPeer func(proto.Session) (items []proto.Item, read bool, endKey string, endAt time.Time, closed, awaitingAnswer, interrupted bool),
@@ -983,13 +1006,18 @@ func RecoveredPeersBlockClear(
 		if !pRead || pAwaiting || transcript.HasOpenTurn(pItems) {
 			return true
 		}
+		var rs RoundStart
 		if roundLink != nil {
-			if _, rs := roundLink(peer, pKey); rs.Counts() {
+			_, rs = roundLink(peer, pKey)
+			if rs.Counts() {
 				return true
 			}
 		}
 		if len(pItems) == 0 {
 			continue
+		}
+		if !rs.Earlier() {
+			return true
 		}
 		if !pClosed || pInterrupted && pAt.IsZero() ||
 			!pAt.IsZero() && !pAt.Before(resumedAt) && !(checkCovers && !pAt.After(checkAt)) ||
@@ -1002,7 +1030,8 @@ func RecoveredPeersBlockClear(
 
 // ReviewNoNewWork proves every active link of a resumed supervised task stopped with no new work
 // since resumedAt, gates on roundRefuses (taskapp.ResumedRoundStop, reusing active transcript
-// reads), and returns the write-boundary recheck closure.
+// reads), and returns the write-boundary recheck closure. An assisting peer without a matching
+// hub round-start baseline cannot prove an old round from its node timestamps.
 func ReviewNoNewWork(
 	ctx context.Context, resumedAt time.Time, reopenedAt *time.Time, roundClosedAt time.Time,
 	reviewCount int, reviewInfo func(int) (at time.Time, supervisorBoundary, isRework bool),
@@ -1098,6 +1127,9 @@ func ReviewNoNewWork(
 			pendingPeers = append(pendingPeers, deferredPeer{row: c, inactive: true})
 			return true
 		}
+		if !rs.Earlier() {
+			return false
+		}
 		if hasNonCompactionItemAtOrAfter(items, resumedAt) && !(checkCovers && !hasNonCompactionItemAtOrAfter(items, checkAt.Add(time.Nanosecond))) ||
 			!closed || endAt.IsZero() || !endAt.Before(resumedAt) {
 			return false
@@ -1191,6 +1223,31 @@ func HandleMatchedRecoveredTurn(turnDone, turnInterrupted, deferred, hasJudgeFai
 	ApplyRecoveredTurnAction(act, markLooked, markRecovered, clearResumed, autoFinish, discardJudgment, resume)
 }
 
+// ResumeOrSupersede retires an unjudged ledger turn when a newer review or wait already superseded it;
+// otherwise it resumes judgment for that turn.
+func ResumeOrSupersede(predates bool, markSeen func() bool, markLooked, resume func()) {
+	if predates {
+		if markSeen() {
+			markLooked()
+		}
+		return
+	}
+	resume()
+}
+
+// SameReviewTimes reports whether two supervision review histories have the same timestamps in order.
+func SameReviewTimes[T any](a, b []T, at func(T) time.Time) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !at(a[i]).Equal(at(b[i])) {
+			return false
+		}
+	}
+	return true
+}
+
 // RecoveredSettleOutcome describes the result of settleTurn during resumed-round recovery, matching
 // assistant.turnSettle order (refused=0, later=1, held=2, taken=3).
 const (
@@ -1269,8 +1326,8 @@ func InterruptedSinceResumed(known, interrupted bool, turnAt, resumedAt time.Tim
 
 // ReconcileStoppedResumed evaluates all stop/send/interrupt guards for task_review(accepted) and
 // runs finish when no active unsuperseded agents remain or recover when stopped agents exist.
-// reachAgents is evaluated lazily only after every guard passes.
-func ReconcileStoppedResumed(resumedAt time.Time, progKind string, progAt time.Time, known, turnDone, turnInterrupted bool, turnAt time.Time, heard, settling, timer, queued, startOnWay, checkCoversResumed bool, checkAt time.Time, followedUpAt *time.Time, lastRev time.Time, extraSends []time.Time, reachAgents func() (hasActive, reached bool), finish, recover func()) {
+// Probe presence only after local interrupt, activity and send guards pass.
+func ReconcileStoppedResumed(resumedAt time.Time, progKind string, progAt time.Time, known, turnDone, turnInterrupted bool, turnAt time.Time, heard, settling, timer, queued, startOnWay, checkCoversResumed bool, checkAt time.Time, followedUpAt *time.Time, lastRev time.Time, extraSends []time.Time, reachAgents func() (hasActive, reached, unlisted bool), finish, recover func()) {
 	if InterruptedSinceResumed(known, turnInterrupted, turnAt, resumedAt, progKind, progAt) || settling || timer || queued || startOnWay {
 		return
 	}
@@ -1281,11 +1338,12 @@ func ReconcileStoppedResumed(resumedAt time.Time, progKind string, progAt time.T
 	if checkCoversResumed && checkAt.After(turnEndedAt) {
 		turnEndedAt = checkAt
 	}
-	if !CanReconcileStoppedResumed(&resumedAt, heard, progKind, progAt, LastSendAfterReview(followedUpAt, lastRev, extraSends...), turnEndedAt, checkCoversResumed) {
+	lastSend := LastSendAfterReview(followedUpAt, lastRev, extraSends...)
+	if unresolvedSend(resumedAt, lastSend, turnEndedAt) {
 		return
 	}
-	hasActive, reached := reachAgents()
-	if !reached {
+	hasActive, reached, unlisted := reachAgents()
+	if !reached || !CanReconcileStoppedResumed(&resumedAt, heard, progKind, progAt, lastSend, turnEndedAt, checkCoversResumed, unlisted) {
 		return
 	}
 	if !hasActive {

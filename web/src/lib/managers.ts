@@ -50,6 +50,8 @@ export interface Manager {
   counts_view?: boolean;
   /** This connected assistant supports reading a conversation's feed from its newest end. */
   feed_tail?: boolean;
+  /** The manager classifies history and feed entries for `timeline_meta=1`. */
+  assistant_timeline_v1?: boolean;
   /** Open inbox items that need the user, including read ones. Absent: not known (offline, installing, an
    *  older hub), counted as none. The hub pushes `managers` when it changes. */
   inbox_needs_you?: number;
@@ -79,6 +81,8 @@ export interface Manager {
   tasks_rounds_v1?: boolean;
   /** The connected assistant advertises the optional UI placements contract (#28869). */
   ui_placements_v1?: boolean;
+  /** The connected assistant advertises owner-scoped placement usage counting (#40301). */
+  ui_placements_usage_v1?: boolean;
 }
 
 export interface ManagerList {

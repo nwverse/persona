@@ -197,7 +197,7 @@ func newTransientHarness(t *testing.T, taskID string, runCtx context.Context, se
 		models: models.New(mh),
 		runCtx: watchCtx,
 	}
-	c := NewWithFeatures(h, nil, nil, h.PushRoutine)
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired())
 	c.sched.Loaded = true
 	// Cleanup is outside the bubble, so it can only cancel as a backstop. Each test also waits inside its bubble.
 	t.Cleanup(stopWatchers)
@@ -249,7 +249,7 @@ func (h *transientTestHost) PublishSessions(string)                       {}
 func (h *transientTestHost) NoteReportTurn(string)                        {}
 func (h *transientTestHost) NoteAsked(string)                             {}
 func (h *transientTestHost) ClearConversationOriginDevice(string)         {}
-func (h *transientTestHost) DirectionClearInProgress(context.Context, string, string) bool {
+func (h *transientTestHost) RunWaits(_ context.Context, _, _ string, due bool) bool {
 	return false
 }
 func (h *transientTestHost) DirectionTaskPrompt(_ context.Context, t Task, due, now time.Time, loc *time.Location, manual, kb bool) string {
@@ -298,7 +298,6 @@ func (h *transientTestHost) ScheduledWake(string, time.Time)                    
 func (h *transientTestHost) ObserveStoreWriteErr(error)                              {}
 func (h *transientTestHost) Muted(string, string) bool                               { return false }
 func (h *transientTestHost) ExitRedact(context.Context, string, string, string) bool { return false }
-func (h *transientTestHost) WaitKey(string, string, proto.Session) string            { return "wait-key" }
 func (h *transientTestHost) WebBase(ctx context.Context) string                      { return h.base.WebBase(ctx) }
 func (h *transientTestHost) AppCall(ctx context.Context, app, method string, params, out any) error {
 	return h.base.AppCall(ctx, app, method, params, out)
@@ -340,7 +339,6 @@ func (h *transientTestHost) StateWithBackground(_ string, c proto.Session) (stri
 	return c.State, true
 }
 func (h *transientTestHost) AgentState(c proto.Session, _ time.Time) string { return c.State }
-func (h *transientTestHost) ManagerCardsOf(string, string) (int, bool)      { return 0, false }
 func (h *transientTestHost) SendUnknown(err error) bool {
 	if h.sendUnknown != nil {
 		return h.sendUnknown(err)
@@ -1025,6 +1023,18 @@ func TestWatchScheduledRunNonRetryableAndAlreadyNotifiedNeverRetry(t *testing.T)
 		afterWork bool
 		items     []proto.Item
 	}{
+		{
+			name:    "runtime stopped recovery on an otherwise retryable failure",
+			errText: "API Error: 503 Service Unavailable",
+			errKind: proto.TurnErrorTransient,
+			errCode: proto.TurnErrorRuntimeRetryStopped,
+		},
+		{
+			name:    "runtime stopped automatic recovery",
+			errText: "NOT_FOUND (code 404): Requested entity was not found.",
+			errKind: proto.TurnErrorTransient,
+			errCode: proto.TurnErrorRuntimeRetryStopped,
+		},
 		{
 			name:    "400 invalid request",
 			errText: "API Error: 400 invalid_request_error",

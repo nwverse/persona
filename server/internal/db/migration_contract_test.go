@@ -255,6 +255,78 @@ func TestCheckMigrationSourcesGapRules(t *testing.T) {
 		}
 	})
 
+	t.Run("update SET clause tracks parenthesis depth", func(t *testing.T) {
+		updCases := []struct {
+			name string
+			mig  string
+			want []string
+		}{
+			{
+				name: "extract FROM inside parens does not hide later old column mutation",
+				mig: `ALTER TABLE items ADD COLUMN new_col double precision;
+					UPDATE items SET new_col = extract(epoch FROM now()), b = 'mutated' WHERE a = 'x';`,
+				want: []string{"data_update"},
+			},
+			{
+				name: "trim FROM inside parens does not hide later old column mutation",
+				mig: `ALTER TABLE items ADD COLUMN new_col text;
+					UPDATE items SET new_col = trim(both ' ' FROM a), b = 'mutated';`,
+				want: []string{"data_update"},
+			},
+			{
+				name: "scalar subquery FROM and WHERE do not hide later old column mutation",
+				mig: `ALTER TABLE items ADD COLUMN new_col text;
+					UPDATE items SET new_col = (SELECT v FROM other WHERE other.id = items.id), b = 'mutated';`,
+				want: []string{"data_update"},
+			},
+			{
+				name: "substring FROM inside parens with top-level RETURNING flags old column mutation",
+				mig: `ALTER TABLE items ADD COLUMN new_col text;
+					UPDATE items SET new_col = substring(a FROM 1 FOR 4), b = 'mutated' RETURNING id;`,
+				want: []string{"data_update"},
+			},
+			{
+				name: "aggregate FILTER WHERE inside subquery does not hide later old column mutation",
+				mig: `ALTER TABLE items ADD COLUMN new_col bigint;
+					UPDATE items SET new_col = (SELECT count(*) FILTER (WHERE active) FROM other), b = 'mutated';`,
+				want: []string{"data_update"},
+			},
+			{
+				name: "quoted and dollar-quoted keywords or parens do not truncate SET clause",
+				mig: `ALTER TABLE items ADD COLUMN new_col text, ADD COLUMN "from" text;
+					UPDATE items SET new_col = 'WHERE b = 1', "from" = $$FROM ) WHERE$$, b = 'mutated' WHERE a = 'x';`,
+				want: []string{"data_update"},
+			},
+			{
+				name: "valid update of new column using extract FROM with old column in top-level WHERE",
+				mig: `ALTER TABLE items ADD COLUMN new_col double precision;
+					UPDATE items SET new_col = extract(epoch FROM now()) WHERE a = 'x';`,
+				want: nil,
+			},
+			{
+				name: "valid update of new column using extract FROM with top-level FROM and WHERE",
+				mig: `ALTER TABLE items ADD COLUMN new_col double precision;
+					UPDATE items SET new_col = extract(epoch FROM now()) FROM other WHERE other.id = items.id AND a = 'x';`,
+				want: nil,
+			},
+		}
+		for _, tc := range updCases {
+			t.Run(tc.name, func(t *testing.T) {
+				violations := checkMigrationSourcesAgainst("manager", []MigrationSource{
+					{Name: oldName, SQL: setup},
+					{Name: newName, SQL: tc.mig},
+				}, shippedOld)
+				var got []string
+				for _, v := range violations {
+					got = append(got, v.Rule)
+				}
+				if !slices.Equal(got, tc.want) {
+					t.Fatalf("rules = %v, want %v (violations=%+v)", got, tc.want, violations)
+				}
+			})
+		}
+	})
+
 	t.Run("drop and add CHECK IN on existing table", func(t *testing.T) {
 		const checkSetup = `CREATE TABLE items (
 			id text PRIMARY KEY,
@@ -314,6 +386,49 @@ func TestCheckMigrationSourcesGapRules(t *testing.T) {
 					t.Fatalf("rules = %v, want %v (violations=%+v)", got, tc.want, violations)
 				}
 			})
+		}
+	})
+
+	t.Run("exact N-1-safe dispatch outbox CHECK is allowed", func(t *testing.T) {
+		violations := checkMigrationSourcesAgainst("manager", []MigrationSource{
+			{Name: oldName, SQL: `CREATE TABLE dispatch_wait_wake_outbox (
+				event_id text PRIMARY KEY, outcome text NOT NULL DEFAULT 'hit');`},
+			{Name: newName, SQL: `ALTER TABLE dispatch_wait_wake_outbox
+				ADD CONSTRAINT dispatch_wait_wake_outbox_outcome_check
+					CHECK (outcome IN ('hit')) NoT vAlId;`},
+		}, shippedOld)
+		if len(violations) != 0 {
+			t.Fatalf("expected exact N-1-safe CHECK to pass, got %+v", violations)
+		}
+	})
+
+	t.Run("N-1-safe dispatch outbox CHECK requires real NOT VALID", func(t *testing.T) {
+		for _, suffix := range []string{
+			"", "/* NOT VALID */", "-- NOT VALID", `"NOT VALID"`, `'NOT VALID'`, "NOT VALID_EXTRA",
+		} {
+			violations := checkMigrationSourcesAgainst("manager", []MigrationSource{
+				{Name: oldName, SQL: `CREATE TABLE dispatch_wait_wake_outbox (
+					event_id text PRIMARY KEY, outcome text NOT NULL DEFAULT 'hit');`},
+				{Name: newName, SQL: `ALTER TABLE dispatch_wait_wake_outbox
+					ADD CONSTRAINT dispatch_wait_wake_outbox_outcome_check
+					CHECK (outcome IN ('hit')) ` + suffix + `;`},
+			}, shippedOld)
+			if len(violations) != 1 || violations[0].Rule != "add_check_constraint" {
+				t.Errorf("suffix %q: expected add_check_constraint, got %+v", suffix, violations)
+			}
+		}
+	})
+
+	t.Run("broader dispatch outbox CHECK is still blocked", func(t *testing.T) {
+		violations := checkMigrationSourcesAgainst("manager", []MigrationSource{
+			{Name: oldName, SQL: `CREATE TABLE dispatch_wait_wake_outbox (
+				event_id text PRIMARY KEY, outcome text NOT NULL DEFAULT 'hit');`},
+			{Name: newName, SQL: `ALTER TABLE dispatch_wait_wake_outbox
+				ADD CONSTRAINT dispatch_wait_wake_outbox_outcome_check
+				CHECK (outcome IN ('hit', 'timeout')) NOT VALID;`},
+		}, shippedOld)
+		if len(violations) != 1 || violations[0].Rule != "add_check_constraint" {
+			t.Fatalf("expected add_check_constraint, got %+v", violations)
 		}
 	})
 }

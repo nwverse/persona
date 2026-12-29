@@ -81,9 +81,14 @@ func nextAction(in Input, runs assistantwire.TodoJourneyRunCounts) assistantwire
 			firstTime(t.UpdatedAt, t.CreatedAt), now, "")
 	}
 	// Production closes the to-do in the supervisor's accepted review before askConclusion writes a cannot conclusion,
-	// so the answerable owner round outlives terminal state; stale and expired rounds never reach this branch.
-	if in.AskWaiting && pendingDecisionApplies(in) {
-		since := firstTime(in.AskAskedAt, in.PendingDecision.AskedAt, t.DoneAt, t.UpdatedAt, t.CreatedAt)
+	// so the answerable owner round outlives terminal state; stale and expired rounds never reach this branch. The
+	// host's wait facts keep this action the same when decision details are withheld from scoped and extension reads.
+	if closedCannotWaiting(in) {
+		since := in.AskAskedAt
+		if since.IsZero() && in.PendingDecision != nil {
+			since = in.PendingDecision.AskedAt
+		}
+		since = firstTime(since, t.DoneAt, t.UpdatedAt, t.CreatedAt)
 		return action(assistantwire.TodoJourneyActionAnswerDecision, assistantwire.TodoJourneyReasonDecision,
 			assistantwire.TodoJourneyTargetDecision, since, now, "")
 	}

@@ -158,7 +158,7 @@ type asrSession struct {
 
 // asrDial is how a session's socket is opened (tests may replace it).
 var asrDial = func(ctx context.Context, url string, h http.Header) (*websocket.Conn, *http.Response, error) {
-	return websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: h})
+	return websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: h, HTTPClient: newAPIClient()})
 }
 
 // dialASR opens a session on endpoint with resource, sends the request and waits for the service's answer to it: a
@@ -167,7 +167,8 @@ func dialASR(ctx context.Context, cred credentials, resource, endpoint string, h
 	return dialASRAt(ctx, asrBase, cred, resource, endpoint, hotwords, asrAsk{})
 }
 
-func dialASRAt(ctx context.Context, base string, cred credentials, resource, endpoint string, hotwords []string, ask asrAsk) (*asrSession, error) {
+func dialASRAt(ctx context.Context, base string, cred credentials, resource, endpoint string, hotwords []string, ask asrAsk) (s *asrSession, err error) {
+	defer func() { err = scrubError(err, cred.key) }()
 	if base == "" {
 		base = asrBase
 	}
@@ -180,6 +181,9 @@ func dialASRAt(ctx context.Context, base string, cred credentials, resource, end
 	dctx, cancel := context.WithTimeout(ctx, asrAnswerWait)
 	defer cancel()
 	c, res, err := asrDial(dctx, base+endpoint, h)
+	if res != nil && res.Body != nil {
+		defer res.Body.Close()
+	}
 	if err != nil {
 		f := &failure{service: "asr", kind: failNetwork, err: err}
 		if res != nil {
@@ -191,7 +195,7 @@ func dialASRAt(ctx context.Context, base string, cred credentials, resource, end
 		return nil, f
 	}
 	c.SetReadLimit(frameMost + 64)
-	s := &asrSession{c: c, writeWait: asrWriteWait, events: make(chan asrEvent, 64), quit: make(chan struct{})}
+	s = &asrSession{c: c, writeWait: asrWriteWait, events: make(chan asrEvent, 64), quit: make(chan struct{})}
 	if res != nil {
 		s.logid = res.Header.Get("X-Tt-Logid")
 	}
@@ -252,6 +256,13 @@ func (s *asrSession) refusal(f serverFrame) *failure {
 // reader hands each result on until the final one, an error frame or the socket's end.
 func (s *asrSession) reader(ctx context.Context) {
 	defer close(s.events)
+	defer func() {
+		if r := recover(); r != nil {
+			s.c.CloseNow()
+			s.emit(asrEvent{err: &failure{service: "asr", kind: failFailed,
+				err: fmt.Errorf("session reader panic: %s", redactSecrets(fmt.Sprint(r), ""))}})
+		}
+	}()
 	for {
 		f, err := s.read(ctx)
 		if err != nil {

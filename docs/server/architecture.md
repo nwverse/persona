@@ -190,6 +190,7 @@ The parts (the hub, the managers, the node on each computer, extensions) talk on
 | `githubwire` | What the extension manager and the GitHub connector module pass (manager.json's `github` section, the token source, the CI-check snapshot the assistant reads) and the `Connector` the manager drives (`docs/architecture/core-and-modules.md` "Provider seams") |
 | `imessagewire` | What the extension manager, the node and the iMessage connector module pass (manager.json's `imessage` section, the `Caller` to a Mac's node and its errors) and the `Remote` the manager drives and the node's `connector.*` handler (`docs/architecture/core-and-modules.md` "Provider seams") |
 | `mailwire` | What the extension manager and the mail module pass (accounts, messages, sends) and the `Service` the manager reaches mail through (`docs/architecture/core-and-modules.md` "Provider seams") |
+| `orcart/journalwire` | The rows of an Orca chat's journal as Orca writes them (messages, tool calls, file changes, its notes), read by the Orca client, the node's chat bridge and the bot reads (`docs/integrations/orca.md` "Structured sessions") |
 | `modapi` | The feature-module contract: a module's manifest, its registration and the `Host` it reaches the core through (`docs/architecture/core-and-modules.md`) |
 | `outboundhookwire` | The neutral outbound hook contract: `Surface`/`Purpose`/`Channel` and other DTOs, enumerations and the `Provider` interface that prepare outbound text and observe delivery carry; the bounded fail-open `Dispatcher` that fans providers out is the application-layer package `outboundhook`, not a contract |
 | `sdk/go/wire` (the SDK's module) | The extension protocol's types generated from its schema (an error report the bus carries, say), shared with extensions written against the SDK |
@@ -242,9 +243,9 @@ check, never permission to take it.
 
 Why the rules exist, in this repository's own code:
 
-- **One type plays three roles.** `InboxItem` (`server/internal/assistant/inbox.go`) is the wire shape, the stored row
+- **One type plays three roles.** `InboxItem` (`server/internal/assistant/inbox/record/item.go`) is the wire shape, the stored row
   and the domain type at once, with exported, json-tagged fields (`awk '/^type InboxItem struct/,/^}/'
-  server/internal/assistant/inbox.go`), so callers decide from its fields:
+  server/internal/assistant/inbox/record/item.go`), so callers decide from its fields:
   `git grep -nE '\.(DoneAt|DoneBy) = ' -- 'server/internal/assistant/*.go' ':!*_test.go'` lists writes of an item's or
   a to-do's done state, each with its own meaning.
 - **Validating constructors are skipped.** `sessionhistory` validates input in `Parse`, yet
@@ -1298,6 +1299,14 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   are let through beside the other per-conversation tools in `mcpCallWithOrigin` (all in `fleet_tools.go` but
   `ToolsFor`, in `dispatch_guard.go`): home_terminal_read (`server/internal/assistant/hometerm`, #24424). The
   component holds its state in its registration's closure, so the `Service` keeps no field for it.
+- **A package's own tools** (#44874). The schedule, the computers (`devicelist/machinetools`), the models, the saved
+  repositories (`repository/catalogtools`) and the views each keep one table of their tools, name and answer, in the
+  order the assistant lists them. The package's module registers the table, `assembly.RegisterTools` gives it the
+  questions only the root answers, and `assembly.ToolNames` puts each package's names after a named central tool, so
+  the list and the reserved names come from the same table. Such a tool is added with a line of that table and its
+  file in `internal/prompts/mcp`; `views/tools_drill_test.go` runs that drill and
+  `TestCentralFilesNameNoModuleTool` keeps the names out of `tools.go`. A registered tool still passes every check of
+  `mcpCallWithOrigin`, `tool` and the start of `runTool`, in their order (`TestModuleToolsKeepTheirCheckOrder`).
 - **Settled turn.** `Kernel.TurnSettled(func(ctx, agentref.Ref))`: `turnEnded` parses the session once with
   `agentrefadapt.FromWire` and, inside its `!meeting` branch, runs the hooks after the settle delay
   (`server/internal/assistant/seam_slots.go`). Ids that name no session run no hook and are logged as they came: that
@@ -1374,6 +1383,9 @@ in `server/internal/nodecmd/machine_probe.go`. The probe methods share one provi
   `Node.handleMethod` supplies its `Admission`, after route epoch fencing, alias and thread resolution, identity
   checks and route selection. Use `Admission.SessionID()` for the resolved target. Ordinary dispatch cannot call
   this handler. Session methods with specialized handling remain in the switch until migrated.
+- `session.start` and `session.start.work` leave `Node.handleMethod` right after the shared decode. `prepareSessionStart`
+  (`server/internal/node/start_op.go`) checks the visitor and reserved sessions, takes the route lease, resolves
+  aliases, identity, route and owner, and fetches the launcher's key, in that order. `startSession` then starts it.
 - The name lists in `server/internal/node/node_methods.go` also drive the registration guard and switch freeze.
   `session.*`, `terminal.*`, `assistant.send`, `assistant.answer_again`, `assistant.permissions.reset` and
   `codex.answer` are protected. Neither table accepts a delivery alias or a dedicated dispatcher's namespace.
@@ -1424,7 +1436,7 @@ A central list with a seam takes no new name. `server/internal/archguard/central
   - the top-level declarations of `prompts/assistant.go`, a method as `Type.Method`;
   - the `proto.Features` literal, by each entry's source text (`"locale"`, `FeatureTodoSendState`);
   - the keys of the `extwire.RouteScopes` literal in `extwire/scopes.go`, by their source text (`"GET /api/v1/kb/{kind}"`);
-  - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `views.PageToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the existing `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
+  - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `source.ToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the existing `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
 
   Each later seam's PR adds its own list's row. That PR shows a planted entry failing and a registered one passing.
 - **Pending names**: `python3 scripts/test/name_freezes.py pending` lists the names that open PRs add, read from their
@@ -1451,6 +1463,11 @@ packages of their own (#22545); meanwhile the root package only shrinks. The nam
 shrink — `internal/assistant` as the Manager control-plane business tree, the L0 membership test, the call-closure
 freezes and the rolling-upgrade gates — is recorded in
 [Control-plane evolution](../architecture/control-plane-evolution.md) (#34788).
+
+**The root implementing a component's `Host` is a transitional pattern** (#42495). The entries below describe it because
+that is how packages left the root, but it is not the target: a `Host` method through which a component asks the root for
+a business decision moves to the owner of that decision, and the root is left with construction, registration, start and
+stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Domain-convergence guardrails").
 
 - **The platform base** (`server/internal/assistant/platform`, #22547) is what every component reaches the assistant
   through: `platform.Base`, sixteen methods a component needs of the assistant as a whole (the store, the request's
@@ -1936,15 +1953,26 @@ freezes and the rolling-upgrade gates — is recorded in
   values: the rows' timeout and the waiting window, whether the manager holds a card live, whether a card has a journal
   entry and that entry's end, a card's end in the history, whether the hub keeps prepared cards' settings and their
   apply and discard (so `BusHub` keeps those methods unexported), and the executors of the families whose code is the
-  root's, so neither the fleet's book, the journal's entries nor `RepositoryBinding` is in its signatures. The fleet's
-  pending cards stay the root's: the wire file moves a card's deadline, rehydrates a restored card and checks the
-  journal's live waiting card under the fleet's lock, and the component decides. So do the families whose code is the
-  root's: a repository's binding, a change to one of the assistant's own settings, and the message send, whose input and
+  root's, so neither the fleet's book, the journal's entries nor `RepositoryBinding` is in its signatures. The
+  pending cards are `cardbook`'s, which the flows call directly (`ResolvePort.Cards`). The families whose code is the
+  root's stay there: a repository's binding, a change to one of the assistant's own settings, and the message send, whose input and
   meta records, builder and executor stay beside the outbound sender, because `outbound_messages.go` builds the same
   records for its live card and the component would export them as records with exported fields. `settings_tool.go`
   compiles unchanged through a one-line forwarder. The root's restart tests run the durable cards through a whole
   `Service` and stay in the root, unchanged; the component's own tests run on a `platformtest.FakeBase` with an
   in-memory `prepared_approvals` store.
+- **The active cards** are `assistant/conversation/cardbook`: the table, its lock and everything decided under it, the
+  approvals' process-local state and the escalations with them. Registering, claiming, handing over, answering,
+  withdrawing, expiring, ending and restoring a card are each one operation of `cardbook.Book`, which checks, changes,
+  saves and puts back within one hold of the lock. A `*cardbook.Card` names one occurrence and has no readable field; a
+  newer card under the same ID is another one. Reads return copies (`View`, `Views`, `ViewsOn`, `ViewsOf`). The lock comes
+  after the relay queues' and before the session list's (`fleet.mu`) or `screencard.Book`'s, and is never taken while
+  either is held. A decision that needs a session's state reads it through `cardbook.Sessions` with both held. Who a card
+  waits with is decided by `assistant/conversation/cardroute`, which only `cardbook` calls. No root function reaches the
+  table, so `server/internal/archguard/testdata/card_access.txt` is empty (`TestCardAccessOnlyShrinks`).
+  The schedule names a wait itself (`schedule.WaitKey`) from facts read at one moment
+  (`schedule.CardWaits`), and asks the questions' own book for a conversation's own question
+  (`schedule.OwnQuestions`): the two keep different cards and match machines differently, so they are not one count.
 - **The Inbox's chat visibility boundary on tool calls** is `assistant/inboxvisibility` (#7891): which source a chat
   tool reads, the veto before an Inbox conversation's call that would read an excluded chat or one the boundary cannot
   verify, and the filter after a global search or chat list, which keeps only the rows the boundary can show.
@@ -2000,6 +2028,85 @@ freezes and the rolling-upgrade gates — is recorded in
   `conversation_fanout.go` stays in the root: it reaches the relay book's types. The root's tests that run the scan
   through the session lists stay in the root and read a revision's verdict through `hooks.go`; the cache's, the
   scan's and the row decoration's own tests, which need no root production code, are the component's.
+- **The main conversation** is `assistant/conversation/mainchat` (#42495). `Selection` is a value: the main conversation
+  and its machine, the former ones, the rotated predecessor and the revision, with every change to it as a method,
+  the revision check included. `Chat` owns the lock, the handoff kept for the next main conversation (its own copy
+  without a database) and the last execution observation, and runs the start, clear and idle-rotation flows. The lock
+  is never handed out: a deletion and the inbox's hand-off keep the main conversation still through `Chat.Hold`. The
+  settings keep storing the selection under the same fields and own its commit; `main_chat.go` has the one conversion
+  (`setMain`, `mainSelection`), and archguard's `TestMainSelectionHasOneWriter` lists who may write those fields. The
+  same file adapts the root's providers to the package's narrow ports. A rotation still commits the profile, the
+  archive and the handoff in one write, the adapter's `CommitArchived`, to which the archive's owner adds its row.
+  What stays in the root is not the main conversation's: the conversation start, the session lookup, the machine a
+  legacy selection is confirmed on (`confirmedMainMachine`, which many readers share), the rename, and
+  the transfer of to-dos, schedules and grants (`main_handover.go`), which writes the to-do table. The start op
+  receipts serve every conversation's start and live in `sessionauth.Starts`.
+- **What may leave a conversation** is `assistant/outboundonce` (#43445). `Gate` decides whether a hand-off, a task
+  write, an Agent's start or a task plan goes at once or waits for the owner: who the caller is, whether it stays inside
+  the caller's privacy boundary, what the words carry (`privacy.Decide`) and the card, asked once for the same hand-off.
+  `assistant/custody/delegation` owns the one part that is custody's, whether a hand-off stays with the caller's own
+  descendants or is a report by `conversation_send` up to the main conversation. Both ask for facts through ports with
+  one provider each (sessions and computers, guests and outward readers, spaces, to-dos, the owner) and decide what an
+  unreadable one means, which differs by entry: an unreadable guest book or space record puts a hand-off outside the
+  boundary, unreadable to-dos do so for a report, a task write and an `agent_send` but not for a hand-off to one's own
+  descendant. The `Service` keeps one gate (`outboundGate` in `info_use.go`), and `outboundHost` there passes each
+  provider's answer on. What stays in the root is not the gate's: the to-dos' privacy and who answers for one
+  (`todo_scope.go`, the work domain's until it has a package), the spaces' policies and records (`track_registry.go`,
+  `conversation_space.go`), the caller's space and machine, and the category tagging (`info_use.go`). Archguard's
+  `TestOutboundRulesStayWithTheirOwners` keeps the decisions out of the root by name, and the adapter without a branch.
+- **The Inbox's item record** is `assistant/inbox/record` (#43790): `InboxItem` with the types it stores, how the list and
+  the item's own page show it, and every decision that reads or changes that one row only. It takes no lock and does no
+  storage: the ledger (below) holds the items, and the record is called under its lock. The exported
+  fields are the stored ones. What only this process knows of an item stays unexported and is used through operations
+  named for their meaning (`runtime.go`), because undoing a failed write copies the exported fields by reflection and
+  must leave the rest alone. The root keeps same-name aliases in `aliases_inbox.go`, a file that only shrinks. What
+  stays in the root needs more than the row: `authorizeExternalReview` reads the caller and `keepToldOthers` uses the
+  task package. Archguard's `TestInboxRecordStaysWithItsOwner` keeps the moved names out of the root, and locks,
+  storage and goroutines out of the record.
+- **The Inbox's ledger** is `assistant/inbox/ledger` (#43790): the items and their lock, the load, the order of the saves,
+  the undo of a failed write, the filings under way, the running round, and the user's mutes and policies. It uses the
+  record and the pure rules only, and names no source and no flow. It asks for the rest through small interfaces
+  (`ports.go`): `Core` (store, clock, language, log), `Flows` (what the flows keep beside the items), `After` (what
+  follows a stored save) and `Titles`. `inbox_module.go` assembles it. Its locks, outermost first: rounds, saves, the
+  store's transaction, the items; under the items' lock nothing waits, reads or writes a store. The flows still in the
+  root look at the items under `Hold` and `Held` (`held.go`), which hand out live items and so are transitional: each
+  function that uses them is listed with the step that takes it away in `server/internal/archguard/testdata/inbox_hold.txt`,
+  a list that only shrinks. Archguard's `TestInboxLedgerStaysWithItsOwner` keeps the moved state out of the root and the
+  names of sources and flows out of the ledger; `TestInboxHoldsAreListed` holds the list.
+- **Guests and visitors**: `guest.go` has what the root knows of a guest, an outward reader and a visitor whatever the
+  channel (the walk back to a visitor's root is `requestrole.VisitorTree`); `larkx_dm.go` is the Lark private-DM
+  adapter in one block, which tells two facts of its own (`visitorGuest`, `visitorKept`). `guest.go` imports nothing of
+  Lark's, which the same test checks.
+- **The archived conversations** are `assistant/conversation/archive` (#43445). `Archive` owns the book, its lock, its
+  loading and its settings row (`assistant.archived`), and what may not be archived. Readers get a `Snapshot`; an
+  unreadable book is an error, never an empty one. `Archive.Set` archives and brings back, then runs what follows in
+  order: the space's or the direction's end, the seen mark, the runtime cache, the hand-over of its open tasks, the
+  shares. A flow that archives inside its own write stages an `Edit`: a direction's replacement (`StageEntry`) and the
+  idle rotation (`SaveBeside`). The edit adds the archive's row to that write and takes effect once it is saved. After
+  a failed save `Set` reads the book again, and the other two keep the one in memory. The settings own the commit and
+  the lock that orders changes; the archive's lock is innermost and is not held while the store writes.
+  `conversations.go` adapts the root's providers. Archguard's `TestConversationArchiveHasOneOwner` lists who else may
+  name the row and who may stage an edit. Pins read the archive through the owner (`convpins`).
+- **Delivery between conversations** is moving to `assistant/conversation/relay` (#43445), one group of operations at a
+  time. The package owns how a message waits for its receiver: a queue holds each message once, what is saved in which
+  order, what is put back when a save fails. The feature a message comes from decides its words, its identity and how
+  long it is worth sending. What such a feature keeps beside the queue in `relayState` (the wake cap and the notes of
+  `keptwatch`, the conclusions of `scheduledrun`, the failures of `deploymentwake`, the cards' wakes, supervision's
+  pending signals, the conversations a conversation opened) is saved in the same write and not interpreted.
+  A message enters a queue by `Enqueue` (it may join one that waits; the caller says whether a failed save gives it back
+  or keeps it in memory for a later save), `Receiver.EnqueueOnce` (saved, and there once) or `EnqueueNoted` (with a note
+  its feature keeps, such as the 24 hours of a deployment failure). `Outbox` is what one feature still has to say
+  together with the queues its messages wait in: `Register`, `Settle`, `Restore`, `Withdraw`, `WithdrawAll`, `Replace`,
+  `Revise`, `Move` and `Reassign` each change both in one save, and never take out or reword a message that is being
+  sent or may have arrived. Supervision's signals go through it; which of them still hold, how two become one and which
+  may be taken back is `supervisequeue`'s (`queued.go`). `Receiver.Wake` moves quiet messages into the queue at their time: with rows of their own,
+  the queue is saved first and the rows are deleted after it, so a stop in between repeats a message and never loses
+  one, and the wake done again finds the message queued and only deletes the rows. `Receiver.Release` moves all of them
+  when the owner asks: queue, rows and wakes in one transaction. Which messages are due and how several become one is
+  `keptwatch`'s (`move.go`). The state and its lock are still the root's; `relayReceiver` in
+  `conversation_fanout.go`, `relayStock` in `state_cas.go` and `relayQueues` in `supervise_signals.go` lend them to the
+  package, and move with them last. Archguard's `TestRelayStateAccess` lists every root function
+  that touches them, by field and by type, so that an alias counts too.
 - **The idle fresh_segment rotation** is `assistant/autofresh` (#7891): the minute loop over the main conversation and
   the direction leaders the policy names, the fences a conversation passes before it rotates (idle long enough, no
   turn, card, queued input, compaction or switch), the probe of its active segment's compactions and items, the
@@ -2300,13 +2407,15 @@ freezes and the rolling-upgrade gates — is recorded in
   contribution's replay mode, and gets the sentences back (#8485, `docs/extensions/extensions.md` "Transcription for
   extensions"); with it, the job dial that a meeting's passes (through the recording module's host) and dictation use
   too. `extension_transcribe.go`, `meeting_transcribe_ext.go` and `meeting_transcribe_job.go` moved with the codemod
-  (`server/scripts/assistant_extract/exttranscribe.map` has the replay command and the hand edits). It holds no state:
+  (`server/scripts/assistant_extract/exttranscribe.map` has the replay command and the hand edits). `Ready`
+  (`readiness.go`) says whether transcription can be used now, for a meeting and for dictation; the `Service` keeps it as
+  `transcriptionReady`. The component itself holds no state:
   the jobs running now stay the `Service`'s `extTr`, which its `Host` hands over, and the `Service`'s `extTr` and
   `trans` keep their names with the component's `Jobs` and `Transcribers` types, so the `Service` gains no field. The
   root makes it at each use through `s.extTranscribe()` (`extensions.go`), and `kernel/assembly` supplies its `Host`
   over `platform.Base`. The `Host` asks in its own words: the jobs, the
   contributions, and the contribution a job dials now (the meetings' choice's reference, so `Settings` stays out of
-  it). The info probe's timeout is handed to `New` from `meeting_transcription_settings.go`, and the strict params
+  it). The info probe's timeout is `InfoTimeout`, which the root hands to `New`, and the strict params
   decode is a copy of `conversations_rpc.go`'s in `shared.go`. `bus.go` reaches `Request` through the
   `transcriptionRequest` entry in `extensions.go`; `recording_host.go` and the dictation socket's Host (`sockets.go`)
   dial through the component directly. archguard's bus guard reads the
@@ -2698,7 +2807,7 @@ freezes and the rolling-upgrade gates — is recorded in
   `machineHandoffRoutes` and `machineHandoffsLoop` (which keep `service.go` and `service_run.go` unchanged), and the
   alias `machineHandoffStore` for `profile.go`. What stays in the root is the to-do an agent works on
   (`machineHandoffOwnsAgent` in `agent_control.go`, which `todo_continuation.go` calls too) and the main conversation's
-  reservation under the main book's lock (`handoffMain` in `start.go`, the name archguard's start paths opt out). Its
+  reservation (`ReserveMain` in `conversation/mainchat`, the name archguard's start paths opt out). Its
   `Host` embeds nothing: it names
   the `platform.Base` methods it uses rather than the whole base, the routes, a session row, the main conversation's
   feed, and the to-do handoff's run and record. The root's machine handoff tests move agents through a whole
@@ -2967,10 +3076,13 @@ freezes and the rolling-upgrade gates — is recorded in
   make it stricter (`Tables.Usage`). `usage.go` moved with the codemod (`server/scripts/assistant_extract/sceneuse.map`
   has the replay command and the hand edits). A track's rules name their scenes and rules by wire names that stay in
   the root's `track_kinds.go`, which checks each rule against them when a kind or a track is saved: the library reads
-  them from the `Tables` the root builds from those maps (`usageTables`), never from a copy. An extension's grant
-  stays the root's `extensionGrant` in `extension_trust.go` (its `Hides` is the knowledge base's `DocGrant` and reads
-  the root's categories), which the library takes as a `Grant`; `policyOf`, which returns the root's `TrackPolicy`,
-  stays beside that type in `track_registry.go`. The root's aliases for the library's types and constants, `scenes`,
+  them from the `Tables` the root builds from those maps (`usageTables`), never from a copy. What an
+  extension may read is the library's value `Grant` (`grant.go`: `OwnerGrant`, `CategoryGrant`, the zero value for
+  none), which decides by itself what it covers (#42495). The root's `extensionGrant` in `extension_trust.go` only
+  carries one, built from the stored trust; its `Hides` is the knowledge base's `DocGrant`, which reads the root's
+  categories. A space's policy (`TrackPolicy`, `policy.go`) is the library's too: only `Tables.PolicyOf` and
+  `StrictPolicy` make one, its switches are read through predicates, and the root (`track_registry.go`)
+  reads the space's data and passes it in. The root's aliases for the library's types and constants, `scenes`,
   `usageTables` and the forwarders `usage` and `baseUsage` live in `track_kinds.go`, so the files that use them (among
   them `track_registry.go` and `track_settings_test.go`) keep their names. The root's usage tests stay in the root
   (they read its categories,
@@ -3066,6 +3178,47 @@ freezes and the rolling-upgrade gates — is recorded in
 - **Landing it**: `python3 scripts/test/assistant_root_pending.py pending --write` writes the rows and the baseline;
   it refuses unless the checkout's root package is `main`'s. A root file or field that lands on `main` between that
   run and the ratchet's merge is in neither, and fails `main`: run it again on the rebased branch right before merging.
+
+## The node root package
+
+Package `node`, `server/internal/node` without its subpackages, keeps the connection and the coordination between
+domains (#33387). Each domain owns its state in a package of its own. Moving a file out while its state stays behind
+does not count, so the ratchets measure state, not only files:
+
+- **State fields**: `TestNodeGlobalsOnlyShrinks` (`server/internal/archguard/node_globals_ratchet_test.go`) counts the
+  maps, slices and locks in every struct the root declares, so wrapping a `Node` field in another root struct changes
+  nothing. The same baseline, `server/internal/archguard/testdata/node_globals.txt`, holds the root's mutable package
+  variables.
+- **Interfaces back to the root**: `TestNodeInterfaceWidthOnlyShrinks` (`server/internal/archguard/node_interface_test.go`)
+  holds each interface that a package under `server/internal/node` declares and another package could implement to its
+  line in `node_interface_width.txt`. The number is the whole method set, embedded interfaces included. An interface no
+  line knows takes at most 10 methods. Which ones the root implements is not decided from the syntax, so a package's own
+  ports are held too.
+- **Borrowed locks and untyped state**: `TestNodeInterfaceEscapesOnlyShrink` refuses a method in those interfaces that
+  takes or releases a lock, has a `sync` lock in its signature or returns `any`, except the ones listed in
+  `node_interface_escapes.txt`. The list only loses lines.
+- **Catch-all packages**: `nodekit` and `runtimeextras` hold no domain. Their non-test files are counted in
+  `node_globals.txt` and only fall.
+- **Branches of a session operation**: `TestSessionOperationBranchesOnlyShrink`
+  (`server/internal/archguard/session_op_branches_test.go`) counts where starting, sending to, interrupting and closing a
+  session compare something with one CLI, launcher or terminal host, or call into one CLI's package. The counts are in
+  `session_op_branches.txt` and only fall. A CLI joins an operation through `agentexec`'s interface for it (`Starter`,
+  `Sender`, `Interrupter`, `Stopper`): the connection that runs the session holds the driver, and the node looks up the
+  session's owner, not its CLI. `session.interrupt` works this way for plugins, Codex app-servers and terminals
+  (`turnOwner`, `sessionexec.InterruptReply`). The check reads `handleMethod`, the functions its own code was split into
+  (a start's `prepareSessionStart` and `startSession`, listed in the test) and one level of calls below an operation's
+  branch; its comment says what it does not see.
+- **Session records**: `TestSessionRecordAccess` (`server/internal/archguard/record_access_test.go`) lists in
+  `record_access.txt` each function outside `session_state.go` that touches a field of the record store, its locks among
+  them. The list only gets shorter. Other code reads records through named queries there, which return copies, and
+  changes them through its operations.
+
+With `CI_BASE_SHA` every count is also held to the merge base. `python3 scripts/ci/lower_baselines.py --only
+node-root,node-globals,node-interface-width,node-interface-escapes` lowers the baselines; nothing raises them.
+
+**New code goes into the domain package that owns its state**, such as `secgate` for permission gates,
+`agentexec/<runtime>` for one runtime, `sessionexec` for sessions or `machineops` for machine operations. When no package
+owns it yet, name the owner in the issue first. Never the root, `nodekit` or `runtimeextras`.
 
 ## Key flows
 

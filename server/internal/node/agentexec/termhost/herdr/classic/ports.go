@@ -34,6 +34,7 @@ type deps struct {
 	translatePIDs func(c *herdr.Client, pids []int) []int
 	translatePID  func(c *herdr.Client, pid int) (int, bool)
 	windowsGuard  func(ctx context.Context, c *herdr.Client) error
+	heldSockets   func(ctx context.Context) ([]string, error) // nil: herdr.HeldSockets
 }
 
 // Option configures a Host.

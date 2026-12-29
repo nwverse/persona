@@ -6,6 +6,8 @@
   "no_machine_detail": "Persona はお使いのコンピューターの 1 台で作業します。まだコンピューターが接続されていません。",
   "node_unreachable_title": "{machine} はオフラインです",
   "node_unreachable_detail": "{machine} は今オフラインです。スリープ中か、Persona Link が起動していない可能性があります。",
+  "node_reconnecting_title": "{machine} に再接続中",
+  "node_reconnecting_detail": "{machine} に再接続しています。接続が戻るとモデルの入口が自動で更新されます。",
   "node_outdated_title": "{machine} の Persona が古すぎます",
   "node_outdated_detail": "{machine} の Persona Link を更新すると、メインの会話をそこで実行できます。",
   "claude_missing_title": "Claude Code がインストールされていません",

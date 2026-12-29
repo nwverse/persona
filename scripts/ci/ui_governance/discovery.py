@@ -11,7 +11,8 @@ import module_classification as classification
 
 
 CLASSIFICATION = "schema/module-classification.txt"
-SCRIPTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cts")
+# Runtime resolution probes these file extensions in order before any index module.
+SCRIPTS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 ROOTS = ("web/src/", "apple/", "android/", "harmony/", "desktop/", "browser-extension/")
 TEST = re.compile(r"(?:^|/)(?:__tests__|tests?|androidTest|ohosTest|testdata|fixtures|node_modules|build|e2e|"
                   r"[^/]*Tests)/|(?:[.](?:spec|test)|Tests?)\.[^.]+$", re.I)
@@ -21,6 +22,7 @@ CATEGORY = re.compile(r"^Settings(?:Home|Entries|Navigation|View|V2|Categor)|^Ca
 
 
 def loom_screen(path):
+    """Historical helper retained for archived slot retirement ledger paths (#45641)."""
     return (path.startswith("apple/Mac/Sources/PersonaMacLoom/Screens/") and path.endswith(".loom")
             and not TEST.search(path))
 

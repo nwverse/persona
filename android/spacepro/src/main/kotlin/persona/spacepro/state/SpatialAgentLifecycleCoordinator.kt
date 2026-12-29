@@ -82,6 +82,13 @@ object SpatialAgentLifecycleModel {
     fun canClose(session: Session): Boolean =
         !isReadOnlySwarmStub(session) && !session.assistant && !session.archived && session.isLive && session.canClose
 
+    /**
+     * External `claude_cli` rows (including tmux rows with `capabilities.terminal = true`) are closed via
+     * SIGTERM to the Claude process alone while keeping the host terminal shell/pane open.
+     */
+    fun isProcessOnlyExternalClose(session: Session): Boolean =
+        session.sourceKind == "claude_cli"
+
     fun canDelete(session: Session): Boolean =
         !isReadOnlySwarmStub(session) && !session.assistant && !session.archived && session.canDelete
 
@@ -1060,6 +1067,7 @@ internal class SpatialAgentLifecycleCoordinator(
             if (isDemoModeLocked()) {
                 state.update { current ->
                     current.copy(
+                        sessionsMutationSeq = current.sessionsMutationSeq + 1L,
                         sessions = current.sessions.map { if (it.key == sessionKey) it.copy(title = cleanTitle) else it },
                         agentLifecycle = current.agentLifecycle.copy(
                             pendingRenames = current.agentLifecycle.pendingRenames + (sessionKey to cleanTitle),
@@ -1398,11 +1406,22 @@ internal class SpatialAgentLifecycleCoordinator(
             if (isDemoModeLocked()) {
                 onClearPreservedSessionStubLocked(sessionKey)
                 state.update { current ->
+                    val nextSessions = current.sessions.filterNot { it.key == sessionKey }
+                    val nextRemovals = current.agentLifecycle.pendingRemovals + sessionKey
+                    // P1-10(R18): Attach an independently owned ports holder when within sync budget,
+                    // else clear the stale holder so this snapshot warms its own local index independently!
+                    val nextPortsHolder = if (SpatialPortPreviewModel.isWithinSyncIndexBudget(nextSessions)) {
+                        SpatialDiscoveredPortsHolder.of(nextSessions, nextRemovals)
+                    } else {
+                        SpatialDiscoveredPortsHolder.Empty
+                    }
                     current.copy(
-                        sessions = current.sessions.filterNot { it.key == sessionKey },
+                        sessionsMutationSeq = current.sessionsMutationSeq + 1L,
+                        sessions = nextSessions,
+                        discoveredPortsHolder = nextPortsHolder,
                         agentLifecycle = current.agentLifecycle.copy(
                             pendingRenames = current.agentLifecycle.pendingRenames - sessionKey,
-                            pendingRemovals = current.agentLifecycle.pendingRemovals + sessionKey,
+                            pendingRemovals = nextRemovals,
                         ).withSessionSuccess(sessionKey),
                     )
                 }

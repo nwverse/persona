@@ -14,6 +14,15 @@ class ManifestTest(unittest.TestCase):
         self.assertRegex(requirement, r"\A>=[0-9]{12}\Z")
         self.assertGreaterEqual(int(requirement[2:]), 202611250000)
 
+    def test_local_file_args_require_a_supporting_hub(self):
+        items = self.manifest["contributes"]["connectors"]
+        self.assertEqual(
+            [arg for item in items for arg in item.get("local_file_args", [])],
+            ["image", "file"],
+        )
+        requirement = int(self.manifest["engines"]["persona"][2:])
+        self.assertGreaterEqual(requirement, 202612281734)
+
     def test_every_configuration_property_has_the_expected_section(self):
         properties = self.manifest["configuration"]["properties"]
         actual = {name: field.get("section") for name, field in properties.items()}
@@ -30,6 +39,15 @@ class ManifestTest(unittest.TestCase):
             "agent_reply_suffix": "channel",
             "agent_mention": "channel",
             "agent_trusted_rules": "channel",
+            "guest_dm_plain": "advanced",
+            "guest_group_scope": "advanced",
+            "guest_groups": "advanced",
+            "guest_excluded_groups": "advanced",
+            "guest_topic_allow": "advanced",
+            "guest_topic_deny": "advanced",
+            "guest_topic_overrides": "advanced",
+            "guest_sender_rules": "advanced",
+            "guest_group_rules": "advanced",
             "guest_dm_enabled": "channel",
             "guest_dm_allowed_senders": "channel",
             "guest_dm_allowed_chats": "channel",
@@ -62,6 +80,11 @@ class ManifestTest(unittest.TestCase):
             "command_hook_context": "advanced",
             "command_hook_quote": "advanced",
             "message_retention_days": "advanced",
+            "perspective_enabled": "advanced",
+            "perspective_mode": "advanced",
+            "perspective_profile_file": "advanced",
+            "perspective_inline_notes": "advanced",
+            "perspective_use_memory_hints": "advanced",
         }
         self.assertEqual(actual, expected)
 
@@ -165,13 +188,22 @@ class ManifestTest(unittest.TestCase):
         self.assertNotIn("default", item)
         self.assertEqual(item["required"], ["sender_id", "scope"])
         props = item["properties"]
-        self.assertEqual(set(props), {"sender_id", "scope", "chat_id", "prefixes", "allow_mention", "require_mention"})
+        self.assertEqual(
+            set(props),
+            {"sender_id", "scope", "chat_id", "prefixes", "allow_mention", "require_mention", "allow_bot"},
+        )
         for sub_name, sub_field in props.items():
             with self.subTest(subfield=sub_name):
                 self.assertIn(sub_field["type"], ("string", "boolean", "integer", "number"))
         self.assertEqual(props["sender_id"]["type"], "string")
         self.assertEqual(props["sender_id"]["minLength"], 1)
         self.assertEqual(props["sender_id"]["maxLength"], 200)
+        import re
+        sender_re = re.compile(props["sender_id"]["pattern"])
+        self.assertIsNotNone(sender_re.fullmatch("*"))
+        self.assertIsNotNone(sender_re.fullmatch("u_trusted_1"))
+        for bad_sender in ("", "ou_*", "*123", "**", "bad id", " * "):
+            self.assertIsNone(sender_re.fullmatch(bad_sender), bad_sender)
         self.assertEqual([choice["const"] for choice in props["scope"]["oneOf"]], ["chat", "dm", "group", "all"])
         self.assertEqual(props["chat_id"]["type"], "string")
         self.assertEqual(props["chat_id"]["maxLength"], 200)
@@ -179,6 +211,85 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(props["prefixes"]["maxLength"], 500)
         self.assertEqual(props["allow_mention"]["type"], "boolean")
         self.assertEqual(props["require_mention"]["type"], "boolean")
+        self.assertEqual(props["allow_bot"]["type"], "boolean")
+        for language in ("en", "zh-Hans", "ja"):
+            with self.subTest(language=language):
+                path = Path(__file__).resolve().parents[1] / "l10n" / (language + ".json")
+                labels = json.loads(path.read_text(encoding="utf-8"))["configuration"]["agent_trusted_rules"]
+                self.assertTrue(labels["title"])
+                self.assertTrue(labels["description"])
+                self.assertEqual(set(labels["properties"]), set(props))
+                self.assertIn("*", labels["properties"]["sender_id"]["description"])
+                self.assertTrue(labels["properties"]["allow_bot"]["title"])
+                self.assertTrue(labels["properties"]["allow_bot"]["description"])
+        import sys
+        scripts_dir = Path(__file__).resolve().parents[3] / "scripts" / "extensions"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import config_form
+        config_form.check(self.manifest)
+
+    def test_guest_rules_are_optional_localized_scalar_rows(self):
+        for key, identity in (("guest_sender_rules", "sender_id"), ("guest_group_rules", "chat_id")):
+            field = self.manifest["configuration"]["properties"][key]
+            self.assertEqual(field["default"], [])
+            self.assertEqual(field["items"]["required"], [identity])
+            props = field["items"]["properties"]
+            self.assertEqual(props["mode"]["enum"], ["inherit", "off", "shadow", "all_confirm", "auto"])
+            for language in ("en", "zh-Hans", "ja"):
+                path = Path(__file__).resolve().parents[1] / "l10n" / (language + ".json")
+                labels = json.loads(path.read_text(encoding="utf-8"))["configuration"][key]
+                self.assertTrue(labels["description"])
+                self.assertEqual(set(labels["properties"]), set(props))
+                self.assertTrue(all(item["title"] for item in labels["properties"].values()))
+
+    def test_perspective_options_are_default_off_bounded_and_localized(self):
+        props = self.manifest["configuration"]["properties"]
+        self.assertEqual(props["perspective_enabled"]["type"], "boolean")
+        self.assertIs(props["perspective_enabled"]["default"], False)
+        self.assertEqual(props["perspective_enabled"]["section"], "advanced")
+
+        mode = props["perspective_mode"]
+        self.assertEqual(mode["type"], "string")
+        self.assertEqual(mode["default"], "draft_confirm")
+        self.assertEqual(mode["section"], "advanced")
+        self.assertEqual([choice["const"] for choice in mode["oneOf"]], ["draft_confirm", "direct"])
+
+        profile_file = props["perspective_profile_file"]
+        self.assertEqual(profile_file["type"], "string")
+        self.assertEqual(profile_file["default"], "")
+        self.assertEqual(profile_file["maxLength"], 200)
+        self.assertEqual(profile_file["section"], "advanced")
+
+        inline_notes = props["perspective_inline_notes"]
+        self.assertEqual(inline_notes["type"], "string")
+        self.assertEqual(inline_notes["default"], "")
+        self.assertEqual(inline_notes["maxLength"], 4000)
+        self.assertEqual(inline_notes["section"], "advanced")
+
+        memory_hints = props["perspective_use_memory_hints"]
+        self.assertEqual(memory_hints["type"], "boolean")
+        self.assertIs(memory_hints["default"], True)
+        self.assertEqual(memory_hints["section"], "advanced")
+
+        keys = (
+            "perspective_enabled",
+            "perspective_mode",
+            "perspective_profile_file",
+            "perspective_inline_notes",
+            "perspective_use_memory_hints",
+        )
+        for language in ("en", "zh-Hans", "ja"):
+            with self.subTest(language=language):
+                path = Path(__file__).resolve().parents[1] / "l10n" / (language + ".json")
+                cfg = json.loads(path.read_text(encoding="utf-8"))["configuration"]
+                for key in keys:
+                    self.assertIn(key, cfg)
+                    self.assertTrue(cfg[key]["title"])
+                    self.assertTrue(cfg[key]["description"])
+                self.assertEqual(set(cfg["perspective_mode"]["choices"]), {"draft_confirm", "direct"})
+                self.assertTrue(all(cfg["perspective_mode"]["choices"].values()))
+
         import sys
         scripts_dir = Path(__file__).resolve().parents[3] / "scripts" / "extensions"
         if str(scripts_dir) not in sys.path:

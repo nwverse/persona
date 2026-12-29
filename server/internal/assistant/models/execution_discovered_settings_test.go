@@ -19,7 +19,7 @@ type discoveredSettingsHost struct {
 	*reviewPlanHost
 }
 
-func (h *discoveredSettingsHost) SavedLauncher(context.Context) (string, bool) { return "", false }
+func (h *discoveredSettingsHost) SavedLauncher(context.Context) (string, bool) { return "", true }
 func (h *discoveredSettingsHost) SameMachine(a, b string) bool                 { return a == b }
 func (h *discoveredSettingsHost) Canonical(m string) string                    { return m }
 func (h *discoveredSettingsHost) DeviceLayer() DeviceLayer                     { return nil }

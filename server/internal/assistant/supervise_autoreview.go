@@ -4,11 +4,14 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
@@ -673,9 +676,6 @@ func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e review
 			a.ReworkRound = reviewerRounds + 1
 			v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: reviewRework, By: reviewerBy, Round: round,
 				StalledReworkRounds: stalled, Note: clip(a.Findings, 2000)})
-			if len(v.Reviews) > 20 {
-				v.Reviews = v.Reviews[len(v.Reviews)-20:]
-			}
 			rework = true
 		default:
 			if a.State == autoBlocking && a.Error == "" && (!codereview.CanAutoRework(reviewerRounds) || v.stalledReworkRounds() >= reworkCap || v.Round >= maxTotalReworkRounds) {
@@ -706,8 +706,9 @@ func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e review
 		if v.Round > displayMax {
 			displayMax = maxTotalReworkRounds
 		}
+		boundedFindings := agentdelivery.BoundDiagnosticExcerpt(ended.Findings, "", "review findings", 4000)
 		text := prompts.RenderSuperviseReviewRework(prompts.SuperviseReviewRework{Round: v.Round, Max: displayMax,
-			Count: ended.Count, Blocking: ended.Blocking, Findings: ended.Findings})
+			Count: ended.Count, Blocking: ended.Blocking, Findings: boundedFindings})
 		s.sendAutoReviewRework(ctx, cur, worker, ended, v.Round, beforeRework, text)
 	case pending:
 		s.logf("task %s: waits for review (reviewed: %s)", todoID, ended.State)
@@ -788,8 +789,12 @@ func (s *Service) sendAutoReviewRework(ctx context.Context, t Todo, worker proto
 			if !currentRework(v) {
 				return false
 			}
+			last := len(v.Reviews) - 1
+			if last < 0 || v.Reviews[last].Verdict != reviewRework || v.Reviews[last].By != reviewerBy || v.Reviews[last].Round != round {
+				return false
+			}
 			v.State, v.Waits, v.ResumedAt = reviewPending, nil, nil
-			v.Round, v.StalledReworkRounds, v.Reviews = before.Round, before.StalledReworkRounds, before.Reviews
+			v.Round, v.StalledReworkRounds, v.Reviews = before.Round, before.StalledReworkRounds, v.Reviews[:last]
 			v.AutoReview.Error = reason
 			codereview.CancelReworkDispatchAttempt(&v.AutoReview.ReworkState, attemptToken, run.ID, run.Round, worker.MachineID, worker.SessionID)
 			if before.AutoReview != nil {
@@ -1094,14 +1099,9 @@ func (s *Service) hasPendingSessionInteraction(machine, sid string) bool {
 	if sid == "" {
 		return false
 	}
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	for _, p := range s.fleet.interactions {
-		if !p.claimed && p.ix.SessionID == sid && s.sameMachine(p.ix.MachineID, machine) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(s.fleet.cards.ViewsOf(sid), func(v fleetstate.ActiveCardView) bool {
+		return !v.Claimed() && s.sameMachine(v.MachineID(), machine)
+	})
 }
 
 func (s *Service) pruneCodeReviewBudgets(ctx context.Context) {

@@ -12,7 +12,7 @@ vi.mock("../../lib/lark-sync", async (original) => ({
 }));
 import { t } from "../../i18n";
 import { forgetReturn, readReturn, rememberReturn } from "../../lib/lark-sync";
-import { calendarGrantRedirect } from "../../modules/recording/meetings/meeting-parts";
+import { parse } from "../../lib/router";
 import { LarkOAuthReturn } from "./LarkOAuthReturn";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -131,10 +131,12 @@ describe("Lark authorization return page", () => {
   });
 
   it("keeps calendar copy and Meetings return across a new tab (empty sessionStorage) on decline and failure", async () => {
+    // The return page also runs without recording. The recording suite tests the full grant and return together.
     at("/meetings");
-    calendarGrantRedirect("feishu");
+    rememberReturn(undefined, undefined, "calendar");
     sessionStorage.clear(); // simulates target="_blank" rel="noopener"
     at("/lark-oauth?error=access_denied&state=s-cal-tab-deny");
+    expect(parse(location.pathname)).toEqual({ name: "lark-oauth" });
     await draw();
     expect(text()).toContain(t("settings-larksync.return_calendar_declined_title"));
     expect(text()).toContain(t("settings-larksync.return_back_meetings"));
@@ -142,7 +144,7 @@ describe("Lark authorization return page", () => {
     act(() => root.unmount());
     root = createRoot(host);
     at("/meetings");
-    calendarGrantRedirect("feishu");
+    rememberReturn(undefined, undefined, "calendar");
     sessionStorage.clear();
     at("/lark-oauth?code=c-cal-tab-fail&state=s-cal-tab-fail");
     finish.mockRejectedValue(new Error("expired"));

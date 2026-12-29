@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/testkit"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/orcart"
@@ -48,12 +50,7 @@ func orcaCodexNode(t *testing.T, launcher string) (*Node, *orcarttest.Fake, *fak
 	// (notRunningRefusal); the node has no record of opening it, so the resume opens a new terminal (keptPane).
 	o.SetTerminals(orcarttest.Terminal("term_old", "tabOld", "leafOld", "wt-proj", cwd, "refs/heads/main", "zsh", ""))
 	n.state.put(startThread, sessionState{Launcher: launcher, Cwd: cwd, Pane: "orca:tabOld:leafOld", StartedAt: time.Now().Add(-time.Hour)})
-	n.mu.Lock()
-	if n.lastPanes == nil {
-		n.lastPanes = map[string]string{}
-	}
-	n.lastPanes[startThread] = "orca:tabOld:leafOld"
-	n.mu.Unlock()
+	seedLastPanes(n, map[string]string{startThread: "orca:tabOld:leafOld"})
 	return n, o, procs, cwd
 }
 
@@ -88,7 +85,7 @@ func orcaStartFiles(t *testing.T, o *orcarttest.Fake, procs *fakeProcs) func() [
 		files = append(files, f)
 		mu.Unlock()
 		if pane := orcaFakePane(handle); pane != "" {
-			procs.set(pane, orcaProc{pid: 4747, agent: "codex", start: time.Now()})
+			procs.set(pane, orca.NewProc(4747, "codex", "", time.Now(), ""))
 		}
 		return reply
 	})
@@ -286,6 +283,40 @@ func TestOrcaSupervisorResumesAStoppedCodex(t *testing.T) {
 	got := files()
 	if len(got) != 1 || strings.Join(got[0].Argv, " ") != "codex resume "+startThread || got[0].Prompt != "Fix what the review found" || got[0].Dir != cwd {
 		t.Fatalf("codex-start files %+v", got)
+	}
+}
+
+func TestKeyedResumeRPCReplaysAfterNodeRestart(t *testing.T) {
+	withCodexLaunchers(t, map[string][]string{"cx": {"codex"}})
+	n, host, procs, cwd := orcaCodexNode(t, "cx")
+	if err := n.saveStopCause(t.Context(), startThread, proto.StopTaskCompleted); err != nil {
+		t.Fatal(err)
+	}
+	n.state.stopped(startThread, proto.StopTaskCompleted)
+	launches := orcaStartFiles(t, host, procs)
+	creates := func() int { return host.Count("terminal.create") }
+	key := proto.NewStartIdempotencyKey(time.Now())
+	params := map[string]any{"resume_session_id": startThread, "resume_automatic": true}
+	params["idempotency_key"] = key
+	if _, err := request(t, n, "session.start", params); err == nil || len(launches()) != 0 || creates() != 0 {
+		t.Fatalf("ordinary start key resumed a session: %v, terminal.create=%d", err, creates())
+	}
+	delete(params, "idempotency_key")
+	params["resume_key"] = key
+	params["session_id"] = "a-different-session"
+	if _, err := request(t, n, devicewire.MethodResumeSessionOnce, params); err == nil || len(launches()) != 0 || creates() != 0 {
+		t.Fatalf("mixed session identity resumed a session: %v, terminal.create=%d", err, creates())
+	}
+	delete(params, "session_id")
+	for _, node := range []*Node{n, {dir: n.dir, home: n.home}} {
+		out, err := request(t, node, devicewire.MethodResumeSessionOnce, params)
+		got, _ := out["session"].(map[string]any)
+		if err != nil || got["session_id"] != startThread || len(launches()) != 1 || creates() != 1 {
+			t.Fatalf("keyed resume: session=%v, error=%v, launches=%v, terminal.create=%d", got, err, launches(), creates())
+		}
+	}
+	if got := launches(); len(got) != 1 || got[0].Prompt != "" || got[0].Dir != cwd || strings.Join(got[0].Argv, " ") != "codex resume "+startThread {
+		t.Fatalf("resume changed the original session or included input: %+v", got)
 	}
 }
 

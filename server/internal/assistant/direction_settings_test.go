@@ -8,16 +8,18 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func directionSettingNotes(s *Service) string { return s.directionOf("conv_lead").Notes }
+func directionSettingNotes(s *Service) string { return s.directions().Of("conv_lead").Notes }
 
 func directionPromptEnv(t *testing.T, before string) (*Service, *fakeHub) {
 	t.Helper()
@@ -116,8 +118,8 @@ func TestDirectionPromptSettingLeadSelfEditAndBoundaries(t *testing.T) {
 			t.Fatalf("%s = %+v, pending=%d, want error containing %q", tc.name, got, len(s.pendingQuestions()), tc.want)
 		}
 	}
-	if directionSettingNotes(s) != after || s.directionOf("conv_other").Notes != otherBefore {
-		t.Fatalf("refused edits mutated notes: lead=%q other=%q", directionSettingNotes(s), s.directionOf("conv_other").Notes)
+	if directionSettingNotes(s) != after || s.directions().Of("conv_other").Notes != otherBefore {
+		t.Fatalf("refused edits mutated notes: lead=%q other=%q", directionSettingNotes(s), s.directions().Of("conv_other").Notes)
 	}
 	const batchEdit = `{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":true},{"action":"set","key":"direction.conv_lead.prompt","value":{"old":"Verify on phone and web.","new":"Verify on phone, web, and watch."}}]}`
 	got = callDirectionSettingOn(s, "server", "conv_lead", batchEdit)
@@ -135,25 +137,23 @@ func TestDirectionPromptSettingLeadSelfEditAndBoundaries(t *testing.T) {
 		}
 	}
 	got = callDirectionSettingOn(s, "server", "main_chat", `{"action":"set","key":"direction.conv_other.prompt","value":"# Infra\n\nCheck daily backups."}`)
-	if got.isErr || s.directionOf("conv_other").Notes != "# Infra\n\nCheck daily backups." || len(s.pendingQuestions()) != 0 {
-		t.Fatalf("main edit on conv_other = %+v, pending=%d, notes=%q", got, len(s.pendingQuestions()), s.directionOf("conv_other").Notes)
+	if got.isErr || s.directions().Of("conv_other").Notes != "# Infra\n\nCheck daily backups." || len(s.pendingQuestions()) != 0 {
+		t.Fatalf("main edit on conv_other = %+v, pending=%d, notes=%q", got, len(s.pendingQuestions()), s.directions().Of("conv_other").Notes)
 	}
 	standingArgs := `{"action":"set","key":"assistant.standing_authorizations","value":{"revision":0,"authorizations":[]}}`
 	if got := callDirectionSettingOn(s, "server", "main_chat", standingArgs); got.isErr || !strings.Contains(got.text, "unchanged") {
 		t.Fatalf("routed main standing_authorizations = %+v, want success", got)
 	}
 	// Archived (even before Leaders repair) and ended direction leads cannot self-edit.
-	s.archived.mu.Lock()
-	s.archived.loaded, s.archived.m = true, map[string]*convArchived{"conv_other": {MachineID: "server", At: time.Now()}}
-	s.archived.mu.Unlock()
+	mustDo(t, s.archive().SaveBeside(context.Background(), archive.NewEntry("server", "conv_other", time.Now(), titleByUser), nil, func(map[string]any) error { return nil }))
 	if got := callDirectionSetting(s, "conv_other", `{"action":"set","key":"direction.conv_other.prompt","value":"archived edit"}`); !got.isErr || !strings.Contains(got.text, "own active lead") {
 		t.Fatalf("archived lead self-edit = %+v, want refusal", got)
 	}
 	if _, err := s.endDirection(context.Background(), "conv_other"); err != nil {
 		t.Fatal(err)
 	}
-	if got := callDirectionSetting(s, "conv_other", `{"action":"set","key":"direction.conv_other.prompt","value":"ended edit"}`); !got.isErr || !strings.Contains(got.text, "own active lead") || len(s.pendingQuestions()) != 0 || s.directionOf("conv_other").Notes != "# Infra\n\nCheck daily backups." {
-		t.Fatalf("ended lead self-edit = %+v, pending=%d, notes=%q", got, len(s.pendingQuestions()), s.directionOf("conv_other").Notes)
+	if got := callDirectionSetting(s, "conv_other", `{"action":"set","key":"direction.conv_other.prompt","value":"ended edit"}`); !got.isErr || !strings.Contains(got.text, "own active lead") || len(s.pendingQuestions()) != 0 || s.directions().Of("conv_other").Notes != "# Infra\n\nCheck daily backups." {
+		t.Fatalf("ended lead self-edit = %+v, pending=%d, notes=%q", got, len(s.pendingQuestions()), s.directions().Of("conv_other").Notes)
 	}
 }
 
@@ -265,11 +265,12 @@ func TestDirectionPromptSettingDirectionEndDuringApprovalIsSerialized(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &s.directions
-	oldNow := b.now
-	t.Cleanup(func() { b.now = oldNow })
 	reachedWrite, finishWrite := make(chan struct{}), make(chan struct{})
-	b.now = func() time.Time { close(reachedWrite); <-finishWrite; return time.Now() }
+	var write sync.Once
+	directionsOn(s, func() time.Time {
+		write.Do(func() { close(reachedWrite); <-finishWrite })
+		return time.Now()
+	}, time.AfterFunc)
 	applyDone := make(chan error, 1)
 	go func() { _, err := change.apply(context.Background()); applyDone <- err }()
 	<-reachedWrite

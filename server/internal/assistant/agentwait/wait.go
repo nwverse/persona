@@ -86,6 +86,8 @@ func Wait(ctx context.Context, base platform.Base, receipt, inputID string, wait
 			HasMore    bool         `json:"has_more"`
 			MoreBefore bool         `json:"more_before"`
 			More       bool         `json:"more"`
+			Partial    bool         `json:"partial"`
+			Fallback   bool         `json:"fallback"`
 		}
 		// Read bounded recent exchanges, without folding away the input correlator.
 		// If an older input has fallen outside this window, report unknown/timeout,
@@ -98,7 +100,10 @@ func Wait(ctx context.Context, base platform.Base, receipt, inputID string, wait
 		c, ok := base.Session(pollCtx, machine, session)
 		if ok {
 			result.AgentState = c.Status
-			items := turnread.ResolveNeutralServerRestart(pollCtx, base, machine, session, &c, page.Items, page.HasMore || page.MoreBefore || page.More, page.History)
+			items := page.Items
+			if !page.Partial && !page.Fallback {
+				items = turnread.ResolveNeutralServerRestart(pollCtx, base, machine, session, &c, page.Items, page.HasMore || page.MoreBefore || page.More, page.History)
+			}
 			if state, reply, detail, found := Observe(items, inputID, c); found {
 				observed := Result{State: state, Reply: reply, Detail: detail}
 				observed.InputID, observed.Machine, observed.Session, observed.Link = inputID, machine, session, result.Link

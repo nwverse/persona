@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -71,7 +72,7 @@ func TestDeletePersonaFormerMainAndStoredReferences(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.superviseTodo(ctx, todo.ID, id, []string{"Synthetic completion"}, 30)
-	if old, err := s.clearMain(ctx, id); err != nil || old != id {
+	if old, err := s.mainConversation().Clear(ctx, id); err != nil || old != id {
 		t.Fatalf("clear: %s %v", old, err)
 	}
 	before := todoNow(s, todo.ID)
@@ -330,14 +331,17 @@ func TestDeletePersonaDoesNotReplayPendingMainHandoff(t *testing.T) {
 	s := newTestService(t, f)
 	ctx := context.Background()
 	h := mainHandoff{MachineID: "server", From: "work-0000-0000", Summary: "synthetic saved context"}
-	if err := s.saveHandoff(ctx, h); err != nil {
+	if err := leaveMainHandoff(ctx, s, h); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.deleteConversation(ctx, "server", h.From); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.loadHandoff(ctx); got.From != "" || got.Summary != "" || len(got.Recent) > 0 {
-		t.Fatalf("deleted history still queued: %+v", got)
+	if _, err := s.mainConversation().Start(ctx, StartParams{Text: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := f.lastSend(t)["text"].(string); got != "hello" {
+		t.Fatalf("deleted history was replayed: %q", got)
 	}
 }
 
@@ -553,4 +557,30 @@ func BenchmarkDeletionRowsDurable(b *testing.B) {
 	}
 	b.StopTimer()
 	b.ReportMetric(float64(st.settingReads.Load())/float64(ops), "db-reads/op")
+}
+func TestKeyedResumeBlocksConversationDeletionWhileInFlight(t *testing.T) {
+	shorten(t, &conversationDeleteDrain, 500*time.Millisecond, 2*time.Second)
+	s := newTestService(t, healthHub())
+	const id = "work-0000-0000"
+	leave, err := s.admitConversationWrite(context.Background(), map[string]any{"resume_session_id": id}, nil)
+	if err != nil || !conversationWrite(devicewire.MethodResumeSessionOnce) || !s.conversationGuard.busy(id) {
+		t.Fatalf("keyed resume admission: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.deleteConversation(context.Background(), "server", id) }()
+	waitFor(t, "deletion waiting on the keyed resume", func() bool {
+		s.conversationGuard.mu.Lock()
+		defer s.conversationGuard.mu.Unlock()
+		return s.conversationGuard.changed != nil
+	})
+	time.Sleep(10 * time.Millisecond) // sleep-ok: hold the deletion in its drain before the resume leaves
+	leave()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("deletion after keyed resume drained: %v", err)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("deletion was not woken by the keyed resume leaving")
+	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,11 +24,24 @@ type app struct {
 	receipts *writeStore
 	lastOK   time.Time
 	lastErr  error
+	now      func() time.Time
 }
 
 type hubNotifier interface{ Invalidate(string) error }
 
 func newApp() *app { return &app{client: newClient("", ""), receipts: newWriteStore("")} }
+
+func (a *app) snapshot() (*client, hubNotifier, *writeStore) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.client, a.hub, a.receipts
+}
+
+func closeClientIdle(c *client) {
+	if c != nil && c.http != nil {
+		c.http.CloseIdleConnections()
+	}
+}
 
 func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
 	var cfg struct {
@@ -36,7 +50,21 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 	if err := in.Config(&cfg); err != nil {
 		return nil, err
 	}
+	var notifier hubNotifier
+	if hub != nil {
+		notifier = hub
+	}
 	if strings.TrimSpace(cfg.InstanceURL) == "" && strings.TrimSpace(in.Secrets["api_token"]) == "" {
+		store, err := openWriteStore(in.Info().DataDir)
+		if err != nil {
+			return nil, err
+		}
+		a.mu.Lock()
+		oldClient := a.client
+		a.client, a.hub, a.receipts = newClient("", ""), notifier, store
+		a.lastOK, a.lastErr = time.Time{}, nil
+		a.mu.Unlock()
+		closeClientIdle(oldClient)
 		return nil, nil
 	}
 	base, err := instanceURL(cfg.InstanceURL)
@@ -48,8 +76,11 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 		return nil, err
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.client, a.hub, a.receipts = newClient(base, in.Secrets["api_token"]), hub, store
+	oldClient := a.client
+	a.client, a.hub, a.receipts = newClient(base, in.Secrets["api_token"]), notifier, store
+	a.lastOK, a.lastErr = time.Time{}, nil
+	a.mu.Unlock()
+	closeClientIdle(oldClient)
 	return nil, nil
 }
 
@@ -64,9 +95,15 @@ func instanceURL(raw string) (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
-func (a *app) record(err error) {
+func (a *app) record(c *client, err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if c != nil && a.client != c {
+		return
+	}
 	if err == nil {
 		a.lastOK, a.lastErr = time.Now(), nil
 	} else {
@@ -78,12 +115,16 @@ func (a *app) status() map[string]any {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	state := "ok"
-	if a.client.token == "" {
+	if a.client == nil || a.client.base == "" || a.client.token == "" {
 		state = "not_configured"
 	}
 	out := map[string]any{"state": state, "account": "OpenProject 分配给我的工作包"}
 	if a.lastErr != nil {
-		out["error"] = clipText(a.lastErr.Error(), 200)
+		token := ""
+		if a.client != nil {
+			token = a.client.token
+		}
+		out["error"] = clipText(redactSecrets(a.lastErr.Error(), token), 200)
 		switch {
 		case errors.Is(a.lastErr, errToken):
 			out["state"] = "not_signed_in"
@@ -106,8 +147,15 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 		Args         json.RawMessage `json:"args"`
 		RequestID    string          `json:"request_id"`
 	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &in); err != nil {
+	if len(raw) > maxConnectorParamBytes {
+		return nil, &ext.Error{Code: "invalid", Message: "connector parameters exceed limit"}
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if err := checkStrictJSONObject(trimmed, maxConnectorParamBytes, true); err != nil {
+			return nil, &ext.Error{Code: "invalid", Message: "invalid connector parameters"}
+		}
+		if err := json.Unmarshal(trimmed, &in); err != nil {
 			return nil, &ext.Error{Code: "invalid", Message: "invalid connector parameters"}
 		}
 	}
@@ -130,10 +178,14 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 	case "actions.list":
 		return map[string]any{"tools": actionTools}, nil
 	case "actions.describe":
-		return describeAction(in.Name, in.Args)
+		token := ""
+		if c, _, _ := a.snapshot(); c != nil {
+			token = c.token
+		}
+		return describeActionWithToken(in.Name, in.Args, token)
 	case "actions.do":
-		if len(in.RequestID) == 0 || len(in.RequestID) > 128 || strings.TrimSpace(in.RequestID) == "" {
-			return nil, errors.New("actions.do needs a nonempty request_id of at most 128 characters")
+		if err := validRequestID(in.RequestID); err != nil {
+			return nil, err
 		}
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()

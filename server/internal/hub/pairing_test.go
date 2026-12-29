@@ -19,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
@@ -696,19 +697,19 @@ func TestPairTokenDatabaseFlow(t *testing.T) {
 	requireCode(t, securityRequest(mux, "GET", "/api/v1/machines", p.Token, "", "127.0.0.1:1", false), 401, "")
 }
 
-func setTestMeshView(h *Hub, hubs map[string]*viewHub) {
+func setTestMeshView(h *Hub, hubs map[string]*federation.ViewHub) {
 	self := h.hubID()
-	h.mesh.mu.Lock()
-	h.mesh.running = true
-	h.mesh.group = meshGroup{Center: self, Term: 1}
-	h.mesh.mu.Unlock()
-	if hubs == nil {
-		hubs = map[string]*viewHub{}
+	h.peerComponent().SetRunningGroup(true, federation.Group{Center: self, Term: 1})
+	fhubs := make(map[string]*federation.ViewHub, len(hubs)+1)
+	for id, vh := range hubs {
+		if vh != nil {
+			fhubs[id] = vh
+		}
 	}
-	if hubs[self] == nil {
-		hubs[self] = &viewHub{rec: &hubRecord{HubID: self, Center: self}, reachable: true}
+	if fhubs[self] == nil {
+		fhubs[self] = &federation.ViewHub{Rec: &federation.Record{HubID: self, Center: self}, Reachable: true}
 	}
-	h.mesh.view.Store(&meshView{self: self, hubs: hubs})
+	h.mesh.view.Store(federation.NewTopologyView(self, fhubs))
 }
 
 func TestNewPairCodeViaSelectionAndCaps(t *testing.T) {
@@ -775,8 +776,8 @@ func TestNewPairCodeViaSelectionAndCaps(t *testing.T) {
 			{URL: "https://center.example.com:443", Kind: "name", Scheme: "https"},
 			{URL: "https://203.0.113.10:19443", Kind: "ipv4", Scheme: "https"},
 		}
-		setTestMeshView(h, map[string]*viewHub{
-			"member-1": {reachable: true, rec: &hubRecord{
+		setTestMeshView(h, map[string]*federation.ViewHub{
+			"member-1": {Reachable: true, Rec: &federation.Record{
 				HubID: "member-1", Center: centerID, TLSPort: 18662, FP: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 				Endpoints: []string{
 					"http://member1.example.com:18660",
@@ -828,34 +829,34 @@ func TestNewPairCodeViaSelectionAndCaps(t *testing.T) {
 		h := newPublicTestHub(t)
 		h.store = newPairStore()
 		h.public.id = centerID
-		setTestMeshView(h, map[string]*viewHub{
+		setTestMeshView(h, map[string]*federation.ViewHub{
 			"member-offline": {
-				reachable: false,
-				rec: &hubRecord{
+				Reachable: false,
+				Rec: &federation.Record{
 					HubID:     "member-offline",
 					Center:    centerID,
 					Endpoints: []string{"https://offline.example.com:18662"},
 				},
 			},
 			"member-other-center": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &federation.Record{
 					HubID:     "member-other-center",
 					Center:    otherID,
 					Endpoints: []string{"https://other.example.com:18662"},
 				},
 			},
 			"member-no-tls": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &federation.Record{
 					HubID:          "member-no-tls",
 					Center:         centerID,
 					PlainEndpoints: []string{"http://plain.example.com:18660"},
 				},
 			},
 			"member-non-public": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &federation.Record{
 					HubID:  "member-non-public",
 					Center: centerID,
 					Endpoints: []string{
@@ -908,10 +909,10 @@ func TestNewPairCodeViaSelectionAndCaps(t *testing.T) {
 		h := newPublicTestHub(t)
 		h.store = newPairStore()
 		h.public.id = centerID
-		setTestMeshView(h, map[string]*viewHub{
+		setTestMeshView(h, map[string]*federation.ViewHub{
 			"member-c": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &federation.Record{
 					HubID:  "member-c",
 					Center: centerID,
 					Endpoints: []string{
@@ -921,8 +922,8 @@ func TestNewPairCodeViaSelectionAndCaps(t *testing.T) {
 				},
 			},
 			"member-a": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &federation.Record{
 					HubID:  "member-a",
 					Center: centerID,
 					Endpoints: []string{
@@ -933,8 +934,8 @@ func TestNewPairCodeViaSelectionAndCaps(t *testing.T) {
 				},
 			},
 			"member-b": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &federation.Record{
 					HubID:  "member-b",
 					Center: centerID,
 					Endpoints: []string{
@@ -961,26 +962,26 @@ func TestNewPairCodeViaSelectionAndCaps(t *testing.T) {
 		}
 
 		// When earlier members contribute fewer than 2 each, later members fill up to 4.
-		setTestMeshView(h, map[string]*viewHub{
+		setTestMeshView(h, map[string]*federation.ViewHub{
 			"member-a": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &federation.Record{
 					HubID:     "member-a",
 					Center:    centerID,
 					Endpoints: []string{"https://a.example.com:443"},
 				},
 			},
 			"member-b": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &federation.Record{
 					HubID:     "member-b",
 					Center:    centerID,
 					Endpoints: []string{"https://b1.example.com:443", "https://b2.example.com:443"},
 				},
 			},
 			"member-c": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &federation.Record{
 					HubID:     "member-c",
 					Center:    centerID,
 					Endpoints: []string{"https://c1.example.com:443", "https://c2.example.com:443"},

@@ -97,11 +97,11 @@ export function strictClosedManagerIds(
 
 /**
  * Whether the merged backbone may use the strict `/tasks` domain. The hub publishes `tasks_contracts_v1` only when
- * every manager in the merged roster offers the contract; the assistant profile's `tasks_kernel` is the same signal on
- * the default-manager path. Unit tests and N-1 hubs that advertise neither stay on the legacy `/todos` transport.
+ * every manager in the merged roster offers the contract. Unit tests and older hubs that do not advertise it stay on
+ * the legacy `/todos` transport.
  */
-export function taskDomainBackboneEnabled(features: readonly string[] | undefined, tasksKernel: boolean | undefined): boolean {
-  return Boolean(features?.includes(TASK_CONTRACTS_FEATURE) || tasksKernel === true);
+export function taskDomainBackboneEnabled(features: readonly string[] | undefined): boolean {
+  return Boolean(features?.includes(TASK_CONTRACTS_FEATURE));
 }
 
 /** Whether a module is advertised in the merged hello feature list. */
@@ -132,6 +132,7 @@ export function coreWaitToTodoWait(wait: CoreTaskWait): TodoWait {
     ...(wait.reason ? { reason: wait.reason } : {}),
     ...(wait.wake_at ? { wake_at: wait.wake_at } : {}),
     ...(wait.until ? { until: wait.until } : {}),
+    ...(wait.since ? { since: wait.since } : {}),
     ...(first ? { waiting_on: first.title.trim(), handoff_todo_id: first.id as unknown as TodoWait["handoff_todo_id"] } : {}),
   };
 }
@@ -169,11 +170,17 @@ export function taskSummaryToTodo(summary: TaskSummary): Todo {
     throw new Error("taskSummaryToTodo requires a TaskSummary with an id");
   }
   const direction = summary.effective_direction_id?.trim() || "";
+  // Server attribution fields win; an older Hub that omits them keeps the resolved direction as the legacy home.
+  const origin = summary.origin?.trim() || direction;
+  const supervisor = summary.supervisor?.trim();
+  const reviewing = summary.phase === "working" && summary.working?.reason === "reviewing";
   return {
     ...coreRow(summary),
-    ...(direction ? { origin: direction } : {}),
-    ...(summary.phase === "working" && summary.working?.reason === "reviewing" ? { supervision: { supervisor: direction, state: "pending_review" } } : {}),
+    core_summary: true,
+    ...(origin ? { origin } : {}),
+    ...(reviewing ? { supervision: { supervisor: supervisor || direction, state: "pending_review" as const } } : {}),
     ...(summary.phase === "pending_review" ? narrowWaitingFallback(summary) : {}),
+    ...(summary.phase !== "pending_review" && !reviewing && supervisor ? { supervision: { supervisor } } : {}),
   };
 }
 
@@ -284,8 +291,8 @@ export function taskDetailToTodoRow(detail: TaskDetailRow | undefined | null): T
  * "starting" from the empty agents list. The direction id homes it in the right direction conversation. This is only
  * a classification floor: the full card actions arrive with the detail read or when the row is opened.
  */
-export function narrowWaitingFallback(summary: Pick<TaskSummary, "phase" | "effective_direction_id">): Pick<Todo, "supervision"> {
-  const supervisor = summary.effective_direction_id?.trim() || "";
+export function narrowWaitingFallback(summary: Pick<TaskSummary, "phase" | "effective_direction_id" | "supervisor">): Pick<Todo, "supervision"> {
+  const supervisor = summary.supervisor?.trim() || summary.effective_direction_id?.trim() || "";
   if (summary.phase === "pending_review") {
     return { supervision: { supervisor, state: "user_check" } };
   }
@@ -308,11 +315,14 @@ export function enrichDomainTaskRows(
     const detail = details.get(summary.id);
     if (detail) {
       const effectiveDirection = detail.effective_direction_id?.trim() || summary.effective_direction_id?.trim();
+      const origin = detail.origin?.trim() || summary.origin?.trim() || undefined;
+      const supervisor = detail.supervision?.supervisor?.trim() || summary.supervisor?.trim();
+      const supervision = detail.supervision ?? (supervisor ? { supervisor } : undefined);
       return {
         ...base,
         ...detail,
-        origin: detail.origin?.trim() || undefined,
-        supervision: detail.supervision,
+        origin,
+        supervision,
         ...(effectiveDirection ? { effective_direction_id: effectiveDirection } : {}),
       };
     }
@@ -382,28 +392,6 @@ export function mergeDomainTodoRows(taskRows: readonly Todo[], personalRows: rea
     merged.push(row);
   }
   return merged;
-}
-
-/**
- * Personal scheduling fields that belong to the Personal To-dos module and must never be forwarded as-is to the Core
- * `PATCH /tasks/{id}` wire. Core owns the instant `due_at` scalar; day-level `due_date` and `remind_at` are the
- * personal domain's schedule projection. The legacy merged `/todos/{id}` handler accepts both, which is why the
- * partition is applied only on the strict domain path.
- */
-export const PERSONAL_SCHEDULE_PATCH_KEYS = ["due_date", "remind_at"] as const;
-
-/** A patch shaped like the wide `TodoPatch` (structural to avoid importing the circular todos module). */
-export type DomainTodoPatch = Record<string, unknown>;
-
-/** Split a wide Todo patch into the Core-safe subset and the personal-schedule subset. */
-export function splitTodoPatchByDomain(patch: DomainTodoPatch): { core: DomainTodoPatch; personal: DomainTodoPatch } {
-  const core: DomainTodoPatch = {};
-  const personal: DomainTodoPatch = {};
-  for (const [key, value] of Object.entries(patch)) {
-    if ((PERSONAL_SCHEDULE_PATCH_KEYS as readonly string[]).includes(key)) personal[key] = value;
-    else core[key] = value;
-  }
-  return { core, personal };
 }
 
 /** Whether a loaded cache row belongs to the Personal domain (explicit classification or human audience). */

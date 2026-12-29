@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -82,7 +84,7 @@ func TestAutoModeDefaultLeavesOtherScreens(t *testing.T) {
 // Permissions confirmation only for a start that asked for bypass.
 func TestClaudeStartDialogsKeepTheirAnswers(t *testing.T) {
 	trust := screenFixture(t, "claude-2.1.312-trust-162.txt")
-	if d, keys := matchStartDialog(claudeStartDialogs, trust, startDialogPolicy{}); d == nil || !d.Started || !slices.Equal(keys, trustKeys(trust)) {
+	if d, keys := matchStartDialog(claudeStartDialogs, trust, startDialogPolicy{}); d == nil || !d.Started || !slices.Equal(keys, claude.TrustKeys(trust)) {
 		t.Errorf("trust: %s %v", dialogName(d), keys)
 	}
 	notes := "Security notes:\n 1. Claude can make mistakes\n\nPress Enter to continue…"
@@ -275,7 +277,7 @@ func TestHerdrStartExternalImports(t *testing.T) {
 			f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": pane}})
 			f.reply("pane.list", map[string]any{"panes": []any{map[string]any{"pane_id": pane, "tab_id": "w1:t2"}}})
 			if tc.worktree {
-				cwd = mkdir(t, filepath.Join(n.dir, nodePluginsDir, "plugin", "worktree"))
+				cwd = mkdir(t, filepath.Join(n.dir, program.DirName, "plugin", "worktree"))
 				startHerdr(f, pane, proto.StatusIdle)
 				f.screenSteps(pane, isKeys("down", "enter"), offer, screenFixture(t, "claude-2.1.312-empty-162.txt"))
 			} else {

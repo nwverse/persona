@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedulebackoff"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -42,24 +43,33 @@ func DirectionGetID(args json.RawMessage, self, main string, isLeader func(strin
 }
 
 const (
+	maxProjectWorkspaces = 8
 	maxDirectionTasks    = 20
 	maxDirectionLinks    = 6
 	maxDirectionRoutines = 20
 )
 
 type directionOverview struct {
-	ID           string                         `json:"id"`
-	Name         string                         `json:"name"`
-	Project      string                         `json:"project"`
-	Notes        string                         `json:"notes"`
-	Policy       assistantwire.AutoReviewPolicy `json:"auto_review_policy"`
-	EndedAt      *time.Time                     `json:"ended_at,omitempty"`
-	Workspaces   []string                       `json:"workspaces,omitempty"`
-	Sessions     []directionSessionSummary      `json:"sessions"`
-	Tasks        []directionTask                `json:"tasks"`
-	MoreTasks    bool                           `json:"more_tasks,omitempty"`
-	Routines     []directionRoutine             `json:"routines"`
-	MoreRoutines bool                           `json:"more_routines,omitempty"`
+	ID                string                                `json:"id"`
+	Name              string                                `json:"name"`
+	Project           string                                `json:"project"`
+	Notes             string                                `json:"notes"`
+	Policy            assistantwire.AutoReviewPolicy        `json:"auto_review_policy"`
+	Progress          *assistantwire.LeaderProgressSnapshot `json:"progress,omitempty"`
+	EndedAt           *time.Time                            `json:"ended_at,omitempty"`
+	ProjectWorkspaces []projectWorkspace                    `json:"project_workspaces,omitempty"`
+	Workspaces        []string                              `json:"workspaces,omitempty"`
+	Sessions          []directionSessionSummary             `json:"sessions"`
+	Tasks             []directionTask                       `json:"tasks"`
+	MoreTasks         bool                                  `json:"more_tasks,omitempty"`
+	Routines          []directionRoutine                    `json:"routines"`
+	MoreRoutines      bool                                  `json:"more_routines,omitempty"`
+}
+
+type projectWorkspace struct {
+	WorkspaceID        string `json:"workspace_id"`
+	Brief              string `json:"brief"`
+	ConfirmedDecisions int    `json:"confirmed_decisions"`
 }
 
 type directionSessionSummary struct {
@@ -99,6 +109,22 @@ type directionRoutine struct {
 func NewDirectionOverview(id, name, project, notes string, policy assistantwire.AutoReviewPolicy, ended *time.Time) *directionOverview {
 	return &directionOverview{ID: id, Name: textfmt.Clip(name, 160), Project: project, Notes: textfmt.Clip(notes, DirectionNotesMost), Policy: policy, EndedAt: ended,
 		Sessions: []directionSessionSummary{}, Tasks: []directionTask{}, Routines: []directionRoutine{}}
+}
+
+func (o *directionOverview) SetProgress(p *assistantwire.LeaderProgressSnapshot) {
+	if p != nil {
+		cp := *p
+		o.Progress = &cp
+	}
+}
+
+// SetProjectWorkspaces summarizes shared briefs without exposing bindings or decision text.
+func (o *directionOverview) SetProjectWorkspaces(rows []kbwire.WorkspaceContext) {
+	for _, row := range rows[:min(len(rows), maxProjectWorkspaces)] {
+		o.ProjectWorkspaces = append(o.ProjectWorkspaces, projectWorkspace{
+			WorkspaceID: row.WorkspaceID.String(), Brief: textfmt.Clip(row.Brief, 160), ConfirmedDecisions: len(row.Decisions),
+		})
+	}
 }
 
 func (o *directionOverview) ProjectDirs(dirs []string, private func(string) bool) {

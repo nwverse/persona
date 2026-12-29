@@ -11,26 +11,29 @@ package light
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript/diskindex"
 )
 
-// TranscriptMaxBytes bounds one session file read; larger transcripts are still listed but their items are not
+// transcriptMaxBytes bounds one session file read; larger transcripts are still listed but their items are not
 // mapped here (the live omp extension/pi reader owns running sessions).
-const TranscriptMaxBytes = 64 << 20
+const transcriptMaxBytes = 64 << 20
 
 // transcriptCacheEntry is a parsed file keyed by its mtime/size stamp.
 type transcriptCacheEntry struct {
-	mtime time.Time
-	size  int64
-	items []proto.Item
-	lines int
+	info   os.FileInfo
+	digest []byte
+	items  []proto.Item
+	lines  int
 }
 
 // TranscriptCache keeps parsed transcripts until the file changes; at most TranscriptCacheMax files.
@@ -39,8 +42,8 @@ type transcriptCache struct {
 	ByPath map[string]transcriptCacheEntry
 }
 
-// TranscriptCacheMax is the cache size cap.
-const TranscriptCacheMax = 32
+// transcriptCacheMax is the cache size cap.
+const transcriptCacheMax = 32
 
 // NewTranscriptCache returns an empty transcript cache.
 func NewTranscriptCache() *TranscriptCache {
@@ -56,39 +59,42 @@ func (c *TranscriptCache) Read(path string) ([]proto.Item, int, time.Time, error
 	if !st.Mode().IsRegular() {
 		return nil, 0, time.Time{}, fmt.Errorf("omp transcript %s is not a regular file", path)
 	}
-	if st.Size() > TranscriptMaxBytes {
+	if st.Size() > transcriptMaxBytes {
 		return nil, 0, st.ModTime(), fmt.Errorf("omp transcript exceeds the supported read size")
 	}
 	c.mu.Lock()
-	if e, ok := c.ByPath[path]; ok && e.mtime.Equal(st.ModTime()) && e.size == st.Size() {
-		items := append([]proto.Item(nil), e.items...)
-		c.mu.Unlock()
-		return items, e.lines, st.ModTime(), nil
-	}
+	prev := c.ByPath[path]
 	c.mu.Unlock()
-	items, lines, err := ParseTranscript(path, st.ModTime())
+	if prev.info == nil || !os.SameFile(prev.info, st) {
+		prev = transcriptCacheEntry{}
+	} else if prev.info.ModTime().Equal(st.ModTime()) && prev.info.Size() == st.Size() &&
+		diskindex.FileChangeTime(prev.info).Equal(diskindex.FileChangeTime(st)) {
+		return append([]proto.Item(nil), prev.items...), prev.lines, st.ModTime(), nil
+	}
+	next, err := parseTranscript(path, st, prev)
 	if err != nil {
-		return nil, lines, st.ModTime(), err
+		return nil, next.lines, st.ModTime(), err
 	}
 	c.mu.Lock()
-	c.ByPath[path] = transcriptCacheEntry{mtime: st.ModTime(), size: st.Size(), items: items, lines: lines}
-	if len(c.ByPath) > TranscriptCacheMax {
+	c.ByPath[path] = next
+	if len(c.ByPath) > transcriptCacheMax {
 		for k := range c.ByPath {
 			delete(c.ByPath, k)
 			break
 		}
 	}
 	c.mu.Unlock()
-	return append([]proto.Item(nil), items...), lines, st.ModTime(), nil
+	return append([]proto.Item(nil), next.items...), next.lines, st.ModTime(), nil
 }
 
-// Entry is the subset of a pi/omp session line the mapper reads.
+// entry is the subset of a pi/omp session line the mapper reads.
 type entry struct {
+	ID        json.RawMessage `json:"id"`
 	Type      string          `json:"type"`
 	Timestamp json.RawMessage `json:"timestamp"`
 	Display   *bool           `json:"display"`
 	Content   json.RawMessage `json:"content"`
-	Message   *Message        `json:"message"`
+	Message   *message        `json:"message"`
 }
 
 // Message is the message object of a pi/omp session line.
@@ -118,39 +124,57 @@ type block struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
-// ParseTranscript maps a whole JSONL transcript file.
-func ParseTranscript(path string, fallbackTS time.Time) ([]proto.Item, int, error) {
+// parseTranscript maps a whole JSONL transcript file.
+func parseTranscript(path string, st os.FileInfo, prev transcriptCacheEntry) (transcriptCacheEntry, error) {
+	next := transcriptCacheEntry{info: st}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, 0, err
+		return next, err
 	}
 	defer f.Close()
-	var out []proto.Item
+	digest := sha256.New()
+	samePrefix := false
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 8<<20)
-	lineNo := 0
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		lineNo++
-		out = append(out, LineItems(line, lineNo, fallbackTS)...)
+		next.lines++
+		digest.Write(line)
+		digest.Write([]byte{'\n'})
+		if next.lines == prev.lines {
+			samePrefix = bytes.Equal(prev.digest, digest.Sum(nil))
+		}
+		next.items = append(next.items, lineItems(line, next.lines, st.ModTime())...)
 	}
 	if err := sc.Err(); err != nil {
-		return out, lineNo, err
+		return next, err
 	}
-	return out, lineNo, nil
+	next.digest = digest.Sum(nil)
+	generation := proto.InputGeneration(diskindex.InputGeneration(st, next.digest))
+	for i := range next.items {
+		it := &next.items[i]
+		if it.Role != "user" || it.Kind != proto.KindText || it.InputGeneration != "" {
+			continue
+		}
+		it.InputGeneration = generation
+		if samePrefix && next.lines > prev.lines && i < len(prev.items) {
+			it.InputGeneration = prev.items[i].InputGeneration
+		}
+	}
+	return next, nil
 }
 
-// LineItems maps one JSONL line to zero or more Persona items, mirroring pi's entryItems. k is the within-line
+// lineItems maps one JSONL line to zero or more Persona items, mirroring pi's entryItems. k is the within-line
 // item index used in the positional item id.
-func LineItems(line []byte, seq int, fallbackTS time.Time) []proto.Item {
-	var e Entry
+func lineItems(line []byte, seq int, fallbackTS time.Time) []proto.Item {
+	var e entry
 	if json.Unmarshal(line, &e) != nil {
 		return nil // a cut or corrupt line: what parses is used, as the disk scan does
 	}
-	ts := Timestamp(e.Timestamp, fallbackTS)
+	ts := timestamp(e.Timestamp, fallbackTS)
 	var out []proto.Item
 	add := func(it proto.Item) {
 		it.ID = fmt.Sprintf("%d#%d", seq, len(out))
@@ -172,7 +196,7 @@ func LineItems(line []byte, seq int, fallbackTS time.Time) []proto.Item {
 		return out
 	case "custom_message":
 		if e.Display == nil || *e.Display {
-			if text := TextOf(e.Content); strings.TrimSpace(text) != "" {
+			if text := textOf(e.Content); strings.TrimSpace(text) != "" {
 				notice(text)
 			}
 		}
@@ -187,24 +211,32 @@ func LineItems(line []byte, seq int, fallbackTS time.Time) []proto.Item {
 	}
 	switch m.Role {
 	case "user":
-		for _, b := range Blocks(m.Content) {
+		// A native entry ID survives a cold reparse. Include the entire record
+		// so an edit under that same ID invalidates the old block.
+		var id string
+		var generation proto.InputGeneration
+		if json.Unmarshal(e.ID, &id) == nil && id != "" {
+			sum := sha256.Sum256(line)
+			generation = proto.InputGeneration(fmt.Sprintf("%x", sum[:16]))
+		}
+		for _, b := range blocks(m.Content) {
 			switch {
 			case b.Type == "text" && strings.TrimSpace(b.Text) != "":
-				add(proto.Item{Role: "user", Kind: "text", Text: b.Text, TS: ts})
+				add(proto.Item{Role: "user", Kind: "text", Text: b.Text, TS: ts, InputGeneration: generation})
 			case b.Type == "image":
-				add(proto.Item{Role: "user", Kind: "image", Image: Image(b.MimeType), TS: ts})
+				add(proto.Item{Role: "user", Kind: "image", Image: lazyImage(b.MimeType), TS: ts})
 			}
 		}
 	case "assistant":
-		for _, b := range Blocks(m.Content) {
+		for _, b := range blocks(m.Content) {
 			switch {
 			case b.Type == "thinking" && b.Thinking != "" && !b.Redacted:
 				add(proto.Item{Role: "assistant", Kind: "thinking", Text: b.Thinking, TS: ts})
 			case b.Type == "text" && strings.TrimSpace(b.Text) != "":
 				add(proto.Item{Role: "assistant", Kind: "text", Text: b.Text, TS: ts})
 			case b.Type == "toolCall":
-				add(proto.Item{Role: "assistant", Kind: "tool_use", ToolName: ToolName(b.Name),
-					ToolUseID: b.ID, ToolInput: ToolInput(b.Arguments), TS: ts})
+				add(proto.Item{Role: "assistant", Kind: "tool_use", ToolName: toolName(b.Name),
+					ToolUseID: b.ID, ToolInput: toolInput(b.Arguments), TS: ts})
 			}
 		}
 		switch m.StopReason {
@@ -221,16 +253,16 @@ func LineItems(line []byte, seq int, fallbackTS time.Time) []proto.Item {
 		}
 	case "toolResult":
 		add(proto.Item{Role: "user", Kind: "tool_result", ToolUseID: m.ToolCallID, IsError: m.IsError,
-			Text: TextOf(m.Content), TS: ts})
-		for _, b := range Blocks(m.Content) {
+			Text: textOf(m.Content), TS: ts})
+		for _, b := range blocks(m.Content) {
 			if b.Type == "image" {
-				add(proto.Item{Role: "user", Kind: "image", ToolUseID: m.ToolCallID, Image: Image(b.MimeType), TS: ts})
+				add(proto.Item{Role: "user", Kind: "image", ToolUseID: m.ToolCallID, Image: lazyImage(b.MimeType), TS: ts})
 			}
 		}
 	case "bashExecution":
 		id := "bash-" + fmt.Sprint(seq)
 		add(proto.Item{Role: "assistant", Kind: "tool_use", ToolName: "Bash", ToolUseID: id,
-			ToolInput: json.RawMessage(`{"command":` + JSONString(m.Command) + `}`), TS: ts})
+			ToolInput: json.RawMessage(`{"command":` + jsonString(m.Command) + `}`), TS: ts})
 		isErr := m.ExitCode != nil && *m.ExitCode != 0
 		text := m.Output
 		if m.Cancelled {
@@ -239,7 +271,7 @@ func LineItems(line []byte, seq int, fallbackTS time.Time) []proto.Item {
 		add(proto.Item{Role: "user", Kind: "tool_result", ToolUseID: id, IsError: isErr, Text: text, TS: ts})
 	case "custom":
 		if m.Display == nil || *m.Display {
-			if text := TextOf(m.Content); strings.TrimSpace(text) != "" {
+			if text := textOf(m.Content); strings.TrimSpace(text) != "" {
 				notice(text)
 			}
 		}
@@ -247,46 +279,46 @@ func LineItems(line []byte, seq int, fallbackTS time.Time) []proto.Item {
 	return out
 }
 
-// Blocks decodes a content field that is either a block array or a plain string (pi accepts both).
-func Blocks(raw json.RawMessage) []Block {
+// blocks decodes a content field that is either a block array or a plain string (pi accepts both).
+func blocks(raw json.RawMessage) []block {
 	if len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
 		return nil
 	}
-	var blocks []Block
-	if err := json.Unmarshal(raw, &blocks); err == nil {
-		return blocks
+	var out []block
+	if err := json.Unmarshal(raw, &out); err == nil {
+		return out
 	}
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
-		return []Block{{Type: "text", Text: text}}
+		return []block{{Type: "text", Text: text}}
 	}
 	return nil
 }
 
-// TextOf joins the text blocks of a content field.
-func TextOf(raw json.RawMessage) string {
+// textOf joins the text blocks of a content field.
+func textOf(raw json.RawMessage) string {
 	var b strings.Builder
-	for _, block := range Blocks(raw) {
-		if block.Type == "text" && block.Text != "" {
+	for _, blk := range blocks(raw) {
+		if blk.Type == "text" && blk.Text != "" {
 			if b.Len() > 0 {
 				b.WriteByte('\n')
 			}
-			b.WriteString(block.Text)
+			b.WriteString(blk.Text)
 		}
 	}
 	return b.String()
 }
 
-// Image builds a lazy image reference for a mime type.
-func Image(mime string) *proto.Image {
+// lazyImage builds a lazy image reference for a mime type.
+func lazyImage(mime string) *proto.Image {
 	if strings.TrimSpace(mime) == "" {
 		mime = "image/png"
 	}
 	return &proto.Image{Mime: mime, Lazy: true} // bytes come from session.image when that route supports it
 }
 
-// ToolInput keeps a tool call's arguments as a JSON object; absent or non-object arguments become nil.
-func ToolInput(raw json.RawMessage) json.RawMessage {
+// toolInput keeps a tool call's arguments as a JSON object; absent or non-object arguments become nil.
+func toolInput(raw json.RawMessage) json.RawMessage {
 	t := bytes.TrimSpace(raw)
 	if len(t) == 0 || string(t) == "null" || t[0] != '{' {
 		return nil
@@ -294,15 +326,15 @@ func ToolInput(raw json.RawMessage) json.RawMessage {
 	return raw
 }
 
-// JSONString marshals a string as a JSON string literal.
-func JSONString(s string) string {
+// jsonString marshals a string as a JSON string literal.
+func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
 
-// ToolName maps pi/omp tool names to the names the apps render (same table as integrations/pi/lib/map.js plus
+// toolName maps pi/omp tool names to the names the apps render (same table as integrations/pi/lib/map.js plus
 // the SDK's common tool map).
-func ToolName(name string) string {
+func toolName(name string) string {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "bash", "shell", "exec", "execute", "execute_command", "exec_command", "run_command",
 		"run_terminal_command", "terminal":
@@ -334,20 +366,20 @@ func ToolName(name string) string {
 	}
 }
 
-// Timestamp resolves a pi entry timestamp (epoch milliseconds, epoch seconds as a number or numeric string, or
+// timestamp resolves a pi entry timestamp (epoch milliseconds, epoch seconds as a number or numeric string, or
 // RFC 3339) to UTC; an absent or invalid value uses the stable file modification time.
-func Timestamp(raw json.RawMessage, fallback time.Time) time.Time {
+func timestamp(raw json.RawMessage, fallback time.Time) time.Time {
 	if len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
 		return fallback.UTC()
 	}
 	var n float64
 	if err := json.Unmarshal(raw, &n); err == nil {
-		return EpochMS(int64(n), fallback)
+		return epochMS(int64(n), fallback)
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		if ms, ok := NumericSeconds(s); ok {
-			return EpochMS(ms, fallback)
+		if ms, ok := numericSeconds(s); ok {
+			return epochMS(ms, fallback)
 		}
 		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
 			return t.UTC()
@@ -359,24 +391,26 @@ func Timestamp(raw json.RawMessage, fallback time.Time) time.Time {
 	return fallback.UTC()
 }
 
-// NumericSeconds parses a non-negative decimal integer string.
-func NumericSeconds(s string) (int64, bool) {
+// numericSeconds parses a non-negative decimal integer string without overflowing int64.
+func numericSeconds(s string) (int64, bool) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return 0, false
 	}
-	var n int64
-	for _, r := range s {
-		if r < '0' || r > '9' {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
 			return 0, false
 		}
-		n = n*10 + int64(r-'0')
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, false
 	}
 	return n, true
 }
 
-// EpochMS normalizes an epoch value that may be seconds or milliseconds.
-func EpochMS(n int64, fallback time.Time) time.Time {
+// epochMS normalizes an epoch value that may be seconds or milliseconds.
+func epochMS(n int64, fallback time.Time) time.Time {
 	ms := n
 	if abs64(n) < 1e11 { // seconds
 		ms = n * 1000

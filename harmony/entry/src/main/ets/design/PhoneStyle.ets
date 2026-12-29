@@ -1,4 +1,5 @@
 import { Colors } from './Colors';
+import { ButtonStyles } from './Controls';
 import { Motion } from './Motion';
 import { MotionTokens } from '../core/MotionTokens';
 import type { CraftElevationTier } from '../core/VisualCraft';
@@ -78,10 +79,10 @@ export class PhoneStyle {
       offsetY: dark ? 6 : 4
     }, dark, 'hero');
   }
-  static cardBorder(_dark: boolean): ResourceColor {
+  static cardBorder(dark: boolean): ResourceColor {
     if (Colors.styleID === 'beautiful') return Colors.beautifulCardRing;
     if (Colors.styleID === 'clay') return Colors.styleEdge || Colors.clayRim;
-    return Colors.styleEdge || Color.Transparent;
+    return Colors.styleEdge || (dark ? Colors.divider : Colors.hairlineGlass);
   }
   static floatingBorder(dark: boolean): ResourceColor {
     if (Colors.styleID === 'beautiful') return Colors.beautifulRaisedRing;
@@ -97,6 +98,9 @@ export class PhoneStyle {
   static readonly detailListTop: number = 36;
   static readonly rowHeight: number = 48;
   static readonly bar: number = 44;
+  static readonly tabBarBadgeSize: number = 18;
+  static readonly tabBarBadgeRing: number = 2;
+  static readonly tabBarBadgeInset: number = 4;
   static readonly title: number = 34;
   static readonly recapSheetWidth: Dimension = '96%';
   static readonly recapSheetHeight: string = '55%';
@@ -137,7 +141,7 @@ export class PhoneStyle {
 
 }
 
-export type NavigationMark = 'navigationBack' | 'navigationClose';
+export type NavigationMark = 'navigationBack' | 'navigationClose' | 'navigationHistory';
 
 @ComponentV2
 export struct PhoneNavigationIcon {
@@ -146,7 +150,14 @@ export struct PhoneNavigationIcon {
   @Local private environment: NativeEnvironment = nativeEnvironment;
 
   build() {
-    PhoneOutlineIcon({name:this.mark,color:this.tint,iconScale:PhoneStyle.formSize(1,1.25,this.environment.fontScale)})
+    if (this.mark === 'navigationHistory') {
+      Column({ space: 4 }) {
+        Row().width(18).height(2).borderRadius(1).backgroundColor(this.tint)
+        Row().width(12).height(2).borderRadius(1).backgroundColor(this.tint)
+      }.alignItems(HorizontalAlign.Start).justifyContent(FlexAlign.Center).accessibilityLevel('no')
+    } else {
+      PhoneOutlineIcon({name:this.mark,color:this.tint,iconScale:PhoneStyle.formSize(1,1.25,this.environment.fontScale)})
+    }
   }
 }
 
@@ -157,6 +168,7 @@ export struct PhoneIconButton {
   @Param identity: string = '';
   @Param controlDiameter: number = PhoneStyle.bar;
   @Param tint: ResourceColor = Colors.ink;
+  @Param elevated: boolean = false;
   @Param active: boolean = true;
   @Event action: () => void = () => {};
   @Local private env: NativeEnvironment = nativeEnvironment;
@@ -169,9 +181,10 @@ export struct PhoneIconButton {
         SymbolGlyph(this.symbol).fontSize(String(19 * this.controlDiameter / PhoneStyle.bar) + 'vp').fontColor([this.tint])
       }
     }.width(this.controlDiameter).height(this.controlDiameter).padding(0)
-      .backgroundColor(PhoneStyle.usesBlurMaterial() ? (Colors.styleID === 'beautiful' ? Colors.beautifulSurface : Colors.elevatedGlass) : Colors.surface)
-      .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
-      .border({ width: PhoneStyle.surfaceEdgeWidth(.5), color: PhoneStyle.floatingBorder(this.env.dark), radius: this.controlDiameter / 2 })
+      .responseRegion(ButtonStyles.touchRegion(this.controlDiameter))
+      .backgroundColor(this.elevated ? Colors.sheetControl : PhoneStyle.usesBlurMaterial() ? (Colors.styleID === 'beautiful' ? Colors.beautifulSurface : Colors.elevatedGlass) : Colors.surface)
+      .backgroundBlurStyle(!this.elevated && PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(.5), color: this.elevated ? Colors.pairControlRim : PhoneStyle.floatingBorder(this.env.dark), radius: this.controlDiameter / 2 })
       .shadow(PhoneStyle.floatingElevation(this.env.dark))
       .scale({ x: this.pressed ? MotionTokens.pressScale : 1, y: this.pressed ? MotionTokens.pressScale : 1 })
       .animation(Motion.release(this.env.reduceMotion))
@@ -250,6 +263,7 @@ export struct CraftSpecularTopRim {
           })
       }
       .width('100%')
+      .height(1)
       .padding({ left: Math.min(this.radius * 0.4, 10), right: Math.min(this.radius * 0.4, 10) })
       .hitTestBehavior(HitTestMode.None)
       .accessibilityLevel('no')
@@ -311,9 +325,9 @@ export struct PhoneSettingsRow {
           if (this.detail) Text(this.detail).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
         }.layoutWeight(1)
         if (this.insetGrouped) {
-          PhoneOutlineIcon({name:'forward',color:Colors.tertiary})
+          PhoneOutlineIcon({name:'forward',color:Colors.secondary})
             .scale({x:this.symbolScale,y:this.symbolScale}).accessibilityLevel('no')
-        } else SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary])
+        } else SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(String(PhoneStyle.scaledMetric(14, 17, this.env.fontScale)) + 'vp').fontColor([Colors.secondary])
       }.width('100%').constraintSize({ minHeight: PhoneStyle.groupedRowHeight(this.env.fontScale) })
         .padding({ left: PhoneStyle.formSize(12,9,this.env.fontScale), right: this.insetGrouped ? 22 : 14, top: 5, bottom: 5 })
       if (!this.last) Divider().color(this.insetGrouped ? PhoneStyle.settingsSeparator : Colors.divider).strokeWidth(0.5)
@@ -328,5 +342,53 @@ export struct PhoneSettingsRow {
       .accessibilityGroup(true)
       .accessibilityText(this.label + (this.detail ? ' · ' + this.detail : ''))
       .onClick(() => { Haptics.tap(); this.action(); }).id(this.identity)
+  }
+}
+
+/**
+ * Opaque ringed count badge matching iOS `TabBarCount` (#45424):
+ * crisp solid fill, tabular white digits, and a cutout ring matching the host surface
+ * so underlying strokes never bleed through in light or OLED dark mode.
+ */
+@ComponentV2
+export struct TabBarCount {
+  @Require @Param count: number;
+  @Param label: string = '';
+  @Param ring: ResourceColor = Colors.canvas;
+  @Param fill: ResourceColor = Colors.tabBarBadge;
+  @Param ink: ResourceColor = Colors.tabBarBadgeInk;
+  @Param decorative: boolean = false;
+  @Param identity: string = '';
+  @Local private env: NativeEnvironment = nativeEnvironment;
+
+  @Computed get badgeText(): string {
+    return this.count > 99 ? '99+' : String(this.count);
+  }
+
+  build() {
+    if (this.count > 0) {
+      Stack({ alignContent: Alignment.Center }) {
+        Text(this.badgeText)
+          .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontFeature(Tokens.tabularNumerals)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.ink)
+          .maxLines(1)
+          .textAlign(TextAlign.Center)
+          .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs })
+          .constraintSize({ minWidth: PhoneStyle.tabBarBadgeSize, minHeight: PhoneStyle.tabBarBadgeSize })
+          .backgroundColor(this.fill)
+          .borderRadius(Tokens.radiusCapsule)
+      }
+      .padding(PhoneStyle.tabBarBadgeRing)
+      .backgroundColor(this.ring)
+      .borderRadius(Tokens.radiusCapsule)
+      .hitTestBehavior(HitTestMode.None)
+      .accessibilityLevel(this.decorative ? 'no' : 'auto')
+      .accessibilityText(this.decorative ? '' : (this.label || String(this.count)))
+      .id(this.identity)
+    }
   }
 }

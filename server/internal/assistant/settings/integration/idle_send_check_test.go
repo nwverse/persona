@@ -21,7 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/modapi"
-	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -110,13 +109,14 @@ func TestIdleSendCheckTakesOnlyThePhoneToolsFromTheLastList(t *testing.T) {
 			wantAsked(asked, func() { reply = discoverTools(t, s, q) })
 			return reply
 		}
-		// stale is the node's decision on an idle send, for a process started with the catalog startup.
+		// stale is an older node's decision on an idle send, for a process started with the catalog startup: it counts a
+		// difference only when the unmarked check finds it too. Nodes now keep a conversation's list and do not ask.
 		stale := func(startup string, asked int32) (stale bool) {
 			t.Helper()
 			wantAsked(asked, func() {
-				stale = localext.Stale(t.Context(), func(_ context.Context, q assistantwire.MCPToolsQuery) (assistantwire.MCPToolsReply, error) {
-					return discoverTools(t, s, q), nil
-				}, "chat", "", "", false, true, func() string { return startup })
+				unmarked := idleSendCheck
+				unmarked.IdleSendCheck = false
+				stale = discoverTools(t, s, idleSendCheck).CatalogDigest != startup && discoverTools(t, s, unmarked).CatalogDigest != startup
 			})
 			return stale
 		}
@@ -132,8 +132,10 @@ func TestIdleSendCheckTakesOnlyThePhoneToolsFromTheLastList(t *testing.T) {
 
 		ext.schema.Store(`{"type":"object","required":["id"]}`)
 		upgraded := discover(idleSendCheck, 0).CatalogDigest
-		if upgraded == first || discover(idleSendCheck, 0).CatalogDigest != upgraded {
-			t.Fatalf("an upgraded extension's tool: catalog %s after %s, want one change at once", upgraded, first)
+		// The extension tool is fold-deferred: a schema change updates the search table and per-call validation but not
+		// the advertised eager surface, so the catalog digest stays fixed and an idle worker is not restarted (#41245).
+		if upgraded != first || discover(idleSendCheck, 0).CatalogDigest != upgraded {
+			t.Fatalf("a deferred extension schema change moved the digest: %s after %s", upgraded, first)
 		}
 		r := httptest.NewRequestWithContext(t.Context(), http.MethodPut, assistantwire.ToolVisibilityRoute,
 			strings.NewReader(`{"tool_visibility":{"roles":{"ordinary":{"denylist":["example_extension_read"]}}}}`))
@@ -143,13 +145,31 @@ func TestIdleSendCheckTakesOnlyThePhoneToolsFromTheLastList(t *testing.T) {
 			t.Fatalf("save the tool visibility: HTTP %d, %s", w.Code, w.Body)
 		}
 		hidden := discover(idleSendCheck, 0)
-		if hidden.CatalogDigest == upgraded || hidden.ToolVisibility == nil || hidden.ToolVisibility.Allows("example_extension_read") {
-			t.Fatalf("a hidden tool: catalog %s after %s, visibility %+v", hidden.CatalogDigest, upgraded, hidden.ToolVisibility)
+		if hidden.CatalogDigest != upgraded || hidden.ToolVisibility == nil || hidden.ToolVisibility.Allows("example_extension_read") {
+			t.Fatalf("hiding a deferred tool moved the digest %s after %s, visibility %+v", hidden.CatalogDigest, upgraded, hidden.ToolVisibility)
+		}
+
+		// Tightening visibility on an eager core tool changes the advertised surface and makes the idle check stale.
+		r = httptest.NewRequestWithContext(t.Context(), http.MethodPut, assistantwire.ToolVisibilityRoute,
+			strings.NewReader(`{"tool_visibility":{"roles":{"ordinary":{"denylist":["example_extension_read","ask_user"]}}}}`))
+		r.Header.Set(assistant.RoleHeader, "full")
+		w = httptest.NewRecorder()
+		if s.ServeHTTP(w, r); w.Code != http.StatusOK {
+			t.Fatalf("tighten visibility: HTTP %d, %s", w.Code, w.Body)
+		}
+		tightened := discover(idleSendCheck, 0)
+		if tightened.CatalogDigest == hidden.CatalogDigest || tightened.ToolVisibility == nil ||
+			tightened.ToolVisibility.Allows("ask_user") {
+			t.Fatalf("hiding an eager tool did not move the digest or decision: %+v", tightened)
 		}
 
 		time.Sleep(5*time.Second + time.Nanosecond) // sleep-ok: the bubble's clock, now 45 seconds after the list
-		if digest := discover(idleSendCheck, 1).CatalogDigest; digest == hidden.CatalogDigest {
-			t.Fatal("the phones' new tools were not noticed")
+		if digest := discover(idleSendCheck, 1).CatalogDigest; digest != tightened.CatalogDigest {
+			t.Fatalf("deferred phone tools changed the advertised digest: %s after %s", digest, tightened.CatalogDigest)
+		}
+		// An eager visibility tightening still differs: the idle probe and the unmarked confirmation both say so.
+		if !stale(hidden.CatalogDigest, 1) {
+			t.Fatal("an eager visibility tightening is not stale")
 		}
 
 		unmarked := idleSendCheck
@@ -168,19 +188,21 @@ func TestIdleSendCheckTakesOnlyThePhoneToolsFromTheLastList(t *testing.T) {
 			t.Fatal("an unchanged catalog is stale")
 		}
 
-		// The phones' tools change while a watch lists them and change back: only the kept list differs.
+		// The phones' tools change while a watch lists them and change back. The kept list differs, but it is
+		// fold-deferred, so the advertised digest and the idle decision stay stable: the check does not even ask the
+		// hub for a confirmation (#41245).
 		hub.tool.Store("phone_notify")
 		list.Revision = ""
 		wantTools(t, discover(list, 1), "phone_notify")
 		hub.tool.Store("phone_reminders_create")
-		if stale(startup, 1) || stale(startup, 0) {
+		if stale(startup, 0) || stale(startup, 0) {
 			t.Fatal("tools that changed and changed back make the catalog stale")
 		}
-		// They change for good. The next list notices, and so does the check then.
+		// They change for good; the full list notices, but the advertised digest and idle staleness stay stable.
 		hub.tool.Store("phone_notify")
 		wantTools(t, discover(list, 1), "phone_notify")
-		if !stale(startup, 1) {
-			t.Fatal("a changed catalog is not stale")
+		if stale(startup, 0) {
+			t.Fatal("deferred phone tool changes made the catalog stale")
 		}
 	})
 }

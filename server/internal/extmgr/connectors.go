@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/cliport"
@@ -21,6 +23,8 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
+	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
+	"github.com/nwverse/persona/server/internal/extmgr/sourceguard"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -87,11 +91,11 @@ func (h *Manager) connectorChanged(id string, scope connector.Scope) {
 	case connector.ScopeChats, connector.ScopeItems:
 		h.kbKick(id, scope)
 	}
-	if subs := h.subsLive.Load(); subs != nil {
+	if h.subs.Running() {
 		go func() {
 			ctx, cancel := context.WithTimeout(db.Background(context.Background()), subscriptionKickWait)
 			defer cancel()
-			subs.ConnectorChanged(ctx, id)
+			h.subs.ConnectorChanged(ctx, id)
 		}()
 	}
 }
@@ -107,9 +111,13 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	}
 	h.requestLarkCLIRecovery(ctx)
 	// Same-source /agent duplicate guard: refuse before PrepareCall so no phone
-	// approval card is opened and nothing is sent twice (#35082).
-	if res, blocked := h.sourceChatSendRefusal(ctx, by, name, args); blocked {
+	// approval card is opened and nothing is sent twice (#35082). A textless
+	// image/file send is let through with the source topic backfilled, since the
+	// final answer cannot carry local media.
+	if res, blocked, guardedName, guardedArgs := sourceguard.Refusal(ctx, h.store, h.larkxPeerUser, by.machine, by.session, name, args); blocked {
 		return res
+	} else {
+		name, args = guardedName, guardedArgs
 	}
 	if by.machine == "" || by.session == "" {
 		ctx = connector.WithoutOwnerCaller(ctx)
@@ -131,6 +139,13 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	// The pending write must own its inputs across detachment. Neither the
 	// caller's buffer nor the displayed card can change the approved targets.
 	args = slices.Clone(args)
+	if h.extensions != nil && h.extensions.reg != nil {
+		var relayErr error
+		args, relayErr = sandboxmedia.PrepareCall(ctx, h.userLang(), name, args, h.connectors, fromExtension, h.extensions.reg, h.extensions.sandboxActive)
+		if relayErr != nil {
+			return proto.TextResult(relayErr.Error(), true)
+		}
+	}
 	// A standing send rule never releases files. Ask about this send first,
 	// then confirm the exact files and recipients in the mail connector.
 	files := mailHasAttachments(name, args)
@@ -164,11 +179,15 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			})
 		}
 	}
+	if err := sandboxmedia.VerifyCleanup(h.userLang(), args); err != nil {
+		return proto.TextResult(err.Error(), true)
+	}
 	prep, immediate := h.connectors.PrepareCall(ctx, name, args)
 	if moveCall != nil {
 		moveCall.seal() // the gate has decided: a move from here on runs only as the approval path prepared it
 	}
 	if immediate != nil {
+		sandboxmedia.CleanupIf(!immediate.IsError, args)
 		return *immediate
 	}
 	summary := prep.Summary()
@@ -189,8 +208,10 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		Kind: proto.IxPermission, ToolName: name, Summary: summary, Format: prep.Format(), ToolInput: prep.Input(),
 		SessionTitle: "Persona", Cwd: h.askerCwd(by),
 		DecisionClass: class, OutwardWrite: class == proto.DecisionOutward, Private: privacyReview || files,
-		CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
+		MessagePreview: prep.Preview(),
+		CreatedAt:      now, ExpiresAt: now.Add(15 * time.Minute),
 	}
+	ix.EnforceMessagePreviewReviewFloor()
 	var (
 		followRule connector.UserRule
 		canFollow  bool
@@ -225,11 +246,17 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		Durable:    durable,
 		Discard: func(_ context.Context, _ string) {
 			prep.Discard()
+			sandboxmedia.Cleanup(args)
 		},
 		Apply: func(applyCtx context.Context, r proto.Resolution) (string, error) {
 			if err := applyCtx.Err(); err != nil {
 				return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
 			}
+			// The card may wait up to 15 minutes: re-check host files and the
+			// staged copies before the write. The relay dir is removed only
+			// after a definite result; a failed or unknown send keeps the copy
+			// so the extension's idempotent retry can read it, and the TTL/startup
+			// sweep reclaims it later.
 			if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!privacyReview && !confirmEach && !inSpace(ix.Cwd) && proto.AutonomousAllowed(ix, r, time.Now())) {
 				return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 			}
@@ -246,6 +273,9 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 				applyCtx = connector.ConfirmEach(applyCtx)
 			}
 			applyInput := prep.Input()
+			if err := sandboxmedia.VerifyLocalized(h.userLang(), applyInput); err != nil {
+				return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
+			}
 			sentPayloadHash := connector.PayloadHash(prep.ConnectorID(), name, applyInput)
 			if err := visiblewrite.VerifyPayloadHash(approvedPayloadHash, sentPayloadHash); err != nil {
 				prep.Discard()
@@ -297,6 +327,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			applyResult = &res
 			appliedOK = true
 			applyMu.Unlock()
+			sandboxmedia.CleanupIf(!res.IsError, applyInput)
 			text, _ := toolText(res)
 			return text, nil
 		},
@@ -485,13 +516,22 @@ func (h *Manager) connectorRoutes(api *http.ServeMux) {
 			writeErr(w, http.StatusNotFound, fmt.Errorf("no connector %q", id))
 			return
 		}
+		purgeID, replay, err := h.beginConnectorPurge(r.Context(), id, true, assistantwire.PurgeID(r.Header.Get("Idempotency-Key")))
+		if err != nil {
+			writeForgetErr(w, err)
+			return
+		}
+		if replay != nil {
+			writeJSON(w, replay)
+			return
+		}
 		finish, err := h.startConnectorCleanup(r.Context(), id, false)
 		if err != nil {
 			writeConnectorChangeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 		defer finish()
-		res, err := h.forgetSource(r.Context(), id)
+		res, err := h.forgetSource(r.Context(), id, purgeID, r.Header.Get("Idempotency-Key") != "")
 		if err != nil {
 			h.logf("connector %s: delete: %v", id, err)
 			writeForgetErr(w, err)
@@ -513,13 +553,22 @@ func (h *Manager) connectorRoutes(api *http.ServeMux) {
 			writeErr(w, http.StatusNotFound, fmt.Errorf("no connector %q", id))
 			return
 		}
+		purgeID, replay, err := h.beginConnectorPurge(r.Context(), id, false, assistantwire.PurgeID(r.Header.Get("Idempotency-Key")))
+		if err != nil {
+			writeForgetErr(w, err)
+			return
+		}
+		if replay != nil {
+			writeJSON(w, replay)
+			return
+		}
 		finish, err := h.startConnectorCleanup(r.Context(), id, true)
 		if err != nil {
 			writeConnectorChangeErr(w, http.StatusConflict, err)
 			return
 		}
 		defer finish()
-		h.deleteConnectorArchive(w, r.Context(), id)
+		h.deleteConnectorArchive(w, r.Context(), id, purgeID, r.Header.Get("Idempotency-Key") != "")
 	})
 	h.imessageRoutes(api)
 }
@@ -564,8 +613,8 @@ func (h *Manager) startConnectorCleanup(ctx context.Context, id string, archiveO
 	return finish, nil
 }
 
-func (h *Manager) deleteConnectorArchive(w http.ResponseWriter, ctx context.Context, id string) {
-	out, err := h.forgetArchive(ctx, id)
+func (h *Manager) deleteConnectorArchive(w http.ResponseWriter, ctx context.Context, id string, purgeID assistantwire.PurgeID, totals bool) {
+	out, err := h.forgetCoordinated(ctx, id, false, purgeID, totals)
 	h.auditConnector(ctx, id, auditConnectorArchiveDeleted, forgotten(map[string]any{"chats": out.Chats, "people": out.People, "posts": out.Posts, "items": out.Items}, err))
 	if err != nil {
 		h.logf("connector %s: delete the archive: %v", id, err)
@@ -573,27 +622,25 @@ func (h *Manager) deleteConnectorArchive(w http.ResponseWriter, ctx context.Cont
 		return
 	}
 	h.logf("connector %s: deleted %d chat(s), %d person(s), %d post(s), %d item(s) from the knowledge base", id, out.Chats, out.People, out.Posts, out.Items)
-	writeJSON(w, sourceForgotten{KBForgotten: out})
+	writeJSON(w, out)
 }
 
 // sourceForgotten is what deleting a source's data removed (DELETE /api/v1/connectors/{id}/data,
 // DELETE /api/v1/imessage/data).
 type sourceForgotten struct {
 	assistantwire.KBForgotten
-	Inbox int `json:"inbox"`
+	Inbox      int                      `json:"inbox"`
+	PurgeID    assistantwire.PurgeID    `json:"purge_id,omitempty"`
+	PurgePhase assistantwire.PurgePhase `json:"purge_phase,omitempty"`
 }
 
 // forgetSource removes what the hub kept of a source (a connector's id): its knowledge-base content (and
 // its index rows, project associations and cursors), and has the manager remove the inbox's items. The caller
 // stops the source first. The inbox's items go whatever the knowledge base answers, and either part fails while the
 // assistant (the manager) is away: asked again, the deletion finishes what is left.
-func (h *Manager) forgetSource(ctx context.Context, source string) (sourceForgotten, error) {
-	var out sourceForgotten
-	var kerr, ierr error
-	out.KBForgotten, kerr = h.forgetArchive(ctx, source)
-	out.Inbox, ierr = h.forgetConnectorInbox(ctx, source)
+func (h *Manager) forgetSource(ctx context.Context, source string, purgeID assistantwire.PurgeID, totals bool) (sourceForgotten, error) {
+	out, err := h.forgetCoordinated(ctx, source, true, purgeID, totals)
 	h.avatars.Drop(source) // the pictures its rows and pages showed
-	err := errors.Join(kerr, ierr)
 	h.auditConnector(ctx, source, auditConnectorDataDeleted, forgotten(map[string]any{"chats": out.Chats, "people": out.People, "posts": out.Posts, "items": out.Items, "inbox": out.Inbox}, err))
 	return out, err
 }
@@ -761,6 +808,27 @@ func (h *Manager) connectorOn(cs connectorSettings, id string) bool {
 // as an input; the built-in/other regimes keep the base stored-generic value), so every restore path computes the
 // same E and a pre-bridge package with no bridge stays off without a caller-supplied hold flag.
 func (h *Manager) restoreSwitchesOf(c connector.Connector, cs connectorSettings) {
+	// Restoring an old snapshot must not restart a source whose newer
+	// tombstone has not been applied yet.
+	if st := memorypurge.StoreOf(h.store); st != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), botSettingsReadTimeout)
+		ledger, err := memorypurge.Load(ctx, st)
+		cancel()
+		if err != nil || memorypurge.SourceBlocked(ledger, c.ID(), false) {
+			cs.Archive = maps.Clone(cs.Archive)
+			if cs.Archive == nil {
+				cs.Archive = map[string]bool{}
+			}
+			cs.Archive[c.ID()] = false
+		}
+		if err != nil || memorypurge.SourceBlocked(ledger, c.ID(), true) {
+			cs.Switch = maps.Clone(cs.Switch)
+			if cs.Switch == nil {
+				cs.Switch = map[string]bool{}
+			}
+			cs.Switch[c.ID()] = false
+		}
+	}
 	if raw, ok := cs.Options[c.ID()]; ok {
 		if o, ok := connector.As[connector.Options](c); ok {
 			if err := o.SetOptions(raw); err != nil {
@@ -988,6 +1056,13 @@ func describeMail(ctx context.Context, client Mail, name string, args json.RawMe
 		call.apply = move
 		call.summary = summary
 		return act, summary, nil
+	}
+	if pv, ok := client.(interface {
+		SendPreview(json.RawMessage) (string, *proto.ApprovalMessagePreview, error)
+	}); ok {
+		summary, preview, err := pv.SendPreview(args)
+		act.Preview = preview
+		return act, summary, err
 	}
 	summary, err := client.SendSummary(args)
 	return act, summary, err

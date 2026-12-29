@@ -295,4 +295,18 @@ test('an owned live background shell releases the expired foreground as backgrou
   // A shell for another command is not attributable to the live tool.
   const other = work.foreground(worker, RAW, fx.turn, fx.exported, expiredAt, () => new Map(), () => ({ runningAll: [{ ...task, command: 'other-job' }] }))
   assert.equal(other?.kind, 'unknown', 'a shell for another command must not release the foreground')
+
+  // Antigravity's native export encodes tool arguments as JSON inside a string; background.js decodes it, so the live
+  // command must decode the same way before matching the shell's command.
+  for (const key of ['CommandLine', 'command']) {
+    const encodedSteps = [{ step_index: 10, type: 'PLANNER_RESPONSE', status: 'RUNNING', tool_calls: [{ name: 'run_command', args: { [key]: '"go test ./..."' } }] }]
+    const encodedFx = fixture({ exported, turn: { liveSteps: encodedSteps, baseMaxIndex: 9, foregroundAt: 0, foregroundWorkAt: (NOW - 10_000) - epoch } })
+    const decoded = work.foreground(worker, RAW, encodedFx.turn, encodedFx.exported, expiredAt,
+      () => new Map(), () => ({ runningAll: [{ ...task, command: 'go test ./...' }] }))
+    assert.equal(decoded?.kind, 'background', `JSON-in-string ${key} must match its decoded shell command`)
+
+    const mismatch = work.foreground(worker, RAW, encodedFx.turn, encodedFx.exported, expiredAt,
+      () => new Map(), () => ({ runningAll: [{ ...task, command: 'go test ./other' }] }))
+    assert.equal(mismatch?.kind, 'unknown', `decoded ${key} must still reject a different command`)
+  }
 })

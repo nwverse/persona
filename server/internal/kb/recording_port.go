@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -19,7 +18,7 @@ import (
 // RecordingProvider is the recording module's write side for this knowledge base; never nil (recordingwire.NoProvider
 // without the module).
 func (e *Engine) RecordingProvider() recordingwire.Provider {
-	if e.recordings == nil {
+	if !e.recordingSupplied() {
 		return recordingwire.NoProvider{}
 	}
 	return e.recordings
@@ -57,21 +56,43 @@ func (e *Engine) sensitiveMeetingDocument(urls []string) bool {
 	if len(cleanURLs) == 0 || e == nil || e.Store == nil {
 		return false
 	}
-	for _, entry := range e.List(KindDoc, "") {
-		it, ok := e.Store.Item(KindDoc, entry.ID)
-		if !ok || (!it.Sensitive && !kbwire.IsSensitiveCategory(it.Category)) {
+	for _, tok := range tokens {
+		if sid := SafeID(tok); sid != "" {
+			it, exists, err := e.Store.ItemStrict(KindDoc, sid)
+			if err != nil {
+				return true
+			}
+			if exists {
+				if sens, _ := SensitivityOfItem(it); sens {
+					return true
+				}
+			}
+		}
+	}
+	matchToken := func(name, tok string) bool {
+		if name == "" {
+			return false
+		}
+		lowerName, lowerTok := strings.ToLower(name), strings.ToLower(tok)
+		return lowerName == lowerTok || strings.HasSuffix(lowerName, ":"+lowerTok) || strings.HasSuffix(lowerName, "/"+lowerTok)
+	}
+	for _, it := range e.Store.Items(KindDoc) {
+		if sens, _ := SensitivityOfItem(it); !sens {
 			continue
 		}
-		id, docURL := it.ID, it.URL
 		for _, u := range cleanURLs {
-			if docURL != "" && recordingwire.SameArtifactURL(docURL, u) {
+			if it.URL != "" && recordingwire.SameArtifactURL(it.URL, u) {
 				return true
 			}
 		}
 		for _, tok := range tokens {
-			if strings.EqualFold(id, tok) || strings.HasSuffix(strings.ToLower(id), ":"+strings.ToLower(tok)) ||
-				strings.HasSuffix(strings.ToLower(id), "/"+strings.ToLower(tok)) {
+			if matchToken(it.ID, tok) {
 				return true
+			}
+			for _, alias := range it.Aliases {
+				if matchToken(alias, tok) {
+					return true
+				}
 			}
 		}
 	}
@@ -89,6 +110,13 @@ func urlDocToken(raw string) string {
 		return ""
 	}
 	return last
+}
+
+// recordingSupplied reports whether the recording module is there now. A provider hooked before the extension that
+// supplies recording was loaded says so itself.
+func (e *Engine) recordingSupplied() bool {
+	p, asks := e.recordings.(interface{ Supplied() bool })
+	return e.recordings != nil && (!asks || p.Supplied())
 }
 
 // HookRecording wires a writable engine before it is published. The writers need the store's previous
@@ -141,7 +169,7 @@ const RetentionWithoutRecordingModule = true
 // retentionRuns says whether this retention round runs: always with the module, and without it as
 // RetentionWithoutRecordingModule decides.
 func (e *Engine) retentionRuns() bool {
-	return e.recordings != nil || RetentionWithoutRecordingModule
+	return e.recordingSupplied() || RetentionWithoutRecordingModule
 }
 
 // PausedModuleOff is Detail.Paused and Entry.Paused of a recording whose stored state is in flight while nothing can
@@ -154,7 +182,7 @@ const PausedModuleOff = "module_off"
 // and never stored: meta.json and meeting.json stay as they are, and the module takes the recording up from the
 // same stored fields when it is back. A read-only knowledge base says nothing: nothing settles there either way.
 func (e *Engine) recordingPaused(r *Recording) string {
-	if e.recordings != nil || r == nil || r.Trimmed() || e.Store == nil || e.Store.ReadOnly() {
+	if e.recordingSupplied() || r == nil || r.Trimmed() || e.Store == nil || e.Store.ReadOnly() {
 		return ""
 	}
 	if t := hubTranscription(r); t != nil && !t.Done() {

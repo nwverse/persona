@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -27,6 +28,12 @@ const defaultRPCParamsLimit = 1 << 20
 // errKBSearchBudget tells a caller that its read did not finish inside the interactive budget, rather than
 // returning a partial result as if the archive had been searched completely.
 var errKBSearchBudget = errors.New("the knowledge search exceeded its read budget; narrow the query and retry")
+
+// errKBSearchQueue distinguishes a search that never started from one that scanned and then stopped.
+var errKBSearchQueue = i18n.Err("assistant-kb_tools.search_queue_timeout")
+
+// errKBSearchIncomplete is used when the stop cause is not known; it does not blame host load or a deadline.
+var errKBSearchIncomplete = i18n.Err("assistant-kb_tools.search_incomplete_empty")
 
 // DecodeParams is strict so a misspelled update cannot silently succeed without applying the intended change.
 func DecodeParams(method string, raw json.RawMessage, out any) error {
@@ -359,6 +366,9 @@ func (s *Component) kbRecentRPC(ctx context.Context, recent assistantwire.KBRece
 	if recent.Limit == 0 {
 		recent.Limit = 50
 	}
+	if recent.ByObserved && recent.ByModified {
+		return nil, kbInvalidParams(method, "by_observed and by_modified cannot both be true")
+	}
 	e, err := s.Get(ctx)
 	if err != nil {
 		return nil, kbRPCError(err)
@@ -372,17 +382,23 @@ func (s *Component) kbRecentRPC(ctx context.Context, recent assistantwire.KBRece
 				return nil, kbRPCError(listErr)
 			}
 			for _, en := range kb.FilterVisibleSensitive(entries, hider.entryHidden) {
-				if e.EntryInRange(en, recent.ByModified, since, until) {
+				if recent.ByObserved {
+					items = append(items, en)
+				} else if e.EntryInRange(en, recent.ByModified, since, until) {
 					items = append(items, en)
 				}
 			}
 		}
-		slices.SortStableFunc(items, func(a, b kb.Entry) int {
-			if c := kb.EntryTime(b, recent.ByModified).Compare(kb.EntryTime(a, recent.ByModified)); c != 0 {
-				return c
-			}
-			return b.Updated.Compare(a.Updated)
-		})
+		if recent.ByObserved {
+			items = kb.ObservedRecentEntriesInZone(items, e.Store.Zone(), since, until)
+		} else {
+			slices.SortStableFunc(items, func(a, b kb.Entry) int {
+				if c := kb.EntryTime(b, recent.ByModified).Compare(kb.EntryTime(a, recent.ByModified)); c != 0 {
+					return c
+				}
+				return b.Updated.Compare(a.Updated)
+			})
+		}
 		total := len(items)
 		start, end, next := kb.Page(total, recent.Offset, recent.Limit)
 		return &assistantwire.KBRecentResult{Items: kb.ScrubEntryEvidence(items[start:end], hider.hidden), Total: total, NextOffset: next}, nil
@@ -402,13 +418,9 @@ func (c *Component) kbGetRPC(ctx context.Context, get assistantwire.KBGetParams)
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	cached, err := doExtRead(c, ctx, e, method, kbGetParamsKey(get), cloneKBGetCached, costKBGetCached, func(rctx context.Context, grant DocGrant) (*kbGetCached, error) {
+	read := func(rctx context.Context, grant DocGrant) (*assistantwire.KBGetResult, error) {
 		if get.IDs != nil {
-			res, docErr := e.Store.GetDocuments(rctx, get, (&grantHider{grant: grant}).entryHidden)
-			if docErr != nil {
-				return nil, docErr
-			}
-			return &kbGetCached{result: res}, nil
+			return e.Store.GetDocuments(rctx, get, (&grantHider{grant: grant}).entryHidden)
 		}
 		if kbEntityHiddenForGrant(e, grant, get.Kind.String(), get.ID.String()) {
 			return nil, kbRPCError(kb.ErrNotFound)
@@ -418,17 +430,32 @@ func (c *Component) kbGetRPC(ctx context.Context, get assistantwire.KBGetParams)
 			return nil, kbRPCError(getErr)
 		}
 		kb.FilterDetail(detail, hideForGrant(e, grant))
-		res := &assistantwire.KBGetResult{Detail: detail}
-		var raw []byte
-		if strings.TrimSpace(assistantwire.EntriesReader(rctx)) != "" {
-			raw, _ = json.Marshal(res)
+		return &assistantwire.KBGetResult{Detail: detail}, nil
+	}
+	if strings.TrimSpace(assistantwire.EntriesReader(ctx)) == "" {
+		return read(ctx, nil)
+	}
+	// The leader already owns an isolated result. Only followers and hits decode.
+	var result *assistantwire.KBGetResult
+	cached, err := doExtRead(c, ctx, e, method, kbGetParamsKey(get), cloneKBGetCached, costKBGetCached, func(rctx context.Context, grant DocGrant) (*kbGetCached, error) {
+		res, err := read(rctx, grant)
+		if err != nil {
+			return nil, err
 		}
-		return &kbGetCached{raw: raw, result: res}, nil
+		result = res
+		raw, err := json.Marshal(res)
+		return (*kbGetCached)(&raw), err
 	})
-	if err != nil || cached == nil {
+	if err != nil {
 		return nil, err
 	}
-	return cached.result, nil
+	if result != nil || cached == nil {
+		return result, nil
+	}
+	if err := json.Unmarshal(*cached, &result); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (c *Component) kbDayRPC(ctx context.Context, day assistantwire.KBDayParams, sentOrigin bool) (*assistantwire.KBDayResult, error) {
@@ -466,15 +493,38 @@ func (c *Component) kbDayRPC(ctx context.Context, day assistantwire.KBDayParams,
 		if kbEntityHiddenForGrant(e, grant, kb.KindChat, day.ID.String()) {
 			return nil, kbRPCError(kb.ErrNotFound)
 		}
-		messages, prev, next, dayErr := e.Day(day.ID.String(), day.Day)
+		messages, prev, next, identity, dayErr := e.DayWithIdentity(day.ID.String(), day.Day)
 		if dayErr != nil {
 			return nil, kbRPCError(dayErr)
 		}
+		kb.ClearUnreconciledOwnerHuman(messages, identity)
 		if messages == nil {
 			messages = []kb.DayMessage{}
 		}
 		return &assistantwire.KBDayResult{SentOrigin: "unavailable", Day: day.Day, Messages: messages, Prev: prev, Next: next}, nil
 	})
+}
+
+// kbSearchRPCStopError maps a normalized search stop to the RPC failure that must accompany it. Only a completed scan
+// and a completed scan with a result cap are successful; every other value fails closed.
+func kbSearchRPCStopError(reason, cause string) error {
+	switch reason {
+	case kbwire.SearchStopComplete, kbwire.SearchStopResultLimit:
+		return nil
+	case kbwire.SearchStopQueueTimeout:
+		return errKBSearchQueue
+	case kbwire.SearchStopScanTruncated, kbwire.SearchStopPartialResults:
+		if cause == kbwire.SearchCauseDeadline {
+			return errKBSearchBudget
+		}
+		return errKBSearchIncomplete
+	case kbwire.SearchStopCanceled:
+		return context.Canceled
+	case kbwire.SearchStopIncomplete:
+		return errKBSearchIncomplete
+	default:
+		return errKBSearchIncomplete
+	}
 }
 
 func (c *Component) kbSearchRPC(ctx context.Context, search assistantwire.KBSearchParams) (*assistantwire.KBSearchResult, error) {
@@ -497,20 +547,24 @@ func (c *Component) kbSearchRPC(ctx context.Context, search assistantwire.KBSear
 		skipPath := kb.DocSkipPath(e, func(sensitive bool, category string) bool {
 			return kbDocHiddenForGrant(grant, sensitive, category)
 		})
-		searchCtx, cancel := context.WithTimeout(rctx, kb.ForegroundSearchBudget)
-		defer cancel()
+		searchCtx := c.searchContext(rctx)
 		if strings.TrimSpace(assistantwire.EntriesReader(rctx)) != "" {
 			searchCtx = kb.WithBackgroundSearch(searchCtx)
 		}
-		hits, searchErr := e.SearchFilteredContext(searchCtx, search.Query, search.Messages == nil || *search.Messages, search.Limit, skipPath)
-		if searchErr != nil {
-			return nil, kbRPCError(searchErr)
-		}
+		hits, stopReason, stopCause, searchErr := e.SearchFilteredContextOutcome(searchCtx, search.Query, search.Messages == nil || *search.Messages, search.Limit, skipPath)
 		if rctx.Err() != nil {
 			return nil, kbRPCError(rctx.Err())
 		}
-		if searchCtx.Err() != nil {
-			return nil, kbRPCError(errKBSearchBudget)
+		if searchErr != nil {
+			if stopReason == kbwire.SearchStopQueueTimeout {
+				return nil, kbRPCError(errKBSearchQueue)
+			}
+			return nil, kbRPCError(searchErr)
+		}
+		stopReason = kbwire.NormalizeSearchStop(stopReason)
+		stopCause = kbwire.NormalizeSearchCause(stopCause)
+		if stopErr := kbSearchRPCStopError(stopReason, stopCause); stopErr != nil {
+			return nil, kbRPCError(stopErr)
 		}
 		if hits == nil {
 			hits = []kb.Hit{}

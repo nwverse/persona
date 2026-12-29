@@ -66,6 +66,7 @@ type historyAnchorMeta struct {
 type anchorFileStat struct {
 	size    int64
 	modTime time.Time
+	stamp   anchorFileStamp
 }
 
 func (c *historyAnchorsCache) compactThreshold() int64 {
@@ -100,7 +101,7 @@ func streamAnchorFile(
 		return 0, false, anchorFileStat{}, err
 	}
 	fileSize := info.Size()
-	stat = anchorFileStat{size: fileSize, modTime: info.ModTime()}
+	stat = anchorFileStat{size: fileSize, modTime: info.ModTime(), stamp: anchorStampFromInfo(info)}
 
 	br := bufio.NewReaderSize(f, 64*1024)
 	dec := json.NewDecoder(br)
@@ -367,58 +368,10 @@ func loadHistoryAnchorsWithLimits(data, source string, maxEntries int, maxBytes 
 	return c, nil
 }
 
-// loadHistoryAnchorsSummary streams only metadata and distinct (chat, source) pairs without
-// retaining anchors or message bodies, keeping periodic completion and job-snapshot polls tiny.
+// loadHistoryAnchorsSummary returns cached metadata and distinct (chat, source) pairs
+// validated against the file's stat metadata, streaming the file only on cache miss.
 func loadHistoryAnchorsSummary(data, source string) (*historyAnchorsSummary, error) {
-	path := historyAnchorsPath(data, source)
-	s := &historyAnchorsSummary{
-		Source: source,
-		Format: historyAnchorFormat,
-	}
-	_, _, _, err := streamAnchorFile(
-		path,
-		func(meta historyAnchorMeta) {
-			s.Format = historyAnchorFormat
-			s.Source = meta.Source
-			s.Years = meta.Years
-			s.Done = meta.Done
-			s.LocalSeed = meta.LocalSeed
-			s.Since = meta.Since
-			s.UpdatedAt = meta.UpdatedAt
-		},
-		func(d historyAnchorDelta) {
-			s.Done = d.Done
-			s.Since = d.Since
-			s.UpdatedAt = d.UpdatedAt
-			if d.LocalSeed != nil {
-				cp := *d.LocalSeed
-				s.LocalSeed = &cp
-			}
-			for _, y := range d.Years {
-				i := slices.IndexFunc(s.Years, func(old historyAnchorYear) bool { return old.Year == y.Year })
-				if i >= 0 {
-					s.Years[i] = y
-				} else {
-					s.Years = append(s.Years, y)
-				}
-			}
-			sort.SliceStable(s.Years, func(i, j int) bool { return s.Years[i].Year > s.Years[j].Year })
-		},
-		func(a history.HistoryAnchor, _ anchorDiskSpan) {
-			// Match full-load recordChat: ignore unusable entries with empty chat or position so
-			// completion() and addUnlisted() agree on unlisted chats.
-			if a.Chat != "" && a.Position != "" {
-				s.recordChat(a.Chat, a.Source)
-			}
-		},
-	)
-	if errors.Is(err, fs.ErrNotExist) {
-		return s, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return s, nil
+	return defaultAnchorSummaryCache.load(historyAnchorsPath(data, source), source)
 }
 
 func (c *historyAnchorsCache) applyDeltaMeta(d historyAnchorDelta) {
@@ -515,17 +468,27 @@ func (c *historyAnchorsCache) clearPending() {
 	c.pendingAnchorIndex = make(map[historyAnchorKey]int)
 }
 
-func appendSynced(path string, raw []byte) (appendOff, newSize int64, modTime time.Time, err error) {
+type appendFileResult struct {
+	appendOff int64
+	newSize   int64
+	modTime   time.Time
+	preStamp  anchorFileStamp
+	postStamp anchorFileStamp
+	postOK    bool
+}
+
+func appendSynced(path string, raw []byte) (res appendFileResult, err error) {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return 0, 0, time.Time{}, err
+		return appendFileResult{}, err
 	}
 	infoBefore, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return 0, 0, time.Time{}, err
+		return appendFileResult{}, err
 	}
-	appendOff = infoBefore.Size()
+	res.appendOff = infoBefore.Size()
+	res.preStamp = anchorStampFromInfo(infoBefore)
 	n, werr := f.Write(raw)
 	if werr == nil && n != len(raw) {
 		werr = io.ErrShortWrite
@@ -535,14 +498,18 @@ func appendSynced(path string, raw []byte) (appendOff, newSize int64, modTime ti
 	}
 	if werr == nil {
 		if infoAfter, serr := f.Stat(); serr == nil {
-			newSize = infoAfter.Size()
-			modTime = infoAfter.ModTime()
+			res.newSize = infoAfter.Size()
+			res.modTime = infoAfter.ModTime()
+			res.postStamp = anchorStampFromInfo(infoAfter)
+			sameFile := res.preStamp.hasInode == res.postStamp.hasInode &&
+				(!res.preStamp.hasInode || (res.preStamp.dev == res.postStamp.dev && res.preStamp.ino == res.postStamp.ino))
+			res.postOK = sameFile && res.newSize == res.appendOff+int64(len(raw))
 		}
 	}
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
 	}
-	return appendOff, newSize, modTime, werr
+	return res, werr
 }
 
 func saveHistoryAnchors(data, source string, c *historyAnchorsCache, now time.Time) error {
@@ -585,25 +552,27 @@ func saveHistoryAnchors(data, source string, c *historyAnchorsCache, now time.Ti
 	if err := os.MkdirAll(Dir(data), 0o700); err != nil {
 		return err
 	}
-	appendOff, newSize, modTime, err := appendSynced(path, raw)
+	app, err := appendSynced(path, raw)
 	if err != nil {
 		// The append may have left a partial line. A retry in this process must replace the whole log rather than
 		// append behind a damaged record; load performs the same truncation after a restart.
 		c.needsCompact = true
 		c.invalidateDiskIndex()
+		defaultAnchorSummaryCache.invalidate(path)
 		return err
 	}
+	defaultAnchorSummaryCache.applyAppend(path, source, app.preStamp, app.postStamp, app.postOK, d)
 
 	if c.diskIndexValid {
-		if len(raw) <= math.MaxInt32 && newSize > 0 {
-			sp := anchorDiskSpan{off: appendOff, length: int32(len(raw)), isDelta: true}
+		if len(raw) <= math.MaxInt32 && app.newSize > 0 {
+			sp := anchorDiskSpan{off: app.appendOff, length: int32(len(raw)), isDelta: true}
 			for _, a := range d.Anchors {
 				if a.Chat != "" && a.Position != "" {
 					c.recordDiskSpan(a.Chat, sp)
 				}
 			}
-			c.diskIndexSize = newSize
-			c.diskIndexModTime = modTime
+			c.diskIndexSize = app.newSize
+			c.diskIndexModTime = app.modTime
 		} else {
 			c.invalidateDiskIndex()
 		}
@@ -660,6 +629,7 @@ func compactHistoryAnchors(path string, c *historyAnchorsCache) error {
 	c.Format = historyAnchorFormat
 	c.backingPath = path
 	written, newSpans, indexOK, stat, err := streamCompactSnapshot(path, c)
+	defaultAnchorSummaryCache.invalidate(path)
 	if err != nil {
 		return err
 	}
@@ -732,7 +702,7 @@ func streamCompactSnapshot(path string, c *historyAnchorsCache) (written int64, 
 				}
 			}
 		}
-		_, _, _, err := streamAnchorFile(
+		_, _, oldStat, err := streamAnchorFile(
 			path,
 			func(historyAnchorMeta) {},
 			func(historyAnchorDelta) {},
@@ -740,17 +710,27 @@ func streamCompactSnapshot(path string, c *historyAnchorsCache) (written int64, 
 				observe(a, sp, false)
 			},
 		)
+		existed := err == nil
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return 0, nil, false, anchorFileStat{}, err
 		}
 		for _, a := range c.pendingAnchors {
 			observe(a, anchorDiskSpan{}, true)
 		}
-		if f, err := os.Open(path); err == nil {
+		if existed {
+			f, err := os.Open(path)
+			if err != nil {
+				return 0, nil, false, anchorFileStat{}, err
+			}
 			oldFile = f
-			defer oldFile.Close()
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return 0, nil, false, anchorFileStat{}, err
+			defer f.Close()
+			info, err := oldFile.Stat()
+			if err != nil {
+				return 0, nil, false, anchorFileStat{}, err
+			}
+			if info.Size() != oldStat.size || !info.ModTime().Equal(oldStat.modTime) {
+				return 0, nil, false, anchorFileStat{}, errAnchorMessageUnreadable
+			}
 		}
 	}
 
@@ -948,15 +928,15 @@ func readAnchorMessageFromSpan(f *os.File, sp anchorDiskSpan, key historyAnchorK
 				return a.Message, nil
 			}
 		}
-		return nil, nil
+		return nil, errAnchorMessageUnreadable
 	}
 	var a history.HistoryAnchor
 	if err := json.Unmarshal(trimSnapshotElementPrefix(*buf), &a); err != nil {
 		return nil, err
 	}
-	if a.Message != nil {
+	if a.Chat == key.chat && a.Position == key.position && a.Message != nil {
 		sanitizeHistoryAnchor(&a)
 		return a.Message, nil
 	}
-	return nil, nil
+	return nil, errAnchorMessageUnreadable
 }

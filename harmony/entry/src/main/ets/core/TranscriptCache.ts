@@ -52,12 +52,21 @@ export function boundedTranscriptCache(snapshot: TranscriptSnapshot): string {
   begin = alignContiguousTailStart(all, begin);
   const retained = all.slice(begin);
   const trimmed = begin > 0;
-  const cached: TranscriptSnapshot = {
-    items: retained,
-    covered: retained.length > 0 ? snapshot.covered : 0,
-    history: snapshot.history,
-    hasMore: trimmed ? true : snapshot.hasMore,
-    loadedOnce: retained.length > 0 && snapshot.loadedOnce
-  };
+  const cached: TranscriptSnapshot = snapshot.foldMode
+    ? {
+        items: retained,
+        covered: retained.length > 0 ? snapshot.covered : 0,
+        history: snapshot.history,
+        hasMore: trimmed ? true : snapshot.hasMore,
+        loadedOnce: retained.length > 0 && snapshot.loadedOnce,
+        foldMode: snapshot.foldMode
+      }
+    : {
+        items: retained,
+        covered: retained.length > 0 ? snapshot.covered : 0,
+        history: snapshot.history,
+        hasMore: trimmed ? true : snapshot.hasMore,
+        loadedOnce: retained.length > 0 && snapshot.loadedOnce
+      };
   return JSON.stringify(cached);
 }

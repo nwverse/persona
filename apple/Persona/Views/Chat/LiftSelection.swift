@@ -1,5 +1,6 @@
 import MarkdownUI
 import PersonaKit
+import PersonaWire
 import SwiftUI
 import CoreText
 import UIKit
@@ -20,31 +21,33 @@ import UIKit.UIGestureRecognizerSubclass
 /// The spacing of a reply's Markdown in the chat (`MarkdownUI.Theme.persona`), also used to lay out the same words for
 /// selecting (`ReplyText`). em values are times the text size.
 nonisolated enum ReplyMetrics {
-    /// Between a paragraph's lines, em (the body's line height, `Theme.Level.body`).
-    static let lineSpacing: CGFloat = 0.26
+    /// Between a paragraph's lines, em (compact reading density).
+    static let lineSpacing: CGFloat = 0.18
     /// Under a paragraph.
-    static let paragraphBottom: CGFloat = 10
-    /// The first heading level: its size (em) and the space above and below it.
-    static let heading1 = (size: CGFloat(1.3), top: CGFloat(16), bottom: CGFloat(8))
+    static let paragraphBottom: CGFloat = 7
+    /// The first heading level: its size (em) and the space above and below it. The top gap is at least 2.5× the bottom
+    /// so the heading sits clearly under the block above it (Issue #41211).
+    static let heading1 = (size: CGFloat(1.3), top: CGFloat(13), bottom: CGFloat(5))
     /// The second level, at the text's size.
-    static let heading2 = (top: CGFloat(14), bottom: CGFloat(6))
+    static let heading2 = (top: CGFloat(10), bottom: CGFloat(4))
     /// The third level.
-    static let heading3 = (top: CGFloat(12), bottom: CGFloat(4))
+    static let heading3 = (top: CGFloat(8), bottom: CGFloat(3))
     /// The fourth to sixth (#3863): a step smaller (the secondary level's size, em), semibold in the quieter ink
-    /// (`Theme.Reply.secondaryInk`), with the third's space above and below, so they read as headings under it.
-    static let heading4 = (size: Theme.Level.secondary.size / Theme.Level.body.size, top: Theme.Space.m, bottom: Theme.Space.xs)
+    /// (`Theme.Reply.secondaryInk`), with compact spacing above and below.
+    static let heading4 = (size: Theme.Level.secondary.size / Theme.Level.body.size, top: Theme.Space.s, bottom: Theme.Space.xxs)
     /// Above a list item, em.
-    static let itemTop: CGFloat = 0.2
+    static let itemTop: CGFloat = 0.12
     /// Around a code block.
-    static let codeTop: CGFloat = 4
-    static let codeBottom: CGFloat = 12
+    static let codeTop: CGFloat = 3
+    static let codeBottom: CGFloat = 8
     /// Between a code block's lines, em of its own size.
     static let codeLineSpacing: CGFloat = 0.2
     /// A code block's title bar over its code (`ReplyCodeBlock`): Copy's touch height, drawn past the bar's edges.
     static let codeBar: CGFloat = Theme.Size.tapTarget - 2 * Theme.Space.sm
-    /// Inline code (0.94, #9477: SF Mono's x-height is the body's, its wider letters made it look larger), and an
-    /// agent's words between its steps (`QuietMarkdown`), em.
-    static let inlineCode: CGFloat = 0.94
+    /// Inline code's optical size (0.88 em, Issue #41211, matching the table and quiet levels and the Web/Android
+    /// calibration): the monospaced face's visual mass then matches the body words around it. Also an agent's words
+    /// between its steps (`QuietMarkdown`), em.
+    static let inlineCode: CGFloat = 0.88
     static let quiet: CGFloat = 0.88
     /// A table's words (`FittedTable`), em.
     static let table: CGFloat = 0.88
@@ -116,7 +119,7 @@ private struct SelectableInLift: ViewModifier {
                         // knob over the first line or under the last is in it, to be dragged.
                         let reach = Theme.Lift.handleReach
                         let drawn = drawn
-                        LiftTextView(text: source(drawn.text), words: words, parts: drawn.parts, select: select, menu: menu,
+                        LiftTextView(text: source(drawn.text, parts: drawn.parts), written: drawn.text, words: words, parts: drawn.parts, select: select, menu: menu,
                                      place: place, segments: shown.segments)
                             .frame(width: geo.size.width + 2 * reach, height: geo.size.height + 2 * reach)
                             .offset(x: -reach, y: -reach)
@@ -141,15 +144,14 @@ private struct SelectableInLift: ViewModifier {
         return entry.selectable(parts: parts ?? [])
     }
 
-    /// The words as the chat draws them: a reply's paths that are there, written as code, are linked as words in the
-    /// body's font, not as code (`LinkedMarkdown.linkable`, `PathMarkdown.linked(plainCode:)`), and so laid out here.
-    private func source(_ text: String) -> String {
+    /// The words as the chat draws them: a file that is there is its name after its icon's place, in the body's font where
+    /// it was written as code (`LinkedMarkdown`, `PathText`), and so laid out here.
+    private func source(_ text: String, parts: [Int]) -> String {
         #if os(iOS)
-        guard case .reply = words, let scope else { return text }
-        let paths = PathMarkdown(text)
-        let there = LinkedMarkdown.linkable(paths, model: model, scope: scope)
-        guard !there.isEmpty else { return text }
-        return paths.linked(plainCode: true) { there.contains($0) }.markdown
+        guard case .reply = words else {
+            return PathText.linked(text, PathRefs.find(in: text), web: true, link: .clear, model: model, scope: scope, pin: nil).map { String($0.words.characters) } ?? text
+        }
+        return LinkedMarkdown.drawn(text, parts: parts, model: model, scope: scope)
         #else
         return text
         #endif
@@ -157,6 +159,34 @@ private struct SelectableInLift: ViewModifier {
 }
 
 #if os(iOS)
+extension LinkedMarkdown {
+    /// The view over the words is drawn again and again while they are selected: what does not change is worked out once (P4).
+    private static let mendedMemo = TextMemo<String>(limit: 8), pathsMemo = TextMemo<PathMarkdown>(limit: 64)
+
+    /// A reply's text with its files as its rows draw them, for the text view over them: its bold beside Chinese punctuation mended
+    /// first (`CJKEmphasis`), as the rows' is, or the two would not agree on which paths are links; a block's translation under it as
+    /// it is, as its slot draws it.
+    static func drawn(_ text: String, parts: [Int], model: AppModel?, scope: FileScope?) -> String {
+        guard let scope else { return text }
+        let written = text.components(separatedBy: "\n"), mended = Self.mendedMemo(text) { CJKEmphasis.apply($0) }
+        var lines = mended.components(separatedBy: "\n")
+        if lines.count == written.count {
+            for (n, line) in written.enumerated() where [ReplyTranslationText.translationLine, ReplyTranslationText.headingTranslationLine].contains(line.first) { lines[n] = line }
+        }
+        // Each part of a long answer by itself, as its row draws it.
+        let all = Self.pathsMemo(mended) { PathMarkdown($0) }.nameable, starts = parts.filter { $0 > 0 && $0 < lines.count }
+        return zip([0] + starts, starts + [lines.count]).map { from, to in
+            let part = lines[from..<max(from, to)].joined(separator: "\n"), paths = Self.pathsMemo(part) { PathMarkdown($0) }
+            let there = Self.linkable(paths, model: model, scope: scope)
+            guard !there.isEmpty else { return part }
+            let drawn = Self.settled(there, model: model, scope: scope, pin: nil)
+            let names = Self.names(paths, among: all).filter { drawn.contains($0.key) && model?.filePresence.kind($0.key, in: scope) == .file }
+            return paths.linked(plainCode: true, names: names, marks: drawn.contains, asCode: { !drawn.contains($0) }) { there.contains($0) }.markdown
+        }
+        .joined(separator: "\n")
+    }
+}
+
 /// A long press on the lifted message: where it landed, in the window, for its words to be selected there.
 /// iOS only: `UIGestureRecognizerRepresentable` is not available on visionOS.
 struct LiftPress: UIGestureRecognizerRepresentable {
@@ -223,6 +253,8 @@ private final class FingerFollower: UIGestureRecognizer {
 
 private struct LiftTextView: UIViewRepresentable {
     var text: String
+    /// The same before its files were linked, line for line (`LiftUITextView.show`).
+    var written: String
     var words: LiftWords
     /// The lines an answer's parts start on; empty: drawn whole.
     var parts: [Int]
@@ -245,7 +277,7 @@ private struct LiftTextView: UIViewRepresentable {
         let menu = menu
         v.place = place
         v.show(text, words, design: UIFontDescriptor.SystemDesign(StyleSpec.current.fontDesign), // the app's, as RootView sets it
-               parts: parts)
+               parts: parts, written: written)
         v.snap(to: segments)
         if let bar = menu.lift?.bar,
            let quote = menu.selectionQuote(of: SelectableText(text: bar.text, plain: bar.isUser, msg: bar.id, quotable: !bar.pending)) {
@@ -289,7 +321,7 @@ extension UIFontDescriptor.SystemDesign {
 /// The words in a read-only text view laid out by `ReplyLayout` (TextKit 1) over the chat's own, as wide as they are
 /// (`place`: the width they were offered), each line breaking where theirs does (`LiftLayout.follow`) and on theirs
 /// (`LiftLayout.snap`). Clear: only the highlight and handles show.
-final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractionDelegate {
+final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractionDelegate, UITextDragDelegate {
     private let storage = NSTextStorage()
     private let layout = ReplyLayout()
     /// What the words under it were offered (`RecordsOffer`).
@@ -307,6 +339,7 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
     /// its interaction is not among `interactions`; this one shows the same items.
     private lazy var menuInteraction = UIEditMenuInteraction(delegate: self)
     private var source: (text: String, words: LiftWords)?
+    private var written: String?
     /// The tables' sizes as the copy draws them, by part (`LiftTables`): kept for a part no longer laid out.
     private var tables: [Int: [CGSize]] = [:]
     /// The width the words were laid out for (a table's picture and columns depend on it).
@@ -352,6 +385,7 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
         clipsToBounds = false
         linkTextAttributes = [.foregroundColor: UIColor.clear]
         delegate = self
+        textDragDelegate = self
         accessibilityIdentifier = "lift-text"
         addInteraction(menuInteraction)
         addGestureRecognizer(FingerFollower { [weak self] in self?.follow($0) })
@@ -368,9 +402,11 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
     /// not held lays them out as they come.
     func holdWords() { wordsHeld = true }
 
-    func show(_ text: String, _ words: LiftWords, design: UIFontDescriptor.SystemDesign = .default, parts: [Int] = []) {
+    /// written: the words before their files were linked, line for line: what a table copies.
+    func show(_ text: String, _ words: LiftWords, design: UIFontDescriptor.SystemDesign = .default, parts: [Int] = [], written: String? = nil) {
         guard source?.text != text || source?.words != words || self.design != design || self.parts != parts else { return }
         source = (text, words)
+        self.written = written
         self.design = design
         self.parts = parts
         if !wordsHeld { render(width: laidOut > 0 ? laidOut : wrapWidth) }
@@ -384,7 +420,7 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
         let look = ReplyText.Look(source.words, design: design, traits: traitCollection)
         let words: NSAttributedString = switch source.words {
         case .plain: ReplyText.plain(source.text, look: look)
-        case .reply: ReplyText.attributed(source.text, look: look, width: width, tables: tables, parts: parts)
+        case .reply: ReplyText.attributed(source.text, look: look, width: width, tables: tables, parts: parts, written: written)
         }
         let shown = ReplyText.clear(words)
         partRanges = [:]
@@ -934,6 +970,29 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
         return UIMenu(children: [UIMenu(options: .displayInline, children: items)] + suggestedActions)
     }
 
+    /// What the system's own actions take, the selection (Share, Translate, Look Up) and the words up to it and after it (Look Up
+    /// reads them too): without the room kept beside code and for a file's icon. Any other range is as laid out.
+    override func text(in range: UITextRange) -> String? {
+        givenOut(range) ? ReplyText.withoutRoom(part(range)) : super.text(in: range)
+    }
+
+    private func givenOut(_ range: UITextRange) -> Bool {
+        guard !range.isEmpty, let picked = selectedTextRange, !picked.isEmpty else { return false }
+        func same(_ a: UITextPosition, _ b: UITextPosition) -> Bool { compare(a, to: b) == .orderedSame }
+        return same(range.start, picked.start) && same(range.end, picked.end) || same(range.end, picked.start) || same(range.start, picked.end)
+    }
+
+    /// Dragged out: what Copy copies.
+    func textDraggableView(_ textDraggableView: any UIView & UITextDraggable, itemsForDrag dragRequest: any UITextDragRequest) -> [UIDragItem] {
+        let words = ReplyText.copyText(part(dragRequest.dragRange))
+        return words.isEmpty ? [] : [UIDragItem(itemProvider: NSItemProvider(object: words as NSString))]
+    }
+
+    func part(_ range: UITextRange) -> NSAttributedString {
+        attributedText.attributedSubstring(from: NSRange(location: offset(from: beginningOfDocument, to: range.start),
+                                                         length: offset(from: range.start, to: range.end)))
+    }
+
     /// The words as the chat shows them; a table in it as its Markdown.
     override func copy(_ sender: Any?) {
         guard selectedRange.length > 0, let copyWords else { return super.copy(sender) }
@@ -1153,8 +1212,11 @@ enum ReplyText {
         var traits: UITraitCollection
         /// The style's design (Clay: rounded), as the chat draws its words: not code's.
         var design: UIFontDescriptor.SystemDesign
+        /// How the words are drawn in the chat, for the plain view's tracking policy below.
+        let words: LiftWords
 
         init(_ words: LiftWords, design: UIFontDescriptor.SystemDesign = .default, traits: UITraitCollection) {
+            self.words = words
             self.design = design
             var base = Self.designed(UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits), design)
             var quiet = false
@@ -1176,6 +1238,26 @@ enum ReplyText {
         }
 
         var size: CGFloat { body.pointSize }
+
+        /// The `.kern` a `.plain` lift carries, mirroring the tracking its visible view applies. The user bubble uses
+        /// `.lineHeight(.body)`, which owns the body tracking; a plain secondary-ink view is a caption without tracking
+        /// (the reply-page card's `captionStrong` title), so its kern stays zero (#43613 review).
+        var plainKern: CGFloat {
+            if case .plain(let ink) = words, ink == .secondary { return 0 }
+            return tracking(.body)
+        }
+
+        /// The Dynamic Type scale the lifted words are drawn at (`LiftUITextView` overrides its trait with
+        /// `WindowTextSize.readingCategory`), so the selection overlay tracks the chat's own `Theme.Level` spacing.
+        var textScale: CGFloat {
+            Theme.textScale(DynamicTypeSize(traits.preferredContentSizeCategory) ?? .large)
+        }
+
+        /// Letter spacing in points for a level at this trait size. Monospace code passes `.code`, whose tracking is
+        /// zero, matching the Markdown `.code` style that resets `MarkdownTracking`.
+        func tracking(_ level: Theme.Level) -> CGFloat {
+            level.trackingPoints(textScale: textScale)
+        }
 
         /// The size of a reply's words in the chat at these traits: MarkdownUI scales the theme's size as `@ScaledMetric`
         /// relative to body does (`UIFontMetrics`), and draws it at a whole point. That is not the body text style's
@@ -1215,7 +1297,17 @@ enum ReplyText {
     static func plain(_ text: String, look: Look) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = look.size * ReplyMetrics.lineSpacing
-        return NSAttributedString(string: text, attributes: [.font: look.body, .foregroundColor: look.color, .paragraphStyle: style])
+        // Mirror the tracking the visible plain view applies (`look.plainKern`): the user bubble's `.lineHeight(.body)`
+        // owns body kern, while an untracked secondary caption such as the reply-page card title stays at zero, so the
+        // selection highlight, handles and caret never drift from the visible glyphs (Issue #43472 follow-up).
+        let out = NSMutableAttributedString(string: text, attributes: [
+            .font: look.body,
+            .foregroundColor: look.color,
+            .paragraphStyle: style,
+            .kern: look.plainKern,
+        ])
+        copyNoIcons(out)
+        return out
     }
 
     /// A reply laid out for `width` (what a table's picture is drawn at). parts: the lines its parts start on, for an
@@ -1223,10 +1315,11 @@ enum ReplyText {
     /// tables: its tables' sizes as the lifted copy draws them (`LiftTables`), by part, in order: each is left that much
     /// room, not drawn again; one whose part is not laid out gets about the room it takes (`tableRoom`). nil: each
     /// table is drawn as a picture.
+    /// written: `markdown` before its files were linked, line for line: what a table copies as.
     static func attributed(_ markdown: String, look: Look, width: CGFloat, tables: [Int: [CGSize]]? = nil,
-                           parts: [Int] = []) -> NSAttributedString {
+                           parts: [Int] = [], written: String? = nil) -> NSAttributedString {
         let b = Builder(look: look, width: width, tables: tables, parts: parts)
-        b.read(markdown)
+        b.read(markdown, copied: written)
         return b.finish()
     }
 
@@ -1265,11 +1358,30 @@ enum ReplyText {
         }
     }
 
+    /// The places of the icons before linked files (`PathMarkdown.mark`) keep their room and copy as nothing.
+    static func copyNoIcons(_ s: NSMutableAttributedString) {
+        let text = s.mutableString
+        var r = text.range(of: PathMarkdown.mark)
+        while r.location != NSNotFound {
+            s.addAttribute(.replySource, value: "", range: r)
+            r = text.range(of: PathMarkdown.mark, range: NSRange(location: NSMaxRange(r), length: text.length - NSMaxRange(r)))
+        }
+    }
+
     /// The text of a part of the words, a picture in it as what it copies as.
     static func copyText(_ part: NSAttributedString) -> String {
         var out = ""
         part.enumerateAttribute(.replySource, in: NSRange(location: 0, length: part.length)) { value, range, _ in
             out += (value as? String) ?? (part.string as NSString).substring(with: range)
+        }
+        return out
+    }
+
+    /// Without the characters that copy as nothing: the room beside code and for a file's icon.
+    static func withoutRoom(_ part: NSAttributedString) -> String {
+        var out = ""
+        part.enumerateAttribute(.replySource, in: NSRange(location: 0, length: part.length)) { value, range, _ in
+            if value as? String != "" { out += (part.string as NSString).substring(with: range) }
         }
         return out
     }
@@ -1356,7 +1468,7 @@ enum ReplyText {
         private var markerWidth: CGFloat { ReplyMetrics.markerRoom(of: look.size) }
         private var markerGap: CGFloat { ReplyMetrics.markerGap } // the words where the chat's lists put them (#6552)
 
-        func read(_ markdown: String) {
+        func read(_ markdown: String, copied: String? = nil) {
             // Bold next to CJK punctuation is read as the chat reads it (`CJKEmphasis`, line for line); a table still
             // copies as it was written.
             let written = markdown.components(separatedBy: "\n")
@@ -1366,6 +1478,8 @@ enum ReplyText {
             if source.count == written.count {
                 for (n, line) in written.enumerated() where Self.translationLine(line) != nil { source[n] = line }
             }
+            // What a table copies: its lines as they were written.
+            let copied = [copied?.components(separatedBy: "\n"), written].compactMap { $0 }.first { $0.count == source.count }
             var i = 0
             while i < source.count {
                 while nextPart < parts.count, i >= parts[nextPart] {
@@ -1436,7 +1550,7 @@ enum ReplyText {
                     }
                     let mark = String(ReplyText.gapMark), drawn = rows.joined(separator: "\n")
                     table(drawn.replacingOccurrences(of: mark, with: String(InlineCodeGap.thin)),
-                          copied: written.count == source.count ? written[first..<i].joined(separator: "\n") : drawn.replacingOccurrences(of: mark, with: ""))
+                          copied: copied?[first..<i].joined(separator: "\n") ?? drawn.replacingOccurrences(of: mark, with: ""))
                     continue
                 }
                 if !deep, Self.isRule(trimmed) {
@@ -1456,7 +1570,10 @@ enum ReplyText {
                     let font: UIFont = level == 1 ? look.weight(look.body.withSize(ReplyMetrics.points(ReplyMetrics.heading1.size, of: look.size)), .bold)
                         : level <= 3 ? look.weight(look.body, .semibold)
                         : look.weight(look.body.withSize(ReplyMetrics.points(ReplyMetrics.heading4.size, of: look.size)), .semibold)
-                    add(inline(title, font: font, color: level > 3 ? look.secondaryInk : nil), in: blocks.count - 1)
+                    // The visible Markdown theme tracks H1 as title, H2/H3 as heading and H4–H6 as secondary.
+                    let headingLevel: Theme.Level = level == 1 ? .title : (level <= 3 ? .heading : .secondary)
+                    add(inline(title, font: font, color: level > 3 ? look.secondaryInk : nil, tracking: headingLevel),
+                        in: blocks.count - 1)
                     open = nil
                     levels = []
                     continue
@@ -1528,7 +1645,9 @@ enum ReplyText {
             guard let above = lines.last, let block = above.block else { return }
             let size = ReplyMetrics.points(Theme.Reply.translationSize, of: look.size)
             let font = heading ? look.weight(look.body.withSize(size), .medium) : look.body.withSize(size)
-            let line = text.isEmpty ? NSMutableAttributedString(string: "") : inline(text, font: font, color: look.secondaryInk)
+            // The visible `personaTranslation`/`personaTranslationHeading` themes set no tracking, so the translation
+            // lift keeps `.kern` zero for both paragraphs and headings (#43613 review).
+            let line = text.isEmpty ? NSMutableAttributedString(string: "") : inline(text, font: font, color: look.secondaryInk, tracking: nil)
             let quote = above.text.length > 0 ? above.text.attribute(.replyBlock, at: 0, effectiveRange: nil) as? ReplyBlock : nil
             if let quote, quote.kind == .quote {
                 line.addAttribute(.replyBlock, value: quote, range: NSRange(location: 0, length: line.length))
@@ -1550,7 +1669,7 @@ enum ReplyText {
         }
 
         private func code(_ text: String, _ block: ReplyBlock) {
-            let attrs: [NSAttributedString.Key: Any] = [.font: look.code, .foregroundColor: look.color, .replyBlock: block]
+            let attrs: [NSAttributedString.Key: Any] = [.font: look.code, .foregroundColor: look.color, .replyBlock: block, .kern: 0]
             add(NSAttributedString(string: text, attributes: attrs), in: blocks.count - 1) { s in
                 s.lineSpacing = self.look.code.pointSize * ReplyMetrics.codeLineSpacing
                 s.lineBreakMode = .byClipping // the chat's code scrolls sideways, its lines whole
@@ -1684,6 +1803,7 @@ enum ReplyText {
             // Blank lines at the start or the end of the reply take no part.
             while out.length > 0, out.string.hasSuffix("\n") { out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1)) }
             ReplyText.unmarkGaps(out)
+            ReplyText.copyNoIcons(out)
             return out
         }
 
@@ -1692,14 +1812,18 @@ enum ReplyText {
         /// Code spans (left to the Markdown parser) and formulas (kept as written) in a line.
         private static let spans = try! NSRegularExpression(pattern: #"(`+).+?\1|\$\$.+?\$\$|\$[^\s$](?:[^$\n]*?[^\s$])?\$|\\\(.+?\\\)"#)
 
+        /// The letter spacing for `level`; `nil` means the visible run has no tracking (a translation theme), so the
+        /// lifted run keeps `.kern` zero.
+        private func kern(_ level: Theme.Level?) -> CGFloat { level.map { look.tracking($0) } ?? 0 }
+
         /// Bold, italics, inline code, strikethrough and links of one line; formulas as written. A block's mark at its end
         /// (Original and Translation) is the space the chat draws there, which copies as nothing: the block's translation
         /// comes on the next line.
-        func inline(_ line: String, font: UIFont, color: UIColor? = nil) -> NSMutableAttributedString {
+        func inline(_ line: String, font: UIFont, color: UIColor? = nil, tracking level: Theme.Level? = .body) -> NSMutableAttributedString {
             let color = color ?? look.color
             let ns = line as NSString
             if let m = Self.slotMark.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) {
-                let out = inline(ns.substring(to: m.range.location), font: font, color: color)
+                let out = inline(ns.substring(to: m.range.location), font: font, color: color, tracking: level)
                 out.append(NSAttributedString(string: " ", attributes: [.font: font, .foregroundColor: color, .replySource: ""]))
                 return out
             }
@@ -1710,25 +1834,33 @@ enum ReplyText {
                 let span = ns.substring(with: m.range)
                 at = m.range.location + m.range.length
                 if span.hasPrefix("`") { pending += span; continue }
-                out.append(markdown(pending, font: font, color: color))
+                out.append(markdown(pending, font: font, color: color, tracking: level))
                 pending = ""
-                out.append(NSAttributedString(string: span, attributes: [.font: font, .foregroundColor: color]))
+                out.append(NSAttributedString(string: span, attributes: [
+                    .font: font, .foregroundColor: color, .kern: kern(level),
+                ]))
             }
             pending += ns.substring(from: at)
-            out.append(markdown(pending, font: font, color: color))
+            out.append(markdown(pending, font: font, color: color, tracking: level))
             return out
         }
 
-        private func markdown(_ text: String, font: UIFont, color: UIColor) -> NSAttributedString {
+        private func markdown(_ text: String, font: UIFont, color: UIColor, tracking level: Theme.Level?) -> NSAttributedString {
             guard !text.isEmpty else { return NSAttributedString() }
             guard let parsed = try? AttributedString(markdown: SingleTildeEscape.apply(text), options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else {
-                return NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+                return NSAttributedString(string: text, attributes: [
+                    .font: font, .foregroundColor: color, .kern: kern(level),
+                ])
             }
             let out = NSMutableAttributedString()
             for run in parsed.runs {
                 let intent = run.inlinePresentationIntent ?? []
                 var f = font
                 var attrs: [NSAttributedString.Key: Any] = [.foregroundColor: color]
+                // Monospace inline code resets tracking to zero, as the Markdown `.code` style does; prose runs keep
+                // the heading/body level's points so selection geometry matches the visible `.tracking` glyphs. A nil
+                // level (translation) is untracked everywhere, code included.
+                attrs[.kern] = intent.contains(.code) ? 0 : kern(level)
                 if intent.contains(.code) {
                     f = look.inlineCode.withSize(ReplyMetrics.points(ReplyMetrics.inlineCode, of: font.pointSize))
                     if color == look.color { attrs[.foregroundColor] = look.codeInk } // words in an ink of their own keep it
@@ -1829,7 +1961,7 @@ enum ReplyText {
         let plan = TablePlan.fit(m, width: width)
         // The table's style inside the theme: the nearer one wins, and the theme's own table scrolls (a renderer draws no
         // scroll views at all).
-        let table = Markdown(SingleTildeEscape.apply(source))
+        let table = Markdown(MarkdownContent(lines: source))
             .markdownBlockStyle(\.table) { config in
                 FittedTable.framed(FittedTable.drawn(config.label))
                     .environment(\.tableColumns, plan)

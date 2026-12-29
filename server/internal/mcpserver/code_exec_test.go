@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/codemode"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -404,6 +405,134 @@ func TestCodeExecLocalRouteInvokeToolTelemetryAndLimits(t *testing.T) {
 	}
 }
 
+func TestWorkerCodeExecExpandEventPagination(t *testing.T) {
+	t.Setenv("PERSONA_ASSISTANT", "")
+	t.Setenv("PERSONA_GUEST", "")
+	t.Setenv("PERSONA_TOOL_SET", "")
+	t.Setenv("PERSONA_SESSION_ID", "worker-event")
+	t.Setenv("PERSONA_MCP_EXCLUDE_A2A", "")
+
+	eventID := "event_" + strings.Repeat("a", 32)
+	first := strings.Repeat("a", 3000)
+	second := "tail-" + strings.Repeat("b", 100)
+	tools := []proto.Tool{
+		{Name: "expand_event", Access: proto.ToolAccessRead, InputSchema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"},"offset":{"type":"integer"}}}`)},
+		{Name: "kb_search", Access: proto.ToolAccessRead},
+		{Name: "todo_list", Access: proto.ToolAccessRead},
+	}
+	reply := assistantwire.MCPLocalToolsReply{
+		MCPToolsReply: assistantwire.MCPToolsReply{Tools: tools, CodeMode: true, CodeModeLevel: codemode.LevelRead},
+		Session:       "worker-event",
+	}
+
+	var (
+		mu      sync.Mutex
+		offsets []int
+	)
+	origDial := dialNode
+	t.Cleanup(func() { dialNode = origDial })
+	dialNode = func(_ context.Context, req any) ([]byte, error) {
+		m := req.(map[string]any)
+		switch m["kind"] {
+		case "mcp.tools":
+			return json.Marshal(reply)
+		case "mcp.call":
+			mu.Lock()
+			defer mu.Unlock()
+			switch m["name"] {
+			case "expand_event":
+				var args struct {
+					ID     string `json:"id"`
+					Offset int    `json:"offset"`
+				}
+				if err := json.Unmarshal(m["args"].(json.RawMessage), &args); err != nil {
+					return nil, err
+				}
+				if args.ID != eventID {
+					return json.Marshal(proto.TextResult("wrong event id", true))
+				}
+				offsets = append(offsets, args.Offset)
+				if args.Offset == 0 {
+					return json.Marshal(proto.TextResult(fmt.Sprintf(`{"event_id":%q,"text":%q,"next_offset":%d}`, eventID, first, len(first)), false))
+				}
+				return json.Marshal(proto.TextResult(fmt.Sprintf(`{"event_id":%q,"text":%q}`, eventID, second), false))
+			default:
+				return json.Marshal(proto.TextResult("unexpected tool "+m["name"].(string), true))
+			}
+		default:
+			return nil, fmt.Errorf("unexpected kind %v", m["kind"])
+		}
+	}
+
+	// The catalog advertised to the script must list expand_event as a read tool.
+	snap, err := fetchToolDirectory(context.Background(), toolSnapshot{})
+	if err != nil {
+		t.Fatalf("fetchToolDirectory: %v", err)
+	}
+	var catalogNames []string
+	for _, spec := range snap.CodeCatalog {
+		catalogNames = append(catalogNames, spec.Name())
+	}
+	if !slices.Contains(catalogNames, "expand_event") {
+		t.Fatalf("expand_event missing from worker code catalog: %v", catalogNames)
+	}
+
+	script := `
+		const id = "` + eventID + `";
+		let offset = 0;
+		let full = "";
+		for (let i = 0; i < 10; i++) {
+			const page = await tools.expand_event({ id, offset });
+			full += page.text;
+			if (!page.next_offset) break;
+			offset = page.next_offset;
+		}
+		const listed = tools.list().some(x => x.name === "expand_event");
+		return { bytes: full.length, tail: full.slice(-5), listed, names: tools.list().map(x => x.name) };
+	`
+	ans, rerr := handleCodeExecCall(context.Background(), json.RawMessage(mustCodeJSON(t, script)), "worker-event-outer")
+	if rerr != nil {
+		t.Fatalf("handleCodeExecCall rpc error: %+v", rerr)
+	}
+	content, _ := ans["content"].([]map[string]any)
+	text, _ := content[0]["text"].(string)
+	if isErr, _ := ans["isError"].(bool); isErr {
+		t.Fatalf("code_exec failed: %s", text)
+	}
+	var envelope struct {
+		Result struct {
+			Bytes  int      `json:"bytes"`
+			Tail   string   `json:"tail"`
+			Listed bool     `json:"listed"`
+			Names  []string `json:"names"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(text), &envelope); err != nil {
+		t.Fatalf("unmarshal result: %v (raw=%s)", err, text)
+	}
+	out := envelope.Result
+	if !out.Listed {
+		t.Fatalf("tools.list() omitted expand_event: %v", out.Names)
+	}
+	if out.Bytes != len(first)+len(second) || out.Tail != second[len(second)-5:] {
+		t.Fatalf("pagination did not reconstruct payload: %+v", out)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(offsets, []int{0, len(first)}) {
+		t.Fatalf("pagination offsets = %v, want [0 %d]", offsets, len(first))
+	}
+}
+
+func mustCodeJSON(t *testing.T, code string) string {
+	t.Helper()
+	raw, err := json.Marshal(map[string]string{"code": code})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
 func TestCodeExecOutputCapAndGuestRefusal(t *testing.T) {
 	// Part 1: oversized script return is structurally capped to <= 8 KiB and telemetry records truncated=true.
 	t.Setenv("PERSONA_ASSISTANT", "1")
@@ -454,5 +583,58 @@ func TestCodeExecOutputCapAndGuestRefusal(t *testing.T) {
 	}
 	if isErr, _ := guestAns["isError"].(bool); !isErr {
 		t.Fatalf("expected isError=true for guest, got %+v", guestAns)
+	}
+}
+
+func TestCodeExecKBSearchDefaults(t *testing.T) {
+	t.Setenv("PERSONA_ASSISTANT", "1")
+	t.Setenv("PERSONA_GUEST", "")
+	t.Setenv("PERSONA_TOOL_SET", "")
+	orig := dialNode
+	t.Cleanup(func() { dialNode = orig })
+	const header = `{"semantic_results":[{"text":"Tuesday"}]}`
+	const text = header + "\nArchive hit"
+	dialNode = func(_ context.Context, req any) ([]byte, error) {
+		m := req.(map[string]any)
+		if m["kind"] == "mcp.tools" {
+			return json.Marshal(assistantwire.MCPLocalToolsReply{MCPToolsReply: assistantwire.MCPToolsReply{
+				CodeMode: true, Tools: []proto.Tool{{Name: "kb_search", Access: proto.ToolAccessRead}},
+			}})
+		}
+		var args struct {
+			Query, Format string
+			Limit         int
+		}
+		if err := json.Unmarshal(m["args"].(json.RawMessage), &args); err != nil {
+			return nil, err
+		}
+		if m["name"] != "kb_search" || args.Query != "delivery" || args.Limit != 2 {
+			return nil, fmt.Errorf("unexpected search arguments")
+		}
+		if args.Format == "structured" {
+			return json.Marshal(proto.TextResult(header, false))
+		}
+		return json.Marshal(proto.TextResult(text, false))
+	}
+	direct, _, err := invokeTool(t.Context(), toolInvokeParams{Name: "kb_search", Arguments: json.RawMessage(`{"query":"delivery","limit":2}`)})
+	if err != nil || extractToolResultText(direct) != text {
+		t.Fatalf("direct default changed: %v", err)
+	}
+	script := `
+		const q = {query:"delivery", limit:2};
+		const batch = [{tool:"kb_search", args:q}];
+		for (const r of [tools.kb_search(q), tools.call("kb_search", q), await tools.async.kb_search(q),
+			(await tools.parallel(batch))[0], (await tools.batch(batch))[0]]) {
+			let d=r.data??r;
+			if(typeof d==="string") try{d=JSON.parse(d)}catch(e){}
+			if (d.semantic_results?.[0]?.text !== "Tuesday") throw Error("missing memory");
+		}
+		const text = tools.kb_search({...q, format:"text"});
+		if (text !== args.expected) throw Error("explicit text changed");
+		return "verified";`
+	raw, _ := json.Marshal(map[string]any{"code": script, "args": map[string]string{"expected": text}})
+	result, rpcErr := handleCodeExecCall(t.Context(), raw, "test")
+	if rpcErr != nil || result["isError"] != false || !strings.Contains(fmt.Sprint(result["content"]), "verified") {
+		t.Fatalf("code_exec: %v %v", rpcErr, result)
 	}
 }

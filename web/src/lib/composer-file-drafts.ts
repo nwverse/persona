@@ -17,7 +17,9 @@ export interface ComposerFile {
   name: string;
   size: number;
   sent: number;
-  state: "waiting" | "uploading" | "ready" | "failed";
+  state: "waiting" | "compressing" | "uploading" | "ready" | "failed";
+  /** Local video compression progress (0..1) while `state === "compressing"`. */
+  progress?: number;
   /** Why it did not get there (failed). */
   error?: string;
   /** The retained error tile has no Blob; the retry action must ask the user to choose the file again. */
@@ -31,6 +33,12 @@ interface Job {
   owner: string;
   mid: string;
   blob?: File;
+  /** Compressed local copy held until upload succeeds, cancels, or is evicted; original `blob` stays intact. */
+  prepared?: File;
+  /** Duration in seconds for a prepared video, if known. */
+  duration?: number;
+  /** Cleans up any temporary OPFS copy produced during local compression. */
+  cleanup?: () => Promise<void> | void;
   dest?: string;
   ctl?: AbortController;
   /** Only a queued file can release an upload slot. Ready or restored tiles need no uploader. */
@@ -103,6 +111,8 @@ function update(key: string, id: string, change: Partial<ComposerFile>) {
 export const uploadState = {
   jobs, currentOwner, mounted, nextId, set, update,
   isFailed: (key: string, id: string) => lists.get(key)?.some((file) => file.id === id && file.state === "failed"),
+  hasCompressing: () => [...lists.values()].some((list) => list.some((file) => file.state === "compressing")),
+  waitingKeys: () => [...lists.entries()].filter(([, list]) => list.some((file) => file.state === "waiting")).map(([key]) => key),
 };
 
 export function getComposerFiles(key: string): ComposerFile[] {
@@ -130,16 +140,27 @@ export function readyFiles(key: string): AttachedFile[] {
   return getComposerFiles(key).flatMap((f) => (f.file ? [f.file] : []));
 }
 
+/** True while a file tile is queued, compressing locally, or uploading. */
+export function isComposerFileBusy(file: Pick<ComposerFile, "state">): boolean {
+  return file.state === "waiting" || file.state === "compressing" || file.state === "uploading";
+}
+
 /** One still on its way: the message waits for it. */
 export function filesBusy(key: string): boolean {
-  return getComposerFiles(key).some((f) => f.state === "waiting" || f.state === "uploading");
+  return getComposerFiles(key).some(isComposerFileBusy);
 }
 
 /** Cancels one on its way, or takes it off the message. */
 export function removeFile(key: string, id: string) {
   const job = jobs.get(id);
   job?.ctl?.abort();
+  const cleanup = job?.cleanup;
+  if (job) {
+    job.cleanup = undefined;
+    job.prepared = undefined;
+  }
   jobs.delete(id);
+  void cleanup?.();
   set(key, getComposerFiles(key).filter((f) => f.id !== id));
   job?.pump(key);
 }
@@ -199,7 +220,16 @@ export function withFiles(text: string, files: AttachedFile[]): string {
 // Retire the picked blobs as well as their tiles; an ignored abort must not restore the old conversation.
 onConversationDeleted((mid, sid) => {
   const key = `${mid}/${sid}`;
-  for (const [id, job] of jobs) if (job.key === key) { job.ctl?.abort(); jobs.delete(id); }
+  for (const [id, job] of jobs) {
+    if (job.key === key) {
+      job.ctl?.abort();
+      const cleanup = job.cleanup;
+      job.cleanup = undefined;
+      job.prepared = undefined;
+      jobs.delete(id);
+      void cleanup?.();
+    }
+  }
   set(key, []);
 });
 const noteCredentialPublication = credentialChangeTracker();
@@ -207,7 +237,13 @@ onCredentialChange(() => {
   const changed = noteCredentialPublication();
   // Restoring the saved credential on a non-main route does not change the token/epoch; stored tiles must survive.
   if (!changed) return;
-  for (const job of jobs.values()) job.ctl?.abort();
+  for (const job of jobs.values()) {
+    job.ctl?.abort();
+    const cleanup = job.cleanup;
+    job.cleanup = undefined;
+    job.prepared = undefined;
+    void cleanup?.();
+  }
   jobs.clear(); lists.clear(); owners.clear(); loaded.clear(); emit();
   try {
     for (let i = localStorage.length - 1; i >= 0; i--) {

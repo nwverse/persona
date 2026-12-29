@@ -10,6 +10,7 @@ import {
   uIPlacementRegionID,
   uIPlacementRevision,
   uIPlacementScope,
+  uIPlacementVariantID,
   type UIPlacementBucket,
   type UIPlacementVisibility,
 } from "../lib/ui-placements-wire";
@@ -93,10 +94,11 @@ import { SidebarRowDisplayMenu } from "./SidebarDisplayMenus";
 import { SidebarDirectionsSection } from "./SidebarDirections";
 import { SidebarRowHoverHost } from "./SidebarRowHover";
 import { SessionRow, SidebarConversationsPlacementContext } from "./shell/navigation/SidebarRows";
-import { personaChatOrder } from "./sidebar-persona-order";
+import * as personaOrder from "./sidebar-persona-order";
 import { sidebarOrderNow } from "./chat/ForwardDialog";
 import { UsageBars } from "./UsageBars";
-import { ConversationTopicsBarRow, RecentChatsRow, SidebarUsageRow } from "./settings/LookSettings";
+import { ConversationTopicsBarRow, MessageReactionsRow, RecentChatsRow, SidebarUsageRow } from "./settings/LookSettings";
+import { CODE_PROJECTS_LABS_KEY, CODE_PROJECTS_VIEW_KEY } from "../lib/code-projects-preferences";
 import { CONVERSATION_CHROME_REGION, CONVERSATION_TOPICS_BAR } from "./chat/conversation-chrome-placements";
 import {
   NAV_CONVERSATION_CREATE,
@@ -200,6 +202,12 @@ const defaultFooterBucket: UIPlacementBucket = {
   ],
 };
 
+/** The status counts start hidden (#44011). */
+const shownCounts: UIPlacementBucket = {
+  scope: uIPlacementScope("web:regular"), region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+  entries: [{ id: uIPlacementID(NAV_CONVERSATION_STATUS_COUNTS), visibility: "pinned" }],
+};
+
 function makeSnapshot(overrides: UIPlacementBucket[] = [], opts?: { includePhase7?: boolean; includePhase8?: boolean }): PublicPlacements {
   const phase8Entries = [
     webEntry(NAV_CONVERSATION_PINNED_SECTION, "pinned"),
@@ -213,7 +221,7 @@ function makeSnapshot(overrides: UIPlacementBucket[] = [], opts?: { includePhase
     webEntry(NAV_CONVERSATION_ROW_ORIGIN, "pinned"),
     webEntry(NAV_CONVERSATION_ROW_TIMESTAMP, "pinned"),
     webEntry(NAV_CONVERSATION_ROW_SECONDARY_HINTS, "pinned"),
-    webEntry(NAV_CONVERSATION_ROW_DIRECTION_BADGE, "pinned"),
+    webEntry(NAV_CONVERSATION_ROW_DIRECTION_BADGE, "hidden"),
     webEntry(NAV_CONVERSATION_CREATE_DIRECTION, "hidden"),
   ];
   const convBucket: UIPlacementBucket = opts?.includePhase7 || opts?.includePhase8
@@ -347,22 +355,23 @@ describe("sidebar placement pure projections", () => {
     }
   });
 
-  it("falls back to pinned for unadopted Phase 7-0 entries and honors per-scope hidden overrides across all 12 controls", () => {
+  it("falls back to the released values for unadopted Phase 7-0 entries and honors per-scope hidden overrides across all 12 controls", () => {
     // Unadopted pre-Phase-7 baseline (sidebar-conversations lacks the 3 new entries; sidebar-agents and sidebar-footer buckets absent).
     const prePhase7 = makeSnapshot();
     const convUnadopted = projectSidebarConversations(prePhase7, "regular", 5);
-    expect(convUnadopted.showStatusCounts).toBe(true);
+    expect(convUnadopted.showStatusCounts).toBe(false);
     expect(convUnadopted.showHoverCard).toBe(true);
     expect(convUnadopted.showViewAll).toBe(true);
     expect(projectSidebarAgents(prePhase7, "regular")).toEqual({
       showSection: true,
       showCounts: true,
-      showPinnedChip: true,
+      showPinnedChip: false,
       showDisplay: true,
       showAdd: true,
       showArchives: true,
       showMarkAllSeen: true,
-      showHistory: true,
+      showSnoozed: false,
+      showHistory: false,
       showTerminal: true,
     });
     expect(projectSidebarFooter(prePhase7, "regular")).toEqual({
@@ -421,6 +430,7 @@ describe("sidebar placement pure projections", () => {
       showAdd: false,
       showArchives: true,
       showMarkAllSeen: true,
+      showSnoozed: false,
       showHistory: false,
       showTerminal: false,
     });
@@ -527,6 +537,7 @@ describe("sidebar placement pure projections", () => {
     expect(unadopted.showRecentSection).toBe(true);
     expect(unadopted.showDirectionTodos).toBe(true);
     expect(unadopted.showDirectionDetails).toBe(true);
+    // Unadopted layout shows the released values, which are Web's defaults (#44011).
     expect(unadopted.rowDisplay).toEqual(DEFAULT_ROW_DISPLAY);
 
     // Adopted snapshot reordering Recent before Pinned and hiding waiting + direction details + origin/secondary hints.
@@ -563,7 +574,7 @@ describe("sidebar placement pure projections", () => {
     expect(reg.showDirectionDetails).toBe(false);
     expect(reg.rowDisplay).toEqual({
       todoTag: false,
-      directionBadge: true,
+      directionBadge: false,
       machineBadge: false,
       originMark: false,
       timestamp: true,
@@ -575,47 +586,47 @@ describe("sidebar placement pure projections", () => {
     expect(cmp.showWaitingSection).toBe(true);
     expect(cmp.showDirectionDetails).toBe(true);
     expect(cmp.rowDisplay.originMark).toBe(true);
-    expect(cmp.rowDisplay.directionBadge).toBe(true);
+    expect(cmp.rowDisplay.directionBadge).toBe(false);
     expect(cmp.rowDisplay.machineBadge).toBe(false);
   });
 
-  it("enables rowDisplay.directionBadge and hides machineBadge by default on Web while honoring per-scope overrides (#40229)", () => {
-    // 1. Old Hub (no placements): directionBadge defaults on, machineBadge defaults off.
-    expect(projectSidebarConversations(undefined, "regular", 5).rowDisplay.directionBadge).toBe(true);
-    expect(projectSidebarConversations(undefined, "compact", 5).rowDisplay.directionBadge).toBe(true);
+  it("hides rowDisplay.directionBadge and machineBadge by default on Web while honoring per-scope overrides (#44826)", () => {
+    // 1. No placements: both start off (#44011).
+    expect(projectSidebarConversations(undefined, "regular", 5).rowDisplay.directionBadge).toBe(false);
+    expect(projectSidebarConversations(undefined, "compact", 5).rowDisplay.directionBadge).toBe(false);
     expect(projectSidebarConversations(undefined, "regular", 5).rowDisplay.machineBadge).toBe(false);
     expect(projectSidebarConversations(undefined, "compact", 5).rowDisplay.machineBadge).toBe(false);
 
-    // 2. Upgraded Hub with unadopted layout (direction-badge absent from bucket): defaults on via `!== "hidden"`.
+    // 2. Upgraded Hub with unadopted layout (direction-badge absent from bucket): as released.
     const unadopted = makeSnapshot([], { includePhase7: true });
-    expect(projectSidebarConversations(unadopted, "regular", 5).rowDisplay.directionBadge).toBe(true);
-    expect(projectSidebarConversations(unadopted, "compact", 5).rowDisplay.directionBadge).toBe(true);
+    expect(projectSidebarConversations(unadopted, "regular", 5).rowDisplay.directionBadge).toBe(false);
+    expect(projectSidebarConversations(unadopted, "compact", 5).rowDisplay.directionBadge).toBe(false);
 
-    // 3. Fresh install (server baseline includes direction-badge=pinned, machine=hidden)
+    // 3. Fresh install (server baseline includes direction-badge=hidden, machine=hidden)
     const fresh = makeSnapshot([], { includePhase8: true });
-    expect(projectSidebarConversations(fresh, "regular", 5).rowDisplay.directionBadge).toBe(true);
-    expect(projectSidebarConversations(fresh, "compact", 5).rowDisplay.directionBadge).toBe(true);
+    expect(projectSidebarConversations(fresh, "regular", 5).rowDisplay.directionBadge).toBe(false);
+    expect(projectSidebarConversations(fresh, "compact", 5).rowDisplay.directionBadge).toBe(false);
     expect(projectSidebarConversations(fresh, "regular", 5).rowDisplay.machineBadge).toBe(false);
     expect(projectSidebarConversations(fresh, "compact", 5).rowDisplay.machineBadge).toBe(false);
 
-    // 4. Explicitly hiding directionBadge on web:regular hides regular only and leaves web:compact visible.
-    const disabled = makeSnapshot(
+    // 4. Explicitly pinning directionBadge on web:regular enables regular only and leaves web:compact hidden.
+    const enabled = makeSnapshot(
       [
         {
           scope: uIPlacementScope("web:regular"),
           region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
           entries: [
-            { id: uIPlacementID(NAV_CONVERSATION_ROW_DIRECTION_BADGE), visibility: "hidden" },
+            { id: uIPlacementID(NAV_CONVERSATION_ROW_DIRECTION_BADGE), visibility: "pinned" },
             { id: uIPlacementID(NAV_CONVERSATION_ROW_MACHINE), visibility: "pinned" },
           ],
         },
       ],
       { includePhase8: true },
     );
-    expect(projectSidebarConversations(disabled, "regular", 5).rowDisplay.directionBadge).toBe(false);
-    expect(projectSidebarConversations(disabled, "compact", 5).rowDisplay.directionBadge).toBe(true);
-    expect(projectSidebarConversations(disabled, "regular", 5).rowDisplay.machineBadge).toBe(true);
-    expect(projectSidebarConversations(disabled, "compact", 5).rowDisplay.machineBadge).toBe(false);
+    expect(projectSidebarConversations(enabled, "regular", 5).rowDisplay.directionBadge).toBe(true);
+    expect(projectSidebarConversations(enabled, "compact", 5).rowDisplay.directionBadge).toBe(false);
+    expect(projectSidebarConversations(enabled, "regular", 5).rowDisplay.machineBadge).toBe(true);
+    expect(projectSidebarConversations(enabled, "compact", 5).rowDisplay.machineBadge).toBe(false);
   });
 
   it("defaults showCreateDirection to false on legacy, unadopted, and fresh installs, and enables per scope when pinned", () => {
@@ -637,6 +648,176 @@ describe("sidebar placement pure projections", () => {
     );
     expect(projectSidebarConversations(enabledRegular, "regular", 5).showCreateDirection).toBe(true);
     expect(projectSidebarConversations(enabledRegular, "compact", 5).showCreateDirection).toBe(false);
+  });
+
+  it("keeps unadopted New chat and Display options when editing only style, limit, origin icon, or partial entries, while honoring explicit hide", () => {
+    const base = makeSnapshot();
+
+    // 1. Style-only edit (three-column / compact) with no entries in bucket.
+    for (const variant of ["three-column", "compact"] as const) {
+      const styleOnly: PublicPlacements = {
+        ...base,
+        effective: [{
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          variant: uIPlacementVariantID(variant),
+        }],
+      };
+      const projected = projectSidebarConversations(styleOnly, "regular", 5);
+      expect(projected.variant).toBe(variant);
+      expect(projected.actions).toEqual([NAV_CONVERSATION_DISPLAY, NAV_CONVERSATION_CREATE]);
+      expect(projected.showDisplay).toBe(true);
+      expect(projected.showCreate).toBe(true);
+    }
+
+    // 2. Limit-only edit with no entries in bucket.
+    const limitOnly: PublicPlacements = {
+      ...base,
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        limit: 3,
+      }],
+    };
+    const projectedLimit = projectSidebarConversations(limitOnly, "regular", 5);
+    expect(projectedLimit.recentLimit).toBe(3);
+    expect(projectedLimit.actions).toEqual([NAV_CONVERSATION_DISPLAY, NAV_CONVERSATION_CREATE]);
+    expect(projectedLimit.showDisplay).toBe(true);
+    expect(projectedLimit.showCreate).toBe(true);
+
+    // 3. Hiding only the origin icon in a partial bucket.
+    const originOnly: PublicPlacements = {
+      ...base,
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        entries: [webEntry(NAV_CONVERSATION_ROW_ORIGIN, "hidden")],
+      }],
+    };
+    const projectedOrigin = projectSidebarConversations(originOnly, "regular", 5);
+    expect(projectedOrigin.rowDisplay.originMark).toBe(false);
+    expect(projectedOrigin.actions).toEqual([NAV_CONVERSATION_DISPLAY, NAV_CONVERSATION_CREATE]);
+    expect(projectedOrigin.showDisplay).toBe(true);
+    expect(projectedOrigin.showCreate).toBe(true);
+
+    // 4. Partial entries + limit 3 (mirrors compact_focus / #36814 scenario).
+    const partialWithLimit: PublicPlacements = {
+      ...base,
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        limit: 3,
+        entries: [
+          webEntry(NAV_CONVERSATION_STATUS_COUNTS, "hidden"),
+          webEntry(NAV_CONVERSATION_HOVER_CARD, "hidden"),
+          webEntry(NAV_CONVERSATION_VIEW_ALL, "hidden"),
+        ],
+      }],
+    };
+    const projectedPartial = projectSidebarConversations(partialWithLimit, "regular", 5);
+    expect(projectedPartial.actions).toEqual([NAV_CONVERSATION_DISPLAY, NAV_CONVERSATION_CREATE]);
+    expect(projectedPartial.showDisplay).toBe(true);
+    expect(projectedPartial.showCreate).toBe(true);
+    expect(projectedPartial.showStatusCounts).toBe(false);
+    expect(projectedPartial.showHoverCard).toBe(false);
+    expect(projectedPartial.showViewAll).toBe(false);
+    expect(projectedPartial.recentLimit).toBe(3);
+
+    // 5. Explicit hidden choice still removes the hidden action while keeping the sibling visible.
+    const hideCreate: PublicPlacements = {
+      ...base,
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        entries: [webEntry(NAV_CONVERSATION_CREATE, "hidden")],
+      }],
+    };
+    const projectedHideCreate = projectSidebarConversations(hideCreate, "regular", 5);
+    expect(projectedHideCreate.actions).toEqual([NAV_CONVERSATION_DISPLAY]);
+    expect(projectedHideCreate.showDisplay).toBe(true);
+    expect(projectedHideCreate.showCreate).toBe(false);
+
+    const hideDisplay: PublicPlacements = {
+      ...base,
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        entries: [webEntry(NAV_CONVERSATION_DISPLAY, "hidden")],
+      }],
+    };
+    const projectedHideDisplay = projectSidebarConversations(hideDisplay, "regular", 5);
+    expect(projectedHideDisplay.actions).toEqual([NAV_CONVERSATION_CREATE]);
+    expect(projectedHideDisplay.showDisplay).toBe(false);
+    expect(projectedHideDisplay.showCreate).toBe(true);
+  });
+
+  it("prefers server-computed resolved regions across sidebar header, conversations, agents, and footer", () => {
+    const withResolved: PublicPlacements = {
+      ...makeSnapshot(),
+      resolved: [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_HEADER_REGION),
+          count_rule: "overflow",
+          limit: 2,
+          entries: [
+            { id: uIPlacementID(NAV_OPEN_SPLIT), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label"), source: "override" },
+            { id: uIPlacementID(NAV_SEARCH_CHATS), visibility: "pinned", source: "released" },
+            { id: uIPlacementID(NAV_THEME), visibility: "hidden", source: "override" },
+            { id: uIPlacementID(NAV_FULLSCREEN), visibility: "pinned", source: "override" },
+          ],
+        },
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          count_rule: "content",
+          limit: 3,
+          variant: uIPlacementVariantID("three-column"),
+          entries: [
+            { id: uIPlacementID(NAV_CONVERSATION_CREATE), visibility: "pinned", source: "override" },
+            { id: uIPlacementID(NAV_CONVERSATION_DISPLAY), visibility: "pinned", source: "released" },
+            { id: uIPlacementID(NAV_CONVERSATION_ROW_ORIGIN), visibility: "hidden", source: "override" },
+          ],
+        },
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_AGENTS_REGION),
+          count_rule: "none",
+          entries: [
+            { id: uIPlacementID(NAV_SIDEBAR_HISTORY), visibility: "hidden", source: "override" },
+          ],
+        },
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_FOOTER_REGION),
+          count_rule: "none",
+          entries: [
+            { id: uIPlacementID(NAV_SIDEBAR_USAGE), visibility: "pinned", variant: uIPlacementEntryVariantID("compact"), source: "override" },
+          ],
+        },
+      ],
+    };
+
+    const header = projectSidebarHeader(withResolved, "regular");
+    expect(header.barOrder).toEqual([NAV_OPEN_SPLIT, NAV_SEARCH_CHATS]);
+    expect(header.variants[NAV_OPEN_SPLIT]).toBe("icon-label");
+    expect(header.showThemeInMenu).toBe(false);
+    expect(header.fullscreenPinned).toBe(true);
+
+    const conv = projectSidebarConversations(withResolved, "regular", 5);
+    expect(conv.actions).toEqual([NAV_CONVERSATION_CREATE, NAV_CONVERSATION_DISPLAY]);
+    expect(conv.recentLimit).toBe(3);
+    expect(conv.variant).toBe("three-column");
+    expect(conv.rowDisplay.originMark).toBe(false);
+
+    const agents = projectSidebarAgents(withResolved, "regular");
+    expect(agents.showHistory).toBe(false);
+    expect(agents.showTerminal).toBe(true);
+
+    const footer = projectSidebarFooter(withResolved, "regular");
+    expect(footer.showSpaces).toBe(true);
+    expect(footer.showUsage).toBe(true);
+    expect(footer.usageVariant).toBe("compact");
   });
 });
 
@@ -689,7 +870,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     resetDirectionNames();
     resetDirectionTree();
     resetSidebarRowDisplay();
-    setShellEntry(true);
+    setShellEntry(false);
     setRecentCount(5);
     Reflect.deleteProperty(document, "fullscreenEnabled");
     Reflect.deleteProperty(document, "exitFullscreen");
@@ -714,23 +895,23 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
       ));
     };
     const option = () => document.querySelector<HTMLElement>('[data-all-chats] [role="option"]')!;
-    const checkBadge = (visible: boolean) => {
-      for (const row of [host, option()]) {
-        const marks = row.querySelectorAll("[data-direction-indicator]");
-        expect(marks).toHaveLength(visible ? 1 : 0);
-        if (visible) expect(marks[0]).toHaveProperty("dataset.uiPlacement", NAV_CONVERSATION_ROW_DIRECTION_BADGE);
-      }
+    const checkHostBadge = (visible: boolean) => {
+      const marks = host.querySelectorAll("[data-direction-indicator]");
+      expect(marks).toHaveLength(visible ? 1 : 0);
+      if (visible) expect(marks[0]).toHaveProperty("dataset.uiPlacement", NAV_CONVERSATION_ROW_DIRECTION_BADGE);
+      // AllChatsPopover no longer renders inline direction badges (#44826).
+      expect(option().querySelectorAll("[data-direction-indicator]")).toHaveLength(0);
     };
 
     draw();
-    checkBadge(true);
-    act(() => setSidebarRowDisplayOption("directionBadge", false));
-    checkBadge(false);
+    checkHostBadge(false);
+    act(() => setSidebarRowDisplayOption("directionBadge", true));
+    checkHostBadge(true);
     // A writable Hub supersedes the local choice.
     draw(makeSnapshot([], { includePhase7: true }));
-    checkBadge(true);
+    checkHostBadge(false);
     draw(makeSnapshot([], { includePhase8: true }));
-    checkBadge(true);
+    checkHostBadge(false);
     act(() => resetSidebarRowDisplay());
     draw(makeSnapshot([{
       scope: uIPlacementScope("web:regular"), region_id: defaultConvBucket.region_id,
@@ -740,7 +921,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
         { id: uIPlacementID(NAV_CONVERSATION_ROW_ORIGIN), visibility: "hidden" },
       ],
     }], { includePhase8: true }));
-    checkBadge(false);
+    checkHostBadge(false);
     draw(makeSnapshot([{
       scope: uIPlacementScope("web:regular"), region_id: defaultConvBucket.region_id,
       entries: [
@@ -749,15 +930,14 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
         { id: uIPlacementID(NAV_CONVERSATION_ROW_ORIGIN), visibility: "hidden" },
       ],
     }], { includePhase8: true }));
-    checkBadge(true);
+    checkHostBadge(true);
     // All Chats draws the sidebar's own row (#38161): the marks hidden on conversation rows are hidden there too
     expect(host.querySelector("[data-execution-machine], [data-origin-mark]")).toBeNull();
     expect(option().querySelector("[data-execution-machine], [data-origin-mark]")).toBeNull();
-    expect(option().querySelector("[data-direction-indicator]")?.className).not.toContain("group-hover");
   });
 
   it("places the conversation direction indicator inline after the title and origin mark (#40373)", () => {
-    act(() => setSidebarRowDisplayOption("directionBadge", true));
+    act(() => { setSidebarRowDisplayOption("directionBadge", true); setSidebarRowDisplayOption("originMark", true); });
     const drawRow = (s: Session, extra?: Partial<ComponentProps<typeof SessionRow>>) => {
       act(() => {
         root.render(
@@ -826,7 +1006,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
   it("can reset row metadata on a hub that predates the direction badge", async () => {
     const snapshot = makeSnapshot([{
       scope: uIPlacementScope("web:regular"), region_id: defaultConvBucket.region_id,
-      entries: [{ id: uIPlacementID(NAV_CONVERSATION_ROW_ORIGIN), visibility: "hidden" }],
+      entries: [{ id: uIPlacementID(NAV_CONVERSATION_ROW_TIMESTAMP), visibility: "hidden" }],
     }], { includePhase8: true });
     for (const sheet of [snapshot.layout.baseline, snapshot.recommendation.baseline]) {
       const bucket = sheet.find((b) => b.region_id === SIDEBAR_CONVERSATIONS_REGION)!;
@@ -842,7 +1022,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(placementsState.patch.mock.lastCall![0].operations).toEqual([
       { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_TODO_TAG }, visibility: "pinned" },
       { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_MACHINE }, visibility: "hidden" },
-      { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_ORIGIN }, visibility: "pinned" },
+      { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_ORIGIN }, visibility: "hidden" },
       { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_TIMESTAMP }, visibility: "pinned" },
       { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_SECONDARY_HINTS }, visibility: "pinned" },
     ]);
@@ -868,6 +1048,30 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(localStorage.getItem("persona.sidebar-row-display")).toBe('{"todoTag":false}');
     await act(async () => tag.click());
     expect(localStorage.getItem("persona.sidebar-row-display")).toBeNull();
+  });
+
+  it("turns on reactions across both web scopes with one appearance edit and hides the switch on older hubs", async () => {
+    const saved = makeSnapshot();
+    const render = () => act(() => root.render(<MessageReactionsRow />));
+    const toggle = () => host.querySelector<HTMLButtonElement>('[role="switch"]');
+    placementsState.value = saved;
+    render();
+    expect(toggle()).toBeNull();
+    const region_id = uIPlacementRegionID("core/message.footer");
+    const id = uIPlacementID("core/message.react");
+    const footer = { scope: uIPlacementScope("global"), region_id, entries: [webEntry(id, "hidden")] };
+    saved.layout.baseline.push(footer);
+    saved.recommendation.baseline.push(footer);
+    placementsState.patch.mockResolvedValue({ status: "saved", revision: "rev-2" });
+    render();
+    expect(toggle()?.getAttribute("aria-checked")).toBe("false");
+    await act(async () => toggle()!.click());
+    expect(placementsState.patch.mock.lastCall![0].operations).toEqual(["web:compact", "web:regular"].map(scope => ({
+      op: "set_visibility", target: { id, scope, region_id }, visibility: "more",
+    })));
+    placementsState.readOnly = true;
+    render();
+    expect(toggle()).toBeNull();
   });
 
   it("reads compact Studio settings, saves only their leaves, and falls back to local values on a read-only connection", async () => {
@@ -1126,8 +1330,8 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
       ],
     };
 
-    // 1. Default / unadopted snapshot keeps status counts, View all chats, hover card, Agents section, pinned chip, options menu, add button, History, and Terminal visible.
-    placementsState.value = makeSnapshot();
+    // 1. With everything placed, the sidebar has status counts, View all chats, hover card, Agents section, pinned chip, options menu, add button, History, and Terminal visible.
+    placementsState.value = makeSnapshot([shownCounts], { includePhase7: true });
     await act(async () => {
       root.render(
         <>
@@ -1264,6 +1468,63 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_USAGE}"]`)).not.toBeNull();
   });
 
+  it("keeps Persona chat ordering out of code-projects mode when the Agents section is hidden (#44888)", async () => {
+    localStorage.setItem(CODE_PROJECTS_LABS_KEY, "1");
+    localStorage.setItem(CODE_PROJECTS_VIEW_KEY, "1");
+    placementsState.sessions = {
+      m1: [{ machine_id: "m1", session_id: "agent-1", title: "Worker 1", cwd: "/work", status: "idle", state: "idle" }],
+    };
+    placementsState.assistant = {
+      machine_id: "m1",
+      main: "main-chat",
+      sidebar_derived_nav: false,
+      conversations: [
+        { machine_id: "m1", session_id: "main-chat", title: "Persona", cwd: "/work", status: "idle", state: "idle", assistant: true },
+        ...chats,
+      ],
+    };
+
+    const orderSpy = vi.spyOn(personaOrder, "personaChatOrder");
+    const renderSidebar = async () => {
+      await act(async () => {
+        root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+        await vi.dynamicImportSettled();
+        await Promise.resolve();
+      });
+    };
+
+    try {
+      // Agents section hidden by Interface Layout: labs + the active code-projects lens must not reach chat ordering.
+      placementsState.value = makeSnapshot([
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_AGENTS_REGION),
+          entries: [{ id: uIPlacementID(NAV_SIDEBAR_AGENTS_SECTION), visibility: "hidden" }],
+        },
+      ], { includePhase8: true });
+      await renderSidebar();
+
+      expect(orderSpy.mock.calls.length).toBeGreaterThan(0);
+      expect(orderSpy.mock.calls.map(([input]) => input.codeProjects).every((value) => value === false)).toBe(true);
+      const recentSection = host.querySelector<HTMLElement>(`[data-ui-placement="${NAV_CONVERSATION_RECENT_SECTION}"]`);
+      expect(recentSection).not.toBeNull();
+      const recentHrefs = [...(recentSection?.querySelectorAll<HTMLAnchorElement>('a[href^="/persona/"]') ?? [])]
+        .map((a) => a.getAttribute("href"));
+      expect(recentHrefs).toEqual(Array.from({ length: 5 }, (_, idx) => `/persona/chat-${idx + 1}`));
+      expect(host.querySelector("[data-code-project-chats]")).toBeNull();
+
+      // Control: with the same preferences and the section visible, code-projects ordering does activate.
+      orderSpy.mockClear();
+      placementsState.value = makeSnapshot([], { includePhase8: true });
+      await renderSidebar();
+      expect(orderSpy.mock.calls.some(([input]) => input.codeProjects === true)).toBe(true);
+    } finally {
+      orderSpy.mockRestore();
+      localStorage.removeItem(CODE_PROJECTS_LABS_KEY);
+      localStorage.removeItem(CODE_PROJECTS_VIEW_KEY);
+    }
+  });
+
   it("wires Phase 8-1 conversation sections, direction to-dos/details, row todo tag, and synced row metadata with SidebarRowDisplayMenu compatibility", async () => {
     localStorage.clear();
     resetSidebarRowDisplay();
@@ -1317,6 +1578,8 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
             { id: uIPlacementID(NAV_CONVERSATION_WAITING_SECTION), visibility: "hidden" },
             { id: uIPlacementID(NAV_CONVERSATION_ROW_MACHINE), visibility: "hidden" },
             { id: uIPlacementID(NAV_CONVERSATION_ROW_ORIGIN), visibility: "hidden" },
+            // Differs from the defaults, so there is something to reset.
+            { id: uIPlacementID(NAV_CONVERSATION_ROW_SECONDARY_HINTS), visibility: "hidden" },
           ],
         },
       ],
@@ -1354,7 +1617,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(machineCheck.getAttribute("aria-checked")).toBe("false");
     expect(checks).toHaveLength(6);
     const directionCheck = checks.find((c) => c.textContent?.includes(t("sidebar-display.direction_badge")))!;
-    expect(directionCheck.getAttribute("aria-checked")).toBe("true");
+    expect(directionCheck.getAttribute("aria-checked")).toBe("false");
     expect(machineCheck.disabled).toBe(false);
     expect(timestampCheck.getAttribute("aria-checked")).toBe("true");
     expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_TIMESTAMP}"]`)).not.toBeNull();
@@ -1368,9 +1631,9 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     await act(async () => reset.click());
     expect(placementsState.patch.mock.lastCall![0].operations).toEqual([
       { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_TODO_TAG }, visibility: "pinned" },
-      { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_DIRECTION_BADGE }, visibility: "pinned" },
+      { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_DIRECTION_BADGE }, visibility: "hidden" },
       { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_MACHINE }, visibility: "hidden" },
-      { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_ORIGIN }, visibility: "pinned" },
+      { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_ORIGIN }, visibility: "hidden" },
       { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_TIMESTAMP }, visibility: "pinned" },
       { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_SECONDARY_HINTS }, visibility: "pinned" },
     ]);
@@ -1444,23 +1707,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     }], { includePhase8: true });
     renderDirections();
     expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_TODO_TAG}"]`)).not.toBeNull();
-    // Direction badge is enabled by default on Web (#40229). On conversation rows it sits inline after the title/origin
-    // group (#40373): narrow give-way stays, but the hover-R0 fade belongs to the trailing cluster and must not hide it.
-    const dirBadge = host.querySelector<HTMLElement>(`[data-direction-indicator][data-ui-placement="${NAV_CONVERSATION_ROW_DIRECTION_BADGE}"]`);
-    expect(dirBadge).not.toBeNull();
-    expect(dirBadge?.className).toContain("@max-[264px]:hidden");
-    expect(dirBadge?.className).toContain("mr-auto");
-    expect(dirBadge?.className).not.toContain("group-hover/row:opacity-0");
-
-    // Explicitly hiding direction badge removes it from the row.
-    placementsState.value = makeSnapshot([{
-      scope: uIPlacementScope("web:regular"), region_id: defaultConvBucket.region_id,
-      entries: [
-        { id: uIPlacementID(NAV_CONVERSATION_ROW_SECONDARY_HINTS), visibility: "hidden" },
-        { id: uIPlacementID(NAV_CONVERSATION_ROW_DIRECTION_BADGE), visibility: "hidden" },
-      ],
-    }], { includePhase8: true });
-    renderDirections();
+    // Inline direction badges are retired from sidebar conversation rows (#44826).
     expect(host.querySelector("[data-direction-indicator]")).toBeNull();
     expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_DIRECTION_BADGE}"]`)).toBeNull();
     const disclosureBtn = host.querySelector<HTMLButtonElement>(`button[data-ui-placement="${NAV_CONVERSATION_DIRECTION_TODOS}"]`)!;
@@ -1470,9 +1717,11 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
       await vi.dynamicImportSettled();
       await Promise.resolve();
     });
-    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_DIRECTION_DETAILS}"]`)).not.toBeNull();
+    // The bottom "Direction details" link is retired from sidebar disclosure (moved to chat header overflow menu).
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_DIRECTION_DETAILS}"]`)).toBeNull();
+    expect(host.querySelector("[data-direction-view-all]")).toBeNull();
 
-    // Hiding direction-details removes only the footer link while keeping the bound to-do subtree.
+    // Hiding row todo tag removes it while keeping the direction disclosure subtree intact.
     placementsState.value = makeSnapshot(
       [
         {
@@ -1578,7 +1827,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     const projected = projectSidebarConversations(placementsState.value, "regular", 5);
 
     // Pure order + Forward target groups mirror section visibility/order and preserve waiting & tagged chats in Recent.
-    const order = personaChatOrder({
+    const order = personaOrder.personaChatOrder({
       assistant,
       conversations: assistant.conversations,
       preview: groupPreview(assistant),
@@ -1739,13 +1988,25 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(host.querySelector("[data-usage-bars]")).toBeNull();
   });
 
-  it("preserves existing classic layouts, activates fresh three-column defaults, and wires compact density", async () => {
+  it("defaults to single-column, preserves legacy three-column opt-ins, and always honors explicit ui_placements variants", async () => {
     const baseAssistant = placementsState.assistant!;
-    // 1. Existing uncustomized layout (no variant in stored baseline, sidebar_derived_nav false/unset) stays classic single-column.
-    const existingUncustomized = makeSnapshot();
-    expect(projectSidebarConversations(existingUncustomized, "regular").variant).toBe("default");
+    placementsState.sessions = {
+      m1: [{ machine_id: "m1", session_id: "agent-1", title: "Worker 1", cwd: "/work", status: "idle", state: "idle" }],
+    };
+    // 1. Default branch: fresh baseline ("default" or unset) with no legacy opt-in renders single-column ("default").
+    const freshBaseline = makeSnapshot();
+    freshBaseline.layout.baseline = [
+      ...freshBaseline.layout.baseline,
+      {
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        variant: "default" as never,
+      },
+    ];
+    expect(projectSidebarConversations(freshBaseline, "regular").variant).toBe("default");
     placementsState.assistant = { ...baseAssistant, sidebar_derived_nav: false };
-    placementsState.value = existingUncustomized;
+    placementsState.value = freshBaseline;
+    localStorage.removeItem("persona.labs.sidebar_derived_nav");
     await act(async () => {
       root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
       await vi.dynamicImportSettled();
@@ -1753,7 +2014,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(host.querySelectorAll("[data-primary-tab]").length).toBe(0);
     expect(host.querySelector('[data-conv-variant="default"]')).not.toBeNull();
 
-    // Local-only browser with absent key (never opted in or cleared previous "1") also stays classic.
+    // Local-only browser with absent key also defaults to single-column.
     placementsState.assistant = undefined;
     await act(async () => {
       root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
@@ -1761,22 +2022,8 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     });
     expect(host.querySelectorAll("[data-primary-tab]").length).toBe(0);
 
-    // 2. Fresh/adopted Workbench baseline with variant: "three-column" defaults to 3-tab even on stable channel (source: "channel", effective: false).
-    const freshBaseline = makeSnapshot();
-    freshBaseline.layout.baseline = [
-      ...freshBaseline.layout.baseline,
-      {
-        scope: uIPlacementScope("web:regular"),
-        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
-        variant: "three-column" as never,
-      },
-    ];
-    expect(projectSidebarConversations(freshBaseline, "regular").variant).toBe("three-column");
-    placementsState.assistant = {
-      ...baseAssistant,
-      sidebar_derived_nav: false,
-      features: [{ id: "sidebar_derived_nav", stage: "beta", effective: false, source: "channel" }],
-    } as never;
+    // 2a. Legacy opt-in branch (server sidebar_derived_nav === true, no explicit ui_placements override) stays three-column.
+    placementsState.assistant = { ...baseAssistant, sidebar_derived_nav: true };
     placementsState.value = freshBaseline;
     await act(async () => {
       root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
@@ -1789,31 +2036,18 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
       "chats", "dispatched", "local",
     ]);
 
-    // 3. Explicit Labs rollback (source: "override", effective: false) reverts fresh baseline back to classic single-column.
-    placementsState.assistant = {
-      ...baseAssistant,
-      sidebar_derived_nav: false,
-      features: [{ id: "sidebar_derived_nav", stage: "beta", effective: false, source: "override" }],
-    } as never;
+    // 2b. Legacy opt-in branch (browser localStorage "1", no explicit override, server false/absent) stays three-column.
+    placementsState.assistant = { ...baseAssistant, sidebar_derived_nav: false };
+    localStorage.setItem("persona.labs.sidebar_derived_nav", "1");
     await act(async () => {
       root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
       await vi.dynamicImportSettled();
     });
-    expect(host.querySelectorAll("[data-primary-tab]").length).toBe(0);
+    expect([...host.querySelectorAll<HTMLElement>("[data-primary-tab]")].map((el) => el.getAttribute("data-primary-tab"))).toEqual([
+      "chats", "dispatched", "local",
+    ]);
 
-    // 3b. Older hub omitting sidebar_derived_nav from features while returning sidebar_derived_nav: false also stays classic single-column.
-    placementsState.assistant = {
-      ...baseAssistant,
-      sidebar_derived_nav: false,
-      features: [],
-    } as never;
-    await act(async () => {
-      root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
-      await vi.dynamicImportSettled();
-    });
-    expect(host.querySelectorAll("[data-primary-tab]").length).toBe(0);
-
-    // 4. Saved non-three-column Workbench variant ("default" / "compact") is preserved and compact wires data-conv-variant="compact" on the live sidebar.
+    // 3a. Explicit ui_placements override ("default" / "compact") always wins over legacy opt-in (server true + localStorage "1").
     placementsState.assistant = { ...baseAssistant, sidebar_derived_nav: true };
     for (const savedVariant of ["default", "compact"] as const) {
       const customSnapshot = makeSnapshot([
@@ -1833,8 +2067,9 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
       expect(host.querySelector(`[data-conv-variant="${savedVariant}"]`)).not.toBeNull();
     }
 
-    // 5. Switching back to "three-column" in Workbench re-enables the 3-tab sidebar even if Labs rollback is on.
-    placementsState.assistant = { sidebar_derived_nav: false };
+    // 3b. Explicit ui_placements override ("three-column") always wins even when server is false and localStorage is "0".
+    localStorage.setItem("persona.labs.sidebar_derived_nav", "0");
+    placementsState.assistant = { ...baseAssistant, sidebar_derived_nav: false };
     const threeColSnapshot = makeSnapshot([
       {
         scope: uIPlacementScope("web:regular"),
@@ -1851,6 +2086,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect([...host.querySelectorAll<HTMLElement>("[data-primary-tab]")].map((el) => el.getAttribute("data-primary-tab"))).toEqual([
       "chats", "dispatched", "local",
     ]);
+    localStorage.removeItem("persona.labs.sidebar_derived_nav");
   });
 
   it("gates the sidebar create-direction button behind NAV_CONVERSATION_CREATE_DIRECTION across Sidebar and SidebarDerived in both Pinned and Directions modes, including 0 directions", async () => {
@@ -1933,5 +2169,78 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
         cancelBtn!.click();
       });
     }
+  });
+
+  it("renders visible and clickable New chat and Display options in Sidebar under partial style, limit, and origin-icon edits, and hides on explicit hidden", () => {
+    const scenarios: Array<{ label: string; bucket: UIPlacementBucket }> = [
+      {
+        label: "style-only",
+        bucket: {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          variant: uIPlacementVariantID("three-column"),
+        },
+      },
+      {
+        label: "limit-only",
+        bucket: {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          limit: 3,
+        },
+      },
+      {
+        label: "origin-icon-hidden",
+        bucket: {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          entries: [webEntry(NAV_CONVERSATION_ROW_ORIGIN, "hidden")],
+        },
+      },
+      {
+        label: "partial-entries-with-limit-3",
+        bucket: {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          limit: 3,
+          entries: [
+            webEntry(NAV_CONVERSATION_STATUS_COUNTS, "hidden"),
+            webEntry(NAV_CONVERSATION_HOVER_CARD, "hidden"),
+            webEntry(NAV_CONVERSATION_VIEW_ALL, "hidden"),
+          ],
+        },
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      placementsState.value = { ...makeSnapshot(), effective: [scenario.bucket] };
+      act(() => {
+        root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+      });
+      const createEl = host.querySelector<HTMLElement>(`[data-ui-placement="${NAV_CONVERSATION_CREATE}"]`);
+      const displayEl = host.querySelector<HTMLButtonElement>(`[data-ui-placement="${NAV_CONVERSATION_DISPLAY}"]`);
+      expect(createEl, `${scenario.label}: New chat visible`).not.toBeNull();
+      expect(displayEl, `${scenario.label}: Display options visible`).not.toBeNull();
+      expect(displayEl!.disabled, `${scenario.label}: Display options enabled`).toBe(false);
+      // Clicking Display options opens its menu cleanly.
+      act(() => displayEl!.click());
+      expect(document.querySelector('[role="menu"]'), `${scenario.label}: Display options menu opens`).not.toBeNull();
+      act(() => displayEl!.click());
+    }
+
+    // Explicit hidden removes New chat while keeping Display options visible.
+    placementsState.value = {
+      ...makeSnapshot(),
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        entries: [webEntry(NAV_CONVERSATION_CREATE, "hidden")],
+      }],
+    };
+    act(() => {
+      root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+    });
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_CREATE}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_DISPLAY}"]`)).not.toBeNull();
   });
 });

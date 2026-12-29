@@ -242,6 +242,8 @@ export class AssistantModelSwitchController {
   private frozenSwitchPayload: Record<string, Object> | undefined = undefined;
   @Trace private frozenSwitchOpId: string = '';
   private pollTimer: number = -1;
+  private pollWaitTimer: number = -1;
+  private pollWaitCancel: (() => void) | undefined = undefined;
   private sequence: number = 0;
   private targetKey: string = '';
   private ownerScope: string = '';
@@ -550,6 +552,32 @@ export class AssistantModelSwitchController {
       clearTimeout(this.pollTimer);
       this.pollTimer = -1;
     }
+    if (this.pollWaitTimer !== -1) {
+      clearTimeout(this.pollWaitTimer);
+      this.pollWaitTimer = -1;
+    }
+    const cancel = this.pollWaitCancel;
+    this.pollWaitCancel = undefined;
+    cancel?.();
+  }
+
+  private waitPollDelay(delayMs: number): Promise<void> {
+    if (delayMs <= 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let done = false;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        if (this.pollWaitTimer !== -1) {
+          clearTimeout(this.pollWaitTimer);
+          this.pollWaitTimer = -1;
+        }
+        if (this.pollWaitCancel === finish) this.pollWaitCancel = undefined;
+        resolve();
+      };
+      this.pollWaitCancel = finish;
+      this.pollWaitTimer = setTimeout(finish, delayMs);
+    });
   }
 
   private conversationId(row: ResourceRow): string {
@@ -1054,8 +1082,10 @@ export class AssistantModelSwitchController {
       }
       return this.current(seq);
     } catch (e) {
+      if (seq === this.sequence && selection === this.liveSession) {
+        this.pickPinned = before;
+      }
       if (!this.current(seq) || selection !== this.liveSession) return false;
-      this.pickPinned = before;
       const errObj = e as Object as Record<string, Object>;
       this.error = mapAssistantSwitchError(errObj);
       return false;
@@ -1174,13 +1204,15 @@ export class AssistantModelSwitchController {
   async clearPick(client: ClientModel, row: ResourceRow): Promise<boolean> {
     const cid = this.conversationId(row);
     if (!cid || this.saving || !this.sameConversation(client, row) || !this.current(this.sequence)) return false;
+    const machineId = row.machine.trim();
+    const query = machineId ? '?machine_id=' + segment(machineId) : '';
     const seq = this.sequence, selection = this.liveSession;
     this.saving = true;
     this.error = '';
     this.notice = '';
     try {
       await client.repo().call(
-        '/api/v1/assistant/conversations/' + segment(cid) + '/model',
+        '/api/v1/assistant/conversations/' + segment(cid) + '/model' + query,
         'DELETE',
         Wire.payload([], []),
         util.generateRandomUUID(),
@@ -1272,6 +1304,7 @@ export class AssistantModelSwitchController {
     }
 
     const seq = this.sequence;
+    let switchAccepted = false;
     try {
       const resp = await client.repo().call(
         '/api/v1/assistant/conversations/' + segment(cid) + '/switch',
@@ -1315,13 +1348,15 @@ export class AssistantModelSwitchController {
         return false;
       }
 
+      switchAccepted = true;
       this.switchPending = true;
       return await this.pollUntilDone(client, row, this.activeSwitchOp, sourceMachineId, seq);
     } catch (e) {
       if (!this.current(seq)) return false;
+      this.switchPending = false;
       const errObj = e as Object as Record<string, Object>;
-      if (Wire.bool(errObj, 'resultUnknown')) {
-        this.uncertainOperationId = opId;
+      if (switchAccepted || Wire.bool(errObj, 'resultUnknown')) {
+        this.uncertainOperationId = this.activeSwitchOp || opId;
         this.switchUncertain = true;
         this.error = 'assistant_model_switch_uncertain';
       } else {
@@ -1516,9 +1551,7 @@ export class AssistantModelSwitchController {
         return false;
       }
       const delayMs = attempt < 5 ? 350 : attempt < 20 ? 1000 : attempt < 60 ? 2000 : 3000;
-      await new Promise<void>((resolve) => {
-        setTimeout(() => resolve(), delayMs);
-      });
+      await this.waitPollDelay(delayMs);
     }
     if (!this.current(seq)) return false;
     this.switchPending = false;

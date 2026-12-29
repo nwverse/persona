@@ -7,20 +7,14 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
-)
-
-// The failure-classification regexes are the same rules the node's assistantrecovery package owns; they are declared
-// here because agentexec may not import the node subtree.
-var (
-	rateLimitRe   = lazyre.New(`\b429\b`)
-	clientErrorRe = lazyre.New(`\b4(?:0[0-9]|1[0-9]|2[0-8]|[3-9][0-9])\b`) // every 4xx but 429
 )
 
 // ShellStartupNoise reports a shell startup notice that is not command output (Ubuntu sudo warning, job-control
@@ -84,38 +78,50 @@ func (o CodexExecOut) ErrCode() string { return o.errCode }
 // ErrMsg is the classified error message.
 func (o CodexExecOut) ErrMsg() string { return o.errMsg }
 
+type codexExecEvent struct {
+	Type    string `json:"type"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Item    *struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"item"`
+	Usage *struct {
+		InputTokens           int `json:"input_tokens"`
+		CachedInputTokens     int `json:"cached_input_tokens"`
+		CacheWriteInputTokens int `json:"cache_write_input_tokens"`
+		OutputTokens          int `json:"output_tokens"`
+	} `json:"usage"`
+	Error *struct {
+		Code           string          `json:"code"`
+		Type           string          `json:"type"`
+		Message        string          `json:"message"`
+		CodexErrorInfo json.RawMessage `json:"codex_error_info"`
+	} `json:"error"`
+}
+
 // ParseCodexExecOutput reads `codex exec --json` JSONL events, ignoring interactive shell noise and non-fatal
 // item-level warnings (e.g. malformed user agent files or WebSocket-to-HTTPS fallback notices).
 func ParseCodexExecOutput(out string) CodexExecOut {
 	var res CodexExecOut
 	var lastTopErr, lastTopCode string
 	for line := range strings.SplitSeq(textfmt.StripTerminalEscapes(out), "\n") {
-		i := strings.IndexByte(line, '{')
-		if i < 0 {
-			continue
+		var ev codexExecEvent
+		matched := false
+		for i := strings.IndexByte(line, '{'); i >= 0; {
+			var cand codexExecEvent
+			if json.Unmarshal([]byte(line[i:]), &cand) == nil {
+				ev = cand
+				matched = true
+				break
+			}
+			next := strings.IndexByte(line[i+1:], '{')
+			if next < 0 {
+				break
+			}
+			i += 1 + next
 		}
-		var ev struct {
-			Type    string `json:"type"`
-			Code    string `json:"code"`
-			Message string `json:"message"`
-			Item    *struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"item"`
-			Usage *struct {
-				InputTokens           int `json:"input_tokens"`
-				CachedInputTokens     int `json:"cached_input_tokens"`
-				CacheWriteInputTokens int `json:"cache_write_input_tokens"`
-				OutputTokens          int `json:"output_tokens"`
-			} `json:"usage"`
-			Error *struct {
-				Code           string          `json:"code"`
-				Type           string          `json:"type"`
-				Message        string          `json:"message"`
-				CodexErrorInfo json.RawMessage `json:"codex_error_info"`
-			} `json:"error"`
-		}
-		if json.Unmarshal([]byte(line[i:]), &ev) != nil {
+		if !matched {
 			continue
 		}
 		switch ev.Type {
@@ -171,7 +177,7 @@ func ParseCodexExecOutput(out string) CodexExecOut {
 func CodexStderrText(out string) string {
 	var lines []string
 	for line := range strings.SplitSeq(textfmt.StripTerminalEscapes(out), "\n") {
-		line = strings.TrimSpace(line)
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "\ufeff"))
 		if line != "" && !json.Valid([]byte(line)) && !ShellStartupNoise(line) {
 			lines = append(lines, line)
 		}
@@ -181,7 +187,7 @@ func CodexStderrText(out string) string {
 
 // CodexErrorInfoCode extracts the structured error code from a codex error envelope.
 func CodexErrorInfoCode(code, typ string, raw json.RawMessage) string {
-	if s := strings.TrimSpace(cmp.Or(code, typ)); s != "" {
+	if s := cmp.Or(strings.TrimSpace(code), strings.TrimSpace(typ)); s != "" {
 		return s
 	}
 	raw = bytes.TrimSpace(raw)
@@ -194,10 +200,28 @@ func CodexErrorInfoCode(code, typ string, raw json.RawMessage) string {
 	}
 	var obj map[string]json.RawMessage
 	if json.Unmarshal(raw, &obj) == nil {
+		keys := make([]string, 0, len(obj))
 		for k := range obj {
-			if strings.TrimSpace(k) != "" {
-				return strings.TrimSpace(k)
+			if trimmed := strings.TrimSpace(k); trimmed != "" {
+				keys = append(keys, trimmed)
 			}
+		}
+		slices.Sort(keys)
+		var rateMatch string
+		for _, k := range keys {
+			low := strings.ToLower(k)
+			if CodexQuotaString(low, false) {
+				return k
+			}
+			if rateMatch == "" && CodexRateLimitString(low, false) {
+				rateMatch = k
+			}
+		}
+		if rateMatch != "" {
+			return rateMatch
+		}
+		if len(keys) > 0 {
+			return keys[0]
 		}
 	}
 	return ""
@@ -222,7 +246,7 @@ func CodexLimitCode(errCode, errMsg string) string {
 		return proto.CodeModelRunQuota
 	}
 	low := strings.ToLower(msg)
-	client4xx := codeLow == "" && clientErrorRe.MatchString(low) && !rateLimitRe.MatchString(low)
+	client4xx := codeLow == "" && httpstatus.ClientError(low) && !httpstatus.Has(low, "429")
 	if CodexQuotaString(low, client4xx) {
 		return proto.CodeModelRunQuota
 	}
@@ -258,7 +282,7 @@ func CodexQuotaString(low string, client4xx bool) bool {
 
 // CodexRateLimitString reports whether low names a rate limit.
 func CodexRateLimitString(low string, checkStatus429 bool) bool {
-	if checkStatus429 && rateLimitRe.MatchString(low) {
+	if checkStatus429 && httpstatus.Has(low, "429") {
 		return true
 	}
 	return strings.Contains(low, "rate_limit") ||
@@ -270,8 +294,12 @@ func CodexRateLimitString(low string, checkStatus429 bool) bool {
 // IsCodexLoggedOut reports a codex authentication failure.
 func IsCodexLoggedOut(text string) bool {
 	low := strings.ToLower(text)
+	for i, code := range httpstatus.Codes(low) {
+		if code == "401" && strings.HasPrefix(low[i+3:], " unauthorized") {
+			return true
+		}
+	}
 	for _, needle := range []string{
-		"401 unauthorized",
 		"missing bearer or basic authentication",
 		"not logged in",
 		"codex login",
@@ -344,32 +372,12 @@ func (o AgyStreamOut) HasResult() bool { return o.hasResult }
 // ParseAgyStreamOutput parses `agy --output-format stream-json` NDJSON events (as well as single-envelope
 // `--output-format json`).
 func ParseAgyStreamOutput(out string) AgyStreamOut {
-	var res AgyStreamOut
-	for line := range strings.SplitSeq(textfmt.StripTerminalEscapes(out), "\n") {
-		line = strings.TrimSpace(line)
-		i := strings.IndexByte(line, '{')
-		if i < 0 {
-			continue
-		}
-		raw := []byte(line[i:])
-		var env struct {
-			Event string `json:"event"`
-			Init  *struct {
-				Model string `json:"model"`
-			} `json:"init"`
-			Result *struct {
-				Status        string `json:"status"`
-				StopReason    string `json:"stop_reason"`
-				StopReasonAlt string `json:"stopReason"`
-				Response      string `json:"response"`
-				Error         string `json:"error"`
-				Usage         *struct {
-					InputTokens     int `json:"input_tokens"`
-					OutputTokens    int `json:"output_tokens"`
-					CacheReadTokens int `json:"cache_read_tokens"`
-				} `json:"usage"`
-			} `json:"result"`
-			// Flat single-envelope JSON format fallback (e.g. error envelopes printed directly on startup failure).
+	type agyStreamEnv struct {
+		Event string `json:"event"`
+		Init  *struct {
+			Model string `json:"model"`
+		} `json:"init"`
+		Result *struct {
 			Status        string `json:"status"`
 			StopReason    string `json:"stop_reason"`
 			StopReasonAlt string `json:"stopReason"`
@@ -380,8 +388,38 @@ func ParseAgyStreamOutput(out string) AgyStreamOut {
 				OutputTokens    int `json:"output_tokens"`
 				CacheReadTokens int `json:"cache_read_tokens"`
 			} `json:"usage"`
+		} `json:"result"`
+		// Flat single-envelope JSON format fallback (e.g. error envelopes printed directly on startup failure).
+		Status        string `json:"status"`
+		StopReason    string `json:"stop_reason"`
+		StopReasonAlt string `json:"stopReason"`
+		Response      string `json:"response"`
+		Error         string `json:"error"`
+		Usage         *struct {
+			InputTokens     int `json:"input_tokens"`
+			OutputTokens    int `json:"output_tokens"`
+			CacheReadTokens int `json:"cache_read_tokens"`
+		} `json:"usage"`
+	}
+	var res AgyStreamOut
+	for line := range strings.SplitSeq(textfmt.StripTerminalEscapes(out), "\n") {
+		line = strings.TrimSpace(line)
+		var env agyStreamEnv
+		matched := false
+		for i := strings.IndexByte(line, '{'); i >= 0; {
+			var cand agyStreamEnv
+			if json.Unmarshal([]byte(line[i:]), &cand) == nil {
+				env = cand
+				matched = true
+				break
+			}
+			next := strings.IndexByte(line[i+1:], '{')
+			if next < 0 {
+				break
+			}
+			i += 1 + next
 		}
-		if json.Unmarshal(raw, &env) != nil {
+		if !matched {
 			continue
 		}
 		if env.Event == "init" && env.Init != nil && env.Init.Model != "" {
@@ -424,7 +462,7 @@ func ParseAgyStreamOutput(out string) AgyStreamOut {
 // IsAgyStructuredOutputLine reports whether line is a structured JSON object (e.g. NDJSON init, step_update, or result
 // payload from `agy --output-format stream-json`), which must not be matched by interactive OAuth prompt detection.
 func IsAgyStructuredOutputLine(line string) bool {
-	trimmed := strings.TrimSpace(textfmt.StripTerminalEscapes(line))
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(textfmt.StripTerminalEscapes(line)), "\ufeff"))
 	if !strings.HasPrefix(trimmed, "{") {
 		return false
 	}

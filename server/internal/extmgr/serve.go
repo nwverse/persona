@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extension/uistream"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
+	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -88,7 +89,11 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.extensions.stats.redact = h.redactOwnSecrets
 	h.startTokenRecord(ctx) // before any extension starts with a token (extension_scopes.go)
 	h.startConnectors(ctx)  // the extensions' connectors join here (attachExtensions)
-	h.startRecordingBridges()
+	if h.opts.Runtime != nil {
+		if admission := h.opts.Runtime.Start(); admission != nil {
+			h.opts.AudioStreamAdmission = admission
+		}
+	}
 	h.startExtensions(ctx)
 	h.startSpacesMigration(ctx) // existing users only; an installed/disabled choice wins
 	h.startSubscriptions(ctx)   // after the connectors it pulls from
@@ -118,6 +123,7 @@ func (h *Manager) Run(ctx context.Context) error {
 		h.waitForAlias(ctx, id)
 	}
 	h.publishReady()
+	go h.runLoop(ctx, h.memoryPurgeLoop)
 	if h.opts.ModuleAliasesChanged != nil {
 		h.opts.ModuleAliasesChanged()
 	}
@@ -160,11 +166,8 @@ func (h *Manager) shutdown() {
 		h.DrainExtensions(context.Background(), ExtensionDrainRequest{Reason: "manager_shutdown", TimeoutMS: int(shutdownDrainGrace.Milliseconds())})
 	}
 	h.stopExtensions()
-	h.closeSessionBridge()
-	h.closeAudioBridge()
-	h.closeTranscriptionBridge()
-	if h.opts.RecordingRuntime != nil {
-		h.opts.RecordingRuntime.CloseCandidateCapture()
+	if h.opts.Runtime != nil {
+		h.opts.Runtime.Close()
 	}
 	h.stopCollab() // the group turns in flight (collab_host.go)
 	if h.schedules != nil {
@@ -196,6 +199,9 @@ func (h *Manager) stopExtensions() {
 	}
 	wg.Wait()
 	h.extTokens.flush()
+	if ps.root != "" && !hasUnconfirmedUpgrade(ps.dir, h.build) && !hasHubRollbackMarker(ps.dir) {
+		extension.MigrateReusedToolsInDir(ps.root)
+	}
 }
 
 // Started is closed once Run has started everything.
@@ -320,7 +326,7 @@ func (h *Manager) SocketRelay(options Options) *Manager {
 	}
 	stopped := make(chan struct{})
 	close(stopped)
-	return &Manager{opts: options, stopped: stopped, cfg: &Config{}, guestDM: guestdm.NopService{}}
+	return &Manager{opts: options, stopped: stopped, cfg: &Config{}, guestDM: guestdm.NewRegistry(nil)}
 }
 
 // assistantSocket hands one of assistantwire.SocketRoutes to the assistant in this process (Options.AssistantSocket).
@@ -926,7 +932,7 @@ func (h *Manager) report() extwire.Report {
 		// answers the same rows localized for the caller (#13402).
 		r.NotifyCategoriesDeclared = true
 		r.NotifyCategories = h.alertCategories(context.Background(), i18n.Default)
-		for _, p := range ps.reg.List() {
+		for _, p := range ps.reg.Snapshots() {
 			if !p.Record.Enabled || p.Problem != "" {
 				continue
 			}
@@ -934,7 +940,7 @@ func (h *Manager) report() extwire.Report {
 				r.PushGradingExtensions = append(r.PushGradingExtensions, p.Record.ID)
 			}
 			hp := ps.get(p.Record.ID)
-			if hp != nil && hp.kind == "voice" {
+			if hp != nil && len(p.Manifest.Items("voice")) != 0 {
 				r.VoiceExtensions = append(r.VoiceExtensions, p.Record.ID)
 			}
 			if hp == nil || hp.proc == nil || hp.proxy == nil {
@@ -945,7 +951,6 @@ func (h *Manager) report() extwire.Report {
 			}
 		}
 		slices.Sort(r.PushGradingExtensions)
-		slices.Sort(r.VoiceExtensions)
 		r.Modules = h.reportModules() // the modules approved installed extensions supply (module_providers.go)
 	}
 	for _, m := range h.machinesNow() {
@@ -1003,6 +1008,7 @@ func (h *Manager) NodeConnected(machine string) {
 	if m == nil {
 		return
 	}
+	h.orcaBotsChanged(machine)               // read now, not at the next look (orcabots_rows.go)
 	h.imessageProviderMachineOnline(machine) // retire old replies before waking the connector
 	h.connectors.MachineOnline(machine)
 	bg := context.Background()
@@ -1026,6 +1032,10 @@ func (h *Manager) AgentTools(ctx context.Context, assistant bool) (agents, assis
 	var extAgentTools, extAssistantTools []proto.Tool
 	for _, t := range h.offeredTools(ctx) {
 		if string(t.item.ID) == guestdm.WorkspaceProviderTool {
+			continue
+		}
+		if t.hostManaged {
+			// The assistant owns this tool's prompt definition; the offer only routes execution and approval.
 			continue
 		}
 		def := h.toolDef(ctx, t)
@@ -1130,7 +1140,7 @@ func (h *Manager) CallTool(ctx context.Context, machine, session, name string, a
 		return h.callCloudTool(ctx, session, name, args), true
 	case assistant && isIPhoneTool(name):
 		return h.callIPhoneToolFrom(ctx, machine, session, name, args), true
-	case assistant && isSubscriptionTool(name):
+	case assistant && sourcesubs.IsTool(name):
 		return h.callSubscriptionTool(ctx, asker{machine, session}, name, args), true
 	case assistant && isOrcaBotTool(name):
 		return h.callOrcaBotTool(ctx, name, args), true
@@ -1188,7 +1198,7 @@ func (h *Manager) ToolAccessIn(offers func() exttools.Offers, name string) (know
 		return true, false
 	case isCloudTool(name): // the hosts are read; an action is a write even when it only reads
 		return true, name == toolCloudHosts
-	case isSubscriptionTool(name):
+	case sourcesubs.IsTool(name):
 		return true, name == "subscription_list" || name == "subscription_get" ||
 			name == "subscription_sources" || name == "subscription_dry_run"
 	case isOrcaBotTool(name):

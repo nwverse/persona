@@ -1,8 +1,12 @@
 {
+  "button.confirm": "再点一次确认：{title}",
+  "button.yes": "确定",
+  "chat.card_stuck": "钉钉没能更新这张卡片，所以还没有做出决定。请再点一次按钮。",
   "chat.code_void": "配对码错误次数太多。请在 Persona 里重新绑定，获取新的配对码。",
   "chat.hub_error": "没能发给 Persona：hub 出了点问题，请稍后再发一次。",
   "chat.not_paired": "这个机器人还没有配对。请在 Persona 里打开「设置 › 渠道 › 钉钉」完成绑定，再把那里显示的配对码发到这里。",
   "chat.paired": "配对成功。之后在这里发的消息都会交给 Persona。",
+  "chat.press_failed": "没有收到 Persona 的回应，不确定这次点击是否生效。再点之前，先到 App 里看一下。",
   "chat.send_failed": "钉钉没有接收这条消息",
   "chat.send_uncertain": "钉钉没有确认这条消息是否送达；它可能已经发出，为避免重复不再重发",
   "chat.stranger": "这个机器人只为完成配对的人服务。",
@@ -25,6 +29,7 @@
   "login.creds_hint": "在钉钉开发者后台创建企业内部应用，添加「机器人」能力、消息接收模式选 Stream 模式并发布，然后填入应用的 Client ID 和 Client Secret。",
   "login.creds_missing": "请同时填写 Client ID 和 Client Secret",
   "login.creds_refused": "钉钉没有接受这组凭证：{error}",
+  "login.changed": "核对应用凭证时绑定已变更，请重试。",
   "login.pair_expired": "配对码已过期，请重新开始绑定",
   "login.pair_hint": "请在 10 分钟内，在钉钉里通过单聊把这个配对码发给机器人。只有发送配对码的人能使用这个机器人。"
 }

@@ -8,8 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
+
+var instanceUIDPattern = lazyre.New(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 // node.info says which process answers: this one's PID, when it started, and an id that stays the same for the
 // process's life; the capability says so, and the reserved hot-update names are not claimed.
@@ -22,7 +25,7 @@ func TestNodeInfoReportsItsProcessInstance(t *testing.T) {
 	if info.Instance.PID != os.Getpid() {
 		t.Errorf("pid %d, want %d", info.Instance.PID, os.Getpid())
 	}
-	if !uidPattern.MatchString(string(info.Instance.ID)) {
+	if !instanceUIDPattern.MatchString(string(info.Instance.ID)) {
 		t.Errorf("id %q is not a UUIDv4", info.Instance.ID)
 	}
 	if s := info.Instance.StartedAt; s.After(time.Now()) || s.Location() != time.UTC {

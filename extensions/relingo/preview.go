@@ -1,10 +1,17 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"html/template"
 	"net/http"
 	"strings"
 )
+
+// maxPreviewFormBytes bounds a reader-page POST form body. The form only ever
+// carries a mode name or one lemma, so 64 KiB is ample while preventing an
+// unbounded request body from being parsed into memory.
+const maxPreviewFormBytes = 64 << 10
 
 // previewHandler serves the browser reader. It uses the same article, lexicon,
 // store and translator as the Persona page. Underlines exist here because a
@@ -29,8 +36,9 @@ func (a *app) servePreview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) postMode(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxPreviewFormBytes)
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "bad form", http.StatusBadRequest)
+		rejectPreviewForm(w, err)
 		return
 	}
 	a.currentStore().setMode(r.PostForm.Get("mode"))
@@ -43,8 +51,9 @@ func (a *app) postMore(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) postSave(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxPreviewFormBytes)
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "bad form", http.StatusBadRequest)
+		rejectPreviewForm(w, err)
 		return
 	}
 	lemma := r.PostForm.Get("lemma")
@@ -57,6 +66,17 @@ func (a *app) postSave(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, queryWord(lem), http.StatusSeeOther)
 }
 
+// rejectPreviewForm answers a failed form parse. A body over the cap is a
+// payload too large; other parse failures keep the existing 400 response.
+func rejectPreviewForm(w http.ResponseWriter, err error) {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		http.Error(w, "form too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	http.Error(w, "bad form", http.StatusBadRequest)
+}
+
 func (a *app) getPreview(w http.ResponseWriter, r *http.Request) {
 	t := textsFor("zh-Hans")
 	snap := a.currentStore().snapshot()
@@ -66,15 +86,17 @@ func (a *app) getPreview(w http.ResponseWriter, r *http.Request) {
 	}
 	open := ""
 	if mode == modeVocabulary {
-		if lem, _, ok := lexicon.lookup(r.URL.Query().Get("word"), false); ok {
+		if lem, _, ok := lookupForView(snap, r.URL.Query().Get("word")); ok {
 			open = lem
 		}
 	}
 	saved := savedSet(snap)
 	opt := renderOption{Mode: mode, Locale: "zh-Hans", Saved: saved, Open: open, Lang: "zh-Hans"}
 	if mode == modeTranslation {
+		tctx, cancel := context.WithTimeout(r.Context(), translationBudget)
+		defer cancel()
 		opt.Translate = func(text string) (string, error) {
-			return a.translateCached(r.Context(), text, "zh-CN")
+			return a.translateCached(tctx, text, "zh-CN")
 		}
 		opt.Failed = func(err error) string {
 			if err == nil {
@@ -83,7 +105,8 @@ func (a *app) getPreview(w http.ResponseWriter, r *http.Request) {
 			return strings.TrimSpace(strings.ReplaceAll(t.failed, "%s", oneLine(err)))
 		}
 	}
-	article, hits, err := apply(articleSource(snap.More), opt)
+	src, custom, truncated := articleFor(snap)
+	article, hits, err := apply(src, opt)
 	if err != nil {
 		http.Error(w, "render", http.StatusInternalServerError)
 		return
@@ -117,7 +140,7 @@ func (a *app) getPreview(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if err := previewTmpl.Execute(w, previewModel{
 		L: labelsOf(t), Mode: mode, Article: template.HTML(article), Popup: pop,
-		SavedN: len(snap.Words), MoreLabel: moreLabel,
+		SavedN: len(snap.Words), MoreLabel: moreLabel, Custom: custom, Truncated: truncated,
 	}); err != nil && a.logf != nil {
 		a.logf("preview: %v", err)
 	}
@@ -127,14 +150,14 @@ func (a *app) getPreview(w http.ResponseWriter, r *http.Request) {
 type labels struct {
 	Title, ModeTranslation, ModeVocabulary string
 	Saved, Save, Close, Attribution        string
-	SavedCount                             string
+	SavedCount, CustomTruncated            string
 }
 
 func labelsOf(t *texts) labels {
 	return labels{
 		Title: t.title, ModeTranslation: t.modeTranslation, ModeVocabulary: t.modeVocabulary,
 		Saved: t.saved, Save: t.save, Close: t.close, Attribution: t.attribution,
-		SavedCount: t.savedCount,
+		SavedCount: t.savedCount, CustomTruncated: t.customTruncated,
 	}
 }
 
@@ -145,6 +168,8 @@ type previewModel struct {
 	Popup     *popupModel
 	SavedN    int
 	MoreLabel string
+	Custom    bool
+	Truncated bool
 }
 
 func (m previewModel) TranslationOn() bool { return m.Mode == modeTranslation }
@@ -219,8 +244,9 @@ var previewTmpl = template.Must(template.New("page").Parse(`<!DOCTYPE html>
     <p><a class="tw-close" href="/">{{$.L.Close}}</a></p>
   </div>
   {{end}}
-  <form method="post" action="/more"><button class="tw-more" type="submit">{{.MoreLabel}}</button></form>
-  <p class="tw-foot">{{.L.Attribution}}</p>
+  {{if and .Custom .Truncated}}<p class="tw-foot">{{.L.CustomTruncated}}</p>{{end}}
+  {{if not .Custom}}<form method="post" action="/more"><button class="tw-more" type="submit">{{.MoreLabel}}</button></form>
+  <p class="tw-foot">{{.L.Attribution}}</p>{{end}}
 </div>
 <script>
 function placePopup(anchorX, anchorY, anchorW, anchorH, popW, popH, viewW, viewH, scrollX, scrollY) {

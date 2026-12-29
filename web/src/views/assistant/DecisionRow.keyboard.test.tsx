@@ -250,6 +250,35 @@ describe("Keyboard navigation on a Needs you decision", () => {
     expect(acceptBrief).not.toHaveBeenCalled();
   });
 
+  it("keeps decision keys working inside the narrow panel dialog and blocks a later dialog", () => {
+    const question: TodoAsk = { ...ask, options: ask.options?.slice(0, 3), recommend: "Monday", why_owner: "visible_to_others" };
+    act(() => root.render(
+      <aside data-side-panel role="dialog" aria-modal="true" aria-label="Agent">
+        <div data-choice-start tabIndex={-1} onKeyDown={moveDecisionFocus}>
+          <DecisionRow todo={todo} ask={question} trayKeys />
+        </div>
+      </aside>,
+    ));
+    const row = host.querySelector<HTMLElement>("[data-choice-start]")!;
+    act(() => row.focus());
+    expect(press(row, "2")).toBe(true);
+    expect(document.activeElement).toBe(buttons()[1]);
+    const later = document.createElement("div");
+    later.setAttribute("role", "dialog");
+    later.setAttribute("aria-modal", "true");
+    host.append(later);
+    try {
+      act(() => row.focus());
+      expect(press(row, "2")).toBe(false);
+      const option = buttons()[1];
+      act(() => option.focus());
+      expect(press(option, "Enter")).toBe(true);
+      expect(acceptBrief).not.toHaveBeenCalled();
+    } finally {
+      later.remove();
+    }
+  });
+
   it.each(["irreversible", "visible_to_others"] as const)("retains both confirmation presses for %s", async (why_owner) => {
     render({ ask: { ...ask, why_owner } });
     const [first, second] = buttons();

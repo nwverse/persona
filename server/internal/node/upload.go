@@ -16,11 +16,11 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
+	"github.com/nwverse/persona/server/internal/node/secgate/taskboundary"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -77,6 +77,9 @@ type upload struct {
 	// check, when set, validates every final path an upload or unpack would create or replace
 	// (write guard, and agent startup-path guard for dest=path).
 	check func(string) error
+	// noReplace is the migration's no-overwrite publish mode. Its destination is only checked for availability,
+	// not pre-created, so a swapped or newly appearing target makes the atomic no-replace rename fail closed.
+	noReplace bool
 }
 
 // begin opens an upload into the temp directory (the chat's "Send file").
@@ -247,29 +250,35 @@ func (n *Node) beginInto(dir, cwd, name, conflict string, size, limit int64) (st
 	return n.beginIntoAs(dir, cwd, name, conflict, size, limit, false)
 }
 
-func validateUploadConflict(conflict string) error {
-	switch conflict {
-	case "", proto.UploadConflictReplace, proto.UploadConflictKeep:
+func validateUploadConflict(conflict string) error { return workspace.ValidateUploadConflict(conflict) }
+func validateUploadSize(size, limit int64) error   { return workspace.ValidateUploadSize(size, limit) }
+
+func (n *Node) uploadBoundaryCheck(sessionID string, reqBC *proto.BoundaryConstraints, reqCwd string) (func(string) error, bool) {
+	bc := proto.MergeBoundaryConstraints(n.sessionBoundaryConstraints(sessionID), reqBC)
+	if !bc.Active() {
+		return nil, false
+	}
+	cwd := strings.TrimSpace(reqCwd)
+	if cwd == "" && strings.TrimSpace(sessionID) != "" {
+		if st, ok := n.state.get(strings.TrimSpace(sessionID)); ok {
+			cwd = st.Cwd
+		}
+	}
+	return func(p string) error {
+		if dec := taskboundary.CheckTransferPath(bc, n.home, cwd, p); dec.Denied() {
+			return &rpc.Error{Code: proto.CodeReadOnly, Message: dec.Reason()}
+		}
 		return nil
-	default:
-		return fmt.Errorf("unknown conflict %q", conflict)
-	}
+	}, true
 }
 
-func validateUploadSize(size, limit int64) error {
-	if size < 0 {
-		return fmt.Errorf("size is required")
-	}
-	if size > limit {
-		return &rpc.Error{Code: proto.CodeTooLarge, Message: fmt.Sprintf("file is larger than %d MB", limit>>20)}
-	}
-	return nil
-}
-
-// uploadPathCheck returns the final-path validator for an upload: resolves parent symlinks and Windows 8.3 short
-// names before checking writableTree (blocking protected targets and protected ancestors alike), plus agentWritable
-// for Agent transfers (dest=path).
 func (n *Node) uploadPathCheck(agent bool) func(string) error {
+	return n.uploadPathCheckWith(agent, nil)
+}
+
+// uploadPathCheckWith returns the final-path validator for an upload: resolves parent symlinks and Windows 8.3 short
+// names before checking writableTree, agentWritable (dest=path), and any active session boundary check.
+func (n *Node) uploadPathCheckWith(agent bool, extra func(string) error, migration ...bool) func(string) error {
 	return func(p string) error {
 		p = absPath(p)
 		parent, err := n.realPath(absPath(filepath.Dir(p)))
@@ -277,11 +286,20 @@ func (n *Node) uploadPathCheck(agent bool) func(string) error {
 			return explainDenied(p, n.home, err)
 		}
 		resolved := longPath(filepath.Join(parent, filepath.Base(p)))
-		if err := n.writableTree(resolved); err != nil {
+		if len(migration) > 0 && migration[0] {
+			if err := n.assistantMigrationWritable(resolved); err != nil {
+				return err
+			}
+		} else if err := n.writableTree(resolved); err != nil {
 			return err
 		}
 		if agent {
 			if err := n.agentWritable(resolved); err != nil {
+				return err
+			}
+		}
+		if extra != nil {
+			if err := extra(p); err != nil {
 				return err
 			}
 		}
@@ -293,14 +311,22 @@ func (n *Node) uploadPathCheck(agent bool) func(string) error {
 // refused unless conflict says otherwise (keep: "name 2"; replace: merged into the folder of that name, never in
 // place of a file or a link).
 func (n *Node) beginIntoAs(dir, cwd, name, conflict string, size, limit int64, unpack bool) (string, error) {
-	return n.beginIntoWithPolicy(dir, cwd, name, conflict, size, limit, unpack, false)
+	return n.beginIntoWithPolicy(dir, cwd, name, conflict, size, limit, unpack, false, nil)
 }
 
-func (n *Node) beginIntoWithPolicy(dir, cwd, name, conflict string, size, limit int64, unpack, agent bool) (string, error) {
+func (n *Node) beginIntoWithPolicy(dir, cwd, name, conflict string, size, limit int64, unpack, agent bool,
+	extra func(string) error, migration ...bool) (string, error) {
+	allowMigration := len(migration) > 0 && migration[0]
 	if err := validateUploadConflict(conflict); err != nil {
 		return "", err
 	}
-	shown, real, err := n.writableDir(dir, cwd)
+	var shown, real string
+	var err error
+	dirCheck := n.writable
+	if allowMigration {
+		dirCheck = n.assistantMigrationWritable
+	}
+	shown, real, err = n.writableDir(dir, cwd, dirCheck)
 	if err != nil {
 		return "", err
 	}
@@ -314,7 +340,7 @@ func (n *Node) beginIntoWithPolicy(dir, cwd, name, conflict string, size, limit 
 	}
 	dst := longPath(filepath.Join(real, clean))
 	clean = filepath.Base(dst)
-	check := n.uploadPathCheck(agent)
+	check := n.uploadPathCheckWith(agent, extra, allowMigration)
 	if err := check(dst); err != nil {
 		return "", err
 	}
@@ -335,6 +361,7 @@ func (n *Node) beginIntoWithPolicy(dir, cwd, name, conflict string, size, limit 
 	if up := n.ups.lookup(id); up != nil {
 		up.mu.Lock()
 		up.into, up.shown, up.conflict, up.unpack, up.check = true, shown, conflict, unpack, check
+		up.noReplace = allowMigration && conflict != proto.UploadConflictReplace
 		up.mu.Unlock()
 	}
 	return id, nil
@@ -363,12 +390,17 @@ func (n *Node) expandTarget(target string) (string, error) {
 // makeWritableDir makes the folder want (absolute) and those missing on the way, only where a client may write:
 // checked before anything is made, with the links of the part that exists resolved (realPath answers the rest as
 // named), so a folder out of bounds is never created, not even empty.
-func (n *Node) makeWritableDir(want string) error {
+func (n *Node) makeWritableDir(want string, migration ...bool) error {
 	real, err := n.realPath(absPath(want))
 	if err != nil && (!errors.Is(err, fs.ErrNotExist) || real == "") {
 		return explainDenied(want, n.home, err)
 	}
-	if err := n.writable(real); err != nil {
+	if len(migration) > 0 && migration[0] {
+		err = n.assistantMigrationWritable(real)
+	} else {
+		err = n.writable(real)
+	}
+	if err != nil {
 		return err
 	}
 	return os.MkdirAll(real, 0o755)
@@ -424,7 +456,9 @@ func (n *Node) agentWritable(target string) error {
 // beginAt opens an upload to the path target (dest=path, an Agent's transfer): "~/" or absolute; an existing folder
 // (or one named with a final "/") takes it under name, anything else is its new path. makeDirs makes the folders
 // missing on the way; unpack and conflict are beginIntoAs's.
-func (n *Node) beginAt(target, name, conflict string, size int64, makeDirs, unpack bool) (string, error) {
+func (n *Node) beginAt(target, name, conflict string, size int64, makeDirs, unpack bool, extra func(string) error,
+	migration ...bool) (string, error) {
+	allowMigration := len(migration) > 0 && migration[0]
 	if err := validateUploadConflict(conflict); err != nil {
 		return "", err
 	}
@@ -446,22 +480,22 @@ func (n *Node) beginAt(target, name, conflict string, size int64, makeDirs, unpa
 	if !folder {
 		dir, base = filepath.Dir(want), filepath.Base(want)
 	}
-	if err := n.uploadPathCheck(true)(filepath.Join(dir, cleanName(base))); err != nil {
+	if err := n.uploadPathCheckWith(true, extra, allowMigration)(filepath.Join(dir, cleanName(base))); err != nil {
 		return "", err
 	}
 	if makeDirs {
-		if err := n.makeWritableDir(dir); err != nil {
+		if err := n.makeWritableDir(dir, allowMigration); err != nil {
 			return "", err
 		}
 	}
-	return n.beginIntoWithPolicy(dir, "", base, conflict, size, proto.MaxAgentTransferBytes, unpack, true)
+	return n.beginIntoWithPolicy(dir, "", base, conflict, size, proto.MaxAgentTransferBytes, unpack, true, extra, allowMigration)
 }
 
 // beginInbox opens an upload into the machine's receive folder (dest=inbox, docs/protocol/file-transfer.md): dir is the
 // folder the hub's config names for this machine ("": proto.DefaultInboxDir), "~/" or absolute, and only a folder
 // the phone may write to (writeguard.go). It is made when missing. The file keeps its name; a taken one gets " 2",
 // " 3"… (conflict keep), so nothing there is ever replaced.
-func (n *Node) beginInbox(dir, name string, size int64, unpack bool) (string, error) {
+func (n *Node) beginInbox(dir, name string, size int64, unpack bool, extra func(string) error) (string, error) {
 	if dir == "" {
 		dir = proto.DefaultInboxDir
 	}
@@ -479,14 +513,14 @@ func (n *Node) beginInbox(dir, name string, size int64, unpack bool) (string, er
 		return "", err
 	}
 	want = absPath(want)
-	if err := n.uploadPathCheck(false)(filepath.Join(want, cleanName(name))); err != nil {
+	if err := n.uploadPathCheckWith(false, extra)(filepath.Join(want, cleanName(name))); err != nil {
 		return "", err
 	}
 	// writableDir checks again once it exists.
 	if err := n.makeWritableDir(want); err != nil {
 		return "", err
 	}
-	return n.beginIntoWithPolicy(want, "", name, proto.UploadConflictKeep, size, proto.MaxInboxUploadBytes, unpack, false)
+	return n.beginIntoWithPolicy(want, "", name, proto.UploadConflictKeep, size, proto.MaxInboxUploadBytes, unpack, false, extra)
 }
 
 // attachmentDir is where a chat attachment is kept (dest=attachment): beside the pictures the chat sent that day
@@ -618,60 +652,23 @@ func (u *uploads) finishInto(id string, up *upload) (string, int64, error) {
 		}
 	default:
 		var err error
-		if path, err = reserveNumberedChecked(dir, name, up.conflict == proto.UploadConflictKeep, up.check); err != nil {
+		if path, err = workspace.ReserveNumberedChecked(dir, name, up.conflict == proto.UploadConflictKeep, up.check, !up.noReplace); err != nil {
 			return "", 0, err
 		}
 	}
 	if err := os.Chmod(part, mode); err != nil {
-		if up.conflict != proto.UploadConflictReplace {
+		if up.conflict != proto.UploadConflictReplace && !up.noReplace {
 			_ = os.Remove(path)
 		}
 		return "", 0, err
 	}
 	if err := u.publish(id, up, path); err != nil {
-		if up.conflict != proto.UploadConflictReplace {
+		if up.conflict != proto.UploadConflictReplace && !up.noReplace {
 			_ = os.Remove(path) // the empty reservation
 		}
 		return "", 0, err
 	}
 	return filepath.Join(up.shown, filepath.Base(path)), up.size, nil
-}
-
-// reserveNumbered creates an empty file for name in dir, or with keep the first free "stem 2.ext", "stem 3.ext"…
-// as Finder names a copy; without keep a taken name is CodeExists.
-func reserveNumbered(dir, name string, keep bool) (string, error) {
-	return reserveNumberedChecked(dir, name, keep, nil)
-}
-
-func reserveNumberedChecked(dir, name string, keep bool, check func(string) error) (string, error) {
-	stem, ext := splitName(name)
-	for i := 1; i < 1000; i++ {
-		n := name
-		if i > 1 {
-			n = fmt.Sprintf("%s %d%s", stem, i, ext)
-		}
-		p := longPath(filepath.Join(dir, n))
-		if check != nil {
-			if err := check(p); err != nil {
-				if i == 1 || !keep {
-					return "", err
-				}
-				continue
-			}
-		}
-		f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err == nil {
-			_ = f.Close()
-			return p, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return "", err
-		}
-		if !keep {
-			return "", errExists(name)
-		}
-	}
-	return "", fmt.Errorf("no free name for %s", name)
 }
 
 // publish serializes the final rename with cancellation on this upload only.
@@ -682,7 +679,13 @@ func (u *uploads) publish(id string, up *upload, path string) error {
 	if up.retired {
 		return errUploadRetired
 	}
-	if err := os.Rename(up.f.Name(), path); err != nil {
+	if up.noReplace && up.check != nil {
+		// The trusted manager may have changed since begin, and a parent link may have changed since selection.
+		if err := up.check(path); err != nil {
+			return err
+		}
+	}
+	if err := workspace.RenameUpload(up.f.Name(), path, up.noReplace); err != nil {
 		return err
 	}
 	u.retireLocked(id, up)
@@ -761,64 +764,12 @@ func reserveRandomName(dir, name string, _ time.Time) (string, error) {
 	return "", fmt.Errorf("no free name for %s", name)
 }
 
-// cleanName keeps the phone's file name but nothing that would leave the directory or break a terminal.
-func cleanName(name string) string {
-	return cleanNameForOS(name, runtime.GOOS == "windows")
-}
-
+func cleanName(name string) string { return cleanNameForOS(name, runtime.GOOS == "windows") }
 func cleanNameForOS(name string, windows bool) string {
-	name = strings.ToValidUTF8(name, "_")
-	name = strings.Map(func(r rune) rune {
-		if r == '/' || r == '\\' || r < 0x20 || r == 0x7f || (windows && r == ':') {
-			return '_'
-		}
-		return r
-	}, name)
-	name = strings.TrimSpace(name)
-	if windows {
-		name = strings.TrimRight(name, ". ")
-	}
-	if name == "" || strings.Trim(name, ".") == "" {
-		return "file"
-	}
-	if windows && isWindowsReservedName(name) {
-		return "_" + name
-	}
-	return name
+	return workspace.CleanUploadNameForOS(name, windows)
 }
-
-// isWindowsReservedName reports whether name (ignoring any extension or trailing dots/spaces) is a Win32 DOS device name.
-func isWindowsReservedName(name string) bool {
-	return machinefile.IsWindowsReservedName(name)
-}
-
-var plainExt = lazyre.New(`^\.[\p{L}\p{N}]{1,12}$`)
-
-// compound extensions stay whole: report.tar.gz -> report-<time>.tar.gz.
-var compoundExts = []string{".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"}
-
-// splitName splits off the extension and shortens the stem so the full name stays well under 255 bytes.
-func splitName(name string) (stem, ext string) {
-	lower := strings.ToLower(name)
-	for _, c := range compoundExts {
-		if strings.HasSuffix(lower, c) && len(name) > len(c) {
-			stem, ext = name[:len(name)-len(c)], name[len(name)-len(c):]
-		}
-	}
-	if ext == "" {
-		ext = filepath.Ext(name)
-		stem = strings.TrimSuffix(name, ext)
-		if stem == "" || !plainExt.MatchString(ext) { // ".env", "notes. final", "a.._b"
-			stem, ext = name, ""
-		}
-	}
-	const maxStem = 180
-	for len(stem) > maxStem {
-		_, size := utf8.DecodeLastRuneInString(stem)
-		stem = stem[:len(stem)-size]
-	}
-	return stem, ext
-}
+func isWindowsReservedName(name string) bool   { return machinefile.IsWindowsReservedName(name) }
+func splitName(name string) (stem, ext string) { return workspace.SplitUploadName(name) }
 
 func randHex(n int) string {
 	b := make([]byte, n)
@@ -860,14 +811,18 @@ func (n *Node) uploadCall(method string, params json.RawMessage) (any, error) {
 		// Path: dest=path, where it goes (beginAt); MakeDirs makes the folders missing on the way.
 		Path     string `json:"path"`
 		MakeDirs bool   `json:"make_dirs"`
+		// AssistantMigration is the owner-confirmed settings flow's narrow exception for its own assistant directory.
+		AssistantMigration bool `json:"assistant_migration"`
 		// SHA256: the hex SHA-256 the bytes must hash to, checked at the end before the file gets its name; Unpack:
 		// they are a folder's zip (file.pack) to unpack (dest=path, dir or inbox). Both are echoed, so the manager can
 		// tell a node that does not know them.
-		SHA256 string `json:"sha256"`
-		Unpack bool   `json:"unpack"`
-		Size   int64  `json:"size"`
-		Offset int64  `json:"offset"`
-		Data   []byte `json:"data"` // base64 in JSON
+		SHA256              string                     `json:"sha256"`
+		Unpack              bool                       `json:"unpack"`
+		SessionID           string                     `json:"session_id"`
+		BoundaryConstraints *proto.BoundaryConstraints `json:"boundary_constraints,omitempty"`
+		Size                int64                      `json:"size"`
+		Offset              int64                      `json:"offset"`
+		Data                []byte                     `json:"data"` // base64 in JSON
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, fmt.Errorf("bad params: %w", err)
@@ -876,6 +831,8 @@ func (n *Node) uploadCall(method string, params json.RawMessage) (any, error) {
 	case methodFileUploadBegin:
 		var id string
 		var err error
+		extra, bcActive := n.uploadBoundaryCheck(p.SessionID, p.BoundaryConstraints, p.Cwd)
+		bcChecked := false
 		switch p.Dest {
 		case "":
 			id, err = n.ups.begin(p.Name, p.Size)
@@ -897,11 +854,14 @@ func (n *Node) uploadCall(method string, params json.RawMessage) (any, error) {
 				}
 			}
 		case proto.UploadDestDir:
-			id, err = n.beginIntoAs(p.Dir, p.Cwd, p.Name, p.Conflict, p.Size, proto.MaxDirUploadBytes, p.Unpack)
+			bcChecked = bcActive
+			id, err = n.beginIntoWithPolicy(p.Dir, p.Cwd, p.Name, p.Conflict, p.Size, proto.MaxDirUploadBytes, p.Unpack, false, extra)
 		case proto.UploadDestInbox:
-			id, err = n.beginInbox(p.Dir, p.Name, p.Size, p.Unpack)
+			bcChecked = bcActive
+			id, err = n.beginInbox(p.Dir, p.Name, p.Size, p.Unpack, extra)
 		case proto.UploadDestPath:
-			id, err = n.beginAt(p.Path, p.Name, p.Conflict, p.Size, p.MakeDirs, p.Unpack)
+			bcChecked = bcActive
+			id, err = n.beginAt(p.Path, p.Name, p.Conflict, p.Size, p.MakeDirs, p.Unpack, extra, p.AssistantMigration)
 		case proto.UploadDestAttachment:
 			id, err = n.beginAttachment(p.Name, p.Size, time.Now())
 		default:
@@ -924,6 +884,9 @@ func (n *Node) uploadCall(method string, params json.RawMessage) (any, error) {
 			p.Dest == proto.UploadDestPath {
 			res["dest"] = p.Dest // the hub checks it: a node from before dest=dir would quietly use the temp directory
 		}
+		if p.AssistantMigration {
+			res["assistant_migration"] = true
+		}
 		if p.SHA256 != "" {
 			res["sha256"] = true // checked at the end: a node from before would keep bytes that do not match
 		}
@@ -932,6 +895,9 @@ func (n *Node) uploadCall(method string, params json.RawMessage) (any, error) {
 		}
 		if p.Dest == proto.UploadDestHealth && p.HealthDir != "" {
 			res["health_dir"] = p.HealthDir // the same for another manager's health space
+		}
+		if bcChecked {
+			res[proto.ParamBoundaryConstraints] = true
 		}
 		return res, nil
 	case methodFileUploadChunk:

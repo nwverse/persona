@@ -159,7 +159,7 @@ func (s *Service) askLaterEnded(ctx context.Context, q *question, r proto.Resolu
 	if answered {
 		msg.CardQuestion, msg.CardAnswer = cardpolicy.AskAnswerSummary(ix, r)
 	}
-	if err := s.relayToAskerMsg(ctx, a, msg); err != nil {
+	if err := s.relayToAskerMsg(ctx, a, msg, s.queueRelaySaved); err != nil {
 		if time.Since(ix.ExpiresAt) < askround.AskLaterKeep {
 			return err
 		}
@@ -253,7 +253,7 @@ func (s *Service) renderAskLater(ctx context.Context, ix proto.Interaction, r pr
 			s.logf("ask_user %s: expired, and no to-do could be made: %v", ix.ID, err)
 			break // told as closed unanswered
 		}
-		d, _ := askDeadlineOf(ix)
+		d, _ := askround.DeadlineOf(ix)
 		m.Expired = strings.TrimSpace(s.askExpiredResult(ctx, ix, t, d))
 	}
 	return prompts.RenderAskLater(m)

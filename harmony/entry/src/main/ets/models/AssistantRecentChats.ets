@@ -331,13 +331,13 @@ export function assistantChatSourceKey(source: string, spoken: boolean = false):
 }
 
 export function assistantChatState(row: ResourceRow): string {
-  const state = Wire.text(row.data(), 'state');
+  const state = Wire.text(row.readData(), 'state');
   return state || (row.state === 'blocked' ? 'needs_you' : row.state === 'done' ? 'unread' : row.state);
 }
 
 function chatActivity(row: ResourceRow, locale: string, now: number, translate: (key: string) => string): string {
   const key = Wire.text(stateKeys, assistantChatState(row));
-  return key ? translate(key) : phoneWhenText(Wire.text(row.data(), 'updated_at'), now, locale);
+  return key ? translate(key) : phoneWhenText(Wire.text(row.readData(), 'updated_at'), now, locale);
 }
 
 export function allChatDetail(row: ResourceRow, source: string, filter: string, locale: string, now: number,
@@ -395,7 +395,7 @@ export function orderedOpenConversationRows(conversations: ResourceRow[], main: 
 export function allAssistantChatGroups(conversations: ResourceRow[], main: string, mainMachine: string, group: string,
   manager: string, supportsOrigin: boolean, history: ScheduledChatOrigins, order: readonly string[] = []): AllChatGroup[] {
   const all = orderedOpenConversationRows(conversations, main, mainMachine, group, manager, order);
-  const supported = supportsOrigin || all.some((row: ResourceRow) => typeof row.data()['origin'] === 'string');
+  const supported = supportsOrigin || all.some((row: ResourceRow) => typeof row.readData()['origin'] === 'string');
   const mine: ResourceRow[] = [], bySource = new Map<string,ResourceRow[]>();
   for (const row of all) {
     const source = assistantChatSource(row, history);
@@ -418,7 +418,7 @@ export function allAssistantChatGroups(conversations: ResourceRow[], main: strin
 
 export function sidebarConversationLabel(row: ResourceRow, history: ScheduledChatOrigins, locale: string, now: number,
   translate: (key:string) => string): string {
-  const data = row.data(), words = [sidebarConversationTitle(row,translate)];
+  const data = row.readData(), words = [sidebarConversationTitle(row,translate)];
   const origin = sidebarOrigin(row,data,history);
   if (origin) words.push(translate(Wire.text(sourceKeys,origin,'phone_sidebar_source_other')));
   const activity = chatActivity(row, locale, now, translate);
@@ -428,9 +428,29 @@ export function sidebarConversationLabel(row: ResourceRow, history: ScheduledCha
   return words.join(translate('phone_sidebar_label_separator'));
 }
 
+/** Apply the content budget only to Recent. The complete reorder roster and
+ * pinned section are independent. Zero means all chats for this region. */
+export function visibleSidebarRecents(ordered: ResourceRow[], runningIds?: ReadonlySet<string>,
+  limit?: number): ResourceRow[] {
+  const managed = limit !== undefined && Number.isInteger(limit) && limit >= 0;
+  const count = managed ? limit : 5;
+  if (count === 0 || ordered.length <= count) return ordered;
+  if (!runningIds) return ordered.slice(0, count);
+  let ordinary = 0;
+  return ordered.filter((row: ResourceRow, index: number): boolean => {
+    if (runningIds.has(row.session || row.id)) return true;
+    const state = assistantChatState(row);
+    if (state === 'working' || state === 'running') return true;
+    // A negotiated budget counts ordinary conversations. Preserve the original
+    // top-five window plus active homes when the Hub supplies no limit.
+    ordinary++;
+    return managed ? ordinary <= count : index < count;
+  });
+}
+
 export function assistantSidebarChats(conversations: ResourceRow[], main: string, mainMachine: string,
   options: Record<string,Object>, history: ScheduledChatOrigins, group: string, manager: string,
-  order: readonly string[] = [], runningIds?: ReadonlySet<string>): SidebarChats {
+  order: readonly string[] = [], runningIds?: ReadonlySet<string>, limit?: number): SidebarChats {
   const result = new SidebarChats();
   const leaders = Wire.strings(options,'leaders'), background = Wire.text(options,'background_supervisor');
   const pinEntries = effectiveConversationPins(options);
@@ -443,7 +463,7 @@ export function assistantSidebarChats(conversations: ResourceRow[], main: string
     const id = row.session || row.id;
     if (!id || row.group && row.group !== group || row.manager && row.manager !== manager ||
         id === main && (!mainMachine || row.machine === mainMachine)) continue;
-    const data = row.data();
+    const data = row.readData();
     if (Wire.bool(data, 'archived') || isAsideOrigin(data)) continue;
     if (leaders.includes(id) && id !== main) {
       if (!leadRows.has(id)) leadRows.set(id,row);
@@ -469,10 +489,7 @@ export function assistantSidebarChats(conversations: ResourceRow[], main: string
     if (row) { result.pinned.push(row); pinnedRows.delete(pin.conversation_id); }
   }
   const ordered = sortByConversationOrder(newestChats(result.recent), order, (row: ResourceRow): string => row.session || row.id);
-  result.recent = runningIds ? ordered.filter((row: ResourceRow, index: number) => {
-    const state = assistantChatState(row);
-    return index < 5 || runningIds.has(row.session || row.id) || state === 'working' || state === 'running';
-  }) : ordered.slice(0, 5);
+  result.recent = visibleSidebarRecents(ordered, runningIds, limit);
   return result;
 }
 

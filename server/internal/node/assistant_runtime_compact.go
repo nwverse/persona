@@ -4,22 +4,21 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
-	"github.com/nwverse/persona/server/internal/transcript"
-	"github.com/nwverse/persona/server/internal/writeboundary"
 )
 
 type runtimeCompaction struct {
@@ -137,6 +136,16 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	if n.state != nil {
 		st, _ = n.state.get(id)
 	}
+	var roGen, roCapGen uint64
+	roEnforce := false
+	var err error
+	if host != nil {
+		roGen, roCapGen = host.currentProfileGen(), host.currentCapGen()
+		roEnforce, err = n.readonlyActionGate(ctx, host, id, roGen, roCapGen, false, false, nil, st.Launcher, false)
+		if err != nil {
+			return nil, err
+		}
+	}
 	isGuest, isRoom, guestKind, guestTools, resolvedCwd := n.guestSessionInfo(id, "")
 	if isGuest {
 		if host != nil && !n.runtimeSupportsGuest(host) {
@@ -165,11 +174,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	}
 	isInbox := n.assistantOrigin(id) == originInbox && !noOwnerData
 	if isInbox && host != nil && !n.runtimeSupportsInbox(host) {
-		return nil, refusal(
-			proto.CodeLauncherIncompatible,
-			i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
-			map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"},
-		)
+		return nil, refusal(proto.CodeLauncherIncompatible, i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"), map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"})
 	}
 	var agyChannel *agyChannelSpec
 	if host != nil && host.agent() == agyAgent && st.Launcher != "" {
@@ -196,35 +201,31 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	var agyCompaction *agyCompactionCursor
 	localAgy := localAgyCompactionRuntime(host)
 	if (isAssistant || isInbox) && !noOwnerData && localAgy {
-		agyCompaction = n.observeAgyCompactionsLocked(id, false)
-		defer n.observeAgyCompactionsLocked(id, false)
+		agyCompaction = n.observeAgyCompactionsLocked(host, id, false)
+		defer n.observeAgyCompactionsLocked(host, id, false)
 	}
 	n.publishSessionsSoon()
 	compactText := "/compact"
 	if (isAssistant || isInbox) && !noOwnerData {
 		compactText = n.assistantCompactCommand(id)
 	}
-	params := nodekit.CompactParams(id, compactText, cwd, localAgy, silent)
-	if compaction.generation != "" {
-		params["compaction_generation"] = compaction.generation
-	}
+	req := agentexec.SendRequest{SilentCompaction: silent, Compaction: compaction.generation, Reading: agentexec.ReadCompaction}
+	req.Text, req.CompactOnly = nodekit.CompactText(compactText, cwd, localAgy)
 	if main && host != nil && host.agent() == agyAgent {
-		writeboundary.ApplyRuntimeProfile(params, writeProfile, host.supportsWriteProfiles())
+		req.Writes = agentexec.NewWriteBoundary(writeProfile.ForRuntime(host.supportsWriteProfiles()))
 	}
 	if noOwnerData {
-		params["assistant"] = true
-		params["mode"] = proto.ModeDefault
-		if env := n.guestEnvForRuntime(host); env != nil {
-			params["env"] = env
-		}
+		req.Assistant, req.Mode, req.Env = true, proto.ModeDefault, n.guestEnvForRuntime(host)
 	} else if isAssistant || isInbox {
-		params["assistant"] = true
-		if env := n.assistantEnvForRuntime(host, cwd, id); env != nil {
-			params["env"] = env
-		}
+		req.Assistant, req.Env = true, n.assistantEnvForRuntime(host, cwd, id)
 	}
-	if agyChannel != nil {
-		params["channel"] = agyChannel
+	req.Channel = agyChannel
+	if roEnforce && host != nil {
+		req.Mode = proto.ModeDefault
+		if _, gateErr := n.readonlySendGate(ctx, host, id, roGen, roCapGen, true, false, &req, st.Launcher, false); gateErr != nil {
+			n.finishRuntimeCompaction(id, compaction, gateErr)
+			return nil, gateErr
+		}
 	}
 	var compactPendingOrigin *pendingOriginStart
 	if isInbox {
@@ -235,9 +236,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 				n.runtimes.abortOriginStart(compactPendingOrigin)
 			}
 		}()
-		params["origin"] = originInbox
-		params["origin_token"] = compactToken
-		params["inbox_policy"] = n.inboxRuntimePolicy(cwd)
+		req.Origin, req.OriginToken, req.InboxPolicy = new(originInbox), compactToken, n.inboxRuntimePolicy(cwd).ForRuntime()
 	}
 	var compactPendingGuest *pendingGuestStart
 	if useGuestPolicy {
@@ -245,31 +244,33 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 		if isGuest {
 			compactRoomID = st.GuestRoomID
 		}
-		compactPendingGuest = n.beginRuntimeGuestPolicy(host, params, guestKind, guestTools, st.Launcher, cwd, compactRoomID, id, false)
+		compactPendingGuest, req.Guest = n.beginGuestIsolation(host, guestKind, guestTools, st.Launcher, cwd, compactRoomID, id)
 		defer func() {
 			if compactPendingGuest != nil {
 				n.runtimes.abortGuestStart(compactPendingGuest)
 			}
 		}()
 	}
-	var reply struct {
-		Queued         bool   `json:"queued"`
-		PermissionMode string `json:"permission_mode"`
-	}
 	sentAt := time.Now()
+	if host != nil {
+		if _, lateErr := n.readonlyActionGate(ctx, host, id, roGen, roCapGen, roEnforce, true, nil, st.Launcher, false); lateErr != nil {
+			n.finishRuntimeCompaction(id, compaction, lateErr)
+			return nil, lateErr
+		}
+	}
 	finishAgy := n.runtimes.agyWorkBegin(host, "session.send", id)
-	err = host.peer.Call(callCtx, "session.send", params, &reply)
+	reply, err := host.sender().Send(callCtx, agentexec.SessionBinding(id), req)
 	guestEscalated := err == nil && useGuestPolicy && reply.PermissionMode != "" && reply.PermissionMode != proto.ModeDefault
 	if guestEscalated {
 		err = errors.New("guest runtime compaction escalated permission mode")
 	}
 	finishAgy(err, false)
 	if compactPendingOrigin != nil {
-		n.runtimes.releaseOriginStartRecForCall(compactPendingOrigin, reply.Queued, err)
+		n.runtimes.releaseOriginStartRecForCall(compactPendingOrigin, reply.Queued(), err)
 		compactPendingOrigin = nil
 	}
 	if compactPendingGuest != nil && (err == nil || (errors.Is(err, context.DeadlineExceeded) && !guestEscalated)) {
-		n.runtimes.releaseGuestStartRecForCall(compactPendingGuest, reply.Queued, err)
+		n.runtimes.releaseGuestStartRecForCall(compactPendingGuest, reply.Queued(), err)
 		compactPendingGuest = nil
 	}
 	if err != nil {
@@ -294,7 +295,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	if (isAssistant || isInbox) && !isGuest {
 		n.explicitRuntimeContextCompacted(id, agyCompaction)
 	}
-	if reply.Queued {
+	if reply.Queued() {
 		const message = "Compaction was queued, so its completion could not be tracked."
 		n.finishRuntimeCompaction(id, compaction, errors.New(message))
 		return nil, &rpc.Error{Code: "compaction_queued", Message: message}
@@ -417,7 +418,7 @@ func (c *runtimeCompaction) observe(row proto.Session) {
 }
 
 func (n *Node) awaitRuntimeCompaction(id string, c *runtimeCompaction, lang i18n.Lang) {
-	n.finishRuntimeCompaction(id, c, c.proof.Await(c.runtime.peer.Done(), assistantCompactTimeout, lang))
+	n.finishRuntimeCompaction(id, c, c.proof.Await(c.runtime.peer.Done(), nodeassistant.CompactTimeout, lang))
 }
 
 func (n *Node) finishRuntimeCompaction(id string, compaction *runtimeCompaction, failure error) {
@@ -455,51 +456,3 @@ func (n *Node) finishRuntimeCompaction(id string, compaction *runtimeCompaction,
 }
 
 const handoffSummaryMaxBytes = textfmt.HandoffSummaryMaxBytes
-
-func (n *Node) agyRuntimeHandoffSummary(host *runtimeConn, id string, items []proto.Item) (string, int) {
-	conversation, ok := strings.CutPrefix(id, agyAgent+"-")
-	if !localAgyCompactionRuntime(host) || !ok || !validID(conversation) {
-		return "", 0
-	}
-	dir := n.agyRootFor(conversation)
-	root, err := agyBrain(dir, conversation)
-	if err != nil {
-		return "", 0
-	}
-	defer root.Close()
-	h, _, err := n.agyRead(root, filepath.Join(dir, conversation), conversation, nil)
-	summary := textfmt.ClipHandoffSummaryBytes(h.CheckpointSummary(), handoffSummaryMaxBytes)
-	if err != nil || summary == "" {
-		return "", 0
-	}
-	after := h.CheckpointSeq()
-	if h.CheckpointSeqLatest() {
-		for _, it := range items {
-			if it.Compact != nil || (it.Kind == proto.KindNotice && it.Text == transcript.CompactedNotice) {
-				after = max(after, it.Seq)
-			}
-		}
-	}
-	return summary, after
-}
-
-func (n *Node) assistantHandoffRuntime(ctx context.Context, id string, skipBackground bool) (Handoff, error) {
-	ctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
-	defer cancel()
-	host, err := n.runtimeFor(ctx, "session.items", id)
-	if err != nil {
-		return Handoff{}, err
-	}
-	if host == nil {
-		return Handoff{}, refusal("gone", "The runtime conversation history is unavailable.", nil)
-	}
-	var page struct {
-		Items []proto.Item `json:"items"`
-	}
-	params := map[string]any{"session_id": id, "limit": handoffPageLimit}
-	if err := host.peer.Call(ctx, "session.items", params, &page); err != nil {
-		return Handoff{}, err
-	}
-	summary, after := n.agyRuntimeHandoffSummary(host, id, page.Items)
-	return Handoff{Summary: summary, Recent: recentTurns(page.Items, after, skipBackground)}, nil
-}

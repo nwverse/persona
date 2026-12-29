@@ -2,11 +2,12 @@ package node
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -29,6 +30,7 @@ type withdrawState struct {
 	mu     sync.Mutex
 	turns  map[string]withdrawnTurn
 	looked map[string]time.Time
+	looks  nodekit.Background // the lookForWithdrawn goroutines, which end with the connection
 }
 
 // covers: the session's latest verdict is for the message that came in at `at` (the open turn's), or a later one.
@@ -84,23 +86,17 @@ func (n *Node) atRestOpen(id string, a host.Agent, m quickMeta) bool {
 	if n.withdraws.covers(id, m.lastPromptAt) {
 		return true
 	}
-	if a.AgentStatus == proto.StatusUnknown || !restingClaude(a, a.AgentStatus) || claudeSpinnerTitle(a.RawTitle) ||
+	if a.AgentStatus == proto.StatusUnknown || !restingClaude(a, a.AgentStatus) || claude.SpinnerTitle(a.RawTitle) ||
 		n.plainScreen(a.PaneID) || !n.withdraws.first(id, m.lastPromptAt) {
 		return false
 	}
-	go n.lookForWithdrawn(id, a.PaneID)
+	n.withdraws.looks.Go(func(ctx context.Context) { n.lookForWithdrawn(ctx, id, a.PaneID) })
 	return false
 }
 
 // lookForWithdrawn looks at the session's transcript and terminal at withdrawLooks until one look decides.
-func (n *Node) lookForWithdrawn(id, pane string) {
-	start := time.Now()
-	for _, at := range withdrawLooks {
-		time.Sleep(time.Until(start.Add(at)))
-		if n.lookOnce(id, pane) {
-			return
-		}
-	}
+func (n *Node) lookForWithdrawn(ctx context.Context, id, pane string) {
+	nodekit.PollAt(ctx, withdrawLooks, func() bool { return n.lookOnce(id, pane) })
 }
 
 func (n *Node) missedWithdrawal(id, reason string) {
@@ -123,9 +119,7 @@ func (n *Node) lookOnce(id, pane string) bool {
 // lookForWithdrawalLocked returns a verdict and whether background checks can stop.
 // Both callers hold the session input lock. Never wait for it under a push lock.
 func (n *Node) lookForWithdrawalLocked(ctx context.Context, id, pane string, sending bool) (withdrawnTurn, bool) {
-	n.mu.Lock()
-	target := n.agents[id]
-	n.mu.Unlock()
+	target := n.panes.View().Agent(id)
 	if target.Agent != "claude" || target.PaneID != pane {
 		n.missedWithdrawal(id, "Claude pane changed")
 		return withdrawnTurn{}, true
@@ -183,11 +177,11 @@ func (n *Node) withdrawalBox(ctx context.Context, id string, w withdrawnTurn) (s
 		n.missedWithdrawal(id, "unverified Claude pane")
 	} else if pidSession := n.sessionFromKnownProcess(w.pane); pidSession != "" && pidSession != id {
 		n.missedWithdrawal(id, "session changed")
-	} else if a.AgentStatus != proto.StatusIdle && a.AgentStatus != proto.StatusDone || claudeSpinnerTitle(a.RawTitle) {
+	} else if a.AgentStatus != proto.StatusIdle && a.AgentStatus != proto.StatusDone || claude.SpinnerTitle(a.RawTitle) {
 		n.missedWithdrawal(id, "host busy")
 	} else if ansi, err := n.readPaneANSI(ctx, w.pane, "visible", 60); err != nil {
 		n.missedWithdrawal(id, "screen unavailable")
-	} else if !claudeAtRestOnScreen(ansi) {
+	} else if !claude.AtRestOnScreen(ansi) {
 		n.missedWithdrawal(id, "screen busy")
 	} else if box, ok := screen.WithdrawnDraft(ansi, w.raw); ok {
 		return box, screen.ClaudeInput(ansi)
@@ -223,24 +217,10 @@ func (n *Node) withdrawn(id string, f *transcript.File, w withdrawnTurn) bool {
 	return true
 }
 
-// claudeAtRestOnScreen: no work line above Claude's input box, and no "esc to interrupt" under it.
-func claudeAtRestOnScreen(ansi string) bool {
-	if _, working := parseClaudeStatus(ansi); working {
-		return false
-	}
-	lines := strings.Split(screen.Plain(ansi), "\n")
-	for i := len(lines) - 1; i >= 0 && i >= len(lines)-4; i-- {
-		if strings.Contains(lines[i], "esc to interrupt") {
-			return false
-		}
-	}
-	return true
-}
-
 // A send owns the input lock. Check the initial read, then read again after
 // publishing the verdict. A human can edit the box while the push is in flight.
 func (n *Node) clearWithdrawnDraft(ctx context.Context, id, pane, shown string) bool {
-	if id == "" || !claudeAtRestOnScreen(shown) {
+	if id == "" || !claude.AtRestOnScreen(shown) {
 		return false
 	}
 	w, _ := n.lookForWithdrawalLocked(ctx, id, pane, true)

@@ -3,14 +3,16 @@
 // while Agents open in the side panel (lib/agent-open.ts, #5424); loaded with the first one (SidePanel).
 
 import { lazy, Suspense, useEffect, useId, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
-import { askOptions, isCancelled, isClosedForHistory, isRemovable, isSupersededFailedStart, mostUrgentAgent, openAsk, TODO_STATUS_INFO, todoStatus, type Todo } from "../../lib/todos";
+import { isCancelled, isClosedForHistory, isSupersededFailedStart, mostUrgentAgent, openAsk, TODO_STATUS_INFO, todoStatus, type Todo } from "../../lib/todos";
+import { isRemovable } from "../../lib/todo-lines";
 import { openTask, taskChatAgents } from "../../lib/handoff";
 import { supersededSummary } from "../../lib/todo-details";
 import { supersededFailedStartTargets } from "../../lib/todo-triage";
 import { reviewReportLab, subscribeReviewReportLab, useSidebarDerivedNav } from "../../lib/labs";
 import { decisionLaterKey } from "../../lib/assistant-entries";
 import { TodoAskLine } from "../TodoAsk";
-import { decisionDismissed, reviewState } from "../../lib/supervision";
+import { openDecisionAsk } from "../../lib/decision-card";
+import { reviewState } from "../../lib/supervision";
 import { progressLine } from "../../lib/supervision-more";
 import { VerificationReport } from "./VerificationReport";
 import { getPanel, openPanel, useSidePanelHeader, type TaskPanelAgent } from "../../lib/panel";
@@ -35,7 +37,7 @@ import { href, navigate, type Route } from "../../lib/router";
 import { inDesktopApp, openInNewTabLabel } from "../../lib/open-in-tab";
 import { resolveTodoOriginConversation, sessionRelationRoute } from "../../lib/session-relations";
 import { t } from "../../i18n";
-import { useFeed } from "../../lib/feed";
+import { plannedTaskForTodo, useFeed } from "../../lib/feed";
 import { TaskWorkspaceLine } from "./TaskWorkspace";
 import { TaskGlanceBand, TaskGlanceCard } from "./TaskGlance";
 import type { TaskGlance } from "../../lib/task-glance";
@@ -123,7 +125,7 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
   const defaultAgent = useStore((s) => todo ? mostUrgentAgent({ ...todo, agents }, taskSessionLookup(s))?.agent : undefined);
   const plans = useFeed((s) => s.plans);
   const deferred = useFeed((s) => todo ? s.later[decisionLaterKey(todo)] : undefined);
-  const planned = Object.values(plans).flatMap((p) => p.tasks).find((t) => t.todo_id === todoId);
+  const planned = plannedTaskForTodo(plans, todoId, todo?.plan_id);
   // The collaboration-role stage rail (Labs: collaboration_roles). Read before any early return: hooks run in order.
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
   const pipelineRail = rolesOn && todo
@@ -224,14 +226,7 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
   const shown = target && (sessions[target.mid] ?? []).find((x) => x.session_id === target.sid);
   // The chat header prepends the usage-limit line of the agent it shows, so the status word is not said twice.
   const ask = openAsk(todo);
-  const hasStepAction = Boolean(
-    !todo.done_at
-    && !isCancelled(todo)
-    && !deferred
-    && !decisionDismissed(todo)
-    && ask?.outcome === "decide"
-    && (ask.questions?.length || askOptions(ask).length || ask.recommend),
-  );
+  const hasStepAction = !deferred && Boolean(openDecisionAsk(todo));
   const supersededTarget = todo.start_error ? supersededFailedStartTargets(todos, Date.now()).get(todo.id) : undefined;
   const supersededInfo = supersededSummary(todo, {
     superseded: Boolean(supersededTarget) || isSupersededFailedStart(todo),
@@ -367,7 +362,6 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
           {supersededInfo && (
             <div data-testid="task-panel-superseded">
               {supersededInfo.todoId && (
-                // opens the covering to-do that superseded this failed start
                 <Button size="sm" tone="secondary" testId="task-panel-superseded-open" onClick={() => openTask(supersededInfo.todoId!)}>
                   {t("todos.open_covering_todo")}
                 </Button>
@@ -387,7 +381,7 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
                     {t("assistant-task-actions.use_launcher_instead", { launcher: instead })}
                   </Button>
                 )}
-                {/* removes the failed task */}
+                {/* Asks for confirmation before removing the failed task. */}
                 <Button size="sm" icon="trash" onClick={() => removeTaskNow(todo)}>
                   {t("assistant-taskpanel.remove")}
                 </Button>
@@ -516,7 +510,6 @@ export function SubtaskPanelRow({ child, onOpen }: { child: Todo; onOpen?: (chil
   const rowKey = agentRowKey({ live: false, status, lead: task?.lead, todo: true, starting: false });
   const subline = progressLine(child.supervision) || task?.lead?.plan?.current || place(child, task?.lead) || child.done_reason?.trim();
   return (
-    // opens a subtask inside the task side panel
     <button
       type="button"
       data-task-panel-subtask={child.id}
@@ -543,7 +536,6 @@ function AgentSwitch({ agents }: { agents: MenuItem[] }) {
   const pick = useMenu();
   return (
     <>
-      {/* switches between Agents linked to this task */}
       <IconButton icon="chevron" label={t("assistant-taskpanel.switch_agent")} onClick={pick.open} active={Boolean(pick.anchor)} className="-ml-1.5 shrink-0" />
       {pick.anchor &&
         // lists Agents linked to this task

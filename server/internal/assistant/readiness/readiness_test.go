@@ -13,6 +13,16 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestReadinessComputerTimeout(t *testing.T) {
+	f := newFakeHubRD1().withMachine()
+	f.devices = []assistantwire.Device{{ID: "server", Name: "Example", StatusTimedOut: true}}
+	r := getReadinessRD1(t, newStorelessServiceRD1(t, f), "", "")
+	c := readinessStepRD1(t, r, StepComputer)
+	if c.State != StepChecking || c.Code != CodeNodeReconnecting || c.Action != nil {
+		t.Fatalf("a timeout must not prompt a wake action: %+v", c)
+	}
+}
+
 // A computer that is not online is named, and said to be asleep rather than the hub unreachable.
 func TestReadinessComputerOffline(t *testing.T) {
 	f := newFakeHubRD1().withMachine()
@@ -884,4 +894,22 @@ func TestReadinessAuthStatusOlderNodeCompat(t *testing.T) {
 			t.Fatalf("older node without claude.auth_status asked %d times, want 1", len(calls))
 		}
 	})
+}
+
+// A computer whose Persona is too old for a local launcher is told to update it, not that the launcher is gone (#4406).
+func TestReadinessLocalLauncherOnAnOutdatedComputer(t *testing.T) {
+	f, s, _ := readyMachineRD1(t)
+	if err := s.host.Models().PutSetting(context.Background(), models.LaunchersManagedKey, []models.StoredLauncher{{
+		ManagedLauncher: proto.ManagedLauncher{Name: "mycc", Local: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.hello.Assistant.Launcher = "mycc"
+	f.devLayer = oldNodeRD1{}
+	f.mu.Unlock()
+	r := getReadinessRD1(t, s, "", "")
+	computer, claude := readinessStepRD1(t, r, StepComputer), readinessStepRD1(t, r, StepClaude)
+	if computer.Code != proto.CodeNodeOutdated || computer.State != StepProblem || claude.State != StepUnknown {
+		t.Fatalf("computer %+v, claude %+v", computer, claude)
+	}
 }

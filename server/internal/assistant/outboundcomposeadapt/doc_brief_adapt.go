@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/outboundcompose"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/visiblewrite"
 	"github.com/nwverse/persona/server/internal/voicelint"
 )
@@ -22,12 +23,6 @@ const (
 	docStaleLocalThreshold = 7 * 24 * time.Hour
 	docMaxPreSendWarnings  = 8
 )
-
-// docBriefModeHost is an optional narrow capability satisfied by assistant's outboundComposeHost
-// without expanding outboundcomposeadapt.Host's locked 4-method surface.
-type docBriefModeHost interface {
-	DocBriefMode(ctx context.Context) outboundcompose.Mode
-}
 
 // DocBriefRequest is an immutable input for Component.PrepareControlledDoc / RunProposalDecisionBrief
 // with zero exported struct fields.
@@ -247,10 +242,18 @@ func (r DocBriefRequest) Intent() (outboundcompose.OutboundIntent, bool) {
 	return *r.intent, true
 }
 func (r DocBriefRequest) AudienceRegister() visiblewrite.AudienceRegister {
-	if r.audienceRegister.Valid() {
+	hasReq := r.audienceRegister.Valid()
+	hasIntent := r.intent != nil && r.intent.Recipient().RegisterExplicit()
+	switch {
+	case hasReq && hasIntent:
+		return outboundcompose.MergeAudienceRegister(r.intent.Recipient().Register(), r.audienceRegister)
+	case hasReq:
 		return r.audienceRegister
+	case hasIntent:
+		return r.intent.Recipient().Register()
+	default:
+		return visiblewrite.RegisterExecutive
 	}
-	return visiblewrite.RegisterExecutive
 }
 
 // ControlledDocResult is the immutable output of Component.PrepareControlledDoc with zero exported
@@ -297,13 +300,10 @@ func (c *Component) DocWriteLedger() *DocWriteLedger {
 }
 
 func (c *Component) docBriefMode(ctx context.Context) outboundcompose.Mode {
-	if c == nil || c.host == nil {
+	if c == nil || c.docPolicy == nil {
 		return outboundcompose.ModeOff
 	}
-	if h, ok := c.host.(docBriefModeHost); ok {
-		return outboundcompose.NormalizeMode(h.DocBriefMode(ctx))
-	}
-	return outboundcompose.ModeOff
+	return outboundcompose.NormalizeMode(c.docPolicy.DocBriefMode(ctx))
 }
 
 // RecordNodeDocWrite extracts `/open-apis/docx/...` and `/open-apis/doc/...` write operations from
@@ -451,7 +451,7 @@ func (c *Component) PrepareControlledDoc(ctx context.Context, req DocBriefReques
 		if res.readbackVerdict == nil || res.readbackVerdict.Status == assistantwire.DocReadbackStatusError {
 			return res
 		}
-		if c.actionLedger != nil && actionID != "" {
+		if strings.TrimSpace(finalDoc) != "" && c.actionLedger != nil && actionID != "" {
 			if rec, ok := c.actionLedger.Get(actionID); ok &&
 				actionReceiptChannelMatches(rec.Channel(), "doc") &&
 				rec.EligibilityOutcome() != outboundreceipt.EligibilitySkippedModeOff &&
@@ -674,7 +674,7 @@ func (c *Component) composeDocCore(
 	if c.actionLedger != nil && actionID != "" {
 		c.actionLedger.UpdateEligibility(actionID, "doc", origin, outboundreceipt.AudienceExternalHuman, !isShadow, outboundreceipt.EligibilityEligible)
 	}
-	coreRes := outboundcompose.CoreCompose(ctx, completer, intent, env, pack, budget, nowFn)
+	coreRes := outboundcompose.CoreCompose(ctx, completer, intent, env, pack, budget, nowFn, outboundcompose.WithSystemPrompt(prompts.RenderCoreComposeDoc()))
 	panicked = false
 
 	if isShadow {
@@ -834,11 +834,11 @@ func buildDocCoreIntent(req DocBriefRequest, env visiblewrite.Envelope, pack out
 	if req.intent != nil && req.intent.HasContent() {
 		in := *req.intent
 		rec := in.Recipient()
-		reg := req.AudienceRegister()
-		if rec.Register() == visiblewrite.RegisterExecutive || env.AudienceRegister() == visiblewrite.RegisterExecutive {
-			reg = visiblewrite.RegisterExecutive
-		} else if rec.RegisterExplicit() {
-			reg = rec.Register()
+		var reg visiblewrite.AudienceRegister
+		if rec.RegisterExplicit() {
+			reg = outboundcompose.MergeAudienceRegister(rec.Register(), env.AudienceRegister(), pack.AudienceRegister())
+		} else {
+			reg = outboundcompose.MergeAudienceRegister(env.AudienceRegister(), pack.AudienceRegister())
 		}
 		enriched := outboundcompose.NewRecipientProfile(outboundcompose.AudienceDoc, true, max(rec.RecipientCount(), pack.RecipientCount()), reg, env.Scope(), rec.Cue())
 		purpose := in.Purpose()
@@ -861,7 +861,8 @@ func buildDocCoreIntent(req DocBriefRequest, env visiblewrite.Envelope, pack out
 	}
 
 	prep := visiblewrite.PrepareEnvelope(env)
-	rec := outboundcompose.NewRecipientProfile(outboundcompose.AudienceDoc, true, pack.RecipientCount(), req.AudienceRegister(), env.Scope(), "")
+	reg := outboundcompose.MergeAudienceRegister(env.AudienceRegister(), pack.AudienceRegister())
+	rec := outboundcompose.NewRecipientProfile(outboundcompose.AudienceDoc, true, pack.RecipientCount(), reg, env.Scope(), "")
 	purpose := req.purpose
 	if !purpose.Valid() {
 		purpose = outboundcompose.ResolveEffectivePurpose(env)

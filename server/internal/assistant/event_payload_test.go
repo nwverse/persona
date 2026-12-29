@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -68,6 +69,12 @@ func TestSystemEventLaunchDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkDelivery()
+
+	watch.NewConversation = false // each hit waits outside a conversation whose latest turn was refused
+	h.setSessions(machine, proto.Session{SessionID: "conv1", MachineID: machine, Assistant: true, Status: proto.StatusDone, TurnError: "The model's safeguards flagged this request."})
+	if err := s.deliverExternalWatchWake(ctx, watch, work, time.Now()); err != nil || s.queuedFor("conv1") != 1 {
+		t.Fatalf("%v, %d wait", err, s.queuedFor("conv1"))
+	}
 }
 
 func TestSystemEventPayloadBoundary(t *testing.T) {
@@ -134,7 +141,7 @@ func TestExpandEventRoundTripAfterRestart(t *testing.T) {
 	devices.add("box", "Box")
 	devices.setSessions("server", []proto.Session{{SessionID: "conv1", Assistant: true, Status: proto.StatusIdle}})
 	s, _ := newQuietServiceWithOpts(t, reopened, shortSuperviseTimings, Options{Devices: devices})
-	setSettings(t, s, func(v *Settings) { v.ToolFolding = ptr(false) }) // legacy expand_event fixture (#23568)
+	setSettings(t, s, func(v *Settings) { v.Tools.Fold(false) }) // legacy expand_event fixture (#23568)
 	for _, tc := range []struct {
 		assistant bool
 		toolSet   string
@@ -281,7 +288,7 @@ func TestSystemEventDeliveryBudgets(t *testing.T) {
 		t.Fatalf("relay receipt = %q", got)
 	}
 
-	quote := &relayRequest{BriefRequest: BriefRequest{Text: long, At: time.Now()}}
+	quote := &relayRequest{BriefRequest: briefs.BriefRequest{Text: long, At: time.Now()}}
 	msg.Quote = quote
 	msg.Text = strings.Repeat("x", eventActionBytes)
 	if got, spilled, err := s.budgetRelayEvent(ctx, machine, session, "owner quote", msg); err != nil || spilled || !strings.Contains(got, long) {

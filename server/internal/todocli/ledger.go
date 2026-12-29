@@ -36,6 +36,61 @@ func (o options) ownerLedger(ctx context.Context, c *hubclient.Client) ([]todo, 
 	if !honored {
 		return o.legacyTodos(ctx, c)
 	}
+	return o.mergeWithPersonal(ctx, c, tasks)
+}
+
+// resolveTarget resolves a single ID against the reconciled owner ledger. For
+// non-bind commands that subsequently fetch or patch the canonical task route,
+// an exact ID match in Core Tasks already fixes ID, manager and task domain
+// (exact IDs always win in resolve and Core Tasks always own overlapping IDs in
+// MergeOwnerLedger), avoiding an unnecessary personal-todos list probe that
+// returns 404 when the optional personal-todos module is disabled.
+func (o options) resolveTarget(ctx context.Context, c *hubclient.Client, id string) (todo, error) {
+	tasks, honored, err := listOwnerTasks(ctx, c, false)
+	if err != nil {
+		if routePreHandlerAbsent(err) {
+			listTodos, lerr := o.legacyPages(ctx, c, id)
+			if lerr != nil {
+				return todo{}, lerr
+			}
+			return resolve(listTodos, id)
+		}
+		return todo{}, err
+	}
+	if !honored {
+		listTodos, lerr := o.legacyPages(ctx, c, id)
+		if lerr != nil {
+			return todo{}, lerr
+		}
+		return resolve(listTodos, id)
+	}
+	if o.command != "bind" {
+		var matched ext.TaskSummary
+		found := false
+		for _, task := range tasks {
+			if task.ID != id {
+				continue
+			}
+			if !found || !task.UpdatedAt.Before(matched.UpdatedAt) {
+				matched = task
+				found = true
+			}
+		}
+		if found {
+			rows := ext.MergeOwnerLedger([]ext.TaskSummary{matched}, nil)
+			if len(rows) == 1 {
+				return ledgerTodo(rows[0]), nil
+			}
+		}
+	}
+	listTodos, err := o.mergeWithPersonal(ctx, c, tasks)
+	if err != nil {
+		return todo{}, err
+	}
+	return resolve(listTodos, id)
+}
+
+func (o options) mergeWithPersonal(ctx context.Context, c *hubclient.Client, tasks []ext.TaskSummary) ([]todo, error) {
 	personal, err := listPersonalItems(ctx, c)
 	if err != nil {
 		if routePreHandlerAbsent(err) {
@@ -96,26 +151,53 @@ func listPersonalItems(ctx context.Context, c *hubclient.Client) ([]ext.Personal
 	return result.Items, nil
 }
 
-// legacyTodos is the N-1 read. The bounded default ls keeps the historical
-// closed_limit=1 payload bound; --all and ID resolution read the full ledger.
+// Keep the open list bounded and page through history only on demand.
 func (o options) legacyTodos(ctx context.Context, c *hubclient.Client) ([]todo, error) {
-	var list struct {
-		Todos []todo `json:"todos"`
-	}
-	q := url.Values{}
+	return o.legacyPages(ctx, c, "")
+}
+
+func (o options) legacyPages(ctx context.Context, c *hubclient.Client, exact string) ([]todo, error) {
+	q := url.Values{"limit": {"200"}}
 	if o.command == "ls" && !o.all {
-		q.Set("closed_limit", "1")
+		q = url.Values{"closed_limit": {"1"}}
 	}
-	if _, err := c.JSON(ctx, http.MethodGet, todosPath, q, maxBytes, &list); err != nil {
-		return nil, err
+	var rows []todo
+	seen := map[string]bool{}
+	for {
+		var page struct {
+			Todos []todo `json:"todos"`
+			Next  string `json:"next_cursor"`
+			More  bool   `json:"has_more"`
+		}
+		if _, err := c.JSON(ctx, http.MethodGet, todosPath, q, maxBytes, &page); err != nil {
+			var e *hubclient.HTTPError
+			if q.Has("limit") && !q.Has("cursor") && errors.As(err, &e) && ((e.Status == 400 && e.Code == "todos_pagination_manager_required") || (e.Status == 501 && e.Code == "todos_pagination_unsupported")) {
+				// A cursor belongs to one manager. Keep all managers for ambiguous prefixes.
+				q = url.Values{}
+				continue
+			}
+			return nil, err
+		}
+		if page.Todos == nil {
+			return nil, hubclient.ErrResponse
+		}
+		for i := range page.Todos {
+			page.Todos[i].Domain = ext.OwnerLedgerDomainLegacy
+			// A paged response is single-manager. Only an exact ID can stop early.
+			if exact != "" && page.Todos[i].ID == exact && q.Has("limit") && (page.More || q.Has("cursor")) {
+				return page.Todos[i : i+1], nil
+			}
+		}
+		rows = append(rows, page.Todos...)
+		if page.Next == "" && !page.More {
+			return rows, nil
+		}
+		if page.Next == "" || seen[page.Next] || !q.Has("limit") || len(page.Todos) == 0 {
+			return nil, hubclient.ErrResponse
+		}
+		seen[page.Next] = true
+		q.Set("cursor", page.Next)
 	}
-	if list.Todos == nil {
-		return nil, hubclient.ErrResponse
-	}
-	for i := range list.Todos {
-		list.Todos[i].Domain = ext.OwnerLedgerDomainLegacy
-	}
-	return list.Todos, nil
 }
 
 // ledgerTodo maps one merged ledger row onto the terminal todo shape. Times are

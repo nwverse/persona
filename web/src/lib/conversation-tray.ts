@@ -49,8 +49,8 @@ export function withTrayRunning(entries: AssistantEntries, tray: ConversationTra
   return {
     entries: {
       ...entries, running, shelved, runningRoots: roots,
-      parked: entries.parked.filter((item) => !taken.has(item.key)),
-      review: entries.review.filter((item) => !taken.has(item.key)),
+      parked: entries.parked.filter((item) => !taken.has(trayKey(item))),
+      review: entries.review.filter((item) => !taken.has(trayKey(item))),
     },
     running: hub.n,
   };
@@ -82,4 +82,13 @@ export function withTrayFinished(entries: AssistantEntries, tray: ConversationTr
     finished.push(fresh === item.fresh ? item : { ...item, fresh });
   }
   return { entries: { ...entries, finished }, finished: Math.max(0, hub.n - notNew), unknown };
+}
+
+/** The closed tray needs only the unseen rows for its badge. Wait for the
+ * bounded list first so a cold page never looks up every finished task. */
+export function finishedLookups(tray: ConversationTray | undefined, unknown: readonly string[], todos: readonly { id: string }[], loaded: boolean, open: boolean): string[] {
+  if (!loaded || !unknown.length) return [];
+  const known = new Set(todos.map((todo) => todo.id));
+  const fresh = new Set<string>(tray?.entries.finished?.rows?.filter((row) => row.fresh).map((row) => row.key));
+  return unknown.filter((id) => !known.has(id) && (open || fresh.has(`task:${id}`)));
 }

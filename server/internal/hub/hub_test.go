@@ -252,6 +252,9 @@ func addCfgMachines(h *Hub, machines ...MachineConfig) {
 }
 
 // newTestHub builds a Hub with no machines, no clients and push disabled, so interaction logic can be exercised offline.
+// withLive gives a hub built in a test the live activities runHub gives a running hub (hub.go).
+func withLive(h *Hub) *Hub { h.live = newLiveActivities(h); return h }
+
 func newTestHub(t *testing.T) *Hub {
 	t.Helper()
 	return newTestHubWithDeployCtx(t, context.Background())
@@ -262,15 +265,14 @@ func newTestHubWithDeployCtx(t *testing.T, deployCtx context.Context) *Hub {
 	cfg := defaultConfig()
 	cfg.Machines = nil
 	cfg.dir = shortTempDir(t)
-	h := &Hub{
+	h := withLive(&Hub{
 		deployCtx: deployCtx, cfg: cfg, version: "test", logger: log.New(io.Discard, "", 0),
 		byID: map[string]*Machine{}, clients: map[*client]struct{}{},
 		calls: map[string]chan proto.ToolResult{},
 		push:  newPusher(cfg.dir, nil, func(string, ...any) {}),
 		// fake nodes start sessions they never list: do not wait the full listedWaitMax on each start
 		listedWait: 50 * time.Millisecond,
-	}
-	h.live = newLiveActivities(h)
+	})
 	playManagerAsks(h) // its own cards wait for h.resolve (fleet_helpers_test.go)
 	h.push.quiesce = &h.quiesce
 	h.push.revoked = h.isDeviceRevoked
@@ -279,9 +281,9 @@ func newTestHubWithDeployCtx(t *testing.T, deployCtx context.Context) *Hub {
 	h.push.hubID = h.hubID
 	h.push.onZeroAccepted = h.pushZeroAccepted
 	h.upd = newUpdater(h)
-	h.upd.dir = filepath.Join(cfg.dir, "update")
-	h.upd.exec = func(string) error { return errors.New("exec is not run in tests") }
-	h.upd.startWatch = func(string, string) error { return nil }
+	h.upd.Dir = filepath.Join(cfg.dir, "update")
+	h.upd.Exec = func(string) error { return errors.New("exec is not run in tests") }
+	h.upd.StartWatch = func(string, string) error { return nil }
 	h.startHelloWriters()
 	t.Cleanup(h.stopHelloWriters)
 	return h
@@ -623,6 +625,7 @@ func TestPhoneToolsThatWaitForTheUser(t *testing.T) {
 		"phone_calendar_update_event", "phone_calendar_delete_event", "phone_alarm_create", "phone_timer_start",
 		"phone_alarm_cancel", "phone_messages_compose", "phone_call_start", "phone_shortcuts_register",
 		"phone_home_control", "phone_home_run_scene", "phone_contacts_create", "phone_contacts_update",
+		"phone_photos_favorite", "phone_photos_album_create", "phone_photos_album_add", "phone_photos_album_remove", "phone_photos_delete",
 	} {
 		if !phoneConfirmedTools[name] {
 			t.Errorf("%s waits for the user on the phone but gets the short wait", name)
@@ -631,6 +634,8 @@ func TestPhoneToolsThatWaitForTheUser(t *testing.T) {
 	for _, name := range []string{
 		"phone_maps_search_nearby", "phone_maps_navigate", "phone_maps_route", "phone_media_play", "phone_media_control", "phone_media_open",
 		"phone_shortcuts_run", "phone_shortcuts_list", "phone_alarms_list", "phone_home_list",
+		"phone_photos_recent", "phone_photo_get", "phone_photos_albums", "phone_photos_contact_sheet",
+		"phone_photos_review_create", "phone_photos_review_status",
 	} {
 		if phoneConfirmedTools[name] {
 			t.Errorf("%s asks nobody, it should not wait 30 minutes", name)

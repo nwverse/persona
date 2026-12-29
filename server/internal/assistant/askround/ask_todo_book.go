@@ -100,27 +100,90 @@ func LoadAskTodos(ctx context.Context, h Host, b *AskTodoBook) bool {
 			return false
 		}
 	}
+	for i := range list {
+		list[i] = withoutGrantDefault(list[i])
+	}
 	b.list, b.loaded = list, true
 	return true
 }
 
-// Save writes the records, the ones past Keep (and past Max) dropped first; the caller holds the lock.
+// todoOpenReader is the optional Host capability that answers whether a question-to-do is still open
+// in the todo store. AskTodo records only hold history; AskerClosedAt survives an owner reopen, so its
+// timestamp alone cannot tell a closed ask from one the owner reopened.
+type todoOpenReader interface {
+	AskTodoStillOpen(ctx context.Context, id string) (open, known bool)
+}
+
+// askTodoOpen reports whether record a is currently open. Answered/Dropped are settled at once; an
+// asker-closed record is settled only when its to-do is known closed. Unknown or missing readers are
+// treated as open so we never evict an ask that might still be waiting on the owner.
+func askTodoOpen(ctx context.Context, h Host, a AskTodo) bool {
+	if !a.AnsweredAt.IsZero() || !a.DroppedAt.IsZero() {
+		return false
+	}
+	if a.AskerClosedAt.IsZero() {
+		return true
+	}
+	r, ok := h.(todoOpenReader)
+	if !ok {
+		return true
+	}
+	open, known := r.AskTodoStillOpen(ctx, string(a.TodoID))
+	if !known {
+		return true
+	}
+	return open
+}
+
+// Save writes the records: settled records past Keep are dropped, and past Max settled records
+// oldest-first make room. Open questions stay ahead of settled ones and are retained past Keep, because
+// losing their record would orphan the ask conversation and erase its protection classification.
 func SaveAskTodos(ctx context.Context, h Host, b *AskTodoBook) error {
 	now := time.Now()
-	b.list = slices.DeleteFunc(b.list, func(a AskTodo) bool { return now.Sub(a.AskedAt) > Keep })
-	if n := len(b.list) - Max; n > 0 {
-		slices.SortStableFunc(b.list, func(x, y AskTodo) int { return x.AskedAt.Compare(y.AskedAt) })
-		b.list = slices.Delete(b.list, 0, n)
+	list := slices.Clone(b.list)
+	list = slices.DeleteFunc(list, func(a AskTodo) bool { return !askTodoOpen(ctx, h, a) && now.Sub(a.AskedAt) > Keep })
+	if len(list) > Max {
+		settled := make([]int, 0, len(list))
+		for i := range list {
+			if !askTodoOpen(ctx, h, list[i]) {
+				settled = append(settled, i)
+			}
+		}
+		slices.SortStableFunc(settled, func(i, j int) int {
+			return list[i].AskedAt.Compare(list[j].AskedAt)
+		})
+		drop := make(map[int]bool, len(settled))
+		over := len(list) - Max
+		for _, i := range settled {
+			if len(drop) >= over {
+				break
+			}
+			drop[i] = true
+		}
+		if len(drop) > 0 {
+			kept := make([]AskTodo, 0, len(list)-len(drop))
+			for i := range list {
+				if !drop[i] {
+					kept = append(kept, list[i])
+				}
+			}
+			list = kept
+		}
+		if len(list) > Max {
+			h.Logf("ask_user to-dos: %d open records kept past the %d cap; settled records are evicted first", len(list), Max)
+		}
 	}
-	st := h.Store()
-	if st == nil {
-		return nil
+	if st := h.Store(); st != nil {
+		toStore := list
+		if toStore == nil {
+			toStore = []AskTodo{}
+		}
+		if err := st.PutSetting(ctx, Key, toStore); err != nil {
+			return err
+		}
 	}
-	list := b.list
-	if list == nil {
-		list = []AskTodo{}
-	}
-	return st.PutSetting(ctx, Key, list)
+	b.list = list
+	return nil
 }
 
 // Index is the position of to-do id's record in the book, -1 when it has none; the caller holds the lock.
@@ -207,9 +270,8 @@ func AskerClosed(b *AskTodoBook, id string, now time.Time) (prev AskTodo, ok boo
 	return prev, true
 }
 
-// ReadRun reads to-do id's run identity for an answer (nil for a drop): the root's own read, with its errTodoNotFound
-// tolerance for a row an interleaving terminal action removed (#24072). answered says whether the claim is one.
-type ReadRun func(ctx context.Context, id string, answered bool) (run *db.TodoRun, err error)
+// ReadRun reads a to-do's run identity for an answer.
+type ReadRun func(ctx context.Context, id string) (*db.TodoRun, error)
 
 // Claim claims the telling of to-do id's question (answered: the owner's call, else that it was dropped), written
 // before it is told, and returns the record as it was before the claim. claimed is false when it is no such to-do, it
@@ -222,7 +284,11 @@ func Claim(ctx context.Context, h Host, b *AskTodoBook, id string, answered, inl
 	}
 	var run *db.TodoRun
 	if answered && readRun != nil {
-		if run, err = readRun(ctx, id, true); err != nil {
+		// A terminal action can remove the row before the answer claims it.
+		// Let the ordinary claim guard reject that stale answer (#24072).
+		if run, err = readRun(ctx, id); errors.Is(err, db.ErrTodoNotFound) {
+			run = nil
+		} else if err != nil {
 			return AskTodo{}, false, err
 		}
 	}
@@ -254,9 +320,20 @@ func Claim(ctx context.Context, h Host, b *AskTodoBook, id string, answered, inl
 func Settle(ctx context.Context, h Host, b *AskTodoBook, id string, sent bool, tree func()) {
 	b.Lock()
 	defer b.Unlock()
+	if !LoadAskTodos(ctx, h, b) {
+		return
+	}
+	prev, ok := FindAskTodo(b, id)
+	if !ok {
+		return
+	}
 	if SettleAskTodo(b, id, sent, time.Now()) {
 		if err := SaveAskTodos(ctx, h, b); err != nil {
 			h.Logf("ask_user to-do %s: save: %v", id, err)
+			if !sent {
+				RestoreAskClaim(b, id, prev)
+			}
+			return
 		}
 		if tree != nil {
 			tree()
@@ -314,6 +391,9 @@ func FindAskTodoRecordChecked(ctx context.Context, h Host, b *AskTodoBook, id st
 func MarkAskerClosed(ctx context.Context, h Host, b *AskTodoBook, id string, tree func()) {
 	b.Lock()
 	defer b.Unlock()
+	if !LoadAskTodos(ctx, h, b) {
+		return
+	}
 	prev, ok := AskerClosed(b, id, time.Now())
 	if !ok {
 		return
@@ -348,10 +428,56 @@ func (a AskTodo) ProtectedBy(ix proto.Interaction) bool {
 		a.CardSource == cardSourceIrreversible || a.CardSource == cardSourceOutward || !a.Deadline.IsZero() && !a.Reversible
 }
 
-// Confirmed: the question is one the owner must confirm before it closes (the record's own protection, or, for one
-// from before it was kept, the deadline and card source rule).
+// IsOutward: the question asks about something others see (replying in a chat, an outward send), not an
+// irreversible or spending action. Closing it is reversible and executes nothing itself, so the asking
+// conversation may retire a verified stale outward question directly; only the owner-facing card's old
+// protection rule treated it like an irreversible one.
+func (a AskTodo) IsOutward() bool {
+	switch a.CardSource {
+	case "decision_outward", "plan_outward", "settings_outward", "ask_escalated_outward", "outward_write":
+		return true
+	}
+	return false
+}
+
+// WhyOwner restores the decision risk class the ask_user card carried before it expired into a question-to-do.
+// Hydration needs it for the overview digest's hard hints and the web's detail-review gate.
+func (a AskTodo) WhyOwner() string {
+	switch a.CardSource {
+	case cardSourceOutward:
+		return "visible_to_others"
+	case cardSourceIrreversible, cardSourcePlanMoney:
+		return "irreversible"
+	case "decision_owner_knows":
+		return "only_owner_knows"
+	case "decision_direction":
+		return "priority"
+	}
+	return ""
+}
+
+// HardProtected: the question closes only after the owner confirms. Irreversible, money, secret/form and
+// an irreversible deadline are hard; outward questions are soft and handled by IsOutward.
+func (a AskTodo) HardProtected() bool {
+	if !a.Deadline.IsZero() && !a.Reversible {
+		return true
+	}
+	switch a.CardSource {
+	case "decision_irreversible", "plan_money", "secret_form", "plan_irreversible", "settings_irreversible",
+		"settings_in_person", "owner_irreversible", "owner_money", "owner_in_person", "spending_cap", "outward_write":
+		return true
+	}
+	if a.IsOutward() {
+		return false
+	}
+	// Records from before CardSource was kept, or protected without a known source, stay conservative.
+	return a.Protected
+}
+
+// Confirmed: the question is one the owner must confirm before it closes. Outward verification questions
+// are not in this set: closing one executes no outward action and the owner can reopen it.
 func (a AskTodo) Confirmed() bool {
-	return a.Protected || Irreversible(a.Deadline, a.Reversible, a.CardSource)
+	return a.HardProtected()
 }
 
 // Questions are the questions as one line's texts, each trimmed, as the record keeps them.

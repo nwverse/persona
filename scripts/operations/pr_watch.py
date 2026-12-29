@@ -500,10 +500,43 @@ def finding_anchor(finding):
     return (finding.get("path"), finding.get("line"), finding.get("severity"))
 
 
+def _manual_parking_category(finding):
+    """Explicit manual-parking category, or None for repairable/legacy findings."""
+    category = finding_category(finding)
+    return category if category in MANUAL_REPAIR_CATEGORIES else None
+
+
+def _legacy_manual_p1(finding):
+    """A legacy P1 without a category must stop for manual resolution (#40472)."""
+    return finding_category(finding) is None and finding.get("severity") == "P1"
+
+
+def _merge_finding_collision(first, second):
+    """Conservatively merge two findings sharing an anchor without mutating either.
+
+    Explicit manual-parking categories win in the deterministic order
+    ``architecture`` > ``admission`` > ``product``. A legacy uncategorized P1
+    also stays manual: a ``code`` or ``test`` duplicate can never rewrite it
+    into an auto-repairable finding. The first finding's order and text are
+    preserved, matching the #11738 re-review dedupe contract.
+    """
+    merged = dict(first)
+    first_manual = _manual_parking_category(first)
+    second_manual = _manual_parking_category(second)
+    for category in MANUAL_REPAIR_CATEGORIES:
+        if category in (first_manual, second_manual):
+            merged["category"] = category
+            return merged
+    if _legacy_manual_p1(first) or _legacy_manual_p1(second):
+        merged.pop("category", None)
+        return merged
+    return merged
+
+
 def merge_finding_lists(first, second):
-    """Preserve order and deduplicate findings by their anchor."""
+    """Preserve order and deduplicate findings by anchor, never losing manual parking."""
     result = []
-    seen = set()
+    by_anchor = {}
     items = []
     for collection in (first, second):
         if isinstance(collection, (list, tuple)):
@@ -512,9 +545,11 @@ def merge_finding_lists(first, second):
         if not valid_finding(finding):
             continue
         anchor = finding_anchor(finding)
-        if anchor in seen:
+        if anchor in by_anchor:
+            index = by_anchor[anchor]
+            result[index] = _merge_finding_collision(result[index], finding)
             continue
-        seen.add(anchor)
+        by_anchor[anchor] = len(result)
         result.append(finding)
     return result
 

@@ -113,6 +113,9 @@ data class PersonaPalette(
     /** The reply's inline code ink, at the same step toward secondary text as on the web. */
     val replyCodeInk: Color get() = lerp(ink, ink2, 0.45f)
 
+    /** Small, meaningful labels on translucent rows need more contrast than decorative marks. */
+    val detailInk: Color get() = if (ink2.alpha < 1f) lerp(ink, ink2, 0.65f) else ink2
+
     /** Strings in a Lark code block (#934): the style's added-line green, so it follows light / dark and the style. */
     val codeString: Color get() = codeStringOverride ?: diffAdd
     /** Numbers in a Lark code block (#934): the style's caution text, so it follows light / dark, the style and theme packages. */

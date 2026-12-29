@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -484,7 +483,8 @@ func TestReadTurnOverTheBus(t *testing.T) {
 		{ID: "a4", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "the whole…", FullSize: 16},
 	}}
 	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return &memStore{} }, Logf: testLogf(t)}))
-	rd, err := s.readTurn(context.Background(), &channel.Run{MachineID: "server", SessionID: "s1", MsgIDs: []string{"wechat-1"}})
+	run := &channel.Run{MachineID: "server", SessionID: "s1", MsgIDs: []string{"wechat-1"}}
+	rd, err := s.transcript(run).ReadTurn(context.Background(), run)
 	if err != nil || !rd.Found || rd.Answer != "the whole answer" || rd.Last != 4 {
 		t.Fatalf("%+v %v", rd, err)
 	}
@@ -603,24 +603,6 @@ func TestChannelsReadFailureNeverOverwrites(t *testing.T) {
 	_, _ = store.Setting(ctx, botStateKey, &bot)
 	if !slices.Contains(bot.Seen, "om_new") || bot.Pairing == nil || *bot.Pairing != pairing || bot.Threads["om_old"] == nil {
 		t.Fatalf("the chat's state: %s", stored()[botStateKey])
-	}
-}
-
-// The bot's cards and lines read in the user's language; without one they are Chinese.
-func TestBotTextInLanguages(t *testing.T) {
-	yes := true
-	if got := resolutionText(i18n.En, proto.Interaction{}, proto.Resolution{Approve: &yes, Mode: "acceptEdits"}); got != "Approved, auto-accepting edits" {
-		t.Fatal(got)
-	}
-	if got := resolutionText("", proto.Interaction{}, proto.Resolution{Approve: &yes}); got != "已批准" {
-		t.Fatal(got)
-	}
-	bash := proto.Item{Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./..."}`)}
-	if got := turnread.BotStep(i18n.Ja, bash); got != "実行 `go test ./...`" {
-		t.Fatal(got)
-	}
-	if err := botAllowed(i18n.Ja, FeishuFeatures{}, botTarget{Kind: targetMain}); err == nil || !strings.Contains(err.Error(), "Larkボット") {
-		t.Fatal(err)
 	}
 }
 
@@ -753,19 +735,6 @@ func TestFeishuOpenButtonNeedsAWebAddress(t *testing.T) {
 		if hasLink && !strings.Contains(card, `"default_url":"https://hub.example.com/persona/a1"`) {
 			t.Fatalf("link %s", card)
 		}
-	}
-}
-
-// A turn that ended without words says why, when the conversation says; otherwise the plain line as before.
-func TestEmptyAnswerSaysWhyItStopped(t *testing.T) {
-	if got := emptyAnswer("zh-Hans", "API 错误：overloaded"); got != "这一轮没有文字回答就停了：API 错误：overloaded" {
-		t.Fatalf("with a reason: %q", got)
-	}
-	if got := emptyAnswer("zh-Hans", " "); got != "（这一轮没有文字回答）" {
-		t.Fatalf("without: %q", got)
-	}
-	if got := emptyAnswer("en", "已中断"); !strings.Contains(got, "stopped without a text answer: 已中断") {
-		t.Fatalf("en: %q", got)
 	}
 }
 
@@ -1065,7 +1034,7 @@ func TestNewConversationsFirstMessageFoldedIsAnswered(t *testing.T) {
 	if len(runs) != 1 || runs[0].ID != "fb_om2" || len(runs[0].Folded) != 1 {
 		t.Fatalf("runs %+v", runs)
 	}
-	rd, err := s.readTurn(context.Background(), &runs[0])
+	rd, err := s.transcript(&runs[0]).ReadTurn(context.Background(), &runs[0])
 	if err != nil || !rd.Found || rd.Answer != "first answer\n\nsecond answer" {
 		t.Fatalf("%+v %v", rd, err)
 	}

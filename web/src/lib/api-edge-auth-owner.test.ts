@@ -98,6 +98,38 @@ describe("proxy authentication and request ownership", () => {
     expect(unauthorized).toHaveBeenCalledOnce(); expect(edge.reload).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [401, "WWW-Authenticate"],
+    [407, "Proxy-Authenticate"],
+  ] as const)("recovers a JSON %i challenge on shared GET and owned DELETE without signing out", async (status, header) => {
+    for (const start of [() => api("/machines", { timeout: 0 }).catch((error: Error) => error), ownedDelete]) {
+      edge.reload.mockClear();
+      const pending = start();
+      answer(Response.json({ error: "auth_required" }, { status, headers: { [header]: 'Bearer realm="proxy"' } }));
+      expect(await pending).toMatchObject({ status });
+      expect(edge.reload).toHaveBeenCalledOnce();
+      expect(unauthorized).not.toHaveBeenCalled();
+    }
+  });
+
+  it("ignores a JSON challenge for a retired request owner", async () => {
+    const pending = ownedDelete(() => false);
+    answer(Response.json({ error: "auth_required" }, { status: 401, headers: { "WWW-Authenticate": "Bearer" } }));
+    expect(await pending).toMatchObject({ status: 401 });
+    expect(edge.reload).not.toHaveBeenCalled();
+    expect(unauthorized).not.toHaveBeenCalled();
+  });
+
+  it("honors a marked Hub rejection even when a proxy adds a challenge", async () => {
+    const pending = ownedDelete();
+    answer(Response.json({ error: "unauthorized" }, { status: 401, headers: {
+      "WWW-Authenticate": "Bearer", "X-Persona-Auth": "rejected",
+    } }));
+    expect(await pending).toMatchObject({ status: 401 });
+    expect(unauthorized).toHaveBeenCalledOnce();
+    expect(edge.reload).not.toHaveBeenCalled();
+  });
+
   it("keeps a validated 304 out of proxy and 401 recovery", async () => {
     const metadata = vi.fn(), owner = credentialOwner();
     const pending = api("/machines", { token: getToken(), tokenOwner: owner, isAuthContextCurrent: () => true,
@@ -106,5 +138,53 @@ describe("proxy authentication and request ownership", () => {
     expect(await pending).toEqual({});
     expect(metadata).toHaveBeenCalledOnce(); expect(metadata.mock.calls[0]![1]).toBe(304);
     expect(edge.reload).not.toHaveBeenCalled(); expect(unauthorized).not.toHaveBeenCalled();
+  });
+
+  it.each(["redirect", "html401"])("does not dispatch persona:edge-auth-expired for a stale manager or retired token %s response", async (kind) => {
+    const onExpired = vi.fn();
+    window.addEventListener("persona:edge-auth-expired", onExpired);
+    try {
+      const switchedManager = ownedDelete();
+      chooseManager("work");
+      answer(proxy(kind));
+      expect(await switchedManager).toBeInstanceOf(Error);
+
+      chooseManager(null);
+      const switchedToken = ownedDelete(() => true);
+      setToken("synthetic-b");
+      answer(proxy(kind));
+      expect(await switchedToken).toBeInstanceOf(Error);
+
+      const retiredContext = api("/machines", { token: "synthetic-probe", timeout: 0, isAuthContextCurrent: () => false }).catch((error: Error) => error);
+      answer(proxy(kind));
+      expect(await retiredContext).toBeInstanceOf(Error);
+
+      expect(edge.reload).not.toHaveBeenCalled();
+      expect(onExpired).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("persona:edge-auth-expired", onExpired);
+    }
+  });
+
+  it("delegates edge-auth expiry notification to reloadForSignIn without duplicating persona:edge-auth-expired", async () => {
+    const onExpired = vi.fn();
+    window.addEventListener("persona:edge-auth-expired", onExpired);
+    try {
+      edge.reload.mockReturnValueOnce(false);
+      const suppressed = ownedDelete();
+      answer(proxy("redirect"));
+      expect(await suppressed).toBeInstanceOf(Error);
+      expect(edge.reload).toHaveBeenCalledTimes(1);
+      expect(onExpired).not.toHaveBeenCalled();
+
+      edge.reload.mockReturnValueOnce(true);
+      const reloaded = ownedDelete();
+      answer(proxy("redirect"));
+      expect(await reloaded).toBeInstanceOf(Error);
+      expect(edge.reload).toHaveBeenCalledTimes(2);
+      expect(onExpired).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("persona:edge-auth-expired", onExpired);
+    }
   });
 });

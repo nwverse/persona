@@ -14,13 +14,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // Project-todo roles and scope states.
@@ -100,10 +101,10 @@ type ProjectTodoCredential struct {
 }
 
 var (
-	reSourceKey = regexp.MustCompile(`^ledger-issue:[1-9][0-9]{0,8}$`)
-	reHex64     = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	reOpID      = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	reInstance  = regexp.MustCompile(`^pti_[0-9a-f]{16,64}$`)
+	reSourceKey = lazyre.New(`^ledger-issue:[1-9][0-9]{0,8}$`)
+	reHex64     = lazyre.New(`^[0-9a-f]{64}$`)
+	reOpID      = lazyre.New(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	reInstance  = lazyre.New(`^pti_[0-9a-f]{16,64}$`)
 )
 
 // ValidSourceKey says whether k is ledger-issue:<n> with n in ^[1-9][0-9]{0,8}$.
@@ -722,7 +723,7 @@ func lockTodoShare(ctx context.Context, tx pgx.Tx, id string) (*TodoRow, error) 
 		return nil, nil
 	}
 	var one int
-	err := tx.QueryRow(ctx, `SELECT 1 FROM todos WHERE id = $1 FOR SHARE`, id).Scan(&one)
+	err := tx.QueryRow(ctx, `SELECT 1 FROM `+todosTable+` WHERE id = $1 FOR SHARE`, id).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -999,7 +1000,7 @@ func (d *DB) CreateProjectTodo(ctx context.Context, in ProjectTodoCreate) (Proje
 			}
 			gone := hm != nil && hm.Closed
 			if hm != nil && !gone { // the holder's row may be gone unrecorded; its next reader closes it
-				if err := tx.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM todos t JOIN project_todo_instances i ON i.todo_id = t.id
+				if err := tx.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM `+todosTable+` t JOIN project_todo_instances i ON i.todo_id = t.id
 					AND i.todo_created_at = t.created_at WHERE t.id = $1)`, hm.TodoID).Scan(&gone); err != nil {
 					return err
 				}
@@ -1024,7 +1025,7 @@ func (d *DB) CreateProjectTodo(ctx context.Context, in ProjectTodoCreate) (Proje
 		}
 		instance := "pti_" + randomHex(16)
 		if _, err := tx.Exec(ctx, `INSERT INTO project_todo_instances (todo_id, instance_id, scope_id, tracked_digest, tracked_project, todo_created_at)
-			SELECT t.id, $2, $3, `+trackedDigest+`, t.project, t.created_at FROM todos t WHERE t.id = $1`, row.ID, instance, s.ID); err != nil {
+			SELECT t.id, $2, $3, `+trackedDigest+`, t.project, t.created_at FROM `+todosTable+` t WHERE t.id = $1`, row.ID, instance, s.ID); err != nil {
 			return err
 		}
 		via := "create"
@@ -1287,7 +1288,7 @@ func (d *DB) UpdateHooks(scopeID string, in ProjectTodoUpdate, res *ProjectTodoU
 					return reject("reopen_unsupported", nil)
 				case cur.DoneAt == nil:
 					var deps bool
-					if err := tx.QueryRow(ctx, `SELECT $2 <> '' OR cardinality($3::text[]) > 0 OR EXISTS (SELECT 1 FROM todos
+					if err := tx.QueryRow(ctx, `SELECT $2 <> '' OR cardinality($3::text[]) > 0 OR EXISTS (SELECT 1 FROM `+todosTable+`
 						WHERE part_of = $1 OR $1 = ANY(after_ids))`, cur.ID, cur.PartOf, nonNilIDs(cur.After)).Scan(&deps); err != nil {
 						return err
 					}

@@ -22,8 +22,8 @@ const (
 	EditedCommandWrapSuffix = " >&2; exit \"$__persona_rc\")"
 )
 
-// GateBodyMax bounds an edited JSON body. It matches the proxy request body limit.
-const GateBodyMax = 4 << 20
+// gateBodyMax bounds an edited JSON body. It matches the proxy request body limit.
+const gateBodyMax = 4 << 20
 
 // WrapEditedCommandWithErrorNotice wraps an already-validated rewritten Bash command so that exit 0 leaves
 // stdout/stderr completely unchanged, while any non-zero exit prints the owner's approved edited_text notice to
@@ -100,7 +100,7 @@ func BuildEditedLarkBody(oldBody, edited string) (map[string]json.RawMessage, st
 	if err != nil {
 		return nil, "", nil, err
 	}
-	if len(rewrittenBody) > GateBodyMax {
+	if len(rewrittenBody) > gateBodyMax {
 		return nil, "", nil, fmt.Errorf("the edited body exceeds the maximum allowed size")
 	}
 	return oldFields, originalText, rewrittenBody, nil
@@ -120,15 +120,15 @@ func VerifyEditedLarkBody(oldFields map[string]json.RawMessage, newBody, edited 
 			continue
 		}
 		after, present := newFields[key]
-		if !present || !CompactJSONEqual(before, after) {
+		if !present || !compactJSONEqual(before, after) {
 			return fmt.Errorf("the edited body changed a field other than text")
 		}
 	}
 	return nil
 }
 
-// CompactJSONEqual reports whether two raw JSON values are equal after compacting whitespace.
-func CompactJSONEqual(a, b json.RawMessage) bool {
+// compactJSONEqual reports whether two raw JSON values are equal after compacting whitespace.
+func compactJSONEqual(a, b json.RawMessage) bool {
 	if bytes.Equal(a, b) {
 		return true
 	}
@@ -160,4 +160,47 @@ func EditableSplice(command string, old LarkCall, start, end int, body string) (
 		return "", false
 	}
 	return command[:start] + osproc.ShellQuote(body) + command[end:], true
+}
+
+// EditableLarkCall reports whether command is a single static, authenticated send or reply call whose JSON body
+// carries a single editable top-level text field, and returns the call, the byte span of its literal body word, and
+// the original text.
+func EditableLarkCall(cfg proto.AssistantLark, command, cwd string, risk LarkRisk, extraPATH LarkExtraPATH) (LarkCall, int, int, string, bool) {
+	if !LarkLoneGateCall(command, cfg.Gates) {
+		return LarkCall{}, 0, 0, "", false
+	}
+	v := ClassifyLarkWith(command, cfg.Gates, cwd, risk, extraPATH)
+	if v.Deny != "" || v.Other || v.Unparsed || v.Unknown || v.Unsure || len(v.Calls) != 1 {
+		return LarkCall{}, 0, 0, "", false
+	}
+	c := v.Calls[0]
+	if c.CLI || c.Gate < 0 || c.Gate >= len(cfg.Gates) || cfg.Gates[c.Gate].Auth == nil || c.RelFile || c.FileBody || c.DataInQuery || c.QueryUnknown {
+		return LarkCall{}, 0, 0, "", false
+	}
+	if kind, _, _ := LarkMessageTarget(c); kind == "" {
+		return LarkCall{}, 0, 0, "", false
+	}
+	_, original, ok := EditableTextFields(c.Body)
+	if !ok {
+		return LarkCall{}, 0, 0, "", false
+	}
+	tree, err := syntax.NewParser().Parse(strings.NewReader(command), "")
+	if err != nil || len(tree.Stmts) != 1 {
+		return LarkCall{}, 0, 0, "", false
+	}
+	type bodySpan struct{ start, end int }
+	var spans []bodySpan
+	syntax.Walk(tree.Stmts[0], func(node syntax.Node) bool {
+		if w, ok := node.(*syntax.Word); ok {
+			value, dynamic := ExecutionWord(w)
+			if !dynamic && value == c.Body {
+				spans = append(spans, bodySpan{int(w.Pos().Offset()), int(w.End().Offset())})
+			}
+		}
+		return true
+	})
+	if len(spans) != 1 {
+		return LarkCall{}, 0, 0, "", false
+	}
+	return c, spans[0].start, spans[0].end, original, true
 }

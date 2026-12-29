@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from "vitest";
-import { COMPOSER_INPUT, focusTaken, lostWith } from "./dock-focus";
+import { COMPOSER_INPUT, focusTaken, isComposerTypingKey, lostWith } from "./dock-focus";
 
 afterEach(() => {
   document.body.innerHTML = "";
@@ -60,5 +60,36 @@ describe("focusTaken (#11237)", () => {
     expect(focusTaken(at("in-dialog"), own)).toBe(true);
     expect(focusTaken(at("plain"), own)).toBe(false);
     expect(document.querySelector(COMPOSER_INPUT)).toBe(own);
+  });
+});
+
+describe("a chat hosted inside the narrow side panel dialog", () => {
+  it("does not treat the hosting panel as an overlay above the composer, but yields to a nested menu or dialog above it", () => {
+    document.body.innerHTML = `<aside data-side-panel role="dialog" aria-modal="true" aria-label="Agent">
+      <div id="composer"><textarea id="own" data-composer-input></textarea><button id="panel-btn">Panel</button></div>
+    </aside>`;
+    const own = document.getElementById("own")!;
+    const panelBtn = document.getElementById("panel-btn")!;
+    const typingKey = () => new KeyboardEvent("keydown", { key: "a" });
+    expect(isComposerTypingKey(typingKey(), own)).toBe(true);
+    expect(focusTaken(panelBtn, own)).toBe(false);
+
+    const menu = document.createElement("div");
+    menu.setAttribute("role", "menu");
+    const item = document.createElement("button");
+    menu.append(item);
+    own.parentElement!.append(menu);
+    expect(isComposerTypingKey(typingKey(), own)).toBe(false);
+    expect(focusTaken(item, own)).toBe(true);
+    menu.remove();
+
+    const above = document.createElement("div");
+    above.setAttribute("role", "dialog");
+    above.setAttribute("aria-modal", "true");
+    const aboveBtn = document.createElement("button");
+    above.append(aboveBtn);
+    document.body.append(above);
+    expect(isComposerTypingKey(typingKey(), own)).toBe(false);
+    expect(focusTaken(aboveBtn, own)).toBe(true);
   });
 });

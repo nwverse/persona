@@ -116,3 +116,17 @@ func TestVisitorProcessIsKeptAsLastListed(t *testing.T) {
 		t.Errorf("what was kept since the record was read is now %q", n.kept)
 	}
 }
+
+func TestOwnPi(t *testing.T) {
+	for _, c := range []struct {
+		agent, runtime string
+		want           bool
+	}{
+		{"pi", "pi-4242", true}, {"pi", "pi", true}, {"", "pi", true},
+		{"pi", "pi-web", false}, {"pi", "pi-files", false}, {"", "pi-web", false}, {"", "pi-4242", false}, {"claude", "pi", false}, {"", "kiro", false}, {"", "", false},
+	} {
+		if got := OwnPi(c.agent, c.runtime); got != c.want {
+			t.Errorf("agent %q of runtime %q: %v", c.agent, c.runtime, got)
+		}
+	}
+}

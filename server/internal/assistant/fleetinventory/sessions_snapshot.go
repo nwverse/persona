@@ -21,6 +21,64 @@ type AtomicSessionSnapshotter interface {
 	AtomicSessionsSnapshot([]proto.Session, string) ([]proto.Session, bool, bool)
 }
 
+// AtomicSessionStateSnapshotter is an opt-in interface for test doubles that return a session
+// list, whether the current live connection has supplied a snapshot, and whether that exact
+// snapshot is complete under one lock.
+type AtomicSessionStateSnapshotter interface {
+	AtomicSessionsSnapshotState([]proto.Session, string) ([]proto.Session, bool, bool, bool)
+}
+
+// VersionedSessionSource is an opt-in interface for test doubles that expose a
+// monotonic fleet-wide version counter advanced whenever any machine's session list
+// or connection completeness state changes. Production *devices.Devices is dispatched
+// by concrete type so wrappers embedding *devices.Devices never inherit its version.
+type VersionedSessionSource interface {
+	AtomicFleetSessionsVersion() uint64
+}
+
+// FleetSessionsVersion returns the monotonic fleet session version when devs tracks
+// one (such as production *devices.Devices), or 0 when version tracking is unavailable.
+func FleetSessionsVersion(devs SessionListSource) uint64 {
+	if real, ok := devs.(*devices.Devices); ok {
+		return real.FleetSessionsVersion()
+	}
+	if v, ok := devs.(VersionedSessionSource); ok {
+		return v.AtomicFleetSessionsVersion()
+	}
+	return 0
+}
+
+// DeviceSessionsComplete reports whether machine exists in devs and its current
+// session list snapshot is complete enough to prune absent state marks, without
+// cloning machine's session slice when devs is a concrete *devices.Devices.
+func DeviceSessionsComplete(devs SessionListSource, machine string) (found, ready bool) {
+	if real, ok := devs.(*devices.Devices); ok {
+		found, _, complete := real.CurrentConnectionState(machine)
+		return found, !found || complete
+	}
+	if snap, ok := devs.(AtomicSessionSnapshotter); ok {
+		_, found, complete := snap.AtomicSessionsSnapshot(nil, machine)
+		return found, !found || complete
+	}
+	_, found = devs.Sessions(machine)
+	if !found {
+		return false, true
+	}
+	return true, CurrentConnectionFresh(devs, machine)
+}
+
+// DeviceSessionsState reports whether machine exists in devs, whether its current live
+// connection has supplied a snapshot, and whether that snapshot is complete, without
+// cloning machine's session slice when devs is a concrete *devices.Devices.
+func DeviceSessionsState(devs SessionListSource, machine string) (found, listed, ready bool) {
+	if real, ok := devs.(*devices.Devices); ok {
+		found, listed, complete := real.CurrentConnectionState(machine)
+		return found, !found || listed, !found || complete
+	}
+	_, found, listed, ready = SnapshotDeviceSessionsState(devs, nil, machine)
+	return found, listed, ready
+}
+
 // CurrentConnectionFresh reports whether machine has a live node connection that has
 // listed sessions outside any reconnect/warm/reload grace window.
 func CurrentConnectionFresh(devs SessionListSource, machine string) bool {
@@ -69,4 +127,26 @@ func SnapshotDeviceSessions(devs SessionListSource, dst []proto.Session, machine
 		return list, false, true
 	}
 	return list, true, CurrentConnectionFresh(devs, machine)
+}
+
+// SnapshotDeviceSessionsState reads machine's sessions together with whether the current live
+// connection has supplied a snapshot (listed) and whether that exact snapshot is complete enough
+// to prune absent state marks (complete).
+func SnapshotDeviceSessionsState(devs SessionListSource, dst []proto.Session, machine string) ([]proto.Session, bool, bool, bool) {
+	if real, ok := devs.(*devices.Devices); ok {
+		list, found, listed, complete := real.AppendSessionsSnapshotState(dst, machine)
+		return list, found, !found || listed, !found || complete
+	}
+	if snap, ok := devs.(AtomicSessionStateSnapshotter); ok {
+		list, found, listed, complete := snap.AtomicSessionsSnapshotState(dst, machine)
+		return list, found, !found || listed, !found || complete
+	}
+	list, found, complete := SnapshotDeviceSessions(devs, dst, machine)
+	if !found {
+		return list, false, true, true
+	}
+	if complete {
+		return list, true, true, true
+	}
+	return list, true, CurrentConnectionFresh(devs, machine), false
 }

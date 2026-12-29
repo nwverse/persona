@@ -2,12 +2,12 @@ package node
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -30,7 +30,7 @@ func (h *updateTerminalHost) PaneProcesses(context.Context, host.PaneRef) ([]int
 	return h.pids, h.processErr
 }
 
-func terminalUpdateFixture(t *testing.T) (*Node, nodeclient.UpdateInventoryTarget, *updateTerminalHost, *remoteFixture, updateProcess) {
+func terminalUpdateFixture(t *testing.T) (*Node, nodeclient.UpdateInventoryTarget, *updateTerminalHost, *remoteFixture, doctor.UpdateProcess) {
 	t.Helper()
 	n, target := updateInventoryFixture(t)
 	f, c := connectRemoteFixture(t, n, t.TempDir(), "terminal-source", remoteRaw)
@@ -40,7 +40,7 @@ func terminalUpdateFixture(t *testing.T) (*Node, nodeclient.UpdateInventoryTarge
 	h := &updateTerminalHost{inventoryHost: inventoryHost{bareHost: bareHost{kind: host.Herdr}},
 		agents: []host.Agent{{Agent: "codex", PaneID: "w1:p1", AgentStatus: "idle", AgentSession: &host.AgentSession{Kind: "id", Value: remoteRaw}}}, pids: []int{123}}
 	n.hosts = host.NewRegistry(h)
-	p := updateProcess{PID: 123, Signature: strings.Repeat("b", 64), RemoteEndpoint: c.spec.Endpoint, RemoteThread: remoteRaw}
+	p := doctor.UpdateProcess{PID: 123, Signature: strings.Repeat("b", 64), RemoteEndpoint: c.spec.Endpoint, RemoteThread: remoteRaw}
 	return n, target, h, f, p
 }
 
@@ -50,7 +50,7 @@ func TestUpdateTerminalAuthorityUsesRuntimeNotDisplay(t *testing.T) {
 	f.threads, f.ephemeral = []string{remoteRaw, remoteOther}, remoteOther
 	f.backgroundReply = map[string]any{"data": []any{map[string]any{"processId": "fixture-process", "command": "synthetic"}}}
 	f.mu.Unlock()
-	out, err := n.collectUpdateInventory(context.Background(), target, func(context.Context) ([]updateProcess, error) { return []updateProcess{p}, nil })
+	out, err := n.collectUpdateInventory(context.Background(), target, func(context.Context) ([]doctor.UpdateProcess, error) { return []doctor.UpdateProcess{p}, nil })
 	if err != nil || !out.Complete {
 		t.Fatalf("bound terminal: %+v %v", out, err)
 	}
@@ -73,7 +73,7 @@ func TestUpdateTerminalAuthorityRejectsIncompleteBinding(t *testing.T) {
 	for _, name := range []string{"claude", "unknown-session", "path-session", "thread", "endpoint", "embedded-client", "pid", "signature", "process-error", "duplicate-pane", "extra-agent-process", "old-api", "disconnected"} {
 		t.Run(name, func(t *testing.T) {
 			n, target, h, f, p := terminalUpdateFixture(t)
-			extra := []updateProcess{}
+			extra := []doctor.UpdateProcess{}
 			switch name {
 			case "claude":
 				h.agents[0].Agent = "claude"
@@ -96,7 +96,7 @@ func TestUpdateTerminalAuthorityRejectsIncompleteBinding(t *testing.T) {
 			case "duplicate-pane":
 				h.agents = append(h.agents, h.agents[0])
 			case "extra-agent-process":
-				extra = append(extra, updateProcess{PID: 456, Signature: "unknown"})
+				extra = append(extra, doctor.UpdateProcess{PID: 456, Signature: "unknown"})
 			case "old-api":
 				f.mu.Lock()
 				f.reject = "thread/backgroundTerminals/list"
@@ -106,7 +106,9 @@ func TestUpdateTerminalAuthorityRejectsIncompleteBinding(t *testing.T) {
 				f.hangup = "thread/read"
 				f.mu.Unlock()
 			}
-			out, err := n.collectUpdateInventory(context.Background(), target, func(context.Context) ([]updateProcess, error) { return append([]updateProcess{p}, extra...), nil })
+			out, err := n.collectUpdateInventory(context.Background(), target, func(context.Context) ([]doctor.UpdateProcess, error) {
+				return append([]doctor.UpdateProcess{p}, extra...), nil
+			})
 			if err == nil || out.Complete {
 				t.Fatalf("incomplete terminal became complete: %+v %v", out, err)
 			}
@@ -139,61 +141,16 @@ func TestUpdateTerminalAuthorityRechecksActivityAndBinding(t *testing.T) {
 				}
 			}
 			reads := 0
-			out, err := n.collectUpdateInventory(context.Background(), target, func(context.Context) ([]updateProcess, error) {
+			out, err := n.collectUpdateInventory(context.Background(), target, func(context.Context) ([]doctor.UpdateProcess, error) {
 				reads++
 				if name == "census" && reads == 2 {
 					p.Signature = "changed"
 				}
-				return []updateProcess{p}, nil
+				return []doctor.UpdateProcess{p}, nil
 			})
 			if err == nil || out.Complete {
 				t.Fatalf("changing terminal authority became complete: %+v %v", out, err)
 			}
 		})
-	}
-}
-
-func TestUpdateRemoteResumeRequiresExplicitUnambiguousArguments(t *testing.T) {
-	endpoint := "unix:///tmp/synthetic-control.sock"
-	for _, args := range [][]string{
-		{"/usr/bin/codex", "resume", "--remote", endpoint, remoteRaw},
-		{"codex", "--config=check_for_update_on_startup=false", "--remote", endpoint, "resume", remoteRaw},
-		{"codex", "--remote", endpoint, "resume", remoteRaw},
-		{"/usr/bin/codex", "--remote", endpoint, "--no-alt-screen", "resume", remoteRaw},
-	} {
-		got, thread := updateRemoteResume(args)
-		if got != endpoint || thread != remoteRaw {
-			t.Fatalf("explicit remote resume %v: %q %q", args, got, thread)
-		}
-	}
-	for _, args := range [][]string{
-		{"codex", "resume", "--remote", endpoint, "--last"},
-		{"codex", "--remote", endpoint, "resume", "--last"},
-		{"codex", "resume", "--remote", endpoint, "not-an-id"},
-		{"codex", "resume", "--remote", "wss://example.com", remoteRaw},
-		{"claude", "resume", "--remote", endpoint, remoteRaw},
-		{"codex", "--remote", "wss://example.com", "resume", remoteRaw},
-		{"claude", "--remote", endpoint, "resume", remoteRaw},
-	} {
-		if ep, id := updateRemoteResume(args); ep != "" || id != "" {
-			t.Fatalf("ambiguous command bound a source: %+v", args)
-		}
-	}
-}
-
-func TestUpdateDarwinArgvDoesNotReadEnvironmentOrLoseBoundaries(t *testing.T) {
-	args := []string{"/usr/bin/codex", "resume", "--remote", "unix:///tmp/a path.sock", remoteRaw}
-	data := make([]byte, 4)
-	binary.NativeEndian.PutUint32(data, uint32(len(args)))
-	data = append(data, []byte("/usr/bin/codex\x00\x00")...)
-	data = append(data, []byte(strings.Join(args, "\x00")+"\x00SECRET=synthetic\x00")...)
-	got, err := updateDarwinArgv(data)
-	if err != nil || strings.Join(got, "|") != strings.Join(args, "|") {
-		t.Fatalf("kernel argument boundaries lost: %+v %v", got, err)
-	}
-	for _, bad := range [][]byte{nil, data[:3], data[:8], data[:len(data)-20]} {
-		if _, err := updateDarwinArgv(bad); err == nil {
-			t.Fatal("truncated kernel arguments accepted")
-		}
 	}
 }

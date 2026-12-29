@@ -343,3 +343,40 @@ func TestAssistantLauncherCursorCapabilityGated(t *testing.T) {
 		t.Fatalf("effective assistant provider after apply = %q, want launcher.cursor", got)
 	}
 }
+
+// The assistant's model picker follows what the computer advertises, and says how to make Cursor ready when it does not.
+func TestCursorAssistantVerdictFollowsTheComputer(t *testing.T) {
+	s, f, _ := modelService(t)
+	f.devices = []assistantwire.Device{{ID: "server", Name: "Studio", Online: true, Reachable: true}}
+	verdict := func(assistant bool, machine string) proto.CombinationVerdict {
+		t.Helper()
+		st := s.ModelsConfigState()
+		st.ZshrcMu.Lock()
+		st.Zshrc = map[string][]proto.Launcher{"server": {{Name: "claude", Agent: "claude"},
+			{Name: "cursor", Agent: "cursor", Source: "zshrc", Assistant: assistant}}}
+		st.ZshrcSync = map[string]LauncherSync{"server": {Machine: "server", Name: "Studio"}}
+		st.ZshrcMu.Unlock()
+		code, body := launcherCall(t, f, "POST", "/api/v1/execution/validate",
+			`{"spec":{"runtime":"cursor","channel":"native:cursor"},"machine":"`+machine+`","purpose":"assistant"}`)
+		var v proto.CombinationVerdict
+		if err := json.Unmarshal([]byte(body), &v); code != http.StatusOK || err != nil {
+			t.Fatalf("validate = %d %s (%v)", code, body, err)
+		}
+		return v
+	}
+	for _, machine := range []string{"server", ""} {
+		if v := verdict(true, machine); v.Level == proto.CombinationBlocked {
+			t.Errorf("Cursor advertised, machine %q: blocked = %+v", machine, v)
+		}
+		if v := verdict(false, machine); v.Level != proto.CombinationBlocked || len(v.Reasons) == 0 || v.Reasons[0].Code != proto.ReasonNotAssistantCapable {
+			t.Errorf("Cursor not advertised, machine %q: verdict = %+v", machine, v)
+		}
+	}
+	v := verdict(false, "server")
+	if text := v.Reasons[0].Text; !strings.Contains(text, "Studio") || !strings.Contains(text, "cursor-agent") {
+		t.Errorf("reason = %q, want the computer and what to check there", text)
+	}
+	if len(v.Alternatives) == 0 {
+		t.Error("no alternative offered beside the refusal")
+	}
+}

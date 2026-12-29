@@ -1,10 +1,12 @@
 package models
 
 import (
+	"context"
 	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // Independent defaults for background work that would otherwise ride on the main conversation's model (#38845).
@@ -31,16 +33,30 @@ func TaskDefaultPurpose(taskID string) string {
 
 // SettingsModelGroupIDs returns the model-config purposes exposed through persona_settings (model_config.<id>).
 func SettingsModelGroupIDs() []string {
-	return append(slices.Clone(BackgroundModelGroupIDs), PurposeLarkAgent, PurposeLarkxGuest, PurposeLarkxGuestAgent, PurposeScheduleDefault, PurposeWorkoutReport)
+	return append(slices.Clone(BackgroundModelGroupIDs), PurposeAgent, PurposeLarkAgent, PurposeLarkxGuest, PurposeLarkxGuestAgent, PurposeScheduleDefault, PurposeWorkoutReport)
 }
 
 // IsConversationModelGroup reports whether id uses the conversation-override persona_settings contract:
 // sparse {provider, model, effort} edits, a provider string, or null to follow the parent purpose.
 func IsConversationModelGroup(id string) bool {
-	return id == PurposeLarkAgent || id == PurposeLarkxGuest || id == PurposeLarkxGuestAgent || id == PurposeScheduleDefault || id == PurposeWorkoutReport
+	return id == PurposeAgent || id == PurposeLarkAgent || id == PurposeLarkxGuest || id == PurposeLarkxGuestAgent || id == PurposeScheduleDefault || id == PurposeWorkoutReport
 }
 
 // taskBaselinePurpose says whether parent is a purpose a scheduled task's baseline may come from.
 func taskBaselinePurpose(parent string) bool {
 	return parent == "assistant" || parent == PurposeScheduleDefault || parent == PurposeWorkoutReport
+}
+
+// SelectTaskDefault applies the same backup chain as purposeBinding to the task's
+// already projected primary. Keep the admitted record and use the default's health
+// across tasks. Only dispatch claims a probe and must release it on abandonment.
+func (c *Component) SelectTaskDefault(ctx context.Context, taskID, machine string, primary assistantwire.ModelBinding, def ModelRecord, claimProbe bool) (assistantwire.ModelBinding, func()) {
+	p, _ := builtinModelPurpose(TaskDefaultPurpose(taskID))
+	p.MachineID = machine
+	backups := c.launcherFallbackChain(ctx, p, def)
+	b, sel := c.selectLauncherBackupCandidate(ctx, p, primary, backups, claimProbe, "")
+	if sel.probeToken == 0 {
+		return b, nil
+	}
+	return b, func() { c.purposeHealth.ReleaseProbe(sel.probeKey, sel.probeToken) }
 }

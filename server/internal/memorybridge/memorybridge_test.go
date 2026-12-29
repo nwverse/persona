@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"pgregory.net/rapid"
 )
 
 type fakeMemory struct {
@@ -319,6 +321,55 @@ func TestBriefLifeVisibilityFollowsPrivateSpace(t *testing.T) {
 	}
 	if len(privateResult.Analogies) != 2 {
 		t.Fatalf("private main lost an authorized life analogy: %+v", privateResult.Analogies)
+	}
+}
+
+func TestBriefPropagatesCallerScene(t *testing.T) {
+	cases := []struct {
+		name      string
+		space     string
+		domain    string
+		outward   bool
+		wantScene wire.MemoryCallerScene
+		wantPriv  bool
+	}{
+		{name: "main conversation", space: "", domain: "", outward: false, wantScene: wire.MemoryCallerSceneOwnerMain, wantPriv: true},
+		{name: "owner private life space", space: "life-space", domain: "life", outward: false, wantScene: wire.MemoryCallerSceneOwnerPrivateSpace, wantPriv: true},
+		{name: "named work space", space: "team-ops", domain: "work", outward: false, wantScene: wire.MemoryCallerSceneWorkSpace, wantPriv: false},
+		{name: "outward main fails closed to outward", space: "", domain: "", outward: true, wantScene: wire.MemoryCallerSceneOutward, wantPriv: false},
+		{name: "outward life space fails closed to outward", space: "life-space", domain: "life", outward: true, wantScene: wire.MemoryCallerSceneOutward, wantPriv: false},
+		{name: "outward work space uses outward", space: "team-ops", domain: "work", outward: true, wantScene: wire.MemoryCallerSceneOutward, wantPriv: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := &fakeMemory{briefResult: wire.MemoryTensionBriefResult{Mode: "on", Status: wire.MemoryTensionBriefStatusNoAnalogy}}
+			svc := newTestService(mem, newFakeReceipts())
+			grant, err := AuthorizeRead(nil, tc.space, tc.domain, "conv-scene", true, true, false, false, tc.outward)
+			if err != nil {
+				t.Fatalf("AuthorizeRead: %v", err)
+			}
+			if _, status, err := svc.Brief(context.Background(), grant, "Should we expand the release window?"); err != nil || status != BriefOK {
+				t.Fatalf("Brief status=%q err=%v", status, err)
+			}
+			if len(mem.briefParams) != 1 {
+				t.Fatalf("brief calls = %d, want 1", len(mem.briefParams))
+			}
+			got := mem.briefParams[0]
+			if got.CallerScene != tc.wantScene || got.IsOwnerPrivateSpace != tc.wantPriv {
+				t.Fatalf("Brief params caller_scene=%q is_owner_private_space=%v, want %q / %v",
+					got.CallerScene, got.IsOwnerPrivateSpace, tc.wantScene, tc.wantPriv)
+			}
+		})
+	}
+
+	// A raw grant without a valid caller scene fails closed to work_space (never empty).
+	mem := &fakeMemory{briefResult: wire.MemoryTensionBriefResult{Mode: "on", Status: wire.MemoryTensionBriefStatusNoAnalogy}}
+	svc := newTestService(mem, newFakeReceipts())
+	if _, status, err := svc.Brief(context.Background(), testGrant("team-ops", "conv-raw", false), "Should we expand the release window?"); err != nil || status != BriefOK {
+		t.Fatalf("raw grant Brief status=%q err=%v", status, err)
+	}
+	if len(mem.briefParams) != 1 || mem.briefParams[0].CallerScene != wire.MemoryCallerSceneWorkSpace {
+		t.Fatalf("raw grant caller_scene = %+v, want work_space", mem.briefParams)
 	}
 }
 
@@ -654,4 +705,90 @@ func TestConcurrentReplayDispatchesOnce(t *testing.T) {
 	if mem.feedbackCount() != 1 || sent != 1 || replayed != callers-1 {
 		t.Fatalf("calls=%d sent=%d replayed=%d", mem.feedbackCount(), sent, replayed)
 	}
+}
+
+func TestBriefFailsClosedOnUnknownPaddedAndImplicitLifeOrigins(t *testing.T) {
+	mem := &fakeMemory{briefResult: wire.MemoryTensionBriefResult{
+		Mode:   "on",
+		Status: wire.MemoryTensionBriefStatusOk,
+		Analogies: []wire.MemoryTensionBriefAnalogy{
+			{FrameID: "padded-life-domain", OriginSpace: "work", OriginDomain: " life ", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
+			{FrameID: "implicit-life-space", OriginSpace: "life", OriginDomain: "", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
+			{FrameID: "uppercase-life-space", OriginSpace: "LIFE", OriginDomain: "", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
+			{FrameID: "life-space-work-domain", OriginSpace: "life", OriginDomain: "work", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
+			{FrameID: "unknown-domain", OriginSpace: "work", OriginDomain: "medical", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
+			{FrameID: "life-personal-only", OriginSpace: "space-diary", OriginDomain: "work", LifePersonalOnly: true, MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
+			{FrameID: "padded-hidden-space", OriginSpace: "hidden ", OriginDomain: "work", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
+			{FrameID: "valid-work", OriginSpace: "work", OriginDomain: "work", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
+		},
+	}}
+	svc := newTestService(mem, newFakeReceipts())
+	result, status, err := svc.Brief(context.Background(), readGrant(t, "work", "conv-1"), "Should we cut scope for the release?")
+	if err != nil || status != BriefOK {
+		t.Fatalf("Brief status=%q err=%v", status, err)
+	}
+	if len(result.Analogies) != 1 || result.Analogies[0].FrameID != "valid-work" {
+		t.Fatalf("unexpected analogies survived non-private gate: %+v", result.Analogies)
+	}
+
+	// AuthorizeRead with uppercase/padded "life" slug and empty domain must resolve to domain "life" (ownerPrivate).
+	grant, err := AuthorizeRead(nil, "LIFE", "", "conv-life", true, true, false, false, false)
+	if err != nil || !grant.valid || grant.domain != "life" || !grant.ownerPrivate {
+		t.Fatalf("AuthorizeRead(LIFE, '') = (%+v, %v), want valid life private grant", grant, err)
+	}
+}
+
+func TestBriefOriginDomainAndSpaceBoundaryRapid(t *testing.T) {
+	spaceChoices := []string{"", "work", "life", "LIFE", "health", "HEALTH", "hidden", " hidden", "hidden ", " work "}
+	domainChoices := []string{"", "general", "work", "life", "LIFE", " life ", "health", " health ", "medical", "finance", "future"}
+	rapid.Check(t, func(rt *rapid.T) {
+		grantSpace := rapid.SampledFrom([]string{"", "work", "life"}).Draw(rt, "grant_space")
+		outward := rapid.Bool().Draw(rt, "outward")
+		grant, err := AuthorizeRead(nil, grantSpace, "", "conv-rapid", true, true, false, false, outward)
+		if err != nil {
+			rt.Fatalf("AuthorizeRead(%q, outward=%v): %v", grantSpace, outward, err)
+		}
+
+		n := rapid.IntRange(1, 6).Draw(rt, "n_analogies")
+		analogies := make([]wire.MemoryTensionBriefAnalogy, n)
+		for i := range n {
+			analogies[i] = wire.MemoryTensionBriefAnalogy{
+				FrameID:          wire.MemoryFrameID(string(rune('a' + i))),
+				OriginSpace:      rapid.SampledFrom(spaceChoices).Draw(rt, "origin_space"),
+				OriginDomain:     rapid.SampledFrom(domainChoices).Draw(rt, "origin_domain"),
+				LifePersonalOnly: rapid.Bool().Draw(rt, "life_personal_only"),
+				MismatchRisk:     "mismatch risk",
+				SourceRefs:       []string{"chats/allowed"},
+			}
+		}
+		mem := &fakeMemory{briefResult: wire.MemoryTensionBriefResult{
+			Mode:      "on",
+			Status:    wire.MemoryTensionBriefStatusOk,
+			Analogies: analogies,
+		}}
+		svc := newTestService(mem, newFakeReceipts())
+		result, status, err := svc.Brief(context.Background(), grant, "Should we split this work?")
+		if err != nil || status != BriefOK {
+			rt.Fatalf("Brief status=%q err=%v", status, err)
+		}
+		if len(result.Analogies) > briefAnalogyMost {
+			rt.Fatalf("Brief returned %d analogies, exceeds cap %d", len(result.Analogies), briefAnalogyMost)
+		}
+		for _, kept := range result.Analogies {
+			if kept.OriginSpace != strings.TrimSpace(kept.OriginSpace) {
+				rt.Fatalf("Brief kept whitespace-padded origin space: %+v", kept)
+			}
+			if strings.EqualFold(kept.OriginSpace, "hidden") || strings.EqualFold(kept.OriginSpace, "health") {
+				rt.Fatalf("Brief leaked blocked/hidden origin space: %+v", kept)
+			}
+			d := strings.ToLower(strings.TrimSpace(kept.OriginDomain))
+			if d != "" && d != "general" && d != "work" && d != "life" {
+				rt.Fatalf("Brief leaked unknown/blocked origin domain: %+v", kept)
+			}
+			isLife := kept.LifePersonalOnly || d == "life" || strings.EqualFold(kept.OriginSpace, "life")
+			if isLife && !grant.ownerPrivate {
+				rt.Fatalf("Brief leaked life analogy into non-private grant (space=%q outward=%v): %+v", grantSpace, outward, kept)
+			}
+		}
+	})
 }

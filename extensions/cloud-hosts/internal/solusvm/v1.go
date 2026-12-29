@@ -65,7 +65,7 @@ func NewV1(c V1Config) (core.Adapter, error) {
 		byLabel: map[string]v1Server{}, http: c.HTTP, now: c.Now, redact: &core.Redactor{}}
 	if a.http == nil {
 		pin := strings.TrimSpace(c.PinSHA256)
-		if pin != "" && !validPin(pin) {
+		if pin != "" && !core.ValidPin(pin) {
 			return nil, core.Failed("The certificate fingerprint is not a SHA-256 fingerprint (64 hex digits).")
 		}
 		a.http = core.NewHTTPClient(core.HTTPOptions{PinSHA256: pin})
@@ -130,7 +130,7 @@ func (a *v1Adapter) call(ctx context.Context, s v1Server, action string, write b
 	for k, v := range extra {
 		form[k] = v
 	}
-	req, err := http.NewRequest(http.MethodPost, a.endpoint, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, core.Failed("%s", core.T(core.Locale(ctx), "The SolusVM panel address is not a usable URL.",
 			"SolusVM 面板地址不是可用的网址。"))

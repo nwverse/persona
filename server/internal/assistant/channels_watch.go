@@ -97,11 +97,13 @@ func (s *Service) channelProgressTick(id string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	sink, _ := s.sinkFor(ctx, r.Channel)
+	ps, draws := sink.(channelProgress)
+	draws = draws && ps.draws(ctx, r)
 	c := &s.chans
 	c.mu.Lock()
 	pending := r.ReceiptPending
 	c.mu.Unlock()
-	if ts, ok := sink.(channelTyping); ok {
+	if ts, ok := sink.(channelTyping); ok && !draws {
 		if pending {
 			// A status note has its own idempotency key. The eventual answer
 			// still uses the original reply destination and answer key.
@@ -145,8 +147,7 @@ func (s *Service) channelProgressTick(id string) {
 		ts.typing(ctx, true)
 		return
 	}
-	ps, ok := sink.(channelProgress)
-	if !ok || !prog.mu.TryLock() {
+	if !draws || !prog.mu.TryLock() {
 		return
 	}
 	defer prog.mu.Unlock()
@@ -205,6 +206,7 @@ func (s *Service) SessionItems(ctx context.Context, p SessionItems) {
 			continue
 		}
 		if lp := c.live[r.ID]; lp != nil {
+			c.mem.Relate(r, c.st.Runs)
 			if noteRunItems(l, r, lp, p.Items, c.clock()) {
 				unrelated = append(unrelated, r.ID)
 			}
@@ -259,6 +261,10 @@ func noteRunItems(l i18n.Lang, r *channel.Run, lp *chanLive, items []proto.Item,
 	}
 	for _, it := range items {
 		lp.upTo = it.Seq
+		if lp.shared = lp.shared || r.TakesInElsewhere(it); lp.shared {
+			lp.live = "" // from here on it is written for others too
+			continue
+		}
 		lp.notes.Record(l, it, now)
 		if st := turnread.BotStep(l, it); st != "" {
 			lp.steps = append(lp.steps, st)
@@ -305,6 +311,7 @@ func (s *Service) locateRun(ctx context.Context, r *channel.Run, prog *chanLive)
 		return
 	}
 	c.mu.Lock()
+	c.mem.Relate(r, c.st.Runs)
 	noteRunItems(l, r, prog, res.Items, c.clock())
 	found := prog.from != 0
 	c.mu.Unlock()
@@ -316,7 +323,7 @@ func (s *Service) locateRun(ctx context.Context, r *channel.Run, prog *chanLive)
 	if !historyChanged && !shrunk {
 		return
 	}
-	if located := channel.LocateItemsByMsgID(ctx, busTranscript{s: s, machine: r.MachineID, session: r.SessionID}, msgIDs); len(located) > 0 {
+	if located := channel.LocateItemsByMsgID(ctx, s.transcript(r), msgIDs); len(located) > 0 {
 		c.mu.Lock()
 		noteRunItems(l, r, prog, located, c.clock())
 		c.mu.Unlock()
@@ -334,7 +341,7 @@ func (s *Service) SessionDelta(_ context.Context, p SessionDelta) {
 	}
 	for _, r := range c.st.Runs {
 		if r.MachineID == p.MachineID && r.SessionID == p.SessionID {
-			if lp := c.live[r.ID]; lp != nil && !r.ReceiptPending && lp.from != 0 && !lp.queued && lp.live != p.Text {
+			if lp := c.live[r.ID]; lp != nil && !r.ReceiptPending && lp.from != 0 && !lp.queued && !lp.shared && lp.live != p.Text {
 				lp.live, lp.dirty = p.Text, true
 			}
 		}

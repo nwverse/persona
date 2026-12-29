@@ -7,6 +7,12 @@ struct TodoDetailView: View {
     @Environment(\.tabIsActive) private var inFront
     @Environment(\.dismiss) private var dismiss
     @Environment(\.shownAsSheet) private var shownAsSheet
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.inDuoSplitDetail) private var inSplitDetail
+    @Environment(\.dismissDuoSplitDetail) private var dismissSplitDetail
+    @Environment(\.splitDetail) private var splitDetail
+    #endif
     /// An Agent this page opens, pushed over it with Back to it (#12006).
     @State private var pushedAgent: SessionKey?
     var todoID: String
@@ -46,7 +52,7 @@ struct TodoDetailView: View {
         // no restores read (UserDefaults, P2): a restore only takes a to-do out of Shelved, never into Just finished; the
         // sessions as they are now, not watched (an action, AllSessionsReadersTests)
         let lookup = TodosLogic.makeSessionLookup(model.sessionsNow)
-        let superseded = TodoTriageLogic.supersededFailedStarts(store.todos, now: .now, views: store.views).contains(todo.id)
+        let superseded = store.supersededFailedStarts(now: .now).contains(todo.id)
         let t = TodoTriageLogic.triage(todo, lookup: lookup, now: .now,
                                        superseded: superseded,
                                        calendar: TodoCalendar.userCalendar, view: store.views[todo.id])
@@ -57,7 +63,32 @@ struct TodoDetailView: View {
     var body: some View {
         Group {
             if let todo = currentTodo {
+                #if os(iOS)
+                WithVerticalBars { sideBars in
+                    let isRootRegular = horizontalSizeClass == .regular && !shownAsSheet && !inSplitDetail
+                        && !sideBars && splitDetail?.isFirstPage != false
+                    let usesFloatingHeader = inSplitDetail || isRootRegular
+                    content(todo)
+                        .duoSplitDetailChrome(active: usesFloatingHeader, surfaceColor: Theme.groupedPage) {
+                            if usesFloatingHeader {
+                                Menu {
+                                    Button(role: .destructive) {
+                                        showDeleteConfirm = true
+                                    } label: {
+                                        Label("Delete To-Do", systemImage: Theme.Icon.delete)
+                                    }
+                                } label: {
+                                    DuoGlassCircleLabel(symbol: Theme.Icon.more)
+                                }
+                                .accessibilityLabel(String(localized: "More"))
+                                .accessibilityIdentifier("todo-split-detail-more")
+                            }
+                        }
+                        .toolbarVisibility(isRootRegular ? .hidden : .automatic, for: .navigationBar)
+                }
+                #else
                 content(todo)
+                #endif
             } else {
                 VStack(spacing: Theme.Space.l) {
                     EmptyStateView(symbol: Theme.Icon.todo, title: String(localized: "This to-do doesn't exist or was deleted"), message: "")
@@ -65,12 +96,32 @@ struct TodoDetailView: View {
                 .themedPage()
             }
         }
+        #if os(iOS)
+        .duoDetailTitle(currentTodo?.title ?? String(localized: "To-Do Details"),
+                        suppressed: inSplitDetail || (horizontalSizeClass == .regular && !shownAsSheet))
+        #else
         .detailTitle(currentTodo?.title ?? String(localized: "To-Do Details"))
+        #endif
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(for: TodoDetailRoute.self) { route in
             TodoDetailView(todoID: route.id, openDetail: openDetail, onOpenAgent: onOpenAgent)
         }
         .pageToolbar {
+            #if os(iOS)
+            if !inSplitDetail && !(horizontalSizeClass == .regular && !shownAsSheet) {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Button(role: .destructive) {
+                            showDeleteConfirm = true
+                        } label: {
+                            Label("Delete To-Do", systemImage: Theme.Icon.delete)
+                        }
+                    } label: {
+                        ThemedIcon(Theme.Icon.more)
+                    }
+                }
+            }
+            #else
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     Button(role: .destructive) {
@@ -82,6 +133,7 @@ struct TodoDetailView: View {
                     ThemedIcon(Theme.Icon.more)
                 }
             }
+            #endif
         }
         .pushedAgentChat($pushedAgent)
         .sheet(isPresented: $showHandoff) {
@@ -179,7 +231,15 @@ struct TodoDetailView: View {
     private func deleteTodo() async {
         do {
             try await store.delete(id: todoID)
+            #if os(iOS)
+            if let dismissSplitDetail {
+                dismissSplitDetail()
+            } else {
+                dismiss()
+            }
+            #else
             dismiss()
+            #endif
         } catch {
             report(error)
         }
@@ -225,6 +285,9 @@ struct TodoDetailView: View {
                         .font(Theme.Font.title)
                         .focused($titleFocused)
                         .onSubmit { commitTitle() }
+                        #if os(iOS)
+                        .padding(.trailing, inSplitDetail ? Theme.Size.tapTarget : 0)
+                        #endif
 
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: Theme.Space.sm) {
@@ -460,11 +523,16 @@ struct TodoDetailView: View {
             }
         }
         .themedPage()
-        // The buttons float over the notes, which scroll on behind them and blur under them, with no band of page
-        // color (on one they sat on a white strip, #9008).
+        #if os(iOS)
+        .modifier(TodoDetailFooterModifier(
+            docked: inSplitDetail || horizontalSizeClass == .regular,
+            footer: bottomBar(todo, lookup: lookup, hasActiveSubtasks: hasActiveSubtasks)
+        ))
+        #else
         .floatingFooter(over: Theme.groupedPage) {
             bottomBar(todo, lookup: lookup, hasActiveSubtasks: hasActiveSubtasks)
         }
+        #endif
         #if DEBUG
         // `-showDecisionHistory YES` also scrolls the notes to the top once the decisions are read, so the whole
         // Decisions section under them is in the screenshot.
@@ -854,3 +922,28 @@ extension TodoDetailView {
 @MainActor func openTodoAgentChat(_ key: SessionKey, in model: AppModel, push: ((SessionKey) -> Void)? = nil) {
     model.openInPage(key, push: push)
 }
+
+#if os(iOS)
+private struct TodoDetailFooterModifier<Footer: View>: ViewModifier {
+    let docked: Bool
+    let footer: Footer
+
+    func body(content: Content) -> some View {
+        if docked {
+            content
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    VStack(spacing: 0) {
+                        Divider()
+                        footer
+                    }
+                    .background(Theme.groupedPage)
+                }
+        } else {
+            content
+                .floatingFooter(over: Theme.groupedPage) {
+                    footer
+                }
+        }
+    }
+}
+#endif

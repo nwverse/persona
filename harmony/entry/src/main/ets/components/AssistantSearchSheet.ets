@@ -31,7 +31,8 @@ import {
   mergeAssistantSearchRows,
   parseAssistantSearchAnswer,
   parseRuntimeSessionSearchAnswer,
-  runtimeAgentSearchPath
+  runtimeAgentSearchPath,
+  unmatchedAssistantSearchResults
 } from '../core/AssistantSearch';
 import type { SearchTextPart } from '../core/PhoneSearchExcerpt';
 import { phoneSearchExcerpt, searchHitRanges } from '../core/PhoneSearchExcerpt';
@@ -354,11 +355,7 @@ export struct AssistantSearchSheet {
       return mergeAssistantSearchRows(local, this.remoteAnswer, known);
     }
     const augmentedKnown = known.slice();
-    const seenIds = new Set<string>(known.map((item: BoundSearchInput) => (item.machine_id || '') + '|' + (item.session_id || item.id)));
-    for (const res of this.remoteAnswer.results) {
-      const k = res.machine_id + '|' + res.session_id;
-      if (seenIds.has(k)) continue;
-      seenIds.add(k);
+    for (const res of unmatchedAssistantSearchResults(known, this.remoteAnswer)) {
       const data = Wire.payload(
         ['id', 'session_id', 'machine_id', 'title', 'archived'],
         [res.session_id, res.session_id, res.machine_id, res.title, res.archived]
@@ -727,6 +724,14 @@ export struct AssistantSearchSheet {
     })
     .onClick(() => this.openVisualHit(hit))
     .id('assistant.search.visual.' + (hit.itemId || hit.imagePath))
+  }
+
+  @Builder localArchiveHeader() {
+    ListItem() {
+      PersonaSectionLabel({ text: tr('offline_archive_section_title') })
+        .padding({ top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
+    }
+    .id('assistant.search.archive.header')
   }
 
   @Builder localArchiveRow(hit: ArchiveSearchHit) {
@@ -1172,11 +1177,7 @@ export struct AssistantSearchSheet {
           } else {
             List({ space: Tokens.spaceS }) {
               if (this.query.trim() && this.localArchiveHits.length > 0) {
-                ListItem() {
-                  PersonaSectionLabel({ text: tr('offline_archive_section_title') })
-                    .padding({ top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
-                }
-                .id('assistant.search.archive.header')
+                this.localArchiveHeader()
                 ForEach(this.localArchiveHits, (hit: ArchiveSearchHit) => {
                   ListItem() {
                     this.localArchiveRow(hit)
@@ -1244,11 +1245,7 @@ export struct AssistantSearchSheet {
           } else {
             List({ space: Tokens.spaceS }) {
               if (this.query.trim() && this.localArchiveHits.length > 0) {
-                ListItem() {
-                  PersonaSectionLabel({ text: tr('offline_archive_section_title') })
-                    .padding({ top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
-                }
-                .id('assistant.search.archive.header')
+                this.localArchiveHeader()
                 ForEach(this.localArchiveHits, (hit: ArchiveSearchHit) => {
                   ListItem() {
                     this.localArchiveRow(hit)

@@ -12,7 +12,8 @@
 // typed /model may become the default for new sessions, server/internal/node/model_restore.go). ✕ puts the card away
 // in this browser until the fallback says something new; the chat's model divider keeps the record.
 import { useState, type ReactNode } from "react";
-import { fallbackView, refusalFacts, type FallbackView } from "../../lib/model-fallback";
+import { type FallbackView } from "../../lib/model-fallback";
+import { fallbackView, refusalFacts } from "../../lib/model-fallback-view";
 import { restoreErrorText, restoreModel } from "../../lib/model-restore";
 import { replyModelName } from "../../lib/model-change";
 import type { Session } from "../../lib/types";

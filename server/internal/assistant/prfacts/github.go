@@ -266,15 +266,17 @@ func ReadGitHubPRStatus(ctx context.Context, get Getter, repo string, number int
 	}
 	currentHeadReviewed := false
 	out.currentHeadReviewed = &currentHeadReviewed
+	prAuthor := strings.TrimSpace(pr.User.Login)
 	latest := map[string]githubReviewRow{}
 	for _, r := range reviews {
+		reviewer := strings.TrimSpace(r.User.Login)
 		switch r.State {
 		case "APPROVED", "CHANGES_REQUESTED", "COMMENTED":
-			if r.ID > 0 && r.User.Login != "" && !strings.EqualFold(r.User.Login, pr.User.Login) &&
-				r.User.Type != "Bot" && r.CommitID == pr.Head.SHA && !r.SubmittedAt.IsZero() {
+			if r.ID > 0 && reviewer != "" && !strings.EqualFold(reviewer, prAuthor) &&
+				!BotReviewAuthor(reviewer, r.User.Type) && r.CommitID == pr.Head.SHA && !r.SubmittedAt.IsZero() {
 				currentHeadReviewed = true
 			}
-			if r.ID > 0 && r.User.Login != "" && r.CommitID == pr.Head.SHA && !r.SubmittedAt.IsZero() &&
+			if r.ID > 0 && reviewer != "" && r.CommitID == pr.Head.SHA && !r.SubmittedAt.IsZero() &&
 				(r.SubmittedAt.After(out.submittedReview.submittedAt) ||
 					r.SubmittedAt.Equal(out.submittedReview.submittedAt) && r.ID > out.submittedReview.id) {
 				out.submittedReview = SubmittedReview{id: r.ID, state: r.State, submittedAt: r.SubmittedAt.UTC()}
@@ -282,7 +284,10 @@ func ReadGitHubPRStatus(ctx context.Context, get Getter, repo string, number int
 		}
 		switch r.State {
 		case "APPROVED", "CHANGES_REQUESTED", "DISMISSED":
-			latest[r.User.Login] = r
+			key := reviewActorKey(reviewer, r.ID)
+			if prev, exists := latest[key]; !exists || reviewSupersedes(r, prev) {
+				latest[key] = r
+			}
 		}
 	}
 	for _, r := range latest {
@@ -293,14 +298,16 @@ func ReadGitHubPRStatus(ctx context.Context, get Getter, repo string, number int
 	for _, r := range latest {
 		if r.State == "CHANGES_REQUESTED" {
 			out.review = "changes_requested"
-			if strings.TrimSpace(r.User.Login) != "" && r.CommitID == pr.Head.SHA && !r.SubmittedAt.IsZero() &&
+			reviewer := strings.TrimSpace(r.User.Login)
+			if reviewer != "" && r.CommitID == pr.Head.SHA && !r.SubmittedAt.IsZero() &&
 				(out.changesRequestedAt == nil || r.SubmittedAt.After(*out.changesRequestedAt) ||
-					r.SubmittedAt.Equal(*out.changesRequestedAt) && r.ID > out.actionableReview.id) {
+					r.SubmittedAt.Equal(*out.changesRequestedAt) && (r.ID > out.actionableReview.id ||
+						(r.ID == out.actionableReview.id && reviewer < out.actionableReview.author))) {
 				at := r.SubmittedAt.UTC()
 				out.changesRequestedAt = &at
 				out.actionableReview = ActionableReview{
 					id:          r.ID,
-					author:      strings.TrimSpace(r.User.Login),
+					author:      reviewer,
 					state:       r.State,
 					body:        strings.TrimSpace(r.Body),
 					url:         strings.TrimSpace(r.HTMLURL),
@@ -361,23 +368,84 @@ type githubCheckRun struct {
 	} `json:"output"`
 }
 
+func reviewActorKey(reviewer string, id int64) string {
+	if reviewer != "" {
+		return "login:" + strings.ToLower(reviewer)
+	}
+	if id > 0 {
+		return "anon:" + strconv.FormatInt(id, 10)
+	}
+	return "anon:"
+}
+
+func reviewSupersedes(next, prev githubReviewRow) bool {
+	if !next.SubmittedAt.IsZero() && !prev.SubmittedAt.IsZero() {
+		if !next.SubmittedAt.Equal(prev.SubmittedAt) {
+			return next.SubmittedAt.After(prev.SubmittedAt)
+		}
+		if next.ID > 0 && prev.ID > 0 && next.ID != prev.ID {
+			return next.ID > prev.ID
+		}
+		return true
+	}
+	if next.ID > 0 && prev.ID > 0 && next.ID != prev.ID {
+		return next.ID > prev.ID
+	}
+	return true
+}
+
 func isGitHubActionsCheckRun(r githubCheckRun) bool {
 	return strings.EqualFold(strings.TrimSpace(r.App.Slug), "github-actions")
 }
 
 func checkRunWorkflowRunID(r githubCheckRun) int64 {
 	for _, raw := range []string{r.DetailsURL, r.HTMLURL} {
-		_, after, ok := strings.Cut(raw, "/actions/runs/")
-		if !ok {
-			continue
+		if id := parseWorkflowRunIDFromURL(raw); id > 0 {
+			return id
 		}
-		if idStr, _, _ := strings.Cut(after, "/"); idStr != "" {
+	}
+	return 0
+}
+
+func parseWorkflowRunIDFromURL(raw string) int64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	path := raw
+	if u, err := url.Parse(raw); err == nil {
+		path = u.Path
+	} else if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	const marker = "/actions/runs/"
+	for len(path) > 0 {
+		idx := strings.LastIndex(path, marker)
+		if idx < 0 {
+			return 0
+		}
+		after := path[idx+len(marker):]
+		idStr, _, _ := strings.Cut(after, "/")
+		if isPositiveDecimal(idStr) {
 			if id, err := strconv.ParseInt(idStr, 10, 64); err == nil && id > 0 {
 				return id
 			}
 		}
+		path = path[:idx]
 	}
 	return 0
+}
+
+func isPositiveDecimal(s string) bool {
+	if s == "" || s[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 type githubWorkflowIdentities struct {
@@ -497,7 +565,7 @@ func hasSupersededCancelledCandidate(runs []githubCheckRun) bool {
 			continue
 		}
 		byName[name] = append(byName[name], run)
-		if run.Status == "completed" && strings.EqualFold(run.Conclusion, "cancelled") {
+		if run.Status == "completed" && strings.EqualFold(strings.TrimSpace(run.Conclusion), "cancelled") {
 			cancelled = append(cancelled, run)
 		}
 	}
@@ -564,7 +632,7 @@ func filterSupersededCancelledCheckRuns(runs []githubCheckRun, workflows githubW
 	}
 	kept := make([]githubCheckRun, 0, len(runs))
 	for _, run := range runs {
-		if run.Status == "completed" && strings.EqualFold(run.Conclusion, "cancelled") {
+		if run.Status == "completed" && strings.EqualFold(strings.TrimSpace(run.Conclusion), "cancelled") {
 			if key := checkRunWorkflowGroupKey(run, workflows); key != "" {
 				superseded := false
 				for _, other := range byGroup[key] {
@@ -682,6 +750,7 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 		conclusion string
 		url        string
 		summary    string
+		fromStatus bool // legacy commit status, not a GitHub Actions check run
 	}
 	checks := "none"
 	var failedItems []failedCheckItem
@@ -697,7 +766,7 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 			}
 			failedItems = append(failedItems, failedCheckItem{
 				id: st.ID, name: name, conclusion: strings.ToLower(strings.TrimSpace(st.State)),
-				url: strings.TrimSpace(st.TargetURL), summary: strings.TrimSpace(st.Description),
+				url: strings.TrimSpace(st.TargetURL), summary: strings.TrimSpace(st.Description), fromStatus: true,
 			})
 		}
 	}
@@ -786,18 +855,61 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 			return failedItems[i].id < failedItems[j].id
 		})
 		var names, digest []string
+		digestSeen := map[string]bool{}
+		// Every failing check run counts separately, even same-named runs from distinct providers;
+		// only a legacy commit status is merged away when a check run already carries its identity.
+		var runKeys map[string]bool
+		statusKeys := make([]string, 0)
+		count := 0
+		allCancelled := true
 		for _, item := range failedItems {
 			if item.name != "" && !slices.Contains(names, item.name) && len(names) < 3 {
 				names = append(names, item.name)
 			}
-			if key := NormalizedFailingCheckIdentity(item.name, item.id); key != "" && !slices.Contains(digest, key) {
+			baseKey := NormalizedFailingCheckIdentity(item.name, item.id)
+			key := baseKey
+			if item.conclusion == "cancelled" && key != "" {
+				// Cancellation is not a real failed re-run: suffix its identity so a later genuine
+				// failure observed without the intervening pending snapshot announces as a new episode.
+				key += ":cancelled"
+			}
+			if key != "" && !digestSeen[key] {
+				digestSeen[key] = true
 				digest = append(digest, key)
 			}
+			if item.conclusion != "cancelled" {
+				allCancelled = false
+			}
+			if item.fromStatus {
+				if baseKey != "" {
+					statusKeys = append(statusKeys, baseKey)
+				}
+				continue
+			}
+			count++
+			if baseKey != "" {
+				if runKeys == nil {
+					runKeys = map[string]bool{}
+				}
+				runKeys[baseKey] = true
+			}
+		}
+		seenStatus := map[string]bool{}
+		for _, key := range statusKeys {
+			if seenStatus[key] || runKeys[key] {
+				continue
+			}
+			seenStatus[key] = true
+			count++
 		}
 		sort.Strings(digest)
 		digestStr := strings.Join(digest, ",")
 		if checksTruncated {
-			digestStr = "truncated"
+			if allCancelled {
+				digestStr = "truncated:cancelled"
+			} else {
+				digestStr = "truncated"
+			}
 		}
 		failing = FailingCheck{
 			id:         failedItems[0].id,
@@ -805,7 +917,7 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 			conclusion: failedItems[0].conclusion,
 			url:        failedItems[0].url,
 			summary:    failedItems[0].summary,
-			count:      len(failedItems),
+			count:      count,
 			digest:     digestStr,
 		}
 	}
@@ -821,6 +933,40 @@ func NormalizedFailingCheckIdentity(name string, id int64) string {
 		return "id:" + strconv.FormatInt(id, 10)
 	}
 	return ""
+}
+
+// FailureEpisodeAt returns the stable start of the current CI failure episode for the routed event identity.
+// A failure after a non-failure pass starts at checkedAt; a continuing failure keeps the previous episode; a
+// non-failure pass or a first observed failure (empty previousChecks) has no episode, so its key stays historical.
+func FailureEpisodeAt(currentChecks, previousChecks string, previousEpisodeAt, checkedAt time.Time) time.Time {
+	if currentChecks != "failure" || previousChecks == "" {
+		return time.Time{}
+	}
+	if previousChecks != "failure" {
+		return checkedAt
+	}
+	return previousEpisodeAt
+}
+
+// CIFailureEventID is the stable routed identity for a CI failure event. The distinct normalized digest is the
+// primary key; check-run id/name are fallbacks. episodeAt is the persisted start of the current failure episode
+// (zero for the first observed failure or an upgrade-persisted legacy episode): when set, the key is suffixed with
+// it so a failure after a non-failure pass (superseded cancellation -> pending/running -> failed re-run, or green
+// -> a newly failing commit) is a new, durable identity, while repeated polls of the same episode keep the key.
+func CIFailureEventID(digest string, id int64, name string, episodeAt time.Time) string {
+	base := "checks:failure"
+	switch {
+	case digest != "":
+		base = "checks:" + digest
+	case id > 0:
+		base = fmt.Sprintf("check:%d", id)
+	case name != "":
+		base = "check:" + name
+	}
+	if !episodeAt.IsZero() {
+		base += "#" + episodeAt.UTC().Format(time.RFC3339Nano)
+	}
+	return base
 }
 
 // CheckState collapses GitHub status/conclusion strings to success, failure, or pending.

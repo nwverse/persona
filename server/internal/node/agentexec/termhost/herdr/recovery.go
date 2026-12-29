@@ -21,12 +21,12 @@ import (
 // already happened and lets the start retry against the recovered server.
 const RecycleCooldown = 30 * time.Second
 
-// RecycleRestartWait is how long a recent-recycle path waits for the socket to
+// recycleRestartWait is how long a recent-recycle path waits for the socket to
 // answer before giving up.
-const RecycleRestartWait = 15 * time.Second
+const recycleRestartWait = 15 * time.Second
 
-// RecyclePollInterval is the liveness poll interval while waiting.
-const RecyclePollInterval = 100 * time.Millisecond
+// recyclePollInterval is the liveness poll interval while waiting.
+const recyclePollInterval = 100 * time.Millisecond
 
 // RecoveryHost is the classic herdr server surface recovery recycles.
 type RecoveryHost interface {
@@ -63,7 +63,7 @@ func RecoverStartPane(d RecoveryDeps, ctx context.Context, s *Starter, h Recover
 
 	// 2. One rate-limited, serialized recycle of the classic server.
 	s.Lock()
-	if flight := s.Recycle(); flight != nil {
+	if flight := s.recycle; flight != nil {
 		s.Unlock()
 		d.Logf("herdr pane recovery: a recycle is already in flight; waiting for it before retrying the start")
 		select {
@@ -73,10 +73,10 @@ func RecoverStartPane(d RecoveryDeps, ctx context.Context, s *Starter, h Recover
 			return rcctx.Err()
 		}
 	}
-	if last := s.LastRecycle(); !last.IsZero() && time.Since(last) < cooldown {
+	if last := s.lastRecycle; !last.IsZero() && time.Since(last) < cooldown {
 		s.Unlock()
 		d.Logf("herdr pane recovery: a recycle happened within %s; waiting for the server and retrying the start", cooldown)
-		deadline := time.Now().Add(RecycleRestartWait)
+		deadline := time.Now().Add(recycleRestartWait)
 		for time.Now().Before(deadline) {
 			if d.Alive(rcctx, h.RecycleSocket()) {
 				return nil
@@ -84,13 +84,13 @@ func RecoverStartPane(d RecoveryDeps, ctx context.Context, s *Starter, h Recover
 			select {
 			case <-rcctx.Done():
 				return rcctx.Err()
-			case <-time.After(RecyclePollInterval):
+			case <-time.After(recyclePollInterval):
 			}
 		}
 		return errors.New("herdr pane recovery: recycled server did not answer within 15s")
 	}
-	flight := NewRecycleFlight()
-	s.SetRecycle(flight)
+	flight := newRecycleFlight()
+	s.recycle = flight
 	s.Unlock()
 
 	recycleErr := errors.New("herdr pane recovery aborted")
@@ -100,8 +100,8 @@ func RecoverStartPane(d RecoveryDeps, ctx context.Context, s *Starter, h Recover
 		if recycleErr == nil {
 			s.MarkRecycle(time.Now().UTC())
 		}
-		if s.Recycle() == flight {
-			s.SetRecycle(nil)
+		if s.recycle == flight {
+			s.recycle = nil
 		}
 		s.Unlock()
 		flight.Finish()

@@ -47,6 +47,8 @@ type SaveSnapshot struct {
 	detached       bool   // true when written after releasing Store.mu
 	stagedOff      int64  // history staging log bytes the snapshot covers
 	frozen         uint64 // published copy-on-write generation: entries at or below it are not changed in place
+	fastSeenGen    uint64 // fastSeenStore generation captured by syncFastSeenBeforeSaveLocked
+	kbProjects     []entry.KBProject
 	written        bool
 	committed      bool // true only when this snapshot actually wrote sidecars + state.json (not superseded)
 }
@@ -87,7 +89,7 @@ func (s *Store) prepareSaveLocked(detach bool) (*SaveSnapshot, error) {
 			return nil, err
 		}
 	}
-	s.syncFastSeenBeforeSaveLocked()
+	fastSeenGen := s.syncFastSeenBeforeSaveLocked()
 	s.saveSeq++
 	var recSnapMarkSeq, recClearedSeq map[string]uint64
 	s.recMu.Lock()
@@ -98,6 +100,10 @@ func (s *Store) prepareSaveLocked(detach bool) (*SaveSnapshot, error) {
 		recClearedSeq = maps.Clone(s.recClearedSeq)
 	}
 	s.recMu.Unlock()
+	var kbProjects []entry.KBProject
+	if s.S != nil && s.S.Exits != nil {
+		kbProjects = entry.SealKBProjects(s.S.Exits.Projects)
+	}
 	p := &SaveSnapshot{
 		st:             s,
 		seq:            s.saveSeq,
@@ -115,6 +121,8 @@ func (s *Store) prepareSaveLocked(detach bool) (*SaveSnapshot, error) {
 		msLazy:         s.S.msLazy,
 		coldLazy:       s.S.coldLazy,
 		frozen:         s.publishedGen,
+		fastSeenGen:    fastSeenGen,
+		kbProjects:     kbProjects,
 	}
 	if p.dirtyBase == nil {
 		p.dirtyBase = map[string]string{}
@@ -266,6 +274,9 @@ func (s *Store) writeSnapshotSaveMuLocked(p *SaveSnapshot) error {
 					_ = os.Remove(staged)
 				}
 				if removeUncommitted {
+					if p.split.ev != nil && p.split.ev != prevEv {
+						_ = p.split.ev.Close()
+					}
 					if p.split.hot != nil && p.split.hot != prevHot {
 						_ = p.split.hot.Close()
 					}
@@ -422,6 +433,8 @@ func (s *Store) writeSnapshotSaveMuLocked(p *SaveSnapshot) error {
 	p.written = true
 	p.committed = true
 	s.lastSavedSeq = p.seq
+	s.kbProjects = p.kbProjects
+	s.kbProjectsLoaded = true
 	s.stateSaveCount.Add(1)
 	if fi, serr := os.Stat(path); serr == nil {
 		s.stateFileBytes.Store(fi.Size())
@@ -439,9 +452,10 @@ func (s *Store) writeSnapshotSaveMuLocked(p *SaveSnapshot) error {
 // unload for domains committed with zero refs, then the done index (strictly after state.json).
 // Call it with the store's lock held.
 func (s *Store) finishSaveLocked(p *SaveSnapshot) error {
-	s.markFastSeenSyncedAfterSaveLocked()
+	s.markFastSeenSyncedAfterSaveLocked(p.fastSeenGen, p.seq)
 	s.ensureClaimsWrittenMarkerLocked()
 	s.onLedgersSavedLocked(p)
+	_ = s.refreshPrivacyIndexLocked()
 	if p.hasDone {
 		if s.BeforeDoneFlushHook != nil {
 			if err := s.BeforeDoneFlushHook(); err != nil {
@@ -481,9 +495,9 @@ func (s *Store) detachedSaveSafeLocked() bool {
 	if dirtyDone {
 		return false
 	}
-	if fs := s.fastSeen; fs != nil {
+	if fs := s.getFastSeenStore(); fs != nil {
 		fs.mu.Lock()
-		pending := fs.dirtyPrimary || len(fs.unflushedCue) > 0 || len(fs.unappliedCue) > 0
+		pending := fs.dirtyPrimary || len(fs.reset) > 0 || len(fs.unflushedCue) > 0 || len(fs.unappliedCue) > 0
 		fs.mu.Unlock()
 		if pending {
 			return false
@@ -503,8 +517,11 @@ func (s *Store) detachedSaveSafeLocked() bool {
 // (SaveSnapshot.Write). When a detached save is not possible it saves in the lock, as Save does, and returns a nil
 // snapshot. Call it with the store's lock held.
 func (s *Store) PrepareDetachedSave() (*SaveSnapshot, error) {
-	if s == nil || s.S == nil || s.Dir == "" || s.fenced() {
+	if s == nil || s.S == nil || s.fenced() {
 		return nil, nil
+	}
+	if s.Dir == "" {
+		return nil, s.refreshPrivacyIndexLocked()
 	}
 	s.inFlightSaves.Add(1)
 	defer s.inFlightSaves.Add(-1)

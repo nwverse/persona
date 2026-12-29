@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -32,9 +33,9 @@ func TestOrcaAfterARebootAPersonaAgentIsShownAsItIs(t *testing.T) {
 	writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour), append([]string{pad}, finishedTurn(cwd)...)...)
 	knownProbes(t, "work")
 	n.setManaged([]proto.ManagedLauncher{{Name: "work", BaseURL: "https://gateway.example.com", Model: "glm-5"}})
-	n.bootAt = time.Now()
+	n.boot.node = time.Now()
 	n.state.put(sidA, sessionState{Pane: "orca:tab1:leaf1", Launcher: "work", Cwd: cwd,
-		StartedAt: n.bootAt.Add(-2 * time.Hour).UTC(), RanAt: n.bootAt.Add(-time.Minute).Unix()})
+		StartedAt: n.boot.node.Add(-2 * time.Hour).UTC(), RanAt: n.boot.node.Add(-time.Minute).Unix()})
 	o.SetWorktrees(orcarttest.Worktree("repo::"+cwd, cwd, "refs/heads/main"))
 
 	// The claudes the scan of running claudes sees (claudedirs.go), by pid: none yet.
@@ -83,7 +84,7 @@ func TestOrcaAfterARebootAPersonaAgentIsShownAsItIs(t *testing.T) {
 	writeClaudePID(t, home, orcasPID, sidA)
 	o.SetTerminals(orcarttest.Terminal("term_1", "tab1", "leaf1", "repo::"+cwd, cwd, "refs/heads/main", "claude", "claude"))
 	o.SetWorktrees(orcarttest.Worktree("repo::"+cwd, cwd, "refs/heads/main", orcarttest.Agent("tab1:leaf1", "claude", "done")))
-	procs.set("tab1:leaf1", orcaProc{pid: orcasPID, agent: "claude"})
+	procs.set("tab1:leaf1", orca.NewProc(orcasPID, "claude", "", time.Time{}, ""))
 	o.SetScreen("term_1", orcaClaudeScreen(orcaManualFooter))
 	forget()
 	if row := byID(listSessions(t, n))[sidA]; row.PaneID != "orca:tab1:leaf1" || row.Status == proto.StatusInterrupted ||
@@ -121,7 +122,7 @@ func TestOrcaAfterARebootAPersonaAgentIsShownAsItIs(t *testing.T) {
 				startLine = cmd
 			}
 			running[oursPID] = procEnv{Cmd: true, MCPConfig: filepath.Join(n.dir, "mcp.json")}
-			procs.set("tab1:leaf1", orcaProc{pid: oursPID, agent: "claude"})
+			procs.set("tab1:leaf1", orca.NewProc(oursPID, "claude", "", time.Time{}, ""))
 			o.SetProcess("term_1", orcarttest.Running("claude", orcaShellPID))
 			o.SetScreen("term_1", orcaClaudeScreen(orcaManualFooter))
 		}

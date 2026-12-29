@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -61,9 +62,9 @@ func TestRefreshHostsDropsStaleOutOfOrderOrcaSnapshot(t *testing.T) {
 	writeOrcaCodexRollout(t, home, orcaCwd, cxUserLine("hello"))
 
 	codexTerm := orcaTerm("term_1", "tab1", "leaf1", "codex")
-	procs.set("tab1:leaf1", orcaProc{pid: 5151, agent: "codex"})
+	procs.set("tab1:leaf1", orca.NewProc(5151, "codex", "", time.Time{}, ""))
 	n.mu.Lock()
-	n.panes["orca:tab1:leaf1"] = cxID
+	n.panes.Bind(n.paneGrants(), "orca:tab1:leaf1", cxID)
 	n.mu.Unlock()
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 		orcarttest.Agent("tab1:leaf1", "codex", "done")))
@@ -109,9 +110,8 @@ func TestRefreshHostsDropsStaleOutOfOrderOrcaSnapshot(t *testing.T) {
 	}
 	assertCodexLiveWritable(t, n, "orca:tab1:leaf1")
 
-	n.mu.Lock()
-	paneCount := len(n.layouts[host.Orca].panes)
-	n.mu.Unlock()
+	l, _ := n.panes.View().LayoutOf(host.Orca)
+	paneCount := l.PaneCount()
 	if paneCount != 1 {
 		t.Fatalf("orca layout panes=%d after stale snapshot, want 1", paneCount)
 	}
@@ -123,10 +123,9 @@ func TestRefreshHostsDropsStaleOutOfOrderOrcaSnapshot(t *testing.T) {
 	if err := n.refreshHosts(ctx); err != nil {
 		t.Fatalf("subsequent empty refreshHosts: %v", err)
 	}
-	n.mu.Lock()
-	_, stillLive := n.agents[cxID]
-	afterPaneCount := len(n.layouts[host.Orca].panes)
-	n.mu.Unlock()
+	_, stillLive := n.panes.View().AgentOK(cxID)
+	l, _ = n.panes.View().LayoutOf(host.Orca)
+	afterPaneCount := l.PaneCount()
 	if stillLive || afterPaneCount != 0 {
 		t.Fatalf("newer empty snapshot did not apply: stillLive=%v panes=%d", stillLive, afterPaneCount)
 	}
@@ -139,9 +138,9 @@ func TestRefreshHostForPaneStrictDropsStaleSnapshot(t *testing.T) {
 	writeOrcaCodexRollout(t, home, orcaCwd, cxUserLine("hello"))
 
 	codexTerm := orcaTerm("term_1", "tab1", "leaf1", "codex")
-	procs.set("tab1:leaf1", orcaProc{pid: 5152, agent: "codex"})
+	procs.set("tab1:leaf1", orca.NewProc(5152, "codex", "", time.Time{}, ""))
 	n.mu.Lock()
-	n.panes["orca:tab1:leaf1"] = cxID
+	n.panes.Bind(n.paneGrants(), "orca:tab1:leaf1", cxID)
 	n.mu.Unlock()
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 		orcarttest.Agent("tab1:leaf1", "codex", "done")))
@@ -193,22 +192,18 @@ func TestRefreshHostForPaneStrictDropsStaleSnapshot(t *testing.T) {
 	}
 }
 
-// setAgentsAtGen must refuse to commit when a newer hostAgents generation has already been published (#2133).
+// setAgentsAtGen must refuse to commit when a newer merge has already been published (#2133).
 func TestSetAgentsAtGenDropsSupersededCommit(t *testing.T) {
 	n, _, _ := herdrNode(t)
-	n.mu.Lock()
-	epoch := n.engEpoch
-	n.agentsGen, n.agentsCommitted = 2, 2
-	n.agents[cxID] = host.Agent{Agent: "codex", PaneID: "orca:tab1:leaf1", Cwd: orcaCwd}
-	n.mu.Unlock()
+	epoch := n.panes.View().Epoch()
+	n.setAgentsAtGen(nil, epoch, 2, nil) // a newer merge is already committed
+	seedLiveAgent(n, cxID, host.Agent{Agent: "codex", PaneID: "orca:tab1:leaf1", Cwd: orcaCwd})
 
 	committed, epochChanged := n.setAgentsAtGen(nil, epoch, 1, map[string]bool{host.Orca: true})
 	if committed || epochChanged {
 		t.Fatalf("superseded gen committed=%v epochChanged=%v, want false, false", committed, epochChanged)
 	}
-	n.mu.Lock()
-	got := n.agents[cxID]
-	n.mu.Unlock()
+	got := n.panes.View().Agent(cxID)
 	if got.PaneID != "orca:tab1:leaf1" {
 		t.Fatalf("superseded setAgentsAtGen overwrote newer live binding: %+v", got)
 	}
@@ -219,11 +214,10 @@ func TestSetAgentsAtGenDropsSupersededCommit(t *testing.T) {
 // the older one after it is dropped.
 func TestSetAgentsAtGenCommitsBeforeANewerRunningMerge(t *testing.T) {
 	n, _, _ := herdrNode(t)
-	n.mu.Lock()
-	epoch := n.engEpoch
-	n.agentsGen = 2 // merges 1 and 2 are taken; neither is written
-	n.agents[cxID] = host.Agent{Agent: "codex", PaneID: "orca:tab1:leaf1", Cwd: orcaCwd}
-	n.mu.Unlock()
+	epoch := n.panes.View().Epoch()
+	seedHostAnswer(n, host.Orca, 1, nil, nil)
+	seedHostAnswer(n, host.Orca, 2, nil, nil) // merges 1 and 2 are taken; neither is written
+	seedLiveAgent(n, cxID, host.Agent{Agent: "codex", PaneID: "orca:tab1:leaf1", Cwd: orcaCwd})
 	heard := map[string]bool{host.Orca: true}
 
 	if committed, changed := n.setAgentsAtGen(nil, epoch, 1, heard); !committed || changed {
@@ -247,9 +241,9 @@ func TestRefreshHostsSupersededSnapshotListsTheNewerOne(t *testing.T) {
 	ctx := context.Background()
 	n, _, o, procs, home := orcaNode(t)
 	writeOrcaCodexRollout(t, home, orcaCwd, cxUserLine("hello"))
-	procs.set("tab1:leaf1", orcaProc{pid: 5153, agent: "codex"})
+	procs.set("tab1:leaf1", orca.NewProc(5153, "codex", "", time.Time{}, ""))
 	n.mu.Lock()
-	n.panes["orca:tab1:leaf1"] = cxID
+	n.panes.Bind(n.paneGrants(), "orca:tab1:leaf1", cxID)
 	n.mu.Unlock()
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 		orcarttest.Agent("tab1:leaf1", "codex", "done")))
@@ -273,30 +267,23 @@ func TestRefreshHostsSupersededSnapshotListsTheNewerOne(t *testing.T) {
 	go func() { errCh <- n.refreshHosts(ctx) }()
 	<-olderStarted
 
-	// A newer refresh's first half (refreshHostInventoryWithFailures): its snapshot is in hostAgents and its merge is
+	// A newer refresh's first half (refreshHostInventoryWithFailures): its snapshot is kept and its merge is
 	// taken, not yet written.
 	h := n.hosts.Get(host.Orca)
-	n.mu.Lock()
-	epoch, seq := n.engEpoch, n.nextHostSnapSeqLocked(host.Orca)
-	n.mu.Unlock()
-	agents, _, err := n.lookAtSnapshot(ctx, h, epoch, seq, false, "")
+	epoch, seqs := n.panes.BeginRefresh(host.Orca)
+	agents, _, _, err := n.lookAtSnapshotWithRaw(ctx, h, epoch, seqs[0], false, "")
 	if err != nil || len(agents) == 0 {
 		t.Fatalf("newer snapshot: %v, %d agents", err, len(agents))
 	}
-	n.mu.Lock()
-	n.hostAgentsSeq[host.Orca], n.hostAgents[host.Orca] = seq, agents
-	n.agentsGen++
-	n.mu.Unlock()
+	seedHostAnswer(n, host.Orca, seqs[0], agents, nil)
 
 	close(releaseOlder)
 	if err := <-errCh; err != nil {
 		t.Fatalf("older refreshHosts: %v", err)
 	}
 	assertCodexLiveWritable(t, n, "orca:tab1:leaf1")
-	n.mu.Lock()
-	kept := len(n.hostAgents[host.Orca])
-	n.mu.Unlock()
-	if kept == 0 {
+	kept := n.panes.View().HostAnswered(host.Orca)
+	if !kept {
 		t.Fatal("the older empty snapshot replaced the newer one in hostAgents")
 	}
 }
@@ -336,9 +323,9 @@ func TestOrcaCodexAsyncQuestionActiveFooterAndPasteConfirmation(t *testing.T) {
 			o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "codex"))
 			o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 				orcarttest.Agent("tab1:leaf1", "codex", state)))
-			procs.set("tab1:leaf1", orcaProc{pid: 5153, agent: "codex"})
+			procs.set("tab1:leaf1", orca.NewProc(5153, "codex", "", time.Time{}, ""))
 			n.mu.Lock()
-			n.panes["orca:tab1:leaf1"] = cxID
+			n.panes.Bind(n.paneGrants(), "orca:tab1:leaf1", cxID)
 			n.mu.Unlock()
 			if err := n.refreshHosts(t.Context()); err != nil {
 				t.Fatal(err)

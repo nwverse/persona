@@ -58,7 +58,7 @@ class AssistantArchiveNavigationTest {
     private fun show(active: Session = main): Hub {
         val hub = Hub()
         val error = mutableStateOf("")
-        rule.setContent {
+        rule.setFlatSidebarContent {
             CompositionLocalProvider(LocalAppFeedback provides object : AppFeedback {
                 override fun failure(failure: Throwable, operation: Boolean): Boolean {
                     error.value = failure.message.orEmpty()
@@ -96,7 +96,7 @@ class AssistantArchiveNavigationTest {
     private fun archiveFirst() {
         rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
         rule.onNodeWithText("归档").performClick()
-        rule.onNode(hasText("归档这个方向？") and hasAnyAncestor(isDialog())).assertExists()
+        rule.onNode(hasText("归档这个置顶对话？") and hasAnyAncestor(isDialog())).assertExists()
         rule.onNode(hasText("归档") and hasAnyAncestor(isDialog())).performClick()
         rule.onNodeWithText("对话列表").assertExists()
     }
@@ -118,7 +118,7 @@ class AssistantArchiveNavigationTest {
         val hub = show(first)
         rule.onAllNodesWithContentDescription("对话操作")[1].performClick()
         rule.onNodeWithText("归档").performClick()
-        rule.onNode(hasText("归档这个方向？") and hasAnyAncestor(isDialog())).assertExists()
+        rule.onNode(hasText("归档这个置顶对话？") and hasAnyAncestor(isDialog())).assertExists()
         rule.onNode(hasText("归档") and hasAnyAncestor(isDialog())).performClick()
         assertEquals(listOf(second.key), hub.archived)
         rule.onNode(hasText(first.title!!) and hasAnyAncestor(isDialog())).assertExists()
@@ -172,7 +172,7 @@ class AssistantArchiveNavigationTest {
         // Archive the active second chat directly from its row action (it is a leader, so confirm first).
         rule.onAllNodesWithContentDescription("对话操作")[1].performClick()
         rule.onNodeWithText("归档").performClick()
-        rule.onNode(hasText("归档这个方向？") and hasAnyAncestor(isDialog())).assertExists()
+        rule.onNode(hasText("归档这个置顶对话？") and hasAnyAncestor(isDialog())).assertExists()
         rule.onNode(hasText("归档") and hasAnyAncestor(isDialog())).performClick()
         rule.waitForIdle()
         assertEquals(listOf(second.key), hub.archived)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,7 +14,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/outboundcompose"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolschema"
+	"github.com/nwverse/persona/server/internal/visiblewrite"
 )
 
 type docToolTestHost struct {
@@ -55,7 +59,7 @@ func mustDecodeDocPrepareResp(t *testing.T, res proto.ToolResult) docPrepareTool
 func TestOutboundDocPrepareDomainNeutralAndModeOffHidden(t *testing.T) {
 	sh := newStubHost(t)
 	host := &docToolTestHost{docBriefStubHost: &docBriefStubHost{stubHost: sh, docBriefMode: outboundcompose.ModeOff}}
-	comp := New(host)
+	comp := New(host, WithDocPolicy(host))
 
 	// Redline #5: ModeOff hides outbound_doc_prepare completely and rejects calls.
 	if tools := comp.DocPrepareTools(t.Context()); len(tools) != 0 {
@@ -74,12 +78,44 @@ func TestOutboundDocPrepareDomainNeutralAndModeOffHidden(t *testing.T) {
 		t.Fatalf("WireComposeMode(enforce) = %q, want enforce", got)
 	}
 
-	// Shadow & Enforce expose strictly 1 domain-neutral tool.
+	// Shadow & Enforce expose strictly 1 domain-neutral tool sourced from internal/prompts/mcp.
+	wantCatalog := prompts.Tool(DocPrepareToolName)
 	for _, mode := range []outboundcompose.Mode{outboundcompose.ModeShadow, outboundcompose.ModeEnforce} {
 		host.docBriefMode = mode
 		tools := comp.DocPrepareTools(t.Context())
 		if len(tools) != 1 || tools[0].Name != DocPrepareToolName {
 			t.Fatalf("mode %s tools = %+v, want [%s]", mode, tools, DocPrepareToolName)
+		}
+		if tools[0].Description != wantCatalog.Description || string(tools[0].InputSchema) != string(wantCatalog.InputSchema) {
+			t.Fatalf("mode %s tool drifted from prompts.Tool(%q)", mode, DocPrepareToolName)
+		}
+		if problems := toolschema.Problems(tools[0].InputSchema); len(problems) > 0 {
+			t.Fatalf("mode %s schema rejected by Gemini validator: %v", mode, problems)
+		}
+		var schema struct {
+			Properties struct {
+				AudienceRegister struct {
+					Enum []string `json:"enum"`
+				} `json:"audience_register"`
+			} `json:"properties"`
+		}
+		if err := json.Unmarshal(tools[0].InputSchema, &schema); err != nil {
+			t.Fatalf("mode %s decode InputSchema: %v", mode, err)
+		}
+		allRegs := visiblewrite.AllAudienceRegisters()
+		wantRegs := make([]string, len(allRegs))
+		for i, r := range allRegs {
+			wantRegs[i] = r.String()
+		}
+		if len(schema.Properties.AudienceRegister.Enum) != len(wantRegs) {
+			t.Fatalf("mode %s audience_register.enum = %v, want exact 1-to-1 match with AllAudienceRegisters %v",
+				mode, schema.Properties.AudienceRegister.Enum, wantRegs)
+		}
+		for i, want := range wantRegs {
+			if schema.Properties.AudienceRegister.Enum[i] != want {
+				t.Fatalf("mode %s audience_register.enum = %v, want %v",
+					mode, schema.Properties.AudienceRegister.Enum, wantRegs)
+			}
 		}
 		joined := strings.ToLower(tools[0].Name + "\n" + tools[0].Description + "\n" + string(tools[0].InputSchema))
 		for _, forbidden := range []string{"feishu", "lark", "outbound-style", "proposal-brief"} {
@@ -116,6 +152,7 @@ func TestOutboundDocPrepareAllDegradedBranchesIssueValidActionID(t *testing.T) {
 			outboundreceipt.WithBreakerProbeTTL(30*time.Second),
 		)
 		opts := []ComponentOption{
+			WithDocPolicy(host),
 			WithClock(func() time.Time { return now }),
 			WithActionLedger(ledger),
 		}
@@ -240,7 +277,7 @@ func TestOutboundDocPrepareAllDegradedBranchesIssueValidActionID(t *testing.T) {
 	if !ledgerHO.AllowPaidGeneration(probeID, nowHO) || ledgerHO.BreakerState() != outboundreceipt.BreakerHalfOpen {
 		t.Fatalf("expected BreakerHalfOpen with probe in flight, got %s", ledgerHO.BreakerState())
 	}
-	compHO := New(hostHO, WithClock(func() time.Time { return nowHO }), WithActionLedger(ledgerHO), WithCompleter(okCompleter))
+	compHO := New(hostHO, WithDocPolicy(hostHO), WithClock(func() time.Time { return nowHO }), WithActionLedger(ledgerHO), WithCompleter(okCompleter))
 	respHO := mustDecodeDocPrepareResp(t, compHO.CallDocPrepareTool(t.Context(), "m1", "s1", rawCreate))
 	if respHO.Applied || respHO.Status != "degraded" {
 		t.Fatalf("BreakerHalfOpen mismatch: %+v", respHO)
@@ -316,7 +353,7 @@ func TestOutboundDocPreparePhase2ReadbackAndMultiBlockReuseAudit(t *testing.T) {
 		), nil
 	}}
 	ledger := outboundreceipt.NewActionLedger(outboundreceipt.WithLedgerClock(func() time.Time { return now }))
-	comp := New(host, WithClock(func() time.Time { return now }), WithActionLedger(ledger), WithCompleter(completer))
+	comp := New(host, WithDocPolicy(host), WithClock(func() time.Time { return now }), WithActionLedger(ledger), WithCompleter(completer))
 
 	// Phase 1: prepare document (create) -> issues action_id.
 	rawPrepare, _ := json.Marshal(map[string]any{
@@ -364,7 +401,7 @@ func TestOutboundDocPreparePhase2ReadbackAndMultiBlockReuseAudit(t *testing.T) {
 			snap.TotalEligibleExternal(), snap.CoveredCount(), snap.UncoveredBypassCount())
 	}
 
-	// Phase 2 readback verify with 0 extra LLM calls (both with and without raw_body).
+	// Phase 2 readback verify with 0 extra LLM calls requires non-empty raw_body.
 	rawP2, _ := json.Marshal(map[string]any{
 		"action_id":       p1.ActionID,
 		"raw_body":        p1.FinalDoc,
@@ -375,14 +412,223 @@ func TestOutboundDocPreparePhase2ReadbackAndMultiBlockReuseAudit(t *testing.T) {
 	if llmCalls.Load() != 1 || p2.Status != "readback_verified" || p2.ReadbackVerdict == nil || !p2.ReadbackVerdict.OK {
 		t.Fatalf("Phase 2 readback mismatch: calls=%d resp=%+v", llmCalls.Load(), p2)
 	}
-	rawP2NoRaw, _ := json.Marshal(map[string]any{
-		"action_id":       p1.ActionID,
-		"written_content": "## Rollout Brief\nClean content without strikethrough.",
+
+	// Negative fail-closed tests on a fresh receipt (PlatformOutcome == PlatformNone):
+	// Phase 2 with empty/missing raw_body and nil/empty intent MUST be rejected with an explicit
+	// validation error and MUST NEVER report readback_verified or record PlatformSent.
+	pFresh := mustDecodeDocPrepareResp(t, comp.CallDocPrepareTool(t.Context(), "m1", "s1", rawPrepare))
+	callsBeforeNeg := llmCalls.Load()
+	if rec, ok := ledger.Get(string(pFresh.ActionID)); !ok || rec.PlatformOutcome() != outboundreceipt.PlatformNone {
+		t.Fatalf("fresh Phase 1 receipt must start at PlatformNone, got ok=%v outcome=%s", ok, rec.PlatformOutcome())
+	}
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{
+			name: "missing_raw_body_no_intent",
+			body: map[string]any{
+				"action_id":       pFresh.ActionID,
+				"written_content": "## Rollout Brief\nClean content without expected doc.",
+				"readback_format": "markdown",
+			},
+		},
+		{
+			name: "whitespace_raw_body_no_intent",
+			body: map[string]any{
+				"action_id":       pFresh.ActionID,
+				"raw_body":        "   \n\t  ",
+				"written_content": "## Rollout Brief\nClean content.",
+				"readback_format": "markdown",
+			},
+		},
+		{
+			name: "empty_raw_body_empty_intent_object",
+			body: map[string]any{
+				"action_id":       pFresh.ActionID,
+				"raw_body":        "",
+				"intent":          map[string]any{},
+				"written_content": "## Rollout Brief\nClean content.",
+			},
+		},
+		{
+			name: "empty_raw_body_purpose_only_intent",
+			body: map[string]any{
+				"action_id":       pFresh.ActionID,
+				"intent":          map[string]any{"purpose": "review"},
+				"written_content": "## Rollout Brief\nClean content.",
+			},
+		},
+		{
+			name: "empty_raw_body_explicit_intent_reusing_existing_action_id",
+			body: map[string]any{
+				"action_id":       pFresh.ActionID,
+				"intent":          map[string]any{"purpose": "review", "disclosable_facts": []string{"Latency stays in 10~20ms."}},
+				"written_content": "## Rollout Brief\nClean content.",
+			},
+		},
+	} {
+		rawNeg, _ := json.Marshal(tc.body)
+		resNeg := comp.CallDocPrepareTool(t.Context(), "m1", "s1", rawNeg)
+		if !resNeg.IsError {
+			t.Fatalf("%s: expected error for Phase 2 without expected doc, got %+v", tc.name, resNeg)
+		}
+		if len(resNeg.Content) == 0 || strings.Contains(resNeg.Content[0].Text, "readback_verified") {
+			t.Fatalf("%s: unexpected error payload: %+v", tc.name, resNeg)
+		}
+		if llmCalls.Load() != callsBeforeNeg {
+			t.Fatalf("%s: rejected Phase 2 burned LLM calls (%d -> %d)", tc.name, callsBeforeNeg, llmCalls.Load())
+		}
+		if rec, ok := ledger.Get(string(pFresh.ActionID)); !ok || rec.PlatformOutcome() != outboundreceipt.PlatformNone {
+			t.Fatalf("%s: rejected Phase 2 mutated PlatformOutcome to %s", tc.name, rec.PlatformOutcome())
+		}
+	}
+
+	// Real mismatch against expected raw_body warns instead of falsely claiming readback_verified.
+	rawWarn, _ := json.Marshal(map[string]any{
+		"action_id":       pFresh.ActionID,
+		"raw_body":        pFresh.FinalDoc,
+		"written_content": "## Rollout Brief\n\n### Summary\nLatency stays in 10–20ms without link.\n\n### Action\nApprove canary rollout.",
 		"readback_format": "markdown",
 	})
-	p2NoRaw := mustDecodeDocPrepareResp(t, comp.CallDocPrepareTool(t.Context(), "m1", "s1", rawP2NoRaw))
-	if llmCalls.Load() != 1 || p2NoRaw.ReadbackVerdict == nil || !p2NoRaw.ReadbackVerdict.OK {
-		t.Fatalf("Phase 2 readback without raw_body mismatch: calls=%d resp=%+v", llmCalls.Load(), p2NoRaw)
+	pWarn := mustDecodeDocPrepareResp(t, comp.CallDocPrepareTool(t.Context(), "m1", "s1", rawWarn))
+	if llmCalls.Load() != callsBeforeNeg || pWarn.Status != "readback_warned" || pWarn.ReadbackVerdict == nil || pWarn.ReadbackVerdict.OK {
+		t.Fatalf("Phase 2 mismatch should warn: calls=%d resp=%+v", llmCalls.Load(), pWarn)
+	}
+
+	// Valid Phase 2 with non-empty raw_body succeeds (0 extra LLM calls) and settles PlatformSent.
+	rawFreshOK, _ := json.Marshal(map[string]any{
+		"action_id":       pFresh.ActionID,
+		"raw_body":        pFresh.FinalDoc,
+		"written_content": pFresh.FinalDoc,
+		"readback_format": "markdown",
+	})
+	pFreshOK := mustDecodeDocPrepareResp(t, comp.CallDocPrepareTool(t.Context(), "m1", "s1", rawFreshOK))
+	if llmCalls.Load() != callsBeforeNeg || pFreshOK.Status != "readback_verified" || pFreshOK.ReadbackVerdict == nil || !pFreshOK.ReadbackVerdict.OK {
+		t.Fatalf("valid Phase 2 readback mismatch: calls=%d resp=%+v", llmCalls.Load(), pFreshOK)
+	}
+	if rec, ok := ledger.Get(string(pFresh.ActionID)); !ok || rec.PlatformOutcome() != outboundreceipt.PlatformSent {
+		t.Fatalf("valid Phase 2 readback did not settle PlatformSent: ok=%v outcome=%s", ok, rec.PlatformOutcome())
+	}
+
+	// Valid 1-step compose + readback using structured intent (without action_id) succeeds.
+	rawIntentRB, _ := json.Marshal(map[string]any{
+		"title":     "Rollout Brief",
+		"operation": "create",
+		"intent": map[string]any{
+			"purpose":           "review",
+			"requested_action":  "Approve canary rollout.",
+			"disclosable_facts": []string{"Latency stays in 10~20ms."},
+			"refs":              []map[string]any{{"id": "PLAN-1", "title": "Plan", "url": "https://docs.example.com/plan"}},
+		},
+		"written_content": pFresh.FinalDoc,
+		"readback_format": "markdown",
+	})
+	pIntentRB := mustDecodeDocPrepareResp(t, comp.CallDocPrepareTool(t.Context(), "m1", "s1", rawIntentRB))
+	if !pIntentRB.Applied || pIntentRB.ReadbackVerdict == nil || !pIntentRB.ReadbackVerdict.OK {
+		t.Fatalf("1-step intent + readback mismatch: %+v", pIntentRB)
+	}
+
+	// Non-synthesizing & evicted-action_id paths MUST reject intent + written_content + empty raw_body
+	// with 0 LLM calls, 0 new receipts, and 0 PlatformSent stamps.
+	explicitIntent := map[string]any{
+		"purpose":           "review",
+		"requested_action":  "Approve canary rollout.",
+		"disclosable_facts": []string{"Latency stays in 10~20ms."},
+	}
+	evictedID := "obe_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	for _, tc := range []struct {
+		name           string
+		mode           outboundcompose.Mode
+		sessionPrivate bool
+		body           map[string]any
+	}{
+		{
+			name: "mode_shadow_intent_written_empty_raw_body",
+			mode: outboundcompose.ModeShadow,
+			body: map[string]any{
+				"title":           "Shadow Readback",
+				"operation":       "create",
+				"intent":          explicitIntent,
+				"written_content": "## Shadow\nUnverified remote text.",
+			},
+		},
+		{
+			name: "verbatim_intent_written_empty_raw_body",
+			mode: outboundcompose.ModeEnforce,
+			body: map[string]any{
+				"title":           "Verbatim Readback",
+				"operation":       "create",
+				"verbatim":        true,
+				"intent":          explicitIntent,
+				"written_content": "## Verbatim\nUnverified remote text.",
+			},
+		},
+		{
+			name: "user_edited_intent_written_empty_raw_body",
+			mode: outboundcompose.ModeEnforce,
+			body: map[string]any{
+				"title":           "UserEdited Readback",
+				"operation":       "create",
+				"user_edited":     true,
+				"intent":          explicitIntent,
+				"written_content": "## Edited\nUnverified remote text.",
+			},
+		},
+		{
+			name:           "owner_private_intent_written_empty_raw_body",
+			mode:           outboundcompose.ModeEnforce,
+			sessionPrivate: true,
+			body: map[string]any{
+				"title":           "Private Readback",
+				"operation":       "create",
+				"intent":          explicitIntent,
+				"written_content": "## Private\nUnverified remote text.",
+			},
+		},
+		{
+			name: "evicted_action_id_intent_written_empty_raw_body",
+			mode: outboundcompose.ModeEnforce,
+			body: map[string]any{
+				"title":           "Evicted Readback",
+				"operation":       "create",
+				"action_id":       evictedID,
+				"intent":          explicitIntent,
+				"written_content": "## Evicted\nUnverified remote text.",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var subCalls atomic.Int32
+			subHost := &docToolTestHost{
+				docBriefStubHost: &docBriefStubHost{stubHost: newStubHost(t), docBriefMode: tc.mode},
+				sessionPrivate:   func(_, _, _ string) bool { return tc.sessionPrivate },
+			}
+			subComp := New(
+				subHost,
+				WithDocPolicy(subHost),
+				WithClock(func() time.Time { return now }),
+				WithActionLedger(outboundreceipt.NewActionLedger(outboundreceipt.WithLedgerClock(func() time.Time { return now }))),
+				WithCompleter(&funcCompleter{fn: func(context.Context, outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
+					subCalls.Add(1)
+					return outboundcompose.NewCompletionResponse(`{"text":"should never run"}`, false, "doc-model-v1", 10, 10), nil
+				}}),
+			)
+			raw, _ := json.Marshal(tc.body)
+			res := subComp.CallDocPrepareTool(t.Context(), "m1", "s1", raw)
+			if !res.IsError {
+				t.Fatalf("%s: expected IsError=true, got %+v", tc.name, res)
+			}
+			if subCalls.Load() != 0 {
+				t.Fatalf("%s: burned %d LLM calls, want 0", tc.name, subCalls.Load())
+			}
+			if _, exists := subComp.ActionLedger().Get(evictedID); exists {
+				t.Fatalf("%s: inserted spurious ActionReceipt for evicted action_id", tc.name)
+			}
+			if snap := subComp.ActionLedger().CoverageSnapshot(); snap.TotalEligibleExternal() != 0 || snap.CoveredCount() != 0 || snap.UncoveredBypassCount() != 0 {
+				t.Fatalf("%s: mutated ActionLedger snapshot=%+v", tc.name, snap)
+			}
+		})
 	}
 
 	// Reusing p1.ActionID on a DIFFERENT document target MUST be caught as uncovered_bypass!
@@ -440,7 +686,7 @@ func TestOutboundDocPreparePrivacyGateHashFoldingAndShadowMultiBlock(t *testing.
 				return session == "sess-restricted-no-todo"
 			},
 		}
-		comp := New(host, WithClock(func() time.Time { return now }), WithCompleter(completer))
+		comp := New(host, WithDocPolicy(host), WithClock(func() time.Time { return now }), WithCompleter(completer))
 
 		// (a) Restricted session with NO active Todo.
 		rawRestricted, _ := json.Marshal(map[string]any{
@@ -500,7 +746,7 @@ func TestOutboundDocPreparePrivacyGateHashFoldingAndShadowMultiBlock(t *testing.
 		sh.telemetryDir = t.TempDir()
 		host := &docToolTestHost{docBriefStubHost: &docBriefStubHost{stubHost: sh, docBriefMode: outboundcompose.ModeEnforce}}
 		ledger := outboundreceipt.NewActionLedger(outboundreceipt.WithLedgerClock(func() time.Time { return now }))
-		comp := New(host, WithClock(func() time.Time { return now }), WithActionLedger(ledger))
+		comp := New(host, WithDocPolicy(host), WithClock(func() time.Time { return now }), WithActionLedger(ledger))
 
 		rawPrep, _ := json.Marshal(map[string]any{
 			"title":     "Legacy Alias Doc",
@@ -550,7 +796,7 @@ func TestOutboundDocPreparePrivacyGateHashFoldingAndShadowMultiBlock(t *testing.
 			return outboundcompose.NewCompletionResponse(`{"text":"## Shadow Brief\n\nConcise summary."}`, false, "doc-model", 60, 20), nil
 		}}
 		ledger := outboundreceipt.NewActionLedger(outboundreceipt.WithLedgerClock(func() time.Time { return now }))
-		comp := New(host, WithClock(func() time.Time { return now }), WithActionLedger(ledger), WithCompleter(completer))
+		comp := New(host, WithDocPolicy(host), WithClock(func() time.Time { return now }), WithActionLedger(ledger), WithCompleter(completer))
 
 		rawPrep, _ := json.Marshal(map[string]any{
 			"title":     "Shadow Spec",
@@ -577,6 +823,89 @@ func TestOutboundDocPreparePrivacyGateHashFoldingAndShadowMultiBlock(t *testing.
 		if snap.TotalEligibleExternal() != 1 || snap.CoveredCount() != 0 || snap.UncoveredBypassCount() != 0 {
 			t.Fatalf("ModeShadow 3-block snapshot = (total=%d covered=%d bypass=%d), want (1, 0, 0)",
 				snap.TotalEligibleExternal(), snap.CoveredCount(), snap.UncoveredBypassCount())
+		}
+	})
+}
+
+// TestDocPolicyPortExplicitContractAndPrivacyRace verifies that DocBriefMode and DocPreparePrivate are consulted only
+// via the explicit WithDocPolicy option (never via implicit Host type assertions), fail closed to ModeOff when
+// omitted, and stay race-safe under concurrent privacy-gated tool calls.
+func TestDocPolicyPortExplicitContractAndPrivacyRace(t *testing.T) {
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	rawReq, _ := json.Marshal(map[string]any{
+		"title":     "Quarterly Review",
+		"raw_body":  "# Quarterly Review\n\nDetailed proposal draft describing service latency targets and rollout verification across regional clusters so eligibility passes cleanly.",
+		"purpose":   "proposal_review",
+		"operation": "create",
+	})
+
+	t.Run("omitting WithDocPolicy fails closed to ModeOff", func(t *testing.T) {
+		var calls atomic.Int32
+		sh := newStubHost(t)
+		sh.telemetryDir = t.TempDir()
+		host := &docToolTestHost{
+			docBriefStubHost: &docBriefStubHost{stubHost: sh, docBriefMode: outboundcompose.ModeEnforce},
+		}
+		// Intentionally omit WithDocPolicy even though host implements DocPolicyPort.
+		comp := New(host, WithClock(func() time.Time { return now }), WithCompleter(&funcCompleter{
+			fn: func(context.Context, outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
+				calls.Add(1)
+				return outboundcompose.NewCompletionResponse(`{"text":"should never run"}`, false, "doc-m", 10, 10), nil
+			},
+		}))
+		if tools := comp.DocPrepareTools(t.Context()); len(tools) != 0 {
+			t.Fatalf("without WithDocPolicy, DocPrepareTools = %v, want nil", tools)
+		}
+		if res := comp.CallDocPrepareTool(t.Context(), "m1", "s1", rawReq); !res.IsError {
+			t.Fatalf("without WithDocPolicy, CallDocPrepareTool must refuse, got %+v", res)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("without WithDocPolicy, LLM calls = %d, want 0", calls.Load())
+		}
+	})
+
+	t.Run("explicit WithDocPolicy enforces privacy gate concurrently under race", func(t *testing.T) {
+		var calls atomic.Int32
+		sh := newStubHost(t)
+		sh.telemetryDir = t.TempDir()
+		host := &docToolTestHost{
+			docBriefStubHost: &docBriefStubHost{stubHost: sh, docBriefMode: outboundcompose.ModeEnforce},
+			sessionPrivate: func(_, session, _ string) bool {
+				return session == "sess-private"
+			},
+		}
+		comp := New(host, WithDocPolicy(host), WithClock(func() time.Time { return now }), WithCompleter(&funcCompleter{
+			fn: func(context.Context, outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
+				calls.Add(1)
+				return outboundcompose.NewCompletionResponse(`{"text":"should never run"}`, false, "doc-m", 10, 10), nil
+			},
+		}))
+		var wg sync.WaitGroup
+		errs := make(chan error, 4)
+		for range 4 {
+			wg.Go(func() {
+				res := comp.CallDocPrepareTool(t.Context(), "m1", "sess-private", rawReq)
+				if res.IsError || len(res.Content) == 0 {
+					errs <- errors.New("unexpected tool error on private doc prepare")
+					return
+				}
+				var out docPrepareToolResponse
+				if err := json.Unmarshal([]byte(res.Content[0].Text), &out); err != nil {
+					errs <- err
+					return
+				}
+				if out.Applied {
+					errs <- errors.New("private session reached compose")
+				}
+			})
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("concurrent privacy gate violation: %v", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("privacy-gated concurrent calls burned %d LLM calls, want 0", calls.Load())
 		}
 	})
 }

@@ -45,6 +45,10 @@ type docInterceptHarness struct {
 }
 
 func newDocInterceptHarness(t *testing.T, initialStates map[string]json.RawMessage) *docInterceptHarness {
+	return newDocInterceptHarnessWithEvents(t, initialStates, nil)
+}
+
+func newDocInterceptHarnessWithEvents(t *testing.T, initialStates map[string]json.RawMessage, onEvent func(event string, params json.RawMessage)) *docInterceptHarness {
 	t.Helper()
 	home := t.TempDir()
 	asstCwd := filepath.Join(home, ".persona", "assistant")
@@ -93,6 +97,9 @@ func newDocInterceptHarness(t *testing.T, initialStates map[string]json.RawMessa
 	}()
 
 	peer := rpc.New("hub", cHub)
+	if onEvent != nil {
+		peer.OnEvent = onEvent
+	}
 	peer.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
 		switch method {
 		case "state.load":

@@ -51,7 +51,7 @@ func TestBlockedRoundStaysOpenUntilAnsweredAgain(t *testing.T) {
 	pending, _ := s.pendingDecisionEntries(ctx, false)
 	r := *askOf(s, todo.ID)
 	r.Deadline = r.AskedAt
-	if len(s.awaitingAcceptance(ctx)) != 0 || len(s.acceptanceRounds(ctx, true)) != 0 || len(pending) != 0 || taskDeadlineDue(&r, r.AskedAt.Add(time.Hour)) {
+	if len(s.awaitingAcceptance(ctx)) != 0 || len(s.acceptanceRounds(ctx, true)) != 0 || len(pending) != 0 || r.DeadlineDue(r.AskedAt.Add(time.Hour)) {
 		t.Fatalf("taken up again: board %d, sweeps %d, batch %d", len(s.awaitingAcceptance(ctx)), len(s.acceptanceRounds(ctx, true)), len(pending))
 	}
 	failSends(f, nil)
@@ -107,8 +107,8 @@ func TestBlockedRoundTakesOnlyItsAnswerOrGoesToTheSupervisor(t *testing.T) {
 	key := "undelivered|" + a.AskedAt.UTC().Format(time.RFC3339Nano)
 	s.supervise.dedupMu.Lock()
 	s.supervise.mu.Lock()
-	g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
-	told := s.supervise.sent[todo.ID+"|"+sigIdle] == key
+	g, pending := s.supervise.pending[decisionHandbackSlot(todo.ID, key)]
+	told := s.supervise.sent[decisionHandbackSlot(todo.ID, key)] == key
 	s.supervise.mu.Unlock()
 	s.supervise.dedupMu.Unlock()
 	if (!pending || g.Key != key || !strings.Contains(g.Detail, "Ryokan Hanami")) && !told || len(sentToAgent(f)) != sends {

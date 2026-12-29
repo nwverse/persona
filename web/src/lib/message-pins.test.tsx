@@ -11,6 +11,7 @@ import {
   PIN_EXCERPT_MAX,
   PIN_TEXT_MAX,
   pinMessage,
+  relinkMessagePins,
   resetMessagePinsForTests,
   toggleMessagePin,
   unpinMessage,
@@ -42,6 +43,45 @@ afterEach(() => {
 });
 
 describe("message-pins store", () => {
+  it("keeps an earlier generation after reload, a late text read and a reused address", () => {
+    const pin = { mid: "desk", sid: "trip", id: "8#0", role: "user" as const, generation: "a".repeat(32) };
+    const replacement = { ...pin, generation: "b".repeat(32) };
+    pinMessage(pin, "Train");
+    window.dispatchEvent(new StorageEvent("storage", { key: MESSAGE_PINS_STORAGE_KEY }));
+    updatePinnedMessageText(pin.mid, pin.sid, pin.id, "Bus", replacement);
+    expect(toggleMessagePin(replacement, "Train")).toMatchObject({ action: "other", pin: { generation: pin.generation } });
+    const lines = chatLines([{ id: pin.id, seq: 8, role: "user", kind: "text", text: "Train", input_generation: replacement.generation }]);
+    const ticks: NavRailTick[] = [{ id: "seg:8#0", lineId: lines[0].id, seq: 8, ordinal: 1, preview: "Train" }];
+    expect(overlayPinnedTicks(ticks, getMessagePins(pin.mid, pin.sid), lines)).toBe(ticks);
+    expect(getMessagePins(pin.mid, pin.sid)).toMatchObject([{ generation: pin.generation, text: "Train" }]);
+    expect(toggleMessagePin(pin, "Train").action).toBe("unpinned");
+  });
+
+  it("keeps the saved snapshot through an address change, replay, a move and unpin", () => {
+    const old = { mid: "desk", sid: "trip", id: "8#0", role: "user" as const, ts: "2026-12-10T01:00:00Z" };
+    const id = "orca-msg-YW5zd2Vy#0";
+    const item: Item = { id, previous_item_id: old.id, seq: 8, role: "user", kind: "text", ts: old.ts, text: "Train" };
+    pinMessage(old, "Saved words", 42);
+    pinMessage({ ...old, sid: "other" }, "Train");
+    pinMessage({ ...old, mid: "other" }, "Train");
+    relinkMessagePins(old.mid, old.sid, [{ ...item, ts: "2026-12-10T01:00:01Z" }, { ...item, previous_item_id: "8#1" }]);
+    expect(isMessagePinned(old.mid, old.sid, id)).toBe(false);
+    relinkMessagePins(old.mid, old.sid, [item]);
+    window.dispatchEvent(new StorageEvent("storage", { key: MESSAGE_PINS_STORAGE_KEY }));
+    relinkMessagePins(old.mid, old.sid, [item]);
+    relinkMessagePins(old.mid, old.sid, [{ ...item, seq: 9, previous_item_id: "9#0" }]);
+    expect(getMessagePins(old.mid, old.sid)).toMatchObject([{ id, lineId: `seg:${id}`, text: "Saved words", pinnedAt: 42 }]);
+    expect(isMessagePinned("desk", "other", "8#0")).toBe(true);
+    expect(isMessagePinned("other", "trip", "8#0")).toBe(true);
+    const current = { ...old, id };
+    expect(pinMessage(current, "Train")).toMatchObject({ replaced: true });
+    pinMessage({ ...old, id: "orca-msg-b3RoZXI#0" }, "Train");
+    expect(getMessagePins(old.mid, old.sid)).toHaveLength(2);
+    expect(toggleMessagePin(current, "Train").action).toBe("unpinned");
+    relinkMessagePins(old.mid, old.sid, [item]);
+    expect(getMessagePins(old.mid, old.sid).map((p) => p.id)).toEqual(["orca-msg-b3RoZXI#0"]);
+  });
+
   it("persists pins per mid/sid, deduplicates updates, and enforces max 3 pins per chat", () => {
     const r1 = pinMessage({ mid: "m1", sid: "s1", id: "a1#0", lineId: "seg:u1#0", role: "assistant", ts: "2026-12-07T10:00:00Z" }, "# Architecture\n\nDetailed breakdown.", 100);
     expect(r1.ok).toBe(true);

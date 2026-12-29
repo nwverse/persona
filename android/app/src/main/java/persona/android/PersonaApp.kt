@@ -43,6 +43,7 @@ class PersonaApp : Application() {
     @Inject lateinit var pairingService: WiredPairingService
     @Inject lateinit var platform: persona.android.platform.PlatformRuntime
     @Inject lateinit var capsule: persona.android.capsule.CapsuleRuntime
+    @Inject lateinit var chatData: persona.android.di.ChatDataOwner
     /** The widget, the Quick Settings tile and the launcher shortcuts (platform/shortcuts). */
     @Inject lateinit var surfaces: persona.platform.shortcuts.SurfacesRuntime
     private var stopNotifications: (() -> Unit)? = null
@@ -106,8 +107,12 @@ class PersonaApp : Application() {
         agentListAdapter
         persona.core.domain.answer.AnswerAdapters.install(AnswerSelection.choose(this))
         super.onCreate()
+        PictureMemory.start(this) { chatData.storage.trimImages() }
         developingPersona.start()
         persona.platform.phonetools.control.PrivacySafePauseStore.initialize(this)
+        // Shared accessibility recovery: one notification for the capsule and remote control, and a watcher that
+        // distinguishes the person switching a service off from an update/restart reset.
+        persona.android.accessibility.AccessibilityRecovery.install(this)
         backgroundScope.launch { persona.platform.shortcuts.SafePauseWidget.refreshData(this@PersonaApp) }
         // The core modules' words (errors, the data repositories' state) in the shown language (docs/protocol/i18n.md).
         persona.core.contracts.CoreText.words = { it.resolve(this) }

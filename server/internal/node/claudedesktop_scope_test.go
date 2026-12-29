@@ -5,22 +5,22 @@ package node
 import (
 	"context"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 )
 
 func TestScopedOfflineSendDoesNotInspectOrOpenDesktop(t *testing.T) {
 	n, home := testNode(t)
 	n.sessionScope = &nodeSessionScope{dir: t.TempDir()}
 	n.home = home
-	oldDirs, oldOpen := claudeDesktopDirs, openDesktopLink
-	claudeDesktopDirs = func(string) []string {
+	t.Cleanup(desktop.OverrideDirsForTest(func(string) []string {
 		t.Fatal("a scoped send inspected the user's desktop profile")
 		return nil
-	}
-	openDesktopLink = func(context.Context, string) error {
+	}))
+	t.Cleanup(desktop.OverrideOpenLinkForTest(func(context.Context, string) error {
 		t.Fatal("a scoped send opened the user's desktop app")
 		return nil
-	}
-	t.Cleanup(func() { claudeDesktopDirs, openDesktopLink = oldDirs, oldOpen })
+	}))
 	if n.desktopSession(sidA) {
 		t.Fatal("a scoped session was classified through the global desktop index")
 	}

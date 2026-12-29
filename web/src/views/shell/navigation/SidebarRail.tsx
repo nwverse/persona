@@ -29,11 +29,13 @@ import { NavPageIcon } from "../../extensions/NavPageIcon";
 import { arrangePageList, railPageRuns } from "../../SidebarPageList";
 import { requestDirectWaiting } from "../../../lib/direct-waiting";
 import { needsYouAutoOpen } from "../../../lib/needs-you-auto-open";
-import { mainDirectionCounts, sidebarHomes, useMainWaiting } from "../../assistant/use-main-waiting";
+import { mainScopeCounts, sidebarHomes, useMainWaiting } from "../../assistant/use-main-waiting";
 import type { UIColor } from "../../../lib/extension-ui-v6";
 import { ShellLive } from "../../../core/ShellSlots";
 import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
+import { useEffectiveSidebarAgentsPlacement } from "../../../lib/sidebar-agents-visibility";
 import { NAV_SEARCH_CHATS, NAV_SIDEBAR_AGENTS_ADD, projectSidebarAgents, projectSidebarConversations, projectSidebarHeader } from "../../sidebar-placements";
+import { countUse, withUse } from "../../../lib/ui-placement-activation";
 import { SIDEBAR_CONTROL } from "../../SidebarAtoms";
 export { SIDEBAR_CONTROL };
 
@@ -88,7 +90,9 @@ const RAIL_ITEM = `touch-hit relative flex size-9 shrink-0 items-center justify-
  * the way back is on screen, so the fold can be kept across reloads (lib/layout.ts). The Agents' list and the
  * conversations are what fold away; ⌘K finds any of them.
  */
-export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false, onPeek }: { route: Route; onSearch: () => void; onNewAgent: () => void; hideCollapse?: boolean; /** A mouse or a pen came onto it (true) or left it (false): it may unfold over the page (SidebarPeek). */ onPeek?: (on: boolean) => void }) {
+export function SidebarRail({ route, onSearch: rawOnSearch, onNewAgent: rawOnNewAgent, hideCollapse = false, onPeek }: { route: Route; onSearch: () => void; onNewAgent: () => void; hideCollapse?: boolean; /** A mouse or a pen came onto it (true) or left it (false): it may unfold over the page (SidebarPeek). */ onPeek?: (on: boolean) => void }) {
+  const onSearch = withUse(NAV_SEARCH_CHATS, rawOnSearch);
+  const onNewAgent = withUse(NAV_SIDEBAR_AGENTS_ADD, rawOnNewAgent);
   const { phase, online, total, main, more: allMore, sections: allSections } = useNavPages();
   const agentsSidebar = useAgentsSidebar();
   const sections = useMemo(
@@ -105,7 +109,10 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
   const publicPlacements = usePublicUIPlacements();
   const headerPlacement = useMemo(() => projectSidebarHeader(publicPlacements, "regular"), [publicPlacements]);
   const convPlacement = useMemo(() => projectSidebarConversations(publicPlacements, "regular", recentCount), [publicPlacements, recentCount]);
-  const agentsPlacement = useMemo(() => projectSidebarAgents(publicPlacements, "regular"), [publicPlacements]);
+  const agentsPlacement = useEffectiveSidebarAgentsPlacement(
+    useMemo(() => projectSidebarAgents(publicPlacements, "regular"), [publicPlacements]),
+    true,
+  );
   const [moreMenu, setMoreMenu] = useState<HTMLElement | null>(null);
   const bindings = useBindings();
   const activeKey = useActiveKey(route);
@@ -138,8 +145,9 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
     : visibleChatIds(directions, order.displayedPins, order.tagGroups, isFolded, order.plan.waiting,
       convPlacement.showRecentSection ? order.plan.recent : [], recentFolded);
   const homes = sidebarHomes(tree, conversations, visible, assistant?.background_supervisor);
-  const background = mainDirectionCounts(secretaryDirection(unifiedTree, main?.session_id), mainWaiting, homes);
-  const pending = background.needs_you;
+  const mainScope = mainScopeCounts(secretaryDirection(unifiedTree, main?.session_id), mainWaiting, homes);
+  const background = mainScope.counts;
+  const pending = mainScope.total;
   const status = conversationTreeEnabled && (st === "working" || background.running)
     ? "working"
     : pending === 0 && (st === "working" || st === "needs_you" || st === "unread") ? st : undefined;
@@ -195,7 +203,7 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
           undefined,
           () => { if (main && mainWaiting.count > 0 && needsYouAutoOpen()) requestDirectWaiting(main.session_id); },
         )}
-        {hasAssistant && convPlacement.showCreate && link("j:new", { name: "persona-new" }, t("sidebar.new_chat"), <Icon name="compose" size={15} stroke={1.8} />)}
+        {hasAssistant && convPlacement.showCreate && link("j:new", { name: "persona-new" }, t("sidebar.new_chat"), <Icon name="compose" size={15} stroke={1.8} />, undefined, undefined, undefined, () => countUse("core/navigation.conversation-create"))}
       </div>
       <span aria-hidden className="my-2 h-px w-6 shrink-0 bg-line" />
       <nav aria-label={t("sidebar.pages")} className="flex min-h-0 w-full flex-1 flex-col items-center gap-0.5 overflow-y-auto overscroll-contain">
@@ -232,9 +240,8 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
       </nav>
       {/* what a module keeps live away from its page (a voice call, #20622) */}
       <ShellLive place="rail" />
-      {/* a new Agent at the foot; the connection is the assistant's mark at the top, as in the open sidebar */}
+      {/* a new Agent at the foot; hidden on fresh 0-session accounts until Agents are shown */}
       {agentsPlacement.showAdd && (
-        // starts an Agent from the rail footer
         <button type="button" data-ui-placement={NAV_SIDEBAR_AGENTS_ADD} onClick={onNewAgent} aria-label={t("sidebar.new_agent")} title={t("sidebar.new_agent")} className={cx(RAIL_ITEM, "mt-2 text-ink-3 hover:bg-hover hover:text-ink")}>
           <Icon name="plus" size={15} stroke={1.8} />
         </button>

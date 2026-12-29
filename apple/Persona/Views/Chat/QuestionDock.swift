@@ -79,9 +79,10 @@ nonisolated enum QuestionDockLogic {
         case plan
     }
 
-    /// A plain reason, or nil where the card keeps today's behavior (Skip where the request can be cancelled).
-    static func noSkip(kind: InteractionKind, command: Bool, canSkip: Bool) -> NoSkip? {
-        guard !canSkip else { return nil }
+    /// A plain reason, or nil where the card keeps today's behavior (Skip where the request can be cancelled, or
+    /// terminal-only cards whose blocked line already directs the user to the original terminal).
+    static func noSkip(kind: InteractionKind, command: Bool, canSkip: Bool, terminalOnly: Bool = false) -> NoSkip? {
+        guard !canSkip, !terminalOnly else { return nil }
         switch kind {
         case .screen: return command ? .permission : .terminal
         case .permission: return .permission
@@ -438,6 +439,21 @@ struct DockCard: Identifiable {
     /// One of the tasks' cards, asked in its Agent's chat (not the conversation's own).
     var task = false
     var id: String { interaction.id }
+
+    /// Computes answerability, local-only mode, and blocked guidance with the same rules as `ChatView.pendingCards`
+    /// so task-sourced terminal-only and read-only cards disable answers and keep their `CardBlockedLine`.
+    @MainActor static func resolve(
+        interaction ix: Interaction,
+        session: Session?,
+        from: String? = nil,
+        task: Bool = false
+    ) -> DockCard {
+        let answerable = ix.canAnswer(session: session)
+        let localOnly = !answerable && ix.isManagerWork
+        let blocked = answerable ? nil : ix.answerBlock(session: session)
+        let enabled = answerable || localOnly || blocked == nil
+        return DockCard(interaction: ix, enabled: enabled, localOnly: localOnly, blocked: blocked, from: from, task: task)
+    }
 }
 
 /// The pager over the assistant's composer: one card at a time, the To Decide entry in the action bar opening and
@@ -447,6 +463,11 @@ struct QuestionDock: View {
     /// the chat's page does not follow the tasks' every change.
     var own: [DockCard]
     var conversation: String
+    /// The conversation's session key, so multi-manager hubs scope task cards to the viewed conversation's manager
+    /// rather than the global switcher pick.
+    var key: SessionKey? = nil
+    /// The manager this conversation was opened for before its session is listed (`ChatView.itemManager`).
+    var itemManager: String? = nil
     var room: FooterRoom
     var state: QuestionDockState
     /// A voice call is on: the entries are out of the way, so the pager stays open.
@@ -460,7 +481,7 @@ struct QuestionDock: View {
     @Environment(\.pushInboxChat) private var pushChat
 
     var body: some View {
-        let cards = Self.cards(own: own, conversation: conversation)
+        let cards = Self.cards(own: own, conversation: conversation, key: key, itemManager: itemManager)
         let ids = cards.map(\.id)
         if let at = QuestionDockLogic.shown(ids, current: state.current, index: state.index), inCall || state.showing(ids) {
             let card = cards[at]
@@ -525,8 +546,7 @@ struct QuestionDock: View {
             dock.source = { openAgent(ix) }
         }
         return VStack(alignment: .leading, spacing: Theme.Space.s) {
-            InteractionPanel(interaction: c.interaction, from: c.from)
-                .disabled(!c.enabled)
+            InteractionPanel(interaction: c.interaction, from: c.from, locked: !c.enabled)
                 .environment(\.cardLocalOnly, c.localOnly)
                 .chatMark("chat.card." + c.id)
             if let blocked = c.blocked { CardBlockedLine(block: blocked, key: c.interaction.sessionKey) }
@@ -625,20 +645,43 @@ struct QuestionDock: View {
 }
 
 extension QuestionDock {
+    /// The pager's cards for a viewed conversation, resolving its manager from `key` and `itemManager` so an opened
+    /// conversation of another assistant keeps its own task cards without changing the global pick.
+    @MainActor static func cards(own: [DockCard], conversation: String,
+                                 key: SessionKey?, itemManager: String? = nil,
+                                 store: TasksStore = .shared, model: AppModel = .shared,
+                                 interactionsOf: ((TodoItem) -> [Interaction])? = nil) -> [DockCard] {
+        cards(own: own, conversation: conversation, store: store,
+              shown: model.assistantShown(for: key, itemManager: itemManager),
+              interactionsOf: interactionsOf)
+    }
+
     /// The pager's cards: the conversation's own (`own`, as the chat lists them) and then its tasks' questions and
     /// approvals, each under its task's name.
     @MainActor static func cards(own: [DockCard], conversation: String,
                                  store: TasksStore = .shared,
+                                 shown: AssistantLists.Shown? = nil,
                                  interactionsOf: ((TodoItem) -> [Interaction])? = nil) -> [DockCard] {
         let interactionsOf = interactionsOf ?? { store.interactions($0) }
+        let model = AppModel.shared
+        let taskEntries = store.tasks(of: conversation, shown: shown).map { ($0.title, interactionsOf($0)) }
+        return mergeCards(own: own, taskEntries: taskEntries, sessionFor: { model.session($0) })
+    }
+
+    /// Merges conversation-owned cards with task-sourced cards using the same answerability and blocked-line rules.
+    @MainActor static func mergeCards(
+        own: [DockCard],
+        taskEntries: [(title: String, interactions: [Interaction])],
+        sessionFor: (SessionKey) -> Session?
+    ) -> [DockCard] {
         // A card its task's supervisor holds is not the user's to choose yet: neither listed nor counted (#38758), as on
         // the web; its Agent's own page still shows it.
         let own = own.filter { $0.interaction.answerableHere }
         var tasks: [String: DockCard] = [:]
         var items: [QuestionDockLogic.Item] = []
-        for todo in store.tasks(of: conversation) {
-            for ix in interactionsOf(todo) where tasks[ix.id] == nil && ix.answerableHere {
-                tasks[ix.id] = DockCard(interaction: ix, from: todo.title, task: true)
+        for entry in taskEntries {
+            for ix in entry.interactions where tasks[ix.id] == nil && ix.answerableHere {
+                tasks[ix.id] = DockCard.resolve(interaction: ix, session: sessionFor(ix.sessionKey), from: entry.title, task: true)
                 items.append(.init(id: ix.id, createdAt: ix.createdAt))
             }
         }

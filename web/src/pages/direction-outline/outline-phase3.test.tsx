@@ -126,6 +126,29 @@ describe("dragging by the ⋮⋮ handle", () => {
     expect(handle("a").getAttribute("aria-label")).toBe("Move “Item a”");
   });
 
+  it("shows the rename ✎ of every group and row on a touch screen, where no hover can reveal it", async () => {
+    const f = fakeClient();
+    await render({ client: f.client });
+    const pencils = [
+      ...host.querySelectorAll<HTMLElement>("[data-outline-group-rename]"),
+      ...host.querySelectorAll<HTMLElement>('button[aria-label="Rename"]'),
+    ];
+    expect(pencils.length).toBe(6);
+    for (const p of pencils) expect(p.className).toContain("pointer-coarse:opacity-100");
+  });
+
+  it("shows a group's merge button on a touch screen as well (#40793)", async () => {
+    const f = fakeClient();
+    await render({ client: f.client });
+    const merges = [...host.querySelectorAll<HTMLElement>("[data-outline-group-merge]")];
+    expect(merges.length).toBeGreaterThan(0);
+    for (const m of merges) {
+      expect(m.className).toContain("pointer-coarse:opacity-100");
+      // with a mouse it stays hidden until the heading is hovered or the button is focused
+      expect(m.className).toContain("opacity-0 group-hover:opacity-100 focus-visible:opacity-100");
+    }
+  });
+
   it("does not open the row's conversation when the handle is pressed, and a press that barely moves is no drag", async () => {
     const f = fakeClient();
     const onOpen = vi.fn();

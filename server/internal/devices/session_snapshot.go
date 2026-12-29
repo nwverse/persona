@@ -51,6 +51,7 @@ func (m *Machine) installSessionsSnapshot(snapshot *sessionSnapshot, list []prot
 			m.sessionsUnforwarded = false
 		}
 		m.mu.Unlock()
+		m.d.bumpSessionsSeq()
 		return false, forwardCurrent
 	}
 	if snapshot.seq != 0 && snapshot.seq <= m.appliedListSeq {
@@ -60,20 +61,23 @@ func (m *Machine) installSessionsSnapshot(snapshot *sessionSnapshot, list []prot
 			m.sessionsUnforwarded = false
 		}
 		m.mu.Unlock()
+		m.d.bumpSessionsSeq()
 		return false, forwardCurrent
 	}
 	if snapshot.seq != 0 {
 		m.appliedListSeq = snapshot.seq
 	}
 	m.sessionsUnforwarded = !forward
-	m.takeRows(list)
+	offsets := m.takeRows(list)
 	_, fences := m.reconcileRouteLeasesLocked(list)
-	m.sessions = list
+	m.sessions, m.sessionOffsets = list, offsets
 	m.sessionsListed = true
 	m.initialListDone = true
 	m.sessionsComplete = complete
+	m.recordDeltaLocked(SessionDelta{full: true})
 	m.lastSeen = time.Now().UTC()
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	m.lanes.observeSessions(list)
 	m.sendRouteFences(fences)
 	return true, false

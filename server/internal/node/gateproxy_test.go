@@ -25,6 +25,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/localport"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -1509,7 +1510,7 @@ func TestGateNonAuthGetDataBodyScopedRule(t *testing.T) {
 			if cards := r.cards(); cards != 0 {
 				t.Errorf("rule-allowed -G parse created %d cards, want zero", cards)
 			}
-			if _, ok := firstLark(gate.Rules, larkCall{Method: http.MethodPost, Path: "/notes/N1", Body: body}); !ok {
+			if _, ok := larkgate.FirstLark(gate.Rules, larkCall{Method: http.MethodPost, Path: "/notes/N1", Body: body}); !ok {
 				t.Fatal("test rule did not match the parsed body")
 			}
 			// Byte-level control only: a non-Auth script would send directly with its own token. larkCheck above is what
@@ -1529,7 +1530,7 @@ func TestGateNonAuthGetDataBodyScopedRule(t *testing.T) {
 				t.Fatalf("direct -G request = %+v, want data in query and an empty body", got)
 			}
 			actual := larkCall{Method: http.MethodPost, Path: "/notes/N1", Body: got[0].Body}
-			_, actualMatches := firstLark(gate.Rules, actual)
+			_, actualMatches := larkgate.FirstLark(gate.Rules, actual)
 			if tc.decision == "deny" && actualMatches {
 				t.Errorf("empty actual body still satisfies the body-scoped rule")
 			}
@@ -1932,22 +1933,22 @@ func TestGateCallBindsTheActualAgentAPIAccount(t *testing.T) {
 		{name: "primary", env: []string{"EXAMPLE_ACCOUNT=1"}, args: []string{"POST", "/messages", `{}`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			call, deny, ok := parseGateCall(g, tc.args, nil, tc.env, t.TempDir(), nil)
+			call, deny, ok := larkgate.ParseGateCall(g, tc.args, nil, tc.env, t.TempDir(), nil)
 			if !ok || deny != "" || call.Account != tc.account {
-				t.Fatalf("parseGateCall = %+v, ok=%v deny=%q, want account %q", call, ok, deny, tc.account)
+				t.Fatalf("ParseGateCall = %+v, ok=%v deny=%q, want account %q", call, ok, deny, tc.account)
 			}
 		})
 	}
 }
 
 func TestGateURLQueryLiteralDollarNeedsNoExpansion(t *testing.T) {
-	c, deny, ok := parseGateCall(proxiedGate("http://example.invalid"),
+	c, deny, ok := larkgate.ParseGateCall(proxiedGate("http://example.invalid"),
 		[]string{"POST", "/notes/N1", `{"text":"n"}`, "--url-query", "a=cost$"}, nil, nil, t.TempDir(), nil)
 	if !ok || deny != "" {
-		t.Fatalf("parseGateCall = ok %v, deny %q", ok, deny)
+		t.Fatalf("ParseGateCall = ok %v, deny %q", ok, deny)
 	}
 	if c.QueryUnknown || c.Query != "a=cost%24" {
-		t.Errorf("parseGateCall query = %q, unknown %v; want literal dollar a=cost%%24", c.Query, c.QueryUnknown)
+		t.Errorf("ParseGateCall query = %q, unknown %v; want literal dollar a=cost%%24", c.Query, c.QueryUnknown)
 	}
 }
 

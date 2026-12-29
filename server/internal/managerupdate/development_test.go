@@ -16,9 +16,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/update"
-	"github.com/nwverse/persona/server/internal/upgrade"
 )
 
 func stageFixtureManager(t *testing.T, dir, letter, script string) *DevelopmentImage {
@@ -71,6 +71,94 @@ fi
 	}
 }
 
+func TestDevelopmentManagerFailedTrialRevertsReusedToolsToLegacy(t *testing.T) {
+	seedMigrated := func(t *testing.T, extDir, hostBin string) {
+		t.Helper()
+		legacyBin := filepath.Join(extDir, "tools", "demo", "machine-fakenode", "bin")
+		if err := os.MkdirAll(legacyBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(hostBin, filepath.Join(legacyBin, "fakenode")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(extDir, "tools", "demo", "versions"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal([]extension.ResolvedTool{{Name: "fakenode", Version: "1.0.0", Reused: true, Bin: legacyBin, Path: hostBin}})
+		if err := os.WriteFile(filepath.Join(extDir, "tools", "demo", "versions", "1.0.0.json"), raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		extension.MigrateReusedToolsInDir(extDir)
+	}
+	hostBin := filepath.Join(t.TempDir(), "fakenode")
+	if err := os.WriteFile(hostBin, []byte("#!/bin/sh\necho v1.0.0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hostBin, _ = filepath.EvalSymlinks(hostBin)
+
+	t.Run("standalone manager", func(t *testing.T) {
+		dir := t.TempDir()
+		extDir := filepath.Join(dir, "extensions")
+		seedMigrated(t, extDir, hostBin)
+
+		envSeen := filepath.Join(dir, "rollback-env")
+		bad := stageFixtureManager(t, dir, "b", `printf '%s' "${PERSONA_MANAGER_UPDATE_REUSED_TOOL_ROLLBACK:-}" > `+envSeen+"\nexit 23\n")
+		calls := 0
+		var revertedBeforeFallback bool
+		err := RunDevelopment(t.Context(), dir, update.Build{Version: "stable", Number: 1}, io.Discard, func(context.Context) error {
+			calls++
+			if calls == 1 {
+				return bad
+			}
+			reg := extension.NewRegistry(extDir, nil, nil, 0)
+			tools := reg.Tools("demo", "1.0.0")
+			_, mErr := os.Stat(filepath.Join(extDir, "machine-tools"))
+			revertedBeforeFallback = len(tools) == 1 && strings.HasPrefix(tools[0].Bin, reg.ToolsDir("demo")+string(filepath.Separator)) && os.IsNotExist(mErr) && reg.CheckReusedTools("demo", "1.0.0", nil) == nil
+			return nil
+		})
+		if err != nil || calls != 2 {
+			t.Fatalf("RunDevelopment: calls=%d err=%v", calls, err)
+		}
+		if got, err := os.ReadFile(envSeen); err != nil || string(got) != "1" {
+			t.Fatalf("worker did not receive %s=1: got %q (%v)", reusedToolRollbackEnv, string(got), err)
+		}
+		if !revertedBeforeFallback {
+			t.Fatal("failed development trial did not revert machine-tools/ to legacy before falling back")
+		}
+	})
+
+	t.Run("built-in assistant service reverts runtime root extensions", func(t *testing.T) {
+		home := t.TempDir()
+		dir := filepath.Join(home, "managers", "assistant")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		extDir := filepath.Join(home, "extensions")
+		seedMigrated(t, extDir, hostBin)
+
+		bad := stageFixtureManager(t, dir, "b", "exit 23\n")
+		calls := 0
+		var revertedHome bool
+		err := RunDevelopment(t.Context(), dir, update.Build{Version: "stable", Number: 1}, io.Discard, func(context.Context) error {
+			calls++
+			if calls == 1 {
+				return bad
+			}
+			reg := extension.NewRegistry(extDir, nil, nil, 0)
+			tools := reg.Tools("demo", "1.0.0")
+			_, mErr := os.Stat(filepath.Join(extDir, "machine-tools"))
+			revertedHome = len(tools) == 1 && strings.HasPrefix(tools[0].Bin, reg.ToolsDir("demo")+string(filepath.Separator)) && os.IsNotExist(mErr) && reg.CheckReusedTools("demo", "1.0.0", nil) == nil
+			return nil
+		}, "assistant")
+		if err != nil || calls != 2 {
+			t.Fatalf("built-in RunDevelopment: calls=%d err=%v", calls, err)
+		}
+		if !revertedHome {
+			t.Fatal("failed built-in assistant trial did not revert runtime root extensions/machine-tools/")
+		}
+	})
+}
+
 func TestDevelopmentManagerDoesNotBlacklistBeforeRunningATrial(t *testing.T) {
 	for _, name := range []string{"controlled preflight", "process start"} {
 		t.Run(name, func(t *testing.T) {
@@ -85,6 +173,7 @@ func TestDevelopmentManagerDoesNotBlacklistBeforeRunningATrial(t *testing.T) {
 			}
 			calls := 0
 			var log bytes.Buffer
+			start := time.Now()
 			err := RunDevelopment(t.Context(), dir, update.Build{Version: "stable", Number: 1}, &log, func(context.Context) error {
 				calls++
 				if calls == 1 {
@@ -97,6 +186,12 @@ func TestDevelopmentManagerDoesNotBlacklistBeforeRunningATrial(t *testing.T) {
 			}
 			if tried, err := DevelopmentTried(dir, image.Target); tried || err != nil {
 				t.Fatalf("an image that never ran a trial was blacklisted: tried=%t err=%v", tried, err)
+			}
+			if name == "controlled preflight" {
+				retry := requireDevelopmentRetry(t, dir, image.SHA256, 1, start, 20*time.Second)
+				if !strings.Contains(log.String(), retry.Until.Format(time.RFC3339Nano)) {
+					t.Fatalf("preparation failure omitted the retry deadline: %s", &log)
+				}
 			}
 		})
 	}
@@ -237,33 +332,11 @@ func TestDevelopmentManagerKeepsItsOwnBuild(t *testing.T) {
 	// held partway. Once that is settled, keep_own_build applies again.
 	state.RequiresCurrent = false
 	next := stageFixtureManager(t, dir, "b", "exit 1\n")
-	pending, candidate := managerInstallState(dir), upgrade.NewCandidateID()
-	intent, err := upgrade.NewSwitchIntent(candidate, pending.BackupPath(candidate, time.Now()), []string{"manager"}, []string{staged.binary(dir)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	id, err := pending.Begin(intent)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Only a live database yields a cutover plan, so the journal gets the followed build's part here.
-	journal := map[string]any{}
-	if _, err := update.Load(pending.DiagnosticPath(), &journal); err != nil {
-		t.Fatal(err)
-	}
-	journal["candidate_build"] = next.Target.Build
-	journal["cutover"] = []map[string]any{{"part": "manager", "identity": "database", "from_generation": 1}}
-	journal["standalone_manager"] = map[string]any{"path": next.binary(dir), "sha256": next.SHA256, "commit": next.Target.Commit,
-		"from_version": build.Version, "to_version": next.Target.Version}
-	if err := update.Save(pending.DiagnosticPath(), journal); err != nil {
-		t.Fatal(err)
-	}
+	assertRecovered := interruptDevelopmentCutover(t, dir, build, staged, next)
 	if installed, worker := run(`{"keep_own_build":true}`, state); installed || !worker {
 		t.Fatalf("interrupted cutover: installed %v, staged worker %v; want the staged worker", installed, worker)
 	}
-	if status, err := pending.Inspect(); err != nil || status.AttemptID() == id && status.Phase() == upgrade.Prepared() {
-		t.Fatalf("the interrupted cutover was not recovered: %v, %v", status.Phase(), err)
-	}
+	assertRecovered()
 	if installed, worker := run(`{"keep_own_build":true}`, state); !installed || worker {
 		t.Fatalf("after recovery: installed %v, staged worker %v; want only the installed program", installed, worker)
 	}

@@ -2,7 +2,10 @@ package solusvm
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -11,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -578,5 +582,91 @@ func TestV2Errors(t *testing.T) {
 		_, err = p.Action(ctx, wire.CloudActionParams{Instance: wire.CloudInstanceRef{Account: "main", ID: "101"},
 			Action: wire.CloudActionKindSnapshotCreate, Name: "dup", RequestID: wire.CloudRequestID(fmt.Sprint("snap-v", i))})
 		check(body, err, wire.CloudErrorCodeRefused)
+	}
+}
+
+func TestV2CanceledContextAbortsWithoutWaiting(t *testing.T) {
+	var hits atomic.Int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	spy := &spyRoundTripper{base: srv.Client().Transport}
+	a, err := NewV2(V2Config{
+		BaseURL: srv.URL,
+		Token:   "main=" + v2TokenMain,
+		HTTP:    &http.Client{Transport: spy},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// Exercise the nil-body GET branch.
+	if _, err := a.Instance(ctx, wire.CloudInstanceRef{Account: "main", ID: "101"}); err == nil {
+		t.Fatal("expected error for canceled GET request")
+	}
+	if !errors.Is(spy.lastErr, context.Canceled) {
+		t.Fatalf("GET transport err = %v, want context.Canceled", spy.lastErr)
+	}
+
+	// Exercise the JSON-body POST branch.
+	if _, err := a.Action(ctx, core.Action{
+		Ref:  wire.CloudInstanceRef{Account: "main", ID: "101"},
+		Kind: wire.CloudActionKindForceStop,
+	}); err == nil {
+		t.Fatal("expected error for canceled POST request")
+	}
+	if !errors.Is(spy.lastErr, context.Canceled) {
+		t.Fatalf("POST transport err = %v, want context.Canceled", spy.lastErr)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("blocking server received %d request(s), want 0", hits.Load())
+	}
+}
+
+func TestV2PinValidation(t *testing.T) {
+	_, srv := newV2Mock(t)
+	sum := sha256.Sum256(srv.Certificate().Raw)
+	h := hex.EncodeToString(sum[:])
+
+	for _, bad := range []string{"abc", h[:62], strings.Repeat("zz", 32)} {
+		if _, err := NewV2(V2Config{BaseURL: srv.URL, Token: v2TokenMain, PinSHA256: bad}); coretest.Code(err) != wire.CloudErrorCodeFailed {
+			t.Fatalf("invalid pin %q: got %v, want failed", bad, err)
+		}
+	}
+	// A custom HTTP client ignores PinSHA256, matching V1 and Virtualizor.
+	if _, err := NewV2(V2Config{BaseURL: srv.URL, Token: v2TokenMain, PinSHA256: "abc", HTTP: srv.Client()}); err != nil {
+		t.Fatalf("with custom HTTP client: %v", err)
+	}
+	// OpenSSL-formatted valid pin connects cleanly to the self-signed server.
+	var colonParts []string
+	for i := 0; i < len(h); i += 2 {
+		colonParts = append(colonParts, strings.ToUpper(h[i:i+2]))
+	}
+	a, err := NewV2(V2Config{BaseURL: srv.URL, Token: v2TokenMain, PinSHA256: "SHA256 Fingerprint=" + strings.Join(colonParts, ":")})
+	if err != nil {
+		t.Fatalf("valid OpenSSL pin rejected: %v", err)
+	}
+	list, _, err := a.Instances(context.Background())
+	if err != nil || len(list) != 3 {
+		t.Fatalf("pinned list: %d %v", len(list), err)
+	}
+	// A wrong valid pin refuses the server's certificate.
+	wrong, err := NewV2(V2Config{BaseURL: srv.URL, Token: v2TokenMain, PinSHA256: strings.Repeat("00", 32)})
+	if err != nil {
+		t.Fatalf("wrong pin NewV2: %v", err)
+	}
+	if _, _, err := wrong.Instances(context.Background()); coretest.Code(err) != wire.CloudErrorCodeFailed || !strings.Contains(err.Error(), "certificate") {
+		t.Fatalf("wrong pin: %v", err)
 	}
 }

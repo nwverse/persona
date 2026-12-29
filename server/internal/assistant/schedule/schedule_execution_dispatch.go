@@ -116,6 +116,7 @@ func TaskResumeParamsFor(t Task, text string, ex TaskExecution, compactIfFull bo
 }
 
 func (c *Component) startScheduledConversation(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, clean, canNameSession bool, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {
+	ctx = c.withDefaultLauncher(ctx, task)
 	briefing := snapshot.ScheduledBriefingAllowed()
 	if briefing && !canNameSession {
 		return c.startBriefingInNativeSession(ctx, task, snapshot, text, ex, dispatch)
@@ -323,7 +324,7 @@ func (c *Component) failTaskRun(ctx context.Context, t Task, run ScheduleRun, er
 			c.SettleFailureNoticeFailure(ctx, t, run, run.Error, streak)
 		}
 		c.oneOffNotStarted(ctx, t, run, err)
-		if reran, escalated := c.fallBackOrEscalate(ctx, t, run, run.MachineID, run.Error, true); !reran && !escalated {
+		if reran, escalated := c.fallBackOrEscalate(ctx, t, run, run.MachineID, run.Error, !models.LocalNodeRefused(err)); !reran && !escalated {
 			c.relayConclusion(ctx, t, run, run.MachineID, proto.Session{}, run.Error)
 		}
 	}

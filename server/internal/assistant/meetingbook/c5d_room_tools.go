@@ -34,7 +34,7 @@ func (r *RecordingRuntime) RoomToolCall(ctx context.Context, recording, name str
 	if r == nil {
 		return proto.ToolResult{}, ErrRecordingWriterUnavailable
 	}
-	release, err := r.Enter(ctx)
+	_, _, release, err := r.Enter(ctx)
 	if err != nil {
 		return proto.ToolResult{}, err
 	}
@@ -76,15 +76,10 @@ func (r *RecordingRuntime) ReadCaptureDoc(ctx context.Context, rec recordingwire
 		return recordingwire.CaptureDoc{}, false, ErrRecordingWriterUnavailable
 	}
 	in := recordingwire.CaptureDocRead{URL: rawURL, RecordingID: rec.ID, AllowOwnerFallback: allowOwner}
-	preferred := recordingwire.CaptureKind("")
 	if rec.Conv != nil && rec.Conv.Capture != nil {
 		in.Owner = rec.Conv.Capture.Owner
-		preferred = rec.Conv.Capture.Kind
 	}
-	if preferred == "" && rec.Device == recordingwire.DeviceLark {
-		preferred = recordingwire.CaptureKindLark
-	}
-	return reader.ReadCaptureDoc(ctx, preferred, in)
+	return reader.ReadCaptureDoc(ctx, captureKindOf(rec), in)
 }
 
 // MeetingRoomToolNames is the closed seven-tool allowlist registered for a candidate room.

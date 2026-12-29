@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -1121,7 +1122,9 @@ func TestAgentStartConfirmationAcknowledgesOtherSignalsAfterSuccessfulHead(t *te
 				if tc.restart {
 					simulateSupervisionRestart(t, s)
 					s.relays.mu.Lock()
-					s.relays.doubted = nil // a real process restart loses the in-memory doubt book too
+					for id := range s.relays.tries.Doubts() {
+						s.relays.tries.Settled(id)
+					} // a real process restart loses the in-memory doubt book too
 					s.relays.mu.Unlock()
 				}
 				f.setItems(append(f.items, proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Text: sent, TS: time.Now()})...)
@@ -1186,6 +1189,18 @@ func TestAgentStartCallerCancellationKeepsUnknownResultNeutral(t *testing.T) {
 	}
 }
 
+func TestMachineStatusTimeoutPreventsDispatch(t *testing.T) {
+	ctx := withRequestDevices(context.Background(), Device{ID: "slow", StatusTimedOut: true})
+	_, err := newTestService(t, newFakeHub()).taskDevice(ctx, "slow")
+	if startResultUnknown(err) || sendUnknown(err) || nodeDelivered(err) != "none" || !errors.Is(err, rpc.ErrNotSent) {
+		t.Fatalf("a status timeout cannot leave a start or send in doubt: %v", err)
+	}
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != devicewire.CodeDeadline || string(re.Data) != `{"delivered":"none","retryable":true}` {
+		t.Fatalf("missing retryable deadline: %+v", re)
+	}
+}
+
 // Which failures leave the start's outcome unknown, and which are definite.
 func TestStartResultUnknown(t *testing.T) {
 	for _, tc := range []struct {
@@ -1212,21 +1227,17 @@ func TestStartResultUnknown(t *testing.T) {
 }
 
 func TestTracksNodeWriteClassification(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		method string
-		want   bool
-	}{
-		{"session send", DeviceSessionSend, true},
-		{"session start", DeviceSessionStart, true},
-		{"task terminal close", devicewire.MethodCloseTaskTerminal, true},
-		{"unrelated method", DeviceSessionItems, false},
+	for _, method := range []string{
+		DeviceSessionSend, DeviceSessionSendOnce, proto.MethodSessionSendUnseen, DeviceSessionStart,
+		devicewire.MethodResumeSessionOnce, devicewire.MethodStartWorkSession, devicewire.MethodStartBackendSession,
+		assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn, devicewire.MethodCloseTaskTerminal,
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := tracksNodeWrite(tc.method); got != tc.want {
-				t.Fatalf("tracksNodeWrite(%q) = %t, want %t", tc.method, got, tc.want)
-			}
-		})
+		if !tracksNodeWrite(method) {
+			t.Errorf("tracksNodeWrite(%q) = false, want true", method)
+		}
+	}
+	if tracksNodeWrite(DeviceSessionItems) {
+		t.Error("tracksNodeWrite(DeviceSessionItems) = true, want false")
 	}
 }
 

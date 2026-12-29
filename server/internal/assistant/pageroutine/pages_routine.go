@@ -230,6 +230,11 @@ func (c *Component) RunRecorded(ctx context.Context, routine, runID, machine, se
 	}
 }
 
+// AccessChanged invalidates cached page-routine tool access after a page's pause or grant state changes.
+func (c *Component) AccessChanged(ctx context.Context) {
+	c.host.PageRoutineRuntime().AccessChanged(ctx)
+}
+
 // Removed: page id went to Recently removed; its routine routineID ("" when none) stops.
 func (c *Component) Removed(ctx context.Context, id, routineID string) {
 	if id == "" && routineID == "" {
@@ -349,10 +354,11 @@ func (c *Component) Deleted(ctx context.Context, id, routineID string) {
 
 // Unbound clears a page's routine binding and data grant after routineID is deleted from Scheduled tasks.
 func (c *Component) Unbound(ctx context.Context, routineID string) {
-	if routineID == "" || !c.host.Views().PagesManager() {
+	pages := c.host.Pages()
+	if routineID == "" || !pages.PagesManager() {
 		return
 	}
-	st, ok := c.host.Views().PageStore()
+	st, ok := pages.PageStore()
 	if !ok {
 		return
 	}
@@ -365,22 +371,23 @@ func (c *Component) Unbound(ctx context.Context, routineID string) {
 		return
 	}
 	c.host.PageRoutineRuntime().AccessChanged(ctx)
-	c.host.Views().PageRoutineUnbound(p.ID, routineID, p.RoutineEpoch)
+	pages.PageRoutineUnbound(p.ID, routineID, p.RoutineEpoch)
 	if p.Status == db.AssistantPageDraft {
 		if full, err := st.AssistantPage(ctx, p.ID); err == nil {
-			c.host.Views().RedrawPageOffer(ctx, full, nil)
+			pages.RedrawPageOffer(ctx, full, nil)
 		}
 		return
 	}
-	c.host.Views().PageChanged(p.ID, views.PageContent)
+	pages.PageChanged(p.ID, views.PageContent)
 }
 
 // CleanOrphans removes any page-bound routine whose dashboard page no longer exists. Called at hub start-up.
 func (c *Component) CleanOrphans(ctx context.Context) {
-	if !c.host.Views().PagesManager() {
+	pages := c.host.Pages()
+	if !pages.PagesManager() {
 		return
 	}
-	st, ok := c.host.Views().PageStore()
+	st, ok := pages.PageStore()
 	if !ok {
 		return
 	}
@@ -649,14 +656,15 @@ func (c *Component) pageRoutineCallerOf(ctx context.Context, machine, session, i
 	unavailable := func(reason string, err error) (pageRoutineCaller, error) {
 		return pageRoutineCaller{}, sessionauth.PageRoutineUnavailable(reason, err)
 	}
-	if !c.host.Views().PagesManager() {
+	pages := c.host.Pages()
+	if !pages.PagesManager() {
 		return deny("manager", views.RefusePage("dashboards are the built-in assistant's; conversations of this manager do not use them."))
 	}
-	st, ok := c.host.Views().PageStore()
+	st, ok := pages.PageStore()
 	if !ok {
 		return unavailable("page_store", views.RefusePage("dashboards need the assistant's database, which this process does not have."))
 	}
-	if !c.host.Views().DashboardsOn(ctx) {
+	if !pages.DashboardsOn(ctx) {
 		return deny("dashboards_off", views.RefusePage("Dashboards are off. Only the owner turns them on, in Settings › Assistant."))
 	}
 	if machine == "" || session == "" {
@@ -776,10 +784,11 @@ func (c *Component) pageRoutineCallerOf(ctx context.Context, machine, session, i
 // When the page is a draft, paused, removed, missing, unbound, or lacks a grant, skipErr is non-nil and the run is
 // skipped in history without pushing.
 func (c *Component) PrepareRun(ctx context.Context, t schedule.Task) (header string, skipErr error) {
-	if !c.host.Views().PagesManager() {
+	pages := c.host.Pages()
+	if !pages.PagesManager() {
 		return "", i18n.Err("assistant-page-routine.skip_unavailable")
 	}
-	st, ok := c.host.Views().PageStore()
+	st, ok := pages.PageStore()
 	if !ok {
 		return "", i18n.Err("assistant-page-routine.skip_unavailable")
 	}
@@ -804,7 +813,7 @@ func (c *Component) PrepareRun(ctx context.Context, t schedule.Task) (header str
 	data := prompts.PageRoutineRun{PageID: p.ID}
 	// A page kept before its components had keys gets them before the run reads them; its empty Keep grant names them
 	// only while the page still shows the view the owner kept (views.FillPageKeys, db.FillAssistantPageKeys).
-	if err := c.host.Views().FillKeys(ctx, st, p.ID); err != nil {
+	if err := pages.FillKeys(ctx, st, p.ID); err != nil {
 		return "", i18n.Err("assistant-page-routine.skip_unavailable")
 	}
 	err = st.WithAssistantPageSlots(ctx, p.ID, t.ID, func(_ context.Context, page *db.AssistantPageRow, raw json.RawMessage) error {

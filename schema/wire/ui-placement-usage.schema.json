@@ -4,7 +4,8 @@
   "title": "UI placement usage",
   "description": "Owner-bound daily counts of accepted control activations. No user content or event records.",
   "x-out": {
-    "go": "server/internal/assistantwire/ui_placement_usage_gen.go"
+    "go": "server/internal/assistantwire/ui_placement_usage_gen.go",
+    "ts": "web/src/lib/ui-placement-usage-wire.ts"
   },
   "$defs": {
     "UIPlacementUsagePolicy": {

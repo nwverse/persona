@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -355,7 +357,7 @@ func TestPiInHerdrWithoutTheExtension(t *testing.T) {
 	file := filepath.Join(home, "2026-11-02T04-51-17-356Z_"+piSID+".jsonl")
 	seedAgents(t, n, f, piPaneAgent("w1:p3", "/w", file))
 	s := onlyRow(t, listSessions(t, n), piSID)
-	if s.ReadOnlyReason != piFamilyNoExtension(piAgent) || s.PaneID != "w1:p3" {
+	if s.ReadOnlyReason != light.NoExtensionNotice(piAgent) || s.PaneID != "w1:p3" {
 		t.Fatalf("%+v", s)
 	}
 	res, err := request(t, n, "session.items", map[string]any{"session_id": piSID, "turns": 2})
@@ -481,7 +483,7 @@ func TestResumeInTerminalPreLaunchFailureClosesTabAndLeavesNoBinding(t *testing.
 		},
 		{
 			name:         "windowsPaneShellError",
-			defaultShell: windowsCmdPane,
+			defaultShell: hostproc.WindowsCmdPane,
 			wantErr:      "PowerShell 7",
 			wantNoSend:   true,
 		},
@@ -518,11 +520,8 @@ func TestResumeInTerminalPreLaunchFailureClosesTabAndLeavesNoBinding(t *testing.
 			if len(closed) != 1 || !strings.Contains(closed[0], `"tab_id":"w1:t2"`) {
 				t.Fatalf("fresh tab w1:t2 was not closed on failure: tab.close=%v", closed)
 			}
-			n.mu.Lock()
-			bound := n.panes["w1:p2"]
-			n.mu.Unlock()
-			if bound != "" {
-				t.Fatalf("n.panes[w1:p2] = %q, want empty after failed resume", bound)
+			if bound := boundTo(n, "w1:p2"); bound != "" {
+				t.Fatalf("pane w1:p2 is bound to %q, want none after a failed resume", bound)
 			}
 			if stored := n.state.panes()["w1:p2"]; stored != "" {
 				t.Fatalf("state.panes()[w1:p2] = %q, want empty after failed resume", stored)

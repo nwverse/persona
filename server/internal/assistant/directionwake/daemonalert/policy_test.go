@@ -234,10 +234,19 @@ func (h *fakeHost) Deliver(_ context.Context, _ assistantwire.DaemonAlertTarget,
 }
 
 func TestPostDeliveredDeduplicatesAndEnforcesRate(t *testing.T) {
+	testDeliveryLimits(t, eligibleTarget())
+}
+
+func TestOrdinaryAlertDeliveryAndLimits(t *testing.T) {
+	testDeliveryLimits(t, ordinaryTarget(t))
+}
+
+func testDeliveryLimits(t *testing.T, target assistantwire.DaemonAlertTarget) {
+	t.Helper()
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	var book daemonalert.Book
 	book.SetClock(func() time.Time { return now })
-	host := &fakeHost{target: eligibleTarget(), deliver: assistantwire.DaemonAlertDelivery{Status: assistantwire.DaemonAlertDelivered}}
+	host := &fakeHost{target: target, deliver: assistantwire.DaemonAlertDelivery{Status: assistantwire.DaemonAlertDelivered}}
 	req := validRequest()
 
 	first := daemonalert.Post(context.Background(), req, &book, host)
@@ -262,7 +271,7 @@ func TestPostDeliveredDeduplicatesAndEnforcesRate(t *testing.T) {
 	}
 	otherKey.Key = "key-overflow"
 	limited := daemonalert.Post(context.Background(), otherKey, &book, host)
-	if limited.Status != assistantwire.DaemonAlertRateLimited || limited.Code != "rate_limited" || limited.RetryAfter < 1 {
+	if limited.Status != assistantwire.DaemonAlertRateLimited || limited.Code != "rate_limited" || limited.RetryAfter < 1 || host.calls != daemonalert.PairMax {
 		t.Fatalf("rate-limited reply = %+v", limited)
 	}
 }
@@ -329,5 +338,48 @@ func TestParseTargetsValue(t *testing.T) {
 	}
 	if _, err := daemonalert.ParseTargetsValue(json.RawMessage(`["bad id"]`)); err == nil {
 		t.Fatal("invalid target id accepted")
+	}
+}
+
+func ordinaryTarget(t *testing.T) assistantwire.DaemonAlertTarget {
+	t.Helper()
+	target := eligibleTarget()
+	target.DirectionSupervisor = false
+	allowed, err := daemonalert.CheckTargets([]string{testTarget, testTarget + "@example-backup"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.Allowed = allowed
+	return target
+}
+
+func TestOrdinaryAlertDenials(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*assistantwire.DaemonAlertTarget)
+		code   string
+	}{
+		{"unlisted", func(v *assistantwire.DaemonAlertTarget) { v.Allowed = v.Allowed[1:] }, "not_whitelisted"},
+		{"archived", func(v *assistantwire.DaemonAlertTarget) { v.Archived = true }, "target_not_eligible"},
+		{"main", func(v *assistantwire.DaemonAlertTarget) { v.MainID = v.ID }, "main_not_allowed"},
+		{"other source", func(v *assistantwire.DaemonAlertTarget) { v.Allowed[1] = testTarget + "@example-backup-extra" }, "target_not_eligible"},
+		{"other destination", func(v *assistantwire.DaemonAlertTarget) { v.Allowed[1] = "other@example-backup" }, "target_not_eligible"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := &fakeHost{target: ordinaryTarget(t)}
+			tc.change(&host.target)
+			reply := daemonalert.Post(t.Context(), validRequest(), &daemonalert.Book{}, host)
+			if reply.Status != assistantwire.DaemonAlertFailed || reply.Code != tc.code || host.calls != 0 {
+				t.Fatalf("reply=%+v calls=%d", reply, host.calls)
+			}
+		})
+	}
+}
+
+func TestInvalidAlertSourceGrants(t *testing.T) {
+	for _, grant := range []string{"@monitor", "conv@", "conv@*", "conv@one@two", "conv@" + strings.Repeat("x", daemonalert.SourceMost+1)} {
+		if _, err := daemonalert.CheckTargets([]string{grant}); err == nil {
+			t.Errorf("accepted invalid grant %q", grant)
+		}
 	}
 }

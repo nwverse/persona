@@ -1,13 +1,14 @@
 // A computer's "Cloud server" section (docs/design/machine-cloud-ops.md "The web"), loaded on its own by
 // MachineDetail. Nothing at all without a binding or an enabled provider. Unbound: one line and "Link a cloud
-// server…", which lists the instances no computer is bound to. Bound: the provider and vendor, the state as a plain
-// word, the address, place and size, the lifecycle notes, Refresh, and the instance's own actions: Start, Shut down and
+// server…", which lists the instances no computer is bound to. Bound: the provider and vendor, power, connection and
+// the provider's notes side by side (CloudRecovery.tsx), and while the computer is offline the one press that brings it
+// back, its steps and the computers that can take the work; the address, place and size, Refresh, and the instance's own actions: Start, Shut down and
 // Restart in the row, the rest and Unlink in the menu. Each action passes its gate as interface ("Actions and safety
 // levels"): read runs at once, confirm asks in a dialog that names the computer, destructive asks in the danger tone
 // and sends the instance's id back. The row shows the press's progress and outcome, and the section reads the host
 // again after a write, every few seconds while the instance is on its way or a recovery runs (not while the page is
 // hidden, and not for ever). A provider that is off or failing leaves the binding, its words and only Unlink.
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { formatDate, t } from "../../i18n";
 import {
   actionKey,
@@ -27,8 +28,6 @@ import {
   hostName,
   outcomeText,
   patchBinding,
-  recoveryRunning,
-  recoveryText,
   reloadCloud,
   runCloudAction,
   shouldPoll,
@@ -43,11 +42,21 @@ import {
 } from "../../lib/cloud-hosts";
 import type { CloudBinding, CloudHost, CloudHostAction, CloudHosts, CloudMachine, CloudSnapshot } from "../../lib/extension-wire";
 import { isAbort } from "../../lib/api";
+import { currentCloud } from "../../lib/cloud-recovery";
+import { useScopedMachines, useScopedTodos } from "../../lib/current-assistant";
+import { offlineHandoffAgents } from "../../lib/machine-handoff";
+import { useMachineMetrics } from "../../lib/machine-metrics";
+import { useFullAgentSessions } from "../../lib/sessions";
+import { useStore } from "../../lib/store";
+import type { Machine } from "../../lib/types";
 import { documentPage } from "../../lib/visible-poll";
 import { Button, cx, Dialog, IconButton, Loading, Menu, Spinner, useMenu } from "../../ui/atoms";
 import type { MenuItem } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { HandoffStep } from "./AlertHandoff";
+import { scrollBehavior } from "../../ui/stream/motion";
 import { ActionConfirm, FailureLine, HostList, InstanceFacts, StateChip, VendorBadge } from "./CloudParts";
+import { CloudNext, CloudStatus, CloudTargets, useCloudRecovery } from "./CloudRecovery";
 
 /** How often a host on its way is read again, and for how long at most after the last press or change. */
 export const CLOUD_POLL_MS = 4_000;
@@ -55,14 +64,20 @@ export const CLOUD_POLL_LIMIT_MS = 8 * 60_000;
 
 type Heading = (title: string, right?: ReactNode) => ReactNode;
 
-export function CloudSection({ mid, machineName, heading }: { mid: string; machineName: string; heading: Heading }) {
+/** `reveal`: how often the page was asked to show this section; each time it scrolls into view. */
+export function CloudSection({ mid, machineName, heading, reveal = 0 }: { mid: string; machineName: string; heading: Heading; reveal?: number }) {
+  const section = useRef<HTMLElement>(null);
   const store = useCloudStore();
   const binding = bindingOf(store, mid);
+  const ready = store.providers !== null && store.bindings !== null;
+  useEffect(() => {
+    if (reveal && ready) section.current?.scrollIntoView({ block: "start", behavior: scrollBehavior() });
+  }, [reveal, ready]);
   if (store.providers === null || store.bindings === null) return null;
   if (!binding && store.providers.length === 0) return null;
   return (
-    <section data-testid="cloud-section" data-bound={binding ? "yes" : "no"}>
-      {binding ? <Bound key={binding.instance} mid={mid} machineName={machineName} binding={binding} heading={heading} /> : <Unbound mid={mid} machineName={machineName} heading={heading} />}
+    <section ref={section} className="scroll-mt-4" data-testid="cloud-section" data-bound={binding ? "yes" : "no"}>
+      {binding ? <Bound key={`${mid}:${binding.instance}`} mid={mid} machineName={machineName} binding={binding} heading={heading} /> : <Unbound key={mid} mid={mid} machineName={machineName} heading={heading} />}
     </section>
   );
 }
@@ -89,22 +104,36 @@ function LinkDialog({ mid, machineName, onClose }: { mid: string; machineName: s
   const [failure, setFailure] = useState<CloudFailure | null>(null);
   const [busy, setBusy] = useState("");
   const [linkFailure, setLinkFailure] = useState<CloudFailure | null>(null);
+  const mountedRef = useRef(true);
+  const busyRef = useRef(false);
   useEffect(() => {
+    mountedRef.current = true;
     const ctl = new AbortController();
-    fetchCloudHosts({ signal: ctl.signal }).then(setHosts, (e) => !isAbort(e) && setFailure(cloudFailure(e)));
-    return () => ctl.abort();
+    fetchCloudHosts({ signal: ctl.signal }).then(
+      (next) => { if (mountedRef.current && !ctl.signal.aborted) setHosts(next); },
+      (e) => { if (mountedRef.current && !ctl.signal.aborted && !isAbort(e)) setFailure(cloudFailure(e)); },
+    );
+    return () => {
+      mountedRef.current = false;
+      ctl.abort();
+    };
   }, []);
   const link = async (h: CloudHost) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(hostKey(h));
     setLinkFailure(null);
     try {
       const cm = await bindMachineCloud(mid, bindRequest(h));
       patchBinding(mid, cm.binding);
       void reloadCloud();
-      onClose();
+      if (mountedRef.current) onClose();
     } catch (e) {
+      if (!mountedRef.current) return;
       setLinkFailure(cloudFailure(e));
       setBusy("");
+    } finally {
+      busyRef.current = false;
     }
   };
   return (
@@ -131,7 +160,9 @@ function LinkDialog({ mid, machineName, onClose }: { mid: string; machineName: s
 type Outcome = { key: string; tone: "ok" | "info" | "error"; text: string; failure?: CloudFailure; url?: string };
 
 function Bound({ mid, machineName, binding, heading }: { mid: string; machineName: string; binding: CloudBinding; heading: Heading }) {
-  const [cm, setCm] = useState<CloudMachine | null>(null);
+  const machine = useStore((st) => st.machines.find((x) => x.id === mid));
+  const [raw, setCm] = useState<CloudMachine | null>(null);
+  const cm = useMemo(() => currentCloud(raw, machine?.last_seen), [raw, machine?.last_seen]);
   const [failure, setFailure] = useState<CloudFailure | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState("");
@@ -143,22 +174,28 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
   const menu = useMenu();
   const generation = useRef(0);
   const live = useRef(true);
+  const readCtrlRef = useRef<AbortController | null>(null);
+  const busyRef = useRef(false);
   // when the section last had a reason to follow the host (a press, a change it saw): polling stops this long after
   const since = useRef(Date.now());
 
   const read = useCallback(async (refresh = false) => {
+    readCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    readCtrlRef.current = ctrl;
     const n = ++generation.current;
     if (refresh) setRefreshing(true);
     try {
-      const next = await fetchMachineCloud(mid, { refresh });
-      if (!live.current || n !== generation.current) return;
+      const next = await fetchMachineCloud(mid, { refresh, signal: ctrl.signal });
+      if (!live.current || ctrl.signal.aborted || n !== generation.current) return;
       setCm(next);
       setFailure(null);
       patchBinding(mid, next.bound ? next.binding : undefined);
     } catch (e) {
-      if (!live.current || n !== generation.current || isAbort(e)) return;
+      if (!live.current || ctrl.signal.aborted || n !== generation.current || isAbort(e)) return;
       setFailure(cloudFailure(e));
     } finally {
+      if (readCtrlRef.current === ctrl) readCtrlRef.current = null;
       if (live.current && n === generation.current) setRefreshing(false);
     }
   }, [mid]);
@@ -169,25 +206,39 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
     return () => {
       live.current = false;
       generation.current++;
+      readCtrlRef.current?.abort();
+      readCtrlRef.current = null;
     };
   }, [read]);
 
   useEffect(() => documentPage.subscribe(() => setVisible(documentPage.visible())), []);
 
-  // follow the host while it is on its way or a recovery runs; hidden, unmounted or past the limit, it stops. A failed
+  const recovery = useCloudRecovery({
+    mid, online: machine?.online ?? true, cm, read,
+    onStarted: (next) => {
+      since.current = Date.now();
+      setCm((c) => (c ? next(c) : c));
+    },
+  });
+  const away = !!machine && !machine.online;
+
+  // follow the host while it is on its way or a recovery runs; hidden, unmounted or past the limit, it stops
+  // (offline, the panel keeps the limit and then offers to check again). A failed
   // poll sets a new `failure` and so schedules the next one too, as a read sets a new `cm`
   useEffect(() => {
     if (!shouldPoll(cm) || !visible) return;
-    if (Date.now() - since.current > CLOUD_POLL_LIMIT_MS) return;
+    if (away ? recovery.watched.overdue : Date.now() - since.current > CLOUD_POLL_LIMIT_MS) return;
     const timer = setTimeout(() => void read(transitional(cm?.host?.instance.state)), CLOUD_POLL_MS);
     return () => clearTimeout(timer);
-  }, [cm, visible, read, failure]);
+  }, [cm, visible, read, failure, away, recovery.watched.overdue]);
 
   const host = cm?.host;
   const instance = host?.instance;
   const problem = cm?.problem;
 
   const unlink = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy("unlink");
     try {
       await unbindMachineCloud(mid);
@@ -198,12 +249,15 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
       if (!live.current) return;
       setOutcome({ key: "unlink", tone: "error", text: "", failure: cloudFailure(e) });
       setBusy("");
+    } finally {
+      busyRef.current = false;
     }
   };
 
   const run = async (a: CloudHostAction, fromDialog: boolean) => {
-    if (!instance) return;
+    if (!instance || busyRef.current) return;
     const key = actionKey(a);
+    busyRef.current = true;
     setBusy(key);
     setOutcome(null);
     if (fromDialog) setAskFailure(null);
@@ -229,6 +283,7 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
       if (fromDialog) setAskFailure(f);
       else setOutcome({ key, tone: "error", text: "", failure: f });
     } finally {
+      busyRef.current = false;
       if (live.current) setBusy("");
     }
   };
@@ -246,7 +301,9 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
     setAsking(a);
   };
 
-  const split = host ? splitActions(host) : { row: [], menu: [] };
+  const offered = host ? splitActions(host) : { row: [], menu: [] };
+  // offline, the panel's one primary button starts it and reconnects
+  const split = away ? { ...offered, row: offered.row.filter((a) => a.action !== "start") } : offered;
   const items: MenuItem[] = [
     ...(problem ? [] : split.menu).map((a) => ({
       key: actionKey(a),
@@ -281,7 +338,7 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
           <div className="min-w-0 flex-1">
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
               <span className="truncate text-card-title font-medium text-ink" data-testid="cloud-name">{title}</span>
-              {!problem && <StateChip state={state} />}
+              {!problem && !machine && <StateChip state={state} />}
               {refreshing && <span role="status" aria-label={t("machines-cloud.refreshing")}><Spinner /></span>}
             </div>
             <p className="flex min-w-0 items-center gap-1.5 text-submeta text-ink-3">
@@ -291,7 +348,9 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
           </div>
           <IconButton icon="more" label={t("machines-cloud.more")} size={32} onClick={menu.open} />
         </div>
-        <div className="px-4 pb-3">
+        <div className="space-y-3 px-4 pb-3">
+          {machine && <CloudStatus machine={machine} cm={cm} />}
+          {machine && (away || recovery.followed) && (cm || failure) && <CloudNext machine={machine} cm={cm} recovery={recovery} />}
           {problem ? (
             <p className="flex items-start gap-1.5 text-label text-orange" data-cloud-problem={problem.code} data-testid="cloud-problem">
               <Icon name="warning" size={13} className="mt-0.5 shrink-0" />
@@ -302,16 +361,9 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
           ) : failure ? null : (
             <Loading />
           )}
-          <FailureLine failure={failure} className="mt-1" />
-          {cm?.recovery && (
-            <p className={cx("mt-1 text-label", cm.recovery.phase === "failed" ? "text-red" : cm.recovery.phase === "done" ? "text-green" : "text-ink-2")} role="status" data-testid="cloud-recovery" data-phase={cm.recovery.phase}>
-              {recoveryRunning(cm.recovery) && <span className="mr-1.5 inline-block align-middle"><Spinner /></span>}
-              {recoveryText(cm.recovery)}
-              {cm.recovery.ip_changed && <span className="block text-submeta text-ink-3">{t("machines-cloud.ip_changed")}</span>}
-            </p>
-          )}
+          <FailureLine failure={failure} />
           {!problem && split.row.length > 0 && (
-            <div className="mt-2.5 flex flex-wrap gap-2" data-testid="cloud-row-actions">
+            <div className="flex flex-wrap gap-2" data-testid="cloud-row-actions">
               {split.row.map((a) => (
                 <Button key={actionKey(a)} tone="secondary" busy={busy === actionKey(a)} disabled={!!busy && busy !== actionKey(a)} onClick={() => press(a)} testId={`cloud-action-${a.action}`}>
                   {actionLabel(a)}
@@ -320,7 +372,7 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
             </div>
           )}
           {outcome && (
-            <div className="mt-2" role="status" data-testid="cloud-outcome" data-tone={outcome.tone} data-key={outcome.key}>
+            <div role="status" data-testid="cloud-outcome" data-tone={outcome.tone} data-key={outcome.key}>
               {outcome.failure ? (
                 <FailureLine failure={outcome.failure} />
               ) : (
@@ -331,6 +383,7 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
               )}
             </div>
           )}
+          {away && <AwayWork source={machine} gone={recovery.gone} />}
         </div>
       </div>
       {menu.anchor && <Menu items={items} anchor={menu.anchor} onClose={menu.close} align="right" width={232} />}
@@ -361,6 +414,31 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
   );
 }
 
+// ── the work, while the computer is away ──
+
+/** The computers that can take work, and the hand-off of what this one still holds. Read only while it is offline. */
+function AwayWork({ source, gone }: { source: Machine; gone: boolean }) {
+  const machines = useScopedMachines();
+  const { metrics } = useMachineMetrics();
+  const { sessions } = useFullAgentSessions();
+  const todos = useScopedTodos();
+  const canHandoff = useStore((s) => s.assistant?.machine_handoffs === true);
+  const [open, setOpen] = useState(false);
+  const agents = useMemo(() => offlineHandoffAgents(source, sessions.filter((s) => s.machine_id === source.id && !s.assistant), todos), [source, sessions, todos]);
+  return (
+    <>
+      <CloudTargets source={source} gone={gone} machines={machines} metrics={metrics} onHandoff={canHandoff && agents.length ? () => setOpen(true) : undefined} />
+      {open && (
+        <Dialog open onClose={() => setOpen(false)} width={600} title={t("machines-alerts.handoff")}>
+          <HandoffStep source={source} agents={agents} machines={machines} metrics={metrics} launcherIssues={NO_ISSUES} onBack={() => setOpen(false)} onDone={() => setOpen(false)} />
+        </Dialog>
+      )}
+    </>
+  );
+}
+
+const NO_ISSUES = () => 0;
+
 // ── snapshots ──
 
 function SnapshotsDialog({ mid, machineName, host, onClose, onTaken }: { mid: string; machineName: string; host: CloudHost; onClose: () => void; onTaken: () => void }) {
@@ -372,35 +450,58 @@ function SnapshotsDialog({ mid, machineName, host, onClose, onTaken }: { mid: st
   const [busy, setBusy] = useState(false);
   const [createFailure, setCreateFailure] = useState<CloudFailure | null>(null);
   const [taken, setTaken] = useState("");
-  const load = useCallback((signal?: AbortSignal) => {
+  const mountedRef = useRef(true);
+  const busyRef = useRef(false);
+  const loadCtrlRef = useRef<AbortController | null>(null);
+  const loadSeqRef = useRef(0);
+  const load = useCallback(() => {
     if (!canList) return;
-    fetchCloudSnapshots(mid, signal).then(
+    loadCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    loadCtrlRef.current = ctrl;
+    const seq = ++loadSeqRef.current;
+    fetchCloudSnapshots(mid, ctrl.signal).then(
       (s) => {
+        if (!mountedRef.current || ctrl.signal.aborted || seq !== loadSeqRef.current) return;
         setList(s);
         setFailure(null);
       },
-      (e) => !isAbort(e) && setFailure(cloudFailure(e)),
-    );
+      (e) => {
+        if (!mountedRef.current || ctrl.signal.aborted || seq !== loadSeqRef.current || isAbort(e)) return;
+        setFailure(cloudFailure(e));
+      },
+    ).finally(() => {
+      if (loadCtrlRef.current === ctrl) loadCtrlRef.current = null;
+    });
   }, [mid, canList]);
   useEffect(() => {
-    const ctl = new AbortController();
-    load(ctl.signal);
-    return () => ctl.abort();
+    mountedRef.current = true;
+    load();
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current++;
+      loadCtrlRef.current?.abort();
+      loadCtrlRef.current = null;
+    };
   }, [load]);
   const take = async () => {
-    if (!create) return;
+    if (!create || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setCreateFailure(null);
     try {
       const out = await runCloudAction(mid, actionRequest(create, host.instance.id, { name }));
+      if (!mountedRef.current) return;
       setTaken(outcomeText(create, out));
       setName("");
       onTaken();
       load();
     } catch (e) {
+      if (!mountedRef.current) return;
       setCreateFailure(cloudFailure(e));
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (mountedRef.current) setBusy(false);
     }
   };
   return (

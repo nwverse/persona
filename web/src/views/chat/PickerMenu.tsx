@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useId, useLayoutEffect, useReducer, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { EASE } from "../../ui/atoms";
-import { placePickerCard } from "../../ui/overlay";
+import { placePickerCard } from "../../ui/picker-card-place";
 
 const CARD_WIDTH = 280;
 const EDGE = 8;

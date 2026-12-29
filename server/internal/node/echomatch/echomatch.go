@@ -61,10 +61,10 @@ func NewSend(text, literal string, images int) Send {
 }
 
 type part struct {
-	words []rune
-	user  bool
-	image bool
-	cut   bool
+	words  []rune
+	user   bool
+	images int
+	cut    bool
 }
 
 var (
@@ -244,10 +244,11 @@ func Fits(r Send, line []proto.Item, inert func(string) string) bool {
 		switch {
 		case IsUserText(it):
 			clipped = clipped || it.FullSize > len(it.Text) || strings.Contains(it.Text, clipNoteStart)
-			if f := strings.Fields(it.Text); first == "" && len(f) > 0 {
-				first = f[0]
+			fields := strings.Fields(StripDecorations(it.Text))
+			if first == "" && len(fields) > 0 {
+				first = fields[0]
 			}
-			words, user = append(words, Words(it.Text)...), true
+			words, user = append(words, []rune(strings.Join(fields, ""))...), true
 		case IsUserImage(it):
 			user = true
 		case it.Role == "system" && it.Kind == proto.KindNotice && it.Text == transcript.CompactNotice:
@@ -285,9 +286,16 @@ func SplitSpans(items []proto.Item, sends []Send, inert func(string) string) [][
 	for i, it := range items {
 		switch {
 		case IsUserText(it):
-			parts[i] = part{words: Words(it.Text), user: true, cut: it.FullSize > 0}
+			// The terminal bridge types each image as its own marker line in the text item; count those markers with
+			// the native image items so coalesced sends keep their image counts apart (see tuiImageMarkers).
+			parts[i] = part{
+				words:  Words(it.Text),
+				user:   true,
+				images: len(tuiImageMarkers.FindAllString(it.Text, -1)),
+				cut:    it.FullSize > len(it.Text) || strings.Contains(it.Text, clipNoteStart),
+			}
 		case IsUserImage(it):
-			parts[i] = part{user: true, image: true}
+			parts[i] = part{user: true, images: 1}
 		}
 	}
 	sent, whole := make([][]rune, len(sends)), make([]bool, len(sends))
@@ -343,9 +351,7 @@ func partFits(r Send, sent []rune, whole bool, parts []part, items []proto.Item,
 	images, user, cut := 0, false, false
 	var words []rune
 	for _, p := range parts {
-		if p.image {
-			images++
-		}
+		images += p.images
 		user, cut = user || p.user, cut || p.cut
 		words = append(words, p.words...)
 	}
@@ -353,7 +359,7 @@ func partFits(r Send, sent []rune, whole bool, parts []part, items []proto.Item,
 		return false
 	}
 	switch {
-	case whole || cut:
+	case whole || cut || strings.HasPrefix(string(words), "/plan"):
 		return Fits(r, items, inert)
 	case len(sent) == 0:
 		return len(words) == 0

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 )
 
 // The web panels' live Files / Git (docs/web/web.md "Live refresh"): the hub tells the node which folders the
@@ -373,8 +375,8 @@ func (n *Node) gitSignature(ctx context.Context, cwd string) string {
 	}
 	h := fnv.New64a()
 	h.Write([]byte(out))
-	var st GitStatus
-	for i, f := range parseStatusV2(out, &st) {
+	var st gitops.GitStatus
+	for i, f := range gitops.ParseStatusV2(out, &st) {
 		if i >= maxGitStat {
 			break
 		}

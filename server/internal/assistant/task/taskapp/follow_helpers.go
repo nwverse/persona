@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/softfail"
 )
@@ -365,8 +366,14 @@ func (st *SettleTimers[K]) run(ctx, settleCtx context.Context, key K, seq uint64
 
 // Cancel stops and removes any pending timer for key.
 func (st *SettleTimers[K]) Cancel(key K) {
+	st.CancelBefore(key, time.Time{})
+}
+
+// CancelBefore cancels only a turn that ended before cutoff. A zero cutoff cancels any turn.
+// Check the current entry under the lock: a stop can arm a new timer after a deferred start's lookup.
+func (st *SettleTimers[K]) CancelBefore(key K, cutoff time.Time) {
 	st.mu.Lock()
-	if cur := st.timers[key]; cur != nil {
+	if cur := st.timers[key]; cur != nil && (cutoff.IsZero() || cur.endedAt.Before(cutoff)) {
 		delete(st.timers, key)
 		if cur.timer.Stop() {
 			st.wg.Done()
@@ -581,4 +588,23 @@ func SameOptionalTime(a, b *time.Time) bool {
 		return a == nil && b == nil
 	}
 	return a.Truncate(time.Microsecond).Equal(b.Truncate(time.Microsecond))
+}
+
+// RoutedSuccessorBody identifies the session that took the first message, when known.
+func RoutedSuccessorBody(text string, started proto.Session) map[string]string {
+	body := map[string]string{"text": text, "new_agent": started.SessionID, "new_agent_machine": started.MachineID}
+	if started.SessionID != "" {
+		body["machine_id"], body["session_id"] = started.MachineID, started.SessionID
+	}
+	return body
+}
+
+// EmitSoftFailNotice hands write the feed id of res's notice when res asks for one and the task came from a chat.
+// The notice goes to that chat, which has no row of the Agent's turn: write gets a context without the turn anchor
+// its caller's context may carry for the turn's receipt, or a client holds the notice for a row that never arrives
+// and then leaves it under the newest message (#42620).
+func EmitSoftFailNotice(ctx context.Context, res softfail.Result, todoID, origin string, write func(ctx context.Context, feedID string)) {
+	if res.EmitNotice() && origin != "" {
+		write(feedwindow.WithoutTurnAnchor(ctx), res.NoticeFeedID(todoID))
+	}
 }

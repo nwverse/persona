@@ -170,3 +170,51 @@ func TestOutboundL1PromptBudgetsAndEnglishSource(t *testing.T) {
 		t.Errorf("message_send JSON payload = %d bytes, want <= 1656 bytes (prompt_sizes.json baseline)", len(compact))
 	}
 }
+
+func TestOutboundDocPreparePromptEnglishAndContract(t *testing.T) {
+	raw, err := os.ReadFile("mcp/inbox/outbound_doc_prepare.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := string(raw)
+	if strings.Contains(template, "if eq .Lang") || strings.Contains(template, "if .Language") {
+		t.Fatal("outbound_doc_prepare.md must not carry language-specific instruction branches")
+	}
+	for _, r := range template {
+		if isPromptRatchetCJK(r) {
+			t.Fatalf("outbound_doc_prepare.md must remain English single-source without CJK or fullwidth characters (found U+%04X)", r)
+		}
+	}
+
+	for _, lang := range []string{"", "en", "zh-Hans", "ja"} {
+		tool := Tool("outbound_doc_prepare", lang)
+		for _, want := range []string{
+			"Phase 1",
+			"Phase 2",
+			"PERSONA_OUTBOUND_ACTION_ID",
+			"non-empty raw_body",
+			"written_content",
+			"verbatim",
+		} {
+			if !strings.Contains(tool.Description, want) {
+				t.Errorf("outbound_doc_prepare/%s description missing %q:\n%s", lang, want, tool.Description)
+			}
+		}
+		joined := strings.ToLower(tool.Name + "\n" + tool.Description + "\n" + string(tool.InputSchema))
+		for _, forbidden := range []string{"feishu", "lark", "outbound-style", "proposal-brief"} {
+			if strings.Contains(joined, forbidden) {
+				t.Errorf("outbound_doc_prepare/%s leaked vendor/extension token %q", lang, forbidden)
+			}
+		}
+		var schema any
+		if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
+			t.Fatalf("outbound_doc_prepare/%s invalid schema: %v", lang, err)
+		}
+		if bad := emptySchemaEnums(schema, tool.Name); len(bad) > 0 {
+			t.Errorf("outbound_doc_prepare/%s empty schema enums: %v", lang, bad)
+		}
+		if bad := missingSchemaTypes(schema, tool.Name, false); len(bad) > 0 {
+			t.Errorf("outbound_doc_prepare/%s missing schema types: %v", lang, bad)
+		}
+	}
+}

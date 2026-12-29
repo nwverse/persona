@@ -114,6 +114,8 @@ internal fun SessionReviewCard(
     showHeader: Boolean = false,
     onResolve: (Resolution) -> Unit,
     modifier: Modifier = Modifier,
+    onStop: (() -> Unit)? = null,
+    stopping: Boolean = false,
 ) {
     key(model.uid) {
         val palette = PersonaTheme.palette
@@ -134,7 +136,8 @@ internal fun SessionReviewCard(
             !linkVisible &&
             blockedReason == null &&
             !interaction.answerLocked &&
-            !interaction.isSupervisorHeld
+            !interaction.isSupervisorHeld &&
+            !interaction.isTerminalOnly
 
         fun submit(label: String) {
             if (!canAct || RequestExpiry.expired(interaction.expiresAt, Instant.now())) return
@@ -257,6 +260,15 @@ internal fun SessionReviewCard(
                 }
             }
 
+            if (interaction.isTerminalOnly) {
+                if (!readOnly) {
+                    Spacer(Modifier.height(Tokens.Space.s))
+                    JDivider()
+                    Spacer(Modifier.height(Tokens.Space.s))
+                    CardToReadNote(interaction, onStop = onStop, stopping = stopping)
+                }
+                return@Column
+            }
             if (!readOnly) {
                 Spacer(Modifier.height(Tokens.Space.s))
                 JDivider()
@@ -269,7 +281,7 @@ internal fun SessionReviewCard(
                 )
             }
             val canInterrupt = !expired && !readOnly && !linkVisible && blockedReason == null &&
-                !interaction.isSupervisorHeld && interaction.canInterruptQueuedAnswer
+                !interaction.isSupervisorHeld && !interaction.isTerminalOnly && interaction.canInterruptQueuedAnswer
             AnswerDeliveryLine(
                 interaction,
                 Modifier.padding(top = Tokens.Space.xs),

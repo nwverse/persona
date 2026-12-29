@@ -261,6 +261,14 @@ class SpaceProWave14AgentLifecycleTest {
         )
         assertTrue(SpatialAgentLifecycleModel.canArchive(externalBlockedCli, archivesSupported = true))
         assertTrue(SpatialAgentLifecycleModel.canClose(externalBlockedCli))
+        assertTrue(SpatialAgentLifecycleModel.isProcessOnlyExternalClose(externalBlockedCli))
+        val externalTmuxCli = externalBlockedCli.copy(
+            capabilities = SessionCapabilities(read = true, send = true, terminal = true, approve = false, close = true),
+        )
+        assertTrue(SpatialAgentLifecycleModel.canClose(externalTmuxCli))
+        assertTrue(SpatialAgentLifecycleModel.isProcessOnlyExternalClose(externalTmuxCli))
+        assertFalse(SpatialAgentLifecycleModel.isProcessOnlyExternalClose(liveAgent()))
+        assertFalse(SpatialAgentLifecycleModel.isProcessOnlyExternalClose(externalBlockedCli.copy(sourceKind = "runtime")))
         assertTrue(SpatialAgentLifecycleModel.canArchive(externalBlockedCli.copy(sourceKind = "claude_bg"), archivesSupported = true))
         assertFalse(SpatialAgentLifecycleModel.canArchive(externalBlockedCli.copy(capabilities = SessionCapabilities(read = true, approve = true)), archivesSupported = true))
         assertFalse(SpatialAgentLifecycleModel.canArchive(externalBlockedCli.copy(capabilities = SessionCapabilities(read = true, terminal = true)), archivesSupported = true))

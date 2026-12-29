@@ -159,6 +159,8 @@ fun AssistantSidebarContent(
     sidebarNavigation: SidebarNavigationStore? = null,
     /** Explicit sidebar arrangement for previews/tests when [sidebarNavigation] is not attached. */
     sidebarPrefs: SidebarPrefs = SidebarPrefs.Empty,
+    /** Explicit opt-in sidebar page keys (built-in and extension) for previews/tests when [sidebarNavigation] is not attached. */
+    sidebarEnabled: List<String> = emptyList(),
     onOverview: (() -> Unit)? = null,
     overviewCount: Int = 0,
     overviewDot: Boolean = false,
@@ -216,9 +218,6 @@ fun AssistantSidebarContent(
     }
     var ending by remember { mutableStateOf<Pair<Session, AssistantManagement>?>(null) }
     var busy by remember { mutableStateOf(false) }
-    // Direction role transitions (Make / End / Convert to pinned) ask before the hub call (#6214, #31269).
-    var leaderConfirm by remember { mutableStateOf<DirectionActionConfirm?>(null) }
-    var directionMembership by remember(management, demo) { mutableStateOf<Session?>(null) }
     var leaderArchiveConfirm by remember(management, demo) { mutableStateOf<Session?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     fun failed(error: Exception) {
@@ -255,7 +254,7 @@ fun AssistantSidebarContent(
     val orderedSnapshot = if (conversationArrangeUi.arranging || conversationArrangeUi.pending > 0) {
         received.copy(conversationOrder = conversationArrangeUi.order)
     } else received
-    val previewedSnapshot = groupController.applyPreview(orderedSnapshot)
+    val previewedSnapshot = mutations.applyPreview(groupController.applyPreview(orderedSnapshot))
     val conversationTreeEnabled = sidebarConversationTreeEnabled()
     // The coordinator outlives the composition that started an archive (a late undo-failure callback can land seconds
     // later); read the current selection, projection and navigation callbacks through stable remembered state so those
@@ -352,12 +351,12 @@ fun AssistantSidebarContent(
     }
     val searchOn = management != null && !demo && AssistantSearchFeature in LocalHubFeatures.current
     val openChats = remember(received.conversations, ended, archived, history.deleted, history.titles, history.tagEdits) {
-        history.tagged(received.conversations.filter { !it.deleted && !it.archived && it.key !in archived && it.key !in history.deleted }.map {
+        history.tagged(received.conversations.filter { !it.deleted && !it.archived && !it.isSideChat && it.key !in archived && it.key !in history.deleted }.map {
             if (it.key in ended) it.copy(status = "offline", state = "offline") else it
         })
     }
     val knownChats = remember(received.conversations, ended, archived, history.deleted, history.titles, history.tagEdits, history.archived, history.restoring) {
-        val listed = received.conversations.filter { !it.deleted && it.key !in archived && it.key !in history.deleted }.map {
+        val listed = received.conversations.filter { !it.deleted && !it.isSideChat && it.key !in archived && it.key !in history.deleted }.map {
             if (it.key in ended) it.copy(status = "offline", state = "offline") else it
         }
         history.tagged((listed + history.shownArchived(openKeys(openChats))).distinctBy { it.sessionId })
@@ -390,9 +389,9 @@ fun AssistantSidebarContent(
                     AssistantInfo.Launcher, AssistantInfo.Settings -> onAction(AssistantSidebarAction.Launcher)
                 } },
                 onNew = { onAction(AssistantSidebarAction.NewConversation) },
-                // The health space (docs/assistant/health.md): the Assistant page opens its newest chat or its new-chat page when module.health is active.
-                onHealth = if (demo || !persona.core.moduleapi.ModuleRegistry.isOptInActive(persona.core.moduleapi.HubModule.Health, LocalHubFeatures.current, connected = hubConnected) ||
-                    (merged != null && repository !is persona.core.contracts.api.AssistantConversations)) null
+                // The health space (docs/assistant/health.md, #41744): stays reachable even when module.health is off or
+                // disconnected so historical Health chats and permanent read-only Health records remain accessible.
+                onHealth = if (demo || (merged != null && repository !is persona.core.contracts.api.AssistantConversations)) null
                     else ({ onAction(AssistantSidebarAction.Health) }),
                 onSettings = onSettings,
                 onInbox = onInbox, inboxCount = inboxCount,
@@ -404,23 +403,19 @@ fun AssistantSidebarContent(
                     }
                 }) else null,
                 onDelete = if (deleteSupported) ({ session: Session -> history.requestDelete(session) }) else null,
-                canDelete = { session -> conversationDeleteAllowed(session, deleteSupported, received.mainSession, received.backgroundSupervisor) },
+                canDelete = { session ->
+                    conversationDeleteAllowed(
+                        session = session,
+                        supported = deleteSupported,
+                        main = previewedSnapshot.mainSession,
+                        builtIn = previewedSnapshot.backgroundSupervisor,
+                        pinned = isConversationPinnedForDelete(session, previewedSnapshot),
+                        leader = isConversationLeaderForDelete(session, previewedSnapshot),
+                        grouped = isConversationGroupedForDelete(session, previewedSnapshot),
+                    )
+                },
                 onPin = if (management != null && !demo && received.conversationPinsSupported) ({ session: Session ->
                     mutations.togglePin(session, session.sessionId in groups.pinnedIds, received.conversationPins)
-                }) else null,
-                onLeader = if (management != null && !demo) ({ session: Session ->
-                    if (received.conversationPinsOrthogonal) {
-                        directionMembership = session
-                    } else {
-                        leaderConfirm = if (session.sessionId in received.leaders) {
-                            DirectionActionConfirm.End(session)
-                        } else {
-                            DirectionActionConfirm.Make(session)
-                        }
-                    }
-                }) else null,
-                onEndDirectionAndPin = if (management != null && !demo && received.conversationPinsSupported && !received.conversationPinsOrthogonal) ({ session: Session ->
-                    leaderConfirm = DirectionActionConfirm.EndAndPin(session)
                 }) else null,
                 onRename = if (management != null && !demo) ({ session: Session -> history.renaming = session }) else null,
                 onEditTags = if (management != null && !demo) ({ session: Session -> history.editingTags = session }) else null,
@@ -461,11 +456,10 @@ fun AssistantSidebarContent(
                 onSpace = { slug -> sidebarHost?.openSpace = slug; onAction(AssistantSidebarAction.Space) },
                 onNewSpace = { sidebarHost?.openSpace = SpacesModel.NEW; onAction(AssistantSidebarAction.Space) },
                 frontSpace = sidebarHost?.spaceInFront,
-                navigation = sidebarNavigation?.state?.collectAsStateWithLifecycle()?.value ?: SidebarNavigationState(sidebarPrefs),
+                navigation = sidebarNavigation?.state?.collectAsStateWithLifecycle()?.value ?: SidebarNavigationState(sidebarPrefs, sidebarEnabled = sidebarEnabled),
                 onOverview = onOverview, overviewCount = overviewCount, overviewDot = overviewDot,
                 tasksSplit = tasksSplit,
-                onHomeTerminal = onHomeTerminal,
-                orthogonalPins = received.conversationPinsOrthogonal)
+                onHomeTerminal = onHomeTerminal)
             }
             JToastHost(toast, Modifier.align(Alignment.TopCenter))
         }
@@ -506,57 +500,22 @@ fun AssistantSidebarContent(
             },
         )
     }
-    ConversationHistoryDialogs(history, received.conversations, operationScope, onOpen = onOpen,
-        customizedTagFilters = received.conversationTagFilters.customized,
-        mainSession = received.mainSession,
-        builtInSupervisor = received.backgroundSupervisor,
+    ConversationHistoryDialogs(history, previewedSnapshot.conversations, operationScope, onOpen = onOpen,
+        customizedTagFilters = previewedSnapshot.conversationTagFilters.customized,
+        mainSession = previewedSnapshot.mainSession,
+        builtInSupervisor = previewedSnapshot.backgroundSupervisor,
+        pinnedIds = groups.pinnedIds,
+        leaderIds = groups.leaderIds,
+        groupedIds = groups.groupedIds,
         deleteSupported = deleteSupported,
         onDeleted = onRetired,
         notice = { feedback?.notice(it, persona.core.designsystem.FeedbackStyle.Success) }, failure = ::failed)
     ending?.let { (session, target) ->
-        JDialog(onDismiss = { if (!busy) ending = null }, title = stringResource(R.string.assistant_end_title),
-            text = stringResource(R.string.assistant_end_text, session.conversationTitle(words)),
-            destructive = true, confirmEnabled = !busy,
-            confirm = stringResource(R.string.assistant_end) to {
-                busy = true
-                operationScope.launch {
-                    try {
-                        target.endConversation(session.key)
-                        ended = ended + session.key
-                        onRetired(session.key)
-                        ending = null
-                        repository.refresh()
-                    } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (error: Exception) { failed(error) }
-                    finally { busy = false }
-                }
-            }, dismiss = stringResource(R.string.assistant_cancel) to { if (!busy) ending = null })
+        EndConversationDialog(session, target, repository, operationScope, words, busy,
+            onBusy = { busy = it },
+            onEnded = { ended = ended + session.key; onRetired(session.key); ending = null },
+            onDismiss = { if (!busy) ending = null }, onFailed = { failed(it) })
     }
-    DirectionActionConfirmDialog(
-        pending = leaderConfirm,
-        directionNames = received.directionNames,
-        words = words,
-        busy = false,
-        onDismiss = { leaderConfirm = null },
-        onConfirm = { action ->
-            leaderConfirm = null
-            when (action) {
-                is DirectionActionConfirm.Make, is DirectionActionConfirm.End -> mutations.setLeader(action.session, received.leaders)
-                is DirectionActionConfirm.EndAndPin -> mutations.endDirectionAndPin(action.session)
-            }
-        },
-    )
-    DirectionMembershipSheet(
-        session = directionMembership,
-        snapshot = received,
-        words = words,
-        onDismiss = { directionMembership = null },
-        onMakeDirection = { mutations.setLeader(it, received.leaders) },
-        onEndDirection = { mutations.setLeader(it, received.leaders) },
-        onFileToDirection = { session, directionId, directionName ->
-            mutations.fileToDirection(session, directionId, directionName)
-        },
-    )
     LeaderArchiveConfirmDialog(
         pending = leaderArchiveConfirm,
         snapshot = received,
@@ -574,4 +533,35 @@ fun AssistantSidebarContent(
             }
         },
     )
+}
+
+/** Asks before [session] ends for good. The caller holds [busy] and keeps the dialog open while the hub answers. */
+@Composable
+private fun EndConversationDialog(
+    session: Session,
+    target: AssistantManagement,
+    repository: AssistantRepository,
+    operationScope: CoroutineScope,
+    words: ConversationWords,
+    busy: Boolean,
+    onBusy: (Boolean) -> Unit,
+    onEnded: () -> Unit,
+    onDismiss: () -> Unit,
+    onFailed: (Exception) -> Unit,
+) {
+    JDialog(onDismiss = onDismiss, title = stringResource(R.string.assistant_end_title),
+        text = stringResource(R.string.assistant_end_text, session.conversationTitle(words)),
+        destructive = true, confirmEnabled = !busy,
+        confirm = stringResource(R.string.assistant_end) to {
+            onBusy(true)
+            operationScope.launch {
+                try {
+                    target.endConversation(session.key)
+                    onEnded()
+                    repository.refresh()
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: Exception) { onFailed(error) }
+                finally { onBusy(false) }
+            }
+        }, dismiss = stringResource(R.string.assistant_cancel) to onDismiss)
 }

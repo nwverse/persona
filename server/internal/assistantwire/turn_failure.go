@@ -7,6 +7,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -60,9 +61,6 @@ func containsAny(s string, words []string) bool {
 // case: matched against lower-cased text.
 var toolSearchWords = []string{"toolsearch is not supported", "defer_loading", "tool_reference", "tool_search", "tool search"}
 
-// badRequest is an HTTP 400 in an error's words. Compiled on first use (see usageLimitLine).
-var badRequest = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\b400\b`) })
-
 // ToolSearchRefused: text, the words of a turn that failed, is an endpoint refusing Claude Code's tool search (#10365):
 // a 400, or a gateway's "not representable", that names it, as "API Error: 400 request is not representable on this
 // edge: ToolSearch is not supported on this endpoint (defer_loading:true, tool_search_*, tool_reference)" or "400
@@ -70,7 +68,7 @@ var badRequest = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompil
 // The node resends such a turn once with every tool loaded; the hub gives what is left its own code.
 func ToolSearchRefused(text string) bool {
 	t := strings.ToLower(text)
-	if !strings.Contains(t, "not representable") && !badRequest().MatchString(t) {
+	if !strings.Contains(t, "not representable") && !httpstatus.Has(t, "400") {
 		return false
 	}
 	return containsAny(t, toolSearchWords)

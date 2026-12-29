@@ -103,8 +103,19 @@ type ExtBriefBody struct {
 // plan as the caller keeps it, which a plan card's body decodes into, and tasks reads a plan's tasks: their to-dos and
 // directories, false for no plan. said are, for each of some texts, the to-dos kept that it tells of.
 func ExtensionFeed[P any](s *Component, ctx context.Context, items []assistantwire.FeedItem, plans map[string]P, tasks func(P) (todos, dirs []string, ok bool), said func(texts []string) [][]string) ([]assistantwire.FeedItem, map[string]P, func(assistantwire.TaskCard) bool) {
+	emptyNudgeNotice := func(it assistantwire.FeedItem) bool {
+		if it.Kind != feedNotice {
+			return false
+		}
+		var b assistantwire.FeedNoticeBody
+		_ = json.Unmarshal(it.Body, &b)
+		return b.EmptyNudgeExhausted
+	}
 	aboutTodo := func(it assistantwire.FeedItem) bool {
-		return slices.Contains(todoFeedKinds, it.Kind) || it.Kind == feedNotice && it.Ref != ""
+		// An exhaustion notice carries the owner item id in its body and Ref for older web clients; it is the
+		// conversation's own notice, never a to-do reference.
+		return slices.Contains(todoFeedKinds, it.Kind) ||
+			it.Kind == feedNotice && it.Ref != "" && !emptyNudgeNotice(it)
 	}
 	messageTodo := func(it assistantwire.FeedItem) string {
 		var c assistantwire.MessageCard
@@ -320,6 +331,9 @@ func (f *extFeedDigestFilter) addSessionRef(machine, session string) {
 }
 
 func (f *extFeedDigestFilter) collectTodayTodos(b assistantwire.TodayBody, ids *[]string) {
+	for _, r := range b.DueToday {
+		*ids = append(*ids, string(r.ID))
+	}
 	for _, r := range b.Done {
 		*ids = append(*ids, string(r.ID))
 	}
@@ -562,6 +576,7 @@ func (f *extFeedDigestFilter) filterTodayBody(b assistantwire.TodayBody) (json.R
 		}
 		return out
 	}
+	b.DueToday = filterTasks(b.DueToday)
 	b.Done = filterTasks(b.Done)
 	b.PendingReview = filterTasks(b.PendingReview)
 	b.Waiting = filterTasks(b.Waiting)
@@ -592,10 +607,11 @@ func (f *extFeedDigestFilter) filterTodayBody(b assistantwire.TodayBody) (json.R
 func (f *extFeedDigestFilter) filterBriefBody(ref string, b ExtBriefBody) (json.RawMessage, bool) {
 	if ref != "" {
 		f.ensureScheduleLoaded()
-		if f.scheduleOK {
-			if sid, exists := f.routineSessions[ref]; exists && sid != "" && !f.conversationShown(sid) {
-				return nil, false
-			}
+		if !f.scheduleOK {
+			return nil, false
+		}
+		if sid, exists := f.routineSessions[ref]; exists && sid != "" && !f.conversationShown(sid) {
+			return nil, false
 		}
 	}
 	// Provider contributions carry external/other-provider digests and stay hidden from extension feeds.
@@ -730,16 +746,19 @@ func (f *extFeedDigestFilter) filterBriefBody(ref string, b ExtBriefBody) (json.
 	}
 
 	sources := make([]modapi.BriefConfirmationCount, 0, len(b.Confirmations.Sources))
+	droppedUserNotified := 0
+	droppedAutoAuthorized := 0
 	for _, src := range b.Confirmations.Sources {
-		if src.TodoID != "" && !f.todoShown(src.TodoID) {
-			continue
-		}
-		if !f.sessionShown(src.MachineID, src.SessionID) {
+		if (src.TodoID != "" && !f.todoShown(src.TodoID)) || !f.sessionShown(src.MachineID, src.SessionID) {
+			droppedUserNotified += max(0, src.UserNotified)
+			droppedAutoAuthorized += max(0, src.AutoAuthorized)
 			continue
 		}
 		sources = append(sources, src)
 	}
 	b.Confirmations.Sources = sources
+	b.Confirmations.UserNotified = max(0, b.Confirmations.UserNotified-droppedUserNotified)
+	b.Confirmations.AutoAuthorized = max(0, b.Confirmations.AutoAuthorized-droppedAutoAuthorized)
 
 	raw, err := json.Marshal(b)
 	return raw, err == nil

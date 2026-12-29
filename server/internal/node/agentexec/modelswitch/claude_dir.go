@@ -3,6 +3,8 @@ package modelswitch
 import (
 	"path/filepath"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // ClaudeDirInput is everything ResolveClaudeConfigDir needs from the node
@@ -19,6 +21,7 @@ type claudeDirInput struct {
 	Home string
 
 	Managed          bool
+	Local            bool // a local launcher: its script may set a directory of its own
 	ManagedConfigDir string
 	ManagedConfigSet bool
 
@@ -41,6 +44,12 @@ func ResolveClaudeConfigDir(in ClaudeDirInput) (string, bool) {
 	if in.SessionScopeOK {
 		return in.SessionScopeDir, true
 	}
+	defaultDir := func() (string, bool) {
+		if strings.TrimSpace(in.Home) == "" {
+			return "", false
+		}
+		return AbsConfigDir(filepath.Join(in.Home, ".claude"), in.Home)
+	}
 	shell := func() (string, bool) {
 		if in.LoginShell == nil {
 			return "", false
@@ -53,11 +62,14 @@ func ResolveClaudeConfigDir(in ClaudeDirInput) (string, bool) {
 		if d != "" {
 			return AbsConfigDir(d, in.Home)
 		}
-		return filepath.Join(in.Home, ".claude"), true
+		return defaultDir()
 	}
 	if in.Managed {
 		if in.ManagedConfigSet {
 			return AbsConfigDir(in.ManagedConfigDir, in.Home)
+		}
+		if in.Local {
+			return "", false
 		}
 		return shell()
 	}
@@ -79,11 +91,17 @@ func ResolveClaudeConfigDir(in ClaudeDirInput) (string, bool) {
 	}
 	for _, k := range p.Unset {
 		if k == "CLAUDE_CONFIG_DIR" {
-			return filepath.Join(in.Home, ".claude"), true
+			return defaultDir()
 		}
 	}
 	if d := p.Shell["CLAUDE_CONFIG_DIR"]; d != "" {
 		return AbsConfigDir(d, in.Home)
 	}
-	return filepath.Join(in.Home, ".claude"), true
+	return defaultDir()
+}
+
+// LocalNamesModel: l is a local launcher whose registration names the model it runs, in the record or its arguments,
+// so a switch to it needs none picked.
+func LocalNamesModel(l proto.ManagedLauncher) bool {
+	return l.Local && (l.Model != "" || modelArg(l.Args) != "")
 }

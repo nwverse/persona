@@ -9,6 +9,13 @@ struct HubPageLinkTests {
 
     func page(_ s: String, hubs: [URL] = Self.hubs) -> HubPage? { HubPageLink.page(URL(string: s)!, hubs: hubs) }
 
+    @Test func inboxTwinSettings() {
+        let settings = Self.hub.absoluteString + "/settings?tab=persona"
+        #expect(page(settings + "#inbox-twin") == .settings(tab: "inbox-twin", item: nil))
+        #expect(page(settings + "&manager=other#inbox-twin") == .settings(tab: "inbox-twin", item: "other"))
+        #expect(page(settings + "#other") == .settings(tab: "persona", item: nil))
+    }
+
     @Test func agentSessions() {
         #expect(page("http://hub.example.com:18660/s/box1/06f51a1a-88cf-41e6-8c84-13de3620fd4e")
             == .agent(machine: "box1", session: "06f51a1a-88cf-41e6-8c84-13de3620fd4e", item: nil))
@@ -98,6 +105,15 @@ struct HubPageLinkTests {
         #expect(page("http://user:pw@hub.example.com:18660/s/box1/abc") == nil) // a user name and password: never the hub
     }
 
+    /// The older path of an extension in a market, which reminders already sent hold (#44786). Other paths under
+    /// Integrations, and an extension that names its assistant, have no page of their own here: they stay web pages.
+    @Test func marketExtensionPaths() {
+        #expect(page("http://hub.example.com:18660/settings/extensions/-market/4d009a497c/health")
+            == .settings(tab: "integrations", item: "-market/4d009a497c/health"))
+        #expect(page("http://hub.example.com:18660/settings/integrations/-market/4d009a497c/health@work") == nil)
+        #expect(page("http://hub.example.com:18660/settings/integrations/ext:health") == nil)
+    }
+
     /// The Inbox's History tab and the former Notifications page's links (#22964).
     @Test func inboxHistory() {
         #expect(page("http://hub.example.com:18660/inbox?view=history") == .inboxHistory(focus: nil))
@@ -123,6 +139,25 @@ struct HubPageLinkTests {
         #expect(app("persona://kb/docs/a/b") == .knowledgeEntry(kind: "docs", id: "a/b"))
         #expect(app("persona://pair?url=x&token=y") == nil)
         #expect(app("https://hub.example.com:18660/s/box1/abc") == nil) // a web link is `page(_:hubs:)`'s
+    }
+
+    @Test func photoReviewLinks() {
+        func app(_ s: String) -> HubPage? { HubPageLink.appPage(URL(string: s)!)?.page }
+        #expect(page("http://hub.example.com:18660/photos-review/rev_abc123") == .photoReview("rev_abc123"))
+        #expect(app("persona://open/photos-review/rev_abc123") == .photoReview("rev_abc123"))
+        #expect(HubPageLink.appPage(URL(string: "persona://open/photos-review/rev_abc123?hub=h1")!)?.hub == "h1")
+        #expect(app("persona://open?route=%2Fphotos-review%2Frev_abc123") == .photoReview("rev_abc123"))
+        #expect(app("persona://photos/review/rev_abc123") == .photoReview("rev_abc123"))
+
+        // Malformed or traversal paths are rejected.
+        #expect(page("http://hub.example.com:18660/photos-review") == nil)
+        #expect(page("http://hub.example.com:18660/photos-review/a/b") == nil)
+        #expect(page("http://hub.example.com:18660/photos-review/..") == nil)
+        #expect(app("persona://open/photos-review") == nil)
+        #expect(app("persona://open/photos-review/.") == nil)
+        #expect(app("persona://photos/review") == nil)
+        #expect(app("persona://photos/review/..") == nil)
+        #expect(app("persona://photos/other/rev_abc123") == nil)
     }
 
     /// The cases every client checks (spec/fixtures/deep-links/cases.json): the same link opens the same page as on the
@@ -190,6 +225,7 @@ struct HubPageLinkTests {
         case .machineTerminal(let id): return with("machine", ["id": id, "subview": "terminal"])
         case .settings(let tab, let item): return with("settings", ["tab": tab, "item": item])
         case .extensionPage(let ext, let ui, let state): return with("extension", ["extension": ext, "ui": ui, "state": state])
+        case .photoReview(let id): return with("photos-review", ["id": id])
         }
     }
 }

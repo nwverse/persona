@@ -40,7 +40,7 @@ internal data class NotificationAction(
 internal object NotificationPolicy {
     fun expired(ix: Interaction, now: Instant = Instant.now()): Boolean = RequestExpiry.expired(ix.expiresAt, now)
 
-    fun actions(ix: Interaction): List<NotificationAction> = if (ix.isSecretHandoff || ix.isSupervisorHeld) emptyList() else
+    fun actions(ix: Interaction): List<NotificationAction> = if (ix.isSecretHandoff || ix.isSupervisorHeld || ix.isTerminalOnly) emptyList() else
         ApprovalPolicy.actions(AnswerEntry.Notification, ix.kind, locked = true).sortedBy { order(it.id) }.flatMap { policy ->
             fun action(key: String, label: String?, answer: AnswerAction, draft: AnswerDraft = AnswerDraft(), @StringRes labelRes: Int? = null) =
                 NotificationAction(
@@ -50,7 +50,8 @@ internal object NotificationPolicy {
                     answer, draft, policy.retry, labelRes,
                 )
             when (policy.id) {
-                // A card with fields to fill in or selectable outbound senders opens the app instead (#4987).
+                // A card with fields to fill in, selectable outbound senders or an outward message preview opens the
+                // app instead (#4987, U1-V2): one-tap Allow is never offered without full body review.
                 ApprovalAction.Allow -> if (ix.blocksQuickAllow) emptyList()
                     else listOf(action(policy.id.wire, null, AnswerAction.Allow, labelRes = R.string.notify_action_allow))
                 ApprovalAction.Deny -> listOf(action(policy.id.wire, null, AnswerAction.Deny, labelRes = R.string.notify_action_deny))

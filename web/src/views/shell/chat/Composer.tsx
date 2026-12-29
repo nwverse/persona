@@ -1,3 +1,4 @@
+import { countUse, withUse } from "../../../lib/ui-placement-activation";
 import { conversationDeletionScope, conversationKeyDeleted } from "../../../lib/conversation-deleted";
 import { storedValue } from "../../../lib/compatibility";
 // Beautiful UI's Prompt Bar, wired to a session: multi-line input, / commands, @ files and sessions, image attachments
@@ -31,6 +32,7 @@ import { lazyPage } from "../../../lib/lazy-page";
 import { onDemand } from "../../../lib/on-demand";
 import { enterSends, hasFinePointer, PHONE, useMedia } from "../../../lib/viewport";
 import { focusTaken } from "../../../lib/dock-focus";
+import { overlayAbove } from "../../../lib/overlay-open";
 import { useComposition } from "../../../lib/ime";
 import { COMPACT_COMPOSER, COMPOSER_LINES, lineCount, offersExpand } from "../../chat/composer-grow";
 import type { FollowUpDeliveryMode, FollowUpOverride } from "../../chat/follow-up-delivery";
@@ -39,7 +41,7 @@ import { FollowUpModeToggle, type FollowUpModeToggleProps } from "../../chat/Fol
 import { INPUT_MAX } from "../../chat/dock";
 import { ComposerStagedArea } from "../../chat/ComposerStagedArea";
 import { imageLimitsFor, MAX_PICTURE_SOURCE, pictureBudget, pictureRoom } from "../../../lib/image-limits";
-import { filesBusy, getComposerFiles, readyFiles, removeFile, restoreFiles, splitFileTags, takeReadyFiles, useComposerFiles, withFiles } from "../../../lib/composer-file-drafts";
+import { filesBusy, getComposerFiles, isComposerFileBusy, readyFiles, removeFile, restoreFiles, splitFileTags, takeReadyFiles, useComposerFiles, withFiles } from "../../../lib/composer-file-drafts";
 import {
   attachmentPictures,
   canMarkUp,
@@ -64,7 +66,7 @@ import { hasImageDraft } from "../../../lib/composer-images-index";
 import { addComposerPasted, getComposerPasted, getComposerPastedKeys, moveComposerPasted, removeComposerPasted, takeComposerPasted, useComposerPasted, type PastedBlock } from "../../../lib/composer-pasted";
 import { activateComposer, addContext, flushContexts, getContexts, moveContexts, newContext, registerComposer, removeContext, useContexts, withContexts, type ContextRef, type ComposerHandle } from "../../../lib/links";
 import { addQuote, flushQuotePayloads, getQuotes, hasDraftListener, linkTextKeepsDraft, moveQuotes, onDraftEvent, onStoredDraftChange, parseQuotes, removeQuote, replaceNeedsConfirm, restoreQuotes, sendDraft, setQuotes, splitQuotes, storeDraft, storedPageDraft, useQuotes, withQuoteBlock, type CommentImagePicker, type DraftEvent } from "../../../lib/drafts";
-import { mentionAt, type MentionToken } from "../../../lib/mentions";
+import { mentionAt, slashSkillAt, type MentionToken } from "../../../lib/mentions";
 import { skillContext, skillDraft, splitSkillDraft } from "../../../lib/skill-mentions";
 import { contextXML } from "../../../lib/context-xml";
 import {
@@ -142,7 +144,7 @@ const ENTRY_DRAG_TYPE = "application/x-persona-file";
 export { AGENT_COMMANDS };
 
 function parseSlash(draft: string) {
-  const m = /^\/(\S*)$/.exec(draft);
+  const m = /^\/([^\s/]*)$/.exec(draft);
   return m ? m[1].toLowerCase() : null;
 }
 
@@ -185,7 +187,7 @@ function ComposerBody({
   needsYou,
   deliveryMode = "send",
   canSteer,
-  followUpMode,
+  followUpMode: rawFollowUpMode,
   disabled,
   keepDraftFocus,
   commands = AGENT_COMMANDS,
@@ -314,7 +316,7 @@ function ComposerBody({
   const quotes = useQuotes(draftKey).list;
   // files picked for this conversation (lib/composer-files.ts, #8361): tiles above the input, uploading or there
   const files = useComposerFiles(draftKey);
-  const uploading = files.some((f) => f.state === "waiting" || f.state === "uploading");
+  const uploading = files.some(isComposerFileBusy);
   const filesReady = files.some((f) => f.file);
   const pastedBlocks = useComposerPasted(editingPrompt ? null : draftKey);
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
@@ -631,7 +633,12 @@ function ComposerBody({
           void loadComposerOverlays().then((m) => m.spillDraftImage(imageTarget, e.image, room, canWriteDraft));
           return;
         }
-        appendImage(fromDraftImage(e.image, undefined, e.edited));
+        const attached = fromDraftImage(e.image, undefined, e.edited);
+        if (e.editedOriginal) {
+          attached.editedOriginal = e.editedOriginal;
+          void loadComposerOverlays().then((m) => m.attachOriginalFromDraft(imageTarget, attached, e.image, e.editedOriginal, canWriteDraft)).catch(() => {});
+        }
+        appendImage(attached);
         focusBox();
         return;
       }
@@ -947,12 +954,23 @@ function ComposerBody({
   const quickPrompts = useQuickPrompts(draft.startsWith("/"));
   const activeManager = useShownManager();
   const bottomActionEl = useContext(ComposerBottomActionSlot)?.[0];
+  const actionBase = offeredAction && composerPlacements.trailingActions.has(offeredAction.placementId)
+    ? (composerPlacements.inComposerRight.some(({ id }) => id === offeredAction.placementId) ? offeredAction : { ...offeredAction, primary: false })
+    : undefined;
+  const action = actionBase
+    ? (() => {
+        const next = { ...actionBase };
+        next.onClick = withUse(actionBase.placementId, actionBase.onClick, !composerPlacements.inComposerRight.some(({ id }) => id === actionBase.placementId));
+        return next;
+      })()
+    : undefined;
+  const followUpMode = rawFollowUpMode && {
+    ...rawFollowUpMode,
+    onToggle: withUse("core/composer.follow-up-mode", rawFollowUpMode.onToggle, !composerPlacements.inComposer.some(({ id }) => id === "core/composer.follow-up-mode")),
+  };
   const followUpControl = followUpMode && !editor && !blocked && !disabled
     ? <FollowUpModeToggle key="core/composer.follow-up-mode" {...followUpMode} />
     : null;
-  const action = offeredAction && composerPlacements.trailingActions.has(offeredAction.placementId)
-    ? (composerPlacements.inComposerRight.some(({ id }) => id === offeredAction.placementId) ? offeredAction : { ...offeredAction, primary: false })
-    : undefined;
   const privatePlacements = usePrivateUIPlacements();
   const privateGeneration = usePrivateUIPlacementsGeneration();
   const phoneViewport = useMedia(PHONE);
@@ -983,23 +1001,31 @@ function ComposerBody({
     [pinnedPromptEntries, activeManager, privateGeneration, savedPromptCatalog],
   );
   const allCommands = useMemo(() => [...commands, ...savedPrompts, ...promptCommands(quickPrompts)], [commands, savedPrompts, quickPrompts]);
-  const query = dismissed || hasInline || recall ? null : parseSlash(draft);
+  const leadingSlashQuery = dismissed || hasInline || recall ? null : parseSlash(draft);
+  const inlineSlashToken = leadingSlashQuery === null && Boolean(mention?.skills) && focused && !dismissed && shownKey.current === draftKey && !recall && caret >= 0 && caret <= draft.length
+    ? slashSkillAt(draft, caret)
+    : null;
+  const slashToken: MentionToken | null = leadingSlashQuery !== null
+    ? { start: 0, end: draft.length, query: leadingSlashQuery }
+    : inlineSlashToken;
+  const query = leadingSlashQuery ?? (inlineSlashToken ? inlineSlashToken.query.toLowerCase() : null);
+  const commandSlash = leadingSlashQuery !== null;
   // A /loop draft gets a line under the box saying what it will do (only where the menu offers /loop: Claude agents).
   const loop = commands.some((c) => c.text === LOOP_TEXT) ? loopHint(draft) : null;
   // Keep bare "/" focused on commands; a non-empty "/<keyword>" also matches against the active skill catalog.
   const slashSkillActive = Boolean(mention?.skills) && hasSlashSkillQuery(query);
   // A menu already open stays through a composition; none opens in the middle of one (it would cover the candidates).
   const menusShown = useRef({ slash: false, at: false });
-  const slashOpen = !disabled && query !== null && (allCommands.length > 0 || slashSkillActive) && (!ime.composing || menusShown.current.slash);
+  const slashOpen = !disabled && !previewing && query !== null && ((commandSlash && allCommands.length > 0) || slashSkillActive) && (!ime.composing || menusShown.current.slash);
   const closeSlash = useCallback(() => setDismissed(true), []);
   const [heldSlashRow, setHeldSlashRow] = useState<{ query: string; row: Command }>();
   const rows = useMemo(() => {
-    const ranked = slashOpen ? rankCommands(allCommands, query) : [];
+    const ranked = slashOpen && commandSlash ? rankCommands(allCommands, query) : [];
     if (heldSlashRow?.query === query && ranked.length === SLASH_LIMIT && allCommands.includes(heldSlashRow.row) && !ranked.includes(heldSlashRow.row)) {
       ranked[SLASH_LIMIT - 1] = heldSlashRow.row;
     }
     return ranked;
-  }, [slashOpen, query, allCommands, heldSlashRow]);
+  }, [slashOpen, commandSlash, query, allCommands, heldSlashRow]);
   useEffect(() => { setActive(0); setHeldSlashRow(undefined); }, [query, draftKey]);
   const [previousSlash, setPreviousSlash] = useState({ query, rows, quickPrompts });
   if (rows !== previousSlash.rows) {
@@ -1063,13 +1089,13 @@ function ComposerBody({
     offered: Boolean(onEditLastMessage),
     busy: Boolean(working || needsYou || disabled || blocked || loadingDraft),
     holds: Boolean(draft || pastedBlocks.length || hasAttachments || contexts.length || quotes.length),
-    menu: Boolean(slashOpen || mOpen || history.searching || imageExpanded || document.querySelector("[role=dialog],[role=menu]")),
+    menu: Boolean(slashOpen || mOpen || history.searching || imageExpanded || overlayAbove(box.current)),
   });
 
   const replaceAtCaret = (insert: InlineDocument, at: MentionToken | null, space = false) => {
     if (ime.tracker.current.active) return;
     const [from, to] = at ? [at.start, at.end] : input.current?.selection() ?? [draft.length, draft.length];
-    const lead = space && (!at || typeof insert[0] !== "string" && insert[0]?.kind === "file") && from > 0 && !/\s/.test(draft[from - 1]) ? " " : "";
+    const lead = space && (!at || (typeof insert[0] !== "string" && (insert[0]?.kind === "file" || insert[0]?.kind === "skill"))) && from > 0 && !/\s/.test(draft[from - 1]) ? " " : "";
     const end = space && draft[to] === " " ? to + 1 : to;
     const addition = joinInline([lead], insert, space ? [" "] : []);
     input.current?.replaceRange([from, end], addition);
@@ -1106,18 +1132,22 @@ function ComposerBody({
   };
   const pickPanel = (p: PanelPick, at: MentionToken | null) => {
     if (p.kind === "browse") return replaceAtCaret([p.insert], at);
+    const overflow = !at;
     if (p.kind === "row") {
-      if (!at) setPlusOpen(false);
+      countUse(`core/composer.reference-${p.row.kind}`, overflow);
+      if (overflow) setPlusOpen(false);
       return pickRow(p.row, at);
     }
     if (at) replaceAtCaret([], at);
     else setPlusOpen(false);
     if (p.action === "attach") {
+      countUse("core/composer.attach-local", overflow);
       reselectFile.current = null;
       openFilePicker();
       // from the +, the caret goes back to the box as after any other pick (the dialog hands the focus back to it)
       if (!at && hasFinePointer()) requestAnimationFrame(focusBox);
     } else {
+      countUse("core/composer.attach-plan", overflow);
       planMode?.toggle();
       requestAnimationFrame(focusBox);
     }
@@ -1137,6 +1167,7 @@ function ComposerBody({
   }, []);
   const togglePlus = () => {
     if (plusOpen) return setPlusOpen(false);
+    countUse("core/composer.open-attachments");
     setPlusOpen(true);
     // one panel at a time: the / palette (and a typed @'s panel) close until the box is typed in again
     setDismissed(true);
@@ -1219,7 +1250,7 @@ function ComposerBody({
     signal.addEventListener("abort", release, { once: true });
     try {
       await (await loadComposerOverlays()).runCommentImagePicker(
-        target, files, signal, draftKey, limits, roomForImage, commentReads, release,
+        target, files, signal, imageTarget, roomForImage, commentReads, release,
         (id) => !signal.aborted && alive() && canWriteDraft() && (!id || getQuotes(draftKey).list.some((q) => q.id === id && q.comment)),
       );
     } finally {
@@ -1249,6 +1280,7 @@ function ComposerBody({
     if (!alive() || !canWriteDraft()) return;
     if (!input.current) return;
     if (item.manager !== shownManager() || item.generation !== privatePlacementsGeneration()) return;
+    countUse(item.placementId);
     fillDraft(readInlineDraft(item.text), true);
   };
   const typed = Boolean(draft.trim() || pastedBlocks.length || hasAttachments || contexts.length || quote);
@@ -1350,7 +1382,7 @@ function ComposerBody({
     setDismissed(true);
     setPlusOpen(false);
     const commentImages = q.flatMap((quote) => quote.images ?? []);
-    const images = [...sent.flatMap(attachmentPictures), ...commentImages].map(({ mime, data }) => ({ mime, data }));
+    let images: Outgoing["images"] = [...sent.flatMap(attachmentPictures), ...commentImages].map(({ mime, data }) => ({ mime, data }));
     const lastImage = images.at(-1);
     if (lastImage) {
       const room = pictureRoom(images.slice(0, -1).map((a) => a.data.length), lastImage.data.length, limits());
@@ -1381,6 +1413,14 @@ function ComposerBody({
     // the waiting cards (dock.ts).
     const at = document.activeElement;
     if (hasFinePointer() && (!at || at === document.body || box.current?.contains(at))) focusBox();
+    const needsOriginalResolution =
+      sent.some((a) => !a.originalPreserved && Boolean(a.originalPath || a.editedOriginal || (!a.edited && a.original)))
+      || commentImages.some((c) => !c.originalPreserved);
+    if (machineId && needsOriginalResolution) {
+      try {
+        images = (await (await loadComposerOverlays()).resolveComposerOutgoingImages(sent, commentImages, imageTarget)) ?? images;
+      } catch {}
+    }
     // picked contexts ride in front as <persona-context> tags (docs/protocol/protocol.md "Tags in messages"), the quote as `> ` lines,
     // files after the words as <persona-file> tags, the words as typed (with none, a line saying to look at them)
     const said = withSliceNotes(!fullText.trim() && !images.length && sentFiles.length ? t("chat-composer.see_files") : fullText, sent);
@@ -1495,8 +1535,8 @@ function ComposerBody({
   const pick = (c: Command | MentionRow) => {
     if ("kind" in c) {
       setDismissed(true);
-      // The lone /word is the same kind of query as @word.
-      pickRow(c, { start: 0, end: draft.length, query: "" });
+      // Replace the active /word token (leading or inline at caret), preserving surrounding prose and chips.
+      pickRow(c, slashToken ?? { start: 0, end: draft.length, query: "" });
       return;
     }
     setDismissed(true);
@@ -1512,6 +1552,9 @@ function ComposerBody({
       awaitingSync.current = null;
       setDraft([]);
       return;
+    }
+    if (c.key?.startsWith("saved:") && savedPromptCatalog.manager === shownManager()) {
+      countUse(`saved-prompt/fill_draft/${c.key.slice(6)}`, true);
     }
     changeText(c.text);
     focusBox();
@@ -1563,7 +1606,7 @@ function ComposerBody({
                 dragging,
                 drag,
                 onSelect: (id) => setImagePreview((cur) => (cur && !cur.closing ? { ...cur, id } : cur)),
-                draftKey,
+                imageTarget,
                 canWriteDraft,
                 onClose: closeImagePreview,
                 onCloseComplete: () => setImagePreview((cur) => (cur?.closing ? null : cur)),
@@ -1613,6 +1656,7 @@ function ComposerBody({
               const { id } = entry;
               if (id === "module/voice/dictation") return !compact && !editor && !disabled && !blocked && !loadingDraft && (
                 <OverflowDictationButton key={id} onStart={() => {
+                  countUse("module/voice/dictation", true);
                   setPlusOpen(false);
                   setOverflowDictating(true);
                 }} />
@@ -1719,14 +1763,19 @@ function ComposerBody({
           }}
           onBlur={(e) => {
             const next = e.relatedTarget as Element | null;
-            if (next && box.current?.contains(next) && next.closest('[data-composer-panel="at"]')) return;
+            if (next && box.current?.contains(next) && next.closest('[data-composer-panel="at"], [data-slash-palette]')) return;
             lastEscape.current = null;
             ime.onBlur();
             setFocused(false);
             onFocusChange?.(false);
           }}
           onChange={(next, selection) => {
-            if (parseSlash(editorText(next)) !== query) setActive(0);
+            const nextText = editorText(next);
+            const nextHasInline = next.some((part) => typeof part !== "string");
+            const nextCaret = selection[0] === selection[1] ? selection[0] : -1;
+            const nextLeading = nextHasInline ? null : parseSlash(nextText);
+            const nextQuery = nextLeading ?? (mention?.skills && nextCaret >= 0 && nextCaret <= nextText.length ? slashSkillAt(nextText, nextCaret)?.query.toLowerCase() ?? null : null);
+            if (nextQuery !== query) setActive(0);
             changeDocument(next);
             setDismissed(false);
             trackCaret(selection);
@@ -1822,14 +1871,14 @@ function ComposerBody({
                 return;
               }
             }
-            if (e.key === "Escape" && imageExpanded && !innerOverlay && !document.querySelector("[role=dialog],[role=menu]")) {
+            if (e.key === "Escape" && imageExpanded && !innerOverlay && !overlayAbove(box.current)) {
               if (!stageHandle.current) {
                 stop();
                 closeImagePreview();
               }
               return;
             }
-            if (e.key === "Escape" && !innerOverlay && !dictating && !document.querySelector("[role=dialog],[role=menu]") && history.dismissOnEscape(e)) return;
+            if (e.key === "Escape" && !innerOverlay && !dictating && !overlayAbove(box.current) && history.dismissOnEscape(e)) return;
             if (e.key === "Escape" && onEditLastMessage && escapeCountsForEdit(e, editBox())) {
               stop();
               const now = performance.now();
@@ -1871,7 +1920,6 @@ function ComposerBody({
             }} />
         )}
         {showExpand && (
-          // expands the current draft editor
           <button
             type="button"
             data-testid="composer-expand"
@@ -1897,7 +1945,7 @@ function ComposerBody({
             <span role="status">{t("composer.history_list")}{recall.count > 0 && ` · ${recall.position}/${recall.count}`}</span>
           )}
           {recall && (
-            // clears the current recalled draft
+            // Restores the draft from before history recall.
             <button type="button" aria-label={t("composer.recall_clear")} onClick={history.clear} onKeyDown={history.dismissOnEscape} className={TOOL}>
               <Icon name="x" size={14} />
             </button>
@@ -1937,7 +1985,7 @@ function ComposerBody({
             ))}
           </div>
         )}
-        <div data-dictating={dictating || undefined} className={cx("flex items-center gap-1 [@media(pointer:coarse)]:gap-2", composerPlacements.inComposer.some(({ id }) => isStatusControl(id)) && "flex-wrap", dictating && "[&>*:not([data-dictation-control])]:!hidden")}>
+        <div data-composer-toolbar data-dictating={dictating || undefined} className={cx("flex min-w-0 flex-nowrap items-center", dictating && "[&>*:not([data-dictation-control])]:!hidden")}>
           <input
             ref={fileInput}
             type="file"
@@ -2031,7 +2079,7 @@ function ComposerBody({
                 {!toolbar.some((e) => e.id === "core/composer.open-attachments") && plusButton}
                 {inComposerLeft.map(({ id }) => slotNode(id))}
                 {/* not overflow-hidden: the chips' tap areas reach past this row (touch-hit); the footer truncates its own text */}
-                <div className="min-w-0 flex-1 px-1 text-[11.5px] whitespace-nowrap text-ink-3">{footer}</div>
+                <div className={cx("min-w-0 flex-1 text-[11.5px] whitespace-nowrap text-ink-3", footer ? "px-1" : "-mx-[calc(var(--tool-gap)/2)]")}>{footer}</div>
                 {inComposerRight.map(({ id }) => slotNode(id))}
                 {!toolbar.some((e) => e.id === "module/voice/dictation") && (dictating || overflowDictating) && makeDictationNode(overflowDictating)}
                 {bottomActionEl && actionNode && bottomBar.some((e) => e.id === COMPOSER_VOICE_CALL) ? createPortal(actionNode, bottomActionEl) : null}
@@ -2054,7 +2102,7 @@ function ComposerBody({
               <Icon name={action!.icon} size={15} stroke={2.2} />
             </button>
           ) : blocked ? (
-            // opens the explanation for blocked delivery
+            // The button shows the reason even when there is no action to take.
             <button
               key={nudge}
               type="button"
@@ -2068,7 +2116,6 @@ function ComposerBody({
               <Icon name="chevronRight" size={11} stroke={2.4} className="shrink-0" />
             </button>
           ) : (
-            // sends or queues the current draft
             <button
               type="button"
               data-testid="composer-send"
@@ -2126,14 +2173,13 @@ function ComposerBody({
 
 // The toolbar uses bare tools and a solid primary action (#5324).
 import { COMPOSER_ROUND_CLASS, COMPOSER_SAVED_PROMPT_CHIP_CLASS } from "../../chat/ChatControlAtoms";
-const TOOL = "touch-hit flex size-[30px] shrink-0 items-center justify-center rounded-full border border-transparent transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover";
+const TOOL = "touch-hit flex size-composer-tool shrink-0 items-center justify-center rounded-full border border-transparent transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover";
 const ROUND = COMPOSER_ROUND_CLASS;
 
 /** A quiet interrupt control that keeps Send visually primary. */
 export function StopButton({ stopping, onStop }: { stopping?: boolean; onStop: () => void }) {
   const label = stopping ? t("chat-composer.stopping") : t("chat-composer.interrupt");
   return (
-    // stops the active turn
     <button
       type="button"
       data-testid="composer-stop"

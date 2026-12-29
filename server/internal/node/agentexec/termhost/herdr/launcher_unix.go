@@ -20,45 +20,47 @@ import (
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
-// Unit is the transient systemd unit for the default server.
-const Unit = "persona-herdr-server"
+// unit is the transient systemd unit for the default server.
+const unit = "persona-herdr-server"
 
-// ServiceUnit is the persistent systemd user service for the default server.
-const ServiceUnit = "persona-herdr.service"
+// serviceUnit is the persistent systemd user service for the default server.
+const serviceUnit = "persona-herdr.service"
 
-// SystemdProbeWait bounds a single `systemctl --user show` probe.
-var SystemdProbeWait = 5 * time.Second
+// systemdProbeWait bounds a single `systemctl --user show` probe.
+var systemdProbeWait = 5 * time.Second
 
-// OOMPolicyVersion is the first systemd whose units take OOMPolicy=.
-const OOMPolicyVersion = 243
-
-// PaneShell is the login shell Herdr inherited from the node. A var for tests.
-var PaneShell = sync.OnceValue(UserShell)
-
-// RestoreShells are the shells that read a resume_argv after Herdr restarts.
-// A var for tests.
-var RestoreShells = func(string) []string { return []string{PaneShell()} }
+// oomPolicyVersion is the first systemd whose units take OOMPolicy=.
+const oomPolicyVersion = 243
 
 // LaunchServer starts `herdr server` detached in the clean login shell.
 func LaunchServer(ctx context.Context, bin, sock string) (<-chan error, error) {
-	return LaunchServerWith(ctx, bin, sock, DefaultLauncherOps())
+	return launchServerWith(ctx, bin, sock, defaultLauncherOps())
 }
 
-// LaunchServerWith is LaunchServer with injected OS/systemd operations.
-func LaunchServerWith(ctx context.Context, bin, sock string, ops LauncherOps) (<-chan error, error) {
+// launchServerWith is LaunchServer with injected OS/systemd operations.
+func launchServerWith(ctx context.Context, bin, sock string, ops launcherOps) (<-chan error, error) {
 	session := herdrapi.Session()
 	if session == "" && os.Getenv("HERDR_SOCKET_PATH") == "" {
-		if handled, err := TryStartSystemdService(ctx, ServiceUnit, ops); handled {
+		if handled, err := tryStartSystemdService(ctx, serviceUnit, ops); handled {
 			return nil, err
 		}
 	}
 	shell := UserShell()
-	env := WithSession(ServerEnv(os.Environ(), shell, ToolDirs(HomeDir())), session)
-	argv := ServerArgv(shell, bin, env, QuoteShell)
-	sd, viaSystemd := SystemdRunWith(ops)
+	tools := append(toolDirs(homeDir()), osproc.HarmonyToolDirs(homeDir())...)
+	env := WithSession(ServerEnv(os.Environ(), shell, tools), session)
+	if osproc.IsHarmonyOS() && sock != "" {
+		if os.Getenv("HERDR_SOCKET_PATH") == "" {
+			env = append(env, "HERDR_SOCKET_PATH="+sock)
+		}
+		if os.Getenv("HERDR_CLIENT_SOCKET_PATH") == "" {
+			env = append(env, "HERDR_CLIENT_SOCKET_PATH="+sock)
+		}
+	}
+	argv := serverArgv(shell, bin, env, quoteShell)
+	sd, viaSystemd := systemdRunWith(ops)
 	if viaSystemd {
-		unit := []string{sd, "--user", "--quiet", "--collect", "--unit=" + UnitOf(session)}
-		if ops.systemdVersion != nil && ops.systemdVersion() >= OOMPolicyVersion {
+		unit := []string{sd, "--user", "--quiet", "--collect", "--unit=" + unitOf(session)}
+		if ops.systemdVersion != nil && ops.systemdVersion() >= oomPolicyVersion {
 			// One pane's OOM kill must not stop the server and every Agent in it.
 			unit = append(unit, "-p", "OOMPolicy=continue")
 		}
@@ -68,13 +70,13 @@ func LaunchServerWith(ctx context.Context, bin, sock string, ops LauncherOps) (<
 	if err != nil {
 		return nil, fmt.Errorf("herdr server log: %w", err)
 	}
-	log := filepath.Join(logDir, UnitOf(session)+".log")
-	return ops.startProcess(argv, env, HomeDir(), log, viaSystemd)
+	log := filepath.Join(logDir, unitOf(session)+".log")
+	return ops.startProcess(argv, env, homeDir(), log, viaSystemd)
 }
 
-// StartProcess spawns the detached server and tails its log on exit.
-func StartProcess(argv, env []string, dir, logPath string, viaSystemd bool) (<-chan error, error) {
-	out, err := OpenLog(logPath)
+// startProcess spawns the detached server and tails its log on exit.
+func startProcess(argv, env []string, dir, logPath string, viaSystemd bool) (<-chan error, error) {
+	out, err := openLog(logPath)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +94,7 @@ func StartProcess(argv, env []string, dir, logPath string, viaSystemd bool) (<-c
 		err := cmd.Wait()
 		out.Close()
 		if err != nil {
-			if tail := LogTail(logPath, 600); tail != "" {
+			if tail := logTail(logPath, 600); tail != "" {
 				err = fmt.Errorf("%w: %s", err, tail)
 			}
 		}
@@ -103,8 +105,8 @@ func StartProcess(argv, env []string, dir, logPath string, viaSystemd bool) (<-c
 	return exited, nil
 }
 
-// OpenLog opens the server log emptied, refusing symlinks/non-regular files.
-func OpenLog(path string) (*os.File, error) {
+// openLog opens the server log emptied, refusing symlinks/non-regular files.
+func openLog(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("herdr server log: %w", err)
@@ -124,22 +126,22 @@ func OpenLog(path string) (*os.File, error) {
 	return f, nil
 }
 
-// DefaultLauncherOps returns the production operation set.
-func DefaultLauncherOps() LauncherOps {
-	return LauncherOps{
+// defaultLauncherOps returns the production operation set.
+func defaultLauncherOps() launcherOps {
+	return launcherOps{
 		hasSystemdUser: SystemdUserManagerAvailable,
 		lookPath:       exec.LookPath,
 		runSystemctl: func(ctx context.Context, bin string, args ...string) ([]byte, error) {
 			return exec.CommandContext(ctx, bin, args...).CombinedOutput()
 		},
-		startProcess:   StartProcess,
-		systemdVersion: sync.OnceValue(SystemdVersionOf),
+		startProcess:   startProcess,
+		systemdVersion: sync.OnceValue(systemdVersionOf),
 	}
 }
 
-// SystemdVersionOf is the user manager's systemd version from `systemctl
+// systemdVersionOf is the user manager's systemd version from `systemctl
 // --version`, bounded; 0 when unknown.
-func SystemdVersionOf() int {
+func systemdVersionOf() int {
 	bin, err := exec.LookPath("systemctl")
 	if err != nil {
 		return 0
@@ -168,16 +170,16 @@ func ParseSystemdVersion(out string) int {
 	return v
 }
 
-// SystemdUnitState is the parsed `systemctl show` subset.
-type SystemdUnitState struct {
+// systemdUnitState is the parsed `systemctl show` subset.
+type systemdUnitState struct {
 	loadState     string
 	unitFileState string
 	activeState   string
 }
 
-// ParseSystemdUnitState parses the key=value show output.
-func ParseSystemdUnitState(show string) (SystemdUnitState, bool) {
-	var s SystemdUnitState
+// parseSystemdUnitState parses the key=value show output.
+func parseSystemdUnitState(show string) (systemdUnitState, bool) {
+	var s systemdUnitState
 	var seen bool
 	for _, line := range strings.Split(show, "\n") {
 		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
@@ -199,8 +201,8 @@ func ParseSystemdUnitState(show string) (SystemdUnitState, bool) {
 	return s, seen
 }
 
-// ActiveOrStarting reports an active/activating unit.
-func (s SystemdUnitState) ActiveOrStarting() bool {
+// activeOrStarting reports an active/activating unit.
+func (s systemdUnitState) activeOrStarting() bool {
 	switch s.activeState {
 	case "active", "activating", "reloading", "refreshing":
 		return true
@@ -209,11 +211,11 @@ func (s SystemdUnitState) ActiveOrStarting() bool {
 }
 
 // Managed reports a unit the persistent service owns.
-func (s SystemdUnitState) Managed() bool {
+func (s systemdUnitState) Managed() bool {
 	if s.loadState != "loaded" {
 		return false
 	}
-	if s.ActiveOrStarting() {
+	if s.activeOrStarting() {
 		return true
 	}
 	switch s.unitFileState {
@@ -223,8 +225,8 @@ func (s SystemdUnitState) Managed() bool {
 	return false
 }
 
-// TryStartSystemdService delegates to the persistent unit when managed.
-func TryStartSystemdService(ctx context.Context, unit string, ops LauncherOps) (bool, error) {
+// tryStartSystemdService delegates to the persistent unit when managed.
+func tryStartSystemdService(ctx context.Context, unit string, ops launcherOps) (bool, error) {
 	if !ops.hasSystemdUser() {
 		return false, nil
 	}
@@ -232,7 +234,7 @@ func TryStartSystemdService(ctx context.Context, unit string, ops LauncherOps) (
 	if err != nil {
 		return false, nil
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, SystemdProbeWait)
+	probeCtx, cancel := context.WithTimeout(ctx, systemdProbeWait)
 	defer cancel()
 	out, err := ops.runSystemctl(probeCtx, systemctlBin, "--user", "show", "-p", "LoadState", "-p", "UnitFileState", "-p", "ActiveState", "--", unit)
 	if err != nil {
@@ -241,11 +243,11 @@ func TryStartSystemdService(ctx context.Context, unit string, ops LauncherOps) (
 		}
 		return false, nil
 	}
-	state, ok := ParseSystemdUnitState(string(out))
+	state, ok := parseSystemdUnitState(string(out))
 	if !ok || !state.Managed() {
 		return false, nil
 	}
-	if state.ActiveOrStarting() {
+	if state.activeOrStarting() {
 		return true, nil
 	}
 	startCtx, startCancel := context.WithTimeout(ctx, ReadyWait)
@@ -260,12 +262,12 @@ func TryStartSystemdService(ctx context.Context, unit string, ops LauncherOps) (
 	return true, nil
 }
 
-// UnitOf is the unit/log name for a session ("" default).
-func UnitOf(session string) string {
+// unitOf is the unit/log name for a session ("" default).
+func unitOf(session string) string {
 	if session == "" {
-		return Unit
+		return unit
 	}
-	return Unit + "-" + strings.Map(func(r rune) rune {
+	return unit + "-" + strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
 			return r
 		}
@@ -286,11 +288,11 @@ func SystemdUserManagerAvailable() bool {
 	return err == nil
 }
 
-// SystemdRun resolves systemd-run via the default ops.
-func SystemdRun() (string, bool) { return SystemdRunWith(DefaultLauncherOps()) }
+// systemdRun resolves systemd-run via the default ops.
+func systemdRun() (string, bool) { return systemdRunWith(defaultLauncherOps()) }
 
-// SystemdRunWith resolves systemd-run with ops.
-func SystemdRunWith(ops LauncherOps) (string, bool) {
+// systemdRunWith resolves systemd-run with ops.
+func systemdRunWith(ops launcherOps) (string, bool) {
 	if !ops.hasSystemdUser() {
 		return "", false
 	}
@@ -303,19 +305,27 @@ func UserShell() string {
 	if s := os.Getenv("SHELL"); strings.HasPrefix(s, "/") {
 		return s
 	}
-	if s := AccountShell(); s != "" {
+	if s := accountShell(); s != "" {
 		return s
 	}
-	for _, s := range []string{"/bin/zsh", "/bin/bash"} {
-		if _, err := os.Stat(s); err == nil {
+	return fallbackShell(homeDir(), osproc.IsHarmonyOS(), exec.LookPath)
+}
+
+func fallbackShell(home string, harmony bool, lookup func(string) (string, error)) string {
+	shells := []string{"/bin/zsh", "/bin/bash"}
+	if harmony {
+		shells = append([]string{"/usr/bin/zsh", filepath.Join(home, ".harmonybrew/bin/bash")}, shells...)
+	}
+	for _, s := range shells {
+		if _, err := lookup(s); err == nil {
 			return s
 		}
 	}
 	return "/bin/sh"
 }
 
-// AccountShell reads the account login shell from dscl or /etc/passwd.
-func AccountShell() string {
+// accountShell reads the account login shell from dscl or /etc/passwd.
+func accountShell() string {
 	user := os.Getenv("USER")
 	if runtime.GOOS == "darwin" && user != "" {
 		out, err := exec.Command("/usr/bin/dscl", ".", "-read", "/Users/"+user, "UserShell").Output()
@@ -339,14 +349,14 @@ func AccountShell() string {
 	return ""
 }
 
-// HomeDir returns the user home directory.
-func HomeDir() string {
+// homeDir returns the user home directory.
+func homeDir() string {
 	h, _ := os.UserHomeDir()
 	return h
 }
 
-// LogTail is the last n bytes of a file, one line.
-func LogTail(path string, n int) string {
+// logTail is the last n bytes of a file, one line.
+func logTail(path string, n int) string {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return ""

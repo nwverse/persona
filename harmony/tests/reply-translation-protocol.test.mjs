@@ -59,6 +59,7 @@ const STUBS = new Map([
       BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 },
       getBundleInfoForSelfSync: () => ({ versionCode: globalThis.rtpAppBuild ?? 1000000 })
     };
+    export function getCachedVersionCode() { return globalThis.rtpAppBuild ?? 1000000; }
     export const preferences = {
       async getPreferences() {
         return {
@@ -121,7 +122,7 @@ registerHooks({
     if (specifier === './TaskRouteCompat') return { url: new URL('./TaskRouteCompat.ets', context.parentURL).href, shortCircuit: true };
     if (specifier === './MutationStore') return { url: 'rtp-stub:client-boundary', shortCircuit: true };
     if (context.parentURL?.endsWith('/ClientModel.ets')) {
-      if (['./Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './Compatibility', './InteractionDecision', '../core/RequestSource', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/SessionSnapshot', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/FeedCacheSync', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', '../core/HubDictationWire', '../core/UnreadQuietRules', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubCompat', '../core/HubModules', '../core/Markdown', '../core/ChatForwardWire', '../core/PhoneInterfaceStyle', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CardReplyPlace', '../core/SideRequest', '../core/WithdrawnMessages', '../core/InterjectionPlacement', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder', '../core/ConversationPins', '../core/FollowUpDelivery', '../core/PendingWriteSummary', '../core/RuntimeMemoryBudget', './ReplyTranslationStore'].includes(specifier)) {
+      if (['./Wire', './ClientBootstrap', './ClientConnectionObserver', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './Compatibility', './InteractionDecision', '../core/RequestSource', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/SessionSnapshot', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/FeedCacheSync', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', '../core/HubDictationWire', '../core/UnreadQuietRules', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubCompat', '../core/HubModules', '../core/Markdown', '../core/ChatForwardWire', '../core/PhoneInterfaceStyle', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CardReplyPlace', '../core/SideRequest', '../core/WithdrawnMessages', '../core/InterjectionPlacement', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder', '../core/ConversationPins', '../core/FollowUpDelivery', '../core/PendingWriteSummary', '../core/RuntimeMemoryBudget', './ReplyTranslationStore'].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
       }
@@ -530,6 +531,26 @@ test('DeltaPacer coalesces bursts within 160ms (~<=7/s), preserves final charact
   tmodel.receive({ ...target, type: 'delta', text: '' });
   assert.deepEqual(seen, ['A', 'ABC']);
   tmodel.close();
+});
+
+test('DeltaPacer handles backward wall-clock jumps and non-finite timestamps without stalling', () => {
+  const pacer = new DeltaPacer(160);
+  // Draw at t=10_000, then wall clock jumps backward 10 seconds to t=0.
+  assert.deepEqual(pacer.offer('s1', 'Hello', 10_000), { kind: 'draw', text: 'Hello', waitMs: 0 });
+  const jumped = pacer.offer('s1', 'Hello world', 0);
+  assert.deepEqual(jumped, { kind: 'draw', text: 'Hello world', waitMs: 0 });
+  // Subsequent delta 40ms later paces normally within windowMs (120ms), not 10_160ms.
+  const paced = pacer.offer('s1', 'Hello world!', 40);
+  assert.deepEqual(paced, { kind: 'later', text: 'Hello world!', waitMs: 120 });
+  assert.equal(pacer.due('s1', 160), 'Hello world!');
+
+  // Non-finite timestamps must not poison drawnAt or produce NaN waitMs.
+  assert.deepEqual(pacer.offer('s2', 'First', Number.NaN), { kind: 'draw', text: 'First', waitMs: 0 });
+  const afterNaN = pacer.offer('s2', 'Second', Number.NaN);
+  assert.ok(Number.isFinite(afterNaN.waitMs) && afterNaN.waitMs >= 0 && afterNaN.waitMs <= 160);
+  assert.equal(pacer.due('s2', Number.POSITIVE_INFINITY), afterNaN.kind === 'later' ? 'Second' : undefined);
+  const afterInfDue = pacer.offer('s2', 'Third', Number.NEGATIVE_INFINITY);
+  assert.ok(Number.isFinite(afterInfDue.waitMs) && afterInfDue.waitMs >= 0 && afterInfDue.waitMs <= 160);
 });
 
 test('DemoRepository streams block-by-block translations, handles cancel->404 translation_gone, serves device prefs, and stamps text_lang', async () => {

@@ -17,7 +17,12 @@ import (
 
 // Visitor isolation refusal errors returned by the node on disallowed operations or hooks.
 var (
-	ErrVisitorMismatch   = &rpc.Error{Code: "visitor_session_mismatch", Message: "Cannot apply visitor isolation to an existing non-visitor session."}
+	// ErrVisitorSystem: the system does not tell the process a visitor's session would run in (Windows). The manager says it
+	// in the reader's language.
+	ErrVisitorSystem   = &rpc.Error{Code: "visitor_system_unsupported", Message: "This computer's system does not tell which session a command comes from, so a visitor's session cannot run on this launcher here."}
+	ErrVisitorMismatch = &rpc.Error{Code: "visitor_session_mismatch", Message: "Cannot apply visitor isolation to an existing non-visitor session."}
+	// ErrVisitorUnnamed: a visitor's start would go to a runtime that it does not name (VisitorRefused).
+	ErrVisitorUnnamed    = &rpc.Error{Code: "visitor_unsupported", Message: "On this computer that launcher belongs to a runtime which this visitor's session was not meant for, so nothing was started. Try again shortly, or choose another launcher.", Data: json.RawMessage(`{"delivered":"none"}`)}
 	ErrVisitorWarm       = &rpc.Error{Code: "visitor_unsupported", Message: "Visitor sessions cannot use warm spares."}
 	ErrVisitorSecret     = &rpc.Error{Code: "visitor_unsupported", Message: "Visitor sessions cannot use owner secret tickets."}
 	ErrVisitorFork       = &rpc.Error{Code: "fork_unsupported", Message: "Visitor sessions cannot be forked."}
@@ -45,6 +50,14 @@ type visitorCtxKey struct{}
 // WithVisitor marks ctx as carrying a hub-endorsed visitor session into runtime start/send helpers.
 func WithVisitor(ctx context.Context) context.Context {
 	return context.WithValue(ctx, visitorCtxKey{}, true)
+}
+
+// WithVisitorIf is WithVisitor when visitor, else ctx.
+func WithVisitorIf(ctx context.Context, visitor bool) context.Context {
+	if visitor {
+		return WithVisitor(ctx)
+	}
+	return ctx
 }
 
 // VisitorFrom reports whether ctx carries a hub-endorsed visitor mark.
@@ -360,20 +373,6 @@ func BuildIsolatedSettings(configDir, settings, hookPath, cwd, home string, keys
 	return MarshalIsolatedSettings(user, start, ours, keys, excludes, visitor)
 }
 
-// ResponsePermissionMode extracts permission_mode from a runtime JSON reply, or "" if absent/invalid.
-func ResponsePermissionMode(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var resp struct {
-		PermissionMode string `json:"permission_mode"`
-	}
-	if json.Unmarshal(raw, &resp) != nil {
-		return ""
-	}
-	return resp.PermissionMode
-}
-
 // CheckGuestDeleteRoom verifies that a guest_delete target matches the meeting room directory dir.
 func CheckGuestDeleteRoom(dir, guestMeeting, transcript, claudeProj string, isRuntime, known, stRoom bool, stCwd string, revokedInfo func() (string, string, bool), listedInfo func() (string, bool, bool), fold func(string) string) (listedMatched bool, listedRowCwd string, revokedMatched bool, err error) {
 	fdir := fold(dir)
@@ -470,12 +469,12 @@ func IsolatedSettingsName(id string, visitor, isMeeting bool) string {
 }
 
 // GuestMCPFlags builds the Claude CLI MCP and tool flags for a guest or meeting-room conversation.
-func GuestMCPFlags(bin string, env map[string]string, kind, defaultBuiltins, webReadBuiltins string, tools []string, webRead, isMeeting, legacyMCP bool) []string {
+func GuestMCPFlags(bin string, env map[string]string, kind, defaultBuiltins, webReadBuiltins string, tools []string, webRead, isMeeting bool) []string {
 	env["PERSONA_GUEST"] = "1"
 	mcp, _ := json.Marshal(map[string]any{"mcpServers": compat.MCPRegistrationServers(map[string]any{"persona": map[string]any{
 		"command": bin, "args": []string{"mcp"}, "env": env,
-	}}, legacyMCP)})
-	allowed := compat.MCPAllowedToolNames(tools, legacyMCP)
+	}})})
+	allowed := compat.MCPAllowedToolNames(tools)
 	builtins := ""
 	if isMeeting {
 		if webRead {
@@ -494,22 +493,15 @@ const RouterToolDeniedMessage = "This router session may only call Persona MCP t
 
 // VisitorMCPFlags builds the Claude CLI MCP and tool flags for a visitor conversation: Persona's MCP server alone,
 // --strict-mcp-config, --tools "" (zero built-ins), and --allowedTools restricted to Persona MCP.
-func VisitorMCPFlags(bin string, env map[string]string, allowed string, legacyMCP bool) []string {
+func VisitorMCPFlags(bin string, env map[string]string, allowed string) []string {
 	mcp, _ := json.Marshal(map[string]any{"mcpServers": compat.MCPRegistrationServers(map[string]any{"persona": map[string]any{
 		"command": bin, "args": []string{"mcp"}, "env": env,
-	}}, legacyMCP)})
+	}})})
 	return []string{"--mcp-config", string(mcp), "--strict-mcp-config", "--tools", "", "--allowedTools", allowed}
 }
 
-// RouterMCPFlags builds the Claude CLI MCP and tool flags for an explicit router session: Persona's
-// MCP server alone with --strict-mcp-config, zero built-in tools (--tools ""), and --allowedTools
-// restricted to Persona MCP so Bash/Read/Write/Edit and extension MCP servers stay closed.
-func RouterMCPFlags(bin string, env map[string]string, allowed string, legacyMCP bool) []string {
-	return VisitorMCPFlags(bin, env, allowed, legacyMCP)
-}
-
 // VisitorHookAllowsTool reports whether a PreToolUse / PermissionRequest hook tool name belongs to Persona's MCP
-// namespace (either canonical mcp__persona__ or legacy alias when negotiated). Every built-in and third-party tool
+// namespace (either canonical mcp__persona__ or an alias from an existing process). Every built-in and third-party tool
 // returns false so visitor hooks fail closed.
 func VisitorHookAllowsTool(toolName string) bool {
 	if toolName == "" {

@@ -11,8 +11,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -175,7 +178,11 @@ func (s *Service) raiseScheduledTodo(ctx context.Context, task schedule.Task, ru
 	}
 	// Never overwrite another question already waiting for the owner, and ask only once the task went without progress
 	// for as long as the no_progress signal waits (scheduleAskAfter): two short windows are no reason on a long task.
-	due := quiet > 0 && quiet >= s.scheduleAskAfter(t) && !autonomy.StallStaysWithSupervisor(s.settings(ctx).OrchestrationPolicy, task.StallPolicy, progress.Snapshot.Waiting)
+	// Nor while its supervisor holds it on something external under autonomous: the review would end that wait.
+	policy := s.settings(ctx).OrchestrationPolicy
+	due := quiet > 0 && quiet >= s.scheduleAskAfter(t) &&
+		!autonomy.StallStaysWithSupervisor(policy, task.StallPolicy, progress.Snapshot.Waiting) &&
+		!autonomy.ParkedStallStaysWithSupervisor(policy, parkedExternally(t, time.Now()))
 	if result.NoProgress >= 2 && due && !progress.Escalated && t.Supervision.State != reviewNeedsUser {
 		change := i18n.T(lang, "assistant-schedule.todo_change")
 		wait := i18n.T(lang, "assistant-schedule.todo_wait")
@@ -209,6 +216,14 @@ func (s *Service) raiseScheduledTodo(ctx context.Context, task schedule.Task, ru
 		}
 	}
 	return progress, true
+}
+
+// parkedExternally: t's supervisor parked it until a time still ahead, and the next step is neither the owner's nor
+// the Agent's. A quiet to-do is then as expected; when the time comes parked_due hands it back to the supervisor.
+func parkedExternally(t Todo, now time.Time) bool {
+	r := t.Supervision.parking()
+	return r != nil && r.Evidence != nil && r.Evidence.NextActor == nextActorExternal && r.Evidence.InteractionID == "" &&
+		now.Before(r.Until) && t.WaitingKind != db.WaitingKindOwnerDecision && t.WaitingKind != db.WaitingKindOwnerAction
 }
 
 // signalScheduledTodoSaveFailed tells task's linked to-do's supervision that run's progress could not be saved
@@ -247,7 +262,7 @@ func (s *Service) scheduleAskAfter(t Todo) time.Duration {
 // the conversation above its task leader, which reviewed it. told: the answer is already in the Agent's chat (the
 // owner named the option there, or a conversation passed it on: decisionTold), and the supervisor hears that instead of
 // "not told". The caller records the decision and ends the ask.
-func (s *Service) checkDecided(ctx context.Context, t Todo, a *acceptAsk, label string, told bool) error {
+func (s *Service) checkDecided(ctx context.Context, t Todo, a *acceptance.Ask, label string, told bool) error {
 	if a.Check == parkDelayCheck {
 		return s.decideParkDelay(ctx, t, a, label, told)
 	}
@@ -257,6 +272,9 @@ func (s *Service) checkDecided(ctx context.Context, t Todo, a *acceptAsk, label 
 	g := superviseSignal{Todo: t.ID, Kind: sigCheck, Report: checkDecidedReport,
 		Key: checkDecidedReport + "@" + a.AskedAt.UTC().Format(time.RFC3339Nano), Detail: label,
 		Decision: s.signalDecision(ctx, a), Told: told}
+	if imgs, _, _ := taskapp.DecisionReplyImagesFromContext(ctx); len(imgs) > 0 {
+		g.DecisionImageAskKey = taskapp.DecisionReplyAskKey(a.AskedAt)
+	}
 	if ag := scheduleAgent(t); ag.SessionID != "" {
 		g.Machine, g.Session = ag.MachineID, ag.SessionID
 	}

@@ -424,9 +424,14 @@ for p in persona-hub persona-manager; do
 done
 
 # Releases only move forward: a larger build number than the one served, and the served commit an ancestor of this one.
+# An explicit verified supersedes list is the sole opt-in exception for an off-main stable pin (#41294); empty by default.
+. "$(dirname "${BASH_SOURCE[0]}")/supersedes_args.sh"
+release_supersedes_load "$VERSION" "${RELEASE_CHANNEL:-release}"
 fetch_served_manifest "$OUT/served.json"
 RETRY_SAME_BUILD=0
-if ! "$host_bin" release check-next "$OUT/served.json" --build "$BUILD" --commit "$COMMIT"; then
+if ! "$host_bin" release check-next "$OUT/served.json" --build "$BUILD" --commit "$COMMIT" \
+  ${RELEASE_SUPERSEDES_VERSION_ARGS[@]+"${RELEASE_SUPERSEDES_VERSION_ARGS[@]}"} \
+  ${RELEASE_SUPERSEDES_ARGS[@]+"${RELEASE_SUPERSEDES_ARGS[@]}"}; then
   # A retry of the exact same commit/build is allowed only after the served manifest verifies against these bytes.
   if [ -s "$OUT/served.json" ] \
     && [ "$(python3 -c 'import json; print(json.load(open("'"$OUT"'/served.json"))["build"])' 2>/dev/null)" = "$BUILD" ] \
@@ -455,7 +460,7 @@ fi
 
 # The manifest hubs update from: version, build number, commit and every download's sha256 (not signed, the user's
 # call: it guards against a broken download over HTTPS, docs/operations/hub-update.md "Security").
-"$host_bin" release manifest ${PERSONA_RELEASE_PLAN:+--plan "$PERSONA_RELEASE_PLAN"} --notes "$notes" --dir "$OUT/bin" --version "$VERSION" --build "$BUILD" --commit "$COMMIT" --channel "${RELEASE_CHANNEL:-release}" --out "$OUT/bin/latest.json"
+"$host_bin" release manifest ${PERSONA_RELEASE_PLAN:+--plan "$PERSONA_RELEASE_PLAN"} --notes "$notes" --dir "$OUT/bin" --version "$VERSION" --build "$BUILD" --commit "$COMMIT" --channel "${RELEASE_CHANNEL:-release}" --out "$OUT/bin/latest.json" ${RELEASE_SUPERSEDES_ARGS[@]+"${RELEASE_SUPERSEDES_ARGS[@]}"}
 # The latest.json about to go up, read back against the downloads it lists: sizes and sha256s, this machine's binaries
 # run (version -v), the others' build number. A manifest of another build than its binaries (v0.2.1, #4522) stops here.
 "$host_bin" release verify ${PERSONA_RELEASE_PLAN:+--plan "$PERSONA_RELEASE_PLAN"} --dir "$OUT/bin" --manifest "$OUT/bin/latest.json"

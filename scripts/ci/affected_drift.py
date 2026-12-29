@@ -362,6 +362,9 @@ def _reader_regex(path):
     if path.startswith("schema/") and path.count("/") >= 2:
         family = re.escape(path.split("/")[1])
         return 'schema/%s|"schema", *"%s"' % (family, family)
+    if path.startswith("spec/formal/") and path.count("/") >= 3:
+        model = re.escape(path.split("/")[2])
+        return 'spec/formal/%s|"formal", *"%s"' % (model, model)
     if path.startswith("integrations/") and path.count("/") >= 2:
         return 'integrations/|"integrations"'
     if path == "scripts/test/server_test_env.py":
@@ -373,6 +376,7 @@ def _reader_regex(path):
 
 def _git_reader_lines(root):
     result = subprocess.run(["git", "grep", "-nE", r'spec/fixtures|"spec", *"fixtures"|schema/|"schema", *|'
+                            r'spec/formal/|"formal", *|'
                             r'integrations/|"integrations"|server_test_env\.py|docs/|"(apple|android)/[^"]*"',
                             "--", "server/*_test.go"], cwd=root, capture_output=True, text=True, timeout=120)
     if result.returncode not in (0, 1):

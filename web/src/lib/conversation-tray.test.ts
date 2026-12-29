@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AssistantEntries, FinishedItem, RunningItem } from "./assistant-entries";
-import { newerTray, withTrayFinished, withTrayRunning } from "./conversation-tray";
+import { finishedLookups, newerTray, withTrayFinished, withTrayRunning } from "./conversation-tray";
 import { sessionRowKey } from "./child-sessions";
 import type { ConversationTray, ConversationTrayEntry } from "./conversation-tray-wire";
 import type { Todo } from "./todos";
@@ -88,6 +88,17 @@ describe("a conversation's tray", () => {
     expect(got.entries.running).toEqual([]);
   });
 
+  it("takes slash-containing parked and review agents out of their lists by the tray key", () => {
+    const parked = agent("box/eu", "worker-1"), reviewed = agent("box", "eu/worker-2");
+    const got = withTrayRunning(entries({ parked: [parked], review: [reviewed] }), tray({
+      n: 2,
+      rows: [{ key: "agent:box/eu/worker-1" }, { key: "agent:box/eu/worker-2" }] as ConversationTrayEntry["rows"],
+    }));
+    expect(got.entries.running.map((item) => item.key)).toEqual([parked.key, reviewed.key]);
+    expect(got.entries.parked).toEqual([]);
+    expect(got.entries.review).toEqual([]);
+  });
+
   const done = (id: string, fresh: boolean): FinishedItem => {
     const todo: Todo = { id, title: id, origin: "main", created_at: at, updated_at: at, done_at: at };
     return { kind: "task", key: `task:${id}`, card: { id: `task:${id}`, todo_id: id, state: "accepted", at, updated_at: at }, todo, status: "done", fresh, at: Date.parse(at) };
@@ -112,5 +123,15 @@ describe("a conversation's tray", () => {
     expect(arrived.entries.finished.map((item) => item.key)).toEqual(["task:long", "task:recent"]);
     expect(arrived.finished).toBe(2);
     expect(arrived.unknown).toEqual([]);
+  });
+
+  it("defers closed history until the tray opens and skips rows in the list", () => {
+    const ids = Array.from({ length: 134 }, (_, i) => String(i));
+    const rows = ids.map((id) => ({ key: `task:${id}`, fresh: Number(id) < 2 }));
+    const hub = finishedTray({ n: 2, rows } as ConversationTrayEntry);
+    const known = [{ id: "0" }];
+    expect(finishedLookups(hub, ids, known, false, false)).toEqual([]);
+    expect(finishedLookups(hub, ids, known, true, false)).toEqual(["1"]);
+    expect(finishedLookups(hub, ids, known, true, true)).toEqual(ids.slice(1));
   });
 });

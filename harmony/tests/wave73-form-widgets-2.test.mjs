@@ -611,8 +611,9 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
   // 1. Runtime execution of real ClientModel widget-meeting owner/epoch methods
   const clientSrc = readText('ets/models/ClientModel.ets');
   const mStart = clientSrc.indexOf('  widgetMeetings: Object[] = [];');
-  const mEnd = clientSrc.indexOf('  private generation: number = 0;', mStart);
-  assert.ok(mStart > 0 && mEnd > mStart);
+  const updateStart = clientSrc.indexOf('  updateWidgetMeetings(', mStart);
+  const mEnd = clientSrc.indexOf('\n  }', updateStart) + 4;
+  assert.ok(mStart > 0 && updateStart > mStart && mEnd > updateStart);
   let syncCalls = 0;
   const Harness = new Function('scheduleWidgetSnapshotSync', stripTypeScriptTypes(
     `class Harness {\n  detached = false;\n  demo = false;\n  profile = { id: 'hub-a', manager: 'mgr-1' };\n  context = {};\n${clientSrc.slice(mStart, mEnd)}\n}`,
@@ -696,7 +697,7 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
   const dispatchFn = new Function(
     'Wire', 'deviceFeatures', 'formatSharedDraftText', 'tr',
     stripTypeScriptTypes(rhSrc.slice(dStart, dEnd).replace(/^export\s+/, ''), { mode: 'strip' }) + '\nreturn dispatchXiaoYiRoute;'
-  )(wireMock, { canStartVoice: () => true, voiceCallsOffer: false }, () => '', (k) => k);
+  )(wireMock, { canStartVoice: () => true }, () => '', (k) => k);
 
   const runDispatch = async (routeObj, currentProfile, switchOk) => {
     const spaces = [];
@@ -722,7 +723,6 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
       newConversation: () => {},
       routeOverview: () => {},
       openLinkedResource: () => {},
-      openSpeechSetup: () => {},
       openSettings: () => {},
       openPhoneSettingsPage: () => {},
       openInboxHistory: () => {},
@@ -807,4 +807,31 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
   assert.deepEqual(runAp({ swarmActiveCount: 1, swarmMachine: 'mac-s', swarmSession: 'ses-s', topAgentMachine: 'mac-t', topAgentSession: 'ses-t', topAgentProfile: 'hub-a', topAgentManager: 'mgr-1' }), { personaWidgetDest: 'session', machine: 'mac-s', session: 'ses-s', profile: 'hub-a', manager: 'mgr-1' });
   assert.deepEqual(runAp({ swarmActiveCount: 1, swarmMachine: '', swarmSession: '', topAgentMachine: 'other-m', topAgentSession: 'other-s', topAgentProfile: 'hub-a', topAgentManager: 'mgr-1' }), { personaWidgetDest: 'agents' });
   assert.deepEqual(runAp({ swarmActiveCount: 2, swarmMachine: 'mac-s', swarmSession: 'ses-s', topAgentMachine: 'other-m', topAgentSession: 'other-s', topAgentProfile: 'hub-a', topAgentManager: 'mgr-1' }), { personaWidgetDest: 'agents' });
+});
+
+test('applyOptimisticTodoToggle preserves upcomingMeetings so widgets roll over after the active meeting ends', () => {
+  const now = 1_760_000_000_000;
+  const snap = buildWidgetCardsSnapshot({
+    profileId: 'hub-1',
+    managerId: 'mgr-1',
+    todos: [{ id: 't-1', title: 'Ship patch', done: false, urgent: true, dueDate: '', dueAt: '', stage: 'todo', state: 'open' }],
+    meetings: [
+      { id: 'm-1', title: 'Morning Standup', provider: 'Zoom', startMs: now, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: true, isPrivate: false },
+      { id: 'm-2', title: 'Design Review', provider: 'Meet', startMs: now + 3_600_000, endMs: now + 5_400_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ],
+    nowMs: now
+  });
+  assert.equal(snap.nextMeetingId, 'm-1');
+  assert.equal(snap.upcomingMeetings?.length, 2);
+
+  const toggled = applyOptimisticTodoToggle(snap, [], 't-1', now + 5_000);
+  assert.equal(toggled.changed, true);
+  assert.equal(toggled.snapshot.upcomingMeetings?.length, 2, 'upcomingMeetings queue must survive optimistic todo toggle');
+
+  // After persisting and reloading (as PersonaFormAbility does), rollover past m-1 end must surface m-2.
+  const persisted = parseWidgetCardsSnapshot(serializeWidgetCardsSnapshot(toggled.snapshot));
+  const afterFirstEnds = reconcileWidgetMeetingAtTime(persisted, now + 2_000_000);
+  assert.equal(afterFirstEnds.nextMeetingId, 'm-2');
+  assert.equal(afterFirstEnds.nextMeetingTitle, 'Design Review');
+  assert.equal(afterFirstEnds.nextMeetingPhase, 'upcoming');
 });

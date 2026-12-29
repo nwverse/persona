@@ -49,7 +49,7 @@ type testNode struct {
 	// sessionsListHook can hold or fail the list response before the handler takes n.mu, forcing the manager to observe
 	// the call before its answer has landed.
 	sessionsListHook func() error
-	// fileStarted / fileCancelled hold one file call until its RPC context ends, for cancellation tests.
+	// fileStarted / fileCancelled hold one cancellable call until its RPC context ends, for cancellation tests.
 	fileStarted, fileCancelled chan struct{}
 	// lanes: it can frame its connection when asked, as a node does (rpc.Peer.EnableLanes).
 	lanes bool
@@ -79,7 +79,7 @@ func (n *testNode) dial(context.Context) (net.Conn, error) {
 		if n.unknown[method] {
 			return nil, errors.New("unknown method " + method)
 		}
-		if (method == "file.copy" || method == "file.zip" || method == nodeproto.StopIfIdle || method == nodeproto.RetireGuarded || method == nodeproto.SessionClose) && n.fileStarted != nil {
+		if (method == "launchers.check" || method == "file.copy" || method == "file.zip" || method == nodeproto.StopIfIdle || method == nodeproto.RetireGuarded || method == nodeproto.SessionClose) && n.fileStarted != nil {
 			close(n.fileStarted)
 			<-ctx.Done()
 			close(n.fileCancelled)
@@ -203,8 +203,7 @@ func TestCallCodesErrorsForTheHub(t *testing.T) {
 	if _, err := d.Call(context.Background(), devicewire.NodeCall{MachineID: "box", Method: "session.send"}); !errors.As(err, &re) || re.Code != "input_draft" {
 		t.Fatalf("the node's own refusal: %v", err)
 	}
-	off := newMachine(d, MachineConfig{ID: "off", Name: "off"})
-	d.addEntry(off)
+	d.addEntry(newMachine(d, MachineConfig{ID: "off", Name: "off"}))
 	if _, err := d.Call(context.Background(), devicewire.NodeCall{MachineID: "off", Method: "fs.list"}); !errors.As(err, &re) || re.Code != devicewire.CodeMachineOffline {
 		t.Fatalf("offline: %v", err)
 	}
@@ -226,8 +225,9 @@ func TestCallCodesErrorsForTheHub(t *testing.T) {
 		net.ErrClosed: devicewire.CodeNodeClosed,
 		syscall.EPIPE: devicewire.CodeNodeClosed,
 		websocket.CloseError{Code: websocket.StatusAbnormalClosure, Reason: "dropped"}: devicewire.CodeNodeClosed,
-		rpc.NotSent(io.EOF):        devicewire.CodeMachineOffline,
-		rpc.NotSent(net.ErrClosed): devicewire.CodeMachineOffline,
+		rpc.NotSent(io.EOF):            devicewire.CodeMachineOffline,
+		rpc.NotSent(net.ErrClosed):     devicewire.CodeMachineOffline,
+		rpc.NotSent(syscall.ETIMEDOUT): devicewire.CodeDeadline,
 	} {
 		if !errors.As(wireError(fmt.Errorf("box: %w", err)), &re) || re.Code != code {
 			t.Fatalf("%v coded %v, want %s", err, wireError(err), code)
@@ -371,10 +371,8 @@ func TestARequestEndsWithItsConnection(t *testing.T) {
 // A computer slow to take the hub's one-way events holds up only its own: the bus's read loop goes on at once, another
 // machine's events go through, and one stalled long enough is connected again.
 func TestASlowNodeHoldsUpOnlyItsOwnEvents(t *testing.T) {
-	old := noteStall
-	noteStall = 300 * time.Millisecond
-	t.Cleanup(func() { noteStall = old })
 	d := newTestDevices(t)
+	d.noteStall = 300 * time.Millisecond
 	slow, fast := &testNode{stall: make(chan struct{})}, &testNode{}
 	slowMachine := connectedMachine(t, d, "slow", slow)
 	fastMachine := connectedMachine(t, d, "fast", fast)

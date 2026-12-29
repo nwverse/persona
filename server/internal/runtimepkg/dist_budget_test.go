@@ -841,7 +841,45 @@ func TestDistBudget(t *testing.T) {
 	// on top of main (562,677 B at 9de8fcf187, ceiling 562,684 B from #40271), for 563,913 B measured
 	// with Go 1.27.4. Together with the Kiro increase, the combined allowance is 564,203 B; raised in its own
 	// change per docs/operations/release.md.
-	const budget = 564_203
+	// Antigravity autonomous-wake restart recovery (`integrations/antigravity/lib/runtime.js`) records a live
+	// owner for wake turns, clears it when a wake completes, is stopped or archived, and releases it when an
+	// automatic refusal follow-up fails before a new turn starts; the extra owner/retirement logic adds 76 B
+	// packed on top of main (564,191 B at 4b5119f8b5), for 564,267 B measured with Go 1.27.1.
+	// Isolating temporary supervision models and effort (#40944) adds 2,799 B to the packed Antigravity
+	// runtime and 2,988 B to OpenCode. Measured separately against main at 33eb01cca2 (564,243 B),
+	// the two changes add 5,787 B in total, for 570,030 B measured on Linux with Go 1.27.1.
+	// Explicit native Antigravity sign-in migration (OAuth <-> Gemini API key) with atomic channel persistence,
+	// setup-failure rollback, and definite non-delivery channel_mismatch receipts (`integrations/antigravity/{src,lib}/pool.js`,
+	// `lib/runtime.js`, #36259) adds 420 B packed over main at ff58105f3e (570,029 B -> 570,449 B, measured on
+	// Linux with Go 1.27.3).
+	// The parts are zstd instead of gzip (#41626): 566,409 B at 005e33a6db become 520,321 B. Lower the ceiling to 535,000 B,
+	// which leaves about 14 KB, so that a fix of a few hundred bytes needs no other change first. It only goes down.
+	// Retiring the temporary supervision model chain (#40944; #41268 PR 7) removes the Antigravity and OpenCode
+	// borrowed-model switch/restore, dirty-state and BORROWED_MODEL_CONTEXT machinery. Main measures 520,805 B at
+	// 671c26f025b under zstd, and this change measures 515,847 B on Linux with Go 1.27.3, a net 4,958 B decrease,
+	// so the ceiling drops to the measured size.
+	// One archive for all packages instead of one for each directory (#42188): 516,024 B on main at 389c298b2d become
+	// 492,348 B. The ceiling is that, the 449 B #41407 adds, and 2,048 B so that a small fix does not stop the next release,
+	// as it did when the ceiling was the measured size (#41900). It only goes down.
+	// Joining the lines of the runtime scripts (`jscomments.go`, #42431): 493,168 B on main at 00f201efde become 487,001 B.
+	// The ceiling leaves 4,042 B, of which a fix that waits for it needs 2,430.
+	// Cumulative runtime bugfixes across integrations/ merged on main after #43061 (641cd208b0) through 86ec900443
+	// (including #42472, #42586, #43138–#43974) bring the packed archive to 491,972 B (+929 B over 491,043 B,
+	// measured identically on Linux Go 1.27.1 and macOS release runner; #44558). Exact measured ceiling, zero extra slack.
+	// Canonicalizing managed Antigravity profile brain paths across tool inputs and local file:// links while keeping
+	// off-limits `.persona/agy-profiles` secrets untouched (`integrations/antigravity/lib/{file-links,map}.js`, #45523, #45554)
+	// adds 210 B packed (491,972 B -> 492,182 B, exact measured size, zero extra slack).
+	// Cumulative runtime lifecycle, reliability, and security fixes across integrations/ merged on main after #45595
+	// (5beef1ede2) through f2929cdffa (71 commits including #44018, #45668–#45960, #46079–#46970, and #47034–#47361)
+	// bring the packed archive to 496,714 B (+4,532 B over 492,182 B, measured on Linux Go 1.27.1; #47534).
+	// Exact measured ceiling, zero extra slack.
+	// Cumulative runtime reliability and security fixes across integrations/ merged on main after #47536
+	// (f2929cdffa) through 565da74d71 (26 commits: #47676–#48407, including #47738)
+	// bring the packed archive to 497,786 B (+1,072 B over 496,714 B, measured identically on Linux and macOS Go 1.27.1; #48642).
+	// Exact measured ceiling, zero extra slack.
+	// The Antigravity shutdown receipt and completed-prompt guard in #45678 add 229 B to that archive on main at
+	// c20b376f52 (497,786 B -> 498,015 B, exact measured size, zero extra slack).
+	const budget = 498_015
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

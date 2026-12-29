@@ -123,21 +123,26 @@ func BuildWorkTurn1AgentStartParams(
 	prev assistantwire.ResolvedLaunchWire,
 	sess proto.Session,
 	backup assistantwire.ResolvedLaunchWire,
+	backupFit models.StartAgent,
 ) map[string]any {
 	params := map[string]any{
-		"cwd":              cwd,
-		"tab_name":         title,
-		"title":            title,
-		"prompt":           prompt,
-		"todo_creation_id": todoID,
-		"model_source":     models.PlanModelSource(todoID, ""),
+		"cwd":               cwd,
+		"tab_name":          title,
+		"title":             title,
+		"title_placeholder": strings.TrimSpace(title) == "",
+		"prompt":            prompt,
+		"todo_creation_id":  todoID,
+		"model_source":      models.PlanModelSource(todoID, ""),
 	}
-	if readonly {
+	// A prompt-only Claude snapshot still limits what its replacement may inherit.
+	if readonly || prev.Capability == "readonly" || backup.Capability == "readonly" {
 		params["enforce_readonly"] = true
-	} else if models.StartTakesModes(backup.Runtime) {
-		if mode := cmp.Or(prev.LegacyMode, sess.PermissionMode); mode != "" && models.PermissionModeSupported(backup.Runtime, 0, mode) {
-			params["permission_mode"] = mode
-		}
+	} else if mode := backupFit.StartMode(cmp.Or(prev.LegacyMode, sess.PermissionMode)); mode != "" &&
+		(mode != proto.ModeBypass || prev.Capability != "workspace" && backup.Capability != "workspace") {
+		params["permission_mode"] = mode
+	}
+	if prev.BoundaryConstraints.Active() {
+		params[proto.ParamBoundaryConstraints] = prev.BoundaryConstraints.Clone()
 	}
 	return params
 }
@@ -201,7 +206,9 @@ func PersistWorkTurn1Failover(
 	MarkWorkTurn1FailoverEntry(&candidate, turnAt, now, retire)
 	if putDB != nil {
 		if err := putDB(wctx, candidate); err != nil {
-			logf("work: persist turn1 failover %s/%s: %v", machine, textfmt.Short(sid), err)
+			if logf != nil {
+				logf("work: persist turn1 failover %s/%s: %v", machine, textfmt.Short(sid), err)
+			}
 			return err
 		}
 	}
@@ -249,7 +256,9 @@ func RevertWorkTurn1Failover(
 	}
 	if putDB != nil {
 		if err := putDB(wctx, candidate); err != nil {
-			logf("work: revert turn1 failover %s/%s: %v", machine, textfmt.Short(sid), err)
+			if logf != nil {
+				logf("work: revert turn1 failover %s/%s: %v", machine, textfmt.Short(sid), err)
+			}
 			return err
 		}
 	}
@@ -412,10 +421,14 @@ func RunWorkTurn1Failover(
 	}
 	newMid, newSID, actualToL, actualToM, err := launch(targetMachine, backupWire, failedL, failedM, toL, toM, toEff, prompt, cwd, readonly)
 	if err != nil {
-		onLaunchErr(targetMachine, err)
+		if onLaunchErr != nil {
+			onLaunchErr(targetMachine, err)
+		}
 		return true
 	}
 	notice := turnrecovery.WorkTurn1SwitchNotice(lang, failedL, failedM, cmp.Or(actualToL, toL), cmp.Or(actualToM, toM), upstreamClass)
-	onSuccess(newMid, newSID, notice)
+	if onSuccess != nil {
+		onSuccess(newMid, newSID, notice)
+	}
 	return true
 }

@@ -2,7 +2,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { join } from 'node:path'
 import { assistantPreview } from '../../runtime-sdk/lib/assistant-preview.js'
-import{appToolName,clipInput,snippet}from"../../runtime-sdk/index.js";import{contextWrapped,stripSnapshotBlocks}from"../../runtime-sdk/lib/compat.js";const OWN_TOOLS={shell:"Bash",subagent:"Agent",task:"Agent",websearch:"WebSearch",webfetch:"WebFetch",skill:"Skill",question:"AskUserQuestion",todowrite:"TodoWrite"};function visibleUserText(text){return typeof text!="string"?"":(stripSnapshotBlocks(text)!==text?stripSnapshotBlocks(text).trim():text)}function promptWithContext(text,context){const body=typeof text=="string"?text:"",ctx=typeof context=="string"?context.trim():"";if(!ctx)return body;const block=contextWrapped(ctx)?ctx:`<persona-context>
+import{appToolName,clipInput,snippet}from"../../runtime-sdk/index.js";import{contextWrapped,findLeadingContextBlocks,stripSnapshotBlocks,stripViewErrors}from"../../runtime-sdk/lib/compat.js";const OWN_TOOLS={shell:"Bash",subagent:"Agent",task:"Agent",websearch:"WebSearch",webfetch:"WebFetch",skill:"Skill",question:"AskUserQuestion",todowrite:"TodoWrite"};function visibleUserText(text){return typeof text!="string"?"":(stripSnapshotBlocks(text)!==text?stripSnapshotBlocks(text).trim():text)}function contextFullyWrapped(ctx){if(!contextWrapped(ctx))return!1;const{end}=findLeadingContextBlocks(ctx);return end>0&&!stripViewErrors(ctx.slice(end)).trim()}function promptWithContext(text,context){const body=typeof text=="string"?text:"",ctx=typeof context=="string"?context.trim():"";if(!ctx)return body;const block=contextFullyWrapped(ctx)?ctx:`<persona-context>
 ${ctx}
 </persona-context>`;return body?`${block}
 
@@ -276,10 +276,10 @@ async function loadRunningShellEvidence(queryRows, candidates, { hasPartTable, c
       }
     }
   }
-  const needPid = candidates.filter((c) => !c.pid && !deliveredNotifs.has(`${c.sid}\0${c.notificationId}`) && !settledShells.has(`${c.sid}\0${c.shellId}`))
-  if (needPid.length === 0) return { deliveredNotifs, settledShells, pidByKey }
-  const needSids = [...new Set(needPid.map((c) => c.sid))]
-  const needShIds = [...new Set(needPid.map((c) => c.shellId).filter(Boolean))]
+  const needPartEvidence = candidates.filter((c) => !deliveredNotifs.has(`${c.sid}\0${c.notificationId}`) && !settledShells.has(`${c.sid}\0${c.shellId}`))
+  if (needPartEvidence.length === 0) return { deliveredNotifs, settledShells, pidByKey }
+  const needSids = [...new Set(needPartEvidence.map((c) => c.sid))]
+  const needShIds = [...new Set(needPartEvidence.map((c) => c.shellId).filter(Boolean))]
   const needShSet = new Set(needShIds)
   let hasParts = false
   if (typeof hasPartTable === 'function') {

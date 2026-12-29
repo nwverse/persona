@@ -30,6 +30,11 @@ export interface LauncherPreset {
   signup_url?: string;
   /** The name in the request's language ("Zhipu GLM"); `name` stays the plain one. */
   display_name?: string;
+  /** Presets sharing a group are offered as one row, then their variants (built-in presets). */
+  group?: string;
+  group_name?: string;
+  group_description?: string;
+  variant_name?: string;
 }
 
 /** The hub's built-in presets' plugin. */
@@ -37,6 +42,34 @@ export const BUILTIN_PLUGIN = "builtin";
 
 /** What a preset is called in the list. */
 export const presetTitle = (p: LauncherPreset) => p.display_name?.trim() || p.name;
+
+/** What a preset is called inside its group's second step; the full title when it has no short name. */
+export const presetVariantTitle = (p: LauncherPreset) => p.variant_name?.trim() || presetTitle(p);
+
+export type PresetPickEntry =
+  | { kind: "preset"; key: string; preset: LauncherPreset }
+  | { kind: "group"; key: string; title: string; description?: string; presets: LauncherPreset[] };
+
+/** One entry per provider group, at its first preset's place; ungrouped presets and groups of one stay one row each. */
+export function presetPickEntries(presets: LauncherPreset[]): PresetPickEntry[] {
+  const result: PresetPickEntry[] = [];
+  const groups = new Map<string, Extract<PresetPickEntry, { kind: "group" }>>();
+  for (const p of presets) {
+    const id = p.group?.trim();
+    if (!id) {
+      result.push({ kind: "preset", key: p.id, preset: p });
+      continue;
+    }
+    let group = groups.get(id);
+    if (!group) {
+      group = { kind: "group", key: id, title: p.group_name?.trim() || id, description: p.group_description?.trim() || undefined, presets: [] };
+      groups.set(id, group);
+      result.push(group);
+    }
+    group.presets.push(p);
+  }
+  return result.flatMap((e) => (e.kind === "group" && e.presets.length === 1 ? [{ kind: "preset" as const, key: e.presets[0]!.id, preset: e.presets[0]! }] : [e]));
+}
 
 /** "Where do I get a key?"'s link: the preset's signup page when it is a web address, else "". */
 export function signupHref(p: LauncherPreset): string {

@@ -221,3 +221,19 @@ func TestMigrateLegacyReplyWakeIDsDeterministicAcrossIterations(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultPolicyFallsBackToImmediate(t *testing.T) {
+	for _, raw := range []string{"", "immediate", "deferred", "none", "bogus"} {
+		got := DefaultPolicy(raw)
+		want := raw
+		if raw == "" || raw == "bogus" {
+			want = "immediate"
+		}
+		if got.Mode().String() != want {
+			t.Fatalf("DefaultPolicy(%q) = %q, want %q", raw, got.Mode(), want)
+		}
+		if got.Mode() == ReplyWakeDeferred && got.Interval() != DefaultReplyWakeInterval {
+			t.Fatalf("deferred default interval = %v, want %v", got.Interval(), DefaultReplyWakeInterval)
+		}
+	}
+}

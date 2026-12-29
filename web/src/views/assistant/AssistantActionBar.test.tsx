@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
+import { FULL_TASK_TRAY, placeEntries } from "../../test/placed-entries";
 import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { formatDate, t } from "../../i18n";
-import { requestRunningTray } from "../../lib/direct-waiting";
+import { requestRunningTray } from "./TodayCard";
 import { getFeedState, loadFeed, setRoute, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { chooseManager, resetManagerChoice } from "../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../lib/managers";
@@ -62,6 +63,7 @@ const feed: FeedItem[] = [
 ];
 
 beforeEach(async () => {
+  placeEntries(FULL_TASK_TRAY);
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(now);
   writes = [];
@@ -77,7 +79,7 @@ beforeEach(async () => {
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const path = String(url);
     if (init?.method && init.method !== "GET") writes.push(path);
-    const body = path.includes("/push/ln-mode") ? { enabled: false } : path.includes("/feed") ? { items: feed, plans: { [plan.id]: plan }, task_cards: [{ id: `plan:${plan.id}:0`, plan_id: plan.id, index: 0, todo_id: todo.id, at, updated_at: at, state: "accepted" }], ...(trayRunning === undefined ? {} : { tray: { epoch: "e1", rev: ++trayRev, as_of: 0, entries: { running: { n: trayRunning }, ...(trayFinished ? { finished: trayFinished } : {}) } } }) } : path.includes("/todos") ? { todos: [todo, ...moreTodos] } : path.includes("/sessions") ? { sessions: [{ machine_id: "demo", session_id: "worker", title: "Demo agent", state: "working", status: "working", updated_at: at }, ...moreSessions] } : path.includes("/interactions") ? { interactions: moreInteractions } : /\/assistant(\?|$)/.test(path) && mainChat ? { machine_id: "demo", main: mainChat, conversations: moreConversations, ...assistantExtra } : {};
+    const body = path.includes("/push/grading") ? { enabled: false } : path.includes("/feed") ? { items: feed, plans: { [plan.id]: plan }, task_cards: [{ id: `plan:${plan.id}:0`, plan_id: plan.id, index: 0, todo_id: todo.id, at, updated_at: at, state: "accepted" }], ...(trayRunning === undefined ? {} : { tray: { epoch: "e1", rev: ++trayRev, as_of: 0, entries: { running: { n: trayRunning }, ...(trayFinished ? { finished: trayFinished } : {}) } } }) } : path.includes("/todos") ? { todos: [todo, ...moreTodos] } : path.includes("/sessions") ? { sessions: [{ machine_id: "demo", session_id: "worker", title: "Demo agent", state: "working", status: "working", updated_at: at }, ...moreSessions] } : path.includes("/interactions") ? { interactions: moreInteractions } : /\/assistant(\?|$)/.test(path) && mainChat ? { machine_id: "demo", main: mainChat, conversations: moreConversations, ...assistantExtra } : {};
     return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
   }));
   await act(async () => {
@@ -332,6 +334,39 @@ describe("Assistant Needs you / In progress trays", () => {
       expect(posts.map(([url, init]) => [url, JSON.parse(String(init?.body))])).toEqual([
         [`/api/v1/tasks/${approval.id}/accept`, { asked_at: at, ...(option && { option }) }],
       ]);
+    });
+
+    it.each([
+      { name: "Core row", round: { phase: "needs_you" as const } },
+      { name: "legacy view", round: { view: { phase: "needs_you", section: "needs_you", reason: "can_wait", can_wait: true, rank: 0 } as NonNullable<Todo["view"]> } },
+    ])("opens a can-wait decision as the whole card over its delivery gate ($name)", async ({ round }) => {
+      const held = {
+        ...question, for_briefing: true, headline: "Which release goes out?", detail: "Current state: the preview is ready.", recommend: "Stable",
+        link: "https://github.com/example/demo/pull/42",
+        options: [{ label: "Preview", leads_to: "Reaches testers today" }, { label: "Stable", leads_to: "Reaches everyone" }, { label: "Wait", leads_to: "Nothing ships" }],
+      };
+      await openApproval({ ...round, supervision: { supervisor: conversation, state: "needs_user", reviews: [{ at, verdict: "needs_user" }] }, ask: held });
+      const row = () => host.querySelector('[data-needs-open][data-needs-row="task:release-gate"]')!;
+      await expect.poll(() => row().querySelector("[data-decision-question]")?.textContent).toBe(held.headline);
+      expect([...row().querySelectorAll("[data-decision-option]")].map((el) => el.textContent)).toEqual(["Preview", "Stable", "Wait"]);
+      for (const words of [held.detail, ...held.options.map((o) => o.leads_to)]) expect(row().textContent).toContain(words);
+      expect(row().querySelector("[data-decision-links] a")).not.toBeNull();
+      // Mark done closes the task and never answers the decision: it is not offered in the decision's place
+      expect(row().querySelector("[data-close-task], [data-waiting-task]")).toBeNull();
+      const stable = [...row().querySelectorAll("[data-decision-option]")].find((el) => el.textContent === "Stable")!.closest("button")!;
+      await act(async () => { stable.click(); stable.click(); });
+      const sent = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method && init.method !== "GET");
+      expect(sent.map(([url, init]) => [url, JSON.parse(String(init?.body))])).toEqual([
+        [`/api/v1/tasks/${approval.id}/accept`, { asked_at: at, option: "Stable" }],
+      ]);
+    });
+
+    it("does not offer Mark done while the hub guards the close", async () => {
+      await openApproval({ phase: "needs_you", close_guard: { code: "outside_decision_pending" } as Todo["close_guard"] });
+      const gate = () => host.querySelector('[data-waiting-task="release-gate"]');
+      await expect.poll(() => gate()?.textContent).toContain(approval.delivery!.gate);
+      expect(gate()!.querySelector("[data-close-task]")).toBeNull();
+      expect(gate()!.querySelector("[data-close-guard-code]")?.textContent).toBe(t("assistant-taskpanel.close_guard_outside_decision"));
     });
 
     it("keeps a live Agent question and separate decision without defaulting the row to a decision answer", async () => {
@@ -964,6 +999,20 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(row.getAttribute("data-counts-open")).toBe("true");
     expect(dockTitles()).not.toContain("Decide the release");
     expect(dockTitles()).not.toContain("Collect the quotes");
+  });
+
+  it("keeps a legacy task with only released Agents out of the starting state and the dock", async () => {
+    const title = "Example historical task";
+    moreTodos = [{
+      id: "example-history", title, origin: conversation, plan_id: "example-old-plan", created_at: at, updated_at: at,
+      agents: [{ machine_id: "demo", session_id: "example-past-agent", linked_at: at, released_at: at }],
+    }];
+    await act(async () => { await refreshTodos(); });
+    act(() => entry("running").click());
+    const row = trayRow(title)!;
+    expect(row.querySelector("[data-task-status]")!.textContent).toBe(stateName("not_started"));
+    expect(row.querySelector("[data-shape='arc']")).toBeNull();
+    expect(dockTitles()).not.toContain(title);
   });
 
   it("says Starting while a plan that took over a to-do starts its Agent, and moves it to Needs you once that start failed (#7552)", async () => {
@@ -2061,6 +2110,54 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(entry("running").querySelector(".bg-ink-3")).toBeNull();
   });
 
+  it("stops spinning the In progress capsule when only idle/finished open tasks remain (#40744)", async () => {
+    // Worker finishes and turns idle/unread while the task stays open without done_at (e.g. idle(finished) / follow_up).
+    await act(async () => {
+      putTodo({ ...todo, phase: "idle", idle: { reason: "finished", since: at }, supervision: undefined });
+      upsertSession({ machine_id: "demo", session_id: "worker", title: "Demo agent", cwd: "/demo", state: "idle", status: "idle", updated_at: at });
+    });
+    expect(entry("running").querySelector("[data-tray-entry-count]")?.textContent).toBe("1");
+    expect(entry("running").querySelector('[data-shape="arc"]')).toBeNull();
+    const dot = entry("running").querySelector("[aria-hidden]");
+    expect(dot?.classList).toContain("rounded-full");
+    expect(dot?.classList).toContain("bg-orange");
+    // Still opens its tray normally when clicked.
+    act(() => entry("running").click());
+    expect(entry("running").getAttribute("aria-expanded")).toBe("true");
+    expect(host.querySelectorAll("[data-task-slot]")).toHaveLength(1);
+
+    // Unread finished agent on an open task also does not spin.
+    await act(async () => {
+      upsertSession({ machine_id: "demo", session_id: "worker", title: "Demo agent", cwd: "/demo", state: "unread", status: "done", updated_at: at });
+    });
+    expect(entry("running").querySelector('[data-shape="arc"]')).toBeNull();
+
+    // Resuming active work (working, background_working, or starting) restores the spinning working arc.
+    await act(async () => {
+      upsertSession({ machine_id: "demo", session_id: "worker", title: "Demo agent", cwd: "/demo", state: "idle", status: "idle", background_working: true, updated_at: at });
+    });
+    expect(entry("running").querySelector('[aria-hidden][data-shape="arc"]')?.getAttribute("data-state")).toBe("working");
+
+    await act(async () => {
+      putTodo({ ...todo, agents: [], start_waiting: true, supervision: undefined });
+      upsertSession({ machine_id: "demo", session_id: "worker", title: "Demo agent", cwd: "/demo", state: "idle", status: "idle", updated_at: at });
+    });
+    expect(entry("running").querySelector('[aria-hidden][data-shape="arc"]')?.getAttribute("data-state")).toBe("working");
+
+    // Against a hub without trays, an idle-only open task draws quiet without spinning (when tray is closed).
+    act(() => entry("running").click());
+    expect(entry("running").getAttribute("aria-expanded")).toBe("false");
+    getFeedState().trays = {};
+    trayRunning = undefined;
+    await act(async () => {
+      todo = { ...todo, phase: "idle", idle: { reason: "finished", since: at }, supervision: undefined };
+      await refreshTodos();
+      await loadFeed(conversation);
+    });
+    expect(entry("running").querySelector('[data-shape="arc"]')).toBeNull();
+    expect(entry("running").classList).toContain("text-ink-3");
+  });
+
   it("closes an open tray on Esc, from its entry or from inside it, with the focus back on the entry and the chat's Esc untouched", () => {
     const windowEsc = vi.fn();
     window.addEventListener("keydown", windowEsc);
@@ -2378,6 +2475,82 @@ describe("Assistant Needs you / In progress trays", () => {
     }
   });
 
+  it("says what a supervisor-held tool approval asks when the hub lists its task, and offers Allow / Deny once it is passed up", async () => {
+    const command = "ls scripts && wc -l scripts/build.sh";
+    const approval: Interaction = { id: "ix-held-bash", machine_id: "demo", session_id: "worker", kind: "permission", tool_name: "Bash",
+      tool_input: { command, description: "Count the build script's lines" }, created_at: at };
+    moreSessions = [{ machine_id: "demo", session_id: "worker", title: "Demo agent", cwd: "/demo", state: "needs_you", status: "blocked", updated_at: at, pending_interactions: 1, capabilities: { approve: true } } as Session];
+    todo = { ...todo, view: undefined, phase: "needs_you", needs: { kind: "question", since: at } };
+    const load = async (cards: Interaction[]) => {
+      moreInteractions = cards;
+      await act(async () => {
+        await refresh();
+        await refreshTodos();
+        upsertSession(moreSessions[0]);
+      });
+    };
+    const row = () => host.querySelector<HTMLElement>('[data-needs-row="task:tray-task"]')!;
+    const button = (label: string) => [...row().querySelectorAll("button")].find((b) => b.textContent?.trim() === label);
+
+    // no card has reached the page: with a supervisor the row says only that a request waits, else its kind
+    const supervision = todo.supervision;
+    todo = { ...todo, supervision: undefined };
+    await load([]);
+    await act(async () => entry("needs").click());
+    await openRows("task:tray-task");
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(row().textContent).toContain(t("task-glance.needs_question"));
+    });
+    expect(row().textContent).not.toContain(t("assistant-tasks.stopped_unfinished_hint"));
+    todo = { ...todo, supervision: { ...supervision, supervisor: conversation, state: "" } as Todo["supervision"] };
+    await load([]);
+    expect(row().textContent).toContain(t("chat-supervision.signal_needs_you"));
+    expect(row().textContent).not.toContain(t("task-glance.needs_question"));
+
+    await load([{ ...approval, delegating: true }]);
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(row().textContent).toContain(command);
+    });
+    expect(row().textContent).toContain(t("chat-delegate.supervisor_held_permission", { tool: "Bash" }));
+    expect(row().querySelector("[data-supervisor-held]")).not.toBeNull();
+    expect(row().querySelector("[data-waiting-task]")).toBeNull();
+    expect(row().querySelector("[data-needs-open-entry]")).not.toBeNull();
+    expect(button(t("chat-interactions.allow"))).toBeUndefined();
+    expect(button(t("chat-interactions.deny"))).toBeUndefined();
+    await act(async () => row().querySelector<HTMLButtonElement>("[data-needs-toggle]")!.click());
+    expect(row().textContent).toContain("Count the build script's lines");
+    expect(row().textContent).toContain(t("chat-delegate.supervisor_held"));
+
+    // a question the assistant looks at first is not held: the row says so and the owner can answer it
+    const question: Interaction = { id: "ix-looking", machine_id: "demo", session_id: "worker", kind: "question", created_at: at, delegating: true,
+      questions: [{ question: "Which report should we use?", options: [{ label: "Weekly" }, { label: "Monthly" }] }] };
+    await load([{ ...approval, delegating: true }, question]);
+    expect(row().textContent).toContain("Which report should we use?");
+    expect(row().textContent).toContain(t("chat-delegate.looking"));
+    expect(row().textContent).not.toContain(t("chat-delegate.supervisor_held"));
+    await load([question]);
+    await openRows("task:tray-task");
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(row().querySelector("[data-delegating]")).not.toBeNull();
+    });
+    expect(row().querySelector("[data-supervisor-held]")).toBeNull();
+    const pick = [...row().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Weekly"))!;
+    expect(pick.matches(":disabled")).toBe(false);
+    await act(async () => row().querySelector<HTMLButtonElement>("[data-needs-toggle]")!.click());
+
+    await load([approval]);
+    await openRows("task:tray-task");
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(button(t("chat-interactions.allow"))).toBeDefined();
+    });
+    expect(button(t("chat-interactions.deny"))).toBeDefined();
+    expect(row().querySelector("[data-supervisor-held]")).toBeNull();
+  });
+
   it("shows an escalated terminal confirmation (screen) card in main chat Needs you and sends the chosen option, while keeping delegating cards hidden", async () => {
     mainChat = conversation;
     const screenID = "scr_demo_worker_rev1";
@@ -2519,7 +2692,7 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(entry("needs").textContent).toBe(`${label.needs}1`);
     // Held pushes stay out of the primary main chat composer bar (surfaced in secondary views instead).
     expect(host.querySelector("[data-held-pushes-entry]")).toBeNull();
-    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("/push/intercepts") || String(url).includes("/push/ln-mode"))).toBe(false);
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("/push/intercepts") || String(url).includes("/push/grading"))).toBe(false);
     act(() => entry("needs").click());
     expect(host.querySelector('[data-needs-row="agent:demo/by-hand-perm"]')).toBeNull();
     await openRows("task:tray-task");

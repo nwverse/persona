@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/testkit"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -698,21 +700,14 @@ func TestDirectionClearFirstContext(t *testing.T) {
 	if status, out := clearTestPost(t, s, "lead-chat", ""); status != http.StatusOK {
 		t.Fatalf("clear HTTP %d: %v", status, out)
 	}
-	s.directions.mu.Lock()
-	if !s.directionsLocked(ctx) {
-		s.directions.mu.Unlock()
-		t.Fatal("direction settings unavailable")
-	}
-	s.directions.m["lead-chat"] = &direction{Notes: "Latest direction instruction"}
-	s.directions.mu.Unlock()
+	editDirections(t, s, func(m map[string]*directionowner.Direction) {
+		m["lead-chat"] = &directionowner.Direction{Notes: "Latest direction instruction"}
+	})
 	s.memoryEntries = &memEntrySource{entries: []proto.AssistantEntry{
 		{Type: "decision", By: "user", Trust: "user_verbatim", Status: "active", Text: "Respect the current decision", At: time.Now(), Scope: proto.AssistantEntryScope{Executor: "assistant", Personal: true}},
 		{Type: "decision", By: "user", Trust: "user_verbatim", Status: "active", Text: "Other project decision", At: time.Now(), Scope: proto.AssistantEntryScope{Executor: "assistant", Project: []string{"other-project"}, Personal: true}},
 	}}
-	s.live.mu.Lock()
-	s.live.snap = &prompts.Snapshot{Tasks: []prompts.SnapshotTask{{Title: "Old cached direction work", Owner: prompts.SnapshotOwner{Origin: "lead-chat"}}}}
-	s.live.at = time.Now()
-	s.live.mu.Unlock()
+	s.live.cache.Publish(&prompts.Snapshot{Tasks: []prompts.SnapshotTask{{Title: "Old cached direction work", Owner: prompts.SnapshotOwner{Origin: "lead-chat"}}}}, nil, false, 0, time.Now())
 	answer, ok, err := s.NodeAnswer(ctx, "server", "assistant.context", json.RawMessage(`{"session_id":"empty-chat","recovery_id":"previous-context"}`))
 	if err != nil || !ok {
 		t.Fatalf("first context: %+v %t %v", answer, ok, err)
@@ -1247,5 +1242,25 @@ func TestDirectionClearFallbackNoticeLanguagesAndSecrets(t *testing.T) {
 		if out, err := r.s.logicalHistory().DirectionClearReceipt(ctx, r.d, c, op, assistantwire.DirectionClearResponse{OperationID: "lost-intent"}); err != nil || out.Code != clearNotLoggedIn || out.Launcher != "" {
 			t.Fatalf("receipt of a refusal without its intent: %+v %v", out, err)
 		}
+	})
+}
+
+// A cleared context starts a new segment, whose row has no refused turn: what waited goes in there.
+func TestDirectionClearOpensRefusedConversation(t *testing.T) {
+	s, _, devices := clearTestFixture(t, proto.StatusIdle, true)
+	rows, _ := s.devs.Sessions("server")
+	rows[slices.IndexFunc(rows, func(c proto.Session) bool { return c.SessionID == "lead-chat" })].TurnError = "The model's safeguards flagged this request."
+	devices.setSessions("server", rows)
+	reply, err := s.toolConversationSend(t.Context(), "side-chat", json.RawMessage(`{"id":"lead-chat","text":"Waits for the clear"}`))
+	if err != nil || !strings.Contains(reply, "queued") || len(devices.callsTo("server", DeviceAssistantSend)) != 0 {
+		t.Fatalf("%q %v", reply, err)
+	}
+	clearTestPost(t, s, "lead-chat", "")
+	waitFor(t, "the message to go into the new segment", func() bool {
+		s.logicalSweep(t.Context())
+		list, _ := s.devs.Sessions("server")
+		s.drainRelays("server", list)
+		calls := devices.callsTo("server", DeviceAssistantSend)
+		return len(calls) == 1 && strings.Contains(string(calls[0]), "Waits for the clear")
 	})
 }

@@ -150,3 +150,158 @@ func TestImageAttachedMarkerIsNotMatchedAsUserWords(t *testing.T) {
 		}
 	})
 }
+
+func TestSplitSpansCountsTUIImageMarkers(t *testing.T) {
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	const (
+		mark1 = "[Image attached: /tmp/persona-tui-123/image-1-0.png]"
+		mark2 = "[Image attached: /tmp/persona-tui-123/image-2-0.jpg]"
+	)
+	textItem := func(id, text string) proto.Item {
+		return proto.Item{ID: id, Seq: 1, TS: now, Role: "user", Kind: proto.KindText, Text: text}
+	}
+	imageItem := func(id string) proto.Item {
+		return proto.Item{ID: id, Seq: 1, TS: now, Role: "user", Kind: proto.KindImage}
+	}
+
+	t.Run("two image-only sends coalesced into one line", func(t *testing.T) {
+		items := []proto.Item{textItem("co#0", mark1), textItem("co#1", mark2)}
+		sends := []Send{NewSend("", "", 1), NewSend("", "", 1)}
+		spans := SplitSpans(items, sends, nil)
+		if len(spans) != 2 || len(spans[0]) != 1 || spans[0][0] != "co#0" ||
+			len(spans[1]) != 1 || spans[1][0] != "co#1" {
+			t.Fatalf("SplitSpans = %v, want [[co#0] [co#1]]", spans)
+		}
+	})
+
+	t.Run("text-plus-image then text-only", func(t *testing.T) {
+		items := []proto.Item{textItem("mix#0", mark1+"\n\n看看这张"), textItem("mix#1", "继续")}
+		sends := []Send{NewSend("看看这张", "", 1), NewSend("继续", "", 0)}
+		spans := SplitSpans(items, sends, nil)
+		if len(spans) != 2 || spans[0][0] != "mix#0" || spans[1][0] != "mix#1" {
+			t.Fatalf("SplitSpans = %v, want [[mix#0] [mix#1]]", spans)
+		}
+	})
+
+	t.Run("one send carrying several markers", func(t *testing.T) {
+		items := []proto.Item{
+			textItem("many#0", mark1+"\n\n"+mark2+"\n\n两张都看"),
+			textItem("many#1", "下一条"),
+		}
+		sends := []Send{NewSend("两张都看", "", 2), NewSend("下一条", "", 0)}
+		spans := SplitSpans(items, sends, nil)
+		if len(spans) != 2 || spans[0][0] != "many#0" || spans[1][0] != "many#1" {
+			t.Fatalf("SplitSpans = %v, want [[many#0] [many#1]]", spans)
+		}
+	})
+
+	t.Run("marker text mixed with native image items", func(t *testing.T) {
+		items := []proto.Item{
+			textItem("mix2#0", mark1+"\n\n看看"),
+			imageItem("mix2#1"),
+			textItem("mix2#2", "继续"),
+		}
+		sends := []Send{NewSend("看看", "", 2), NewSend("继续", "", 0)}
+		spans := SplitSpans(items, sends, nil)
+		if len(spans) != 2 || len(spans[0]) != 2 || spans[0][0] != "mix2#0" || spans[0][1] != "mix2#1" ||
+			len(spans[1]) != 1 || spans[1][0] != "mix2#2" {
+			t.Fatalf("SplitSpans = %v, want [[mix2#0 mix2#1] [mix2#2]]", spans)
+		}
+	})
+
+	t.Run("user-typed similar text is not counted as an image", func(t *testing.T) {
+		items := []proto.Item{
+			textItem("typed#0", "[Image attached: 截图.png] 是我自己打的字"),
+			textItem("typed#1", "第二句"),
+		}
+		// An image-only send must not claim a hand-typed marker-like note, and the text send still splits by words.
+		if spans := SplitSpans(items, []Send{NewSend("", "", 1), NewSend("第二句", "", 0)}, nil); spans != nil {
+			t.Fatalf("SplitSpans matched a user-typed marker as an image send: %v", spans)
+		}
+		spans := SplitSpans(items, []Send{
+			NewSend("[Image attached: 截图.png] 是我自己打的字", "", 0),
+			NewSend("第二句", "", 0),
+		}, nil)
+		if len(spans) != 2 || spans[0][0] != "typed#0" || spans[1][0] != "typed#1" {
+			t.Fatalf("SplitSpans = %v, want the two text sends split", spans)
+		}
+	})
+
+	t.Run("terminal delivery marker appended by the queue journal", func(t *testing.T) {
+		// PR #40556 appends an attribute-free <persona-context> delivery block; StripSnapshot removes it from words.
+		delivery := "\n\n<persona-context>\nPersona delivery reference: 0123456789abcdef\n</persona-context>"
+		items := []proto.Item{textItem("del#0", mark1+delivery), textItem("del#1", mark2+delivery)}
+		sends := []Send{NewSend("", "", 1), NewSend("", "", 1)}
+		spans := SplitSpans(items, sends, nil)
+		if len(spans) != 2 || spans[0][0] != "del#0" || spans[1][0] != "del#1" {
+			t.Fatalf("SplitSpans = %v, want both image sends split with delivery markers", spans)
+		}
+	})
+}
+
+func TestDecoratedSlashAndPlanModeAndClipNoteMatching(t *testing.T) {
+	now := time.Date(2026, 12, 27, 2, 30, 0, 0, time.UTC)
+	const tuiMark = "[Image attached: /tmp/persona-tui-456/image-1-0.png]"
+	textItem := func(id, text string) proto.Item {
+		return proto.Item{ID: id, Seq: 1, TS: now, Role: "user", Kind: proto.KindText, Text: text}
+	}
+
+	t.Run("Fits matches /plan prompt preceded by image marker or system-reminder", func(t *testing.T) {
+		cases := []struct {
+			name string
+			text string
+			imgs int
+		}{
+			{"tui-image-before-plan", tuiMark + "\n\n/plan investigate login timeout", 1},
+			{"system-reminder-before-plan", "<system-reminder>hook context</system-reminder>\n/plan investigate login timeout", 0},
+		}
+		for _, tc := range cases {
+			line := []proto.Item{textItem("p#0", tc.text)}
+			if !Fits(NewSend("investigate login timeout", "", tc.imgs), line, nil) {
+				t.Errorf("%s: Fits rejected decorated /plan prompt", tc.name)
+			}
+		}
+		// Must not strip "/planner" as "/plan".
+		if Fits(NewSend("ner investigate", "", 0), []proto.Item{textItem("p#1", "<system-reminder>x</system-reminder>\n/planner investigate")}, nil) {
+			t.Error("Fits falsely matched /planner as /plan")
+		}
+	})
+
+	t.Run("Fits matches bare slash command preceded by system-reminder", func(t *testing.T) {
+		line := []proto.Item{textItem("s#0", "<system-reminder>hook</system-reminder>\n/status verbose")}
+		if !Fits(NewSend("/status", "", 0), line, nil) {
+			t.Fatal("Fits rejected bare slash command preceded by system-reminder")
+		}
+	})
+
+	t.Run("SplitSpans splits coalesced Antigravity /plan sends", func(t *testing.T) {
+		items := []proto.Item{
+			textItem("co#0", tuiMark+"\n\n/plan check the failing test"),
+			textItem("co#1", "/plan summarize the diff"),
+		}
+		sends := []Send{
+			NewSend("check the failing test", "", 1),
+			NewSend("summarize the diff", "", 0),
+		}
+		spans := SplitSpans(items, sends, nil)
+		if len(spans) != 2 || len(spans[0]) != 1 || spans[0][0] != "co#0" || len(spans[1]) != 1 || spans[1][0] != "co#1" {
+			t.Fatalf("SplitSpans(/plan) = %v, want [[co#0] [co#1]]", spans)
+		}
+	})
+
+	t.Run("SplitSpans handles page-clipped clipNoteStart items without FullSize", func(t *testing.T) {
+		longSent := "investigate why the cache refresh fails after restart"
+		items := []proto.Item{
+			textItem("clip#0", "investigate why the cache"+clipNoteStart+" 28 bytes）"),
+			textItem("clip#1", "then run tests"),
+		}
+		sends := []Send{
+			NewSend(longSent, "", 0),
+			NewSend("then run tests", "", 0),
+		}
+		spans := SplitSpans(items, sends, nil)
+		if len(spans) != 2 || len(spans[0]) != 1 || spans[0][0] != "clip#0" || len(spans[1]) != 1 || spans[1][0] != "clip#1" {
+			t.Fatalf("SplitSpans(clipNoteStart) = %v, want [[clip#0] [clip#1]]", spans)
+		}
+	})
+}

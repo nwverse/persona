@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,8 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -296,14 +299,9 @@ func TestDetachedGrantConsumptionFailureDoesNotAllow(t *testing.T) {
 			pending <- detachedTestResult{res, err}
 		}()
 		waitFor(t, "the restarted manager's fresh pending card", func() bool {
-			restarted.fleet.mu.Lock()
-			defer restarted.fleet.mu.Unlock()
-			return len(restarted.fleet.interactions) == 1
+			return len(restarted.fleet.cards.Views()) == 1
 		})
-		restarted.fleet.mu.Lock()
-		p := restarted.fleet.interactions["ix_after_restart"]
-		restarted.fleet.mu.Unlock()
-		resolveFlow.EndPreparedIfBy(resolvePortFor(restarted), p, "cancelled", "", "test cleanup", nil, "")
+		cancelPrepared(restarted, "ix_after_restart")
 		awaitDetachedTest(t, pending)
 	})
 }
@@ -357,7 +355,7 @@ func TestDetachedTerminalPollKeepsResultForReleasedHooks(t *testing.T) {
 						t.Fatal(err)
 					}
 				case "cancelled":
-					if !resolveFlow.EndPreparedByID(resolvePortFor(ft.s), ix.ID, tc.status, "The request was cancelled.", "") {
+					if !resolveFlow.End(resolvePortFor(ft.s), cardbooktest.Pending(t, &ft.s.fleet.cards, ix.ID), cardbook.NewEnding(tc.status, "", "The request was cancelled.")) {
 						t.Fatal("the approval was not cancelled")
 					}
 				case "expired":
@@ -557,10 +555,7 @@ func TestDetachedWaitingRestartFinishesTheRestoredCard(t *testing.T) {
 					t.Fatalf("initial result = %+v, %v", got.res, got.err)
 				}
 
-				// Stop the previous manager's clock when simulating its process exit.
-				ft.s.fleet.mu.Lock()
-				ft.s.fleet.interactions[ix.ID].prepared.DecisionTimer.Stop()
-				ft.s.fleet.mu.Unlock()
+				ft.s.fleet.cards.TakeID(ix.ID)
 
 				st := &restoreMem{fleetMem: ft.st}
 				restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
@@ -706,10 +701,7 @@ func TestRecoveryFinalizesWholeBatchBeforeDeliveringAnyResult(t *testing.T) {
 	// Even an explicit concurrent drain cannot deliver A while B's interaction is
 	// not durable. Otherwise a crash could leave B pending without its journal.
 	restarted.approvals.DeliverResults(journalPort(restarted))
-	ft.f.mu.Lock()
-	sent := len(ft.f.sends)
-	ft.f.mu.Unlock()
-	if sent != 0 {
+	if sent := ft.f.sentTo("s1"); sent != 0 {
 		t.Fatalf("recovery delivered %d results before the whole batch was durable", sent)
 	}
 
@@ -719,7 +711,9 @@ func TestRecoveryFinalizesWholeBatchBeforeDeliveringAnyResult(t *testing.T) {
 		if status, _, _ := st.InteractionOutcome(context.Background(), ix.ID); status != "resolved" {
 			t.Fatalf("retried recovered interaction %s = %q", ix.ID, status)
 		}
-		waitFakeApprovalResult(t, ft.f, ix.ID)
+		waitFakeApprovalResult(t, ft.f, ix.ID) // B's goes in after the turn that A's started
+		restarted.drainRelays("mac", []proto.Session{setDetachedTestSession(ft, proto.StatusWorking)})
+		restarted.drainRelays("mac", []proto.Session{setDetachedTestSession(ft, proto.StatusIdle)})
 	}
 }
 
@@ -1001,9 +995,8 @@ func TestRecoveryDoesNotFinalizeOverAnOwnerClaimInFlight(t *testing.T) {
 	ft.s.record(ix)
 	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return &restoreMem{fleetMem: ft.st} }, Logf: testLogf(t), Devices: ft.d})
 	allow := true
-	restarted.fleet.mu.Lock()
-	restarted.fleet.interactions = map[string]*pending{ix.ID: {ix: ix, claimed: true, resolution: &proto.Resolution{Allow: &allow}}}
-	restarted.fleet.mu.Unlock()
+	pendCard(restarted, cardbooktest.Card{Ix: ix})
+	claimAnswer(t, restarted, ix.ID, proto.Resolution{Allow: &allow}, false)
 	if err := restarted.approvals.FinishRecoveredEntry(resolvePortFor(restarted), entry); err == nil {
 		t.Fatal("recovery finalized its stale cancellation while the owner claim was still executing")
 	}
@@ -1397,33 +1390,29 @@ func TestDetachedWaitingWinsAnInFlightTerminalReconcile(t *testing.T) {
 	})
 	ix := detachedTestCard("ix_detached_reconcile_race")
 	ix.ToolUseID, ix.CreatedAt, ix.ExpiresAt = "bash-call", at, at.Add(time.Hour)
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), prepared: &approvaldurable.Prepared{}}
-	putPending(ft.s, p)
+	p := pendCard(ft.s, cardbooktest.Card{Ix: ix, Prepared: cardbook.NewPrepared(context.Background(), approvalops.Operation{}, false)})
+	clarifyFlow.StartWait(resolvePortFor(ft.s), p)
 	done := make(chan struct{})
 	go func() {
 		ft.s.checkPlanInteraction("mac", p)
 		close(done)
 	}()
 	<-started
-	ft.s.fleet.mu.Lock()
-	p.prepared.Clarified, p.prepared.Waiting = true, true
-	ft.s.fleet.mu.Unlock()
+	first, _ := ft.s.fleet.cards.View(ix.ID)
+	if !clarifyFlow.KeepForOwner(resolvePortFor(ft.s), p, first.PreparedGen(), false) {
+		t.Fatal("the card was not kept for the owner")
+	}
 	close(release)
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("terminal reconciliation did not finish")
 	}
-	ft.s.fleet.mu.Lock()
-	kept := ft.s.fleet.interactions[ix.ID] == p
-	ft.s.fleet.mu.Unlock()
-	if !kept {
+	if !ft.s.fleet.cards.IsCurrent(p) {
 		t.Fatal("a reconciliation begun before the waiting state withdrew the retained card")
 	}
-	select {
-	case r := <-p.done:
+	if r, heard := cardbooktest.Heard(t, &ft.s.fleet.cards, p); heard {
 		t.Fatalf("waiting card received a terminal dismissal: %+v", r)
-	default:
 	}
 }
 
@@ -1570,7 +1559,7 @@ func TestInlineDetachedContinuationRetiresDeliverySnapshot(t *testing.T) {
 		ft.f.beforeAssistantSend = func() { close(started); <-release }
 		ft.f.mu.Unlock()
 		go ft.s.approvals.DeliverResults(journalPort(ft.s))
-		<-started // The drain took both results in one snapshot and is handing off the first.
+		<-started // The earlier result is being sent. The journal let go of what the queue holds.
 		retry := ix
 		retry.ID, retry.ContinueApprovalID = "ix_inline_stale_snapshot_retry", proto.ApprovalID(ix.ID)
 		got, err := ft.s.nodeInteraction(t.Context(), retry)
@@ -1587,8 +1576,8 @@ func TestInlineDetachedContinuationRetiresDeliverySnapshot(t *testing.T) {
 		if n := ft.s.queuedFor(ix.SessionID); sends != 1 || n != 0 {
 			t.Fatalf("sent %d results and queued %d, want only the earlier result sent", sends, n)
 		}
-		if len(journal) != 1 || journal[0].ID != earlier.ID {
-			t.Fatalf("persisted journal at inline retry = %+v, want only the earlier result", journal)
+		if slices.ContainsFunc(journal, func(a approvaldurable.JournalEntry) bool { return a.ID == ix.ID }) {
+			t.Fatalf("persisted journal at inline retry = %+v, want the used continuation gone", journal)
 		}
 	})
 }
@@ -1608,11 +1597,8 @@ func TestContinuationRelayIdentitySurvivesTextRewrite(t *testing.T) {
 	working := proto.Session{MachineID: "mac", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking}
 	ft.f.setSessions("mac", working)
 	ft.d.setSessions("mac", []proto.Session{working})
-	if err := ft.s.queueApprovalResult("mac", "s1", msg); err != nil {
-		t.Fatal(err)
-	}
-	if err := ft.s.queueApprovalResult("mac", "s1", rewritten); err != nil {
-		t.Fatal(err)
+	if !ft.s.queueRelaySaved("s1", msg) || !ft.s.queueRelaySaved("s1", rewritten) {
+		t.Fatal("not queued")
 	}
 	if got := ft.s.queuedFor("s1"); got != 1 {
 		t.Fatalf("the original and rewritten continuation queued %d deliveries, want one", got)
@@ -1706,6 +1692,9 @@ func TestAlwaysAllowClosesLateSiblingWithoutAnotherContinuation(t *testing.T) {
 		if err := ft.s.resolve(source.ID, proto.Resolution{Allow: &allow, Always: true}); err != nil {
 			t.Fatal(err)
 		}
+		synctest.Wait() // the source's result went in; the sibling's goes in after the turn it started
+		ft.s.drainRelays("mac", []proto.Session{setDetachedTestSession(ft, proto.StatusWorking)})
+		ft.s.drainRelays("mac", []proto.Session{setDetachedTestSession(ft, proto.StatusIdle)})
 		if result := waitApprovalResult(t, ft, sibling.ID); !strings.Contains(result, "newer Always allow") || !strings.Contains(result, "no automatic retry") {
 			t.Fatalf("covered sibling result = %q", result)
 		}
@@ -1864,7 +1853,7 @@ func TestDetachedCommandClarifyPreservesDecisionDeadlineAfterAnswer(t *testing.T
 				done := startDetachedTest(t, ft, ix)
 				elapse(10 * time.Millisecond)
 
-				if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), ix.ID, "Why run this command?", "owner-q-"+tc.name, nil, nil); err != nil {
+				if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), ix.ID, "Why run this command?", "owner-q-"+tc.name, nil, nil); err != nil {
 					t.Fatalf("clarify: %v", err)
 				}
 				first := awaitDetachedTest(t, done)
@@ -1874,8 +1863,8 @@ func TestDetachedCommandClarifyPreservesDecisionDeadlineAfterAnswer(t *testing.T
 
 				elapse(200 * time.Millisecond)
 				ref := SessionRef{MachineID: "mac", SessionID: "s1"}
-				clarifyFlow.TurnStarted(clarifyPortFor(ft.s), ref.MachineID, ref.SessionID)
-				clarifyFlow.TurnEnded(clarifyPortFor(ft.s), ref.MachineID, ref.SessionID)
+				ft.s.fleet.cards.TurnStarted(ref.MachineID, ref.SessionID)
+				clarifyFlow.TurnEnded(resolvePortFor(ft.s), ref.MachineID, ref.SessionID)
 
 				// Remaining decision time must be preserved after the answer (minutes/hour, never 0ms).
 				elapse(time.Minute)

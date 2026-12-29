@@ -106,6 +106,27 @@ describe("OutboxBubbles", () => {
     ]);
   });
 
+  const unread = { state: "failed", inDoubt: true, delivered: true, unconfirmedEcho: true } as const;
+  it("says a delivered message is unread, warns that sending again may repeat it, and calls a cancelled one cancelled", async () => {
+    await initI18n("zh-Hans");
+    const words = (id: string) => host.querySelector(`[data-outbox="${id}"] [role="status"]`)!;
+    const buttons = (id: string) => [...words(id).querySelectorAll("button")].map((button) => button.textContent);
+    act(() => root.render(<OutboxBubbles mid="m" sid="s" entries={[
+      entry({ id: "u", text: "Go on", ...unread, checkFailed: true, error: t("lib-outbox.delivered_unread") }),
+      entry({ id: "c", text: "Go on", ...unread, cancelled: true, error: t("lib-outbox.cancelled") }),
+    ]} />));
+    expect(words("u").textContent).toContain("已送达，未确认已读 · 重发可能重复");
+    expect(buttons("u")).toEqual(["核对", "复制", "重发", "删除"]);
+    expect(words("c").textContent).toMatch(/^已取消/);
+    expect(words("c").textContent).not.toMatch(/已读|重复/);
+    expect(buttons("c")).toEqual(["复制", "重发", "删除"]);
+  });
+
+  it("shows a delivered message the runtime still has queued only in the queue", () => {
+    const entries = [entry({ id: "u", text: "Run the test suite after this", ...unread })];
+    expect(dedupeQueuedOutbox(entries, ["Run the test suite..."])).toEqual([]);
+  });
+
   it("shows a send refused while compacting as queued, not as a failure (#25317)", async () => {
     await initI18n("en");
     const waiting = entry({ id: "w1", text: "Go on", state: "failed", code: "compacting", error: "still compacting" });
@@ -189,5 +210,42 @@ describe("OutboxBubbles", () => {
       t("chat-outboxbubbles.resend"),
       t("chat-outboxbubbles.delete"),
     ]);
+  });
+
+  it("shows uncertain status with duplicate warning and manual Check/Resend once automatic polling stops", async () => {
+    await initI18n("en");
+    const stopped = entry({
+      id: "stopped-indoubt",
+      text: "Important follow-up message",
+      state: "failed",
+      inDoubt: true,
+      checkFailed: true,
+      autoCheckStopped: true,
+      error: t("lib-outbox.delivery_unknown"),
+    });
+    const held = entry({
+      id: "stopped-held",
+      text: "Approval message",
+      state: "failed",
+      inDoubt: true,
+      code: "peer_held",
+      checkFailed: true,
+      autoCheckStopped: true,
+    });
+    act(() => root.render(<OutboxBubbles mid="m" sid="s" entries={[stopped, held]} settledSeen={Date.now() + 10_000} />));
+    const stoppedStatus = host.querySelector('[data-outbox="stopped-indoubt"] [role="status"]')!;
+    expect(stoppedStatus.textContent).toContain(t("lib-outbox.delivery_unknown"));
+    expect(stoppedStatus.textContent).toContain(t("chat-outboxbubbles.may_repeat"));
+    expect(stoppedStatus.textContent).not.toContain(t("chat-outboxbubbles.confirming"));
+    expect([...stoppedStatus.querySelectorAll("button")].map((button) => button.textContent)).toEqual([
+      t("chat-outboxbubbles.check"),
+      t("chat-outboxbubbles.copy"),
+      t("chat-outboxbubbles.resend"),
+      t("chat-outboxbubbles.delete"),
+    ]);
+
+    // A peer-held message stays held without offering a duplicate Resend.
+    const heldStatus = host.querySelector('[data-outbox="stopped-held"] [role="status"]')!;
+    expect(heldStatus.querySelector('[data-testid="outbox-resend"]')).toBeNull();
   });
 });

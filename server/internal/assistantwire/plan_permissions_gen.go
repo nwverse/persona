@@ -3,6 +3,34 @@
 
 package assistantwire
 
+// PlanUnverifiedCause: why a row of the preview whose reason is unverified could not be verified, so its card can say
+// what to do: agent_unknown, its computer, launcher and workspace resolved but nothing proves which agent the
+// launcher runs; computer_offline, its computer is not connected; launch_failed, its computer is online but resolving
+// or verifying the launch configuration failed (e.g. unhealthy launcher, missing model, or preflight drift);
+// target_unresolved, its computer, folder, launcher or role steps could not be settled before the start. Closed: a
+// client decodes a value a newer hub sends as unknown and shows its generic sentence.
+// A value this side does not know keeps its raw string and is not Valid.
+type PlanUnverifiedCause string
+
+const (
+	PlanUnverifiedCauseAgentUnknown     PlanUnverifiedCause = "agent_unknown"
+	PlanUnverifiedCauseComputerOffline  PlanUnverifiedCause = "computer_offline"
+	PlanUnverifiedCauseLaunchFailed     PlanUnverifiedCause = "launch_failed"
+	PlanUnverifiedCauseTargetUnresolved PlanUnverifiedCause = "target_unresolved"
+)
+
+// PlanUnverifiedCauses are the values of PlanUnverifiedCause, in order.
+var PlanUnverifiedCauses = []PlanUnverifiedCause{PlanUnverifiedCauseAgentUnknown, PlanUnverifiedCauseComputerOffline, PlanUnverifiedCauseLaunchFailed, PlanUnverifiedCauseTargetUnresolved}
+
+// Valid reports whether v is one of PlanUnverifiedCauses.
+func (v PlanUnverifiedCause) Valid() bool {
+	switch v {
+	case PlanUnverifiedCauseAgentUnknown, PlanUnverifiedCauseComputerOffline, PlanUnverifiedCauseLaunchFailed, PlanUnverifiedCauseTargetUnresolved:
+		return true
+	}
+	return false
+}
+
 // TaskPermissionPreview: the server's proposed start permissions for one task in a plan, before any task, worktree,
 // or session is created. A non-empty reason means this item cannot launch as requested.
 type TaskPermissionPreview struct {
@@ -14,11 +42,10 @@ type TaskPermissionPreview struct {
 	Source string `json:"source"`
 	// Blocking or advisory reason code when the task cannot start as requested; omitted when ready.
 	Reason string `json:"reason,omitempty"`
-	// Why a row whose reason is unverified could not be verified, so the card can say what to do: agent_unknown (its
-	// computer, launcher and workspace resolved but nothing proves which agent the launcher runs), computer_offline (its
-	// computer is not connected), target_unresolved (its computer, folder, launcher or role steps could not be settled
-	// before the start). Omitted for any other reason; a client shows its generic sentence for a value it does not know.
-	UnverifiedCause string `json:"unverified_cause,omitempty"`
+	// Why a row whose reason is unverified could not be verified; omitted for any other reason.
+	UnverifiedCause PlanUnverifiedCause `json:"unverified_cause,omitempty"`
+	// Short sanitized diagnostic when reason is unverified and unverified_cause is launch_failed; omitted otherwise.
+	UnverifiedDetail string `json:"unverified_detail,omitempty"`
 	// True when reason is unverified only because nothing proves what agent the resolved launcher runs (a shell wrapper
 	// of Claude Code, say) while its computer, launcher, agent, host and workspace resolved: the owner may then start
 	// this task at its requested mode by confirming it explicitly (permission-start confirm_unverified). Omitted

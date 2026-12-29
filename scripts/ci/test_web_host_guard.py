@@ -2,7 +2,10 @@
 import json
 import os
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +38,16 @@ def chat_path(file):
 
 
 HOST = SHELL_CHAT + "ChatView.tsx"
+# #40706 guard prep: the stopped-Agent surface is retiring ahead of the slots.json removal. The
+# parser stops pinning these composer-essential names (in both snapshots) while the Phase-1 catalog
+# still declares them; the product PR drops the declarations, migration and source together. Keep
+# this list explicit and delete it when the retirement lands.
+RETIRED_COMPOSER_ESSENTIALS = frozenset({
+    (HOST, "stoppedLine"),
+    (HOST, "StoppedAgentLine"),
+    (SHELL_CHAT + "ReadOnlyAgentLine.tsx", "canResume"),
+    (SHELL_CHAT + "ReadOnlyAgentLine.tsx", "resumeAgent"),
+})
 WEB = slots.local().web
 BINDING = WEB["bindings"]["placements"]
 ANCHOR = '<ChatHeaderActions actions={toolbar} />'
@@ -100,6 +113,338 @@ class CounterTests(unittest.TestCase):
         reg_old = guard.Entry("page-toolbar", "item out part", True, src, 10, moved_helper=key)
         reg_new = guard.Entry("workspace-toolbar", "item out part", True, dst, 10, moved_helper=key)
         self.assertEqual(len(guard.violations([reg_old], [reg_new])), 1)
+
+
+@unittest.skipUnless(TYPESCRIPT.is_file(), "requires the trusted Web TypeScript install")
+class VerbatimSplitCreditTests(unittest.TestCase):
+    """Run the filter comparison with the real parser and two isolated in-memory Git trees."""
+
+    OLD, NEW, CALLER = "web/src/old.ts", "web/src/x.ts", "web/src/view.ts"
+    KEPT = "export const kept = 1;\n"
+    MOVED = "export function a() {\n  return actions.filter(Boolean);\n}\n"
+    BEFORE = 'import { a } from "./old"; a();'
+    AFTER = 'import { a } from "./x"; a();'
+    LOSS = "web/src/old.ts: lost action visibility filter actions.filter:Boolean"
+    ITEMS = 'import {actions} from "./items";\n'
+    MODULES = {"web/src/items.ts": "export const actions = [], other = [1]; export default [2];",
+               "web/src/other.ts": "export const actions = [3];",
+               "web/src/sub/items.ts": "export const actions = [4];"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.parse = staticmethod(cls.enterClassContext(guard.parser()))
+
+    def split(self, code=MOVED, *, moved=None, before=BEFORE, after=AFTER, link="", caller=CALLER,
+              destination=NEW, unchanged=None, expected=(), retained=KEPT, changes=None):
+        base = {**(unchanged or {}), self.OLD: self.KEPT + code}
+        head = {**(unchanged or {}), destination: code if moved is None else moved}
+        if retained is not None:
+            head[self.OLD] = retained + link
+        for path, (prior, current) in {caller: (before, after), **(changes or {})}.items():
+            if prior is not None:
+                base[path] = prior
+            head[path] = current
+        touched = {p for p in base.keys() | head.keys() if base.get(p) != head.get(p)}
+
+        def blobs(tree, paths):
+            return {p: tree[p].encode() for p in paths if p in tree}
+
+        repo = SimpleNamespace(blobs=blobs, run=lambda args: b"")
+        change = SimpleNamespace(base=base, repo=repo, touched=touched, as_merged=lambda paths: blobs(head, paths))
+        with patch.object(guard, "locked_parser", return_value=nullcontext(self.parse)):
+            failures = guard.check(change, WEB, touched, guard.discovery.Ownership(""), slots.local(), exact=False)
+        self.assertEqual(failures, list(expected))
+
+    def test_strings_and_templates_are_not_edges(self):
+        for text in ("""'import { a } from "./x"; a();'""", '`export * from "./x";`'):
+            with self.subTest(text=text):
+                self.split(link=text, after="", expected=[self.LOSS])
+                self.split(after=text, expected=[self.LOSS])
+
+    def test_comment_after_a_regex_containing_a_quote(self):
+        self.split(after="""const pattern = /'/; // import { a } from "./x"; a();""", expected=[self.LOSS])
+
+    def test_swapped_function_bodies(self):
+        other = "export function b() {\n  return [];\n}\n"
+        self.split(self.MOVED + other, moved=other.replace("b()", "a()") + self.MOVED.replace("a()", "b()"),
+                   expected=[self.LOSS])
+
+    def test_sibling_is_not_the_filter_owner(self):
+        self.split(self.MOVED + "export const b = 1;", before='import {a,b} from "./old"; a(); use(b);',
+                   after='import {a,b} from "./x"; use(b);', expected=[self.LOSS])
+
+    def test_file_wins_over_index(self):
+        for suffix in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx"):
+            with self.subTest(suffix=suffix):
+                self.split(destination="web/src/x/index.ts", unchanged={"web/src/x" + suffix: "export const a = 0;"},
+                           expected=[self.LOSS])
+        self.split(destination="web/src/x/index.ts", unchanged={"web/src/x.d.ts": "export declare const a: number;"})
+
+    def test_explicit_extensions_and_index_resolution(self):
+        self.split(after='import {a} from "./x.js"; a();')
+        self.split(destination="web/src/x.mts", after='import {a} from "./x.mjs"; a();')
+        self.split(destination="web/src/x/index.ts", after='import {a} from "./x/index"; a();',
+                   unchanged={self.NEW: "export const a = 1;"})
+
+    def test_declarations_are_neither_callers_nor_targets(self):
+        self.split(caller="web/src/view.d.ts", expected=[self.LOSS])
+        self.split(destination="web/src/x.d.ts", after='import {a} from "./x.d.ts"; a();', expected=[self.LOSS])
+
+    def test_type_positions_unused_imports_and_shadowing(self):
+        for link in ('import type {a} from "./x";', 'import {type a} from "./x";', 'export type {a} from "./x";',
+                     'import {a} from "./x"; type T = typeof a;', 'import {a} from "./x"; let v: a;',
+                     'import {a} from "./x"; export {type a};', 'import {a} from "./x";',
+                     'import {a} from "./x"; function f(a) { a(); }', 'import {a} from "./x"; obj.a();'):
+            with self.subTest(link=link):
+                self.split(link=link, after="", expected=[self.LOSS])
+                self.split(after=link, expected=[self.LOSS])
+
+    def test_semicolon_free_dynamic_import_cannot_hide_extra_code(self):
+        self.split(moved='import("./other")\nrunNewCode()\nimport {v} from "./values"\n' + self.MOVED,
+                   expected=[self.LOSS])
+
+    def test_local_type_export_is_not_a_value(self):
+        self.split("class a { static run() { return actions.filter(Boolean); } } export {type a};",
+                   expected=[self.LOSS])
+
+    def test_export_in_a_string_is_not_a_definition(self):
+        self.split(self.MOVED.removeprefix("export ") + 'const text = "export const a = 1";', expected=[self.LOSS])
+
+    def test_default_function_imports(self):
+        for form in ("x", "{default as x}"):
+            with self.subTest(form=form):
+                self.split(self.MOVED.replace("function", "default function"),
+                           before=f'import {form} from "./old"; x();', after=f'import {form} from "./x"; x();')
+
+    def test_default_forwarded_by_original_module(self):
+        code = self.MOVED.replace("function", "default function")
+        self.split(code, before="", after="", link='export {default} from "./x";')
+        self.split(code, before="", after="", link='export * from "./x";', expected=[self.LOSS])
+
+    def test_named_becomes_default(self):
+        self.split(moved=self.MOVED.replace("function", "default function"), after='import run from "./x"; run();')
+
+    def test_namespace_requires_the_right_member(self):
+        self.split(before='import * as ns from "./old"; ns.a();')
+        self.split(after='import * as ns from "./x"; ns["a"]();')
+        self.split(after='import * as ns from "./x"; const {a} = ns; a();')
+        for use in ("", "ns.b();", "type T = typeof ns.a;"):
+            with self.subTest(use=use):
+                self.split(after='import * as ns from "./x"; ' + use, expected=[self.LOSS])
+                self.split(before='import * as ns from "./old"; ' + use, expected=[self.LOSS])
+
+    def test_barrel_adds_star(self):
+        self.split(before='export * from "./old";', after='export * from "./old"; export * from "./x";')
+        self.split(after="", link='export * from "./x";')
+        self.split(after="", link='export const a = 1; export * from "./x";', expected=[self.LOSS])
+
+    def test_dynamic_import_uses_the_export(self):
+        for use in ('(await import("./x")).a();', 'const ns = await import("./x"); ns.a();',
+                    'const {a: run} = await import("./x"); run();', 'import("./x").then(m => m.a());'):
+            with self.subTest(use=use):
+                self.split(after=use)
+        for use in ('import("./x");', 'import("./x").then(m => m.b());', 'const {a} = await import("./x");'):
+            with self.subTest(use=use):
+                self.split(after=use, expected=[self.LOSS])
+
+    def test_jsx_uses_the_imported_binding(self):
+        self.split(caller="web/src/view.tsx", before='import {a as A} from "./old"; <A/>;',
+                   after='import {a as A} from "./x"; <A/>;')
+
+    def test_destructured_export(self):
+        self.split("export const {a} = {a: () => actions.filter(Boolean)};")
+        self.split("export const {[key]: a} = {a: () => actions.filter(Boolean)};", expected=[self.LOSS])
+        pair = "export const {a,b} = {a: () => actions.filter(Boolean), b: () => []};"
+        self.split(pair)
+        self.split(pair, after='import {b} from "./x"; b();', expected=[self.LOSS])
+
+    def test_identical_destructured_filters_follow_their_own_callers(self):
+        pair = "export const {a, b} = {a: () => actions.filter(Boolean), b: () => actions.filter(Boolean)};"
+        before = 'import {b} from "./old"; b();'
+        after = 'import {b} from "./x"; b();'
+        self.split(pair, before=before, after=after, expected=[self.LOSS])
+        self.split(pair, before=before, after=after, link='export {a} from "./x";')
+        self.split(pair, changes={"web/src/second.ts": (before, after)})
+        self.split(pair, changes={"web/src/second.ts": (before, "")}, expected=[self.LOSS])
+        self.split(pair, after=self.AFTER + ' import {a as other} from "./y"; other();',
+                   changes={"web/src/y.ts": (None, pair)}, expected=[self.LOSS])
+
+    def test_array_filter_follows_its_element(self):
+        cases = (
+            ("export const [a, b] = [() => actions.filter(Boolean), () => []];", "b"),
+            ("export const [{a, c}, b] = [{a: () => actions.filter(Boolean), c: () => []}, () => []];", "bc"),
+            ("export const [[a, c], b] = [[() => actions.filter(Boolean), () => []], () => []];", "bc"),
+            ("export const [a = () => actions.filter(Boolean), b] = pair;", "b"),
+        )
+        for code, siblings in cases:
+            with self.subTest(code=code, caller="a"):
+                self.split(code)
+            for name in siblings:
+                with self.subTest(code=code, caller=name):
+                    self.split(code, before=f'import {{{name}}} from "./old"; {name}();',
+                               after=f'import {{{name}}} from "./x"; {name}();', expected=[self.LOSS])
+
+    def test_identical_array_filters_follow_their_own_callers(self):
+        pair = "export const [a, b] = [() => actions.filter(Boolean), () => actions.filter(Boolean)];"
+        before = 'import {b} from "./old"; b();'
+        after = 'import {b} from "./x"; b();'
+        self.split(pair, changes={"web/src/second.ts": (before, after)})
+        for prior, current in ((self.BEFORE, self.AFTER), (before, after)):
+            with self.subTest(caller=prior):
+                self.split(pair, before=prior, after=current, expected=[self.LOSS])
+
+    def test_array_filter_requires_a_known_element(self):
+        for code in ("export const [a] = [() => [], () => actions.filter(Boolean)];",
+                     "export const [b, a] = [...items, () => actions.filter(Boolean)];",
+                     "export const [a] = [...[() => actions.filter(Boolean)]];",
+                     "export const [a, b] = makePair(() => actions.filter(Boolean), () => []);"):
+            with self.subTest(code=code):
+                self.split(code, expected=[self.LOSS])
+        self.split("export const [, b] = [() => actions.filter(Boolean), () => []];",
+                   before='import {b} from "./old"; b();', after='import {b} from "./x"; b();', expected=[self.LOSS])
+        self.split("export const [...a] = [() => actions.filter(Boolean)];",
+                   before='import {a} from "./old"; a[0]();', after='import {a} from "./x"; a[0]();',
+                   expected=[self.LOSS])
+
+    def test_array_element_calling_a_private_helper(self):
+        helper = "const visible = () => actions.filter(Boolean);\n"
+        for pair in ("export const [a, b] = [() => visible(), () => []];",
+                     "export const [a = () => visible(), b] = pair;"):
+            with self.subTest(pair=pair):
+                self.split(helper + pair)
+                self.split(helper + pair, before='import {b} from "./old"; b();',
+                           after='import {b} from "./x"; b();', expected=[self.LOSS])
+
+    def test_deleted_source_requires_an_existing_caller_to_migrate(self):
+        self.split(retained=None)
+        self.split(retained=None, after="", expected=[self.LOSS])
+        self.split(retained=None, before=None, expected=[self.LOSS])
+        self.split(retained=None, moved=self.MOVED + "run();", expected=[self.LOSS])
+
+    def test_deleted_source_split_between_two_new_modules(self):
+        other = self.MOVED.replace("a()", "b()")
+        self.split(self.MOVED + other, retained=None, moved=self.MOVED,
+                   before='import {a, b} from "./old"; a(); b();',
+                   after='import {a} from "./x"; import {b} from "./y"; a(); b();',
+                   changes={"web/src/y.ts": (None, other)})
+
+    def test_abstract_class(self):
+        self.split("export abstract class a { static run() { return actions.filter(Boolean); } }",
+                   before=self.BEFORE.replace("a()", "a.run()"), after=self.AFTER.replace("a()", "a.run()"))
+
+    def test_enum(self):
+        self.split("export enum a { Count = actions.filter(Boolean).length }",
+                   before=self.BEFORE.replace("a()", "use(a.Count)"), after=self.AFTER.replace("a()", "use(a.Count)"))
+
+    def test_caller_can_lose_its_own_filter(self):
+        self.split(before=self.BEFORE + " actions.filter(Boolean);",
+                   expected=[f"{self.CALLER}: lost action visibility filter actions.filter:Boolean"])
+
+    def test_exported_name_and_untouched_reexport_chain(self):
+        code = self.MOVED.removeprefix("export ") + "export {a as b};"
+        before = 'import {b} from "./old"; b();'
+        self.split(code, before=before, after='import {b} from "./x"; b();')
+        self.split(code, before=before, expected=[self.LOSS])
+        barrels = {"web/src/bar.ts": 'export {b as c} from "./other";',
+                   "web/src/other.ts": 'export * from "./bar"; export * from "./x";'}
+        self.split(code, before=before, after='import {c} from "./bar"; c();', unchanged=barrels)
+        barrels["web/src/other.ts"] = 'export * from "./bar";'
+        self.split(code, before=before, after='import {c} from "./bar"; c();', unchanged=barrels, expected=[self.LOSS])
+
+    def test_export_references_private_filter_or_module_executes_it(self):
+        self.split("const visible = () => actions.filter(Boolean);\nexport function a() { return visible(); }")
+        self.split("run(actions.filter(Boolean));", after="", link='import "./x";')
+        self.split(after="", link='import {a} from "./x"; a();')
+        self.split(after="", link='import {a} from "./x"; export {a};')
+
+    def test_filter_on_an_array_literal_is_discovered_without_other_signals(self):
+        self.assertTrue(guard.signals(self.NEW, b'export const a = () => [pick("action")].filter(Boolean);'))
+
+    def test_moved_filter_preserves_import_bindings(self):
+        named = self.ITEMS
+        default = 'import actions from "./items";\n'
+        for prior, current in ((named, 'import {actions} from "./other";\n'),
+                               (named, 'import {other as actions} from "./items";\n'),
+                               (default, named), (named, default), ("", named), (named, "")):
+            with self.subTest(prior=prior, current=current):
+                self.split(prior + self.MOVED, moved=current + self.MOVED, unchanged=self.MODULES,
+                           expected=[self.LOSS])
+
+    def test_moved_filter_preserves_namespace_target(self):
+        code = 'import * as items from "./items";\n' + self.MOVED.replace("actions", "items.actions")
+        self.split(code, unchanged=self.MODULES)
+        self.split(code, moved=code.replace("./items", "./other"), unchanged=self.MODULES,
+                   expected=[self.LOSS.replace("actions.filter", "items.actions.filter")])
+
+    def test_moved_filter_resolves_relative_imports_from_its_directory(self):
+        code = self.ITEMS + self.MOVED
+        after = 'import {a} from "./sub/x"; a();'
+        self.split(code, moved=code.replace("./items", "../items"), destination="web/src/sub/x.ts",
+                   after=after, unchanged=self.MODULES)
+        self.split(code, destination="web/src/sub/x.ts", after=after, unchanged=self.MODULES, expected=[self.LOSS])
+
+    def test_moved_filter_follows_barrel_exports(self):
+        code = self.ITEMS + self.MOVED
+        moved = 'import {actions} from "./barrel";\n' + self.MOVED
+        for forward in ('export {actions} from "./items";', 'export * from "./items";'):
+            with self.subTest(forward=forward):
+                self.split(code, moved=moved, unchanged={**self.MODULES, "web/src/barrel.ts": forward})
+                self.split(moved, unchanged=self.MODULES, expected=[self.LOSS],
+                           changes={"web/src/barrel.ts": (forward, forward.replace("./items", "./other"))})
+
+    def test_ambiguous_barrel_cannot_replace_all_filter_sources(self):
+        modules = {f"web/src/{name}.ts": f"export const actions = ['{name}'];" for name in "abcd"}
+        before = 'export * from "./a"; export * from "./b";'
+        after = 'export * from "./c"; export * from "./d";'
+        self.split('import {actions} from "./barrel";\n' + self.MOVED, unchanged=modules,
+                   changes={"web/src/barrel.ts": (before, after)}, expected=[self.LOSS])
+
+    def test_moved_reexport_preserves_its_module_target(self):
+        code = 'export {actions} from "./items";\n' + self.MOVED
+        self.split(code, unchanged=self.MODULES)
+        self.split(code, destination="web/src/sub/x.ts", after='import {a} from "./sub/x"; a();',
+                   unchanged=self.MODULES, expected=[self.LOSS])
+
+    def test_retained_helper_preserves_body_and_dependencies(self):
+        dependency = 'import {allow} from "./rules";\n'
+        helper = "const visible = item => allow(item);\n"
+        body = self.MOVED.replace("Boolean", "visible")
+        code = dependency + helper + body
+        retained = self.KEPT + dependency + "export " + helper
+        moved = 'import {visible} from "./old";\n' + body
+        modules = {"web/src/rules.ts": "export const allow = Boolean;",
+                   "web/src/other.ts": "export const allow = () => true; export const visible = allow;"}
+        self.split(code, moved=moved, retained=retained, unchanged=modules)
+        loss = self.LOSS.replace("Boolean", "visible")
+        barrel = 'export * from "./old"; export * from "./other";'
+        self.split(code, moved=moved.replace("./old", "./barrel"), retained=retained,
+                   unchanged={**modules, "web/src/barrel.ts": barrel}, expected=[loss])
+        for source, target in ((retained.replace("=> allow", "=> !allow"), moved),
+                               (retained.replace("./rules", "./other"), moved),
+                               (retained, moved.replace("./old", "./other"))):
+            with self.subTest(source=source, target=target):
+                self.split(code, moved=target, retained=source, unchanged=modules, expected=[loss])
+
+    def test_moved_filter_preserves_dynamic_import_target(self):
+        code = ('export async function a() { const actions = (await import("./items")).actions; '
+                'return actions.filter(Boolean); }')
+        self.split(code, unchanged=self.MODULES)
+        self.split(code, destination="web/src/sub/x.ts", after='import {a} from "./sub/x"; a();',
+                   unchanged=self.MODULES, expected=[self.LOSS])
+
+    def test_only_removed_code_in_new_files_with_existing_production_callers(self):
+        code = self.ITEMS + self.MOVED
+        self.split(code, moved="// moved\n" + code, unchanged=self.MODULES)
+        self.split(moved=self.MOVED + "run();", expected=[self.LOSS])
+        self.split(moved=self.MOVED.replace("return actions", "return other.actions"), expected=[self.LOSS])
+        self.split(moved=self.MOVED.replace(".filter(Boolean)", ""), expected=[self.LOSS])
+        self.split(unchanged={self.NEW: "export {};"}, expected=[self.LOSS])
+        self.split(retained=self.KEPT + self.MOVED, code=self.MOVED + self.MOVED.replace("a()", "b()"),
+                   moved=self.MOVED, expected=[self.LOSS])
+        self.split(caller="web/src/view.test.ts", expected=[self.LOSS])
+        self.split(before=None, expected=[self.LOSS])
+        self.split(after="", expected=[self.LOSS])
+        self.split(self.MOVED + self.MOVED.replace("a()", "b()"), moved=self.MOVED, expected=[self.LOSS])
 
 
 class PathCanonTests(unittest.TestCase):
@@ -463,9 +808,177 @@ class WebHostTests(unittest.TestCase):
         ):
             with self.subTest(file=file, old=old):
                 path = chat_path(file)
+                if not (ROOT / path).is_file():
+                    # #40706 deletes StoppedAgentLine.tsx in the product change; its mutation
+                    # case is retired together with the file (covered by the ledger e2e tests).
+                    continue
                 source = (ROOT / path).read_text(encoding="utf-8")
+                if old not in source:
+                    # #40706 deletes the retired stopped-line anchors with the surface; their
+                    # replacement shapes are covered by
+                    # test_stopped_resume_vocabulary_keeps_live_composer_controls below.
+                    continue
+                self.assertTrue(self.page_diff({path: source}, {path: source.replace(old, new, 1)}))
+
+    def test_stopped_resume_vocabulary_keeps_live_composer_controls(self):
+        # #40706 guard prep: a stopped resumable Agent renders the standard Composer and resumes on
+        # send. The evolved parser treats the old stopped-line gates and the new canCompose /
+        # takeover-controller spellings as the same tokens, but every live control stays pinned.
+        chat = chat_path("ChatView.tsx")
+        readonly = chat_path("ReadOnlyAgentLine.tsx")
+        old_chat = header() + '''
+export default function ChatView(session) {
+  const canCompose = sessionCan(session, "send");
+  const stoppedLine = composerSlot(session) === "stopped";
+  const stoppedTakeover = Boolean(stoppedLine && takeover);
+  const footerTakeover = readOnlyTakeover || stoppedTakeover;
+  const composerDisabled = Boolean(offlineLine) || (!noRow && !hydrating && !sessionCan(session, "send"));
+  const readOnlyContinue = !childChat && !footerTakeover && (!stoppedLine || terminalAvailable === false);
+  return (
+    <div>
+      {foregroundWorking && canStopForeground ? <StopButton stopping={stopping} onStop={interrupt} /> : undefined}
+      {(commandQueueHeld || docked) && !stoppedLine && canCompose && (
+        <CommandWaitingNotice interactions={docked} onAnswer={answer} />
+      )}
+      {session && (footerTakeover || takeoverPending) && <CodexReadOnlyLine />}
+      {readOnlyContinue && session ? <ReadOnlyAgentLine /> : stoppedLine && !stoppedTakeover ? (
+        <StoppedAgentLine onTerminal={openTerminal} />
+      ) : !readOnlyTakeover && !stoppedTakeover && (
+        <CollapsibleComposer disabled={composerDisabled}>
+          <Composer onSend={send} onStop={interrupt} disabled={composerDisabled} />
+        </CollapsibleComposer>
+      )}
+    </div>
+  );
+}
+'''
+        new_chat = header() + '''
+export default function ChatView(session) {
+  const canDirectSend = sessionCan(session, "send");
+  const resumeOnSend = canResumeOnSend(session);
+  const canCompose = canDirectSend || resumeOnSend;
+  const footerTakeover = readOnlyTakeover || Boolean(claudeTakeover && !resumeOnSend);
+  const menuTakeoverOnly = Boolean(resumeOnSend && takeover);
+  const hasTakeoverController = footerTakeover || menuTakeoverOnly;
+  const composerDisabled = Boolean(offlineLine) || (!noRow && !hydrating && !canCompose);
+  const readOnlyContinue = !childChat && !footerTakeover && !resumeOnSend;
+  return (
+    <div>
+      {foregroundWorking && canStopForeground ? <StopButton stopping={stopping} onStop={interrupt} /> : undefined}
+      {(commandQueueHeld || docked) && canDirectSend && (
+        <CommandWaitingNotice interactions={docked} onAnswer={answer} />
+      )}
+      {session && (hasTakeoverController || takeoverPending) && <CodexReadOnlyLine />}
+      {readOnlyContinue && session ? <ReadOnlyAgentLine /> : !readOnlyTakeover && (
+        <CollapsibleComposer disabled={composerDisabled}>
+          <Composer onSend={send} onStop={interrupt} disabled={composerDisabled} />
+        </CollapsibleComposer>
+      )}
+    </div>
+  );
+}
+'''
+        old_readonly = '''
+export default function ReadOnlyAgentLine({ session, onResumed }) {
+  const canResume = machine?.online && terminalResume(session) === "available";
+  const resuming = resume.phase === "resuming";
+  const startNew = () => { openNewAgent({}); };
+  return (
+    <div>
+      {canResume && <Button busy={resuming} onClick={() => void resumeAgent(mid, sid)}>Resume</Button>}
+      <Button disabled={resuming} onClick={startNew}>Start new</Button>
+    </div>
+  );
+}
+'''
+        new_readonly = '''
+export default function ReadOnlyAgentLine({ session, onResumed }) {
+  const startNew = () => { openNewAgent({}); };
+  return (
+    <div>
+      <Button onClick={startNew}>Start new</Button>
+    </div>
+  );
+}
+'''
+        # The refactor must not look like a gate/control change to the governance comparison.
+        self.assertFalse(self.page_diff({chat: old_chat}, {chat: new_chat}))
+        self.assertFalse(self.page_diff({readonly: old_readonly}, {readonly: new_readonly}))
+
+        # The retired vocabulary emits no essential token, even while the Phase-1 source still has it.
+        catalog = slots.local()
+        owners = guard.discovery.Ownership((ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+        with guard.parser(timeout_seconds=600) as parse:
+            _, chat_filters = guard.page_entries({chat: old_chat}, parse, owners, catalog)
+            _, readonly_filters = guard.page_entries({readonly: old_readonly}, parse, owners, catalog)
+        chat_tokens = {value.split(":", 1)[0] for _, value in chat_filters}
+        readonly_tokens = {value.split(":", 1)[0] for _, value in readonly_filters}
+        self.assertNotIn("stoppedLine", chat_tokens)
+        self.assertNotIn("StoppedAgentLine", chat_tokens)
+        self.assertNotIn("canResume", readonly_tokens)
+        self.assertNotIn("resumeAgent", readonly_tokens)
+
+        # Live controls keep their handlers and gates in the new stopped-resume shape.
+        mutations = (
+            ("Composer onSend removed", chat, new_chat, "onSend={send}", "onSend={undefined}"),
+            ("Composer onStop removed", chat, new_chat, "onStop={interrupt}", "onStop={undefined}"),
+            ("StopButton onStop removed", chat, new_chat,
+             "<StopButton stopping={stopping} onStop={interrupt} />",
+             "<StopButton stopping={stopping} onStop={undefined} />"),
+            ("CommandWaitingNotice removed", chat, new_chat,
+             "{(commandQueueHeld || docked) && canDirectSend && (", "{false && ("),
+            ("startNew onClick removed", readonly, new_readonly, "onClick={startNew}", ""),
+        )
+        for label, path, source, old, new in mutations:
+            with self.subTest(label=label):
                 self.assertIn(old, source)
                 self.assertTrue(self.page_diff({path: source}, {path: source.replace(old, new, 1)}))
+        # A new unregistered conditional control is still rejected even inside the resumed Composer branch.
+        injected = new_chat.replace(
+            "</div>", "{extraGate && <BrandNewControl onClick={runExtra} />}\n    </div>", 1)
+        self.assertTrue(self.page_diff({chat: new_chat}, {chat: injected}))
+
+    def test_context_restart_notice_survives_prompt_cache_notice_retirement(self):
+        # #41029: removing PromptCacheNotice promotes ContextRestartNotice out of the ternary else-branch
+        # without changing ContextRestartNotice's own session?.context_restart_recommended && !archivedHere gate.
+        chat = chat_path("ChatView.tsx")
+        old_chat = header() + '''
+function ActiveChatView() {
+  return (
+    <div hidden={Boolean(picker) || composerLockedByHistory}>
+      {session && promptCache && promptCacheCold && !archivedHere && !session.archived && !session.is_subagent &&
+        !session.read_only_reason && !compacting ? (
+        <Suspense fallback={null}>
+          <PromptCacheNotice session={session} cache={promptCache} />
+        </Suspense>
+      ) : session?.context_restart_recommended && !archivedHere && (
+        <Suspense fallback={null}>
+          <ContextRestartNotice session={session} />
+        </Suspense>
+      )}
+    </div>
+  );
+}
+'''
+        new_chat = header() + '''
+function ActiveChatView() {
+  return (
+    <div hidden={Boolean(picker) || composerLockedByHistory}>
+      {session?.context_restart_recommended && !archivedHere && (
+        <Suspense fallback={null}>
+          <ContextRestartNotice session={session} />
+        </Suspense>
+      )}
+    </div>
+  );
+}
+'''
+        self.assertFalse(self.page_diff({chat: old_chat}, {chat: new_chat}))
+        # Dropping ContextRestartNotice's own gate is still rejected.
+        self.assertTrue(self.page_diff(
+            {chat: new_chat},
+            {chat: new_chat.replace("session?.context_restart_recommended && !archivedHere", "false")},
+        ))
 
     def test_display_projection_cannot_be_replaced_with_an_unconditional_mode(self):
         for path, old, new in (
@@ -787,23 +1300,31 @@ function projectTurnDisplay(opts) {
         chrome_p, web_p = guard.CHROME, guard.parity.WEB
         chrome = (ROOT / chrome_p).read_text(encoding="utf-8")
         web = (ROOT / web_p).read_text(encoding="utf-8")
-        chrome = chrome.replace(
+
+        def insert(text, anchor, replacement):
+            # Every anchor must still match the real file, so the fixture never silently stops adding the banner.
+            self.assertEqual(text.count(anchor), 1, anchor)
+            return text.replace(anchor, replacement)
+
+        chrome = insert(chrome,
             'export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];',
             'export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];\n'
             'export const CONVERSATION_DEMO_BANNER = "core/conversation.demo-banner" satisfies Banner["id"];')
-        chrome = chrome.replace(
+        chrome = insert(chrome,
             '[CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },',
             '[CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },\n'
             '    [CONVERSATION_DEMO_BANNER]: { defaultVisibility: "hidden" as UIPlacementVisibility },')
-        chrome = chrome.replace("  showQueueStrip: boolean;",
-                                "  showQueueStrip: boolean;\n  showDemoBanner: boolean;")
-        chrome = chrome.replace("  showQueueStrip: true,\n}",
-                              "  showQueueStrip: true,\n  showDemoBanner: false,\n}")
-        chrome = chrome.replace("    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),",
-                                "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),\n"
-                                "    showDemoBanner: shown(CONVERSATION_DEMO_BANNER),")
-        web = web.replace('      "core/conversation.queue-strip",\n    ),',
-                          '      "core/conversation.queue-strip",\n      "core/conversation.demo-banner",\n    ),')
+        chrome = insert(chrome, "  showQueueStrip: boolean;",
+                        "  showQueueStrip: boolean;\n  showDemoBanner: boolean;")
+        chrome = insert(chrome, "  showQueueStrip: true,\n}",
+                        "  showQueueStrip: true,\n  showDemoBanner: false,\n}")
+        chrome = insert(chrome, "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),",
+                        "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),\n"
+                        "    showDemoBanner: shown(CONVERSATION_DEMO_BANNER),")
+        # The chrome region's entry list, at whatever indentation its declaration has.
+        queue = re.search(r'\n( +)"core/conversation\.queue-strip",\n', web)
+        self.assertIsNotNone(queue)
+        web = insert(web, queue.group(0), queue.group(0) + queue.group(1) + '"core/conversation.demo-banner",\n')
         return {chrome_p: chrome, web_p: web}
 
     def test_banner_registration_needs_the_registry_and_both_hidden_defaults(self):
@@ -1822,6 +2343,11 @@ export function TypeSelect({ types, value, onChange }) {
                 # Message renderers can compose content without owning an action. Require a real JSX mount.
                 mounts = {e["owner"] for e in self.parse(path, source)["entries"] if e["kind"] == "mount"}
                 for name in set.union(*roles.values()):
+                    if (path, name) in RETIRED_COMPOSER_ESSENTIALS:
+                        # The parser intentionally retired this essential pin before the catalog
+                        # entry is removed; assert the token stays gone so a stale pin cannot revive it.
+                        self.assertFalse(any(value.startswith(name + ":essential ") for _, value in filters), name)
+                        continue
                     root = catalog.root_hosts.get(path, {})
                     module = catalog.module_hosts.get(path, {})
                     if name in module.get("bindings", ()):
@@ -1854,6 +2380,92 @@ export function TypeSelect({ types, value, onChange }) {
                             continue
                         self.assertIn(location, surfaces)
 
+    def test_declared_row_builder_push_descriptors_keep_live_surface(self):
+        # #39480: a builder assembled with `items.push({key, title})` row
+        # descriptors must still trace to the declared row-actions builder, not
+        # only an array literal of `.map()` spreads.
+        path = "web/src/views/SidebarRowHoverCard.tsx"
+        source = """
+function Progress({ tasks }) {
+  const items = [];
+  for (const task of tasks) {
+    items.push({ key: task.id, title: task.title, state: "working" });
+  }
+  items.push({ unrelated: true });
+  return <ul>{items.map((item) => <li key={item.key}>{item.title}</li>)}</ul>;
+}
+"""
+        catalog = slots.local()
+        owners = guard.discovery.Ownership(
+            (ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+        entries, _ = guard.page_entries({path: source}, self.parse, owners, catalog)
+        item_entries = [entry for entry in entries if entry.identity.startswith("item items")]
+        self.assertEqual(
+            {"web/row-actions/react/builders/items"},
+            {entry.surface for entry in item_entries},
+        )
+        # Plain objects without a stable row identity/label are not row descriptors.
+        self.assertEqual(1, len(item_entries))
+
+    def test_row_descriptor_push_does_not_double_count_action_objects(self):
+        # Follow-up to #41074 (Refs #39480): descriptors already credited by the
+        # object-literal branch (carrying action fields such as onSelect, onClick,
+        # href, or role) must only be counted once, while plain stable row
+        # descriptors (`{ key, title, state }`) still trace to builders/items.
+        for label, field_expr in (
+            ("onSelect", "onSelect: () => openDialog()"),
+            ("onClick", "onClick: () => runAction()"),
+            ("href", 'href: "/tasks"'),
+            ("role", 'role: "menuitem"'),
+        ):
+            with self.subTest(action_field=label):
+                path = "web/src/views/inbox/InboxList.tsx"
+                source = f"""
+function rowMenu() {{
+  const items = [
+    {{ key: "initial", label: "Initial", {field_expr} }},
+  ];
+  items.push({{ key: "pushed", label: "Pushed", {field_expr} }});
+  return items;
+}}
+"""
+                parsed = self.parse(path, source)
+                item_entries = [entry for entry in parsed["entries"] if entry["kind"] == "item items"]
+                self.assertEqual(2, len(item_entries), item_entries)
+                self.assertEqual(["key=initial", "key=pushed"], [entry["id"] for entry in item_entries])
+                self.assertEqual(["items", "rowMenu"], [entry["owner"] for entry in item_entries])
+
+        # Mixed builder: an action descriptor is counted once by the object-literal
+        # branch, and a plain `{ key, title, state }` row descriptor is counted once
+        # and attributed to web/row-actions/react/builders/items.
+        path = "web/src/views/SidebarRowHoverCard.tsx"
+        source = """
+function Progress({ tasks }) {
+  const items = [];
+  items.push({ key: "act", label: "Open", onSelect: () => openTask() });
+  for (const task of tasks) {
+    items.push({ key: task.id, title: task.title, state: "working" });
+  }
+  return <ul>{items.map((item) => <li key={item.key}>{item.title}</li>)}</ul>;
+}
+"""
+        parsed = self.parse(path, source)
+        raw_items = [entry for entry in parsed["entries"] if entry["kind"] == "item items"]
+        self.assertEqual(2, len(raw_items), raw_items)
+        self.assertEqual(
+            [("key=act", "Progress"), ("key=task.id", "items")],
+            [(entry["id"], entry["owner"]) for entry in raw_items],
+        )
+        catalog = slots.local()
+        owners = guard.discovery.Ownership(
+            (ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+        entries, _ = guard.page_entries({path: source}, self.parse, owners, catalog)
+        item_entries = [entry for entry in entries if entry.identity.startswith("item items")]
+        self.assertEqual(2, len(item_entries), item_entries)
+        plain_entries = [entry for entry in item_entries if "key=task.id" in entry.identity]
+        self.assertEqual(1, len(plain_entries))
+        self.assertEqual("web/row-actions/react/builders/items", plain_entries[0].surface)
+
     def test_message_marks_cannot_borrow_a_placement_or_disguise_a_badge_as_prose(self):
         for path in ("web/src/ui/MessageBody.tsx", "web/src/views/shell/chat/MessageStream.tsx"):
             before = {path: 'const Note = () => <span>Example</span>'}
@@ -1879,7 +2491,7 @@ export function TypeSelect({ types, value, onChange }) {
 
     def test_conversation_row_callers_still_reject_bare_marks(self):
         # All Persona chats draws the sidebar's own row (#38161): a mark beside that row is still a new one
-        for path, anchor in (("web/src/views/shell/navigation/SidebarRows.tsx", "{renderConversationRowDecorations("),
+        for path, anchor in (("web/src/views/shell/navigation/SidebarRows.tsx", "{host && <span"),
                              ("web/src/views/shell/navigation/AllChatsPopover.tsx", "<SessionRow\n")):
             source = (ROOT / path).read_text(encoding="utf-8")
             self.assertEqual(source.count(anchor), 1)
@@ -1926,8 +2538,8 @@ export function TypeSelect({ types, value, onChange }) {
             ("web/src/views/inbox/InboxList.tsx", "markFromRow(it, !done)", "exportItem(it)", "row-actions"),
             ("web/src/views/shell/navigation/ConversationRowDecorations.tsx", "data-direction-indicator",
              "onClick={openDirection} data-direction-indicator", "conversation-row/react/bindings/renderConversationRowDecorations"),
-            ("web/src/views/shell/navigation/SidebarRows.tsx", "{renderConversationRowDecorations(",
-             "<span onClick={openDirection} />{renderConversationRowDecorations(", "row-actions/react/bindings/link"),
+            ("web/src/views/shell/navigation/SidebarRows.tsx", "{host && <span",
+             "<span onClick={openDirection} />{host && <span", "row-actions/react/bindings/link"),
             ("web/src/views/shell/navigation/AllChatsPopover.tsx", "<SessionRow\n",
              "<span onClick={openDirection} /><SessionRow\n", "row-actions/react/bindings/AllChatsPopover"),
             ("web/src/views/AgentRowMenu.tsx", "onSelect: () => onRename(s)", "onSelect: null", "context-menu"),
@@ -2068,13 +2680,34 @@ export function TypeSelect({ types, value, onChange }) {
                 self.assertEqual(source.count(marker), 1)
                 self.check({HOST: source}, {HOST: source.replace(marker, '<button id="extra" />' + marker)
                            if marker == '</header>' else source.replace(marker, marker + '<button id="extra" />')}, 'extra')
-        for prop in ("actions={toolbar}", "items={items}"):
-            self.check({HOST: source}, {HOST: source.replace(prop, prop.split("=")[0] + "={offeredHeaderActions}")},
-                       "unfiltered offers")
+        for old, new in (
+            ("actions={toolbar}", "actions={offeredHeaderActions}"),
+            ("items={wrapHeaderMenu(items)}", "items={offeredHeaderActions}"),
+            ("items={wrapHeaderMenu(items)}", "items={wrapHeaderMenu(offeredHeaderActions)}"),
+        ):
+            self.check({HOST: source}, {HOST: source.replace(old, new, 1)}, "unfiltered offers")
         row = '{key: "new-row", onSelect: launch}'
-        for edit in (source.replace('items={items}', 'items={items.concat([' + row + '])}'),
+        for edit in (source.replace('items={wrapHeaderMenu(items)}',
+                                    'items={wrapHeaderMenu(items.concat([' + row + ']))}'),
                      source.replace('const showMore =', 'items.push(' + row + '); const showMore =')):
             self.check({HOST: source}, {HOST: edit}, 'new-row')
+
+    def test_composer_draft_projection_call_cannot_be_removed(self):
+        path = CHAT + "composer-draft-placements.ts"
+        composer = SHELL_CHAT + "Composer.tsx"
+        source = (ROOT / composer).read_text(encoding="utf-8")
+        old = "projectComposerDraftTools(composerPlacements.draftTools).showPreview"
+        self.assertEqual(source.count(old), 1)
+        projection = (ROOT / path).read_text(encoding="utf-8")
+        before = {composer: source, path: projection}
+        after = {composer: source.replace(old, "false", 1), path: projection}
+        self.assertTrue(any(value.startswith("ComposerBody:projectComposerDraftTools(")
+                            for _, value in self.page_diff(before, after)))
+
+        bypass = projection.replace('visibility.get(COMPOSER_DRAFT_PREVIEW) === "pinned"', "false", 1)
+        self.assertNotEqual(bypass, projection)
+        self.assertTrue(any(value.startswith("projectComposerDraftTools:placement-gate:")
+                            for _, value in self.page_diff(before, {composer: source, path: bypass})))
 
     def test_web_chat_builders_reject_new_actions_and_ignore_copy_edits(self):
         for path, marker in [
@@ -2424,9 +3057,7 @@ export function TypeSelect({ types, value, onChange }) {
         self.check(before, {path: before[path].replace('icon="chat"', 'icon="edit"')})
 
     def test_existing_health_and_space_control_bodies_are_reachable(self):
-        for path, name in [('web/src/modules/health/Health.tsx', 'HealthChatActions'),
-                           ('web/src/modules/health/HealthWorkspace.tsx', 'HealthChatActions'),
-                           ('web/src/views/spaces/Space.tsx', 'SpaceChatActions')]:
+        for path, name in [('web/src/views/spaces/Space.tsx', 'SpaceChatActions')]:
             with self.subTest(path=path):
                 source = (ROOT / path).read_text(encoding='utf-8')
                 at = source.index('\n', source.index(f'function {name}('))

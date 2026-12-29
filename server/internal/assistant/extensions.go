@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/appointments"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
@@ -15,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/exttranscribe"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
-	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -25,7 +23,6 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -39,7 +36,6 @@ import (
 
 // Extensions is the manager's extensions, connectors and bots (internal/extmgr.Manager).
 type Extensions interface {
-	waterExtensions
 	Hello(res json.RawMessage)
 	BusUp() // returns once its report went: the outbox goes after it (outbox.go)
 	Request(ctx context.Context, method string, params json.RawMessage) (any, bool, error)
@@ -49,27 +45,6 @@ type Extensions interface {
 	// AssistantSaid takes the assistant's events that are its (handled false: they go to the hub).
 	AssistantSaid(event string, params json.RawMessage) bool
 	http.Handler
-}
-
-// waterExtensions exposes only the legacy water migration, never arbitrary extension files.
-type waterExtensions interface {
-	WaterExtension(ctx context.Context, readState bool) (*assistantwire.WaterExtension, error)
-	DisableWaterExtension(w http.ResponseWriter, r *http.Request, storageKey string) bool
-}
-
-func (b *BusHub) WaterExtension(ctx context.Context, readState bool) (*assistantwire.WaterExtension, error) {
-	if e := b.opts.Extensions; e != nil {
-		return e.WaterExtension(ctx, readState)
-	}
-	return nil, nil
-}
-
-func (b *BusHub) DisableWaterExtension(w http.ResponseWriter, r *http.Request, storageKey string) bool {
-	if e := b.opts.Extensions; e != nil {
-		return e.DisableWaterExtension(w, r, storageKey)
-	}
-	apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("assistant-health_intake.unavailable")) // as the Health module answers
-	return false
 }
 
 // localAppCall is an app.call the manager's extensions answer.
@@ -198,7 +173,7 @@ type domainTrackKinds interface {
 // extTranscribe makes the transcription component on the Service's current jobs and contributions. It holds no state
 // of its own, so each use makes it, also for a Service a test builds as a literal.
 func (s *Service) extTranscribe() *exttranscribe.Component {
-	return assembly.NewExtTranscribe(s, transcriptionInfoTimeout, assembly.ExtTranscribePorts{
+	return assembly.NewExtTranscribe(s, exttranscribe.InfoTimeout, assembly.ExtTranscribePorts{
 		Jobs:         func() *exttranscribe.Jobs { return &s.extTr },
 		Transcribers: func() exttranscribe.Transcribers { return s.trans },
 		TranscriptionTarget: func(ctx context.Context) (string, error) {
@@ -217,8 +192,7 @@ func (s *Service) transcriptionRequest(ctx context.Context, method string, param
 func (s *Service) SetExtensions(e ExtensionTools) {
 	s.ext = e
 	s.extEvents.jobs.Bind(e)
-	history, _ := e.(knowledge.HistoryProvider)
-	s.knowledge.BindHistory(history)
+	s.knowledge.BindExtensions(e)
 	aliases, _ := e.(settings.ModuleAliases)
 	s.moduleChanges.BindAliases(aliases)
 	s.moduleChanges.InvalidateHealthProjection()
@@ -234,7 +208,7 @@ func (s *Service) SetExtensions(e ExtensionTools) {
 	if started, ok := e.(interface{ Started() <-chan struct{} }); ok && s.repoExt != nil {
 		s.repoStarted = started.Started()
 	}
-	s.transcriptionReadinessReset()
+	s.transcriptionReady.Reset()
 	s.setMemorySources(e) // the memory extensions' entries (memory_extension_source.go)
 	s.approvalDurable().SetExtensions(e)
 }

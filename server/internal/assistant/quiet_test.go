@@ -12,12 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The fixture puts the package's reach timings back when its test ends. An answered card's hook (InteractionResolved)
-// runs on its own goroutine and reads them (taskNeedsRecheck), so the fixture waits for it first (#16344).
+// An answered card's hook (InteractionResolved) runs on its own goroutine. The fixture waits for it before teardown (#16344).
 func TestQuietFixtureWaitsForAnsweredCardHook(t *testing.T) {
 	entered, release := make(chan struct{}, 1), make(chan struct{})
 	var ended atomic.Bool
@@ -32,7 +32,7 @@ func TestQuietFixtureWaitsForAnsweredCardHook(t *testing.T) {
 			ended.Store(true)
 		}
 		ix := parkOwnerPrompt()
-		putPending(s, &pending{ix: ix, done: make(chan proto.Resolution, 1), told: true})
+		pendCard(s, cardbooktest.Card{Ix: ix, Told: true})
 		if err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "Allow read-only"}}); err != nil {
 			t.Fatal(err)
 		}
@@ -169,6 +169,7 @@ func TestQuietNoticesMerge(t *testing.T) {
 	s3, f3 := newQuietService(t)
 	startedTask(t, s3, f3)
 	agentTurn(s3, f3, proto.StatusBlocked, "", 1)
+	pendCard(s3, cardbooktest.Card{Ix: ix})
 	s3.InteractionRaised(context.Background(), InteractionRaised{Interaction: ix})
 	waitFor(t, "the question's notice", func() bool { return len(f3.notices()) == 1 })
 	if n := f3.notices()[0]; !strings.Contains(n, "Agent 在等回答") || !strings.Contains(n, "用户没收到推送") ||
@@ -604,7 +605,7 @@ func TestTaskNeedsRecheckReachability(t *testing.T) {
 		before, start := f.sessionsListCalls("box"), time.Now()
 		waits, known := s.taskNeedsRecheck(ctx, waitingTodo)
 		calls, elapsed := f.sessionsListCalls("box")-before, time.Since(start)
-		if waits || known || calls != agentReachAttempts || elapsed >= agentReachMax {
+		if waits || known || calls != s.tasks.reachAttempts || elapsed >= s.tasks.reachMax {
 			t.Fatalf("waits=%v known=%v calls=%d elapsed=%s", waits, known, calls, elapsed)
 		}
 		if !s.taskWaits(ctx, waitingTodo) {
@@ -614,15 +615,15 @@ func TestTaskNeedsRecheckReachability(t *testing.T) {
 
 	t.Run("the node recovers within the retries", func(t *testing.T) {
 		s, f := newQuietService(t)
-		f.sessionsFail["box"] = agentReachAttempts - 1 // every try but the last fails
+		f.sessionsFail["box"] = s.tasks.reachAttempts - 1 // every try but the last fails
 		f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box",
 			Status: proto.StatusWorking, State: proto.StateWorking})
 		before := f.sessionsListCalls("box")
 		if waits, known := s.taskNeedsRecheck(ctx, waitingTodo); waits || !known {
 			t.Fatalf("waits=%v known=%v, want false/true (answered)", waits, known)
 		}
-		if n := f.sessionsListCalls("box") - before; n != agentReachAttempts {
-			t.Fatalf("%d list calls, want %d", n, agentReachAttempts)
+		if n := f.sessionsListCalls("box") - before; n != s.tasks.reachAttempts {
+			t.Fatalf("%d list calls, want %d", n, s.tasks.reachAttempts)
 		}
 	})
 
