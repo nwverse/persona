@@ -397,7 +397,7 @@ func (idx *inboxForwardTodoIndex) match(it *InboxItem) (todoForwardMatch, bool) 
 			return m, true
 		}
 		return todoForwardMatch{}, false
-	} else if ambiguous || !inboxTaskLinkEligible(it) {
+	} else if ambiguous || !it.TaskLinkEligible() {
 		return todoForwardMatch{}, false
 	}
 	if m, decided := idx.matchChat(it); decided {

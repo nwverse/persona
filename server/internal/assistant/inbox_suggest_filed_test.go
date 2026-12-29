@@ -3,10 +3,13 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"reflect"
 	"strings"
 	"sync"
@@ -126,5 +129,64 @@ func TestInboxSuggestKindOnAnOpenItemStillKept(t *testing.T) {
 	defer h.Service.inbox.Release()
 	if it.Suggestion == nil || it.Suggestion.Kind != SuggestConclusion || it.Tier != TierFYI {
 		t.Fatalf("open item: %+v", it.Suggestion)
+	}
+}
+
+// When several reasons refuse a hand-in at once, the conversation hears the same one as ever: at the first look, and
+// after something slow was asked.
+func TestInboxSuggestionRefusalOrder(t *testing.T) {
+	type changes []func(*InboxItem)
+	turn := func(it *InboxItem) { it.Agent.ProcessingTurn = "newer" }
+	other := func(it *InboxItem) { it.Agent.SessionID = "s9" }
+	hidden := func(it *InboxItem) { it.VisibilityExcluded = true }
+	filed := func(it *InboxItem) { it.Done(time.Now(), "user") }
+	waiting := func(it *InboxItem) { it.Agent.Pending = []inboxNote{{Name: prompts.NoteNewMessages, Text: "More"}} }
+	first := func(x *suggesting) error { return cmp.Or(x.same(t.Context()), x.check()) }
+	again := func(x *suggesting) error { return x.again(t.Context()) }
+	for name, c := range map[string]struct {
+		session string
+		changes changes
+		ask     func(*suggesting) error
+		want    error
+	}{
+		"first look: turn before hidden":             {"s1", changes{turn, hidden, filed}, first, errStaleInboxTurn},
+		"first look: hidden before new messages":     {"s1", changes{hidden, waiting, filed}, first, record.ErrCannotReply},
+		"first look: new messages before filed":      {"s1", changes{waiting, filed}, first, errStaleInboxTurn},
+		"again: another conversation before filed":   {"s1", changes{other, turn, filed}, again, errNotProcessing},
+		"again: turn before filed":                   {"s1", changes{turn, filed, hidden}, again, errStaleInboxTurn},
+		"again: filed before new messages":           {"s1", changes{filed, waiting, hidden}, again, errSuggestFiled},
+		"again: new messages wait for the last look": {"s1", changes{waiting}, again, nil},
+		"again: a handed item that was filed":        {"s2", changes{filed, hidden}, again, errSuggestFiled},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, _, it := handledHub(t)
+			h.Service.inbox.Hold()
+			it.Agent.ProcessingTurn, it.Handoffs = "turn", []InboxHandoff{{MachineID: "server", SessionID: "s2", At: time.Now()}}
+			h.Service.inbox.Release()
+			x := &suggesting{s: h.Service, session: c.session, in: suggestIn{Item: it.ID, Kind: SuggestConclusion, Outcome: "done", Text: "Done", ProcessingTurn: "turn"}}
+			if err := x.find(t.Context()); err != nil || (x.from != nil) != (c.session == "s2") {
+				t.Fatalf("the item is not found: %v, from %v", err, x.from)
+			}
+			h.Service.inbox.Hold()
+			for _, change := range c.changes {
+				change(it)
+			}
+			h.Service.inbox.Release()
+			if err := c.ask(x); !errors.Is(err, c.want) {
+				t.Fatalf("refused with %v, want %v", err, c.want)
+			}
+		})
+	}
+}
+
+// A drafting conversation that started too late hears that the item is done before that its source cannot be checked.
+func TestInboxDraftableRefusalOrder(t *testing.T) {
+	h, _, it := handledHub(t)
+	unread := &assistantwire.InboxVisibilityConfig{Sources: []string{"example"}, DirectChats: true}
+	it.Source = "example"
+	_, open := h.Service.draftable(it.ID, unread, true)
+	it.Done(time.Now(), "user")
+	if _, done := h.Service.draftable(it.ID, unread, true); !errors.Is(open, record.ErrCannotReply) || !errors.Is(done, record.ErrItemDone) {
+		t.Fatalf("open: %v, done: %v", open, done)
 	}
 }
