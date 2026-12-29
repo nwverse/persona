@@ -29,7 +29,6 @@ import (
 	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
-	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/cliport"
@@ -149,11 +148,8 @@ type Options struct {
 	// RecordingBridge returns the independent host-Ports provider for the recording UDS seams. It does not depend on
 	// a live legacy Capture; nil falls back to type-asserting RecordingCapture for older embedders.
 	RecordingBridge func() any
-	// RecordingRuntime is the same Manager-scoped selector used by the Assistant. It decides both candidate seals,
-	// route fail-closed behavior and readiness; nil in older embedders preserves the default legacy seal.
-	RecordingRuntime *meetingbook.RecordingRuntime
-	// RestartManager performs the supervised full Manager restart after a trial selection is committed. Nil refuses
-	// the trial before freezing the current writer; an in-process writer swap is never substituted.
+	// RestartManager performs the supervised full Manager restart a module asks for (RuntimeSeams.Drain). Nil: there is
+	// no supervisor, and the module refuses what needs one.
 	RestartManager func()
 	// BuiltinExecutable overrides the binary used for compiled standard extensions. Production leaves it empty and
 	// runs the current personad executable; an integration harness can point it at a separately built personad.

@@ -26,6 +26,7 @@ type fakeProgram struct {
 	generation uint64 // 0 while it does not run
 	resumed    bool   // this run was told to write
 	refuses    bool   // it does not resume
+	unsettled  bool   // it does not finish draining
 	active     int    // recordings in progress
 	ended      context.Context
 	end        context.CancelFunc
@@ -92,13 +93,16 @@ func (p *fakeProgram) Drain(_ context.Context, params extension.DrainParams) (ex
 		return extension.DrainResult{Resumed: p.resumed}, true, nil
 	}
 	detail, err := json.Marshal(drainDetail{ActiveCaptures: p.active})
-	return extension.DrainResult{Drained: p.active == 0, SafeToCutover: p.active == 0, Detail: string(detail)}, true, err
+	settled := p.active == 0 && !p.unsettled
+	return extension.DrainResult{Drained: settled, SafeToCutover: settled, Detail: string(detail)}, true, err
 }
 
 // fakeHost is the extension host with only the recording extension in it.
 type fakeHost struct {
-	program *fakeProgram
-	stopped func(id string, generation uint64) // what the host does as it stops a run
+	program    *fakeProgram
+	spec       host.Spec                          // what the program was started with; its supervisor starts it again with the same
+	stopped    func(id string, generation uint64) // what the host does as it stops a run
+	beforeStop func()                             // what happens between a drain receipt and the stop
 
 	mu       sync.Mutex
 	pkg      *extension.Extension
@@ -132,7 +136,14 @@ func (h *fakeHost) SignedOfficial() bool     { return h.signed }
 func (h *fakeHost) SuppliesModule() bool     { return h.supplies }
 
 func (h *fakeHost) StopInstance(id string, generation uint64) bool {
-	if generation == 0 || h.program.Generation() != generation {
+	if generation == 0 {
+		return false
+	}
+	if then := h.beforeStop; then != nil {
+		h.beforeStop = nil
+		then()
+	}
+	if h.program.Generation() != generation {
 		return false
 	}
 	h.program.down()

@@ -19,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -1127,7 +1128,7 @@ func newStopGenerationHarness(t *testing.T) *stopHarness {
 	res := &c2cResolver{}
 	svc := recordinghost.New(stopTestID, h.cfg.dir,
 		recordinghost.WithRelay(h),
-		recordinghost.WithInstances(h),
+		recordinghost.WithInstances(h), recordinghost.WithWriter(meetingbook.NewRecordingRuntime(true, meetingbook.WriterCandidate, nil)),
 		recordinghost.WithProvider(func() recordinghost.HostPorts {
 			return c2cHostPorts{target: res.resolve}
 		}))

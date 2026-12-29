@@ -68,7 +68,7 @@ func TestRecordingRuntimeProviderSelection(t *testing.T) {
 			if tc.captureSet {
 				opts.RecordingCapture = func() any { return capture }
 			}
-			rt := NewRecordingRuntime(opts, func() *extmgr.Manager { return nil })
+			rt := NewRecordingRuntime(opts, nil, func() *extmgr.Manager { return nil })
 			defer rt.Close()
 
 			admission := rt.Start()

@@ -48,12 +48,18 @@ func candidateService(t *testing.T) (*Service, *fakeHost) {
 	return svc, h
 }
 
-// startRun starts the program as its supervisor does, up to the point where it asks to be activated.
+// startRun starts the program as the manager does, up to the point where it asks to be activated.
 func startRun(t *testing.T, svc *Service, h *fakeHost) (runID, token string) {
 	t.Helper()
-	var spec host.Spec
-	svc.BindRun(moduleID, &spec)
-	env := spec.StartEnv()
+	h.spec = host.Spec{}
+	svc.BindRun(moduleID, &h.spec)
+	return h.comeUp(t)
+}
+
+// comeUp starts the program once more with what it was started with, as its supervisor does after a crash.
+func (h *fakeHost) comeUp(t *testing.T) (runID, token string) {
+	t.Helper()
+	env := h.spec.StartEnv()
 	h.program.up()
 	if tokenFromEnv(env, c5dPausedEnv) != "1" {
 		t.Fatal("the program was started without being told to wait")
@@ -147,6 +153,19 @@ func TestARunIsNotAskedForTheNextOne(t *testing.T) {
 	}
 	if _, _, _, err := run.RoomToolCall(t.Context(), "r1", "meeting_now", nil); err == nil {
 		t.Error("a private call for the old run went on")
+	}
+}
+
+// The next run already has its token while the writer still names the one before: a request gets neither.
+func TestARequestIsNotHandedToTheNextRun(t *testing.T) {
+	h := runningHost()
+	svc := New(moduleID, t.TempDir(), WithInstances(h), WithWriter(meetingbook.NewRecordingRuntime(true, meetingbook.WriterCandidate, nil)))
+	openWriter(svc, h.program)
+	h.program.up()
+	svc.storeCredential(moduleID, "next", "next-token")
+	w := request(svc, moduleID, "GET /api/v1/recordings/r1/live", func(*http.Request) { t.Error("the next run was reached") })
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("answered %d, want 503", w.Code)
 	}
 }
 

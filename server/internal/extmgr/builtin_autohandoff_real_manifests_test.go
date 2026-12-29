@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -58,9 +57,6 @@ func realAutoHandoffHub(t *testing.T, id string, optIn bool) (h *Manager, old *e
 	t.Helper()
 	h, _, _ = marketHub(t)
 	h.SyncModules(moduleswitch.Set{})
-	if id == recordingExtensionID {
-		h.opts.RecordingRuntime = meetingbook.NewRecordingRuntime(true, meetingbook.WriterCandidate, nil)
-	}
 	store := &marketTestStore{extensionStore: newExtensionStore()}
 	h.store = store
 	h.opts.Store = store

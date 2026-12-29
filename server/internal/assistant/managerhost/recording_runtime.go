@@ -8,6 +8,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr"
@@ -65,11 +66,12 @@ func (r recordingInstances) InstanceChanged() { r.host().InstanceChanged() }
 // newRecordingRuntime builds the single module-owned runtime registration for
 // the extension manager. It contains no per-id branch: the service decides
 // whether it serves the extension id the manager calls.
-func NewRecordingRuntime(opts extmgr.Options, manager func() *extmgr.Manager) extmgr.RuntimeSeams {
+func NewRecordingRuntime(opts extmgr.Options, writer *meetingbook.RecordingRuntime, manager func() *extmgr.Manager) extmgr.RuntimeSeams {
 	var owner recordinghost.OwnerActions
 	if store, ok := opts.Store.(recordinghost.OwnerActions); ok {
 		owner = store
 	}
+	settings, _ := opts.Store.(meetingbook.WriterSettingStore)
 	provider := func() recordinghost.HostPorts {
 		var raw any
 		// Preserve the original rule: RecordingBridge is the only source when
@@ -91,7 +93,8 @@ func NewRecordingRuntime(opts extmgr.Options, manager func() *extmgr.Manager) ex
 		recordinghost.WithInstances(recordingInstances{host: manager}),
 		recordinghost.WithOwnerActions(owner),
 		recordinghost.WithProvider(provider),
-		recordinghost.WithWriter(opts.RecordingRuntime),
+		recordinghost.WithWriter(writer),
+		recordinghost.WithSwitch(opts.ManagerID, settings, opts.RestartManager),
 		recordinghost.WithAssistantHTTP(recordingAssistantHTTP{ask: opts.Assistant}),
 	)
 }

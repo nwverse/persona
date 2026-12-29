@@ -41,6 +41,12 @@ type config struct {
 	Instances host.Instances
 	// Writer is the one answer to who may write recordings. Nil: nobody.
 	Writer *meetingbook.RecordingRuntime
+	// ManagerID names this manager: a switch is for the manager the owner named.
+	ManagerID string
+	// Settings keep the chosen writer.
+	Settings meetingbook.WriterSettingStore
+	// Restart restarts this manager under its supervisor; nil without one.
+	Restart func()
 	// OwnerActions is the durable one-time grant store; nil fails closed.
 	OwnerActions OwnerActions
 	// Provider returns the Assistant host ports. The composition root applies
@@ -88,6 +94,11 @@ func WithRelay(r TranscriptionRelay) Option  { return func(c *config) { c.Relay 
 func WithInstances(i host.Instances) Option  { return func(c *config) { c.Instances = i } }
 func WithWriter(w *meetingbook.RecordingRuntime) Option {
 	return func(c *config) { c.Writer = w }
+}
+
+// WithSwitch lets the owner choose the writer the next manager starts with.
+func WithSwitch(managerID string, settings meetingbook.WriterSettingStore, restart func()) Option {
+	return func(c *config) { c.ManagerID, c.Settings, c.Restart = managerID, settings, restart }
 }
 func WithOwnerActions(o OwnerActions) Option { return func(c *config) { c.OwnerActions = o } }
 func WithProvider(p func() HostPorts) Option { return func(c *config) { c.Provider = p } }
@@ -250,6 +261,7 @@ func (s *Service) Close() {
 	if s.transcription != nil {
 		s.transcription.Close()
 	}
+	s.deps.Writer.CloseCandidateCapture()
 }
 
 // BindRun injects per-run credentials for the served id. The manager calls it
