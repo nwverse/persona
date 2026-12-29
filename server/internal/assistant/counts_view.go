@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
@@ -110,7 +111,13 @@ func (s *Service) tellTrays(agents, quiet []fleetlive.Input, ixs []proto.Interac
 	ctx := context.Background()
 	gen, rows := s.fleet.live.counts.todos.tracker.Snapshot()
 	cfg := s.settings(ctx)
-	in := assistantwire.TrayInput{Main: wireids.ConversationID(cfg.Main), BackgroundSupervisor: wireids.SessionID(cfg.BackgroundSupervisor), Interactions: ixs, Now: time.Now()}
+	in := assistantwire.TrayInput{
+		Main:                  wireids.ConversationID(cfg.Main),
+		BackgroundSupervisor:  wireids.SessionID(cfg.BackgroundSupervisor),
+		ExcludeDirectionTasks: cfg.on(featurechannel.FeatureMainTrayExcludeDirections()),
+		Interactions:          ixs,
+		Now:                   time.Now(),
+	}
 	plans := func(ids []string) map[string]assistantwire.TrayPlan {
 		if st := s.store(); st != nil { // a plan is decoded again only once its row changed (#34657)
 			return traytell.PlanMap(ctx, &s.fleet.live.trays, ids, st.TaskPlansByID)

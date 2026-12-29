@@ -1328,6 +1328,7 @@ func (s *Service) settingsChanged(ctx context.Context) {
 	s.todos.workCache.Invalidate() // the Can wait SLA may have changed how long held decisions stay held (#39237)
 	s.syncInboxMainHandoff(ctx)
 	s.ruleCardsChanged(ctx) // pending cards lose their suggested rule once the owner switches suggestions off
+	s.fleetLive().LiveChanged(false)
 	s.publish(ctx)
 }
 
