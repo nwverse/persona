@@ -10,19 +10,33 @@ import (
 	"github.com/nwverse/persona/server/internal/sessionhost"
 )
 
-// RunnerRecovery supplies the resident's record and logging hooks and the
-// stdio-only coordinator for a second take back without terminal panes.
-type RunnerRecovery struct {
-	Session        func(sessionhost.Hosted) string
-	Restore        func(context.Context, sessionhost.Host, sessionhost.Hosted, sessionhost.Stream) bool
-	Short          func(string) string
-	Retire         func(string)
-	Retrying       bool
-	PersistenceErr error
-	Host           sessionhost.Host
-	Logf           func(string, ...any)
-	Retry          func() (*Coordinator, error)
+// RunnerAdapter is what the resident supplies to take runners back.
+type RunnerAdapter interface {
+	EntrySession(sessionhost.Hosted) string
+	Restore(context.Context, sessionhost.Host, sessionhost.Hosted, sessionhost.Stream) bool
+	Retire(conv string)
+	Logf(string, ...any)
+	// Again is the stdio-only coordinator for a second take back without terminal panes.
+	Again() (*Coordinator, error)
 }
+
+// RunnerRecovery takes the reserved generation back through the resident's
+// adapter. retry marks an attempt after a failed publication or commit.
+type RunnerRecovery struct {
+	adapter    RunnerAdapter
+	host       sessionhost.Host
+	retry      bool
+	storageErr error
+}
+
+func NewRunnerRecovery(adapter RunnerAdapter, host sessionhost.Host, retry bool) *RunnerRecovery {
+	return &RunnerRecovery{adapter: adapter, host: host, retry: retry}
+}
+
+// StorageErr is why the disk transaction of restored readers is unfinished.
+func (n *RunnerRecovery) StorageErr() error { return n.storageErr }
+
+func shortConv(id string) string { return id[:min(len(id), 8)] }
 
 // Adopt verifies the reserved generation and returns the streams to install.
 func (n *RunnerRecovery) Adopt(ctx context.Context, store Store, snap sessionhost.Snapshot, resume, unpublished bool, version string, hosts []sessionhost.Host, spawner Spawner, locker Locker) (sessionhost.Report, []sessionhost.Attached, sessionhost.Snapshot, error) {
@@ -34,7 +48,7 @@ func (n *RunnerRecovery) Adopt(ctx context.Context, store Store, snap sessionhos
 	var attached []sessionhost.Attached
 	c, err := New(store, hosts, spawner, locker, opts...)
 	if err == nil {
-		c.retry = n.Retrying
+		c.retry = n.retry
 		if unpublished {
 			if _, err = store.publishReserved(snap); err != nil && c.retry {
 				c.reserved = &snap
@@ -54,7 +68,7 @@ func (n *RunnerRecovery) Adopt(ctx context.Context, store Store, snap sessionhos
 		}
 	}
 	if c != nil && c.persistenceErr != nil {
-		n.PersistenceErr = c.persistenceErr
+		n.storageErr = c.persistenceErr
 		report = refused(report, sessionhost.StageCommit, c.persistenceErr)
 	}
 	return report, attached, snap, err
@@ -62,8 +76,8 @@ func (n *RunnerRecovery) Adopt(ctx context.Context, store Store, snap sessionhos
 
 // Retry the surviving entries without claiming or reclaiming names that
 // failed verification. The startup sweep owns orphan cleanup.
-func (n RunnerRecovery) salvageRunnerHandover(ctx context.Context, c *Coordinator, store Store, snap sessionhost.Snapshot, report sessionhost.Report, cause error) (sessionhost.Report, []sessionhost.Attached, sessionhost.Snapshot, error) {
-	n.Logf("runner handover: take back of generation %d failed: %v; keeping what can be kept", snap.Generation, cause)
+func (n *RunnerRecovery) salvageRunnerHandover(ctx context.Context, c *Coordinator, store Store, snap sessionhost.Snapshot, report sessionhost.Report, cause error) (sessionhost.Report, []sessionhost.Attached, sessionhost.Snapshot, error) {
+	n.adapter.Logf("runner handover: take back of generation %d failed: %v; keeping what can be kept", snap.Generation, cause)
 	lost := map[sessionhost.ConvID]bool{}
 	panes := map[sessionhost.ConvID]bool{} // herdr panes: herdr keeps them, so they are never released here
 	for _, e := range append(slices.Clone(snap.Entries), snap.Companions...) {
@@ -83,6 +97,9 @@ func (n RunnerRecovery) salvageRunnerHandover(ctx context.Context, c *Coordinato
 	// failed otherwise (a digest or generation mismatch, a host that could not be listed) would fail the same way again.
 	err := errors.New("nothing to leave out, so not tried again")
 	if len(lost) > 0 {
+		for conv := range lost {
+			n.adapter.Logf("runner %s: its process is not the one generation %d names; it is not stopped, and has no reader unless this node already runs it", conv, snap.Generation)
+		}
 		// The second try takes back the headless sessions alone: a herdr pane needs nothing taken back, and one the first
 		// try could not account for may still be listed by herdr, which would fail the second try the same way.
 		drop := func(e sessionhost.Hosted) bool { return lost[e.Conv] || panes[e.Conv] }
@@ -92,7 +109,7 @@ func (n RunnerRecovery) salvageRunnerHandover(ctx context.Context, c *Coordinato
 		retry := c
 		err = nil
 		if len(panes) > 0 {
-			retry, err = n.Retry()
+			retry, err = n.adapter.Again()
 		}
 		var written sessionhost.Snapshot
 		if err == nil {
@@ -102,7 +119,7 @@ func (n RunnerRecovery) salvageRunnerHandover(ctx context.Context, c *Coordinato
 			if err != nil {
 				// Failed to publish the reduced set. The surviving readers
 				// still belong to the pending generation.
-				return report, nil, Seal(again), fmt.Errorf("%w: %w", ErrPublish, err)
+				return report, nil, written, fmt.Errorf("%w: %w", ErrPublish, err)
 			}
 		}
 		if err == nil {
@@ -127,8 +144,8 @@ func (n RunnerRecovery) salvageRunnerHandover(ctx context.Context, c *Coordinato
 
 // Install hands verified streams to their adapters before clearing the
 // installation marker. A finished child may still have its cache listener.
-func (n RunnerRecovery) Install(ctx context.Context, snap sessionhost.Snapshot, attached []sessionhost.Attached, report *sessionhost.Report, resume bool) map[string]bool {
-	host := n.Host
+func (n *RunnerRecovery) Install(ctx context.Context, snap sessionhost.Snapshot, attached []sessionhost.Attached, report *sessionhost.Report, resume bool) map[string]bool {
+	host := n.host
 	accounted := map[string]bool{}
 	held := map[sessionhost.ConvID]bool{}
 	var lost []string
@@ -139,12 +156,12 @@ func (n RunnerRecovery) Install(ctx context.Context, snap sessionhost.Snapshot, 
 			accounted[string(a.Entry.Conv)] = true
 			continue
 		}
-		if n.Restore(ctx, host, a.Entry, a.Stream) {
-			accounted[n.Session(a.Entry)] = true
+		if n.adapter.Restore(ctx, host, a.Entry, a.Stream) {
+			accounted[n.adapter.EntrySession(a.Entry)] = true
 		} else {
 			report.Reattached--
 			report.Missing = append(report.Missing, a.Entry.Conv)
-			lost = append(lost, n.Short(string(a.Entry.Conv)))
+			lost = append(lost, shortConv(string(a.Entry.Conv)))
 		}
 	}
 	if len(lost) > 0 {
@@ -166,14 +183,14 @@ func (n RunnerRecovery) Install(ctx context.Context, snap sessionhost.Snapshot, 
 		if held[e.Conv] || slices.Contains(report.Missing, e.Conv) || e.HostImpl.Kind() == sessionhost.KindPTY {
 			continue
 		}
-		accounted[n.Session(e)] = true // finished with evidence
+		accounted[n.adapter.EntrySession(e)] = true // finished with evidence
 		if s, err := host.Attach(ctx, e.Ref(), e.Cursor()); err == nil {
-			n.Restore(ctx, host, e, s)
+			n.adapter.Restore(ctx, host, e, s)
 			continue
 		}
-		n.Retire(string(e.Conv))
+		n.adapter.Retire(string(e.Conv))
 		if err := host.Release(ctx, e.Ref(), "finished"); err != nil {
-			n.Logf("runner conv=%s: release a finished session: %v", n.Short(string(e.Conv)), err)
+			n.adapter.Logf("runner conv=%s: release a finished session: %v", shortConv(string(e.Conv)), err)
 		}
 	}
 	return accounted

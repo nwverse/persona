@@ -448,14 +448,24 @@ Audience: maintainers of the node's handover (`server/internal/node/runner_hando
   earlier request is dropped, and asks each unanswered approval again: its interaction id is derived from the request,
   so the hub keeps the same card, waiting no longer than the original expiry. The periodic record under the session id
   also carries the app-server checkpoint so startup can match the process key and preserve pending approvals.
-- **Recovery.** A failed generation rename leaves a sealed fallback in `pending.json` when the directory is
-  writable. Startup repairs a missing pointer for the immediate successor and merges verified live records.
-  The `installing` marker spans commit through reader installation. A crash in that interval lets startup
-  carry the committed adapters into the next generation. An ordinary committed snapshot cannot do that.
+- **Recovery.** A generation that cannot be renamed into place leaves a sealed copy in `unsaved-*` when the directory
+  is writable. A readable generation file always wins over an older copy. The copy stands in for a missing or damaged
+  file, and one sealed later than the file it could not replace adds the sessions that file lacks. Startup repairs a
+  missing pointer for the immediate successor and merges verified live records.
+  The `installing` marker spans commit through reader installation and the first record of every restored session. A
+  crash in that interval lets startup carry the committed adapters into the next generation. An ordinary committed
+  snapshot cannot do that. If a record cannot be written the marker stays and the recording loop tries again.
   On publication or commit failure the node retries once before keeper adoption. If storage still fails,
-  verified readers resume and the recording loop retries only the disk transaction. The failed update
-  remains unconfirmed. A failed verification can retry surviving entries without killing a replacement by name.
-  Disabling handover still reclaims the runners.
+  verified readers resume and the recording loop retries only the disk transaction, once a second without backoff. The
+  failed update remains unconfirmed. A failed verification can retry surviving entries without killing a replacement by
+  name. Disabling handover still reclaims the runners.
+- **Unknown is not empty.** When `committed`, the pending generation or the installation marker is there but unreadable,
+  or an `unsaved-*` file was never completed, startup reclaims nothing. It logs each running session that no list names
+  as `left running without a reader`. Such a session has no reader until a start can read its list. Once none is left
+  the incomplete file is removed and the next start reclaims leftovers again.
+- **Ended turns.** The end of an app-server turn withdraws its unanswered approvals and questions, so a stopped turn
+  leaves none for the next node. A node that takes a conversation over first applies the output since the saved state,
+  for up to three seconds, and asks only what is still open.
 - **Detached output.** A heartbeat asks an upgraded runner to retain its journal if the CLI exits during
   transfer. The next reader releases that hold, including at cursor zero. Retention is bounded by the orphan
   timeout or 15 minutes, whichever is shorter, and explicit shutdown can end it sooner. Old runners ignore

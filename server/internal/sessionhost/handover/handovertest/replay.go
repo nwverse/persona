@@ -4,6 +4,7 @@ package handovertest
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,7 +65,7 @@ func ReplayCases(t *testing.T, run func(*testing.T, string, int)) {
 	}{
 		{"double", 1}, {"triple", 2}, {"crash", 0}, {"stale", 1},
 		{"commit", 1}, {"persistent", 0}, {"publish", 1}, {"pointerCrash", 1},
-		{"during", 0}, {"after", 0},
+		{"during", 0}, {"after", 0}, {"unreadable", 1}, {"lost", 1}, {"staleCopy", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run(t, tc.name, tc.extra)
@@ -147,7 +148,63 @@ func (r Resident) Gap(t *testing.T, dir, id, name string, meta runnerproto.Metad
 		}
 		r.Scan(t.Context(), dir, "recovery", t.Logf)
 	}
+	r.unclear(t, dir, id, name, first, alive)
 	return store, first, alive
+}
+
+// unclear starts a node while its list cannot be read, or beside an older
+// copy of it. No independent record can make up for the list.
+func (r Resident) unclear(t *testing.T, dir, id, name string, first sessionhost.Snapshot, alive func() bool) {
+	t.Helper()
+	root := r.StoreDir(dir)
+	gen, committed := filepath.Join(root, "gen-1.json"), filepath.Join(root, "committed")
+	unsaved := filepath.Join(root, "unsaved-copy")
+	var restore func() error
+	switch name {
+	case "unreadable":
+		restore = func() error { return os.Remove(committed) }
+		if err := os.Mkdir(committed, 0700); err != nil {
+			t.Fatal(err)
+		}
+	case "lost": // neither the generation nor its copy could be written
+		restore = func() error { return os.Rename(gen+".away", gen) }
+		if err := errors.Join(os.Rename(gen, gen+".away"), os.WriteFile(unsaved, nil, 0600)); err != nil {
+			t.Fatal(err)
+		}
+	case "staleCopy":
+		first.Entries, first.CreatedAt = nil, first.CreatedAt.Add(-time.Second)
+		aside := t.TempDir()
+		_, err := handover.NewStore(aside).Write(first)
+		data, rerr := os.ReadFile(filepath.Join(aside, "gen-1.json"))
+		if err = errors.Join(err, rerr, os.WriteFile(unsaved, data, 0600)); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		return
+	}
+	if err := os.Remove(r.RecordPath(dir, id)); err != nil {
+		t.Fatal(err)
+	}
+	r.Scan(t.Context(), dir, "unclear", t.Logf)
+	if !alive() {
+		t.Fatal("stopped a live conversation on an unreadable or outdated list")
+	}
+	if restore != nil {
+		if err := restore(); err != nil {
+			t.Fatal(err)
+		}
+		r.Scan(t.Context(), dir, "again", t.Logf)
+	}
+}
+
+// Installed checks that a crash right after the readers were installed finds
+// a record of the session before the marker that covered it is gone.
+func (r Resident) Installed(t *testing.T, dir, id string) {
+	t.Helper()
+	_, marked := os.Stat(filepath.Join(r.StoreDir(dir), "installing"))
+	if _, err := os.Stat(r.RecordPath(dir, id)); err != nil && marked != nil {
+		t.Fatalf("neither a record nor the installation marker: %v", err)
+	}
 }
 
 func (r Resident) Empty(t *testing.T, dir string) {

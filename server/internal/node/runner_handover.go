@@ -608,8 +608,9 @@ func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf 
 	records := readRunnerRecords(dataDir, logf)
 	companions := readCompanionRecords(dataDir, logf)
 	var pending *runnerPending
+	var unclear bool
 	if possible {
-		pending = pendingRunnerHandover(ctx, store, dataDir, version, tx, records, companions, logf)
+		pending, unclear = pendingRunnerHandover(ctx, store, dataDir, version, tx, records, companions, logf)
 	} else {
 		closeRunnerHandover(store, logf)
 	}
@@ -619,6 +620,26 @@ func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf 
 			keep[string(e.Conv)] = true
 		}
 	}
+	if unclear { // an unknown list is not an empty one: nothing is reclaimed on its word
+		listed, err := runnerSessionHost{dataDir: dataDir}.List(ctx)
+		store.KeepUnlisted(listed, err, keep, logf)
+	} else {
+		reclaimUnkeptRunners(ctx, dataDir, keep, records, companions, logf)
+	}
+	runnerHandover.Lock()
+	runnerHandover.tx = tx
+	runnerHandover.pending = pending
+	runnerHandover.adopting = pending != nil
+	if tx != nil && pending == nil {
+		tx.done = true
+	}
+	runnerHandover.Unlock()
+	if pending != nil {
+		logf("runner handover: generation %d, %d conversation(s) to take over", pending.snap.Generation, len(keep))
+	}
+}
+
+func reclaimUnkeptRunners(ctx context.Context, dataDir string, keep map[string]bool, records map[string]legacyRunnerRecord, companions map[string]companionRecord, logf func(string, ...any)) {
 	for conv := range records {
 		if !keep[conv] && !keep[records[conv].rec.ProcKey] {
 			_ = os.Remove(runnerRecordPath(dataDir, conv))
@@ -636,42 +657,34 @@ func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf 
 	if err != nil {
 		logf("runner reclaim at startup: %v", err)
 	}
-	runnerHandover.Lock()
-	runnerHandover.tx = tx
-	runnerHandover.pending = pending
-	runnerHandover.adopting = pending != nil
-	if tx != nil && pending == nil {
-		tx.done = true
-	}
-	runnerHandover.Unlock()
-	if pending != nil {
-		logf("runner handover: generation %d, %d conversation(s) to take over", pending.snap.Generation, len(keep))
-	}
 }
 
 // pendingRunnerHandover is the generation the first Node takes over: the one an earlier process wrote and no node
 // took over yet (current is one above committed), or else the one importLegacyRunnerRecords makes of the records.
-func pendingRunnerHandover(ctx context.Context, store handover.Store, dataDir, version string, tx *runnerTx, records map[string]legacyRunnerRecord, companions map[string]companionRecord, logf func(string, ...any)) *runnerPending {
+// unclear: a list is or was there and cannot be read, so sessions nothing names may still be somebody's.
+func pendingRunnerHandover(ctx context.Context, store handover.Store, dataDir, version string, tx *runnerTx, records map[string]legacyRunnerRecord, companions map[string]companionRecord, logf func(string, ...any)) (pending *runnerPending, unclear bool) {
 	committed, err := store.Committed()
 	if err != nil {
 		logf("runner handover: %v", err)
 		if current, e := store.Interrupted(); e == nil && !errors.Is(err, handover.ErrInvalid) {
 			entries, extra := liveRunnerRecords(ctx, dataDir, records, companions, logf)
 			merged, e := store.MergeRecords(current, entries, extra)
-			return &runnerPending{snap: merged, resume: tx != nil, retry: true, unpublished: e != nil}
+			return &runnerPending{snap: merged, resume: tx != nil, retry: true, unpublished: e != nil}, true
 		}
-		return nil
+		return nil, true
 	}
 	snap, err := store.Reserved(committed)
 	if err != nil && !errors.Is(err, handover.ErrNoSnapshot) {
 		logf("runner handover: recover generation %d: %v", committed+1, err)
+		unclear = snap.Generation == 0
 	}
+	unclear = unclear || store.Unclear()
 	if snap.Generation != 0 {
 		entries, extra := liveRunnerRecords(ctx, dataDir, records, companions, logf)
 		merged, mergeErr := store.MergeRecords(snap, entries, extra)
-		return &runnerPending{snap: merged, resume: tx != nil, unpublished: err != nil || mergeErr != nil}
+		return &runnerPending{snap: merged, resume: tx != nil, unpublished: err != nil || mergeErr != nil}, unclear
 	}
-	return importLegacyRunnerRecords(ctx, store, committed, dataDir, version, tx, records, companions, logf)
+	return importLegacyRunnerRecords(ctx, store, committed, dataDir, version, tx, records, companions, logf), unclear
 }
 
 func liveRunnerRecords(ctx context.Context, dataDir string, records map[string]legacyRunnerRecord, companions map[string]companionRecord, logf func(string, ...any)) ([]sessionhost.Hosted, []sessionhost.Hosted) {
@@ -742,8 +755,7 @@ func importLegacyRunnerRecords(ctx context.Context, store handover.Store, commit
 	if tx != nil {
 		snap.Update = sessionhost.UpdateID(tx.ID)
 	}
-	snap = handover.Seal(snap)
-	_, err := store.Write(snap)
+	snap, err := store.Write(snap)
 	if err != nil {
 		logf("runner handover: retain generation %d from records: %v", snap.Generation, err)
 	}
@@ -768,6 +780,18 @@ type runnerAdoption struct {
 	logf         func(string, ...any)
 	restore      func(context.Context, sessionhost.Host, sessionhost.Hosted, sessionhost.Stream) bool
 	hosts        func(sessionhost.Host, sessionhost.Snapshot) []sessionhost.Host
+	record       func() bool // writes the restored sessions' own records, without which the installation stays open
+}
+
+func (n runnerAdoption) EntrySession(e sessionhost.Hosted) string { return runnerEntrySession(e) }
+func (n runnerAdoption) Retire(conv string)                       { retireRunnerRecord(n.dir, conv) }
+func (n runnerAdoption) Logf(format string, args ...any)          { n.logf(format, args...) }
+func (n runnerAdoption) Restore(ctx context.Context, h sessionhost.Host, e sessionhost.Hosted, s sessionhost.Stream) bool {
+	return n.restore(ctx, h, e, s)
+}
+func (n runnerAdoption) Again() (*handover.Coordinator, error) {
+	hooks := &runnerHooks{}
+	return handover.New(handover.NewStore(runnerHandoverStoreDir(n.dir)), []sessionhost.Host{runnerSessionHost{dataDir: n.dir}}, hooks, hooks, handover.WithInstance(n.version))
 }
 
 // install takes over, for n, the generation the starting image kept, once, through the handover state
@@ -790,13 +814,7 @@ func (n runnerAdoption) install() bool {
 	store := handover.NewStore(runnerHandoverStoreDir(n.dir))
 	hooks := &runnerHooks{}
 	snap := pending.snap
-	recovery := handover.RunnerRecovery{Retrying: pending.retry,
-		Host: host, Logf: n.logf, Short: short, Session: runnerEntrySession, Restore: n.restore, Retire: func(conv string) { retireRunnerRecord(n.dir, conv) },
-		Retry: func() (*handover.Coordinator, error) {
-			hooks := &runnerHooks{}
-			return handover.New(store, []sessionhost.Host{host}, hooks, hooks, handover.WithInstance(n.version))
-		},
-	}
+	recovery := handover.NewRunnerRecovery(n, host, pending.retry)
 	report, attached, snap, err := recovery.Adopt(ctx, store, snap, pending.resume, pending.unpublished, n.version, n.hosts(host, snap), hooks, hooks)
 	accounted := map[string]bool{}
 	if err != nil {
@@ -804,20 +822,22 @@ func (n runnerAdoption) install() bool {
 	} else {
 		accounted = recovery.Install(ctx, snap, attached, &report, pending.resume)
 	}
-	if err == nil && recovery.PersistenceErr == nil {
+	storageErr := recovery.StorageErr()
+	open := err == nil && (storageErr != nil || n.record != nil && !n.record())
+	if err == nil && !open {
 		store.Installed()
 	}
-	if err == nil && recovery.PersistenceErr != nil {
-		n.logf("runner handover: readers restored with storage pending: %v", recovery.PersistenceErr)
+	if open {
+		n.logf("runner handover: readers restored, storage or records pending: %v", storageErr)
 	}
 	runnerHandover.Lock()
 	if tx := runnerHandover.tx; tx != nil {
 		for conv := range accounted {
 			tx.adopted[conv] = true
 		}
-		tx.done = recovery.PersistenceErr == nil && err == nil
+		tx.done = storageErr == nil && err == nil
 	}
-	if err == nil && recovery.PersistenceErr != nil {
+	if open {
 		runnerHandover.repair = handover.NewRepair(store, snap)
 	}
 	runnerHandover.adopting = false

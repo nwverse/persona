@@ -443,9 +443,8 @@ func recordRunners(ctx context.Context, keeper *assistantKeeper) {
 		frozen, repair := runnerHandover.frozen, runnerHandover.repair
 		runnerHandover.Unlock()
 		if runnerHandoverPossible() && !frozen {
-			recordRunnersOnce(keeper)
-			recordCompanionsOnce() // sessionhost_external.go
-			if repair != nil && repair.Finish() {
+			recorded := recordHosted(keeper)
+			if repair != nil && repair.Finish(recorded) {
 				runnerHandover.Lock()
 				if runnerHandover.repair == repair {
 					runnerHandover.repair = nil
@@ -456,7 +455,14 @@ func recordRunners(ctx context.Context, keeper *assistantKeeper) {
 	}
 }
 
-func recordRunnersOnce(keeper *assistantKeeper) {
+// recordHosted refreshes every hosted session's record and reports whether all of them are on disk.
+func recordHosted(keeper *assistantKeeper) bool {
+	runners := recordRunnersOnce(keeper)
+	return recordCompanionsOnce() && runners // sessionhost_external.go
+}
+
+func recordRunnersOnce(keeper *assistantKeeper) bool {
+	saved := true
 	liveAssistants.Range(func(k, _ any) bool {
 		p := k.(*assistantProc)
 		if !p.handoverCapable() || !p.registered() {
@@ -475,9 +481,11 @@ func recordRunnersOnce(keeper *assistantKeeper) {
 		// Handed over or ended meanwhile: the final word is not this one's.
 		if err := writeRunnerRecord(o.dir, rec, p.handoverCapable); err != nil {
 			o.logf("runner conv=%s: handover record: %v", short(p.id), err)
+			saved = false
 		}
 		return true
 	})
+	return saved
 }
 
 // handoverInventory is every registered, handover-capable conversation this process runs now, sorted.
@@ -766,7 +774,7 @@ func (n *Node) installRunnerAdoptions() {
 	adoption := runnerAdoption{dir: n.dir, version: n.Version, logf: n.logf,
 		restore: n.restoreRunner, hosts: func(h sessionhost.Host, snap sessionhost.Snapshot) []sessionhost.Host {
 			return handoverReadHosts(h, snap, herdr)
-		}}
+		}, record: func() bool { return recordHosted(n.keeper()) }}
 	if adoption.install() {
 		// One bounded retry before keeper adoption. Even if storage is still
 		// unavailable, verified streams can resume without confirming the update.

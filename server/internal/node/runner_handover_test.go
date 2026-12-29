@@ -923,7 +923,10 @@ func TestResidentConsecutiveReplay(t *testing.T) {
 				}}
 			adoption.install()
 		} else {
+			_ = os.Remove(runnerRecordPath(dir, id))
+			runnerRecords.Clear()
 			b.n.installRunnerAdoptions()
+			replayResident.Installed(t, dir, id)
 		}
 		adopted := b.n.keeper().adopt(b.n)
 		if len(adopted) != 1 {

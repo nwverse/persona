@@ -117,26 +117,27 @@ func decode(data []byte) (sessionhost.Snapshot, error) {
 	return s, nil
 }
 
-// Write seals s, writes it as its generation's file and then points current at it. It returns the sealed snapshot.
+// Write seals s, writes it as its generation's file and then points current at it. It returns the sealed snapshot,
+// with an error too: what could not be published can still be taken over in this process.
 // current moves only once the generation's file is on disk.
 func (st Store) Write(s sessionhost.Snapshot) (sessionhost.Snapshot, error) {
 	s = Seal(s)
 	if err := Validate(s); err != nil {
-		return sessionhost.Snapshot{}, err
+		return s, err
 	}
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
-		return sessionhost.Snapshot{}, fmt.Errorf("handover: encode snapshot: %w", err)
+		return s, fmt.Errorf("handover: encode snapshot: %w", err)
 	}
 	if err := writeAtomic(st.genPath(s.Generation), append(data, '\n')); err != nil {
-		if backup := st.spare(s); backup != nil {
+		if backup := st.retain(s); backup != nil {
 			err = errors.Join(err, backup)
 		}
-		return sessionhost.Snapshot{}, fmt.Errorf("%w: write generation %d: %w", ErrPublish, s.Generation, err)
+		return s, fmt.Errorf("%w: write generation %d: %w", ErrPublish, s.Generation, err)
 	}
-	_ = os.Remove(filepath.Join(st.dir, spareFile))
+	st.superseded()
 	if err := writeAtomic(filepath.Join(st.dir, currentFile), genText(s.Generation)); err != nil {
-		return sessionhost.Snapshot{}, fmt.Errorf("%w %d: %w", ErrPublish, s.Generation, err)
+		return s, fmt.Errorf("%w %d: %w", ErrPublish, s.Generation, err)
 	}
 	return s, nil
 }
