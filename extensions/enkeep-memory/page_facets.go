@@ -117,6 +117,7 @@ func entryBadge(t tr, e *entry.Entry) *wire.Badge {
 func entryRow(t tr, e *entry.Entry, exits []string, back page) wire.Component {
 	p := back
 	p.Open = "e:" + e.ID
+	p.ESub, p.RSub = "", ""
 	title := short(e.Shown(), 90)
 	if title == "" {
 		title = e.ID

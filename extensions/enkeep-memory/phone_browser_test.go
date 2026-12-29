@@ -24,6 +24,35 @@ func addSyntheticEntries(a *app, n int) {
 	}
 }
 
+func phoneLazyApp(t *testing.T, n int) *app {
+	t.Helper()
+	a := v4App(t)
+	addSyntheticEntries(a, n)
+	a.c.St.Lock()
+	for _, e := range a.c.St.S.Entries {
+		e.Evidence = []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/synthetic", Role: "user", Quote: "synthetic quote"}}
+	}
+	if err := a.c.St.Save(); err != nil {
+		a.c.St.Unlock()
+		t.Fatal(err)
+	}
+	if _, err := a.c.St.MigrateToSplit(store.SplitMigrateOptions{}); err != nil {
+		a.c.St.Unlock()
+		t.Fatal(err)
+	}
+	a.c.St.Unlock()
+	_ = a.c.St.Close()
+	st, err := store.OpenWithOptions(a.c.St.Dir, store.OpenOptions{LazyEvidence: true, LazyLedgers: true, LazyMemberSummary: true, SlimServeEntries: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.c.St = st
+	a.c.St.Lock()
+	a.c.Publish()
+	a.c.St.Unlock()
+	return a
+}
+
 func viewItems(v *wire.View) []wire.Component {
 	var out []wire.Component
 	for _, s := range v.Sections {
@@ -170,8 +199,8 @@ func TestPhoneCurationStatusThreeStatesAndSharedDay(t *testing.T) {
 	if got := curationStatusAt(tr, a.c.St.S, "", false, false, now); !strings.Contains(got, "off") {
 		t.Fatalf("off status = %q", got)
 	}
-	if got := curationStatusAt(tr, a.c.St.S, "03:30", false, true, now); !strings.Contains(got, "catching up") {
-		t.Fatalf("running backfill status = %q, want catching up", got)
+	if got := curationStatusAt(tr, a.c.St.S, "03:30", false, true, now); !strings.Contains(got, "curating now") {
+		t.Fatalf("running backfill status = %q", got)
 	}
 	a.c.St.Lock()
 	a.c.St.S.Runs[0].Period = "2026-12-28"
@@ -249,10 +278,10 @@ func TestPhoneCheckSelectionStillUsesScoreOrder(t *testing.T) {
 func TestPhoneEvidenceOrderSelfThenOthersThenNotes(t *testing.T) {
 	a := v4App(t)
 	ev := []entry.Evidence{
-		{Source: entry.SrcAssistant, Who: entry.WhoSelf, Day: "2026-01-01", Quote: "self-old"},
+		{Source: entry.SrcAssistant, Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement, Day: "2026-01-01", Quote: "self-old"},
 		{Source: entry.SrcMemory, Who: entry.WhoSelf, Day: "2026-12-31", Quote: "memory-new"},
 		{Source: entry.SrcChat, Who: "person:other", Day: "2026-12-01", Quote: "other"},
-		{Source: entry.SrcAssistant, Who: entry.WhoSelf, Day: "2026-02-01", Quote: "self-new"},
+		{Source: entry.SrcAssistant, Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement, Day: "2026-02-01", Quote: "self-new"},
 	}
 	secs := evidenceSections(tr{en: true}, a.c.St.S, ev, "", "Evidence")
 	var got []string
@@ -269,17 +298,141 @@ func TestPhoneEvidenceOrderSelfThenOthersThenNotes(t *testing.T) {
 	}
 }
 
+func TestPhoneActionsFromClickKeepNavigationState(t *testing.T) {
+	a := v4App(t)
+	addSyntheticEntries(a, 120)
+	start := page{Tab: tabFacets, Facet: string(entry.Workflow)}
+	_, p := act(t, a, start, "entry:search", map[string]string{"q": "synthetic"}, "en")
+	if p.Query != "synthetic" || p.Sub != "" {
+		t.Fatalf("search state = %+v", p)
+	}
+	_, p = act(t, a, p, "facet:next", nil, "en")
+	if p.Sub != "40" {
+		t.Fatalf("facet next fallback offset = %q, want 40", p.Sub)
+	}
+	deleted := page{Tab: tabFacets, Show: "deleted", Query: "private", Sub: "80", FSub: "40", ESub: "20"}
+	_, p = act(t, a, deleted, "tab", map[string]string{"tab": tabFacets}, "en")
+	if p.Show != "" || p.Query != "" || p.Sub != "" || p.FSub != "" || p.ESub != "" {
+		t.Fatalf("tab switch carried stale state: %+v", p)
+	}
+	v, _ := render(t, a, p, "en")
+	if len(v.Sections) == 0 || strings.Contains(fmt.Sprint(v), "Deleted memories") {
+		t.Fatalf("reset tab did not leave the deleted page: %+v", v)
+	}
+}
+
+func TestPhoneEvidenceNextFromDetailReaches45(t *testing.T) {
+	a := v4App(t)
+	ev := make([]entry.Evidence, 45)
+	for i := range ev {
+		ev[i] = entry.Evidence{Source: entry.SrcAssistant, Ref: "chats/persona-synthetic", Day: "2026-12-22", Authority: entry.AuthDirectSelfStatement, Role: "user", Quote: fmt.Sprintf("synthetic quote %d", i)}
+	}
+	a.c.St.Lock()
+	a.c.St.S.Entries["e-evidence"] = &entry.Entry{ID: "e-evidence", Facet: entry.Interaction, Text: "synthetic evidence entry", Status: entry.Stable, Evidence: ev}
+	a.c.St.Unlock()
+	s := page{Tab: tabFacets, Facet: string(entry.Interaction), Open: "e:e-evidence"}
+	for _, want := range []string{"20", "40"} {
+		_, s = act(t, a, s, "evidence:next", nil, "en")
+		if s.ESub != want || s.Sub != "" {
+			t.Fatalf("evidence state = %+v, want ESub %s and list Sub untouched", s, want)
+		}
+	}
+	v, _ := render(t, a, s, "en")
+	raw, _ := json.Marshal(v)
+	if !strings.Contains(string(raw), "synthetic quote 44") {
+		t.Fatalf("last evidence quote 44 missing from final page")
+	}
+}
+
+func TestPhoneSpeakerSevenCasesUseOwnerClassifier(t *testing.T) {
+	a := v4App(t)
+	cases := []struct {
+		name string
+		ev   entry.Evidence
+		want string
+	}{
+		{"owner", entry.Evidence{Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement}, "you"},
+		{"other", entry.Evidence{Who: "person:other", Speaker: "Alice", Role: "other"}, "Alice"},
+		{"reported", entry.Evidence{Who: "person:other", Speaker: "Bob", Reported: true}, "reported · Bob"},
+		{"assistant", entry.Evidence{Role: "assistant"}, "assistant role, not you"},
+		{"automated", entry.Evidence{Who: entry.WhoSelf, Authority: entry.AuthAutomatedDispatch}, "automated dispatch, not your words"},
+		{"unverified", entry.Evidence{Who: entry.WhoSelf}, "source unverified"},
+		{"note", entry.Evidence{Source: entry.SrcMemory, Who: entry.WhoSelf}, "assistant note (not your words)"},
+	}
+	for _, tc := range cases {
+		if got := evidenceSpeaker(tr{en: true}, a.c.St.S, tc.ev); !strings.Contains(got, tc.want) {
+			t.Errorf("%s speaker = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestPhoneCurationEightStatesAndFourSurfaces(t *testing.T) {
+	a := v4App(t)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	a.c.St.Lock()
+	a.c.St.S.Runs = []*store.Run{{Kind: "daily", Period: "2026-12-22", Finished: "2026-12-23T04:14:00Z"}}
+	a.c.St.Unlock()
+	tr := tr{en: true}
+	for _, tc := range []struct {
+		name, want, dailyAt string
+		paused, running     bool
+		modelPause          bool
+	}{
+		{"running", "curating now", "03:30", false, true, false},
+		{"paused", "paused", "03:30", true, false, false},
+		{"off", "off", "", false, false, false},
+		{"model", "waiting for the model", "03:30", false, false, true},
+		{"first", "waiting for the next automatic run", "03:30", false, false, false},
+		{"stalled", "stalled", "03:30", false, false, false},
+	} {
+		savedRuns := a.c.St.S.Runs
+		a.c.St.S.ModelPause = nil
+		if tc.name == "first" {
+			a.c.St.S.Runs = nil
+		}
+		if tc.modelPause {
+			a.c.St.S.ModelPause = &store.ModelPause{}
+		}
+		if got := curationStatusAt(tr, a.c.St.S, tc.dailyAt, tc.paused, tc.running, now); !strings.Contains(got, tc.want) {
+			t.Errorf("%s status = %q, want %q", tc.name, got, tc.want)
+		}
+		a.c.St.S.Runs = savedRuns
+	}
+	a.c.St.S.ModelPause = nil
+	a.c.St.S.Runs[0].Finished = now.Add(-time.Hour).Format(time.RFC3339)
+	if got := curationStatusAt(tr, a.c.St.S, "03:30", false, false, now); !strings.Contains(got, "catching up") {
+		t.Fatalf("backlog status = %q", got)
+	}
+	a.c.St.S.Runs[0].Period = "2026-12-29"
+	if got := curationStatusAt(tr, a.c.St.S, "03:30", false, false, now); !strings.Contains(got, "automatic curation is on") {
+		t.Fatalf("normal status = %q", got)
+	}
+
+	a.c.St.S.Runs[0].Period = "2026-12-22"
+	want := "Curated through 2026-12-22; automatic curation is on; earlier days are still catching up"
+	home := a.homeHeader(tr, a.c.St.S)
+	profile := a.profilePage(tr, a.c.St.S, &profile.Summary{})
+	portrait := a.portraitPage(tr, a.c.St.S)
+	card := a.todayCard(tr, a.c.St.S, 6)
+	for name, raw := range map[string]any{"home": home, "profile": profile, "portrait": portrait, "today": card} {
+		b, _ := json.Marshal(raw)
+		if !strings.Contains(string(b), want) {
+			t.Errorf("%s does not carry shared status %q: %s", name, want, b)
+		}
+	}
+}
+
 func TestPhoneSearchP95Synthetic32k(t *testing.T) {
 	if os.Getenv("PHONE_SEARCH_BENCH") == "" {
 		t.Skip("set PHONE_SEARCH_BENCH=1 in the managed CI slot")
 	}
-	a := v4App(t)
-	addSyntheticEntries(a, 32000)
-	s := page{Tab: tabFacets, Facet: string(entry.Workflow), Query: "synthetic"}
+	a := phoneLazyApp(t, 32000)
+	s := page{Tab: tabFacets, Facet: string(entry.Workflow)}
 	var ds []time.Duration
 	for i := 0; i < 30; i++ {
 		start := time.Now()
-		render(t, a, s, "en")
+		_, next := act(t, a, s, "entry:search", map[string]string{"q": "synthetic"}, "en")
+		s = next
 		ds = append(ds, time.Since(start))
 	}
 	sort.Slice(ds, func(i, j int) bool { return ds[i] < ds[j] })
