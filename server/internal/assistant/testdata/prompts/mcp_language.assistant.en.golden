@@ -4397,8 +4397,7 @@
           "type": "object"
         },
         "retry_rework": {
-          "type": "string",
-          "description": "Retry only the unsent round with the key from todo_get"
+          "type": "string"
         },
         "rework_kind": {
           "type": "string",
@@ -4666,7 +4665,7 @@
           "properties": {
             "reason": {
               "type": "string",
-              "description": "why override a failed review"
+              "description": "why override"
             }
           }
         },

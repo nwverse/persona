@@ -60,8 +60,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
     },
     "stage": {"type": "object"},
     "retry_rework": {
-      "type": "string",
-      "description": "Retry only the unsent round with the key from todo_get"
+      "type": "string"
     },
     "rework_kind": {
       "type": "string",
@@ -201,7 +200,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
       "properties": {
         "reason": {
           "type": "string",
-          "description": "why override a failed review"
+          "description": "why override"
         }
       }
     },
