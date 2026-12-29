@@ -663,9 +663,11 @@ func TestServedPublishContinuousChangesInstallLatestAndNotifyOnce(t *testing.T) 
 
 func TestServedPublishDayRolloverAndColdStart(t *testing.T) {
 	a, _, now := newServedPublishApp(t, 5)
+	a.servedChanged(false, "curate")
 	if res := readServedPage(t, a, memsrc.Params{}); len(res.Entries) == 0 {
 		t.Fatal("cold start returned an empty page")
 	}
+	a.waitWarmPool()
 	first := a.publishedServed("")
 	if first == nil || first.params.AsOfDay != "2026-12-25" {
 		t.Fatalf("cold-start served day = %+v", first)
@@ -714,8 +716,24 @@ func TestServedPublishDayRolloverAndColdStart(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if !a.memoryNotify.waitIdle(ctx) || notifications.Load() == 0 {
-		t.Fatalf("day rollover did not notify Hub: notifications=%d", notifications.Load())
+	if !a.memoryNotify.waitIdle(ctx) || notifications.Load() != 1 {
+		t.Fatalf("day rollover notification count = %d, want 1", notifications.Load())
+	}
+
+	// A late build for yesterday must not notify as today's installed set.
+	a.pubMu.Lock()
+	p := &a.servedPub
+	p.want, p.floor = 1, 0
+	p.published = nil
+	p.notifiedVersion, p.notifiedDay = 0, "2026-12-24"
+	p.reason = "curate"
+	a.pubMu.Unlock()
+	stale := &servedBuild{version: 1, day: "2026-12-25", inputs: make(chan struct{}), done: make(chan struct{})}
+	a.runServedBuild(stale)
+	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !a.memoryNotify.waitIdle(ctx) || notifications.Load() != 1 {
+		t.Fatalf("stale day build sent a Hub notification: count=%d", notifications.Load())
 	}
 }
 

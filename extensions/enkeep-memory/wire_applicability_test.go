@@ -967,7 +967,12 @@ func TestAppWireApplicabilityAuditTracksPoolsSeparatelyAndMonotonicSnapshots(t *
 
 	// Epoch read before a new Publish + clear: a write carrying (oldEpoch, newSeq=3)
 	// must be rejected, and the next real read must record snapshot 3 normally.
-	a.c.OnPublish = func(*store.State) { a.invalidateMemoryCaches() }
+	a.c.OnPublish = func(*store.State) {
+		// Keep this audit-board test focused on explicit 4096B reads; do not
+		// start the publisher's unrelated default-room warm build.
+		a.c.OnPublish = nil
+		a.invalidateMemoryCaches()
+	}
 	prePublishEpoch := a.wireAuditEpoch.Load()
 	a.c.St.Lock()
 	a.c.St.S.Entries["e-botanical-third"] = &entry.Entry{
