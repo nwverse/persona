@@ -344,3 +344,27 @@ func TestAdmissionPostgresLostReply(t *testing.T) {
 		t.Fatalf("committed=%t sends=%d runs=%+v", store.committed, host.sendCount(), runs)
 	}
 }
+
+func TestAdmissionRetryWaitsForStoredDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sc := &Schedule{}
+		start := time.Now()
+		deadline := start.Add(time.Second)
+		// The wall clock falls behind the timer while the first wait is armed.
+		wall := func() time.Time {
+			now := time.Now()
+			if now.After(start) {
+				return now.Add(-time.Millisecond)
+			}
+			return now
+		}
+		if err := sc.waitRetryUntil(t.Context(), "task", deadline, nil, wall); err != nil || !wall().Equal(deadline) {
+			t.Fatalf("claim woke at %v, want %v, error=%v", wall(), deadline, err)
+		}
+		idle := make(chan struct{})
+		close(idle)
+		if err := sc.waitRetryUntil(t.Context(), "task", deadline.Add(time.Minute), idle, wall); err != nil || !wall().Equal(deadline) {
+			t.Fatalf("explicit wake was delayed: %v", err)
+		}
+	})
+}
