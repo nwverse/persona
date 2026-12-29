@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -376,8 +377,8 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 		start.beforeFirstMessage(ctx, pane)
 		// Typed once, then checked in the background until the agent is seen taking it (workagent_first.go, #11345).
 		if err := n.workAgentFirst(ctx, pane, id, herdrName, prompt); err != nil {
-			if _, ok := engineHistoryOf(ctx); ok && !maybeDelivered(err) {
-				n.state.setEngineHistory(id, nil)
+			if _, ok := modelswitch.EngineHistoryOf(ctx); ok && !maybeDelivered(err) {
+				n.state.transferEngineHistory(id, nil)
 			}
 			return nil, fmt.Errorf("send first message: %w", err)
 		}
@@ -721,7 +722,7 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 			},
 			OnceID:      opts.OnceID,
 			Steer:       opts.Steer,
-			EchoSession: msg.EchoSession,
+			EchoSession: wireids.SessionID(msg.EchoSession),
 			Source:      msg.Source,
 		})
 		if err != nil {
@@ -819,7 +820,7 @@ func (o agyPaneOwner) Send(ctx context.Context, b agentexec.Binding, req agentex
 				beforeQueued = len(nodekit.ParseAgyQueuedLines(screen))
 			}
 		}
-		if req.EchoSession != "" && req.EchoSession != agyAgent+"-"+n.agyConversation(id, a.PaneID) {
+		if req.EchoSession != "" && string(req.EchoSession) != agyAgent+"-"+n.agyConversation(id, a.PaneID) {
 			return refusal(proto.CodeStaleRoute, i18n.T(i18n.From(ctx), "rpc-errors.agent_stopped"), map[string]any{"delivered": "none"})
 		}
 		if err := n.promptWorkAgent(ctx, id, a.PaneID, text, beforeScreen); err != nil {
@@ -833,7 +834,7 @@ func (o agyPaneOwner) Send(ctx context.Context, b agentexec.Binding, req agentex
 	clientMsgID := string(req.ClientMsgID)
 	if clientMsgID != "" && !nodeassistant.IsSyntheticSegmentMsgID(clientMsgID) {
 		after := n.agyEchoBase(id, a.PaneID)
-		if err := n.sendWithEcho(cmp.Or(req.EchoSession, id), clientMsgID, rawText, len(req.Images), after, req.Source, nil, send); err != nil {
+		if err := n.sendWithEcho(cmp.Or(string(req.EchoSession), id), clientMsgID, rawText, len(req.Images), after, req.Source, nil, send); err != nil {
 			return agentexec.SendAnswer{}, err
 		}
 	} else if err := send(); err != nil {

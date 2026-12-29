@@ -224,8 +224,8 @@ both `persona_without_lark` and `persona_core_only` builds.
 | B-L01 | all/lark.go | cliport.Provider.NewConnector | Publish the connector for the selected profile. |
 | A-L02 | all/node/lark.go | init, larkgateport.Provide, larkgate.New | Install one stateless rule set on the node. |
 | B-L13 | extensions/lark/program.go | Program, Run | Serve the one status page over the extension protocol. Neither has a caller in the server. |
-| B-L13 | module.go | NewModule, Module.Info, Module.Register, h.AddHubRoute | One registration loop for the four manifest routes under /api/v1/assistant/feishu. |
-| B-L11 | module.go | routeCompanions=core.putCompanions, routeNotices=core.getNotices | PUT companions replaces the list. GET notices follows one boot and sequence. |
+| B-L13 | module.go | NewModule, Module.Info, Module.Register, h.AddHubRoute | One registration loop for the five manifest routes under /api/v1/assistant/feishu. |
+| B-L11 | module.go | routeCompanions=core.putCompanions, routeCompanionList=core.getCompanions, routeNotices=core.getNotices | PUT companions replaces the list, GET reads it. GET notices follows one boot and sequence. |
 | B-L11 | module.go | routeNoticesAction=core.postNoticesAction, routeWorkbenchPost=core.postWorkbench | POST notices/action or workbench through the request layer. Approvals stay in the owner chat. |
 
 ### Bot event delivery
@@ -527,3 +527,14 @@ shared bot handler's event switch is listed too. The test reads all of `server/i
 A new manager file fails it by name, by import or by declaration, including the types in its signatures and fields, so
 renaming a file does not hide it. A migration that creates a Lark table also needs an owner.
 Update the tables in the same PR that moves or removes a source. Check both old and new paths before transferring state.
+
+## Successor wiring entries
+
+The verified-successor source rule, owner-gated connector registration and pre-handover token check added for the
+sync handover; the candidate stays unregistered in production.
+
+| Step | File | Entries | Responsibility and handoff |
+| --- | --- | --- | --- |
+| B-L05 | extmgr/larksync_host.go | larkSyncHost.SyncSuccessor, Manager.successorRule, wireSuccessor.VerifyToken, wireSuccessor.Stop, wireSuccessor.Start, wireSuccessor.Records, Manager.savedSyncOwner, syncRuntime.Record, syncRuntime.Proc, syncRuntime.Apply, syncRuntime.StopRuntime, syncRuntime.Backend, syncRuntime.VerifyToken, Manager.stopSyncSuccessor | Answer the sync service's successor port through the normal runtime, storage run and connector paths; the rule only reads the saved owner and verified source. |
+| B-L13 | all/lark.go | botport.Provider.SyncSuccessor, larksyncwire.SyncSuccessorDecl.Capability, larksyncwire.SyncSuccessorDecl.ExtensionID, larksyncwire.SyncSuccessorDecl.ConnectorID, larksyncwire.SuccessorExtensionID, larksyncwire.SuccessorConnectorID, larkext.Program | Declare the successor extension and connector once, from the Lark module composition. |
+| B-L03 | larksync/service_switch.go | syncRecords.RecordsCommit | Adapt the host wire records to the extension store's commit batch during the handover copy. |

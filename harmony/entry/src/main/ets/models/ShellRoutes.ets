@@ -37,6 +37,11 @@ import { assistantCardResource } from './AssistantCardLinks';
 
 const sectionSpaces: readonly string[] = ['persona', 'agents', 'inbox', 'settings', 'projects', 'todo', 'knowledge', 'health', 'devices', 'schedules', 'recordings', 'applications', 'overview', 'resources'];
 
+interface SavedNavigationEntry {
+  payload: string;
+  valid?: () => boolean;
+}
+
 interface ShellRoutesHost {
   model: () => ClientModel;
   wide: () => boolean;
@@ -93,6 +98,10 @@ export class ShellRoutes {
   @Trace startSearchInAgents: boolean = false;
   @Trace pendingSearchHit: string = '';
   pendingSearchTarget: string = '';
+  private inFlightLinkKey: string = '';
+  private inFlightLinkIntent: number = -1;
+  private inFlightLinkOwner: ClientModel | undefined = undefined;
+  private inFlightLinkStack: NavPathStack | undefined = undefined;
   rowVisibility: Map<string, number> = new Map();
   @Trace readerAddress: string = '';
   @Trace readerTitle: string = '';
@@ -127,14 +136,19 @@ export class ShellRoutes {
   paths: Map<string, NavPathStack> = new Map();
   private previousPrimary: number = 0;
   activeScope: string = '';
+  private activeOwner: ClientModel | undefined = undefined;
   private restoring: number = 0;
   savePathDebounceMs: number = 350;
   private savePathTimer: number = -1;
+  private saveTimerToken: number = 0;
   private pendingSaveOwner: ClientModel | undefined = undefined;
   private pendingSaveScope: string = '';
+  private pendingSaveSection: number = 0;
   private pendingSaveGeneration: number = -1;
-  private lastSavedScope: string = '';
-  private lastSavedPayload: string = '';
+  private pendingSaveValid: (() => boolean) | undefined = undefined;
+  private pendingSaveWrite: ((value: string) => Promise<void>) | undefined = undefined;
+  private lastSavedByScope: Map<string, SavedNavigationEntry> = new Map();
+  private static inFlightNavWrites: Map<string, Promise<void>> = new Map();
   private readonly pendingFlushCallback: () => void = (): void => { this.flushSavedPath(); };
   @Trace pendingInboxHandoff: string = '';
   @Trace meetingServices:NativeMeetingServices=nativeMeetingServices;
@@ -371,8 +385,31 @@ export class ShellRoutes {
       item.extensionId === HEALTH_EXTENSION_ID && item.uiId === HEALTH_EXTENSION_HOME_UI_ID);
     return entry && this.applications.accepts(entry) ? entry : undefined;
   }
+  private dismissDeletedDestination(name: string, param: Object): void {
+    const last = this.stack.size() - 1;
+    if (last < 0 || !['conversation', 'assistant', 'session'].includes(name) ||
+      this.activeChild !== this.childKey(name, param) || this.stack.getAllPathName()[last] !== name ||
+      this.stack.getParamByIndex(last) !== param) return;
+    this.routeRevision++;
+    this.activeChild = '';
+    this.shownName = '';
+    this.shownParam = '';
+    this.detailRoute = '';
+    this.detailSelection = '';
+    this.chatReady = false;
+    this.detailOwner = undefined;
+    if (last > 0) this.stack.popToIndex(last - 1);
+    else this.stack.clear();
+    this.savePath();
+    if (!this.stack.size() && this.model.section === 0) void this.openMain();
+  }
   onConversationDeleted(deletedId: string): void {
-    if ((this.detailModel.selected.session || this.detailModel.selected.id) === deletedId) void this.openMain();
+    const owner = this.detailModel, removed = owner.selected;
+    if (!deletedId || this.detailOwner !== owner || this.detailRoute !== this.activeChild ||
+      removed.session !== deletedId || !Wire.bool(removed.readData(), 'deleted')) return;
+    const previous = Wire.text(removed.readData(), 'previousKey');
+    if (!previous || this.detailSelection !== JSON.stringify([owner.scope(), previous])) return;
+    this.dismissDeletedDestination(this.shownName, this.shownParam);
   }
   onMachineRemoved(removedId: string): void {
     if (this.phoneSettingsMachine?.id === removedId) this.phoneSettingsMachine = undefined;
@@ -382,8 +419,59 @@ export class ShellRoutes {
     if ((this.shownName === 'session' || this.shownName === 'tools') && this.routeRow(this.shownParam).machine === removedId) void this.openMain();
     this.model.refresh().catch((): void => {});
   }
-  openReader(address: string, manager: string = ''): void {
+  private resolveReaderOwner(originOwner?: ClientModel): ClientModel {
+    if (originOwner) return originOwner;
+    if (
+      !this.phoneSettingsShown &&
+      !this.spacesShown &&
+      !this.activityVisible &&
+      this.shownName === 'settings' &&
+      NavigationContext.from(this.shownName, this.shownParam).scoped &&
+      this.detailModel !== this.model &&
+      this.detailOwner === this.detailModel
+    ) {
+      return this.detailModel;
+    }
+    return this.model;
+  }
+  private isScopedReaderOwner(owner: ClientModel): boolean {
+    return owner !== this.model || owner.isDetached();
+  }
+  private scopedSettingsTarget(owner: ClientModel): ResourceRow | undefined {
+    if (!owner.profile.id) return undefined;
+    const selected = owner.selected;
+    if (selected && selected.id && (!selected.group || selected.group === owner.profile.id)) {
+      if (selected.group === owner.profile.id && (!owner.profile.manager || selected.manager === owner.profile.manager)) {
+        return selected;
+      }
+      const copy = NavigationContext.rowFrom(JSON.stringify(selected));
+      copy.group = copy.group || owner.profile.id;
+      copy.manager = copy.manager || owner.profile.manager;
+      return copy;
+    }
+    const row = new ResourceRow(owner.profile.id, owner.profile.name || owner.profile.id, 'settings_detail');
+    row.group = owner.profile.id;
+    row.manager = owner.profile.manager;
+    return row;
+  }
+  openReader(address: string, manager: string = '', originOwner?: ClientModel): void {
     if (isPhoneConnectorSettingsLink(address)) { this.openPhoneConnectorSettings(); return; }
+    const owner = this.resolveReaderOwner(originOwner);
+    if (owner.profile.id && !owner.demo) {
+      const hubUrls: string[] = [owner.profile.baseUrl].concat(
+        owner.profile.addresses || [],
+        owner.profile.viaAddresses || []
+      );
+      const hubSettingsRoute = resolveSettingsRouteTarget(address, hubUrls, manager);
+      if (hubSettingsRoute) {
+        this.spacesShown = false;
+        this.phoneSettingsShown = false;
+        this.phoneSettingsDepth = -1;
+        const scoped = this.isScopedReaderOwner(owner);
+        this.openSettings(hubSettingsRoute, scoped, scoped ? this.scopedSettingsTarget(owner) : undefined);
+        return;
+      }
+    }
     const historyRoute = parseInboxHistoryRoute(address);
     if (historyRoute) {
       if (historyRoute.tab === 'history') this.openInboxHistory(historyRoute.focus || ''); else this.openSpace('inbox');
@@ -406,13 +494,48 @@ export class ShellRoutes {
     if (safe) { this.readerAddress = safe; this.readerTitle = readerHost(safe); this.readerShown = true; }
   }
   async restoreScope(): Promise<void> {
-    const scope = this.model.scope(); if (scope === this.activeScope) return;
+    const owner = this.model;
+    const scope = owner.scope();
+    if (scope === this.activeScope && (this.activeOwner === undefined || this.activeOwner === owner)) return;
     if (typeof this.flushSavedPath === 'function') this.flushSavedPath();
-    this.activeScope = scope; this.stack = this.paths.get(scope + ':' + this.model.section) || new NavPathStack(); this.navigationRestoredScope = ''; this.rowVisibility.clear(); const epoch = ++this.restoring, intent = this.navigationIntent; this.syncPhonePath();
+    this.lastSavedByScope?.delete(scope);
+    this.activeScope = scope; this.activeOwner = owner; this.stack = this.paths.get(scope + ':' + this.model.section) || new NavPathStack(); this.navigationRestoredScope = ''; this.rowVisibility.clear(); const epoch = ++this.restoring, intent = this.navigationIntent; this.syncPhonePath();
+    let generation = typeof owner.connectionGeneration === 'function' ? owner.connectionGeneration() : 0;
+    let pendingWrite = ShellRoutes.inFlightNavWrites.get(scope);
+    while (pendingWrite) {
+      try { await pendingWrite; } catch (err) {
+        console.warn('navigation:await_write_failed', err instanceof Error ? err.name : 'error');
+      }
+      if (epoch !== this.restoring) return;
+      if (this.model !== owner) {
+        this.activeScope = '';
+        this.activeOwner = undefined;
+        return;
+      }
+      if (owner.scope() !== scope) return;
+      if (typeof owner.connectionGeneration === 'function' && owner.connectionGeneration() !== generation) {
+        generation = owner.connectionGeneration();
+      }
+      const nextPending = ShellRoutes.inFlightNavWrites.get(scope);
+      pendingWrite = nextPending && nextPending !== pendingWrite ? nextPending : undefined;
+    }
     let view: Record<string, Object>;
-    try { view = Wire.parse(await this.model.loadView('navigation')); }
-    catch (_) { if (epoch === this.restoring && scope === this.model.scope()) { this.activeScope = ''; this.model.error = 'cache_unavailable'; } return; }
-    if (epoch !== this.restoring || scope !== this.model.scope()) return;
+    try { view = Wire.parse(await owner.loadView('navigation')); }
+    catch (_) {
+      if (epoch === this.restoring) {
+        this.activeScope = '';
+        this.activeOwner = undefined;
+        if (this.model === owner && scope === owner.scope()) owner.error = 'cache_unavailable';
+      }
+      return;
+    }
+    if (epoch !== this.restoring) return;
+    if (this.model !== owner) {
+      this.activeScope = '';
+      this.activeOwner = undefined;
+      return;
+    }
+    if (scope !== owner.scope()) return;
     if (intent === this.navigationIntent) this.model.section = Math.max(0, Math.min(sectionSpaces.length - 1, Wire.number(view, 'section')));
     Wire.rows(view, 'tabs').forEach((tab: Record<string, Object>): void => {
       const key = scope + ':' + Wire.number(tab, 'index');
@@ -487,7 +610,7 @@ export class ShellRoutes {
     this.model.pairingLink = '';
     this.host.openSheet('connect', 'manual', link);
   }
-  private buildNavigationPayload(scope: string): string {
+  private buildNavigationPayload(scope: string, section: number): string {
     const tabs: Record<string, Object>[] = [];
     for (let index = 0; index < sectionSpaces.length; index++) {
       const stack = this.paths.get(scope + ':' + index);
@@ -496,21 +619,113 @@ export class ShellRoutes {
         routes.push(Wire.payload(['name', 'param'], [name, stack.getParamByIndex(position) as string || ''])));
       tabs.push(Wire.payload(['index', 'routes'], [index, routes]));
     }
-    return JSON.stringify(Wire.payload(['section', 'tabs'], [this.model.section, tabs]));
+    return JSON.stringify(Wire.payload(['section', 'tabs'], [section, tabs]));
   }
 
-  private commitNavigationPayload(owner: ClientModel, scope: string, generation: number): void {
-    if (this.model !== owner || this.navigationRestoredScope !== scope || owner.scope() !== scope) return;
-    if (typeof owner.owns === 'function' && !owner.owns(generation, scope)) return;
-    const payload = this.buildNavigationPayload(scope);
-    if (scope === this.lastSavedScope && payload === this.lastSavedPayload) return;
-    this.lastSavedScope = scope;
-    this.lastSavedPayload = payload;
-    owner.saveView('navigation', payload).catch((): void => {
-      if (this.lastSavedScope === scope && this.lastSavedPayload === payload) {
-        this.lastSavedPayload = '';
+  private enqueueScopeWrite(scope: string, run: () => Promise<void>): void {
+    const prev = ShellRoutes.inFlightNavWrites.get(scope);
+    const step = (): Promise<void> => {
+      try {
+        return run().catch((): void => {});
+      } catch (_) {
+        return Promise.resolve();
       }
-      if (this.model === owner && owner.scope() === scope) owner.error = 'failed';
+    };
+    const next: Promise<void> = prev ? prev.then(step, step) : step();
+    ShellRoutes.inFlightNavWrites.set(scope, next);
+    void next.then((): void => {
+      if (ShellRoutes.inFlightNavWrites.get(scope) === next) {
+        ShellRoutes.inFlightNavWrites.delete(scope);
+      }
+    });
+  }
+
+  private hasValidSavedPayload(scope: string, payload: string): boolean {
+    const cached = this.lastSavedByScope.get(scope);
+    if (!cached) return false;
+    if (cached.valid && !cached.valid()) {
+      this.lastSavedByScope.delete(scope);
+      return false;
+    }
+    return cached.payload === payload;
+  }
+
+  private recordSavedScopePayload(scope: string, payload: string, valid?: () => boolean): void {
+    if (this.lastSavedByScope.size >= 32 && !this.lastSavedByScope.has(scope)) {
+      const oldest = this.lastSavedByScope.keys().next();
+      if (!oldest.done) this.lastSavedByScope.delete(oldest.value);
+    }
+    const entry: SavedNavigationEntry = { payload: payload, valid: valid };
+    this.lastSavedByScope.set(scope, entry);
+  }
+
+  private commitNavigationPayload(
+    owner: ClientModel,
+    scope: string,
+    section: number,
+    generation: number,
+    leaseValid: (() => boolean) | undefined,
+    leaseWrite: ((value: string) => Promise<void>) | undefined
+  ): void {
+    if (this.model !== owner) return;
+    const sameScopeAndGen = this.navigationRestoredScope === scope &&
+      owner.scope() === scope &&
+      (typeof owner.owns !== 'function' || owner.owns(generation, scope));
+    if (sameScopeAndGen) {
+      if (leaseValid && !leaseValid()) {
+        this.lastSavedByScope.delete(scope);
+        return;
+      }
+      const payload = this.buildNavigationPayload(scope, owner.section);
+      if (this.hasValidSavedPayload(scope, payload)) return;
+      this.recordSavedScopePayload(scope, payload, leaseValid);
+      this.enqueueScopeWrite(scope, (): Promise<void> => {
+        if (leaseValid && !leaseValid()) {
+          if (this.lastSavedByScope.get(scope)?.payload === payload) {
+            this.lastSavedByScope.delete(scope);
+          }
+          return Promise.resolve();
+        }
+        if (!leaseWrite && (this.model !== owner || owner.scope() !== scope)) {
+          if (this.lastSavedByScope.get(scope)?.payload === payload) {
+            this.lastSavedByScope.delete(scope);
+          }
+          return Promise.resolve();
+        }
+        return (leaseWrite ? leaseWrite(payload) : owner.saveView('navigation', payload)).catch((): void => {
+          if (this.lastSavedByScope.get(scope)?.payload === payload) {
+            this.lastSavedByScope.delete(scope);
+          }
+          if (this.model === owner && owner.scope() === scope && (!leaseValid || leaseValid())) {
+            owner.error = 'failed';
+          }
+        });
+      });
+      return;
+    }
+    // Scope or connection generation changed during the 350ms debounce window (e.g., rapid
+    // hub/profile switch): serialize once at flush time using oldScope's intact paths +
+    // captured section, and persist ONLY through its scope-pinned, forget-fenced lease.
+    if (!leaseValid || !leaseWrite) return;
+    if (!leaseValid()) {
+      this.lastSavedByScope.delete(scope);
+      return;
+    }
+    const payload = this.buildNavigationPayload(scope, section);
+    if (this.hasValidSavedPayload(scope, payload)) return;
+    this.recordSavedScopePayload(scope, payload, leaseValid);
+    this.enqueueScopeWrite(scope, (): Promise<void> => {
+      if (!leaseValid()) {
+        if (this.lastSavedByScope.get(scope)?.payload === payload) {
+          this.lastSavedByScope.delete(scope);
+        }
+        return Promise.resolve();
+      }
+      return leaseWrite(payload).catch((): void => {
+        if (this.lastSavedByScope.get(scope)?.payload === payload) {
+          this.lastSavedByScope.delete(scope);
+        }
+      });
     });
   }
 
@@ -518,35 +733,46 @@ export class ShellRoutes {
     if (typeof NavigationContext.unregisterPendingFlush === 'function') {
       NavigationContext.unregisterPendingFlush(this.pendingFlushCallback);
     }
+    this.saveTimerToken++;
     if (this.savePathTimer !== -1) {
       clearTimeout(this.savePathTimer);
       this.savePathTimer = -1;
     }
     const owner = this.pendingSaveOwner;
     const scope = this.pendingSaveScope;
+    const section = this.pendingSaveSection;
     const generation = this.pendingSaveGeneration;
+    const leaseValid = this.pendingSaveValid;
+    const leaseWrite = this.pendingSaveWrite;
     this.pendingSaveOwner = undefined;
     this.pendingSaveScope = '';
+    this.pendingSaveSection = 0;
     this.pendingSaveGeneration = -1;
+    this.pendingSaveValid = undefined;
+    this.pendingSaveWrite = undefined;
     if (!owner || !scope) return;
-    this.commitNavigationPayload(owner, scope, generation);
+    this.commitNavigationPayload(owner, scope, section, generation, leaseValid, leaseWrite);
   }
 
   disposeSavedPathTimer(): void {
     if (typeof NavigationContext.unregisterPendingFlush === 'function') {
       NavigationContext.unregisterPendingFlush(this.pendingFlushCallback);
     }
+    this.saveTimerToken++;
     if (this.savePathTimer !== -1) {
       clearTimeout(this.savePathTimer);
       this.savePathTimer = -1;
     }
     this.pendingSaveOwner = undefined;
     this.pendingSaveScope = '';
+    this.pendingSaveSection = 0;
     this.pendingSaveGeneration = -1;
+    this.pendingSaveValid = undefined;
+    this.pendingSaveWrite = undefined;
   }
 
   savePath(immediate: boolean = false): void {
-    if (this.activeScope !== this.model.scope()) this.restoreScope();
+    if (this.activeScope !== this.model.scope() || (this.activeOwner !== undefined && this.activeOwner !== this.model)) this.restoreScope();
     this.syncPhonePath(); this.navigationIntent++;
     const child = this.projectCatalog.createdSelection;
     if (child && !this.phonePath.some((name: string, i: number): boolean => name === 'project_tree' && this.stack.getParamByIndex(i) === child.key)) {
@@ -557,21 +783,29 @@ export class ShellRoutes {
     const key = scope + ':' + owner.section;
     if (this.navigationRestoredScope === scope || this.stack.size() || this.paths.has(key)) this.paths.set(key, this.stack);
     if (this.navigationRestoredScope !== scope) return;
+    const section = owner.section;
     const generation = typeof owner.connectionGeneration === 'function' ? owner.connectionGeneration() : 0;
+    const lease = typeof owner.captureView === 'function' ? owner.captureView('navigation') : undefined;
+    const leaseValid: (() => boolean) | undefined = lease ? lease.valid : undefined;
+    const leaseWrite: ((value: string) => Promise<void>) | undefined = lease ? lease.write : undefined;
     const debounceMs = typeof this.savePathDebounceMs === 'number' ? this.savePathDebounceMs : 0;
     if (immediate || debounceMs <= 0 || typeof this.commitNavigationPayload !== 'function') {
       if (typeof NavigationContext.unregisterPendingFlush === 'function') {
         NavigationContext.unregisterPendingFlush(this.pendingFlushCallback);
       }
+      this.saveTimerToken++;
       if (this.savePathTimer !== undefined && this.savePathTimer !== -1) {
         clearTimeout(this.savePathTimer);
         this.savePathTimer = -1;
       }
       this.pendingSaveOwner = undefined;
       this.pendingSaveScope = '';
+      this.pendingSaveSection = 0;
       this.pendingSaveGeneration = -1;
+      this.pendingSaveValid = undefined;
+      this.pendingSaveWrite = undefined;
       if (typeof this.commitNavigationPayload === 'function') {
-        this.commitNavigationPayload(owner, scope, generation);
+        this.commitNavigationPayload(owner, scope, section, generation, leaseValid, leaseWrite);
       } else {
         const tabs: Record<string, Object>[] = [];
         for (let index = 0; index < sectionSpaces.length; index++) {
@@ -587,14 +821,19 @@ export class ShellRoutes {
     }
     this.pendingSaveOwner = owner;
     this.pendingSaveScope = scope;
+    this.pendingSaveSection = section;
     this.pendingSaveGeneration = generation;
+    this.pendingSaveValid = leaseValid;
+    this.pendingSaveWrite = leaseWrite;
     if (typeof NavigationContext.registerPendingFlush === 'function') {
       NavigationContext.registerPendingFlush(this.pendingFlushCallback);
     }
     if (this.savePathTimer !== -1) {
       clearTimeout(this.savePathTimer);
     }
+    const token = ++this.saveTimerToken;
     this.savePathTimer = setTimeout((): void => {
+      if (token !== this.saveTimerToken) return;
       this.savePathTimer = -1;
       this.flushSavedPath();
     }, debounceMs) as number;
@@ -602,7 +841,7 @@ export class ShellRoutes {
   changeSection(index: number): void {
     if (typeof NavigationContext.notifyTransitionActivity === 'function') NavigationContext.notifyTransitionActivity(1500);
     this.pendingInboxHandoff = '';
-    if (this.activeScope !== this.model.scope()) this.restoreScope();
+    if (this.activeScope !== this.model.scope() || (this.activeOwner !== undefined && this.activeOwner !== this.model)) this.restoreScope();
     const leavingKey = this.model.scope() + ':' + this.model.section;
     if (this.navigationRestoredScope === this.model.scope() || this.stack.size() || this.paths.has(leavingKey)) {
       this.paths.set(leavingKey, this.stack);
@@ -700,11 +939,34 @@ export class ShellRoutes {
     } catch (error) { if (current()) root.reportError(error as Error); }
   }
   async openLinkedResource(row: ResourceRow, beforePush?: (destination:string) => boolean, hit: string = ''): Promise<void> {
-    const generation = this.model.connectionGeneration(), scope = this.model.scope(), source = this.activeChild;
+    const root = this.model, stack = this.stack, section = root.section, revision = this.routeRevision;
+    const generation = root.connectionGeneration(), scope = root.scope(), source = this.activeChild;
+    const candidate = this.routeTarget(row, false);
+    const candidateName = NavigationContext.destination(candidate);
+    const candidateParam = JSON.stringify(candidate);
+    const routeKey = (n: string, p: string): string => typeof this.childKey === 'function' ? this.childKey(n, p) : n + ':' + p;
+    const candidateKey = routeKey(candidateName, candidateParam);
+    const tentativeKey = JSON.stringify([generation, scope, section, revision, source, candidateKey, hit]);
+    if (this.inFlightLinkKey === tentativeKey && this.inFlightLinkIntent === this.navigationIntent &&
+      this.inFlightLinkOwner === root && this.inFlightLinkStack === stack) return;
+    const topIdx = this.stack.size() - 1;
+    if (topIdx >= 0 && typeof this.stack.getAllPathName === 'function' && typeof this.stack.getParamByIndex === 'function' &&
+      this.stack.getAllPathName()[topIdx] === candidateName &&
+      this.stack.getParamByIndex(topIdx) === candidateParam &&
+      this.activeChild !== candidateKey) {
+      return;
+    }
+    const intent = (this.navigationIntent || 0) + 1;
+    this.navigationIntent = this.inFlightLinkIntent = intent;
+    this.inFlightLinkKey = tentativeKey;
+    this.inFlightLinkOwner = root;
+    this.inFlightLinkStack = stack;
+    const current = (): boolean => this.model === root && root.owns(generation, scope) && this.stack === stack &&
+      root.section === section && this.routeRevision === revision && this.activeChild === source && this.navigationIntent === intent;
     try {
-      if (!['inbox', 'todo', 'knowledge', 'file', 'todo_source', 'todo_thread'].includes(row.kind)) await this.model.viewFor(row, row.kind === 'session');
-      if (!this.model.owns(generation, scope) || this.activeChild !== source) return;
-      const target = this.routeTarget(row, false), name = NavigationContext.destination(target), data = target.data();
+      if (!['inbox', 'todo', 'knowledge', 'file', 'todo_source', 'todo_thread'].includes(candidate.kind)) await root.viewFor(candidate, candidate.kind === 'session');
+      if (!current()) return;
+      const target = candidate, name = candidateName, data = target.data();
       if (beforePush && !beforePush(name)) return;
       this.chatReady = false; this.detailRoute = '';
       const handoff = target.kind === 'inbox' && Wire.bool(data, 'open_handoff');
@@ -716,7 +978,16 @@ export class ShellRoutes {
         this.pendingSearchTarget = this.hitIdentity(target);
       }
       this.stack.pushPath({ name: name, param: param }); this.savePath();
-    } catch (error) { if (this.model.owns(generation, scope) && this.activeChild === source) this.model.reportError(error as Error); }
+    } catch (error) { if (current()) root.reportError(error as Error); }
+    finally {
+      if (this.inFlightLinkIntent === intent && this.inFlightLinkKey === tentativeKey &&
+        this.inFlightLinkOwner === root && this.inFlightLinkStack === stack) {
+        this.inFlightLinkKey = '';
+        this.inFlightLinkIntent = -1;
+        this.inFlightLinkOwner = undefined;
+        this.inFlightLinkStack = undefined;
+      }
+    }
   }
 
   openMemoryDreamSource(name: string, param: Object, href: string): void {
@@ -891,7 +1162,7 @@ export class ShellRoutes {
   }
   private openResources(kind: string): void { this.model.listResources(kind); this.stack.pushPath({ name: 'resources', param: kind }); this.savePath(); }
   private normalizeSettingsPage(page: string): string { return resolveSettingsRouteTarget(page); }
-  openSettings(page: string, contextual: boolean = false): void { page = this.normalizeSettingsPage?.(page) ?? page; if (page === 'navigation_order') { this.spacesShown = false; this.phoneSettingsShown = false; this.host.openNavigationOrder(); return; } if (page === 'standing_authorizations') { this.spacesShown = false; this.phoneSettingsShown = false; this.host.openStandingAuth(); return; } if (page === 'assistant_notifications') { this.spacesShown = false; this.phoneSettingsShown = false; this.openInboxHistory(); return; } if (page === 'weekly_review') { this.spacesShown = false; this.phoneSettingsShown = false; this.host.openWeeklyReview(); return; } if (page === 'push_intercepts') { this.spacesShown = false; this.phoneSettingsShown = false; this.host.openPushIntercepts(); return; } if (page === 'owner_approval') { this.spacesShown = false; this.phoneSettingsShown = false; this.host.openOwnerApproval(); return; } const topIndex = this.stack.size() - 1; if (!contextual && topIndex >= 0 && this.stack.getAllPathName()[topIndex] === 'settings' && this.settingsKind(this.stack.getParamByIndex(topIndex) as Object) === page) { this.spacesShown = false; this.phoneSettingsShown = false; this.settingsPage = page; return; } if (page === 'appearance' || page === 'phone_agent_layout' || page === 'phone_look_layout') this.ensureAgentWorkspace(); this.settingsPage = page; this.stack.pushPath({ name: 'settings', param: NavigationContext.settings(page, contextual ? this.detailModel.selected : undefined) }); this.savePath(); }
+  openSettings(page: string, contextual: boolean = false, scopedTarget?: ResourceRow): void { page = this.normalizeSettingsPage?.(page) ?? page; if (page === 'navigation_order') { this.spacesShown = false; this.phoneSettingsShown = false; this.host.openNavigationOrder(); return; } if (page === 'standing_authorizations') { this.spacesShown = false; this.phoneSettingsShown = false; this.host.openStandingAuth(); return; } if (page === 'assistant_notifications') { this.spacesShown = false; this.phoneSettingsShown = false; this.openInboxHistory(); return; } if (page === 'weekly_review') { this.spacesShown = false; this.phoneSettingsShown = false; this.host.openWeeklyReview(); return; } if (page === 'push_intercepts') { this.spacesShown = false; this.phoneSettingsShown = false; this.host.openPushIntercepts(); return; } if (page === 'owner_approval') { this.spacesShown = false; this.phoneSettingsShown = false; this.host.openOwnerApproval(); return; } const topIndex = this.stack.size() - 1; if (!contextual && topIndex >= 0 && this.stack.getAllPathName()[topIndex] === 'settings' && !NavigationContext.from('settings', this.stack.getParamByIndex(topIndex) as string).scoped && this.settingsKind(this.stack.getParamByIndex(topIndex) as Object) === page) { this.spacesShown = false; this.phoneSettingsShown = false; this.settingsPage = page; return; } if (page === 'appearance' || page === 'phone_agent_layout' || page === 'phone_look_layout') this.ensureAgentWorkspace(); this.settingsPage = page; this.stack.pushPath({ name: 'settings', param: NavigationContext.settings(page, contextual ? (scopedTarget || this.detailModel.selected) : undefined) }); this.savePath(); }
   isAdminPage(page: string): boolean { return isAdminSettingsPage(page); }
   settingsLabel(page: string): string { return resolveSettingsLabelKey(page); }
   private settingsTitle(param: Object): string { const descriptor = NavigationContext.from('settings', param as string); return descriptor.scoped && ['extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog','model_purpose'].includes(descriptor.page) ? descriptor.row.title : tr(this.settingsLabel(descriptor.page)); }
@@ -1088,7 +1359,7 @@ export class ShellRoutes {
     this.stack.pushPath({ name: 'tools', param: param }); this.savePath();
   }
   retryRoot(): void {
-    if (this.navigationRestoredScope !== this.model.scope()) { this.activeScope = ''; this.model.error = ''; this.restoreScope(); }
+    if (this.navigationRestoredScope !== this.model.scope()) { this.activeScope = ''; this.activeOwner = undefined; this.model.error = ''; this.restoreScope(); }
     else if (this.model.connected) { this.model.error = ''; this.defaultMainAttempt = ''; this.model.refresh().then((): void => this.ensureMainDestination()); }
     else this.model.foregrounded();
   }
@@ -1293,7 +1564,14 @@ export class ShellRoutes {
       if (row.key() !== view.selected.key()) {
         await view.select(row, true, ownsRoute, name === 'session' ? ready : undefined);
       } else if (name === 'session' || name === 'conversation') { if (view.connected) view.showConversation(row); }
-      if (!ownsRoute() || view.selected.key() !== row.key()) return;
+      if (!ownsRoute()) return;
+      if (view.selected.key() !== row.key()) {
+        // A deletion can retire the destination during viewFor or the outgoing draft write.
+        if (row.kind === 'conversation' && typeof view.revisionConversationRow === 'function' && !view.revisionConversationRow(row)) {
+          this.dismissDeletedDestination(name, param);
+        }
+        return;
+      }
       ready();
       if (name === 'assistant' || name === 'settings' && descriptor.page === 'voice') view.watchDecisions(true);
     } catch (error) { if (revision === this.routeRevision && this.activeChild === key && this.model.owns(generation, scope)) this.model.reportError(error as Error); }
