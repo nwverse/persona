@@ -40,6 +40,7 @@ type agentWaitState struct {
 	NextAttemptAt  time.Time `json:"next_attempt_at,omitzero"`
 	LastError      string    `json:"last_error,omitempty"`
 	Fallback       bool      `json:"fallback,omitempty"`
+	RefusalPending bool      `json:"refusal_pending,omitempty"`
 	DialogNotified bool      `json:"dialog_notified,omitempty"`
 	// NotifySupervisor copies this linked wait's terminal result to the supervisor whose park the Agent adopted.
 	NotifySupervisor bool `json:"notify_supervisor,omitempty"`
@@ -671,19 +672,12 @@ func agentWaitReviewAt(t Todo, at time.Time) *TaskReview {
 func (s *Service) finishAgentWait(ctx context.Context, id string, at time.Time, now time.Time, defaultOutcome string) (string, bool, error) {
 	var outcome string
 	_, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		idx := -1
-		for i := len(v.Reviews) - 1; i >= 0; i-- {
-			if v.Reviews[i].At.Equal(at) && v.Reviews[i].AgentWait != nil {
-				idx = i
-				break
-			}
-		}
-		if idx < 0 {
+		p := agentWaitReviewAt(Todo{Supervision: v}, at)
+		if p == nil {
 			return false
 		}
-		p := &v.Reviews[idx]
 		first := p.AgentWait.WakeSentAt.IsZero()
-		current := idx == len(v.Reviews)-1
+		current := p == &v.Reviews[len(v.Reviews)-1]
 		wasParked := current && (v.State == reviewParked || v.State == reviewPending)
 		if p.AgentWait.Outcome == "" && defaultOutcome != "" {
 			p.AgentWait.Outcome = defaultOutcome
@@ -710,13 +704,8 @@ var errAgentWaitTransient = errors.New("agent wake is not deliverable yet")
 
 func (s *Service) updateAgentWait(ctx context.Context, id string, at time.Time, change func(*TaskReview) bool) (Supervision, bool, error) {
 	return s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		for i := len(v.Reviews) - 1; i >= 0; i-- {
-			p := &v.Reviews[i]
-			if p.At.Equal(at) && p.AgentWait != nil {
-				return change(p)
-			}
-		}
-		return false
+		p := agentWaitReviewAt(Todo{Supervision: v}, at)
+		return p != nil && change(p)
 	})
 }
 
@@ -795,7 +784,10 @@ func (s *Service) agentWaitSupervisorFallback(ctx context.Context, id string, at
 		}
 		g.Detail = agentWaitFallbackPrefix + w.LastError
 		if w.Outcome == agentWaitOutcomeTimeout && v.State == reviewParked {
-			if p.DueAt.IsZero() { // queued reminders recheck the ledger before delivery
+			if !p.DueDeliveredAt.IsZero() {
+				w.RefusalPending = true
+				g.Kind, g.Key = sigParkedDue, parkKey(p)+wakeRefusalSuffix
+			} else if p.DueAt.IsZero() { // queued reminders recheck the ledger before delivery
 				g.Kind, g.Key = sigParkedDue, parkDueKey(p)
 			}
 		} else {

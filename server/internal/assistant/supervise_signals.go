@@ -385,7 +385,7 @@ func (g superviseSignal) id() string {
 	if g.Kind == sigPRConflict && g.PRURL != "" {
 		return g.Todo + "|" + g.Kind + "@" + g.PRURL
 	}
-	if g.Kind == sigRecovered && hasTodoDelivery(g) || g.Kind == sigOwnerWords || g.Kind == sigBgJobAlert || g.Kind == sigBgJobEscalated || g.Kind == sigBgJobCompleted {
+	if g.Kind == sigParkedDue && strings.HasSuffix(g.Key, wakeRefusalSuffix) || g.Kind == sigRecovered && hasTodoDelivery(g) || g.Kind == sigOwnerWords || g.Kind == sigBgJobAlert || g.Kind == sigBgJobEscalated || g.Kind == sigBgJobCompleted {
 		return g.Todo + "|" + g.Kind + "@" + g.Key
 	}
 	if g.Kind == sigPRMerged {

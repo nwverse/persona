@@ -77,11 +77,15 @@ func auditRefusedWake(t *testing.T, outcome, order string) {
 	old := &reviews[len(reviews)-1]
 	old.Until = time.Now().Add(-time.Minute)
 	old.AgentWait.Outcome = outcome
+	late := strings.HasPrefix(order, "late-")
+	if late {
+		old.Until, old.AgentWait.Outcome = time.Now().Add(10*time.Second), ""
+	}
 	row.Reviews, _ = json.Marshal(reviews)
 	if err := st.PutTodoSupervision(t.Context(), row); err != nil {
 		t.Fatal(err)
 	}
-	h := &refusedWaitHub{waitUntilIntegrationHub: hub, waking: make(chan struct{}), release: make(chan struct{}), fail: order == "retry"}
+	h := &refusedWaitHub{waitUntilIntegrationHub: hub, waking: make(chan struct{}), release: make(chan struct{}), fail: order == "retry" || order == "queued"}
 	start := func() func() {
 		s = newService(assistant.Options{Hub: h, Devices: &refusedWaitDevices{newWaitUntilDevices(hub), h}, Store: func() assistant.Store { return st }, Logf: safeTestLogf(t)})
 		ctx, cancel := context.WithCancel(t.Context())
@@ -92,6 +96,9 @@ func auditRefusedWake(t *testing.T, outcome, order string) {
 	stop := start()
 	defer func() { stop() }()
 	synctest.Wait()
+	if late {
+		advanceWaitClock(61 * time.Second)
+	}
 	select {
 	case <-h.waking:
 	default:
@@ -110,6 +117,26 @@ func auditRefusedWake(t *testing.T, outcome, order string) {
 	if order == "during" {
 		repark()
 	}
+	if order == "queued" {
+		advanceWaitClock(3 * time.Second)
+		p := firstWaitReview(t, st, id)
+		t.Logf("queued attempts=%d told=%t delivered=%t", len(h.notices), !p.DueAt.IsZero(), !p.DueDeliveredAt.IsZero())
+		if len(h.notices) != 1 || p.DueAt.IsZero() || !p.DueDeliveredAt.IsZero() {
+			t.Error("expected queued ordinary reminder")
+		}
+	}
+	var dueAt time.Time
+	if late {
+		p := firstWaitReview(t, st, id)
+		dueAt = p.DueAt
+		t.Logf("before refusal outcome=%s notices=%d told=%t delivered=%t", p.AgentWait.Outcome, len(h.notices), !dueAt.IsZero(), !p.DueDeliveredAt.IsZero())
+		if p.AgentWait.Outcome != "timeout" || len(h.notices) != 1 || dueAt.IsZero() || p.DueDeliveredAt.IsZero() {
+			t.Error("expected an ordinary delivery before refusal")
+		}
+	}
+	if order == "late-retry" {
+		h.fail = true
+	}
 	close(h.release)
 	synctest.Wait()
 	row, _ = readStoredSupervision(t, st, id)
@@ -121,6 +148,82 @@ func auditRefusedWake(t *testing.T, outcome, order string) {
 	}
 	if outcome == "hit" && order != "during" && row.State != "pending_review" {
 		t.Fatalf("current hit did not request review: %s", row.State)
+	}
+	if order == "queued" {
+		advanceWaitClock(45 * time.Second)
+		checkWaitNotices(t, h, 1)
+		if len(h.notices) != 2 || firstWaitReview(t, st, id).DueResends != 0 {
+			t.Fatal("queued reminder triggered an extra send")
+		}
+		return
+	}
+	if late {
+		switch order {
+		case "late-repark":
+			advanceWaitClock(3 * time.Second)
+			checkWaitNotices(t, h, 1)
+			advanceWaitClock(35 * time.Second)
+			repark()
+			advanceWaitClock(61 * time.Minute)
+			checkWaitNotices(t, h, 1)
+		case "late-retry":
+			advanceWaitClock(3 * time.Second)
+			checkWaitNotices(t, h, 1)
+			if h.fail {
+				t.Fatal("expected a failed supplement attempt")
+			}
+			advanceWaitClock(47 * time.Second)
+			checkWaitNotices(t, h, 2)
+			stop()
+			stop = start()
+			synctest.Wait()
+			advanceWaitClock(35 * time.Second)
+			checkWaitNotices(t, h, 2)
+		case "late-restart":
+			for _, d := range []time.Duration{5 * time.Second, 35 * time.Second} {
+				stop()
+				stop = start()
+				synctest.Wait()
+				advanceWaitClock(d)
+				checkWaitNotices(t, h, 1)
+			}
+		case "late-schedule":
+			advanceWaitClock(38 * time.Second)
+			checkWaitNotices(t, h, 1)
+			for i := 0; i <= 3; i++ {
+				advanceWaitClock(time.Until(dueAt.Add(time.Hour - time.Second)))
+				p := firstWaitReview(t, st, id)
+				if p.DueResends != i || !p.DueAt.Equal(dueAt) {
+					t.Fatalf("changed schedule: count=%d at=%v", p.DueResends, p.DueAt)
+				}
+				advanceWaitClock(time.Minute)
+				p = firstWaitReview(t, st, id)
+				t.Logf("window=%d resends=%d", i+1, p.DueResends)
+				if p.DueResends != min(i+1, 3) {
+					t.Fatal("wrong hourly resend count")
+				}
+				dueAt = p.DueAt
+				checkWaitNotices(t, h, 1+p.DueResends)
+			}
+		default:
+			state := strings.TrimPrefix(order, "late-")
+			if state == "parked" {
+				repark()
+			} else {
+				stop()
+				row.State = state
+				reviews = append(reviews, assistant.TaskReview{Verdict: state, At: time.Now()})
+				row.Reviews, _ = json.Marshal(reviews)
+				if err := st.PutTodoSupervision(t.Context(), row); err != nil {
+					t.Fatal(err)
+				}
+				stop = start()
+				synctest.Wait()
+			}
+			advanceWaitClock(38 * time.Second)
+			checkWaitNotices(t, h, 0)
+		}
+		return
 	}
 	switch order {
 	case "after":
@@ -193,7 +296,7 @@ func TestAuditTimeoutFallbackDigest(t *testing.T) {
 }
 
 func TestWaitFallbackOrdering(t *testing.T) {
-	for _, tc := range []struct{ outcome, order string }{{"hit", "during"}, {"hit", "after"}, {"timeout", "after"}} {
+	for _, tc := range []struct{ outcome, order string }{{"hit", "current"}, {"hit", "during"}, {"hit", "after"}, {"timeout", "after"}} {
 		t.Run(tc.outcome+"/"+tc.order, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) { auditRefusedWake(t, tc.outcome, tc.order) })
 		})
@@ -214,4 +317,71 @@ func TestWaitFallbackSuperseded(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) { auditRefusedWake(t, "timeout", state) })
 		})
 	}
+}
+
+func advanceWaitClock(d time.Duration) {
+	time.Sleep(d) // sleep-ok: virtual supervision and relay timers
+	synctest.Wait()
+}
+
+func firstWaitReview(t *testing.T, st *waitUntilIntegrationStore, id string) assistant.TaskReview {
+	t.Helper()
+	row, _ := readStoredSupervision(t, st, id)
+	var reviews []assistant.TaskReview
+	if err := json.Unmarshal(row.Reviews, &reviews); err != nil {
+		t.Fatal(err)
+	}
+	return reviews[0]
+}
+
+func checkWaitNotices(t *testing.T, h *refusedWaitHub, want int) {
+	t.Helper()
+	due, specific := 0, 0
+	for _, msg := range h.notices {
+		if strings.Contains(msg, "parked_due") {
+			due++
+		}
+		if strings.Contains(msg, "already exited") {
+			specific++
+		}
+	}
+	t.Logf("due=%d specific=%d", due, specific)
+	if specific != want {
+		t.Fatalf("got %d notices with refusal, want %d", specific, want)
+	}
+}
+
+// Run the normal timeout sweep and block the worker RPC until the ordinary reminder has arrived.
+// Keep the manager's minute-based price refresh offline in these longer virtual-clock tests.
+func TestP13Repark(t *testing.T) {
+	roundTimings(t)
+	synctest.Test(t, func(t *testing.T) { auditRefusedWake(t, "timeout", "late-repark") })
+}
+
+func TestWaitFallbackQueued(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { auditRefusedWake(t, "timeout", "queued") })
+}
+
+func TestWaitSupplementRetry(t *testing.T) {
+	roundTimings(t)
+	synctest.Test(t, func(t *testing.T) { auditRefusedWake(t, "timeout", "late-retry") })
+}
+
+func TestWaitSupplementRestart(t *testing.T) {
+	roundTimings(t)
+	synctest.Test(t, func(t *testing.T) { auditRefusedWake(t, "timeout", "late-restart") })
+}
+
+func TestWaitSupplementSuperseded(t *testing.T) {
+	roundTimings(t)
+	for _, state := range []string{"parked", "accepted", "cancelled", "rework"} {
+		t.Run(state, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { auditRefusedWake(t, "timeout", "late-"+state) })
+		})
+	}
+}
+
+func TestWaitSupplementSchedule(t *testing.T) {
+	roundTimings(t)
+	synctest.Test(t, func(t *testing.T) { auditRefusedWake(t, "timeout", "late-schedule") })
 }
