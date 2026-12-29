@@ -53,7 +53,8 @@ func (n *Node) beginStartOp(ctx context.Context, opID string) (existing *proto.S
 		return existing, nil, err
 	}
 	return nil, func(s *proto.Session) {
-		n.state.identifyStart(s, n.resolveAlias, opID) // before a waiting call or start.status reads the end
+		owner := startOwner(ctx, n)
+		owner.state.identifyStart(s, owner.resolveAlias, opID) // before a waiting call or start.status reads the end
 		end(s)
 	}, nil
 }
@@ -469,6 +470,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 			return replay, nil
 		}
 		defer startreceipt.Finish(finish, &result, &resultErr, n.logf)
+		ctx = context.WithValue(ctx, startOwnerKey{}, &startOwnerRef{})
 	}
 	var modelAliases *proto.ModelAliases
 	if err := p.ModelAliases.Validate(); err != nil {
@@ -894,6 +896,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 	var roReceipt *readonlyreport.StartReceipt
 	ctx, roReceipt = readonlyreport.WithStartReceipt(ctx)
 	s, err := n.start(ctx, r.cwd, r.launcher, p.Prompt, p.ResumeSessionID, r.workspaceID, r.mode, r.effort, r.tab, newID, p.AgentType, r.execution)
+	n = startOwner(ctx, n)
 	if err == nil && s != nil && p.ResumeSessionID == "" && p.Title != nil && strings.TrimSpace(*p.Title) != "" {
 		s.Title = cmp.Or(s.HerdrTabName(), strings.TrimSpace(*p.Title))
 	}

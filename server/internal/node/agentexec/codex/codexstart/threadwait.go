@@ -79,6 +79,19 @@ func WaitThread(ctx context.Context, pane, cwd, prompt string, began time.Time, 
 		if wait > 0 && !p.Sleep(ctx, wait) {
 			return "", ctx.Err()
 		}
+		// A matching rollout in this directory can belong to a concurrent
+		// launch. Never adopt one over a live startup review.
+		text, err := p.ReadPane(ctx, pane)
+		if err == nil && screen.CodexHooksReview(text) {
+			if p.HooksReviewError != nil {
+				return "", PauseReview(text, p.HooksReviewError)
+			}
+			msg := i18n.T(i18n.Default, "node-codex-start.hooks_review")
+			if p.StallError != nil {
+				return "", p.StallError(msg)
+			}
+			return "", fmt.Errorf("%s", msg)
+		}
 		scanBy := now().Add(p.HomeBudget())
 		for _, home := range p.Homes(pane) {
 			for _, r := range p.Rollouts(home, scanBy) {
@@ -96,7 +109,6 @@ func WaitThread(ctx context.Context, pane, cwd, prompt string, began time.Time, 
 				}
 			}
 		}
-		text, err := p.ReadPane(ctx, pane)
 		if err != nil {
 			continue
 		}
@@ -105,16 +117,6 @@ func WaitThread(ctx context.Context, pane, cwd, prompt string, began time.Time, 
 		}
 		if SignInScreen(text) {
 			return "", p.SignInError
-		}
-		if screen.CodexHooksReview(text) {
-			if p.HooksReviewError != nil {
-				return "", p.HooksReviewError
-			}
-			msg := i18n.T(i18n.Default, "node-codex-start.hooks_review")
-			if p.StallError != nil {
-				return "", p.StallError(msg)
-			}
-			return "", fmt.Errorf("%s", msg)
 		}
 		if keys := TrustKeys(text); keys != nil {
 			_ = p.SendKeys(ctx, pane, keys...)

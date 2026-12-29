@@ -368,7 +368,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	n.mu.Lock()
 	opening := n.panes.MarkStarting(pane) // no guessing a thread for it meanwhile (setAgentsAt)
 	n.mu.Unlock()
-	defer func() { n.mu.Lock(); n.panes.EndStarting(opening); n.mu.Unlock() }()
+	defer func(origin *Node) { origin.mu.Lock(); origin.panes.EndStarting(opening); origin.mu.Unlock() }(n)
 	began := time.Now()
 	if err := n.settleShell(ctx, pane); err != nil { // the fresh shell at rest first (shellsettle.go, #2570)
 		return nil, n.startTabFailed(ctx, launch, created, ws, anchor, err)
@@ -398,6 +398,35 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		}
 	} else {
 		id, err = n.waitCodexThread(ctx, pane, cwd, prompt, began, &exited)
+	}
+	var frame *codexstart.Review
+	var review *codexStartReview
+	if errors.As(err, &frame) && n.peer != nil && adoptedPane(ctx) == nil && !execution.Visitor && clearingSession(ctx) == nil {
+		// Stay inside the original start reservation. Reopening the tab would
+		// lose the prepared thread or give a second CLI the same argument.
+		var cancel context.CancelFunc
+		ctx, cancel = n.reviewContext(ctx)
+		defer cancel()
+		review = &codexStartReview{n: n, created: created, frame: frame, prepared: prepared}
+		id, err = review.wait(ctx, cwd, filePrompt, began)
+		if err != nil && (review.replaced || filePrompt != "" && review.released) {
+			keep = true
+			return nil, failure(proto.CodeStartOutcomeUnknown, i18n.T(i18n.From(ctx), "node-codex-start.review_unknown"), map[string]any{"delivered": deliveredUnknown})
+		}
+		if err == nil {
+			startedAt = time.Now() // sendFirst's connection budget starts after the owner wait
+			if next := n.reviewOwner(); next != nil && next != n {
+				if ref, _ := ctx.Value(startOwnerKey{}).(*startOwnerRef); ref != nil {
+					if prepared == nil && id != "" {
+						defer n.unclaimCodexThread(id)
+						if !next.claimCodexThread(pane, id) {
+							return nil, startreceipt.UnknownOutcome()
+						}
+					}
+					n, ref.owner = next, next
+				}
+			}
+		}
 	}
 	if err != nil {
 		shown, _ := n.readPane(ctx, pane, "recent-unwrapped", 30)
@@ -493,6 +522,11 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			}
 		}
 		if prompt != "" {
+			if review != nil {
+				if err := review.checkFirst(ctx, n); err != nil {
+					return nil, err
+				}
+			}
 			if err := prepared.sendFirst(ctx, prompt, startedAt); err != nil {
 				return nil, n.firstMessageFailed(ctx, key, codexAbandonedStart{launch: launch, created: created, workspace: ws, session: prepared.public, thread: prepared}, prepared, err)
 			}
@@ -585,7 +619,7 @@ func (n *Node) waitCodexThread(ctx context.Context, pane, cwd, prompt string, be
 		PublicID:    n.codexPublicID,
 		Claim:       n.claimCodexThread,
 		ReadPane: func(ctx context.Context, pane string) (string, error) {
-			return n.readPane(ctx, pane, "visible", screen.DialogLines)
+			return n.readPane(ctx, pane, "visible", screen.DialogPaneLines)
 		},
 		StartupFailure: func(ctx context.Context, pane, text string) error {
 			return n.codexStartupFailure(ctx, pane, text, exit)

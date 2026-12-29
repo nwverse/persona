@@ -103,7 +103,7 @@ func (n *Node) waitCodexBox(ctx context.Context, pane string, maxWait time.Durat
 			return ctx.Err()
 		case <-time.After(min(time.Until(deadline), codexStartPoll)):
 		}
-		text, err := n.readPane(ctx, pane, "visible", screen.DialogLines)
+		text, err := n.readPane(ctx, pane, "visible", screen.DialogPaneLines)
 		if err != nil {
 			continue
 		}
@@ -114,7 +114,7 @@ func (n *Node) waitCodexBox(ctx context.Context, pane string, maxWait time.Durat
 			return codexNotLoggedIn()
 		}
 		if screen.CodexHooksReview(text) {
-			return codexHooksReview(ctx)
+			return codexstart.PauseReview(text, codexHooksReview(ctx))
 		}
 		if n.answerCodexStartDialog(ctx, pane, text) {
 			continue
