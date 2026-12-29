@@ -30,13 +30,14 @@ func TestWorkerProjectKnowledgeGuidance(t *testing.T) {
 	const notes = "Use kb_search, then kb_get and kb_update."
 	for _, lang := range []string{"English", "日本語", ""} {
 		for _, got := range []string{
-			RenderTodoDirection(DirectionNotes{Lang: lang, ProjectSlug: "example", Notes: notes}),
-			RenderTodoProjectMemory(TodoProjectMemory{Language: lang, ProjectSlug: "example", Summary: notes}),
-			RenderTodoProject(TodoProject{Language: lang, ProjectSlug: "example", OneLine: notes}),
+			RenderTodoDirection(DirectionNotes{Lang: lang, Notes: notes}),
+			RenderTodoProjectMemory(TodoProjectMemory{Language: lang, Summary: notes}),
+			RenderTodoProject(TodoProject{Language: lang, OneLine: notes}),
 		} {
 			before, _, ok := strings.Cut(got, notes)
-			if !ok || !strings.Contains(before, "supervisor") || !strings.Contains(before, `kb_agent_search {"query":"example"}`) ||
-				!strings.Contains(before, `kb_agent_read {"path":"projects/example/agent-notes.md"}`) {
+			if !ok || !strings.Contains(before, "supervisor") || !strings.Contains(before, `kb_agent_search {"query":"Why was rollout paused?"}`) ||
+				strings.Contains(before, "kb_agent_read") || strings.Contains(before, "agent-notes.md") || strings.Contains(before, "by meaning") ||
+				!strings.Contains(before, "256 bytes") || !strings.Contains(before, "20") || !strings.Contains(before, "scope") {
 				t.Errorf("missing guidance before original notes: %s", got)
 			}
 		}

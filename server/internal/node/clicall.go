@@ -25,10 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// A connector's command line (personad tool, internal/toolcli) reaches the hub through the node's socket like the MCP
-// server, but the node, not the caller, says whether the assistant is asking. Only an assistant's own process or a
-// verified runtime worker, or one of their descendants (its Bash tool), gets the assistant's tools. Any other caller
-// (an agent, a program run by hand) is refused; so is a system where the other end of a socket cannot be known.
+// Only verified assistant processes and their descendants may use connectors via personad tool.
 //
 // The MCP server's requests (mcp.tools, mcp.call) have their own process checks (mcpAssistantOf): its PERSONA_ASSISTANT is
 // repeated by every process started with the assistant's environment, an agent in an engine started from the
@@ -538,7 +535,6 @@ func assistantPrepareDir(cwd string) string {
 // mayCall admits schedule tools or tools of a connector signed in as of the last assistant.prepare.
 // cliCall verifies the assistant process before consulting it.
 func (n *Node) mayCall(cwd, tool string) bool {
-	// cliCall already verified the assistant process; the manager still applies schedule consent.
 	if tool == "schedule_routine" || tool == "schedule_followup" {
 		return true
 	}
@@ -549,7 +545,11 @@ func verifiedSessionRequiredMsg(name string) string {
 	return runtimeextras.VerifiedSessionRequiredMsg(name)
 }
 
-// cliCall routes Agent tools as the caller and reserves connectors for the assistant.
+// cliCall runs one of an Agent's own tools (callerTools) as the Agent its pane or Codex thread names, or a connector
+// call as the assistant's. The Agent's tools go to the hub as an Agent's call (assistant false), as `personad mcp`
+// sends them for the same pane (hooks.go mcpCaller): the hub decides each one for that session (a task leader's
+// task_plan, the decisions of the Agent's own to-do, …). A call that names no known Agent session gets the assistant's
+// check below, unchanged; no Agent-side exception grants connector access.
 func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.ToolResult {
 	if err := n.awaitStateLoaded(ctx); err != nil || n.closedRuntimeWorkerCaller(c) {
 		return toolVisibilityDenied()
@@ -628,7 +628,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 		switch req.Name {
 		case "kb_get", "kb_list", "kb_search", "kb_graph", "kb_relations", "kb_update":
 			if id, assistant := n.a2aCaller(ctx, c, req, ""); !assistant && n.workerReportAllowed(id) && n.reportTodo(id) != "" {
-				msg += `. Changing arguments won't help. Don't retry. Use personad tool kb_agent_search '{"query":"example"}' and personad tool kb_agent_read '{"path":"projects/example/agent-notes.md"}' for shared notes. Ask your supervisor for missing material or updates.`
+				msg += `. Changing arguments won't help. Don't retry. Use personad tool kb_agent_search '{"query":"Why was rollout paused?"}' with one sentence (256 bytes max, 20 attempts per task). Omit scope to search shared memory by meaning and get summary excerpts when enabled. For kb_agent_read, set path only to a value returned in paths. Ask your supervisor for missing material or updates.`
 			}
 		}
 		return proto.ErrorResult(proto.ToolErrorUnavailable, msg, 0)

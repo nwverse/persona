@@ -210,13 +210,20 @@ func RenderTodoProjectLessons(p TodoProjectLessons) string {
 	return render("todo/project_lessons", p)
 }
 
+// WorkerLookup describes knowledge sources available at dispatch. Access is rechecked at call time.
+type WorkerLookup struct {
+	Memory, Background bool
+	NotePath           string
+}
+
 // TodoProject is the <persona-context> a new agent gets before its first prompt when its directory belongs to a
 // project (todo/project, #2820): the project's one line and the outcomes of its latest finished todos, newest first.
 // The caller leaves out "</persona-context>" from the texts.
 type TodoProject struct {
-	Language                   string
-	Name, OneLine, ProjectSlug string
-	Outcomes                   []TodoProjectOutcome
+	Language      string
+	Name, OneLine string
+	Lookup        WorkerLookup
+	Outcomes      []TodoProjectOutcome
 	// Extensions are what extensions wrote for this project (contributes.prompts project_context), each under its
 	// extension's name.
 	Extensions []ExtensionContext
@@ -236,11 +243,12 @@ type TodoProjectOutcome struct {
 // TodoProjectMemory is the memory-aware project background for a dispatch. Its sections always render in this order:
 // bounded summary, outcomes, effective decisions with reasons, pitfalls, then extension-provided context.
 type TodoProjectMemory struct {
-	Language, Name, Summary, Owner, ProjectSlug string
-	Outcomes                                    []TodoProjectMemoryOutcome
-	Decisions                                   []TodoProjectMemoryDecision
-	Pitfalls                                    []TodoProjectMemoryPitfall
-	Extensions                                  []ExtensionContext
+	Language, Name, Summary, Owner string
+	Lookup                         WorkerLookup
+	Outcomes                       []TodoProjectMemoryOutcome
+	Decisions                      []TodoProjectMemoryDecision
+	Pitfalls                       []TodoProjectMemoryPitfall
+	Extensions                     []ExtensionContext
 }
 
 type TodoProjectMemoryOutcome struct {

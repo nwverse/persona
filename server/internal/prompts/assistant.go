@@ -1482,6 +1482,7 @@ func RenderRouteAgent() string { return render("assistant/route_agent", nil) }
 // zh-Hans: Chinese).
 type DirectionNotes struct {
 	Lang, Name, Notes, ProjectName, ProjectGoal, ProjectSlug string
+	Lookup                                                   WorkerLookup
 }
 
 // Empty: nothing the owner wrote and no project goal, so nothing is added to the leader's policy.
