@@ -2107,6 +2107,11 @@ func newSupervisedServiceWithOpts(t *testing.T, st Store, opts Options) (*Servic
 func newSupervisedServiceOnHub(t *testing.T, f *fakeHub, st Store, opts Options) (*Service, Todo) {
 	t.Helper()
 	s := newQuietServiceOnHub(t, f, st, shortSuperviseTimings, opts)
+	return s, dispatchReviewTask(t, s, f)
+}
+
+func dispatchReviewTask(t *testing.T, s *Service, f *fakeHub) Todo {
+	t.Helper()
 	t.Cleanup(func() { todosTold(t, s) })
 	f.mu.Lock()
 	f.judge = `{"verdict":"done","reason":"PR 已合并"}`
@@ -2124,7 +2129,7 @@ func newSupervisedServiceOnHub(t *testing.T, f *fakeHub, st Store, opts Options)
 	if v := todo.Supervision; v == nil || len(v.DoneWhen) != 2 || v.ExpectMinutes != 30 || v.Supervisor != "conv1" {
 		t.Fatalf("supervision = %+v", todo.Supervision)
 	}
-	return s, todo
+	return todo
 }
 
 // sentToAgent: the words each send gave an Agent (agentWords); sentSources: the source each carried.
