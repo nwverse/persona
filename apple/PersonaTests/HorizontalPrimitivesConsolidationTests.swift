@@ -165,8 +165,10 @@ struct HorizontalPrimitivesConsolidationTests {
         #expect(assistantSource.contains("HiddenNavBarBridge("))
 
         let chatSource = try Self.read("Persona/Views/Chat/ChatView.swift")
+        let chatChromeSource = try Self.read("Persona/Views/Chat/ChatChromeModifiers.swift")
         #expect(!chatSource.contains("struct ChatNavBarHidden:"))
-        #expect(chatSource.contains("HiddenNavBarBridge("))
+        #expect(!chatChromeSource.contains("struct ChatNavBarHidden:"))
+        #expect(chatChromeSource.contains("HiddenNavBarBridge("))
     }
 
     @Test func verticalBarsAndSettingsSearchableShareSingleToolbarVerticalEdgeReader() throws {
@@ -184,7 +186,9 @@ struct HorizontalPrimitivesConsolidationTests {
         #expect(!sideRailSource.contains("\\.toolbarVerticalEdge"))
 
         let chatSource = try Self.read("Persona/Views/Chat/ChatView.swift")
+        let chatChromeSource = try Self.read("Persona/Views/Chat/ChatChromeModifiers.swift")
         #expect(!chatSource.contains("\\.toolbarVerticalEdge"))
+        #expect(!chatChromeSource.contains("\\.toolbarVerticalEdge"))
 
         let verticalBarsSource = try Self.read("Persona/DesignSystem/VerticalBars.swift")
         #expect(verticalBarsSource.contains("\\.toolbarVerticalEdge"))
@@ -265,7 +269,7 @@ struct HorizontalPrimitivesConsolidationTests {
         #expect(!moshiFaceBody.contains("PersonaDot("))
         #expect(topBarSource.contains("#if !os(iOS)\n    private var compactClassicBar:"))
 
-        let chatSource = try Self.read("Persona/Views/Chat/ChatView.swift")
+        let chatSource = try Self.read("Persona/Views/Chat/ChatChromeModifiers.swift")
         let agentFaceStart = try #require(chatSource.range(of: "private struct AgentCapsuleDrawerFace"))
         let backdropStart = try #require(chatSource.range(of: "private struct ChromeBackdrop"))
         let agentFaceBody = String(chatSource[agentFaceStart.lowerBound..<backdropStart.lowerBound])
