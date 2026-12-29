@@ -1,8 +1,8 @@
 // Parts drawn only in rare states. Each comes from a chunk of its own off the first screen, which app-after-render.ts
 // asks for right after the first render (preloadAfterPaint), so the part draws at once when its moment comes. Not
-// loaded at idle (lib/lazy-page.ts `idle`): such a chunk counts in neither FIRST_SCREEN_BUDGET nor IDLE_TIER_BUDGET. The
-// service worker keeps these chunks with the shell it keeps (vite.config.ts names them in the page, lib/sw-routes.ts
-// afterPaintIn), so a page opened offline has them too.
+// loaded at idle (lib/lazy-page.ts `idle`): such a chunk counts in neither FIRST_SCREEN_BUDGET nor IDLE_TIER_BUDGET.
+// Where a service worker runs, it keeps these chunks with the shell it keeps (vite.config.ts names them in the page,
+// lib/sw-routes.ts afterPaintIn), so a page it opens offline has them too.
 import { Component, Suspense, type ComponentProps, type ErrorInfo, type ReactNode } from "react";
 import { reportBoundary } from "../lib/error-hook";
 import { lazyPage } from "../lib/lazy-page";
@@ -19,7 +19,7 @@ export const SplitDropZones = lazyOverlay(() => import("./SplitDropZones").then(
 // Persona server is likely gone. If their chunk could not be had either (a connection already bad at start), each draws
 // nothing in its place rather than take the shell down to PageBoundary, and asks again once the browser is back online
 // or RETRY_MS later. Any other error goes on to PageBoundary, as before the move.
-const RETRY_MS = 15_000;
+export const RETRY_MS = 15_000;
 // One report a page: a long spell offline fails every part, and every retry, in the same way.
 let reported = false;
 
@@ -91,9 +91,11 @@ export function ItemsLoadErrorHint(props: HintProps) {
 export const loadErrorReady = () => LazyNotice.ready() && LazyHint.ready();
 
 /** Loads every part above now, once; a failed load is asked again once the browser is back online, or when a part is
- *  drawn. */
-export function preloadAfterPaint(): Promise<unknown> {
-  const all = Promise.all([SplitDropZones.preload(), LazyNotice.preload(), LazyHint.preload()]);
-  all.catch(() => window.addEventListener("online", () => void preloadAfterPaint().catch(() => {}), { once: true }));
+ *  drawn. `only: "notice"`: just the load-error notice and its hint, which app-after-render.ts asks for with Data Saver
+ *  on too: they are drawn when the network or the server is failing, when their own fetch would likely fail as well. */
+export function preloadAfterPaint(only?: "notice"): Promise<unknown> {
+  const parts = only === "notice" ? [LazyNotice, LazyHint] : [SplitDropZones, LazyNotice, LazyHint];
+  const all = Promise.all(parts.map((part) => part.preload()));
+  all.catch(() => window.addEventListener("online", () => void preloadAfterPaint(only).catch(() => {}), { once: true }));
   return all;
 }

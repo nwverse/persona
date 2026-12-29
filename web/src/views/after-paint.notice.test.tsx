@@ -111,9 +111,10 @@ describe("the items-load error notice and hint, prefetched after the first rende
 
   it("ask again on their own a while later when no online event comes (a redeployed server)", async () => {
     // only the part's own wait is held back; React's and the module loader's timers run as usual
+    const retryMs = (await import("./after-paint")).RETRY_MS;
     const waits: (() => void)[] = [];
     vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number, ...rest: unknown[]) => {
-      if (ms === 15_000) {
+      if (ms === retryMs) {
         waits.push(run);
         return 0 as unknown as ReturnType<typeof setTimeout>;
       }
@@ -181,5 +182,40 @@ describe("the items-load error notice and hint, prefetched after the first rende
     await act(async () => { window.dispatchEvent(new Event("online")); });
     await settle(() => parts.loadErrorReady());
     expect(parts.loadErrorReady()).toBe(true);
+  });
+
+  it("stop waiting when they unmount while their chunk cannot be had, and report the failure once a page", async () => {
+    offline();
+    // after the reset, so it is the instance after-paint.tsx imports
+    const reports = await import("../lib/error-hook");
+    const report = vi.spyOn(reports, "reportBoundary").mockImplementation(() => {});
+    const cleared = vi.spyOn(globalThis, "clearTimeout");
+    const removed = vi.spyOn(window, "removeEventListener");
+    const added = vi.spyOn(window, "addEventListener");
+    const parts = await import("./after-paint");
+    await act(async () => {
+      root.render(
+        <Shell>
+          <parts.ItemsLoadErrorNotice error="The server did not answer" onRetry={() => {}} />
+          <parts.ItemsLoadErrorHint canCompose error="The server did not answer" onRetry={() => {}} />
+        </Shell>,
+      );
+    });
+    await settle(() => report.mock.calls.length > 0);
+    expect(report).toHaveBeenCalledTimes(1);
+    // the boundaries' own waits: an "online" listener without { once } (the prefetch's retry uses { once: true })
+    const waits = () => added.mock.calls.filter(([type, , opts]) => type === "online" && !opts).map(([, f]) => f);
+    expect(waits().length).toBeGreaterThan(0);
+    act(() => root.render(<Shell><div /></Shell>));
+    expect(cleared).toHaveBeenCalled();
+    const gone = new Set(removed.mock.calls.filter(([type]) => type === "online").map(([, f]) => f));
+    expect(waits().every((f) => gone.has(f))).toBe(true);
+  });
+
+  it("with Data Saver's `notice`, load only the notice and its hint", async () => {
+    const parts = await import("./after-paint");
+    await parts.preloadAfterPaint("notice");
+    expect(parts.loadErrorReady()).toBe(true);
+    expect(parts.SplitDropZones.ready()).toBe(false);
   });
 });
