@@ -913,7 +913,7 @@ struct HubConnectorView: View {
         if let brand = ConnectorText.brand(id) {
             BrandMark(brand, side: Theme.Size.wellM)
         } else {
-            Image(systemName: ConnectorText.symbol(id)).resizable().scaledToFit().foregroundStyle(Theme.accent)
+            ThemedIcon(ConnectorText.symbol(id), fitted: true).foregroundStyle(Theme.accent)
                 .scaledFrame(width: Theme.Size.wellM, height: Theme.Size.wellM)
         }
     }
