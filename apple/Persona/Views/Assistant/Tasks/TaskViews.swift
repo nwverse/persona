@@ -1039,7 +1039,8 @@ struct FeedLine: View {
         switch item.kind {
         case .plan, .task:
             if let tasks = DispatchedTasks.entries(for: item, plans: store.plans,
-                                                  titleOf: { store.todos[$0]?.title }, fallback: String(localized: "Tasks")) {
+                                                  titleOf: { store.todos[$0]?.title }, fallback: String(localized: "Tasks"),
+                                                  madeBy: { id in store.todos.values.filter { $0.planID == id }.map(\.id) }) {
                 let model = AppModel.shared
                 let rolesHere = model.collaborationRolesEnabled
                     && model.collaborationRolesEnabled(in: group, manager: model.feedManager(of: item.conversation, group: group))
@@ -1189,7 +1190,7 @@ struct AnsweredLine: View {
             }
         }
         .frame(maxWidth: open ? .infinity : nil, alignment: .leading)
-        .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).maxY }) { bottom = $0 }
+        .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named(MessageMenu.area)).maxY.rounded() }) { bottom = $0 }
         .background(Theme.Fill.chip, in: open ? AnyShape(.rect(cornerRadius: Theme.Radius.card, style: .continuous)) : AnyShape(.capsule))
         .frame(maxWidth: .infinity, alignment: .leading)
         .chatPinned(pinKey)

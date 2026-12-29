@@ -105,6 +105,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/swarmboard"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/background"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/orphans"
+	"github.com/nwverse/persona/server/internal/assistant/task/revision"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/todo/categories"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
@@ -411,9 +415,9 @@ type Service struct {
 	// through while routesThrough runs them.
 	kernel             *seam.Registry
 	routing            *seam.Kernel
-	standingJudgeModel jsonModel            // nil: the configured agent.delegate model; tests can supply a deterministic model.
-	standingMu         sync.Mutex           // standing_authorizations.go: revocation and automatic answers serialize
-	oneShot            compositeOneShotBook // composite one-shot bot group send approvals (approvaldurable)
+	standingJudgeModel jsonModel                            // nil: the configured agent.delegate model; tests can supply a deterministic model.
+	standingMu         sync.Mutex                           // standing_authorizations.go: revocation and automatic answers serialize
+	oneShot            approvaldurable.CompositeOneShotBook // composite one-shot bot group send approvals (approvaldurable)
 	// rules: the answers to suggested rules, and the last count of what earns one (rule_suggest.go).
 	rules ruleSuggestState
 	// setupMu serializes the reads and the one write of the weekly setup block's book (setup_suggest.go).
@@ -475,7 +479,7 @@ type Service struct {
 	supervise        superviseBook                         // supervise_signals.go
 	stuck            stuckBook                             // stuck_watch.go
 	preempt          preemptBook                           // owner_preempt.go
-	tbriefs          taskBriefBook                         // task_brief.go
+	tbriefs          briefs.Book                           // task/briefs: the brief book and its locks
 	handoffs         todoHandoffRecordStore                // test store, used only when the manager has no database
 	search           atomic.Pointer[searchindex.Component] // the chat search index (internal/assistant/searchindex)
 	// knowledge is the knowledge base (internal/assistant/knowledge; knowledge_wire.go). Only New builds one, and
@@ -513,8 +517,8 @@ type Service struct {
 	// with none set up. Tests turn tagging off unless they are about it: a model's socket inside a synctest bubble
 	// never counts as blocked.
 	noInfoTag         bool
-	background        backgroundBook // supervise_background.go
-	autoRuns          autoReviewBook // supervise_autoreview.go
+	background        background.Book // supervise_background.go
+	autoRuns          autoReviewBook  // supervise_autoreview.go
 	sessionReviews    sessionReviewRef
 	reports           reportBook                // reports.go
 	dispatch          dispatchBook              // dispatch.go: dispatch_start, dispatch_read
@@ -570,8 +574,8 @@ type Service struct {
 	lreports           leaderReportBook                  // leader_reports.go: what the leaders' tasks were reported as
 	outbound           atomic.Pointer[outboundonce.Gate] // info_use.go, made at first use
 	dtree              directionTreeBook                 // direction_tree.go: the direction tree the apps were last told of
-	tview              todoViewBook                      // todo_view_push.go: what the apps were told each to-do is filed under
-	trevision          todoRevisionBook                  // todo_revision.go: the pushed read's cheap validator
+	viewBook           revision.View                     // todo_view_push.go: what the apps were told each to-do is filed under
+	revision           revision.Book                     // todo_revision.go: the pushed read's cheap validator
 	todoListResponses  todoListResponseCache
 	offers             routeBook   // route.go: the directions offered for New chats
 	fleetUp            atomic.Bool // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
@@ -582,7 +586,7 @@ type Service struct {
 	mcpWaits           mcpwaitreport.Calls // live opted-in mcp.call requests, by their validated call id
 	agentArchives      agentArchiveBook
 	spaceCloses        spaceCloseBook                          // close a space's previews and undos (space_close.go)
-	orphans            orphanBook                              // tasks_orphan.go: the open to-dos nobody works on
+	orphans            orphans.Book                            // tasks_orphan.go: the open to-dos nobody works on
 	agentNative        agentNativeBook                         // the tools' own archives (agent_archive_native.go)
 	switchQ            switchQueue                             // agents_switch's switches waiting for their agents' turns to end (internal/assistant/agentswitch)
 	fleet              fleetBook                               // what comes from the nodes (fleet.go)
@@ -895,7 +899,12 @@ func New(o Options) *Service {
 		s.extensionReaderRequest,
 		s.entityHidesSession,
 		todoWriter,
-		func(ctx context.Context) (string, string) { cfg := s.settings(ctx); return cfg.MachineID, cfg.Main },
+		assembly.NewMachinePorts(
+			func(ctx context.Context) (string, string) { cfg := s.settings(ctx); return cfg.MachineID, cfg.Main },
+			s.savedSettings, s.updateSettingsChecked,
+			func(v *Settings, id string) { v.MachineID = id }, func(v Settings) string { return v.MachineID }, func() string { return s.id },
+			s.mainLauncherNow, s.models, s.convswitch, s.conversationSwitchResolver, s.schedule,
+			func() any { return s.ext }, func() any { return s.logicalHistory().PhysicalDevices() }),
 		s.spaceCwd)
 	assembly.RegisterReporting(reg, s.availability(), s.northStar(), nil, s.skillImport())
 	assembly.RegisterConvSwitch(reg, s.convswitch())
@@ -1647,7 +1656,7 @@ func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult,
 	src := cardSourceOf(ctx)
 	n.GateClass = cardGateClass(src, n)
 	if n.Asked { // the conversation pushed what matters itself: its own finished push is left out (fleet_push.go)
-		s.noteAsked(n.SessionID)
+		s.fleet.done.NoteAsked(n.SessionID, time.Now())
 	}
 	ctx = withCardLedger(ctx, src, n.SessionID)
 	if held, ok := pushgrade.LocalUnverifiedP0Hold(n, s.hello(ctx).UnverifiedP0Held); ok {

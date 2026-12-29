@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/orphans"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/todo/boardview"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -82,7 +83,7 @@ type listedTodo struct {
 	Ask                    *todoAsk                             `json:"ask,omitempty"`
 	DecisionReview         *projection.DecisionReview           `json:"decision_review,omitempty"`
 	DecisionLater          *assistantwire.TodoDecisionLater     `json:"decision_later,omitempty"`
-	Orphaned               *TodoOrphan                          `json:"orphaned,omitempty"`
+	Orphaned               *orphans.Observation                 `json:"orphaned,omitempty"`
 	View                   *assistantwire.TodoSummary           `json:"view,omitempty"`
 	Wait                   *assistantwire.TodoWait              `json:"wait,omitempty"`
 	RepoGate               *assistantwire.RepoGate              `json:"repo_gate,omitempty"`
@@ -238,7 +239,7 @@ func (s *Service) briefingHolds() func(string) (bool, time.Time) {
 // follows.
 func (s *Service) askChanged(ctx context.Context) {
 	s.todos.workCache.Invalidate()
-	s.trevision.changed()
+	s.revision.Changed()
 	s.todosPushSoon() // with the rest of the write that changed it
 	s.boardChanged()
 	s.directionTreeSoon()

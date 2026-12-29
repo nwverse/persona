@@ -51,10 +51,10 @@ import { availableConversation } from "../../../lib/conversation-deleted";
 import { groupsSupported, PINNED_DROP_TARGET, useGroupPreview } from "../../../lib/conversation-groups";
 import { isBackgroundSupervisor } from "../../../lib/background-supervisor";
 import { type AlwaysKind, useRecentCount } from "../../../lib/sidebar-recent";
-import { activeDirectionId, applyPinnedOrder, useDirectionsMaxVisible, useOrderedSidebarDirections, usePinnedOrder, visibleDirectionSectionCounts } from "../../../lib/sidebar-directions";
+import { activeDirectionId, applyPinnedOrder, useOrderedSidebarDirections, usePinnedOrder } from "../../../lib/sidebar-directions";
 import { useDirectionsOrder } from "../../../lib/sidebar-time-sort";
 import { useTagGroupFolds } from "../../../lib/use-tag-group-folds";
-import { countsLabel, conversationDirectionCounts, directionHint, directionLabel, useDirectionNames, useLeaderCounts, userCheckLabel } from "../../../lib/direction-names";
+import { countsLabel, conversationDirectionCounts, directionHint, directionLabel, useDirectionNames, useLeaderCounts, userCheckLabel, visibleSectionCounts } from "../../../lib/direction-names";
 import { useDirectionSessionsOn } from "../../../lib/direction-sessions-gate";
 import { mergeLeaderCountsWithSubtasks } from "../../../lib/conversation-subtask-status";
 import { useConversationSubtaskStatuses } from "../../use-conversation-subtask-status";
@@ -93,6 +93,7 @@ import type { MenuNode } from "../../../lib/node-actions";
 import type { MenuAt } from "../../../ui/menu-model";
 import { useSidebarTerminals } from "../../../lib/sidebar-terminals";
 import { useShellEntry } from "../../../lib/shell-entry";
+import { useEffectiveSidebarAgentsPlacement } from "../../../lib/sidebar-agents-visibility";
 import { homeSession, noteHomeRows, spaceGroupLabel, spaceLabel } from "../../../lib/space-name";
 import { usePanes } from "../../../lib/terminal-panes";
 import { buildTerminalTree, filterTerminalTree, shellsOnly, type TermSpace } from "../../../lib/terminals";
@@ -323,8 +324,6 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
   // a wide screen lists the pages in groups, as Lark does (SidebarPageList); a phone's drawer keeps the icons
   const pageList = useMemo(() => arrangePageList(sections, gridMore, order), [sections, gridMore, order]);
   const mainWaiting = useMainWaiting(active ? mainConversation : undefined);
-  const directionsMaxVisible = useDirectionsMaxVisible();
-  const [directionsOverflowOpen, setDirectionsOverflowOpen] = useState(false);
   const directionTree = useDirectionTree();
   const conversationTreeEnabled = useSidebarConversationTreeEnabled();
   const unifiedTree = conversationTreeEnabled && hasConversationHomes(directionTree) ? directionTree : undefined;
@@ -399,9 +398,8 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     () => projectSidebarConversations(publicPlacements, placementFormFactor, localRecentCount, readOnly),
     [publicPlacements, placementFormFactor, localRecentCount, readOnly],
   );
-  const agentsPlacement = useMemo(
-    () => projectSidebarAgents(publicPlacements, placementFormFactor),
-    [publicPlacements, placementFormFactor],
+  const agentsPlacement = useEffectiveSidebarAgentsPlacement(
+    useMemo(() => projectSidebarAgents(publicPlacements, placementFormFactor), [publicPlacements, placementFormFactor]),
   );
   const agentsSectionShown = agentsPlacement.showSection;
   const footerPlacement = useMemo(() => {
@@ -464,11 +462,13 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     [directionSessionsByMachine],
   );
   const directions = useOrderedSidebarDirections(rawDirections, directionTree, directionAgentSessions, chatsHeld);
-  const externalDirections = useMemo(() => (orthogonal ? directions.filter((d) => !d.conversation) : []), [orthogonal, directions]);
-  const orthogonalPinnedEntries = useMemo<SidebarDirectionEntry[]>(
+  const externalDirections = useMemo(() => (orthogonal ? rawDirections.filter((d) => !d.conversation) : []), [orthogonal, rawDirections]);
+  const rawOrthogonalPinnedEntries = useMemo<SidebarDirectionEntry[]>(
     () => (orthogonal ? [...pinnedChats.map((c) => ({ id: c.session_id, conversation: c })), ...externalDirections] : []),
     [orthogonal, pinnedChats, externalDirections],
   );
+  const orthogonalPinnedEntries = useOrderedSidebarDirections(rawOrthogonalPinnedEntries, directionTree, directionAgentSessions, chatsHeld);
+  const canReorderOrthogonalPins = orthogonal && directionsOrder === "manual" && orthogonalPinnedEntries.length > 1;
   const isHiddenFiledSession = useCallback(
     (filed: { machine_id: string; session_id: string; assistant?: true }) =>
       matchesDisplayedPinnedConversation(filed, pinnedChats, assistantMachine),
@@ -490,10 +490,11 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
   const dropsInGroups = (canGroup && convPlacement.showTagGroups && pinnedTagGroups.length > 0)
     || (canPinDrag && convPlacement.showPinnedSection && pinnedChats.length > 0);
   const onReorderOrthogonalPins = useCallback((visibleOrder: string[]) => {
+    if (directionsOrder !== "manual") return;
     void import("../../../lib/leader-order-save").then((m) => {
       m.savePinnedOrder(manager, visibleOrder);
       const dirOnly = visibleOrder.filter((id) => leaders.includes(id));
-      if (directionsOrder === "manual" && dirOnly.length > 1) {
+      if (dirOnly.length > 1) {
         return m.saveLeaderOrder(dirOnly, manager);
       }
     }).catch(() => {});
@@ -503,7 +504,7 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
       e,
       () => ownChats,
       dropsInGroups ? groups.prepareDrop : undefined,
-      orthogonal && orthogonalPinnedEntries.length > 1 ? onReorderOrthogonalPins : undefined,
+      canReorderOrthogonalPins ? onReorderOrthogonalPins : undefined,
     );
   const arrangeProjectDown = (e: React.PointerEvent<HTMLElement>) => holdArrangeDown(e, () => ownChats);
   const hasPinnedTags = pinnedTagGroups.length > 0;
@@ -629,10 +630,8 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     [directions, revealKey],
   );
   const directionSectionRows = showDirectionsSubsection ? directions : showPinnedChatsSubsection ? externalDirections : [];
-  const sectionMaxVisible = showDirectionsSubsection ? directionsMaxVisible : 0;
-  const sectionOverflowOpen = showDirectionsSubsection && directionsOverflowOpen;
   const directionSectionIds = directionSectionRows.map((d) => d.id);
-  const leaderTotal = visibleDirectionSectionCounts(counts, directionSectionRows, sectionMaxVisible, sectionOverflowOpen, activeDirection, visibleChatIds);
+  const leaderTotal = visibleSectionCounts(counts, directionSectionIds, visibleChatIds);
   const homes = sidebarHomes(directionTree, conversationNodes, new Set([...directionSectionIds, ...visibleChatIds]), assistant?.background_supervisor);
   const rawMainScope = mainScopeCounts(secretary, mainWaiting, homes);
   const mainCounts = useMemo(
@@ -655,7 +654,7 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
   }, [manager]);
   const directionName = (d: SidebarDirectionEntry) => directionLabel(directionNames, d.id, d.conversation ? conversationTitle(d.conversation) : t("lib-format.untitled_session"));
   const directionRow = (d: SidebarDirectionEntry, toOverride?: Route, dragOverride?: boolean, arrangeId?: string, groupRowId?: string) => (leading: React.ReactNode) => {
-    const noDrag = dragOverride ?? (orthogonal ? orthogonalPinnedEntries.length > 1 : canReorderDirections);
+    const noDrag = dragOverride ?? (orthogonal ? canReorderOrthogonalPins : canReorderDirections);
     if (d.conversation) {
       const c = d.conversation;
       const subtask = subtaskStatuses.get(c.session_id);
@@ -939,19 +938,18 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
                           renderRow={directionRow}
                           renderItem={(entry, dragHeaderProps) =>
                             entry.conversation
-                              ? conversationRow(entry.conversation, pinnedSlots, false, true, orthogonalPinnedEntries.length > 1, dragHeaderProps)
+                              ? conversationRow(entry.conversation, pinnedSlots, false, true, canReorderOrthogonalPins, dragHeaderProps)
                               : <SidebarDirectionRow id={entry.id} name={directionName(entry)} row={directionRow(entry)} reg={reg} hover={hover} go={go} onNavigate={onNavigate} directionTree={directionTree ?? null} isHiddenFiledSession={isHiddenFiledSession} dragHeaderProps={dragHeaderProps} reserveSlot={pinnedSlots} />
                           }
                           reg={reg}
                           hover={hover}
                           go={go}
                           onNavigate={onNavigate}
-                          onReorder={orthogonalPinnedEntries.length > 1 ? onReorderOrthogonalPins : undefined}
+                          onReorder={canReorderOrthogonalPins ? onReorderOrthogonalPins : undefined}
                           directionTree={directionTree ?? null}
                           isHiddenFiledSession={isHiddenFiledSession}
                           activeId={activeDirectionId(orthogonalPinnedEntries, revealKey)}
                           counts={counts}
-                          maxVisible={0}
                           onCreateDirection={canCreateDirection ? openCreateDirection : undefined}
                           createPlacementId={NAV_CONVERSATION_CREATE_DIRECTION}
                           arrangeGroup={canPinDrag ? PINNED_DROP_TARGET : undefined}
@@ -972,8 +970,6 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
                               isHiddenFiledSession={isHiddenFiledSession}
                               activeId={activeDirection}
                               counts={counts}
-                              overflowOpen={directionsOverflowOpen}
-                              onOverflowOpenChange={setDirectionsOverflowOpen}
                               onCreateDirection={canCreateDirection ? openCreateDirection : undefined}
                               createPlacementId={NAV_CONVERSATION_CREATE_DIRECTION}
                             />
@@ -1110,7 +1106,7 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
       })()}
       {groups.editor && (
         <Suspense fallback={null}>
-          <ConversationGroupEditor key={groups.editor.action.opId} source={groups.editor} conversations={groupableChats} onClose={groups.closeEditor} />
+          <ConversationGroupEditor key={groups.editor.action.opId} source={groups.editor} conversations={menuGroupChats} onClose={groups.closeEditor} />
         </Suspense>
       )}
       <CreateDirectionDialog open={createDirectionOpen} onClose={closeCreateDirection} onNavigate={onNavigate} />

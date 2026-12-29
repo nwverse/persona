@@ -595,6 +595,8 @@ type fakeTurnHost struct {
 	sentParams     []map[string]any
 	sendErr        error
 	appCalls       int
+	appMethods     []string
+	appParams      []map[string]any
 	restartNotices []db.TurnExecution
 }
 
@@ -650,8 +652,12 @@ func (h *fakeTurnHost) Call(_ context.Context, _, method string, params, _ any) 
 	}
 	return h.sendErr
 }
-func (h *fakeTurnHost) AppCall(_ context.Context, _, _ string, _, _ any) error {
+func (h *fakeTurnHost) AppCall(_ context.Context, _, method string, params, _ any) error {
 	h.appCalls++
+	h.appMethods = append(h.appMethods, method)
+	if p, ok := params.(map[string]any); ok {
+		h.appParams = append(h.appParams, p)
+	}
 	return nil
 }
 func (h *fakeTurnHost) FinishRestart(ctx context.Context, t db.TurnExecution, reason, _ string) (bool, error) {
@@ -1454,6 +1460,27 @@ func TestReviewTurnRecovery(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestInterruptedPlanResumesOnceWithActiveMode(t *testing.T) {
+	active := logwire.Segment{ID: "segment", MachineID: "m1", SessionID: "s1", State: "active",
+		Engine: "pi|runtime:pi-review", Launcher: "pi-review", PermissionMode: proto.ModePlan}
+	store := newFakeTurnStore(&db.LogicalConversation{MachineID: "m1", SessionID: "s1", Epoch: 1, Segments: []logwire.Segment{active}})
+	host := &fakeTurnHost{store: store, items: rapidEligibleItems(rapidOwnerID),
+		execution: proto.AssistantExecution{State: proto.ExecutionStopped, Source: "runtime", Harness: "pi"}}
+	New(host).RecordOwner(t.Context(), "m1", "s1", rapidOwnerID, "check logs", nil)
+	for range 2 {
+		New(host).Sweep(t.Context(), time.Now())
+	}
+	if store.claimCalls != 1 || !slices.Equal(host.sentMethods, []string{assistantwire.DeviceSessionSendOnce}) {
+		t.Fatalf("claims=%d sends=%v", store.claimCalls, host.sentMethods)
+	}
+	params := host.sentParams[0]
+	id, _ := params["client_msg_id"].(string)
+	if params["permission_mode"] != proto.ModePlan || params["launcher"] != active.Launcher || params["session_id"] != active.SessionID ||
+		!transcript.IsAutoResumeContinuationID(id) {
+		t.Fatalf("continuation lost the active plan: %v", params)
 	}
 }
 

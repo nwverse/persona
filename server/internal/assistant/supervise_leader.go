@@ -286,10 +286,12 @@ func (s *Service) digestTo(ctx context.Context, cfg Settings, g superviseSignal)
 		!(g.Kind == sigDecide && g.Unreachable && g.Recipient != "" && g.To == cfg.Main) {
 		return s.effectiveSupervisor(ctx, cfg, t)
 	}
+	if s.independentFollowup(cfg, g) {
+		return cfg.BackgroundSupervisor
+	}
 	own := s.ownSupervisor(cfg)
 	if g.Kind == sigTodoReady || g.Kind == sigStaleTodo || g.Kind == sigParentCloseout || g.todoV2Wake() {
-		// These task wakes go to the owning supervisor conversation (Leader or Main chat),
-		// never to the background supervisor.
+		// Preserve explicit destinations for work outside independent follow-up.
 		if g.To != "" && g.To != cfg.BackgroundSupervisor {
 			return g.To
 		}
@@ -387,7 +389,7 @@ func (s *Service) digestConversation(ctx context.Context, cfg Settings, g superv
 		return to
 	}
 	if g.Kind == sigFailed || g.Kind == sigTodoReady || g.Kind == sigStaleTodo || g.Kind == sigParentCloseout || g.todoV2Wake() {
-		return cfg.Main // the background supervisor has no start remedies and does not receive these task wakes
+		return cfg.Main // a runtime fallback never delegates startup rights
 	}
 	own := s.runtimeSupervisorFallback(ctx, cfg)
 	s.logf("supervise: %s runs on a runtime that cannot take supervision policy: its signal goes to %s", short(to), short(own))
@@ -489,10 +491,7 @@ func (s *Service) leadersChange(ctx context.Context, cfg Settings, in []string) 
 		}
 		priorEnded := convpins.PriorEndedAt(before, list, func(id string) (time.Time, bool) {
 			d, known, ok := s.directionSnapshot(ctx, id)
-			if ok && known && d.EndedAt != nil {
-				return *d.EndedAt, true
-			}
-			return time.Time{}, false
+			return convpins.DerefTime(d.EndedAt), ok && known && d.EndedAt != nil
 		})
 		if _, err := s.updateProfile(ctx, func(v *Settings, write settings.ProfileEdit) error {
 			if !sameLeaders(v.Leaders, before) {
@@ -509,14 +508,18 @@ func (s *Service) leadersChange(ctx context.Context, cfg Settings, in []string) 
 			return "", err
 		}
 		// Removing a lead ends its direction: its open tasks go to main's supervision.
+		cctx := context.WithoutCancel(ctx)
 		handed := 0
 		for _, id := range before {
 			if !slices.Contains(list, id) {
 				s.preserveDirectionTitle(ctx, id)
-				handed += s.handBackDirectionTasks(context.WithoutCancel(ctx), id)
+				handed += s.handBackDirectionTasks(cctx, id)
 			}
 		}
-		convpins.ClaimAddedLeaders(context.WithoutCancel(ctx), before, list, priorEnded, short, s.directionTodoOps())
+		convpins.PromoteAddedLeaders(cctx, before, list, priorEnded, func(ctx context.Context, id string) (time.Time, error) {
+			_, prev, err := s.recordPromotedDirection(ctx, id, s.directionMachine(ctx, s.settings(ctx), id), "", "")
+			return prev, err
+		}, short, s.directionTodoOps())
 		s.settingsChanged(ctx)
 		out := fmt.Sprintf("assistant.leaders is %q: a manually started Agent the owner explicitly puts under one keeps its ordinary "+
 			"supervision there. A direction lead supervises its own task_plan work, including failed starts, retry and review; "+
@@ -577,7 +580,7 @@ func (s *Service) leaderCandidateSession(ctx context.Context, cfg Settings, id s
 	seen := map[string]bool{s.canonical(cfg.MachineID): true}
 	var others []string
 	if s.devs != nil {
-		for _, m := range s.strictFleetMachines() {
+		for _, m := range s.listFleetMachines(false) {
 			if m.ID != "" {
 				others = append(others, m.ID)
 			}

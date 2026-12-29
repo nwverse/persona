@@ -2,12 +2,95 @@ package saved
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func TestStarredExactNumericInputCanChangeFallbackTime(t *testing.T) {
+	store := &starTestStore{}
+	b, _, _ := newStarTestBook(store)
+	old := testStar("8#0")
+	at := time.UnixMilli(1793850008000).UTC()
+	old.Role, old.WrittenAt = "user", &at
+	old.InputGeneration = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	first, err := b.add(t.Context(), old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A runtime without per-entry times can reparse the same item with the file's newer mtime.
+	later := at.Add(time.Minute)
+	b.h.original = func(context.Context, StarSource) (proto.Item, error) {
+		return proto.Item{ID: old.Item, Seq: 8, TS: later, Role: "user", Kind: proto.KindText}, nil
+	}
+	old.WrittenAt = &later
+	retry, err := b.add(t.Context(), old)
+	if err != nil || retry.ID != first.ID || !retry.WrittenAt.Equal(at) || store.revision != 1 {
+		t.Fatalf("retry changed an exact source: %v (revision %d)", err, store.revision)
+	}
+	old.InputGeneration = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	old.Text = "A different message now occupies this slot"
+	replacement, err := b.add(t.Context(), old)
+	if err != nil || replacement.ID == first.ID || store.revision != 2 {
+		t.Fatalf("a reused slot suppressed an independent star: %v", err)
+	}
+}
+
+func TestNumericInputGenerations(t *testing.T) {
+	store := &starTestStore{}
+	b, mux, _ := newStarTestBook(store)
+	at := time.UnixMilli(1793850008000).UTC()
+	later := at.Add(time.Minute)
+	in := testStar("8#0")
+	in.Role, in.WrittenAt, in.Seq = "user", &at, 8
+	in.Text = strings.Repeat("🧭", StarTextMax) + "a"
+	post := func() Star {
+		raw, err := json.Marshal(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var response struct{ Star Star }
+		doStar(t, mux, "POST", "", "full", string(raw), 200, &response)
+		return response.Star
+	}
+	legacy := post()
+	in.WrittenAt = &later
+	second := post()
+	if second.ID == legacy.ID || post().ID != second.ID {
+		t.Fatal("unverified change of time merged two snapshots or lost a retry")
+	}
+	in.InputGeneration = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	first := post()
+	in.WrittenAt = nil
+	if first.ID == second.ID || post().ID != first.ID || first.Omitted != 1 || len([]rune(first.Text)) != StarTextMax {
+		t.Fatal("verified numeric retry changed its bounded snapshot")
+	}
+	in.InputGeneration = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	sameWords := post()
+	in.Text = strings.Repeat("🧭", StarTextMax) + "b"
+	in.InputGeneration = "cccccccccccccccccccccccccccccccc"
+	samePrefix := post()
+	if sameWords.ID == first.ID || samePrefix.ID == sameWords.ID || post().ID != samePrefix.ID || store.revision != 5 {
+		t.Fatal("a new generation lost its own save")
+	}
+	var index struct{ Refs []starRef }
+	doStar(t, mux, "GET", "?index=1", "full", "", 200, &index)
+	if len(index.Refs) != 5 || index.Refs[0].InputGeneration != in.InputGeneration ||
+		index.Refs[3].WrittenAt == nil || !index.Refs[3].WrittenAt.Equal(later) {
+		t.Fatal("compact index lost the distinction between snapshots")
+	}
+	if _, err := b.remove(t.Context(), sameWords.ID); err != nil || post().ID != samePrefix.ID {
+		t.Fatal("removing a snapshot affected another generation")
+	}
+	in.InputGeneration = ""
+	if post().ID == post().ID {
+		t.Fatal("two undated inputs without evidence were silently collapsed")
+	}
+}
 
 func TestStarredFormerInput(t *testing.T) {
 	for _, first := range []string{"index", "repeat old add", "add by stable id"} {

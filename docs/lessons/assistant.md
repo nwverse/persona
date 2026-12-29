@@ -1,5 +1,9 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A long reply can push the tool error count out of a summary (#48740). Reserve space for the hint
+  when sizing the truncation notice. Keep the summary body intact so explicit pages still line up,
+  and only reuse the error offset if the prefix through the end of the excerpt survives redaction byte for byte.
+
 - Mirror persisted decisions from the shared `decisionInserted` hook, including post-transaction receipt writers.
   Keep updates that bypass insertion separate, and test duplicate and failed inserts as well as POST and PATCH.
   A callback at individual routes misses internal writers; retaining those callbacks after adding the hook doubles sends.
@@ -802,9 +806,17 @@ skipped compaction when JSON escaping (`<` becomes six bytes) made it long, and 
 key the owner confirmed for one unreadable path was confirmed against the revocations of that moment: a later
 revocation of a directory containing the path needs its own key, or the old card starts inside it.
 
+## Check the actual recipient of a supervision round (#48764)
+
+A model preview can resolve correctly even when no message reaches that conversation. Exercise a real plan through the digest, queue recheck and review. Verify the recipient and model at the node boundary and check that Main received no duplicate. Prepare the shared reviewer before taking the delivery locks because replacement may need those same locks to recover the queue.
+
 ## Supervisor assignment must respect the policy channel (#10338)
 
 A runtime-backed chat can plan work and receive owner replies. A task reviewer needs a separate policy channel on every supervised turn. Check the session's execution source when dispatch assigns the reviewer, including plans that waited for approval and scheduled chats listed as leaders. A permanent policy refusal ends that relay. The task and its worker reports stay available for review. Routing only at dispatch is not enough: tasks a runtime chat supervised before that, and digests already queued for it, must route around it when they are delivered (`digestTarget`), and the node must never shut the owner out because a policy came with an ordinary message: it refuses only the manager's supervision message (#11121).
+
+A terminal timestamp can be the time a launch failed (#48828). Check the start error and cancellation state before excluding a task from follow-up. A failed-start batch also stamps the recipient after selection. Revalidating that stamp as a transfer on dequeue sends the same failure to the wrong conversation.
+
+Queue migration also stamps the destination (#48876). Recheck task ownership, the active delivery and the exact failed attempt before allowing a retry. An independent review can end while the original terminal still needs the owner. Test the retained terminal through owner recovery and expiry separately from the retryable failure.
 
 ## The supervision fingerprint only sees the agent's words (#6027)
 
@@ -1477,6 +1489,14 @@ slash-only message on its own, leaves the snapshot unsent for the next message, 
 snapshot the conversation has seen (`TestAssistantOnARuntimeSendsASlashCommandOnItsOwn`). The chat bubble showed the
 doubled text because the chat is drawn from the agent's own transcript: when a user bubble looks wrong, compare it with
 the hub's record of what was sent before looking at the client.
+
+## Long messages make automatic recall time out (#47559)
+
+- Bound the text automatic recall searches for, not only its deadline. Reranking cost grows with query length, so a
+  long paste times out while a short question on the same engine succeeds, and its extra terms also hide local facts.
+  Screen the complete message first, then focus it. Log delivered rounds too: zero-only logs cannot give a success rate.
+- Do not check a semantic engine's results again by shared words. A right answer often shares none with the question, and
+  two shared Chinese fragments are common between unrelated sentences, so the check dropped answers and kept old logs.
 
 ## A content revision is not a save counter (#40923)
 

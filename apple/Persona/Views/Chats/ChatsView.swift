@@ -4199,7 +4199,7 @@ private struct FeedRow<Content: View>: View {
     var body: some View {
         let id = row.session.id
         content(row.session, row.time)
-            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { reader.row(id, top: $0) }
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY.rounded() } action: { reader.row(id, top: $0) } // perf-ok: quantized single-axis Y into unobserved ReaderAnchor; invariant to horizontal slides
             .onDisappear { reader.gone(id) }
     }
 }
@@ -4213,7 +4213,7 @@ private struct FoldAnchor: ViewModifier {
     func body(content: Content) -> some View {
         content
             .id(id)
-            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { reader.row(id, top: $0) }
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY.rounded() } action: { reader.row(id, top: $0) } // perf-ok: quantized single-axis Y into unobserved ReaderAnchor; invariant to horizontal slides
             .onDisappear { reader.gone(id) }
     }
 }
@@ -4700,11 +4700,11 @@ struct QuickFilterBar: View, Equatable {
         ViewThatFits(in: .horizontal) {
             if AppStyle.current.usesBeautifulUI {
                 MeasuredOnce { HStack(spacing: Theme.Space.xs) { chips } }
-                MeasuredOnce { LarkFlowLayout(spacing: Theme.Space.xs, lineSpacing: Theme.Space.sm) { chips } }
+                MeasuredOnce { FlowLayoutRow(spacing: Theme.Space.xs, lineSpacing: Theme.Space.sm) { chips } }
             } else {
                 MeasuredOnce { HStack(spacing: Theme.Space.s) { plainChips(padding: Theme.Space.m) } }
                 MeasuredOnce { HStack(spacing: Theme.Space.sm) { plainChips(padding: Theme.Space.s) } }
-                MeasuredOnce { LarkFlowLayout(spacing: Theme.Space.sm, lineSpacing: Theme.Space.s) { plainChips(padding: Theme.Space.s) } }
+                MeasuredOnce { FlowLayoutRow(spacing: Theme.Space.sm, lineSpacing: Theme.Space.s) { plainChips(padding: Theme.Space.s) } }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -6013,25 +6013,11 @@ private struct AgentsDestinations: ViewModifier {
     }
 
     private func agents(_ content: Content) -> some View {
-        content
-            .navigationDestination(for: SessionKey.self) { key in
-                ChatView(key: key).id(key).splitDetailPage(ownsBack: true)
-            }
-            .navigationDestination(for: SpaceRoute.self) { r in SpaceView(spaceKey: r.id).splitDetailPage() }
-            .navigationDestination(for: MachineRoute.self) { r in MachineSpacesView(ref: r.ref).splitDetailPage() }
-            .navigationDestination(for: MachineListRoute.self) { r in MachinesView(initialSection: r.section).splitDetailPage() }
-            .navigationDestination(for: TerminalsRoute.self) { r in TerminalsView(only: r.machine).splitDetailPage() }
-            .navigationDestination(for: HomeTerminalRoute.self) { r in HomeTerminalView(initialMachine: r.machine, initialTerminal: r.terminal).splitDetailPage() }
-            .navigationDestination(for: ArchivedAgentsRoute.self) { _ in
-                ArchivedAgentsView(deps: .shared) { path.append($0) }.splitDetailPage()
-            }
-            .navigationDestination(for: MachineDetailRoute.self) { r in MachineDetailView(ref: r.ref).splitDetailPage() }
-            .navigationDestination(for: MachineUsageMapRoute.self) { r in UsageMapView(route: r).splitDetailPage() }
-            .navigationDestination(for: PersonalAgentsRoute.self) { _ in PersonalAgentListView().splitDetailPage() }
-            .navigationDestination(for: PersonalAgentSession.self) { s in PersonalAgentSessionView(session: s).id(s.id).splitDetailPage() }
-            .navigationDestination(for: TodoDetailRoute.self) { r in
-                TodoDetailView(todoID: r.id, openDetail: { (route: TodoDetailRoute) in path.append(route) }).splitDetailPage()
-            }
+        content.modifier(AgentRouteDestinations(
+            path: $path,
+            style: .splitDetail,
+            includesAgentsCatalog: true
+        ))
     }
 }
 
@@ -6063,8 +6049,11 @@ private struct AgentsTop: ViewModifier {
                     let under = y > (header.compact ? 0 : AgentsHeader.band) + 0.5
                     if header.rowsUnder != under { header.rowsUnder = under }
                 }
-                // Where UIKit draws the list (its top inset, the navigation bar's), whenever its frame changes.
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { [header] _ in
+                // Where UIKit draws the list (its top inset, the navigation bar's), whenever its vertical band changes.
+                // Quantized vertical top + height only so horizontal shell/drawer slides never trigger `measureListTop()`.
+                .onGeometryChange(for: CGPoint.self) {
+                    CGPoint(x: $0.size.height.rounded(), y: $0.frame(in: .global).minY.rounded()) // perf-ok: quantized vertical top/height only; invariant to horizontal slides
+                } action: { [header] _ in
                     DispatchQueue.main.async { header.measureListTop() }
                 }
         } else {

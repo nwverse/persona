@@ -186,7 +186,7 @@ Because a missing flag means off, every flag a client gates on has to be announc
   tag, the module and kernel tests and a `-run` subset of `internal/assistant` (Brief, Module, Setting, Routine, Facts,
   ScheduledConfiguration, NorthStar, Accept, Later, Golden): the assistant's tests of the briefing itself skip
   (`needsBriefingModule`), and `TestBuildWithoutBriefingLoadsNone` checks the core without it. Every server package
-  passes with `persona_core_only` too: the `core-node`, `core-managers` and `core-other` lanes run the whole suite
+  passes with `persona_core_only` too: the `core-node`, `core-managers`, `core-managers-large` and `core-other` lanes run the whole suite
   with it ("How to build and run the core alone" below).
 - **At run time**: the settings row `modules` (the `settings` table, as every other setting; no state file) holds
   `{"disabled": ["<id>", …], "enabled": ["<id>", …]}`. `persona_settings` lists and reads this row as the `modules` key. A set rejects unknown
@@ -337,19 +337,19 @@ Persona Core is a product on its own: a hub built without any module starts, ser
   user already has is asserted the other way: a stored recording is still listed and opens read-only in the web app,
   with none of the module's controls and none of its chunks. A module move merges only after it passes on its
   branch (docs/operations/testing.md "Module e2e gate", #14417).
-- **Tests**: `GOFLAGS="-trimpath -tags=persona_core_only" python3 scripts/ci/server-shards.py <node|managers|other>
+- **Tests**: `GOFLAGS="-trimpath -tags=persona_core_only" python3 scripts/ci/server-shards.py <node|managers|managers-large|other>
   --database-file <file with database_url>` runs a shard's every package without modules; a test of a module's own
   behaviour skips without it (`needsBriefingModule`, `needsVoiceModule`, `needsVolcModule`). Locally the `other` shard
   needs Bun 1.4.2 on `PATH`, as in CI.
 - **CI** (`scripts/ci/server.sh`): the `core-other` lane runs 'Core-only install from packages'; the `build` lane runs 'Core-only hub smoke' and 'Builds without each module' (each
   `server/internal/modules/<id>/module.json`: `go build -tags persona_without_<id> ./...` and the module list tests, so
   a module that moves is covered with no edit; then the guard tests once, untagged, since no tag changes what they
-  check, #30089); the `core-node`, `core-managers` and `core-other` lanes (and
+  check, #30089); the `core-node`, `core-managers`, `core-managers-large` and `core-other` lanes (and
   `all`) run 'Server <shard> tests with Postgres, core only'. Measured on the hub machine (64 cores, shared): node
   about 5.5 minutes, managers about 6, other about 3.5.
   The per-module steps ('Builds without the … module(s)', 'Core-only and module-less builds') run in the `node`,
-  `managers`, `core-node` and `core-other` lanes, one or two each, not in `build`: together they outgrow a hosted job's
-  20 minutes. Each runs only its own `persona_without_<id>` tests (#14412): the module's `go build ./...` and the module
+  `managers`, `core-node` and `core-other` lanes, one or two each, not in `build`: together they outgrow one hosted job.
+  Each runs only its own `persona_without_<id>` tests (#14412): the module's `go build ./...` and the module
   list tests are 'Builds without each module' (with the guard tests once), and every package's tests with `persona_core_only` are the
   core lanes' (the node step keeps the one `persona_core_only` build, Windows' node included). Where a module section
   below names `persona_core_only` among a step's tags, the core lanes run those tests.
@@ -719,11 +719,15 @@ composition-root metadata and `modapi.ExtensionModules()` entry preserve `featur
 - **The seam (Wave C6/C7 retired the legacy host)**: the legacy in-process recording module and recordinghost seam are retired. `server/internal/modules/all/recording.go` registers the standard extension
   under `!persona_without_recording && !persona_core_only` with `AutoHandoff: true` for the official standalone package
   under `extensions/recording/`. Core reaches the running extension through `server/internal/assistant/meetingbook` and
-  the per-run UDS host bridges in `server/internal/extmgr/`.
+  `server/internal/recordinghost`, which owns its private bridges, run credentials, admission, activation and writer
+  switch. The extension manager calls `recordinghost` through `RuntimeSeams` at the same moments for every extension and
+  does not name recording. What a recording package must declare is the `moduleslot.Contract` that
+  `managerhost.AttachRecording` gives the manager as data.
 - **Who supplies recording** (#38391): the built-in program, or on a build without it (`persona_without_recording`,
   `persona_core_only`) the installed official package. `RecordingRuntime.Enabled` is the one answer: the module was on
   when the manager started, and one of the two is there. The assistant starts before the extension registry loads, so
-  the manager tells the shared runtime about the package (`SetPackaged`) after the load and whenever the slot changes;
+  the manager tells `recordinghost` (`PackageChanged`) after the load and whenever the slot changes, which tells the shared
+  runtime about the package (`SetPackaged`);
   code asks when it needs the answer and never keeps it. The package counts while it is on with its `api/recording`
   contribution (`moduleProviderOn`) and passes `approvedModuleProvider` and the recording contract
   (`moduleslot.Contract.Complete`), judged from the saved markets so that a start without a network works. The writer

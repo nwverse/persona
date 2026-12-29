@@ -3450,6 +3450,12 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
 | `conversation_new` | Start a chat with an opening message, return id immediately without waiting; normal auto-title after first turn, excluding opening source context; optional `tags` apply the same limits and are saved with the new chat before the answer, an invalid set refusing the whole call |
 | `conversation_send` | Send to another chat, not itself |
 
+For `agent_read` and `conversation_read`, a truncated `summary` with tool errors keeps the count in the
+truncation notice (#48740). A later retry may have succeeded. To inspect the last non-empty error excerpt,
+repeat the same read with the suggested byte offset while the transcript is unchanged. The offset remains
+valid when redaction changes only later text. If it changes the excerpt or anything before it, the reader
+omits the offset. Use `offset=0` to page from the start.
+
 - **Archive only hides**: hub settings `assistant.archived` (session id → machine, time, actor), session list `archived: true`;
   `GET /api/v1/assistant` excludes by default, includes with `?archived=1`. No transcript deletion / hard delete. Main chat can't archive (API 400, tool error); replace through "New main chat" ("Compaction" above).
   - **Archive itself**: allowed ("We're done, archive this" in a side chat is natural). Finish the turn normally; an open chat on iOS, Android or the web stays open and is only hidden from lists;
@@ -3524,6 +3530,11 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
     - Any other result keeps its text, with a note that it may be a second copy.
     - When the second send is in doubt too, the result leaves the queue. The log names the message and the reason, and
       the owner is notified to look at the conversation.
+    - While the transcript can't be read, nothing is known, so the result waits and is not sent again. Once three reads in
+      a row failed and ten minutes are over since the first send, the owner is told once that it is not confirmed and still
+      looked for (`approval_unreadable_…`, noted on the queued message as `unreadable_told`). A computer that is offline, a
+      conversation that is not started and a scan that is not finished do not count. When it can be read again, the rules
+      above apply, and the notice of a result that leaves unconfirmed has its own id and key, so it still shows.
     - The owner's own words are only looked for, never sent again ("A try in doubt is never sent again by itself"
       above). A result can't do the same: it has no Retry and Delete, and one that the computer never got would be lost.
 - **The user's own queue** (#4342): a message the user sends while a chat works goes to its headless Claude at once and waits in Claude Code's

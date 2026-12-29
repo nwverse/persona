@@ -66,6 +66,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/recovery"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -245,10 +246,7 @@ func (s *Service) runWithBackgroundProgress(ctx context.Context, call ToolCall, 
 	if !supervisepure.IsBackgroundProgressTool(call.Name) || !s.isBackgroundCallerOn(ctx, call.MachineID, call.SessionID) {
 		return run()
 	}
-	r := &s.background.rounds
-	r.mu.Lock()
-	ref := backgroundRoundRef{active: r.breaker.active, seq: r.breaker.seq, authSeq: r.breaker.authSeq}
-	r.mu.Unlock()
+	ref := s.background.RoundRef()
 	res, err := run()
 	if err == nil && supervisepure.BackgroundToolProgress(call.Name, res) {
 		s.noteBackgroundToolProgress(ctx, ref, call)
@@ -295,7 +293,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	}
 	if requestrole.MarksNotOwner(name) { // what a conversation not the owner's asks of these is not the owner's either
 		notOwner, known := s.notOwnerSession(ctx, machine, self)
-		if !known && name != "kb_update" && name != "kb_get" { // KB reads and updates can enforce non-owner limits themselves.
+		if !known && name != "kb_update" && name != "kb_get" && name != "direction_get" { // These tools enforce non-owner limits themselves.
 			return "", i18n.Err("assistant-aside.source_unverified")
 		}
 		ctx = requestrole.WithNotOwner(ctx, notOwner || !known)
@@ -333,6 +331,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "task_start_keys":
 		return s.toolTaskStartKeys(ctx, self, args)
 	case "task_retry":
+		if s.isBackgroundSession(ctx, self) && !s.isBackgroundCallerOn(ctx, machine, self) {
+			return "", errors.New("unverified background reviewer")
+		}
 		return s.toolTaskRetry(ctx, self, args)
 	case "task_scope":
 		return s.toolTaskScope(ctx, machine, self, args) // task_brief_scope.go
@@ -371,8 +372,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolTodoRepositories(ctx, machine, self, name, args)
 	case "todo_list", "todo_get", "todo_create", "todo_update", "todo_complete", "todo_reopen", "todo_delete", "todo_split", "todo_merge", "todo_external_run":
 		return s.toolTodo(ctx, machine, self, name, args) // todo_tools.go
-	case "direction_get":
-		return s.toolDirectionGet(ctx, self, args)
 	case "direction_name":
 		return s.toolDirectionName(ctx, self, args) // direction_progress.go
 	case "leader_progress":
@@ -385,7 +384,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", errors.New("remote knowledge folders are only available in private sessions")
 		}
 		return s.knowledge.FolderTool(ctx, name, args)
-	case "kb_search", "kb_list", "kb_get", "kb_update", "memory_remember", "kb_graph", "kb_relations":
+	case "direction_get", "kb_search", "kb_list", "kb_get", "kb_update", "memory_remember", "kb_graph", "kb_relations":
 		space, spaceKnown := s.selfSpace(ctx, self)
 		_, guest, guestErr := s.guestOf(ctx, machine, self)
 		policy := s.trackPolicy(ctx, space)
@@ -399,6 +398,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		ctx = kbrel.WithCaller(ctx, kbrel.Caller{Space: space, Known: spaceKnown && guestErr == nil, Guest: guest || guestErr != nil, NoKBWrite: policy.DeniesKBWrite(),
 			SpaceDenyMainRead: func(target string) bool { return s.trackPolicy(ctx, target).DeniesMainRead() }})
+		if name == "direction_get" {
+			return s.toolDirectionGet(ctx, self, args, kbtools.CanReadProjectWorkspaces(ctx))
+		}
 		// What kb_update writes is checked for plaintext credentials and track kb_write rules; known sensitive topic
 		// categories are allowed and returned so kb_update marks the stored entry for use-side gating. On tagging
 		// timeout or failure, mark info unknown so EvaluateKBWrite fails closed rather than storing untagged text.
@@ -1127,7 +1129,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				err = s.call(lctx, am.ID, DeviceSessionSend, params, &sent)
 			}
 			note.sent(lctx, err) // an unknown answer counts for the agent's next turn: it may still arrive
-			if err == nil {
+			if err == nil && !sent.deferred() {
 				s.progressMade(am.ID, c.SessionID, time.Now()) // the supervisor told it something: a new stretch (supervise_progress.go)
 			}
 			if err != nil {
@@ -1137,8 +1139,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				return "", task.sendFailed(ctx, s, compensateEffort(err, sendUnknown(err)))
 			}
 			if handoff != nil {
-				return finish(lctx, fmt.Sprintf("Handoff %s confirmed for %s. It is waiting for %s to report the result.",
-					handoff.ID, handoff.origin, handoff.Target.Title)+handed.said()+s.supervisorBacklogHintOnWait(lctx, self, handoff.origin, reviewParked))
+				return finish(lctx, agentdelivery.HandoffSendReceipt(handoff.ID, handoff.origin, handoff.Target.Title, agentLabel(c), sent.Queued, sent.CompactAfterTurn)+
+					handed.said()+s.supervisorBacklogHintOnWait(lctx, self, handoff.origin, reviewParked))
 			}
 			if sent.CompactAfterTurn {
 				return finish(lctx, fmt.Sprintf("Queued for %s on %s: it is in the middle of a turn and its context is nearly full, so once "+
@@ -1201,7 +1203,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		var a struct {
 			assistantwire.AgentStartInput
-			DistinctFrom []TaskDistinctFrom `json:"distinct_from"`
+			DistinctFrom []briefs.TaskDistinctFrom `json:"distinct_from"`
 		}
 		if err := checkSecretEnvArg(args); err != nil {
 			return "", fmt.Errorf("%w; no agent was started", err)

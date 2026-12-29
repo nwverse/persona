@@ -547,7 +547,8 @@ type superviseBook struct {
 	stallsHandledLoaded, stallsHandledDirty bool
 	// failSeen: tasks whose failed start a supervision message carried, when, and for which conversation
 	// (start_remedy.go remedyTurnEnded)
-	failSeen map[string]failSeen
+	failSeen      map[string]failSeen
+	retryReceipts supervisequeue.RetryReceipts
 	// closeoutScanned bounds startup reconciliation; durable Automatic.Turn prevents replay across restarts.
 	closeoutScanned map[string]bool
 	// lines are the reports being paraphrased for the Progress row (report_line.go; the tests wait on them), paced
@@ -2165,7 +2166,7 @@ taskLoop:
 	}
 	s.supervise.unattended.Log(ctx, sweep, st, s.logf, func(id string) (state string, waits, gone bool) {
 		t, _ := s.todoNow(id)
-		_, gone = s.orphanOf(id)
+		_, gone = s.orphans.Snapshot(id)
 		return t.Supervision.state(t), t.Supervision != nil && t.Supervision.Waits != nil, gone
 	})
 }

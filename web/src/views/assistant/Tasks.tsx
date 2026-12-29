@@ -16,6 +16,7 @@ import { runtimeSessions } from "../../lib/runtime-list";
 import { parkedTaskRoots } from "../../lib/parked-task-roots";
 import { useClearedFinished } from "../../lib/finished-cleared";
 import { reviewReportLab, subscribeReviewReportLab } from "../../lib/labs";
+import { useUILab } from "../../lib/ui-lab-preferences";
 import {
   answeredItems,
   cardFiled,
@@ -47,7 +48,7 @@ import { conversationCards, useCards } from "../../lib/assistant-view-store";
 import { onSummaryTrayRequest, openedSummary, requestSummaryTray, summaryCard, summaryCount, summaryIsNew } from "../../lib/summary-card";
 import { pinnedInk } from "../extensions/pinned-look";
 import type { AssistantView } from "../../lib/extension-wire";
-import { getState, taskSessionLookup, useStore, type State } from "../../lib/store";
+import { assistantSessionRows, getState, taskSessionLookup, useStore, type State } from "../../lib/store";
 import type { AgentState, Interaction, Item, Machine, Session } from "../../lib/types";
 import { Button, Collapse, cx, Loading } from "../../ui/atoms";
 import { StatusMark } from "../../ui/StatusMark";
@@ -700,7 +701,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   const metadata = useFeed((s) => s.taskCards[conversation] ?? EMPTY_CARDS);
   const deferred = useFeed((s) => s.later);
   const todos = useStore((s) => s.todos);
-  const sessionRows = useStoreRows<Session>((s) => s.features.includes("sessions_list") ? s.sessionSummaries : Object.values(s.sessions).flat());
+  const sessionRows = useStoreRows(assistantSessionRows);
   const interactions = useStore((s) => s.interactions);
   const answered = useStore((s) => s.answered);
   const main = useStore((s) => s.assistant?.main);
@@ -719,10 +720,11 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   // restores this browser kept before the hub did go to the hub once, so its tray reads them too (#25810 D4)
   const todosLoaded = todos.length > 0;
   useEffect(() => { if (todosLoaded) tellHubOfKeptRestores(); }, [todosLoaded]);
+  const excludeDirectionTasks = useUILab("main_tray_exclude_directions", manager);
   const own = useMemo(
-    () => assistantEntries({ conversation, main, backgroundSupervisor, manager, todos, sessions: answeredSessions(sessionRows, interactions, answered), interactions, plans, feed, cards: metadata, deferred, lookup, restored, clearedFinished, now: Date.now() }),
+    () => assistantEntries({ conversation, main, backgroundSupervisor, manager, todos, sessions: answeredSessions(sessionRows, interactions, answered), interactions, plans, feed, cards: metadata, deferred, lookup, restored, clearedFinished, excludeDirectionTasks, now: Date.now() }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- tick: re-read the clock once a minute
-    [conversation, main, backgroundSupervisor, manager, todos, sessionRows, interactions, answered, plans, feed, metadata, deferred, lookup, restored, clearedFinished, tick],
+    [conversation, main, backgroundSupervisor, manager, todos, sessionRows, interactions, answered, plans, feed, metadata, deferred, lookup, restored, clearedFinished, excludeDirectionTasks, tick],
   );
   const { entries, running: runningCount, finished: finishedCount, unknown: unknownFinished } = useMemo(() => {
     const ran = withTrayRunning(own, hubTray);
@@ -997,7 +999,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
       {trayPanel}
       {pipelinePanel}
       {recovering && (
-        <p role="status" data-testid="assistant-tray-recovering" className="px-1 text-[11px] leading-tight text-ink-3">
+        <p role="status" data-testid="assistant-tray-recovering" className="px-1 text-submeta leading-tight text-ink-3">
           {t("app.reconnecting")}
         </p>
       )}

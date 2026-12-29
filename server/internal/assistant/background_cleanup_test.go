@@ -38,19 +38,13 @@ func drainFleetBackground(t *testing.T, s *Service, cancel context.CancelFunc) {
 	}
 	tree.mu.Unlock()
 
-	s.todoViewsStop()
+	s.viewBook.Stop()
 	s.todosCountStop()
 
-	// A screen-upgrade start checks runCtx under fleet.mu; taking it here closes the Add/Wait teardown window.
-	// Delayed turn completions use the same gate: stop pending timers and let an already running callback finish.
+	// A screen-upgrade start checks runCtx under fleet.mu; taking it here closes that Add/Wait teardown window.
+	// Delayed turn callbacks use their own delayer lock: stop pending timers and let a running callback finish.
+	s.fleet.delayer.stopForTest()
 	s.fleet.mu.Lock()
-	s.fleet.completionStopped = true
-	for timer := range s.fleet.completionTimers {
-		if timer.Stop() {
-			s.fleet.completionRuns.Done()
-		}
-		delete(s.fleet.completionTimers, timer)
-	}
 	for _, p := range s.fleet.interactions {
 		if p.orphaned != nil {
 			p.orphaned.Stop()
@@ -63,10 +57,10 @@ func drainFleetBackground(t *testing.T, s *Service, cancel context.CancelFunc) {
 	s.work.mu.Unlock()
 
 	waitFleetBackground(t, "fleet loops", &s.fleet.loops) // they end with the run cancel() ended
-	waitFleetBackground(t, "turn completions", &s.fleet.completionRuns)
+	waitFleetBackground(t, "turn completions", &s.fleet.delayer.runs)
 	waitFleetBackground(t, "agent naming", names.NamingPasses())
 	waitFleetBackground(t, "direction tree", &tree.runs)
-	waitFleetBackground(t, "to-do views", &s.tview.runs)
+	waitTodoViewTimers(t, s)
 	waitFleetBackground(t, "to-do counts", &s.fleet.live.counts.todos.runs)
 	waitFleetBackground(t, "screen upgrades", &s.fleet.upgrades)
 	recWait(t, s) // the recording module's (hub transcription, questions)
@@ -104,6 +98,44 @@ func waitFleetBackground(t *testing.T, name string, wg *sync.WaitGroup) {
 	case <-done:
 	case <-timer.C:
 		t.Fatalf("%s did not finish before the database fixture closed", name)
+	}
+}
+
+// stopForTest refuses later arms and stops every pending turn callback, balancing the WaitGroup adds. A timer that
+// already fired is drained through the WaitGroup by waitFleetBackground.
+func (d *turnDelayer) stopForTest() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.stopped = true
+	for timer := range d.timers {
+		if timer.Stop() {
+			d.runs.Done()
+		}
+		delete(d.timers, timer)
+	}
+}
+
+// pendingForTest is the number of turn callbacks still pending.
+func (d *turnDelayer) pendingForTest() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.timers)
+}
+
+// waitTodoViewTimers waits for the view book's real-clock callbacks to finish before the database fixture closes.
+func waitTodoViewTimers(t *testing.T, s *Service) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		s.viewBook.WaitForTimersForTest()
+		close(done)
+	}()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		t.Fatalf("to-do views did not finish before the database fixture closed")
 	}
 }
 

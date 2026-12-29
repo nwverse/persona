@@ -10,9 +10,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardreport"
-
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -20,10 +20,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/visualevidence"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/textfmt"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 )
 
 // Conclusion cards (#1226, docs/extensions/bots.md "Conclusions"): the owner hands out many tasks and wants one thing of
@@ -151,65 +155,26 @@ func (s *Service) conclusionCard(ctx context.Context, t Todo, a acceptance.Ask) 
 		return s.decisionConclusionCard(ctx, t, a)
 	}
 	l := s.botLang(ctx)
-	title := s.feishuDirection(ctx, t, s.feishuDirections(ctx)) + i18n.T(l, "assistant-reports.verdict_title", i18n.Args{"task": clip(oneLine(t.Title), 30)})
-	color := botcard.Green
-	switch {
-	case !a.AcceptedAt.IsZero(): // passed: over
-		color = botcard.Grey
-	case a.Outcome == acceptance.OutcomeCannot:
-		color = botcard.Red
+	if s.askPolicyBlocked(ctx, t, &a) {
+		space, _ := s.todoSourceSpace(ctx, t)
+		title, body := s.redactedNotice(ctx, l, space)
+		card, _ := acceptance.RedactedOriginCard(l, title, body, todoLink(s.webBase(ctx), t.ID))
+		return card
 	}
 	delivery := currentDelivery(t)
-	c := botcard.NewCard(title, color, clip(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes)).Tag(i18n.T(l, "assistant-reports.tag_conclusion"), botcard.Neutral)
-	// The goal, where it is now (with how far the work went out) and the evidence below (#3218).
-	now := botcard.EscapeMarkdown(verdictText(l, &a, delivery))
 	notice := acceptedDeliveryNotice(l, t)
+	var live, repairTitle, repairURL string
 	if notice == "" || delivery != nil && delivery.State == deliveryLive {
-		if live := liveText(l, s.todoStages(ctx)[t.ID]); live != "" {
-			now += " · " + botcard.EscapeMarkdown(live)
-		}
+		live = liveText(l, s.todoStages(ctx)[t.ID])
 	}
-	c.Markdown(i18n.T(l, "assistant-reports.goal_head", i18n.Args{"goal": botcard.EscapeMarkdown(clip(oneLine(t.Title), 80)), "now": now}))
-	// The criteria and how each ended stay on the task's page, not on the card (#10380): the card leads with the result,
-	// and names only what was not met, so a shortfall is never hidden behind "Done".
-	if line := notMetLine(l, s.resultOfTodo(t.ID)); line != "" {
-		c.Markdown(line)
-	}
-	if notice != "" {
-		c.Markdown(botcard.EscapeMarkdown(strings.TrimSpace(notice)))
-	}
-	var openRepairTodo Todo
 	if r := triageLatestReview(t.Supervision); r != nil && r.FollowUpMode == taskapp.FollowUpModeDecide && r.FollowUpTodoID != "" {
 		if f, ok := s.todoNow(r.FollowUpTodoID); ok && f.DoneAt == nil {
-			openRepairTodo = f
-			c.Markdown(botcard.EscapeMarkdown(i18n.T(l, "assistant-reports.conclusion_repair_decision_open", i18n.Args{"task": clip(oneLine(f.Title), 80)})))
+			repairTitle, repairURL = f.Title, todoLink(s.webBase(ctx), f.ID)
 		}
 	}
-	if len(a.Links) == 0 && a.Link != "" {
-		c.Markdown(i18n.T(l, "assistant-reports.verdict_link", i18n.Args{"link": "[" + botcard.EscapeMarkdown(clip(a.Link, 80)) + "](" + a.Link + ")"}))
-	} else {
-		for _, link := range cardreport.NormalizeWithLegacy(a.Link, a.Links) {
-			c.Markdown("[" + botcard.EscapeMarkdown(link.Label) + "](" + link.URL + ")")
-		}
-	}
-	if !a.AcceptedAt.IsZero() {
-		return c.Note(acceptedNote(l, &a))
-	}
-	bs := []botcard.Button{botcard.Btn(i18n.T(l, "assistant-reports.verdict_ack"), botcard.Primary, map[string]any{"a": "accept", "id": t.ID})}
-	for _, link := range cardreport.NormalizeWithLegacy(a.Link, a.Links) {
-		label := link.Label
-		if len(a.Links) == 0 {
-			label = i18n.T(l, "assistant-reports.accept_open")
-		}
-		bs = append(bs, safeLinkButton(label, link.URL))
-	}
-	if openRepairTodo.ID != "" {
-		if u := todoLink(s.webBase(ctx), openRepairTodo.ID); u != "" {
-			bs = append(bs, safeLinkButton(i18n.T(l, "assistant-reports.decide"), u))
-		}
-	}
-	c.Buttons(bs...)
-	return c.Note(i18n.T(l, "assistant-reports.verdict_reply_hint"))
+	return acceptance.BuildConclusionCard(l, s.feishuDirection(ctx, t, s.feishuDirections(ctx)), t.Title, t.ID,
+		verdictText(l, &a, delivery), live, briefs.NotMetLine(l, s.resultOfTodo(t.ID)), notice,
+		repairTitle, repairURL, acceptedNote(l, &a), decisionSummaryMaxRunes, a)
 }
 
 // decisionConclusionCard budgets headline, options and meta separately; pending story context follows the buttons so it cannot displace them.
@@ -338,7 +303,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 	hasFollowUpSection := false
 	if hasOptionFollowUps(&a) {
 		targetDisplayCache := map[string]string{}
-		targetDisplay := func(m *compositeBotMessage) string {
+		targetDisplay := func(m *assistantwire.CompositeBotMessage) string {
 			if m == nil {
 				return ""
 			}
@@ -524,7 +489,7 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 		return false
 	}
 	if in.Outcome == acceptance.OutcomeDecide {
-		s.revokeCompositeOneShotsForTodo(t.ID)
+		s.oneShot.RevokeTodo(t.ID)
 	}
 	l := s.botLang(ctx)
 	note, _, _ := strings.Cut(strings.TrimSpace(in.Note), "\n")
@@ -554,6 +519,8 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 			headline, reasonOverflow = splitDecisionText(cleanedReason, decisionHeadlineMaxRunes)
 			evidenceDetail = appendDecisionDetail(reasonOverflow, in.EvidenceDetail)
 		}
+	} else if ch, _ := s.taskOriginChannel(t); ch == channel.Feishu {
+		evidenceDetail = acceptance.OriginDetailBody(cmp.Or(in.EvidenceDetail, in.Note), cleanedReason, briefs.RequestMax)
 	}
 	a := acceptance.Ask{Conclusion: true, Outcome: in.Outcome, Headline: headline, Reason: cleanedReason,
 		EvidenceDetail: evidenceDetail, Recommend: clipWordSafe(oneLine(in.Recommend), 120), NoCard: in.KeepOffChat,
@@ -581,7 +548,7 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 				}
 			}
 		}
-		a.OptionFollowUps = cloneCompositeBotMessages(in.Decision.OptionFollowUps)
+		a.OptionFollowUps = approvaldurable.CloneCompositeBotMessages(in.Decision.OptionFollowUps)
 		a.VisualEvidence = in.VisualEvidence.Clone()
 		if a.VisualEvidence == nil {
 			a.VisualEvidence = in.Decision.VisualEvidence.Clone()
@@ -697,7 +664,7 @@ func (s *Service) supersedeDecision(ctx context.Context, id, reason string) {
 	}
 	s.askChanged(ctx)
 	s.todoPushOver(id) // a later decision of the task rings again
-	s.revokeCompositeOneShotsForTodo(id)
+	s.oneShot.RevokeTodo(id)
 	if len(ended.Messages) > 0 {
 		s.updateAskCards(ctx, id, ended)
 	}
@@ -710,10 +677,10 @@ func (s *Service) supersedeDecision(ctx context.Context, id, reason string) {
 // failed automatic default keeps the old rollback and owner-reminder behavior. A decision a recurring check raised
 // (a.Check) is about the supervisor's approach, not the Agent's work: it is recorded and goes to the supervisor with
 // what the option leads to, and the Agent hears only what the supervisor then tells it (checkDecided, #11587).
-func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptance.Ask) (acceptResult, error) {
+func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptance.Ask) (acceptResult, string, error) {
 	t, ok := s.todoNow(id)
 	if !ok {
-		return acceptResult{}, db.ErrTodoNotFound
+		return acceptResult{}, "", db.ErrTodoNotFound
 	}
 	l := s.botLang(ctx)
 	msg := decisionformat.RelayRecommended(l, cmp.Or(a.Headline, a.Reason), a.Recommend, a.WhyOwner, a.Options, a.OptionLeadsFull, a.ByDefault)
@@ -725,12 +692,12 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptanc
 	}
 	var sendErr error
 	if a.Check == "" && a.OutsideID == "" && !a.ByDefault && !a.AskedAt.IsZero() {
-		return s.takeRecordedRecommendation(ctx, id, t, &a, row, msg)
+		return s.takeRecordedDecisionAnswer(ctx, id, t, &a, row, msg, a.Recommend)
 	}
 	if a.Check == "" && a.OutsideID == "" {
 		if !a.AskedAt.IsZero() {
 			if err := s.requireUnrecordedDecision(ctx, id, a.AskedAt); err != nil {
-				return acceptResult{}, err
+				return acceptResult{}, "", err
 			}
 		}
 		sendCtx := withTaskDecisionSend(ctx, a.AskedAt)
@@ -739,7 +706,7 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptanc
 		}); err != nil {
 			s.logf("task %s: conclusion to agent: %v", id, err)
 			if a.ByDefault || !decisionWaitsForSupervisor(err) {
-				return acceptResult{}, err // a retryable failure or an automatic default takes nothing
+				return acceptResult{}, "", err // a retryable failure or an automatic default takes nothing
 			}
 			sendErr = err
 		}
@@ -768,25 +735,20 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptanc
 		// An outside caller polls the answer; there is no Agent or supervisor to relay to.
 	case a.Check != "":
 		if err := s.checkDecided(ctx, t, &a, a.Recommend, false); err != nil {
-			return acceptResult{}, err
+			return acceptResult{}, "", err
 		}
 	case sendErr != nil:
 		var err error
 		result, err = s.decisionNotDelivered(ctx, id, a.AskedAt, a.Recommend, sendErr)
 		if err != nil {
-			return acceptResult{}, err
+			return acceptResult{}, "", err
 		}
 	default:
 		if err := s.userDecided(ctx, id, a.AskedAt); err != nil {
-			return acceptResult{}, wordsSent{err}
+			return acceptResult{}, "", wordsSent{err}
 		}
 	}
-	if !a.ByDefault && a.OutsideID == "" {
-		if idx := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == a.Recommend }); idx >= 0 {
-			s.issueCompositeOneShot(ctx, t, &a, idx, decisionID)
-		}
-	}
-	return result, nil
+	return result, decisionID, nil
 }
 
 // userDecided: the owner answered supervised task id's decision, and the answer went to its agent or its supervisor for

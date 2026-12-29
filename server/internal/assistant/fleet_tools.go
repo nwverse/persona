@@ -297,7 +297,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			}
 		}
 		if assistant && toolSetOf(ctx) == toolSetSupervise {
-			tools = roundTools(tools)
+			tools = roundTools(tools, s.independentSupervision(s.settings(ctx)) && s.isBackgroundCallerOn(ctx, machine, session))
 		}
 		callerSpace, spaceKnown, binding := s.extensionSpaceCall(ctx, machine, session)
 		visitorID := s.visitor(ctx, machine, session)
@@ -855,7 +855,7 @@ func (s *Service) todoBoundaryConstraints(todoID string, confirmed *PlanTask) *p
 	if confirmed != nil {
 		cBC = confirmed.BoundaryConstraints
 	}
-	if brief, ok := s.briefOfTodo(todoID); todoID != "" && ok {
+	if brief, ok := s.tbriefs.OfTodo(s, todoID); todoID != "" && ok {
 		bBC = brief.BoundaryConstraints
 	}
 	return gates.ResolveSessionBoundary(cBC, bBC)

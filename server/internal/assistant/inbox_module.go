@@ -59,9 +59,7 @@ func (h inboxHost) LoadBeside(ctx context.Context) bool {
 func (h inboxHost) Configure(ctx context.Context) {
 	cfg, b := h.s.inboxConfig(ctx), &h.s.inbox
 	b.knowExtensions(cfg.Extensions)
-	b.Hold()
-	defer b.Release()
-	b.larkAccount = cfg.LarkAccount
+	b.larkAccount.Store(int64(cfg.LarkAccount))
 }
 
 func (h inboxHost) Changed(ctx context.Context, items []assistantwire.InboxChangedItem) {
@@ -90,7 +88,7 @@ func (m inboxModule) Register(k seam.Kernel) {
 		defect.Raise("assistant.inboxModule.Register", "an inboxModule comes from newInboxModule")
 	}
 	s.supervise.inboxReminders = m // supervision rechecks its queued reminders with it (supervise_digest.go)
-	s.background.rounds.breaker.extraProbes.RegisterNamed("inbox", s.inbox.hardBrakes.BreakerSnapshots)
+	s.background.RegisterProbe("inbox", s.inbox.hardBrakes.BreakerSnapshots)
 	s.routesThrough(k, s.inboxRoutes) // its route functions as they are (inbox_api.go)
 	assembly.RegisterInboxTranslationRoutes(k, s.inboxtranslate())
 	// The extension manager's calls about the Inbox (assistantwire.MethodInbox*).

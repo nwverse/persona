@@ -1,10 +1,8 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -13,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -124,7 +123,7 @@ func (s *Service) toolTaskGet(ctx context.Context, self string, args json.RawMes
 	}
 	return taskview.TaskGetReply(in.View, struct {
 		Task     taskDetailRow                  `json:"task"`
-		Criteria []BriefCriterion               `json:"criteria"`
+		Criteria []briefs.BriefCriterion        `json:"criteria"`
 		Links    []assistantwire.TaskLinkRecord `json:"links,omitempty"`
 		Review   json.RawMessage                `json:"review,omitempty"`
 	}{detail, taskCriteria(t.Todo), links, s.taskReviewState(ctx, self, t.Todo, outward)})
@@ -141,23 +140,14 @@ func (s *Service) taskReviewState(ctx context.Context, self string, t Todo, outw
 }
 
 func (s *Service) toolTaskCreate(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
-	var in struct {
-		Title     string  `json:"title"`
-		Notes     string  `json:"notes"`
-		WaitingOn *string `json:"waiting_on"`
-	}
-	if err := reqbody.DecodeTaskArgs(args, &in, "title*, notes, waiting_on"); err != nil {
+	title, notes, dir, wait, err := tododir.DecodeTaskCreate(args, func(id string) bool { return s.isLeader(ctx, id) })
+	if err != nil {
 		return "", err
 	}
-	title := strings.TrimSpace(in.Title)
-	wait, err := tododir.ExternalWait(in.WaitingOn)
-	if err != nil || title == "" {
-		return "", cmp.Or(err, errors.New("title is required"))
-	}
-	if ok, outcome, err := s.outboundGate().Confirm(ctx, machine, self, "task_create", title+"\n"+in.Notes, title, args); err != nil || !ok {
+	if ok, outcome, err := s.outboundGate().Confirm(ctx, machine, self, "task_create", title+"\n"+notes, title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
 	}
-	row := s.newTaskTodoRow(ctx, "todo_"+randomHex(8), title, in.Notes, self, "", "", "", "", "")
+	row := s.newTaskTodoRow(ctx, "todo_"+randomHex(8), title, notes, self, "", "", "", "", dir)
 	row.ItemType, row.OwnerRequested = db.ItemTypeTask, s.verifiedOwnerRequestTurn(ctx, machine, self)
 	wait.Apply(&row, row.CreatedAt)
 	task, err := s.insertTodo(ctx, row)
