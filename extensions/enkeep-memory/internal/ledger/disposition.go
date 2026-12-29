@@ -231,6 +231,6 @@ func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error
 	}
 	op.LedgerUndoneAt = at
 	op.UndoneAt = at
-	op.UndoResult = &UndoSummary{OperationID: op.ID, LedgerUndoneAt: at, UndoneAt: at, RestoredRules: restored}
+	op.UndoResult = &UndoSummary{OperationID: op.ID, UndoneAt: at, RestoredRules: restored}
 	return restored, nil
 }
