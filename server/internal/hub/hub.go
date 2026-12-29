@@ -161,7 +161,7 @@ type Hub struct {
 
 	mu      sync.Mutex
 	clients map[*client]struct{}
-	events  *eventLog // what was broadcast lately, numbered (eventlog.go); guarded by mu
+	replay  socketflow.Replay // numbered broadcast log and deletion tombstones (eventlog.go); guarded by mu
 	// rings: the notify events kept for the devices without a push route while they have no ws_notify socket
 	// (notifyring.go); guarded by mu.
 	rings notifyRings
@@ -222,8 +222,6 @@ type Hub struct {
 	langs      userLangs
 	apps       clientApps  // the apps' versions as they last said (client_apps.go)
 	deleted    deletedBook // conversations taken out of the apps' lists (deleted_sessions.go)
-
-	deletedConversationContent map[[2]string]bool // Manager/conversation transport tombstones; guarded by mu.
 
 	secret         secretState                         // secretkey.go
 	devtok         devTokens                           // device token lookups (devicetokens.go)
