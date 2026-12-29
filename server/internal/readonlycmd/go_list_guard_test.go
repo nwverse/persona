@@ -52,7 +52,7 @@ func TestGoListPathGuardDeniesRootHomeAndExternalProtectedTrees(t *testing.T) {
 		return raw
 	}
 
-	// Root wildcard patterns must never rewrite "/..." to "." and must be denied across all scopes.
+	// Root wildcard patterns and crafted ellipsis + parent-traversal patterns must be denied across all scopes.
 	rootAndBareDenied := []string{
 		"go list /...",
 		"go list -e /...",
@@ -62,6 +62,18 @@ func TestGoListPathGuardDeniesRootHomeAndExternalProtectedTrees(t *testing.T) {
 		"go list ///...",
 		"go list ...",
 		"go list .../pkg",
+		// Crafted `..` segments around or after `...` that Go's path.Clean redirects.
+		"go list ./.../..",
+		"go list ./.../../..",
+		"go list ./.../../../outside/...",
+		"go list ./sub/.../../../..",
+		"go list ./sub/.../../../outside/...",
+		"go list ./sub/a.../../../..",
+		"go list ../...",
+		"go list ../outside/...",
+		"go list pkg/../../outside/...",
+		"go list " + cwd + "/.../../..",
+		"go list " + outsideClean + "/nested/../...",
 	}
 	for _, cmd := range rootAndBareDenied {
 		raw := rawCmd(cmd)
@@ -93,6 +105,8 @@ func TestGoListPathGuardDeniesRootHomeAndExternalProtectedTrees(t *testing.T) {
 		"go list " + outsideSymlink + "/...",
 		"go list " + outsideSymlink + "/.../nested",
 		"go list " + outsideSecret + "/nested/../...",
+		"go list foo/../..",
+		"go list " + cwd + "/..",
 	}
 	for _, cmd := range dispatchDenied {
 		raw := rawCmd(cmd)
@@ -165,7 +179,7 @@ func TestRapidGoListPathGuardInvariants(t *testing.T) {
 
 	rapid.Check(t, func(rt *rapid.T) {
 		seg := rapid.StringMatching(`[a-z]{1,6}`).Draw(rt, "seg")
-		kind := rapid.IntRange(0, 6).Draw(rt, "kind")
+		kind := rapid.IntRange(0, 8).Draw(rt, "kind")
 		switch kind {
 		case 0:
 			// Root-anchored patterns (with or without ellipsis) must always fail closed.
@@ -214,7 +228,36 @@ func TestRapidGoListPathGuardInvariants(t *testing.T) {
 			if SafeForDispatch(raw, cwd) || WorkspaceReadAt(raw, cwd, cwd, nil) {
 				rt.Fatalf("external protected tree pattern %q was allowed", pat)
 			}
-		case 4, 5, 6:
+		case 4:
+			// Crafted ellipsis patterns containing `..` segments before or after `...` must fail closed.
+			ups := strings.Repeat("/..", rapid.IntRange(1, 3).Draw(rt, "ups"))
+			pat := rapid.SampledFrom([]string{
+				"./..." + ups,
+				"./..." + ups + "/" + seg + "/...",
+				"./a/..." + ups,
+				"./a/..." + ups + "/" + seg + "/...",
+				"./a/" + seg + "..." + ups,
+				"../" + seg + "/...",
+				seg + ups + "/" + seg + "/...",
+				cwd + "/..." + ups,
+			}).Draw(rt, "dotdot_ellipsis_pat")
+			raw := rawCmd(pat)
+			if Safe(raw, cwd) || SafeCard(raw, cwd, false) || SafeForDispatch(raw, cwd) || WorkspaceReadAt(raw, cwd, cwd, nil) {
+				rt.Fatalf("parent-traversal ellipsis pattern %q was allowed", pat)
+			}
+		case 5:
+			// Non-dot patterns whose cleaned form escapes to `..` (home directory) must fail closed.
+			pat := rapid.SampledFrom([]string{
+				seg + "/../..",
+				seg + "/" + seg + "/../../..",
+				"./a/../../..",
+				cwd + "/..",
+			}).Draw(rt, "clean_escape_pat")
+			raw := rawCmd(pat)
+			if Safe(raw, cwd) || SafeForDispatch(raw, cwd) || WorkspaceReadAt(raw, cwd, cwd, nil) {
+				rt.Fatalf("cleaned parent-escape pattern %q was allowed", pat)
+			}
+		case 6, 7, 8:
 			// Clean workspace-relative patterns must remain allowed.
 			pat := rapid.SampledFrom([]string{
 				".",
