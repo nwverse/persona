@@ -498,12 +498,15 @@ func TestReadEntryClaimsFallsBackToLegacy(t *testing.T) {
 }
 
 func TestClaimGroupInputCarriesKeyFields(t *testing.T) {
+	row := agentRow("project-alpha")
+	row.Cls = string(entry.SessionDirectHuman)
+	row.Au = string(entry.AuthDirectSelfStatement)
 	c := buildClaims(t, obsSpec{
 		key: entry.ClaimKey{
 			Sc: []entry.ClaimScope{{K: entry.ScopeProject, N: "Project-Alpha"}}, Ss: entry.ClaimStated, D: true, R: entry.ReachProject,
 			To: []string{"worker"}, T: &entry.ClaimTime{F: "2027-01-01", U: "2027-02-01", Todo: "synth-todo-1", Lt: true, H: "weeks"},
 		},
-		unit: "agents/synth-a1", day: "2026-12-01", rows: []entry.ClaimCoord{agentRow("project-alpha")},
+		unit: "agents/synth-a1", day: "2026-12-01", rows: []entry.ClaimCoord{row},
 	})
 	in := ClaimGroupInput(c.G[0], ClaimsContext{ID: "synth-in", TodoClosed: map[string]string{"synth-todo-1": "2027-01-20"}})
 	if in.ID != "synth-in#"+c.G[0].ID {

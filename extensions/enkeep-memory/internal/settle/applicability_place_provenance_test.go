@@ -64,9 +64,6 @@ func TestClaimGroupInputUnverifiedCoordsDoNotBindPlace(t *testing.T) {
 				t.Fatalf("place = %q limited=%+v used=%+v, want %q (%d limited)",
 					app.Place.Value, app.Place.LimitedTo, app.Place.UsedAt, tc.wantPlace, tc.wantLimited)
 			}
-			if tc.wantPlace == TriUnstated && len(app.Place.UsedAt) != 0 {
-				t.Fatalf("unverified group left citation places: %+v", app.Place.UsedAt)
-			}
 		})
 	}
 }

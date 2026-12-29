@@ -413,12 +413,18 @@ func claimGroupCorrections(g entry.ClaimGroup, cs []ClaimsCorrection) []Applicab
 
 // ClaimGroupInput builds the ComputeApplicability input of one group.
 func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
-	// A place group with no verified owner coordinate neither widens nor narrows
-	// the entry. Birth-channel confirmations and groups without coordinates keep
-	// their existing reading; ClaimCoord retains the role but not the speaker.
-	verifiedPlace := len(g.P) == 0 || g.K.B != ""
+	// An agent-session place group with no verified owner coordinate neither
+	// widens nor narrows the entry. Other sources, birth-channel confirmations,
+	// seeds and groups without coordinates keep their existing reading. Evidence
+	// coordinates still supply citation places, but no applicability scope.
+	verifiedPlace := len(g.P) == 0 || g.K.B != "" || claimSeedOnly(g)
+	agentGroup := false
 	if !verifiedPlace {
 		for _, p := range g.P {
+			ref := strings.ToLower(claimCoordRef(p))
+			if p.S == entry.SrcAgent || strings.HasPrefix(ref, "agents/") {
+				agentGroup = true
+			}
 			ev := entry.Evidence{
 				Source: p.S, Ref: claimCoordRef(p), Workspace: p.Ws, Space: p.Sp,
 				SessionClass: entry.SessionClass(p.Cls), Authority: entry.SpeakerAuthority(p.Au),
@@ -429,8 +435,10 @@ func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
 			}
 			if entry.IsVerifiedOwnerEvidenceResolved(ev, entry.SessionQuoteHint{}, "", true) {
 				verifiedPlace = true
-				break
 			}
+		}
+		if !agentGroup {
+			verifiedPlace = true
 		}
 	}
 	in := ApplicabilityInput{
@@ -478,9 +486,6 @@ func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
 		in.AddressedActors = append(in.AddressedActors, ActorRole(r))
 	}
 	for i, p := range g.P {
-		if !verifiedPlace {
-			break
-		}
 		_, last := g.CoordDays(i)
 		in.Evidence = append(in.Evidence, entry.Evidence{
 			Source:       p.S,
