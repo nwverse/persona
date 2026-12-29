@@ -254,6 +254,7 @@ func TestConnectorOrderedBatch(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	current := orderMove("103", now)
 	current.Kind, current.Preview = "dm", "Current request"
+	current.LastIsPosition = true
 	reply, old := current, current
 	reply.Last, reply.Done = "102", connector.DoneReplied
 	old.Last, old.Tier, old.Preview = "101", "", "Old request"
@@ -292,6 +293,7 @@ func TestConnectorOrderedReplay(t *testing.T) {
 			b = orderDesk()
 			ledgertest.Look(b.book).Items()[row.ID] = &restored
 			old := current
+			old.LastIsPosition = true
 			old.Last, old.At, old.Read, old.Tier = "101", at, true, ""
 			old.Preview, old.Context = "Old", "Old context"
 			classified := old
@@ -320,6 +322,7 @@ func TestConnectorUnclassifiedCursorOrder(t *testing.T) {
 			b := orderDesk()
 			move := orderMove(tc.first, now)
 			move.Kind = "dm"
+			move.LastIsPosition = tc.source == "telegram"
 			it := b.Things(tc.source, "", []connector.InboxThing{move}, nil, now)[0]
 			move.Last, move.Tier = tc.next, ""
 			b.Things(tc.source, "", []connector.InboxThing{move}, nil, now)
@@ -345,5 +348,32 @@ func TestConnectorConflictingReplyPositions(t *testing.T) {
 	b.Things("example", "", []connector.InboxThing{reply}, nil, now)
 	if !it.Open() || it.OwnerResponse == nil {
 		t.Fatal("expected deferred evidence from the later Last")
+	}
+}
+
+func TestConnectorPositionOptIn(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, tc := range []struct {
+		name, source, payload, want string
+	}{
+		{"legacy connector", "telegram", `{"last":"101"}`, "101"},
+		{"mixed cursors", "larkx", `{"last":"101"}`, "101"},
+		{"explicitly unordered", "example", `{"last":"101","last_is_position":false}`, "101"},
+		{"declared position", "example", `{"last":"101","last_is_position":true}`, "103"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := orderDesk()
+			current := orderMove("103", now)
+			it := b.Things(tc.source, "", []connector.InboxThing{current}, nil, now)[0]
+			next := current
+			next.Tier = ""
+			if err := json.Unmarshal([]byte(tc.payload), &next); err != nil {
+				t.Fatal(err)
+			}
+			b.Things(tc.source, "", []connector.InboxThing{next}, nil, now)
+			if it.Last != tc.want || !it.Open() {
+				t.Fatalf("last=%s open=%t", it.Last, it.Open())
+			}
+		})
 	}
 }
