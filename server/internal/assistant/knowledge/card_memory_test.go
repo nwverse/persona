@@ -53,6 +53,21 @@ func TestOwnerAnswerProjection(t *testing.T) {
 		}
 	}
 	run(at)
+	// Lose the final checkpoint after both events reached the writer.
+	// A fresh process must repair the checkpoint without new receipts.
+	var cp cardCheckpoint
+	if ok, err := store.Setting(ctx, cardCheckpointKey, &cp); err != nil || !ok || len(cp.Published) != 1 {
+		t.Fatal(ok, err, cp)
+	}
+	clear(cp.Published)
+	if err := store.PutSetting(ctx, cardCheckpointKey, cp); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := kb.NewStoreWithEvents(e.Store.Dir, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	e = &kb.Engine{Store: reopened}
 	run(time.Now())
 	sourceEventHead(t, e, 2)
 	if len(got) != 2 || !got[0].SharedWithWorkers || got[0].Project != "orchard" || got[1].Project != "" || got[1].SharedWithWorkers || !strings.Contains(got[1].Content, "Noon") {

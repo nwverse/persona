@@ -296,6 +296,11 @@ func (s *Store) currentSummaryLocked(ref kbwire.DurableSourceRef) (kbwire.Retain
 		err := s.visitDecisionsLocked(id, func(_ string, m kbwire.RetainMaterial) error {
 			if m.Ref.SourceRevision == ref.SourceRevision {
 				current = m
+				if m.Ref.Digest != ref.Digest {
+					if old, ok := legacyAgentMaterial(m); ok && old.Ref.Equal(ref) {
+						current = old
+					}
+				}
 			}
 			return nil
 		})
@@ -389,6 +394,9 @@ func (s *Store) PublishAcceptedDecisions(slug string, in AcceptedProjectMemoryIn
 	prefix := in.settlementID() + "/"
 	return s.visitDecisionsLocked(slug, func(id string, m kbwire.RetainMaterial) error {
 		if strings.HasPrefix(id, prefix) {
+			if known, err := s.decisionPublished(m); known || err != nil {
+				return err
+			}
 			return s.publishSummaryRef(m.Ref)
 		}
 		return nil
@@ -448,7 +456,7 @@ func (s *Store) HasProjectEvidence(slug string) bool {
 	found := false
 	err := s.visitDecisionsLocked(slug, func(_ string, m kbwire.RetainMaterial) error {
 		if !found {
-			known, err := s.hasSourceRef(m.Ref)
+			known, err := s.decisionPublished(m)
 			found = known && err == nil
 			return err
 		}

@@ -10,6 +10,7 @@ import (
 )
 
 const KindCardAnswer = "card_answers"
+const agentDecisionPrefix = "Agent or supervisor decision (no user authorization): "
 
 // Keep the author in the material the writer extracts from. Verification
 // records acceptance of an outcome, not who made the decision.
@@ -17,7 +18,31 @@ func decisionMaterialText(r ProjectMemoryRecord) string {
 	if r.Origin == OriginHuman {
 		return fmt.Sprintf("User decision at %s. Item: %s. Question: %s. User chose: %s. %s", r.RecordedAt, r.TodoID, r.Question, r.Decision, r.Reason)
 	}
-	return "Agent or supervisor decision (no user authorization): " + strings.TrimSpace(r.Question+" "+r.Decision+" "+r.Reason)
+	return agentDecisionPrefix + strings.TrimSpace(r.Question+" "+r.Decision+" "+r.Reason)
+}
+
+// Pre-attribution receipts pinned the original body. A retry must preserve
+// those bytes and the event ID. Supply the actor in the source context in
+// that case, and only accept an exact digest match for the same record.
+func legacyAgentMaterial(m kbwire.RetainMaterial) (kbwire.RetainMaterial, bool) {
+	body, ok := strings.CutPrefix(m.Content, agentDecisionPrefix)
+	if !ok {
+		return m, false
+	}
+	m.Content, m.Context = body, agentDecisionPrefix+m.Context
+	m.Ref.Digest = sourceDigest([]byte(body))
+	return m, true
+}
+
+func (s *Store) decisionPublished(m kbwire.RetainMaterial) (bool, error) {
+	known, err := s.hasSourceRef(m.Ref)
+	if known || err != nil {
+		return known, err
+	}
+	if old, ok := legacyAgentMaterial(m); ok {
+		return s.hasSourceRef(old.Ref)
+	}
+	return false, nil
 }
 
 // PublishCardDecision resumes at the journal if the ledger append already
