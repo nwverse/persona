@@ -185,6 +185,74 @@ describe("SpaceTasksEntryPanel", () => {
     expect(onMutated).not.toHaveBeenCalled();
   });
 
+  it("keeps a newly created task visible when a concurrent toggle invalidates the post-create refresh", async () => {
+    const existing = taskOf("t-1", "Existing routine", "alpha", true);
+    const created = taskOf("t-2", "Fresh routine", "alpha", true);
+    const toggledExisting = { ...existing, enabled: false };
+    const onMutated = vi.fn();
+
+    let resolvePostCreateLoad!: (tasks: Task[]) => void;
+    let resolveToggle!: (task: Task) => void;
+    let resolvePostToggleLoad!: (tasks: Task[]) => void;
+
+    vi.mocked(entries.listAssistantTasks)
+      .mockResolvedValueOnce([existing])
+      .mockImplementationOnce(() => new Promise<Task[]>((r) => { resolvePostCreateLoad = r; }))
+      .mockImplementationOnce(() => new Promise<Task[]>((r) => { resolvePostToggleLoad = r; }));
+    vi.mocked(entries.createSpaceTask).mockResolvedValueOnce(created);
+    vi.mocked(entries.setSpaceTaskEnabled).mockImplementationOnce(
+      () => new Promise<Task>((r) => { resolveToggle = r; }),
+    );
+
+    await act(async () => {
+      root.render(<SpaceTasksEntryPanel slug="alpha" spaceTitle="Alpha" onMutated={onMutated} />);
+    });
+    await flush();
+
+    // Create succeeds, starting a post-create GET /assistant/tasks refresh that stays pending.
+    await typeInto(host.querySelector<HTMLInputElement>('[data-testid="space-task-name"]')!, "Fresh routine");
+    await typeInto(host.querySelector<HTMLTextAreaElement>('[data-testid="space-task-prompt"]')!, "Check metrics");
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="space-task-create"]')!.click();
+    });
+    await flush();
+    expect(entries.listAssistantTasks).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain("Fresh routine");
+
+    // Toggle the existing row while the post-create refresh is still pending.
+    const switches = host.querySelectorAll<HTMLButtonElement>('[data-testid="space-task-row"] [role="switch"]');
+    expect(switches).toHaveLength(2);
+    await act(async () => {
+      switches[0]!.click();
+    });
+    await flush();
+    expect(host.textContent).toContain("Fresh routine");
+    expect(host.querySelectorAll<HTMLButtonElement>('[data-testid="space-task-row"] [role="switch"]')[0]?.getAttribute("aria-checked")).toBe("false");
+
+    // Toggle PUT settles and starts an authoritative post-toggle refresh.
+    resolveToggle(toggledExisting);
+    await flush();
+    expect(entries.listAssistantTasks).toHaveBeenCalledTimes(3);
+    expect(host.textContent).toContain("Fresh routine");
+
+    // The invalidated post-create refresh arrives late with pre-toggle state and must be ignored.
+    resolvePostCreateLoad([existing, created]);
+    await flush();
+    expect(host.textContent).toContain("Fresh routine");
+    expect(host.querySelectorAll<HTMLButtonElement>('[data-testid="space-task-row"] [role="switch"]')[0]?.getAttribute("aria-checked")).toBe("false");
+
+    // The authoritative post-toggle refresh reconciles both mutations.
+    resolvePostToggleLoad([toggledExisting, created]);
+    await flush();
+    const rows = [...host.querySelectorAll('[data-testid="space-task-row"]')];
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.textContent).toContain("Existing routine");
+    expect(rows[0]!.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+    expect(rows[1]!.textContent).toContain("Fresh routine");
+    expect(rows[1]!.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
+    expect(onMutated).toHaveBeenCalledTimes(2);
+  });
+
   it("enforces epoch, load sequence, and mutation lock invariants across bounded seeded interleavings", async () => {
     const spaces = ["alpha", "beta", "gamma"] as const;
     const seeds = [11, 23, 37, 53, 71, 89, 107, 131, 157, 179, 197, 223];
@@ -200,6 +268,7 @@ describe("SpaceTasksEntryPanel", () => {
       liveCreateFailed: 0,
       liveToggleSucceeded: 0,
       liveToggleFailed: 0,
+      toggleDuringPendingCreateRefresh: 0,
       liveDeleteSucceeded: 0,
       liveDeleteFailed: 0,
       staleMutationDropped: 0,
@@ -220,6 +289,7 @@ describe("SpaceTasksEntryPanel", () => {
         settled: boolean;
         postCreateEpoch?: number;
         postDeleteEpoch?: number;
+        postToggleSuccessEpoch?: number;
         postToggleFailEpoch?: number;
         resolve: (tasks: Task[]) => void;
         reject: (err: Error) => void;
@@ -269,9 +339,15 @@ describe("SpaceTasksEntryPanel", () => {
       let expectedToasts = 0;
       let expectedLoadError = false;
       const model: { tasks: Task[] | null } = { tasks: null };
+      let committedCreatesInEpoch: Task[] = [];
       const onMutated = vi.fn();
 
-      const nextLoadTag: { postCreateEpoch?: number; postDeleteEpoch?: number; postToggleFailEpoch?: number } = {};
+      const nextLoadTag: {
+        postCreateEpoch?: number;
+        postDeleteEpoch?: number;
+        postToggleSuccessEpoch?: number;
+        postToggleFailEpoch?: number;
+      } = {};
 
       vi.mocked(entries.listAssistantTasks).mockImplementation(
         () =>
@@ -285,6 +361,7 @@ describe("SpaceTasksEntryPanel", () => {
               settled: false,
               ...(nextLoadTag.postCreateEpoch !== undefined ? { postCreateEpoch: nextLoadTag.postCreateEpoch } : {}),
               ...(nextLoadTag.postDeleteEpoch !== undefined ? { postDeleteEpoch: nextLoadTag.postDeleteEpoch } : {}),
+              ...(nextLoadTag.postToggleSuccessEpoch !== undefined ? { postToggleSuccessEpoch: nextLoadTag.postToggleSuccessEpoch } : {}),
               ...(nextLoadTag.postToggleFailEpoch !== undefined ? { postToggleFailEpoch: nextLoadTag.postToggleFailEpoch } : {}),
               resolve: (tasks) => {
                 entry.settled = true;
@@ -297,6 +374,7 @@ describe("SpaceTasksEntryPanel", () => {
             };
             nextLoadTag.postCreateEpoch = undefined;
             nextLoadTag.postDeleteEpoch = undefined;
+            nextLoadTag.postToggleSuccessEpoch = undefined;
             nextLoadTag.postToggleFailEpoch = undefined;
             loads.push(entry);
           }),
@@ -400,6 +478,10 @@ describe("SpaceTasksEntryPanel", () => {
         }
         expect(Boolean(host.querySelector('[data-testid="space-entry-error"]'))).toBe(expectedLoadError);
         if (model.tasks !== null) {
+          for (const created of committedCreatesInEpoch) {
+            expect(model.tasks.some((item) => item.id === created.id)).toBe(true);
+            expect(text).toContain(created.title);
+          }
           const rows = [...host.querySelectorAll('[data-testid="space-task-row"]')];
           expect(rows).toHaveLength(model.tasks.length);
           for (let i = 0; i < model.tasks.length; i++) {
@@ -462,6 +544,7 @@ describe("SpaceTasksEntryPanel", () => {
             rowBusyInEpoch = false;
             expectedLoadError = false;
             model.tasks = null;
+            committedCreatesInEpoch = [];
             await renderCurrent();
           }
           continue;
@@ -474,14 +557,17 @@ describe("SpaceTasksEntryPanel", () => {
             liveLoad.reject(new Error(`load-err-${liveLoad.id}`));
           } else {
             const count = rng.int(2) + 1;
-            const nextTasks = Array.from({ length: count }, (_, idx) =>
-              taskOf(
-                `t-${curSlug}-${liveLoad.id}-${idx}`,
-                `task-${curSlug}-${liveLoad.id}-${idx}`,
-                curSlug,
-                rng.bool(0.5),
+            const nextTasks = [
+              ...Array.from({ length: count }, (_, idx) =>
+                taskOf(
+                  `t-${curSlug}-${liveLoad.id}-${idx}`,
+                  `task-${curSlug}-${liveLoad.id}-${idx}`,
+                  curSlug,
+                  rng.bool(0.5),
+                ),
               ),
-            );
+              ...committedCreatesInEpoch,
+            ];
             expectedLoadError = false;
             model.tasks = nextTasks;
             liveLoad.resolve([
@@ -496,6 +582,10 @@ describe("SpaceTasksEntryPanel", () => {
           if (liveLoad.postDeleteEpoch === epoch) {
             expectedOnMutated += 1;
             expectedToasts += 1;
+            rowBusyInEpoch = false;
+          }
+          if (liveLoad.postToggleSuccessEpoch === epoch) {
+            expectedOnMutated += 1;
             rowBusyInEpoch = false;
           }
           if (liveLoad.postToggleFailEpoch === epoch) {
@@ -521,6 +611,10 @@ describe("SpaceTasksEntryPanel", () => {
           if (req.postDeleteEpoch === epoch) {
             expectedOnMutated += 1;
             expectedToasts += 1;
+            rowBusyInEpoch = false;
+          }
+          if (req.postToggleSuccessEpoch === epoch) {
+            expectedOnMutated += 1;
             rowBusyInEpoch = false;
           }
           if (req.postToggleFailEpoch === epoch) {
@@ -556,8 +650,15 @@ describe("SpaceTasksEntryPanel", () => {
             hits.liveCreateSucceeded += 1;
             expectedToasts += 1;
             expectedLoadError = false;
+            const createdTask = taskOf(`created-${liveCreate.id}`, liveCreate.title, liveCreate.slug);
+            committedCreatesInEpoch.push(createdTask);
+            if (model.tasks !== null) {
+              model.tasks = model.tasks.some((item) => item.id === createdTask.id)
+                ? model.tasks.map((item) => (item.id === createdTask.id ? createdTask : item))
+                : [...model.tasks, createdTask];
+            }
             nextLoadTag.postCreateEpoch = epoch;
-            liveCreate.resolve(taskOf(`created-${liveCreate.id}`, liveCreate.title, liveCreate.slug));
+            liveCreate.resolve(createdTask);
           } else {
             hits.liveCreateFailed += 1;
             expectedToasts += 1;
@@ -572,6 +673,9 @@ describe("SpaceTasksEntryPanel", () => {
             const nextEnabled = !target.enabled;
             const before = toggles.length;
             const doBurst = rng.bool(0.6);
+            if (openLoads.some((l) => l.epoch === epoch && l.postCreateEpoch === epoch)) {
+              hits.toggleDuringPendingCreateRefresh += 1;
+            }
             rowBusyInEpoch = true;
             loadSeq += 1;
             model.tasks = model.tasks.map((item) => (item.id === target.id ? { ...item, enabled: nextEnabled } : item));
@@ -585,12 +689,12 @@ describe("SpaceTasksEntryPanel", () => {
           }
         } else if (roll < 72 && liveToggle) {
           if (rng.bool(0.6)) {
-            rowBusyInEpoch = false;
             hits.liveToggleSucceeded += 1;
-            loadSeq += 1;
             const saved = { ...liveToggle.task, enabled: liveToggle.nextEnabled };
             model.tasks = model.tasks?.map((item) => (item.id === saved.id ? saved : item)) ?? model.tasks;
-            expectedOnMutated += 1;
+            committedCreatesInEpoch = committedCreatesInEpoch.map((item) => (item.id === saved.id ? saved : item));
+            expectedLoadError = false;
+            nextLoadTag.postToggleSuccessEpoch = epoch;
             liveToggle.resolve(saved);
           } else {
             hits.liveToggleFailed += 1;
@@ -623,6 +727,7 @@ describe("SpaceTasksEntryPanel", () => {
         } else if (roll < 87 && liveDelete) {
           if (rng.bool(0.6)) {
             hits.liveDeleteSucceeded += 1;
+            committedCreatesInEpoch = committedCreatesInEpoch.filter((item) => item.id !== liveDelete.taskId);
             expectedLoadError = false;
             nextLoadTag.postDeleteEpoch = epoch;
             liveDelete.resolve();
@@ -653,6 +758,7 @@ describe("SpaceTasksEntryPanel", () => {
           rowBusyInEpoch = false;
           expectedLoadError = false;
           model.tasks = null;
+          committedCreatesInEpoch = [];
           hits.scopeSwitch += 1;
           await renderCurrent();
         } else {
@@ -661,6 +767,7 @@ describe("SpaceTasksEntryPanel", () => {
           loadSeq += 1;
           creatingInEpoch = false;
           rowBusyInEpoch = false;
+          committedCreatesInEpoch = [];
           act(() => root.unmount());
           host.remove();
         }
@@ -687,6 +794,7 @@ describe("SpaceTasksEntryPanel", () => {
     expect(hits.liveCreateFailed).toBeGreaterThan(0);
     expect(hits.liveToggleSucceeded).toBeGreaterThan(0);
     expect(hits.liveToggleFailed).toBeGreaterThan(0);
+    expect(hits.toggleDuringPendingCreateRefresh).toBeGreaterThan(0);
     expect(hits.liveDeleteSucceeded).toBeGreaterThan(0);
     expect(hits.liveDeleteFailed).toBeGreaterThan(0);
     expect(hits.staleMutationDropped).toBeGreaterThan(0);

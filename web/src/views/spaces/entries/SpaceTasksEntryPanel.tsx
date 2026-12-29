@@ -134,7 +134,7 @@ export function SpaceTasksEntryPanel({ slug, spaceTitle, readOnly, onMutated }: 
     creatingRef.current = true;
     setCreating(true);
     try {
-      await createSpaceTask({
+      const created = await createSpaceTask({
         space: slug,
         title: name,
         prompt,
@@ -144,6 +144,14 @@ export function SpaceTasksEntryPanel({ slug, spaceTitle, readOnly, onMutated }: 
         topicPolicy: topic,
       });
       if (!mountedRef.current || epochRef.current !== epoch) return;
+      if ((created.space ?? "") === slug) {
+        setTasks((list) => {
+          if (!list) return list;
+          return list.some((x) => x.id === created.id)
+            ? list.map((x) => (x.id === created.id ? created : x))
+            : [...list, created];
+        });
+      }
       toast(t("space-entries.task_created", { space: spaceTitle || slug }), "ok");
       setName("");
       setPrompt("");
@@ -170,8 +178,9 @@ export function SpaceTasksEntryPanel({ slug, spaceTitle, readOnly, onMutated }: 
     try {
       const saved = await setSpaceTaskEnabled(task, enabled);
       if (!mountedRef.current || epochRef.current !== epoch) return;
-      loadSeqRef.current += 1;
       setTasks((list) => list?.map((x) => (x.id === task.id ? saved : x)) ?? list);
+      await load();
+      if (!mountedRef.current || epochRef.current !== epoch) return;
       onMutatedRef.current?.();
     } catch {
       if (!mountedRef.current || epochRef.current !== epoch) return;
