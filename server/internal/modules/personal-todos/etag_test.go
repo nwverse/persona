@@ -17,16 +17,16 @@ import (
 
 type revisionProbePort struct {
 	modapi.PersonalTodoPort
-	mu           sync.Mutex
-	items        []modapi.PersonalTodo
-	extItems     []modapi.PersonalTodo
-	loc          *time.Location
-	rev          string
-	extHasRev    bool
-	extErr       error
-	listCalls    atomic.Int32
-	midListBump  bool
-	nextID       int
+	mu          sync.Mutex
+	items       []modapi.PersonalTodo
+	extItems    []modapi.PersonalTodo
+	loc         *time.Location
+	rev         string
+	extHasRev   bool
+	extErr      error
+	listCalls   atomic.Int32
+	midListBump bool
+	nextID      int
 }
 
 func (p *revisionProbePort) List(ctx context.Context) ([]modapi.PersonalTodo, error) {
