@@ -129,9 +129,13 @@ and the phone; the hub never sees it.
   them together, never more than 5 minutes behind for audio recorded while the phone is reachable (a backlog from
   while it was out of reach drains as fast as the system delivers files). The whole day is never sent at the end.
 - At most one outstanding `transferFile` per `(recording, seq)`; a chunk with one outstanding is not sent again until
-  that transfer fails, or completes without an acknowledgement within 60 s. When the phone becomes reachable the watch
+  that transfer fails, is cancelled after a stall, or finishes without an acknowledgement within 60 s. On reconnect the watch
   cancels the outstanding transfers of chunks that fit the live envelope (`WCSessionFileTransfer.cancel()`) and sends
-  them live, oldest first; larger ones (the 60-second chunks recorded while out of reach) stay with `transferFile`.
+  them live, oldest first. Larger chunks keep using `transferFile`. While reachable and running, five minutes
+  without progress triggers cancellation of up to three files per minute (one per five minutes in Low Power Mode).
+  A replacement waits for the old transfer to leave the queue and backs off. The stall interval doubles up to
+  one hour. Transfer metadata carries the attempt time across launches and distinguishes late callbacks.
+  A cancellation never deletes the original or counts as a receipt.
 
 ### Control events
 
@@ -229,6 +233,12 @@ refuses `kind: "day"` with `400`. Without the flag the phone keeps day recording
 them and tries again when the hub lists it.
 
 ### The recording
+
+The optional `coverage.watch` snapshot on creation, repair and append belongs to the matching recording and day.
+It carries capture `state`, numeric app `build` and the watch-wide unacknowledged chunk count `pending` when known,
+plus `transfer_error` and `stop_source`. A held queue with no reported error differs from a stall or a failed
+transfer. A stop without an observed cause reports `unknown`. The last received snapshot can be stale when offline.
+An older sender can omit it, and an older reader ignores it. It never advances text coverage.
 
 The first part of a day recording has the watch's `recording` id on the hub. It is created with the ordinary
 full-state `PUT /api/v1/recordings/{id}` and then grows by appends:
@@ -625,6 +635,11 @@ Operators can set `PERSONA_DAY_AUDIO_STAGING=1` on the assistant manager and res
 Every other value disables new uploads. Unset the variable and restart to disable staging.
 The standard phone upload, transcript and recap work unchanged. Enabling staging neither
 starts audio capture nor authorizes an extension.
+
+With the user's opt-in and a permitted network, the phone can stage speech while local transcription waits.
+A whole chunk stays at its confirmed part and sample offset even if its text later goes into another part.
+Existing sentence boundaries still split chunks that have yet to upload. Missing chunks and pending text
+hold back completion. Recognition runs alongside background delivery within the time the system grants.
 
 After creating a day recording, a fully authenticated uploader can send
 `PUT /api/v1/recordings/{id}/audio?from_sample=0`. Send a nonempty binary body of at most

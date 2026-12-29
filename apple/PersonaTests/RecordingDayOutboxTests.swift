@@ -388,13 +388,77 @@ struct RecordingDayOutboxTests {
         #expect(resent == [.message(chunkKey(1))])
     }
 
+    @Test func stalledBacklogWaitsForCancellationAndIgnoresLateCallbacks() {
+        var outbox = Outbox()
+        let file = minute(0, endsAt: 0)
+        let key = file.key
+        #expect(outbox.send([file], reachable: false) == [.file(key)])
+        #expect(outbox.planned([file], at: time(600), reachable: false, system: [key]).isEmpty)
+        outbox.reachabilityChanged(true)
+        #expect(outbox.planned([file], at: time(600), suspending: true, system: [key]).isEmpty)
+        #expect(outbox.send([file], at: time(601), system: [key]) == [.cancel(key)])
+        #expect(outbox.transferError == .stalled)
+        #expect(outbox.nextWake(after: time(601)) == time(603))
+        outbox.reachabilityChanged(false)
+        outbox.reachabilityChanged(true)
+        #expect(outbox.planned([file], at: time(602), system: [key]).isEmpty)
+        #expect(outbox.planned([file], at: time(602)).isEmpty)
+        #expect(outbox.send([file], at: time(603)) == [.file(key)])
+        for failed in [true, false] {
+            outbox.transferFinished(key, failed: failed, at: time(605), attempt: anchor.timeIntervalSince1970)
+        }
+        #expect(outbox.nextWake(after: time(605)) == time(663))
+        #expect(outbox.planned([file], at: time(903), system: [key]).isEmpty)
+        #expect(outbox.nextWake(after: time(903)) == time(1203))
+        #expect(outbox.planned([file], at: time(1203), system: [key]) == [.cancel(key)])
+        #expect(outbox.nextWake(after: time(1203)) == time(1207))
+        outbox.acked([key])
+        #expect(outbox.planned([], at: time(1207)).isEmpty)
+        #expect(outbox.nextWake(after: time(1207)) == nil)
+        #expect(outbox.transferError == .none)
+    }
+
+    @Test func onlyRealFileProgressExtendsTheDeadlineAcrossPumps() {
+        var outbox = Outbox()
+        let file = chunk(0, endsAt: 0, bytes: RecordingDayContract.maxMessageBytes)
+        let key = file.key
+        func observe(_ second: Double, completed: Int64) -> [Outbox.Action] {
+            outbox.plan([file], now: time(second), reachable: true, lowPower: false, suspending: false,
+                        inFlight: [], withSystem: [key],
+                        fileStatus: [key: .init(attempt: anchor.timeIntervalSince1970, completed: completed)])
+        }
+        #expect(observe(200, completed: 0).isEmpty)
+        #expect(outbox.nextWake(after: time(200)) == time(300))
+        #expect(observe(300, completed: 1).isEmpty)
+        #expect(observe(599, completed: 1).isEmpty)
+        #expect(outbox.nextWake(after: time(599)) == time(600))
+        #expect(observe(600, completed: 1) == [.cancel(key)])
+        #expect(observe(602, completed: 1).isEmpty, "no second file while cancellation is outstanding")
+        #expect(outbox.nextWake(after: time(602)) == time(1202))
+    }
+
+    @Test(arguments: [false, true])
+    func aLargeBacklogHasOneRecoveryBudgetAcrossReconnects(lowPower: Bool) {
+        var outbox = Outbox()
+        let files = (0..<60).map { minute($0, endsAt: Double($0) - 60) }
+        let held = Set(files.map(\.key))
+        let count = lowPower ? 1 : RecordingDayContract.maxInFlightMessages
+        #expect(outbox.planned(files, lowPower: lowPower, system: held).isEmpty)
+        let first = outbox.planned(files.reversed(), at: time(300), lowPower: lowPower, system: held)
+        #expect(first == files.prefix(count).map { .cancel($0.key) })
+        outbox.reachabilityChanged(true)
+        #expect(outbox.planned(files, at: time(301), lowPower: lowPower, system: held).isEmpty)
+        let next = outbox.planned(files, at: time(lowPower ? 600 : 360), lowPower: lowPower, system: held)
+        #expect(next == files.dropFirst(count).prefix(count).map { .cancel($0.key) })
+    }
+
     @Test func aFileGoesAgainOnlyAfterAFailureOrAMinuteWithoutAnAcknowledgement() {
         var outbox = Outbox()
         let item = minute(0, endsAt: 0)
         let first = outbox.send([item])
         #expect(first == [.file(chunkKey(0))])
-        // While the system holds it, never again, however long: the phone may be away for hours.
-        let held = outbox.planned([item], at: time(7_200), system: [chunkKey(0)])
+        // While the phone is away, leave the system free to deliver for hours without polling.
+        let held = outbox.planned([item], at: time(7_200), reachable: false, system: [chunkKey(0)])
         #expect(held == [])
         #expect(outbox.nextWake(after: time(7_200)) == nil, "the system reports the end of a file transfer")
         // Delivered: its acknowledgement gets a minute, then it counts as failed and goes after its backoff.
