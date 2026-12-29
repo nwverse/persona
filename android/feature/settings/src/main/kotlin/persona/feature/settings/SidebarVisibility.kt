@@ -41,7 +41,6 @@ import persona.core.designsystem.Tokens
 internal class SidebarVisibility(
     val hidden: List<SidebarOrganizerPage>,
     val editable: Boolean,
-    val editableBuiltIn: Boolean,
     val saving: String?,
     val canEditPage: (SidebarOrganizerPage) -> Boolean,
     val change: (SidebarOrganizerPage, Boolean) -> Unit,
@@ -63,28 +62,29 @@ internal fun rememberSidebarVisibility(
         val enabledSet = display.enabled.mapTo(HashSet(), ::canonicalSidebarPageKey)
         pages.filter { page ->
             val key = canonicalSidebarPageKey(page.key)
-            canOmitSidebarPage(key) && !isSidebarPageVisible(key, enabledSet, omittedSet)
+            canOmitSidebarPage(key) && !isSidebarPageVisible(key, enabledSet, omittedSet, legacySidebar = display.legacySidebar)
         }
     }
     val readOnly = state.syncStatus == NavigationSyncStatus.ReadOnly
-    val editableBuiltIn = !readOnly && (
+    val editable = !readOnly && (
         state.canEditEnabled ||
             state.canEditVisibility ||
             state.syncStatus == NavigationSyncStatus.LocalOnly
         )
-    val editable = state.canEditVisibility || editableBuiltIn
     val canEditPage: (SidebarOrganizerPage) -> Boolean = { page ->
         val key = canonicalSidebarPageKey(page.key)
-        canOmitSidebarPage(key) && if (isBuiltInSidebarPage(key)) editableBuiltIn else state.canEditVisibility
+        canOmitSidebarPage(key) && if (state.legacySidebar && !isBuiltInSidebarPage(key)) state.canEditVisibility else editable
     }
-    return SidebarVisibility(hidden, editable, editableBuiltIn, saving, canEditPage) { page, hide ->
+    return SidebarVisibility(hidden, editable, saving, canEditPage) { page, hide ->
         if (saving == null) {
             saving = page.key
             scope.launch {
                 try {
                     val key = canonicalSidebarPageKey(page.key)
-                    val builtIn = isBuiltInSidebarPage(key)
-                    val saved = if (builtIn) {
+                    val useLegacyExtensionOmit = state.legacySidebar && !isBuiltInSidebarPage(key)
+                    val saved = if (useLegacyExtensionOmit) {
+                        store.setOmitted(key, hide)
+                    } else {
                         val enableOk = store.setEnabled(key, !hide)
                         if (!enableOk) {
                             false
@@ -103,8 +103,6 @@ internal fun rememberSidebarVisibility(
                             }
                             clearOmitOk
                         }
-                    } else {
-                        store.setOmitted(key, hide)
                     }
                     val message = when {
                         !saved -> R.string.settings_sidebar_visibility_failed

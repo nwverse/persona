@@ -56,7 +56,7 @@ export const DEFAULT_HARMONY_SIDEBAR_KEYS: readonly string[] = [
   'settings'
 ];
 
-/** Built-in pages that stay in the sidebar list by default once enabled. Empty since #44362: all built-in pages default to hidden until explicitly opted in via `sidebar_enabled`. */
+/** Pages that stay in the sidebar list by default once enabled. Empty since #44362: all sidebar pages (built-in and extension) default to hidden until explicitly opted in via `sidebar_enabled`. */
 export const TOP_SIDEBAR_KEYS: ReadonlySet<string> = new Set<string>([]);
 
 export function isExtensionSidebarPage(key: string): boolean {
@@ -173,17 +173,16 @@ export function readSidebarEnabled(raw: Object | undefined): string[] {
 export function isSidebarPageVisible(
   key: string,
   sidebarEnabled: readonly string[] = [],
-  sidebarOmitted: readonly string[] = []
+  sidebarOmitted: readonly string[] = [],
+  v2OptIn: boolean = true
 ): boolean {
   const canon = canonicalSidebarPageKey(key);
   if (!canon) return false;
   const omitted = new Set<string>(readSidebarOmitted(sidebarOmitted as Object).map(canonicalSidebarPageKey));
   if (omitted.has(canon)) return false;
-  if (isBuiltInSidebarPage(canon)) {
-    const enabled = new Set<string>(readSidebarEnabled(sidebarEnabled as Object).map(canonicalSidebarPageKey));
-    return enabled.has(canon);
-  }
-  return true;
+  if (!v2OptIn) return true;
+  const enabled = new Set<string>(readSidebarEnabled(sidebarEnabled as Object).map(canonicalSidebarPageKey));
+  return enabled.has(canon);
 }
 
 export interface SidebarLayoutRows {
@@ -606,9 +605,10 @@ export function isCanonicalPageHidden(
 /**
  * Apply synced `SidebarPagesConfig`, `sidebar_omitted`, and `sidebar_enabled` to Harmony's
  * available space list under `navigation_sidebar_visibility_v2`:
- * - Built-in pages (non-`p:`, including `settings`) are visible only when explicitly listed in
- *   `sidebarEnabled` and not listed in `sidebarOmitted` (never inferred from legacy `pages.shown`).
- * - Extension pages (`p:`) stay visible by default unless listed in `sidebarOmitted`.
+ * - All sidebar pages (built-in including `settings`, and extension `p:` pages) are visible only
+ *   when explicitly listed in `sidebarEnabled` and not listed in `sidebarOmitted` (never inferred
+ *   from legacy `pages.shown`).
+ * - On pre-v2 hubs (`v2OptIn = false`), built-in and extension pages stay visible unless omitted.
  */
 export function arrangeHarmonyNavigationPages(
   availableSpaces: readonly string[],
@@ -635,7 +635,7 @@ export function arrangeHarmonyNavigationPages(
       : defaultCanon
   );
   const orderedCanon = orderNavigationKeys(defaultCanon, canonicalOrder)
-    .filter((key: string) => !omitted.has(key) && (!isBuiltInSidebarPage(key) || enabled.has(key)));
+    .filter((key: string) => !omitted.has(key) && enabled.has(key));
   const shownExplicit = new Set<string>((pages?.shown || []).map((k: string) => canonicalSidebarPageKey(k)));
   const hiddenExplicit = new Set<string>((pages?.hidden || []).map((k: string) => canonicalSidebarPageKey(k)));
   const hiddenHubCanon = new Set<string>();
@@ -683,11 +683,11 @@ export function arrangeSidebarCatalog(
     readonly pages?: SidebarPagesConfig;
     readonly sidebar_omitted?: readonly string[];
     readonly sidebar_enabled?: readonly string[];
-  }
+  },
+  v2OptIn: boolean = true
 ): ArrangedSidebarCatalog {
   const pages = record.pages ? readSidebarPages(record.pages as Object) : undefined;
   const omitted = new Set<string>(readSidebarOmitted(record.sidebar_omitted as Object).map(canonicalSidebarPageKey));
-  const enabled = new Set<string>(readSidebarEnabled(record.sidebar_enabled as Object).map(canonicalSidebarPageKey));
   const defaultKeys: string[] = [];
   const byKey = new Map<string, SidebarCatalogPage>();
   for (const entry of catalog) {
@@ -696,6 +696,11 @@ export function arrangeSidebarCatalog(
     byKey.set(key, entry);
     defaultKeys.push(key);
   }
+  const enabled = new Set<string>(
+    v2OptIn
+      ? readSidebarEnabled(record.sidebar_enabled as Object).map(canonicalSidebarPageKey)
+      : defaultKeys
+  );
   const orderedKeys = orderNavigationKeys(defaultKeys, normalizeNavigationOrderList(pages?.order || []));
   const shownExplicit = new Set<string>(normalizeNavigationOrderList(pages?.shown || []));
   const hiddenExplicit = new Set<string>(normalizeNavigationOrderList(pages?.hidden || []));
@@ -725,7 +730,7 @@ export function arrangeSidebarCatalog(
       extensionListedCount++;
     }
   }
-  const visibleKeys = orderedKeys.filter((key: string) => !omitted.has(key) && (!isBuiltInSidebarPage(key) || enabled.has(key)));
+  const visibleKeys = orderedKeys.filter((key: string) => !omitted.has(key) && enabled.has(key));
   return {
     shown: visibleKeys.filter((key: string) => listed.has(key)),
     more: visibleKeys.filter((key: string) => !listed.has(key)),

@@ -101,7 +101,6 @@ import {
   arrangeHarmonyNavigationPages,
   buildNavigationPutPayload,
   emptySidebarPagesConfig,
-  isBuiltInSidebarPage,
   isValidNavigationPageKey,
   mergeNavigationRecord,
   readSidebarEnabled,
@@ -756,7 +755,7 @@ export class ClientSessionStore {
   }
   async setSidebarOmitted(key: string, omitted: boolean): Promise<boolean> {
     const page = sharedSidebarPageKey(key);
-    if (isBuiltInSidebarPage(page) && this.model.supportsSidebarVisibilityV2()) {
+    if (this.model.supportsSidebarVisibilityV2()) {
       return await this.setSidebarEnabled(page, !omitted);
     }
     const repo = this.repository;

@@ -437,6 +437,34 @@ private actor ControlledNavigationHub {
     #expect(afterDisable.sidebarEnabled == [NavigationPageID(rawValue: "settings")])
     #expect(afterDisable.hasDraft && afterDisable.arrangement == before.arrangement)
 
+    // Extension pages use the exact same enable_page (+ restore_page if omitted) / disable_page flow.
+    let omitExt = try #require(NavigationClient.SidebarUpdate(.omit, page: extensionPage))
+    let omitExtTask = Task { await store.updateSidebar(omitExt) }
+    await hub.next().finish(reply(#"{"sidebar_omitted":["p:future-extension/board"]}"#))
+    #expect(await omitExtTask.value == nil)
+    let enableExt = try #require(NavigationClient.SidebarUpdate(.enable, page: extensionPage))
+    let enableExtTask = Task { await store.updateSidebar(enableExt) }
+    let enableExtWrite = await hub.next()
+    #expect(try JSONDecoder().decode([String: String].self, from: JSONEncoder().encode(#require(enableExtWrite.request.sidebar)))
+            == ["op": "enable_page", "page": extensionPage.rawValue])
+    enableExtWrite.finish(reply(#"{"sidebar_enabled":["settings","p:future-extension/board"]}"#))
+    let restoreExtWrite = await hub.next()
+    #expect(try JSONDecoder().decode([String: String].self, from: JSONEncoder().encode(#require(restoreExtWrite.request.sidebar)))
+            == ["op": "restore_page", "page": extensionPage.rawValue])
+    restoreExtWrite.finish(reply(#"{"sidebar_omitted":[]}"#))
+    #expect(await enableExtTask.value == nil)
+    #expect(await store.state.sidebarEnabled == [NavigationPageID(rawValue: "settings"), extensionPage])
+    #expect(await store.state.sidebarOmitted.isEmpty)
+
+    let disableExt = try #require(NavigationClient.SidebarUpdate(.disable, page: extensionPage))
+    let disableExtTask = Task { await store.updateSidebar(disableExt) }
+    let disableExtWrite = await hub.next()
+    #expect(try JSONDecoder().decode([String: String].self, from: JSONEncoder().encode(#require(disableExtWrite.request.sidebar)))
+            == ["op": "disable_page", "page": extensionPage.rawValue])
+    disableExtWrite.finish(reply(#"{"sidebar_enabled":["settings"]}"#))
+    #expect(await disableExtTask.value == nil)
+    #expect(await store.state.sidebarEnabled == [NavigationPageID(rawValue: "settings")])
+
     // Reset to defaults PUTs {"sidebar_enabled": [], "sidebar_omitted": []} without touching pages.
     let resetTask = Task { await store.updateSidebarVisibility(.resetDefaults) }
     let resetWrite = await hub.next()
@@ -457,7 +485,11 @@ private actor ControlledNavigationHub {
 
 @Test func replaysSharedSidebarDefaultHiddenFixture() throws {
     struct Fixture: Decodable {
-        struct CatalogEntry: Decodable { let k: String }
+        struct CatalogGroup: Decodable { let id: String }
+        struct CatalogEntry: Decodable {
+            let k: String
+            let group: CatalogGroup?
+        }
         struct Input: Decodable {
             let catalog: [CatalogEntry]
             let record: NavigationPreferences
@@ -487,10 +519,11 @@ private actor ControlledNavigationHub {
     let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url))
     #expect(fixture.version == 1)
     #expect(fixture.capability == NavigationSidebarVisibility.v2Feature)
-    #expect(fixture.cases.count >= 4)
+    #expect(fixture.cases.count >= 5)
     for tc in fixture.cases {
         let catalog = tc.input.catalog.map { NavigationPageID(rawValue: $0.k) }
-        let projected = NavigationSidebarVisibility.projectCatalog(catalog, record: tc.input.record)
+        let grouped = Set(tc.input.catalog.compactMap { $0.group != nil ? NavigationPageID(rawValue: $0.k) : nil })
+        let projected = NavigationSidebarVisibility.projectCatalog(catalog, record: tc.input.record, groupedPages: grouped)
         #expect(projected.shown.map(\.rawValue) == tc.expected.shown, "\(tc.name) shown")
         #expect(projected.more.map(\.rawValue) == tc.expected.more, "\(tc.name) more")
         #expect(projected.visibleKeys.map(\.rawValue) == tc.expected.visible_keys, "\(tc.name) visible_keys")
@@ -528,6 +561,36 @@ private actor ControlledNavigationHub {
     let projected = NavigationSidebarVisibility.projectCatalog(catalog, record: sample.expected)
     #expect(projected.shown.map(\.rawValue) == sample.shown)
     #expect(projected.more.map(\.rawValue) == sample.more)
+}
+
+@Test func extensionPagesDefaultHiddenAndOmittedWinsOverEnabled() {
+    let markets = NavigationPageID(rawValue: "p:markets/watchlist")
+    let weeklyReview = NavigationPageID(rawValue: "p:weekly-review/reviews")
+    let healthHome = NavigationPageID(rawValue: "p:health/home")
+
+    #expect(!NavigationSidebarVisibility.isPageVisible(markets, enabled: [], omitted: []))
+    #expect(!NavigationSidebarVisibility.isPageVisible(weeklyReview, enabled: [], omitted: []))
+    #expect(!NavigationSidebarVisibility.isPageVisible(healthHome, enabled: [], omitted: []))
+    #expect(!NavigationSidebarVisibility.isPageVisible("extension:markets/watchlist", enabled: [], omitted: []))
+
+    #expect(NavigationSidebarVisibility.isPageVisible(markets, enabled: [markets], omitted: []))
+    #expect(NavigationSidebarVisibility.isPageVisible("extension:markets/watchlist", enabled: [markets], omitted: []))
+    #expect(!NavigationSidebarVisibility.isPageVisible(weeklyReview, enabled: [markets], omitted: []))
+
+    #expect(!NavigationSidebarVisibility.isPageVisible(markets, enabled: [markets], omitted: [markets]))
+    #expect(!NavigationSidebarVisibility.isPageVisible("extension:markets/watchlist", enabled: [markets], omitted: [markets]))
+
+    // Opted-in ungrouped extension page with empty pages.shown/hidden lands in `more`,
+    // while an opted-in grouped extension page defaults to `shown`.
+    let notes = NavigationPageID(rawValue: "p:notes/index")
+    let defaultPlacement = NavigationSidebarVisibility.projectCatalog(
+        [notes, markets],
+        record: NavigationPreferences(sidebarEnabled: [notes, markets]),
+        groupedPages: [notes]
+    )
+    #expect(defaultPlacement.shown == [notes])
+    #expect(defaultPlacement.more == [markets])
+    #expect(defaultPlacement.visibleKeys == [notes, markets])
 }
 
 @Test func sidebarFailureKeepsTheLastReceiptAndAConcurrentEventRefreshesAfterRetry() async throws {

@@ -113,7 +113,7 @@ public actor NavigationStore {
     }
 
     /// Serialize with arrangement writes and fence older reads. A PATCH never consumes a pending reorder.
-    /// When enabling a built-in page that is also in `sidebar_omitted`, clears the omission in the same write sequence.
+    /// When enabling a page that is also in `sidebar_omitted`, clears the omission in the same write sequence.
     public func updateSidebar(
         _ edit: NavigationClient.SidebarUpdate,
         restoreIfOmitted: Bool = true
