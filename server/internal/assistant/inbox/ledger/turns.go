@@ -25,7 +25,7 @@ func (b *Book) Escalate(since, now time.Time, policy record.ReplyPolicySpec, raw
 			return nil
 		}
 		w := BeginWrite(it)
-		it.TakeNewMessages(cfg, it.ChatWait(chats, cfg, now), among != nil, now)
+		it.TakeNewMessages(cfg, chatWait(it, chats, cfg, now), among != nil, now)
 		b.Settle(w)
 		if !record.ReplyPolicyQueuePending(it, raw) && !record.ReplyPolicyQueueBlocked(it, raw) {
 			allowed = append(allowed, w)

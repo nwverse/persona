@@ -4,33 +4,28 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// A chat the user writes in is waited for until the cooldown is over; another chat is waited for only as its kind is set to.
+// A chat the user writes in is waited for while that has time left; another chat is waited for only as its kind is set to.
 func TestAChatIsWaitedForWhileTheUserWritesInIt(t *testing.T) {
-	now, minute, off := time.Now(), 60, 0
+	minute, off := 60, 0
 	it := &InboxItem{Source: "chat", Kind: "dm", Connector: &assistantwire.InboxConnector{Thread: "dm:one"}}
-	other := &InboxItem{Source: "chat", Kind: "dm", Connector: &assistantwire.InboxConnector{Thread: "dm:two"}}
+	mail := &InboxItem{Source: "chat", Kind: "dm", Mail: &InboxMail{}}
 	cfg := assistantwire.InboxAgentConfig{ActiveChatCooldownSeconds: &minute}
-	var chats inboxautoagent.ActiveChatTracker
-	chats.Record(it.ChatKey(), now.Add(-20*time.Second), now)
-	if got := it.ChatWait(&chats, cfg, now); got != 40*time.Second || !it.ChatQuiet(&chats, cfg, now) {
-		t.Fatalf("waits %v, quiet %v, want 40s and quiet", got, it.ChatQuiet(&chats, cfg, now))
+	if !it.ChatQuiet(40*time.Second, cfg) {
+		t.Fatal("the chat is not waited for")
 	}
 	for name, quiet := range map[string]bool{
-		"another chat":         other.ChatQuiet(&chats, cfg, now),
-		"after the cooldown":   it.ChatQuiet(&chats, cfg, now.Add(time.Minute)),
-		"the cooldown off":     it.ChatQuiet(&chats, assistantwire.InboxAgentConfig{ActiveChatCooldownSeconds: &off}, now),
-		"nothing known":        it.ChatQuiet(nil, cfg, now),
-		"no chat but a mail's": (&InboxItem{Source: "chat", Kind: "dm", Mail: &InboxMail{}}).ChatQuiet(&chats, cfg, now),
+		"no time left":         it.ChatQuiet(0, cfg),
+		"the cooldown off":     it.ChatQuiet(0, assistantwire.InboxAgentConfig{ActiveChatCooldownSeconds: &off}),
+		"no chat but a mail's": mail.ChatQuiet(40*time.Second, cfg),
 	} {
 		if quiet {
 			t.Errorf("%s: still waited for", name)
 		}
 	}
-	if !other.ChatQuiet(&chats, assistantwire.InboxAgentConfig{DMDebounceSeconds: 5}, now) {
+	if !it.ChatQuiet(0, assistantwire.InboxAgentConfig{DMDebounceSeconds: 5}) {
 		t.Error("a direct chat is not waited for as the settings say")
 	}
 }

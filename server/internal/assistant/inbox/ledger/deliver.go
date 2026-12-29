@@ -57,7 +57,7 @@ func (b *Book) NextDelivery(ctx context.Context, it *record.InboxItem, cfg assis
 		return nil, nil
 	}
 	d := &Delivery{b: b, it: it}
-	ready := d.prepareLocked(it.ChatQuiet(chats, cfg, now), policy, now)
+	ready := d.prepareLocked(it.ChatQuiet(chatWait(it, chats, cfg, now), cfg), policy, now)
 	b.mu.Unlock()
 	if !ready {
 		d.Close(ctx)
