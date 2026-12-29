@@ -49,33 +49,38 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 	}
 	c := a.c
 	switch {
-	case act == "facet:prev" || act == "facet:next" || act == "deleted:prev" || act == "deleted:next" || act == "people:prev" || act == "people:next" || act == "people-focus:prev" || act == "people-focus:next" || act == "evidence:prev" || act == "evidence:next":
-		if strings.HasPrefix(act, "people-focus:") {
-			s.Class = "focus"
-		} else if strings.HasPrefix(act, "people:") {
-			s.Class = ""
+	case isAnyPagerAction(act):
+		scope := strings.TrimSuffix(strings.TrimSuffix(act, ":prev"), ":next")
+		size := 40
+		offset := &s.Sub
+		if scope == "evidence" {
+			size = 20
+			offset = &s.ESub
+		} else if scope == "related" {
+			offset = &s.RSub
+		} else if scope == "people-entries" {
+			offset = &s.ESub
+		} else if scope == "people-focus" {
+			offset = &s.FSub
 		}
-		s.Sub = pagerTarget(s.Sub, values, strings.HasSuffix(act, ":next"))
+		*offset = pagerTarget(*offset, values, strings.HasSuffix(act, ":next"), size)
 		return "", true, nil
 	case act == "facet":
-		s.Facet, s.Sub, s.Open, s.FB = values["facet"], "", "", ""
+		*s = page{Tab: tabFacets, Facet: values["facet"]}
 		return "", true, nil
 	case act == "facet:chart":
-		// The topics overview chart's count/share switch stays on the overview.
+		mode := chartModeCount
 		if values["chart_mode"] == chartModeShare {
-			s.Class = chartModeShare
-		} else {
-			s.Class = chartModeCount
+			mode = chartModeShare
 		}
-		s.Facet, s.Sub, s.Open = "", "", ""
+		*s = page{Tab: tabFacets, Class: mode}
 		return "", true, nil
 	case act == "check":
-		s.Check, s.Sub, s.Open, s.FB = values["check"], "", "", ""
+		*s = page{Tab: tabCheck, Check: values["check"]}
 		return "", true, nil
-	case act == "people:search" || act == "entry:search":
+	case act == "people:search" || act == "entry:search" || act == "card:search":
 		s.Query = strings.TrimSpace(values["q"])
-		s.Sub = ""
-		s.FB = ""
+		s.Sub, s.FSub, s.FB = "", "", ""
 		return "", true, nil
 	}
 	write := func(f func(st *store.State) (bool, error)) error {

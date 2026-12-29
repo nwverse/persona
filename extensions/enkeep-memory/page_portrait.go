@@ -331,11 +331,28 @@ func (a *app) portraitClaimPage(t tr, st *store.State, id string, sub ...string)
 	}
 	v.Sections = append(v.Sections, wire.Section{Title: t.s("操作", "Actions"), Items: acts})
 
+	byRef := map[string]entry.Evidence{}
+	if st != nil {
+		for _, eid := range cl.EvidenceIDs {
+			if e := st.Entries[eid]; e != nil {
+				for _, ev := range entryEvidence(st, e) {
+					if ev.Ref != "" {
+						byRef[ev.Ref] = ev
+					}
+				}
+			}
+		}
+	}
 	var evidence []entry.Evidence
 	for _, q := range cl.Quotes {
-		if strings.TrimSpace(q.Text) != "" {
-			evidence = append(evidence, entry.Evidence{Source: q.Source, Ref: q.Ref, Day: q.Day, Quote: q.Text})
+		if strings.TrimSpace(q.Text) == "" {
+			continue
 		}
+		ev, ok := byRef[q.Ref]
+		if !ok {
+			ev = entry.Evidence{Source: q.Source, Ref: q.Ref, Day: q.Day, Quote: q.Text, Role: "unverified"}
+		}
+		evidence = append(evidence, ev)
 	}
 	v.Sections = append(v.Sections, evidenceSections(t, st, evidence, evidenceOffset, t.s("原话出处", "Original quotes"))...)
 

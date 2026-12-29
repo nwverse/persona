@@ -52,7 +52,7 @@ func (a *app) v4Open(ctx context.Context, t tr, s page) *wire.View {
 	case s.Open == "portrait":
 		return a.portraitPage(t, st)
 	case strings.HasPrefix(s.Open, "pt:"):
-		return a.portraitClaimPage(t, st, strings.TrimPrefix(s.Open, "pt:"), s.Sub)
+		return a.portraitClaimPage(t, st, strings.TrimPrefix(s.Open, "pt:"), s.ESub)
 	case s.Open == "ledger":
 		return a.ledgerPageCtx(ctx, t, st)
 	case strings.HasPrefix(s.Open, "lr:"):
@@ -66,7 +66,7 @@ func (a *app) v4Open(ctx context.Context, t tr, s page) *wire.View {
 	case strings.HasPrefix(s.Open, "ovr:"):
 		return a.reportPage(t, s.Open)
 	case strings.HasPrefix(s.Open, "e:"):
-		return a.entryPage(t, st, strings.TrimPrefix(s.Open, "e:"), s.Sub)
+		return a.entryPage(t, st, strings.TrimPrefix(s.Open, "e:"), s)
 	case strings.HasPrefix(s.Open, "card:"):
 		return a.cardPage(t, st, s, strings.TrimPrefix(s.Open, "card:"))
 	case strings.HasPrefix(s.Open, "types:"):

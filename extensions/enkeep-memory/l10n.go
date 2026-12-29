@@ -89,7 +89,7 @@ func (t tr) fieldLabel(s string) string {
 		"global": {"所有项目", "everywhere"}, "project": {"项目", "project"}, "runtime": {"运行环境", "runtime"}, "object": {"具体对象", "object"},
 		"collaborates_with": {"合作", "collaborates"}, "depends_on": {"依赖", "depends on"}, "blocked_by": {"受阻于", "blocked by"}, "means": {"指的是", "means"},
 		"responsibility": {"职责", "responsibility"}, "projects": {"共同项目", "shared projects"}, "collaboration": {"协作方式", "collaboration"}, "responsiveness": {"响应节奏", "responsiveness"},
-		"role": {"角色", "role"}, "decision": {"决定", "decision"}, "status": {"状态", "status"}, "work": {"工作", "work"},
+		"role": {"角色", "role"}, "decision": {"决定", "decision"}, "status": {"状态", "status"}, "work": {"工作", "work"}, "outcome": {"结果", "outcome"},
 	}
 	if n, ok := names[strings.ToLower(s)]; ok {
 		return t.s(n[0], n[1])
@@ -101,7 +101,7 @@ func (t tr) fieldLabel(s string) string {
 			break
 		}
 	}
-	if ascii && !strings.Contains(s, " ") {
+	if ascii {
 		return ""
 	}
 	return s

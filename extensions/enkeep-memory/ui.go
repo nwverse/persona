@@ -28,7 +28,10 @@ type page struct {
 	Class string `json:"class,omitempty"` //
 	Facet string `json:"facet,omitempty"` // the facets tab's facet
 	Check string `json:"check,omitempty"` // the check page's part: u1…u8, f1
-	Sub   string `json:"sub,omitempty"`   // the check part's card (U7) or source (U8), or list pagination offset
+	Sub   string `json:"sub,omitempty"`   // check detail/source, or the current list's pagination offset
+	FSub  string `json:"fsub,omitempty"`  // focus-contact pagination, separate from standard contacts
+	ESub  string `json:"esub,omitempty"`  // evidence pagination, separate from the underlying list
+	RSub  string `json:"rsub,omitempty"`  // related-entry pagination, separate from evidence and the list
 	Show  string `json:"show,omitempty"`  // "reported": a card with its reported-only lines unfolded; rulebook filter, or "priority" on Review
 	Query string `json:"q,omitempty"`     // people tab or rulebook search query
 	FB    string `json:"fb,omitempty"`    // transient in-memory feedback ID for managed rulebook or review batch actions
@@ -599,6 +602,14 @@ func (a *app) runPage(s page) *wire.View {
 	return &wire.View{Title: "不见了", Sections: []wire.Section{{Items: []wire.Component{{Type: wire.ComponentEmpty, Title: "这次运行不见了"}}}}}
 }
 
+func isReadOnlyPageAction(act string) bool {
+	switch act {
+	case "", "tab", "back", "facet", "facet:chart", "check", "people:search", "entry:search", "card:search":
+		return true
+	}
+	return isAnyPagerAction(act) || isRulebookAction(act) || isReviewBrowseAction(act)
+}
+
 func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult, error) {
 	var s page
 	_ = r.DecodeState(&s)
@@ -621,7 +632,7 @@ func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionRes
 	popDetail := false
 	// Everything but moving around or Hub-only rulebook operations changes local state.json, which a run holds for
 	// minutes: say so instead of waiting (the hub gives up after 20 seconds), and take a new snapshot after the change.
-	changes := r.Action != "tab" && r.Action != "back" && r.Action != "facet" && r.Action != "facet:chart" && r.Action != "check" && r.Action != "people:search" && !isRulebookAction(r.Action) && !isReviewBrowseAction(r.Action)
+	changes := !isReadOnlyPageAction(r.Action)
 	if changes {
 		doneWrite := a.beginWrite()
 		defer doneWrite()
@@ -647,7 +658,8 @@ func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionRes
 		if s.Tab == tabReview && s.Show == reviewPriority {
 			s.Show = ""
 		}
-		s.Tab, s.Facet, s.Sub, s.Open, s.FB = r.Values["tab"], "", "", "", ""
+		tab := r.Values["tab"]
+		s.Tab = tab
 		if s.BID != "" {
 			a.dropReviewBatch(s.BID)
 		}
@@ -655,6 +667,7 @@ func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionRes
 			a.dropReviewTicket(s.TID)
 		}
 		s.Batch, s.BID, s.TID, s.BatchAct, s.ReturnGroup, s.BaseSub = "", "", "", "", "", ""
+		s = page{Tab: tab}
 	case act == "back":
 		switch {
 		case s.Open == "health" && legacyUI(r.UIVersion):
