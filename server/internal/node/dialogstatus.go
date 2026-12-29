@@ -205,7 +205,7 @@ func (n *Node) forceCloseAllowed(ctx context.Context, id string, params json.Raw
 }
 
 func (n *Node) codexForceCloseWait(ctx context.Context, id string, a host.Agent, status string, params json.RawMessage) bool {
-	if a.Agent != "codex" || a.PaneID == "" || host.ParsePane(a.PaneID).Kind == host.Botmux {
+	if !codexask.IsCodexTerminalPane(a.Agent, a.PaneID, host.ParsePane(a.PaneID).Kind == host.Botmux) {
 		return false
 	}
 	hasCodexQID := codexask.HasCodexQuestionParams(params)

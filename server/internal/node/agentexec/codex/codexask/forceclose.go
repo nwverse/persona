@@ -32,6 +32,11 @@ func HasCodexQuestionID(single string, many []string) bool {
 	return false
 }
 
+// IsCodexTerminalPane reports whether agent and pane identify a non-botmux terminal Codex pane.
+func IsCodexTerminalPane(agent, pane string, isBotmux bool) bool {
+	return agent == "codex" && pane != "" && !isBotmux
+}
+
 // HasCodexQuestionParams decodes interaction_id / interaction_ids from raw session.close JSON params and reports
 // whether any captured ID names a Codex question card (cxq_).
 func HasCodexQuestionParams(params json.RawMessage) bool {
