@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/voice/internal/i18n"
 )
@@ -100,7 +99,7 @@ func (c *conversation) dictationEvents(raw []byte) []event {
 func (c *conversation) handleDictation(gen int, e event) {
 	switch e.kind {
 	case evUser:
-		now := time.Now()
+		now := clock()
 		if e.id != "" && c.user != nil && c.user.id != e.id {
 			c.closeUser()
 		}
@@ -111,8 +110,8 @@ func (c *conversation) handleDictation(gen int, e event) {
 		}
 		c.userTextWithID(e.id, e.text, e.replace, e.final, spoke)
 	case evError:
-		text := c.redact(e.text)
-		c.logf("upstream: session error (%s, %s): %s", e.code, firstNonEmpty(e.param, "-"), clipRunes(text, errorRunes))
+		param, text := c.redact(e.param), c.redact(e.text)
+		c.logf("upstream: session error (%s, %s): %s", e.code, firstNonEmpty(param, "-"), clipRunes(text, errorRunes))
 		if e.code == codeUpstreamUnavailable {
 			c.down.session, c.down.text = sessionNo(gen), clipRunes(text, errorRunes)
 		}
