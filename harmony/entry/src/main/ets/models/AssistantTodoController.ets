@@ -6,7 +6,7 @@ import type { AssistantFeedModel, DecisionBlockerState, DecisionImageFetchResult
 import { feedSnapshot, hasId, replaceStringMap, segment, timestamp } from './AssistantFeedActions';
 import { SnapshotIndexCache } from '../core/ChatDiagnostics';
 import { isPermanentDecisionEvidenceStatus } from '../core/DecisionEvidenceState';
-import { isRouteAbsenceFailure, routeAbsenceEvidenceFromError } from './TaskRouteCompat';
+import { domainDetailRow, isRouteAbsenceFailure, routeAbsenceEvidenceFromError } from './TaskRouteCompat';
 import { receiptWireState } from './AssistantReceipt';
 import { Wire, ResourceRow } from './Wire';
 
@@ -274,6 +274,104 @@ export class AssistantTodoController {
     } finally {
       if (this.host.current(run)) this.host.markBusy('todo:' + todoId, false);
     }
+  }
+
+  private readonly recoveryDetails: Map<string, Record<string, Object>> = new Map();
+  private readonly recoveryDetailPending: Set<string> = new Set();
+
+  /**
+   * Recover the rich fields (plan_id/start_error/agents) that the sparse Core TaskSummary omits
+   * for failed/interrupted receipts. Fetches each missing task detail once per session and merges
+   * the result into the rebuilt directory and conversation rows, so a later list refresh keeps the
+   * recovery actions enabled. Failures never block the directory.
+   */
+  async ensureRecoveryDetails(): Promise<void> {
+    const run = this.generation;
+    const repository = this.repository;
+    if (!this.host.current(run) || !repository) return;
+    const receipts = this.currentRecoveryReceipts();
+    const ids = Object.keys(receipts);
+    for (const todoId of ids) {
+      const key = (this.model.owner || '') + ':' + todoId;
+      const cached = this.recoveryDetails.get(key);
+      if (cached) {
+        this.applyRecoveryDetail(todoId, cached);
+        continue;
+      }
+      if (this.recoveryDetailPending.has(key)) continue;
+      const row = this.recoveryRow(todoId);
+      if (!row || !this.recoveryDetailRequired(row, receipts[todoId])) continue;
+      this.recoveryDetailPending.add(key);
+      try {
+        const path = this.host.ownerPath('/api/v1/tasks/' + segment(todoId));
+        const response = await repository.call(path, 'GET', {}, '', (): boolean => this.host.current(run));
+        if (!this.host.current(run) || this.repository !== repository) break;
+        const detail = domainDetailRow(response);
+        if (detail && Wire.text(detail, 'id') === todoId) {
+          this.recoveryDetails.set(key, detail);
+          this.applyRecoveryDetail(todoId, detail);
+        }
+      } catch (_) {
+        // The directory stays usable; a later refresh can retry the detail.
+      } finally {
+        this.recoveryDetailPending.delete(key);
+      }
+    }
+  }
+
+  private currentRecoveryReceipts(): Record<string, string> {
+    const result: Record<string, string> = {};
+    for (const item of this.model.items) {
+      if (Wire.text(item, 'kind') !== 'receipt') continue;
+      if (Wire.text(item, 'conversation', this.model.conversationId) !== this.model.conversationId) continue;
+      if (Wire.text(item, 'manager', this.model.owner) !== this.model.owner) continue;
+      const state = this.receiptRecoveryState(item);
+      if (state !== 'failed' && state !== 'interrupted') continue;
+      const ref = Wire.text(item, 'ref');
+      if (ref) result[ref] = state;
+    }
+    return result;
+  }
+
+  private recoveryRow(todoId: string): Record<string, Object> | undefined {
+    const owned = this.todo(todoId);
+    if (Object.keys(owned).length) return owned;
+    const directory = this.model.directoryTodos.find((value: Record<string, Object>): boolean =>
+      Wire.text(value, 'id') === todoId);
+    return directory;
+  }
+
+  private recoveryDetailRequired(row: Record<string, Object>, state: string): boolean {
+    if (!Wire.text(row, 'plan_id')) return true;
+    if (Wire.rows(row, 'agents').length === 0) return true;
+    if (state === 'failed' && (!Wire.text(row, 'start_error') || !Wire.text(row, 'done_at'))) return true;
+    return false;
+  }
+
+  private mergeRecoveryDetail(base: Record<string, Object>, detail: Record<string, Object>): Record<string, Object> {
+    const out: Record<string, Object> = {};
+    for (const key of Object.keys(base)) {
+      if (key !== '__proto__') out[key] = base[key];
+    }
+    for (const key of Object.keys(detail)) {
+      if (key === '__proto__') continue;
+      const value = detail[key];
+      if (value === undefined || value === null || value === '') continue;
+      const current = out[key];
+      if (current === undefined || current === null || current === '' ||
+        (Array.isArray(current) && current.length === 0)) {
+        out[key] = value;
+      }
+    }
+    return out;
+  }
+
+  private applyRecoveryDetail(todoId: string, detail: Record<string, Object>): void {
+    const patch = (rows: Record<string, Object>[]): Record<string, Object>[] =>
+      rows.map((row: Record<string, Object>): Record<string, Object> =>
+        Wire.text(row, 'id') === todoId ? this.mergeRecoveryDetail(row, detail) : row);
+    this.model.directoryTodos = patch(this.model.directoryTodos);
+    this.model.todos = patch(this.model.todos);
   }
 
   private receiptsForTodo(todoId: string): TodoReceipts | undefined {

@@ -66,11 +66,18 @@ function fixture(handler, options = {}) {
       const call = {path, method, body, op, admit, repository: this};
       this.calls.push(call);
       return handler(call, state, admit);
+    },
+    async callWithHeaders(path, method = 'GET') {
+      const data = await this.call(path, method);
+      return {status: 200, data, headers: options.responseHeaders || {}};
     }
   };
   state.repository = repository;
   const model = {
     profile: {manager: state.manager},
+    features: options.features || [],
+    managers: options.managers || [],
+    rosterDefaultId: state.manager,
     sessions: options.sessions || [],
     machines: [],
     scope() { return 'hub:' + state.manager; },
@@ -614,6 +621,66 @@ test('only a real failed-start receipt with the server retry facts can be retrie
     assert.equal(feed.canRetryReceipt(failedReceipt.id, failedTodo.id), false);
   }
   assert.equal(feed.canRetryReceipt('not-the-clicked-receipt', failedTodo.id), false);
+});
+
+test('v0.29 sparse rows recover failed/interrupted fields from task details without /todos reads', async () => {
+  const failedId = 'task-failed';
+  const interruptedId = 'task-interrupted';
+  const failedReceipt = receipt('receipt-failed-sparse', failedId, 'failed');
+  const interruptedReceipt = receipt('receipt-interrupted-sparse', interruptedId, 'interrupted', 'pending');
+  const sparse = (id) => ({id, manager: managerId, origin: conversationId, title: id, phase: 'working'});
+  const details = {
+    [failedId]: {
+      id: failedId, manager: managerId, origin: conversationId,
+      plan_id: 'plan-failed', done_at: '2026-12-12T09:00:00Z', start_error: 'Launcher unavailable', agents: []
+    },
+    [interruptedId]: {
+      id: interruptedId, manager: managerId, origin: conversationId,
+      plan_id: 'plan-interrupted', done_at: '', start_error: '',
+      agents: [{machine_id: 'machine-receipt', session_id: 'session-receipt'}]
+    }
+  };
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt, interruptedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') {
+      return {tasks: [sparse(failedId), sparse(interruptedId)]};
+    }
+    if (path.startsWith('/api/v1/tasks/') && call.method === 'GET') {
+      const id = decodeURIComponent(path.split('/')[4]);
+      return {task: details[id]};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1'], sessions: [listedSession({turn_error: 'rate_limited'})]});
+
+  assert.equal(feed.canRetryReceipt(failedReceipt.id, failedId), true);
+  assert.equal(feed.canContinueReceipt(interruptedReceipt.id, interruptedId), true);
+  const detailCalls = () => repository.calls.filter((call) =>
+    call.method === 'GET' && call.path.split('?')[0].startsWith('/api/v1/tasks/'));
+  assert.equal(detailCalls().length, 2);
+  assert.deepEqual(repository.calls.filter((call) => call.path.startsWith('/api/v1/todos')).map((c) => c.path), []);
+
+  // A directory refresh keeps the cached enrichment and does not fetch the same task again.
+  await feed.refresh();
+  assert.equal(feed.canRetryReceipt(failedReceipt.id, failedId), true);
+  assert.equal(feed.canContinueReceipt(interruptedReceipt.id, interruptedId), true);
+  assert.equal(detailCalls().length, 2);
+  assert.deepEqual(repository.calls.filter((call) => call.path.startsWith('/api/v1/todos')).map((c) => c.path), []);
+});
+
+test('no failed/interrupted receipt means no recovery detail fetch', async () => {
+  const receiptDone = receipt('receipt-done', 'task-done', 'completed');
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([receiptDone]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') {
+      return {tasks: [{id: 'task-done', manager: managerId, origin: conversationId, phase: 'done'}]};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  assert.equal(feed.canRetryReceipt(receiptDone.id, 'task-done'), false);
+  assert.equal(repository.calls.filter((call) =>
+    call.method === 'GET' && call.path.split('?')[0].startsWith('/api/v1/tasks/')).length, 0);
 });
 
 test('Retry and Continue index a snapshot once across 2,000 receipts with equal timestamps', async (t) => {
