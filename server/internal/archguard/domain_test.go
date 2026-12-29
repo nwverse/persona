@@ -10,27 +10,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/archguard/domainrules"
 )
-
-// serverDomainPackagesOnce reads the server tree's package heads once per test binary. TestDomainLayers and
-// TestDomainTyped both need that tree; the rules only add lazy parses to the shared packages, which do not change
-// the declarations and imports the other guard reads.
-var serverDomainPackagesOnce = sync.OnceValues(func() ([]*domainrules.Pkg, error) {
-	return domainrules.Load(serverDir, serverModule)
-})
-
-func loadServerDomainPackages(t *testing.T) []*domainrules.Pkg {
-	t.Helper()
-	pkgs, err := serverDomainPackagesOnce()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pkgs
-}
 
 // serverModule is the server's module path, the root the domain rules read packages under.
 const serverModule = "github.com/nwverse/persona/server"
@@ -61,7 +44,10 @@ func TestDomainLayers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pkgs := loadServerDomainPackages(t)
+	pkgs, err := domainrules.Load(serverDir, serverModule)
+	if err != nil {
+		t.Fatal(err)
+	}
 	findings, counts, st := domainRun(t, pkgs, lists)
 	t.Log(st.Summary())
 	if !st.Inspected() {
