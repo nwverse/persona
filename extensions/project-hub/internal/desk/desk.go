@@ -145,6 +145,8 @@ type op struct {
 	nowAt         time.Time
 	ts            []ext.Todo
 	todoCausal    map[string]hub.TodoCausal
+	domains       map[string]hub.Domain
+	depsComplete  map[string]bool
 	closedLimited bool
 	historyReads  int
 	profiles      []policy.Profile
@@ -283,6 +285,14 @@ func (o *op) load() error {
 		o.ts = []ext.Todo{}
 	}
 	o.todoCausal = s.Causal
+	o.domains = s.Domains
+	if o.domains == nil {
+		o.domains = map[string]hub.Domain{}
+	}
+	o.depsComplete = s.DependenciesComplete
+	if o.depsComplete == nil {
+		o.depsComplete = map[string]bool{}
+	}
 	return nil
 }
 

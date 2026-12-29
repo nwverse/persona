@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -55,6 +56,11 @@ type fixture struct {
 	partial       bool
 	closedLimited bool
 	history       map[string]ext.Todo
+	// legacy emulates an old hub: /tasks is absent and the /todos ledger is served.
+	legacy bool
+	// depsIncomplete marks rows whose planning.dependencies_complete is false.
+	depsIncomplete map[string]bool
+	patchBodies    [][]byte
 }
 
 func (f *fixture) KBList(_ context.Context, p wire.KBListParams) (wire.KBListResult, error) {
@@ -129,26 +135,81 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parts := strings.Split(path, "/")
+	realPrefix := ""
+	if len(parts) > 0 {
+		realPrefix = parts[0]
+	}
 	switch {
-	case len(parts) == 3 && parts[0] == "todos" && parts[2] == "decisions" && r.Method == "GET":
+	case f.legacy && realPrefix == "tasks":
+		http.NotFound(w, r)
+		return
+	case !f.legacy && realPrefix == "todos":
+		f.t.Errorf("capable hub must not call the legacy ledger: %s", key)
+		http.NotFound(w, r)
+		return
+	}
+	// Route the shared cases on the canonical task segment; the reply envelope follows the real prefix.
+	if realPrefix == "todos" {
+		parts[0] = "tasks"
+	}
+	taskEnvelope := realPrefix != "todos"
+	envelope := func(t ext.Todo) map[string]any {
+		if taskEnvelope {
+			return map[string]any{"task": t}
+		}
+		return map[string]any{"todo": t}
+	}
+	switch {
+	case r.Method == "GET" && path == "modules/personal-todos/items":
+		reply(map[string]any{"items": []any{}})
+	case len(parts) == 3 && parts[0] == "tasks" && parts[2] == "decisions" && r.Method == "GET":
 		reply(map[string]any{"decisions": []ext.TodoDecision{{ID: "d1", Choice: "按天汇总"}, {ID: "d0", Choice: "过期口径", SupersededBy: "d1"}}})
-	case key == "GET todos":
+	case key == "GET tasks" || key == "GET todos":
+		if taskEnvelope {
+			w.Header().Set(ext.TaskOwnerRowsHeader, "1")
+		}
 		if f.onList != nil {
 			f.onList(r.Context())
 		}
-		if len(f.rawTodos) > 0 {
-			reply(map[string]any{"todos": f.rawTodos, "partial": f.partial || f.closedLimited, "closed_has_more": f.closedLimited})
+		if !taskEnvelope {
+			rows := any(f.list)
+			if len(f.rawTodos) > 0 {
+				rows = f.rawTodos
+			}
+			reply(map[string]any{"todos": rows, "partial": f.partial || f.closedLimited, "closed_has_more": f.closedLimited})
 			return
 		}
-		reply(ext.TodoListResult{Todos: f.list, Partial: f.partial || f.closedLimited, ClosedHasMore: f.closedLimited})
-	case len(parts) == 2 && parts[0] == "todos" && r.Method == "GET":
+		if f.partial {
+			// An incomplete new-domain page fails closed as an invalid row rather than pretending
+			// the legacy partial flag exists on the keyset route.
+			reply(map[string]any{"tasks": []map[string]any{{"id": ""}}, "counts": map[string]int{"open": 1}})
+			return
+		}
+		rows := make([]map[string]any, 0, len(f.list))
+		for _, todo := range f.list {
+			rows = append(rows, planningTaskJSON(todo, !f.depsIncomplete[todo.ID]))
+		}
+		reply(map[string]any{"tasks": rows, "counts": map[string]int{"open": len(rows)}})
+	case len(parts) == 2 && parts[0] == "tasks" && r.Method == "GET":
 		t, ok := f.history[parts[1]]
+		if !ok {
+			if found := graph.Find(f.list, parts[1]); found != nil {
+				t = *found
+				ok = true
+			}
+		}
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		reply(ext.TodoDetail{Todo: t})
-	case key == "POST todos":
+		if taskEnvelope {
+			reply(map[string]any{"task": map[string]any{
+				"id": t.ID, "notes": t.Notes, "agents": t.Agents, "state_revision": 1,
+			}})
+		} else {
+			reply(map[string]any{"todo": t})
+		}
+	case key == "POST tasks" || key == "POST todos":
 		var x ext.CreateTodoRequest
 		_ = json.NewDecoder(r.Body).Decode(&x)
 		if x.Project != nil {
@@ -156,17 +217,25 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		t := ext.Todo{ID: fmt.Sprintf("node%d", len(f.list)+1), Title: x.Title, Notes: x.Notes, DirectionID: x.DirectionID, DueAt: x.DueAt, DueDate: x.DueDate}
 		f.list = append(f.list, t)
-		reply(map[string]any{"todo": t})
-	case len(parts) == 2 && parts[0] == "todos" && r.Method == "PATCH":
+		if taskEnvelope {
+			reply(map[string]any{"task": map[string]any{"id": t.ID, "title": t.Title}})
+		} else {
+			reply(envelope(t))
+		}
+	case len(parts) == 2 && parts[0] == "tasks" && r.Method == "PATCH":
 		t := graph.Find(f.list, parts[1])
 		if t == nil {
 			w.WriteHeader(404)
 			return
 		}
+		rawBody, _ := io.ReadAll(r.Body)
 		var x ext.UpdateTodoRequest
-		if e := json.NewDecoder(r.Body).Decode(&x); e != nil {
+		if e := json.Unmarshal(rawBody, &x); e != nil {
 			f.t.Error(e)
 		}
+		f.mu.Lock()
+		f.patchBodies = append(f.patchBodies, rawBody)
+		f.mu.Unlock()
 		if x.After != nil {
 			t.After = *x.After
 		}
@@ -178,6 +247,12 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				*dest = *src
 			}
 		}
+		if x.DueAt != nil {
+			if when, err := time.Parse(time.RFC3339, *x.DueAt); err == nil {
+				t.DueAt = &when
+				t.DueDate = ""
+			}
+		}
 		if x.Done != nil {
 			t.DoneAt = nil
 			if *x.Done {
@@ -185,7 +260,19 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				t.DoneAt = &v
 			}
 		}
-		reply(map[string]any{"todo": t})
+		if taskEnvelope {
+			// Narrow TaskWritten receipt: lifecycle scalars only, no planning projection.
+			written := map[string]any{
+				"id": t.ID, "title": t.Title, "notes": t.Notes,
+				"updated_at": f.now.Format(time.RFC3339), "state_revision": 1,
+			}
+			if t.DoneAt != nil {
+				written["done_at"] = t.DoneAt.Format(time.RFC3339)
+			}
+			reply(map[string]any{"task": written})
+		} else {
+			reply(envelope(*t))
+		}
 	case key == "POST sessions":
 		var start hub.Start
 		_ = json.NewDecoder(r.Body).Decode(&start)
@@ -244,8 +331,12 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.sent = append(f.sent, body)
 		f.mu.Unlock()
 		reply(struct{}{})
-	case len(parts) == 5 && parts[0] == "todos" && parts[2] == "agents" && (r.Method == "PUT" || r.Method == "DELETE"):
+	case len(parts) == 5 && parts[0] == "tasks" && parts[2] == "agents" && (r.Method == "PUT" || r.Method == "DELETE"):
 		t := graph.Find(f.list, parts[1])
+		if t == nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		if r.Method == "PUT" {
 			t.Agents = append(t.Agents, ext.TodoAgent{MachineID: parts[3], SessionID: parts[4]})
 		} else {
@@ -415,4 +506,88 @@ func count(xs []string, x string) int {
 func event(t *testing.T, d *Desk, name string, v any) {
 	t.Helper()
 	must(t, d.Event(t.Context(), name, []byte(toJSON(v))))
+}
+
+// planningTaskJSON renders the real TaskSummary + planning envelope the server returns for
+// include=owner_rows,planning. Missing required planning members are exercised separately.
+func planningTaskJSON(t ext.Todo, dependenciesComplete bool) map[string]any {
+	agents := make([]map[string]any, 0, len(t.Agents))
+	for _, a := range t.Agents {
+		agent := map[string]any{
+			"machine_id": a.MachineID,
+			"session_id": a.SessionID,
+			"title":      a.Title,
+			"cwd":        a.Cwd,
+		}
+		if !a.LinkedAt.IsZero() {
+			agent["linked_at"] = a.LinkedAt.Format(time.RFC3339)
+		}
+		if a.ReleasedAt != nil {
+			agent["released_at"] = a.ReleasedAt.Format(time.RFC3339)
+		}
+		if a.DismissedAt != nil {
+			agent["dismissed_at"] = a.DismissedAt.Format(time.RFC3339)
+		}
+		if a.StartError != "" {
+			agent["start_error"] = a.StartError
+		}
+		agents = append(agents, agent)
+	}
+	after := t.After
+	if after == nil {
+		after = []string{}
+	}
+	blockers := t.PrerequisiteBlockers
+	if blockers == nil {
+		blockers = []string{}
+	}
+	row := map[string]any{
+		"id":             t.ID,
+		"manager":        "assistant",
+		"title":          t.Title,
+		"kind":           t.Kind,
+		"project":        t.Project,
+		"direction_id":   t.DirectionID,
+		"created_at":     t.CreatedAt.Format(time.RFC3339),
+		"updated_at":     t.UpdatedAt.Format(time.RFC3339),
+		"state_revision": 1,
+		"part_of":        t.PartOf,
+		"split_from":     t.SplitFrom,
+		"merged_into":    t.MergedInto,
+		"planning": map[string]any{
+			"notes":                  t.Notes,
+			"after":                  after,
+			"agents":                 agents,
+			"prerequisite_blockers":  blockers,
+			"require_accepted_after": t.RequireAcceptedAfter,
+			"dependencies_complete":  dependenciesComplete,
+			"start_error":            t.StartError,
+			"stage":                  t.Stage,
+			"stage_kind":             t.StageKind,
+			"pr_url":                 t.PRURL,
+			"due_date":               t.DueDate,
+		},
+	}
+	if t.DoneAt != nil {
+		row["done_at"] = t.DoneAt.Format(time.RFC3339)
+	}
+	if t.CancelledAt != nil {
+		row["cancelled_at"] = t.CancelledAt.Format(time.RFC3339)
+	}
+	if t.DoneBy != "" {
+		row["done_by"] = t.DoneBy
+	}
+	if t.DoneReason != "" {
+		row["done_reason"] = t.DoneReason
+	}
+	if t.DueAt != nil {
+		row["due_at"] = t.DueAt.Format(time.RFC3339)
+	}
+	if t.Thread != nil {
+		row["planning"].(map[string]any)["thread"] = map[string]any{
+			"channel": t.Thread.Channel,
+			"chat_id": t.Thread.ChatID,
+		}
+	}
+	return row
 }

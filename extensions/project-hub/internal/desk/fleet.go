@@ -56,6 +56,12 @@ func (o *op) advanceReady(p project, allowYellow bool, machine, launcher, mode s
 			rep.Skipped++
 			continue
 		}
+		// Dependency information was filtered by permissions: visible predecessors cannot prove
+		// the full dependency set, so never auto-dispatch or rewrite its edges.
+		if complete, known := o.depsComplete[x.ID]; known && !complete {
+			rep.Skipped++
+			continue
+		}
 		// Verify that all native predecessors are completed and meet acceptance requirements.
 		ready := len(x.PrerequisiteBlockers) == 0
 		for _, prevID := range x.After {

@@ -16,7 +16,29 @@ import (
 )
 
 func (o *op) patch(id string, u ext.UpdateTodoRequest) (*ext.Todo, error) {
-	t, err := o.c.UpdateTodo(o, id, u)
+	domain := o.domains[id]
+	if domain == "" {
+		domain = hub.DomainTask
+	}
+	if domain != hub.DomainPersonal {
+		o.taskDueFields(&u)
+	}
+	dependencyEdit := u.After != nil || u.PartOf != nil
+	var expectedVersion *int64
+	if dependencyEdit && domain != hub.DomainPersonal {
+		if complete, ok := o.depsComplete[id]; ok && !complete {
+			return nil, errors.New("前置依赖未完整返回，隐藏前置无法安全整体修改，请刷新后在原生待办中处理")
+		}
+		// Re-read immediately before a dependency mutation to obtain the current revision.
+		revision, err := o.c.Revision(o, id)
+		if err != nil {
+			return nil, err
+		}
+		if revision > 0 {
+			expectedVersion = &revision
+		}
+	}
+	t, err := o.c.UpdateTodo(o, id, domain, u, expectedVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -27,8 +49,104 @@ func (o *op) patch(id string, u ext.UpdateTodoRequest) (*ext.Todo, error) {
 	if target == nil {
 		return nil, errors.New("快照已过期")
 	}
-	*target = t
+	mergeConfirmed(target, u, t)
 	return target, nil
+}
+
+// mergeConfirmed updates only the fields the request changed. The task write receipt is a narrow
+// TaskWritten projection without planning fields, so replacing the whole row would wipe After,
+// Agents and the dependency projection. Lifecycle scalars the receipt authoritatively returns are
+// merged when present.
+func mergeConfirmed(target *ext.Todo, u ext.UpdateTodoRequest, receipt ext.Todo) {
+	if u.Title != nil {
+		target.Title = *u.Title
+	}
+	if u.Notes != nil {
+		target.Notes = *u.Notes
+	}
+	if u.Project != nil {
+		target.Project = *u.Project
+	}
+	if u.PartOf != nil {
+		target.PartOf = *u.PartOf
+	}
+	if u.After != nil {
+		target.After = append([]string(nil), *u.After...)
+	}
+	if u.DueAt != nil {
+		target.DueAt = nil
+		if *u.DueAt != "" {
+			if when, err := time.Parse(time.RFC3339, *u.DueAt); err == nil {
+				target.DueAt = &when
+			}
+		}
+	}
+	if u.DueDate != nil {
+		target.DueDate = *u.DueDate
+	}
+	if u.DirectionID != nil {
+		target.DirectionID = *u.DirectionID
+	}
+	if u.ItemType != nil {
+		target.ItemType = *u.ItemType
+	}
+	if u.Priority != nil {
+		target.Priority = *u.Priority
+	}
+	if u.Audience != nil {
+		target.Audience = *u.Audience
+	}
+	if u.Done != nil {
+		// The receipt carries the authoritative completion timestamps.
+		if receipt.DoneAt != nil {
+			target.DoneAt = receipt.DoneAt
+		}
+		if receipt.CancelledAt != nil {
+			target.CancelledAt = receipt.CancelledAt
+		}
+		if receipt.ReopenedAt != nil {
+			target.ReopenedAt = receipt.ReopenedAt
+		}
+	}
+	if receipt.DoneBy != "" {
+		target.DoneBy = receipt.DoneBy
+	}
+	if receipt.DoneReason != "" {
+		target.DoneReason = receipt.DoneReason
+	}
+	if receipt.StartError != "" {
+		target.StartError = receipt.StartError
+	}
+}
+
+// endOfLocalDay converts a date-only due day to the hub timezone's end of day (next calendar day
+// minus one second), matching the server's local-day boundary without a 24h DST assumption.
+func endOfLocalDay(zone *time.Location, day string) (time.Time, error) {
+	when, err := time.ParseInLocation(time.DateOnly, day, zone)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return when.AddDate(0, 0, 1).Add(-time.Second), nil
+}
+
+// taskDueFields maps the legacy day-level due_date onto the Core task instant field. The task
+// route rejects due_date (that is the personal checklist domain); a calendar day becomes the end
+// of that day in the hub timezone. An empty date clears the task deadline.
+func (o *op) taskDueFields(u *ext.UpdateTodoRequest) {
+	if u.DueDate == nil || u.DueAt != nil {
+		return
+	}
+	day := *u.DueDate
+	at := ""
+	if day != "" {
+		when, err := endOfLocalDay(o.zone, day)
+		if err != nil {
+			return
+		}
+		at = when.Format(time.RFC3339)
+	}
+	u.DueAt = &at
+	u.DueDate = nil
 }
 
 func (o *op) remove(p project, t *ext.Todo) error {
@@ -182,7 +300,14 @@ func (o *op) change(p project, cmd string, a args) (string, error) {
 		return "", err
 	}
 	if cmd == "create" {
-		t, e := o.c.CreateTodo(o, ext.CreateTodoRequest{Title: next.Title, Notes: next.Notes, DirectionID: next.DirectionID, DueDate: next.DueDate, DueAt: next.DueAt})
+		req := ext.CreateTodoRequest{Title: next.Title, Notes: next.Notes, DirectionID: next.DirectionID, DueDate: next.DueDate, DueAt: next.DueAt}
+		if req.DueAt == nil && req.DueDate != "" {
+			if when, err := endOfLocalDay(o.zone, req.DueDate); err == nil {
+				req.DueAt = &when
+			}
+		}
+		req.DueDate = ""
+		t, e := o.c.CreateTodo(o, req)
 		if e != nil {
 			return "", e
 		}
@@ -295,6 +420,9 @@ func (o *op) agent(p project, cmd string, a args, auto bool) (string, error) {
 	if cmd == "launch" {
 		if len(t.PrerequisiteBlockers) > 0 {
 			return "", errors.New("原生依赖尚未解除")
+		}
+		if complete, known := o.depsComplete[t.ID]; known && !complete {
+			return "", errors.New("前置依赖未完整返回，不能安全发起开工，请刷新后在原生待办中处理")
 		}
 		if graph.State(*t) == "已完成" {
 			return "", errors.New("节点已关闭")
