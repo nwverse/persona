@@ -150,6 +150,7 @@ type replayEvidence struct {
 	ev           *entry.Evidence
 	quote        string
 	rel          string
+	day          string
 	targetRuleID string
 }
 
@@ -289,16 +290,26 @@ func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error
 				return nil, err
 			}
 			if item.ev != nil {
-				day := dayPrefix(item.ev.Day)
-				if day == "" {
-					day = dayPrefix(item.entry.Last)
-				}
 				scene := strings.TrimSpace(item.ev.Ref)
 				if scene == "" && entryScopeString(item.entry) != "global" {
 					scene = entryScopeString(item.entry)
 				}
-				if computed := CanonicalSightingID(item.entry.ID, day, scene); computed != "" && computed != id.id {
-					return nil, fmt.Errorf("undo blocked: evidence id mismatch on rule %s: stored %s computed %s", obj.ID, id.id, computed)
+				lastDay := dayPrefix(item.entry.Last)
+				evidenceDay := dayPrefix(item.ev.Day)
+				candidates := []struct{ day, id string }{
+					{lastDay, CanonicalSightingID(item.entry.ID, lastDay, scene)},
+					{evidenceDay, CanonicalSightingID(item.entry.ID, evidenceDay, scene)},
+				}
+				matched := false
+				for _, candidate := range candidates {
+					if candidate.id != "" && candidate.id == id.id {
+						item.day = candidate.day
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					return nil, fmt.Errorf("undo blocked: evidence id mismatch on rule %s: stored %s has no matching entry/evidence day", obj.ID, id.id)
 				}
 			}
 			item.targetRuleID = obj.ID
@@ -328,7 +339,8 @@ func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error
 			if item.ev == nil {
 				AccountEntryToRuleWithPolicy(s, st, item.entry, item.rel, at, DefaultPolicy(), item.targetRuleID)
 			} else {
-				AccountEvidenceToRuleWithPolicy(s, st, item.entry, *item.ev, item.quote, item.rel, at, item.targetRuleID)
+				accountFromEntryWithPolicyOpts(s, st, item.entry, item.rel, at, DefaultPolicy(), true,
+					entryObservationOverride{evidence: item.ev, quote: item.quote, ruleID: item.targetRuleID, day: item.day})
 			}
 		}
 	}

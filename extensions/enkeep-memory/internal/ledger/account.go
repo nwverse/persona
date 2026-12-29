@@ -1271,6 +1271,7 @@ type entryObservationOverride struct {
 	evidence *entry.Evidence
 	quote    string
 	ruleID   string
+	day      string
 }
 
 // AccountEntryToRuleWithPolicy accounts an entry through the normal builder but
@@ -1335,7 +1336,9 @@ func accountFromEntryWithPolicyOpts(s *State, st *store.State, e *entry.Entry, r
 		}
 	}
 	day := dayPrefix(e.Last)
-	if override.evidence != nil && dayPrefix(latestEv.Day) != "" {
+	if override.day != "" {
+		day = override.day
+	} else if override.evidence != nil && dayPrefix(latestEv.Day) != "" {
 		day = dayPrefix(latestEv.Day)
 	} else if day == "" {
 		day = dayPrefix(latestEv.Day)
