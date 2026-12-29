@@ -60,20 +60,25 @@ const (
 	turnUnverified
 )
 
+var (
+	crossConversationSendFeature = time.Date(2026, 10, 26, 0, 0, 0, 0, time.UTC) // c9bdc07b86
+	messageSourceMarkerDate      = time.Date(2026, 11, 9, 0, 0, 0, 0, time.UTC)  // fd54c1656a
+)
+
 // classifyTurn separates verified owner turns from definite non-owners and from human-role
 // turns whose sender is still unresolved. A channel human may be the owner speaking from a
 // channel, so it must not be persisted as another person or as automated dispatch.
 func (s *Source) classifyTurn(chat string, t Turn) turnAttribution {
 	o, sk := strings.ToLower(strings.TrimSpace(t.Origin)), strings.ToLower(strings.TrimSpace(t.SenderKind))
 	if o != "" || sk != "" {
-		if o == "human_direct" && (sk == "" || sk == "human") {
+		if o == "human_direct" && (sk == "" || sk == "human") && s.conversationOwnerAt(chat, t.At) {
 			return turnOwner
 		}
 		if sk == "bot" || sk == "agent" || sk == "system" {
 			return turnNotOwner
 		}
 		switch o {
-		case "", "channel_human", "conversation", "unknown":
+		case "", "human_direct", "channel_human", "conversation", "unknown":
 			if sk == "" || sk == "human" {
 				return turnUnverified
 			}
@@ -87,9 +92,22 @@ func (s *Source) classifyTurn(chat string, t Turn) turnAttribution {
 		return turnUnverified
 	}
 	if UserOrigin(c.Origin) {
-		return turnOwner
+		if s.conversationOwnerAt(chat, t.At) {
+			return turnOwner
+		}
+		return turnUnverified
 	}
 	return turnNotOwner
+}
+
+func (s *Source) conversationOwnerAt(chat string, at time.Time) bool {
+	if at.IsZero() || (at.After(crossConversationSendFeature) && at.Before(messageSourceMarkerDate)) {
+		return false
+	}
+	s.mu.Lock()
+	c, ok := s.known[chat]
+	s.mu.Unlock()
+	return ok && UserOrigin(c.Origin)
 }
 
 func (s *Source) isDirectOwnerTurn(chat string, t Turn) bool {
