@@ -223,11 +223,10 @@ export async function landMessage({ target, mid, sid, view, fromLink, current, l
   } : undefined;
   const open = (quiet = false, fold?: Item) => requestAnimationFrame(() => void seekItem(view, item, current, quiet, proof, fold));
   const resolve = (entry: Item) => {
-    if (entry.id !== item && (saved || entry.previous_item_id !== item)) return false;
-    if (previous) {
-      const stamp = Number(previous[1]);
-      if (entry.role !== "user" || (stamp ? !entry.ts || Date.parse(entry.ts) !== stamp : entry.id !== item)) return false;
-    }
+    // Exact IDs survive a reparse even when the file mtime supplied the original display time.
+    if (entry.id === item) return !previous || entry.role === "user";
+    if (saved || entry.previous_item_id !== item) return false;
+    if (previous && (!Number(previous[1]) || entry.role !== "user" || !entry.ts || Date.parse(entry.ts) !== Number(previous[1]))) return false;
     item = entry.id;
     return true;
   };

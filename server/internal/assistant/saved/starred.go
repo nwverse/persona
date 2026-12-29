@@ -185,9 +185,8 @@ func sameStarSource(star Star, in StarInput) bool {
 		return false
 	}
 	if !proto.PositionalItemID(in.Item) {
-		if formerInput(in) && formerInput(star.StarInput) {
-			return star.WrittenAt.Equal(*in.WrittenAt)
-		}
+		// An exact numeric ID can belong to a transcript that uses the file mtime as a fallback.
+		// Only a change of address needs the original time as proof.
 		return true
 	}
 	if star.SourceFingerprint != in.SourceFingerprint {

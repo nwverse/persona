@@ -49,6 +49,17 @@ afterEach(() => {
 });
 
 describe("comment jumps through transcript history", () => {
+  it("opens an exact numeric ID when reparsing changes only its fallback time", async () => {
+    const item: Item = { id: "8#0", seq: 8, kind: "text", role: "user", ts: "2026-12-10T01:01:00Z", text: "Train" };
+    const h = harness([item]);
+    const opened = vi.fn(() => true);
+    const target = savedInputTarget(item.id, item.role, "2026-12-10T01:00:00Z");
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => { f(0); return 1; });
+    await landMessage({ ...h.options, target, view: { ...h.options.view, openDetached: opened } });
+    expect(opened).toHaveBeenCalledWith(item.id, undefined);
+    expect(mocks.fullItem).not.toHaveBeenCalled();
+  });
+
   it("locates the precise saved block and refuses a different user message at a reused position", async () => {
     const item: Item = { id: "orca-msg-YW5zd2Vy#0", previous_item_id: "8#0", seq: 8, kind: "text",
       role: "user", ts: "2026-12-10T01:00:00Z", text: "Train" };
