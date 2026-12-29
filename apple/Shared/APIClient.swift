@@ -297,17 +297,46 @@ nonisolated struct APIClient: Sendable {
     var taskRouteDefaultManager: String?
 
     /// The route features of this client's target Manager: an explicit Manager's roster entry, else the default
-    /// Manager's entry. Before a roster is read the hello aggregate applies to the default target; an explicit Manager
-    /// without a roster entry stays on the legacy route (a 409 `tasks_contracts_unavailable` write cannot be replayed).
+    /// Manager's entry. Before a roster is read the hello aggregate applies to the default target; an explicit
+    /// Manager without a roster entry (roster not arrived or the entry is missing) is unknown, not an older hub:
+    /// callers try the canonical route first with the pre-handler fallback (#34278).
     var taskRouteFeatures: TaskRouteFeatures {
         if let managerID, !managerID.isEmpty {
-            guard !managerTaskRouteFeatures.isEmpty else { return TaskRouteFeatures() }
-            return managerTaskRouteFeatures[managerID] ?? TaskRouteFeatures()
+            guard !managerTaskRouteFeatures.isEmpty else {
+                var unknown = TaskRouteFeatures()
+                unknown.targetUnknown = true
+                return unknown
+            }
+            if let features = managerTaskRouteFeatures[managerID] { return features }
+            var unknown = TaskRouteFeatures()
+            unknown.targetUnknown = true
+            return unknown
         }
         if !managerTaskRouteFeatures.isEmpty {
-            return taskRouteDefaultManager.flatMap { managerTaskRouteFeatures[$0] } ?? TaskRouteFeatures()
+            if let id = taskRouteDefaultManager, let features = managerTaskRouteFeatures[id] {
+                return features
+            }
+            var unknown = TaskRouteFeatures()
+            unknown.targetUnknown = true
+            return unknown
         }
         return helloTaskRouteFeatures
+    }
+
+    /// Whether Core Task write routes should be tried first: advertised, or the target is unknown. Unknown never
+    /// means an older Hub; `TaskRouteFallback.write` replays only a provable pre-handler miss.
+    var taskWriteCanonical: Bool {
+        taskRouteFeatures.writeRoutes || taskRouteFeatures.targetUnknown
+    }
+
+    /// Whether Core Task read routes should be tried first: advertised, or the target is unknown.
+    var taskReadCanonical: Bool {
+        taskRouteFeatures.tasksContracts || taskRouteFeatures.targetUnknown
+    }
+
+    /// Whether the task-workspace module route should be tried first: advertised, or the target is unknown.
+    var taskWorkspaceCanonical: Bool {
+        taskRouteFeatures.taskWorkspace || taskRouteFeatures.targetUnknown
     }
 
     /// The target Manager advertises `tasks_contracts_v1`, the Core Task read routes.
@@ -3075,16 +3104,6 @@ nonisolated struct APIClient: Sendable {
         }
     }
 
-    private struct ConversationGroupsUpdateBody: Encodable {
-        var conversationGroups: [ConversationGroup]
-        var expectedConversationGroups: [ConversationGroup]
-
-        enum CodingKeys: String, CodingKey {
-            case conversationGroups = "conversation_groups"
-            case expectedConversationGroups = "expected_conversation_groups"
-        }
-    }
-
     /// Moves a conversation into `group` (empty string removes it from its current sidebar group) with CAS
     /// `expected_conversation_groups` (`PUT /api/v1/assistant/conversations/{id}/group`, #25940, #45539).
     /// Moving a pinned chat atomically unpins and groups it on the hub while preserving resident leader status.
@@ -3099,19 +3118,6 @@ nonisolated struct APIClient: Sendable {
         let body = ConversationGroupMoveBody(group: group, color: color, expectedConversationGroups: expected)
         let data = try await request("PUT", "/api/v1/assistant/conversations/\(TodosLogic.pathComponent(id))/group",
                                      body: body, opID: opID)
-        return try JSON.decoder.decode(ConversationGroupAnswer.self, from: data)
-    }
-
-    /// Replaces the ordered sidebar conversation group list with CAS `expected_conversation_groups`
-    /// (`PUT /api/v1/assistant/conversation-groups`, #25940).
-    @discardableResult
-    func replaceConversationGroups(
-        _ groups: [ConversationGroup],
-        expected: [ConversationGroup],
-        opID: UUID? = nil
-    ) async throws -> ConversationGroupAnswer {
-        let body = ConversationGroupsUpdateBody(conversationGroups: groups, expectedConversationGroups: expected)
-        let data = try await request("PUT", "/api/v1/assistant/conversation-groups", body: body, opID: opID)
         return try JSON.decoder.decode(ConversationGroupAnswer.self, from: data)
     }
 
@@ -3668,7 +3674,7 @@ nonisolated struct APIClient: Sendable {
     private func pipelineWrite<Body: Encodable>(todoID: String, manager: String?, tail: String, payload: Body) async throws {
         let encoded = HubPath.segment(todoID)
         let extra = manager.flatMap { $0.isEmpty ? nil : [Self.managerHeader: $0] } ?? [:]
-        _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteRoutes) {
+        _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteCanonical) {
             try await self.request("POST", "/api/v1/tasks/\(encoded)/pipeline/\(tail)", body: payload, extraHeaders: extra)
         } legacy: {
             try await self.request("POST", "/api/v1/todos/\(encoded)/pipeline/\(tail)", body: payload, extraHeaders: extra)
@@ -4599,13 +4605,6 @@ nonisolated extension APIClient {
         let data = try await request("POST", "/api/v1/sessions/\(Self.enc(machine))/\(Self.enc(session))/review",
                                      body: body, timeout: 60)
         return try JSON.decoder.decode(SessionReviewStartResponse.self, from: data)
-    }
-
-    /// Reads whether `review.plan` second opinions are configured and the active quota/allowlist policy summary.
-    func secondOpinionStatus(manager: String? = nil) async throws -> SecondOpinionStatus {
-        let scoped = manager != nil ? self.manager(manager) : currentAssistantSettings()
-        let data = try await scoped.request("GET", "/api/v1/modules/second-opinion/status")
-        return try JSON.decoder.decode(SecondOpinionStatus.self, from: data)
     }
 
     /// Requests an independent advisory second opinion on a task plan or pending decision.
