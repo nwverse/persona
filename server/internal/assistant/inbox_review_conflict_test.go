@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -99,7 +101,7 @@ func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
 				f.collect(t, w.InboxSource{ID: "github", Extension: tc.extension})
 			}
 			if tc.scoped {
-				path, err := externalbindingadapt.Path(githubExternalRef(connector.InboxThing{URL: url}))
+				path, err := externalbindingadapt.Path(source.GitHubRef(connector.InboxThing{URL: url}))
 				mustDo(t, err)
 				f.bind(t, path[0], target, externalRealtime())
 			}
@@ -350,7 +352,7 @@ func TestParkedTaskSkipsResolvedReviewConflict(t *testing.T) {
 	at := time.Now().UTC().Add(-time.Minute)
 	st := TodoPRStatus{URL: task.PRURL, State: "open", Own: true, Conflicts: true, HeadOID: "old-head", BaseOID: "base", CheckedAt: at}
 	mustDo(t, s.applyPRStatus(ctx, task, st))
-	id := connectorInboxItemID("github", "review-conflict:"+task.PRURL+"@"+st.HeadOID, st.HeadOID)
+	id := source.ItemID("github", "review-conflict:"+task.PRURL+"@"+st.HeadOID, st.HeadOID)
 	if it, ok := s.inbox.Live(id); !ok || !it.Open() || it.TodoForward != nil {
 		t.Fatal("expected an unsent conflict")
 	}
@@ -365,11 +367,11 @@ func TestParkedTaskSkipsResolvedReviewConflict(t *testing.T) {
 	}
 }
 
-func storedConflict(t *testing.T, f externalRoutingFixture, head string) InboxItem {
+func storedConflict(t *testing.T, f externalRoutingFixture, head string) record.InboxItem {
 	t.Helper()
-	var matches []InboxItem
+	var matches []record.InboxItem
 	mustDo(t, f.store.InboxItems(t.Context(), time.Time{}, func(raw []byte) error {
-		var it InboxItem
+		var it record.InboxItem
 		if err := json.Unmarshal(raw, &it); err != nil {
 			return err
 		}
