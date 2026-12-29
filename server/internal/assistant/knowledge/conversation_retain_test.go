@@ -330,6 +330,56 @@ func TestConversationMixedProjectEvidenceLatency(t *testing.T) {
 	t.Logf("increment over disabled (no callback), 18 refs, local metadata, stub binding: cold %v, p50 %v, p95 %v", first, samples[100], samples[190])
 }
 
+func TestConversationIdleWindowWaitsAndResumesAfterRestart(t *testing.T) {
+	now := time.Now()
+	oldAt := now.Add(-40 * time.Minute)
+	newAt := now.Add(-29 * time.Minute)
+	var lines []kbwire.ConversationLine
+	host := trialHost{store: &trialCheckpointStore{}, read: func(kbwire.ConversationCursor) kbwire.ConversationWindow {
+		return kbwire.ConversationWindow{Lines: lines}
+	}}
+	writer := &trialWriter{retainTestProvider: &retainTestProvider{}, selected: map[string]string{"main": ""}}
+	var sent []string
+	writer.write = func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error {
+		sent = append(sent, m.Content)
+		return nil
+	}
+	run := func() error {
+		c := &Component{host: host, memoryRetainer: writer}
+		return c.stepConversation(t.Context(), &kb.Engine{Store: &kb.Store{}}, host, writer, "writer", "main", "", func() {}, func() {})
+	}
+	old := kbwire.ConversationLine{ID: "old", At: oldAt, Text: "User: old question", User: true}
+	lines = []kbwire.ConversationLine{old}
+	if err := run(); err != nil || len(sent) != 1 {
+		t.Fatalf("backfill old: %d %v", len(sent), err)
+	}
+	// A restart after the first document keeps the checkpoint in the store.
+	store := host.store
+	var saved conversationCheckpoint
+	if err := json.Unmarshal(store.raw, &saved); err != nil || len(saved.Done) != 1 {
+		t.Fatalf("checkpoint not persisted: %+v %v", saved, err)
+	}
+	// A newer turn inside the 30-minute idle window waits, even in a fresh process.
+	newLine := kbwire.ConversationLine{ID: "new", At: newAt, Text: "User: recent question", User: true}
+	lines = []kbwire.ConversationLine{old, newLine}
+	if err := run(); err != nil || len(sent) != 1 || strings.Contains(strings.Join(sent, "\n"), "recent") {
+		t.Fatalf("recent turn flushed early: %d %v", len(sent), err)
+	}
+	// Time passes past the window; a new instance reads the same progress and sends once.
+	newLine.At = now.Add(-31 * time.Minute)
+	lines[1] = newLine
+	if err := run(); err != nil || len(sent) != 2 || !strings.Contains(sent[1], "recent question") {
+		t.Fatalf("idle turn not sent after restart: %d %v", len(sent), err)
+	}
+	if err := run(); err != nil || len(sent) != 2 {
+		t.Fatalf("duplicate delivery: %d", len(sent))
+	}
+	var final conversationCheckpoint
+	if err := json.Unmarshal(store.raw, &final); err != nil || len(final.Done) != 2 || final.Ticket != nil {
+		t.Fatalf("final checkpoint: %+v %v", final, err)
+	}
+}
+
 func TestConversationCardIdentitySurvivesTitleEdit(t *testing.T) {
 	line := kbwire.ConversationLine{ID: "decision:task:round", At: time.Unix(10, 0), Card: true, User: true, Text: "Owner: Blue"}
 	host := trialHost{store: &trialCheckpointStore{}, read: func(kbwire.ConversationCursor) kbwire.ConversationWindow {
