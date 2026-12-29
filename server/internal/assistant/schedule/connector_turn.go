@@ -11,7 +11,9 @@ import (
 // read. A channel can send an ordinary-looking message into an existing main
 // conversation without changing the stored origin of that conversation.
 func (c *Component) InteractiveConnectorTurn(ctx context.Context, machine, session string) bool {
-	if prior, ok := ctx.Value(turnProvenanceCtxKey{}).(cachedTurnProvenance); ok && prior.machine == machine && prior.session == session && prior.prov != TurnInteractive {
+	// A cached refusal still applies. A cached interactive turn lacks the
+	// channel markers needed for a grant, so verify the current page too.
+	if kept, ok := ctx.Value(latestTurnCtxKey{}).(keptLatestTurn); ok && kept.machine == machine && kept.session == session && kept.turn.prov != TurnInteractive {
 		return false
 	}
 	scheduled, err := c.scheduledSession(ctx, session)
@@ -22,19 +24,18 @@ func (c *Component) InteractiveConnectorTurn(ctx context.Context, machine, sessi
 	if !ok || !localConnectorTurn(page) {
 		return false
 	}
-	return !c.IsUnattended(WithTurnProvenance(ctx, machine, session, TurnInteractive), machine, session)
+	// The page already proved interactive provenance. Recheck the live
+	// conditions of IsUnattended without reading a different turn.
+	return !c.recurringCallUnattended(ctx, machine, session)
 }
 
 func localConnectorTurn(page proto.TurnOriginPage) bool {
-	if classifyTurnPage(page) != TurnInteractive {
+	prov, items := turnPageProvenance(page)
+	if prov != TurnInteractive {
 		return false
 	}
-	_, items := splitLastTurn(page.Items)
-	if origin := page.TurnOrigin; origin != nil {
-		if channelMessage(*origin.Opening) {
-			return false
-		}
-		items = origin.UserItems
+	if origin := page.TurnOrigin; origin != nil && channelMessage(*origin.Opening) {
+		return false
 	}
 	for _, item := range items {
 		if channelMessage(item) {

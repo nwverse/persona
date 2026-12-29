@@ -16,6 +16,7 @@ struct SidebarPagesSettingsView: View {
             || controller.canToggleLocalSidebarVisibility(features: model.hubFeatures)
     }
     private var effectiveEnabled: Set<NavigationPageID> { controller.effectiveSidebarEnabled(features: model.hubFeatures) }
+    private var legacySidebar: Bool { controller.usesLegacySidebarVisibility(features: model.hubFeatures) }
     private var hasVisibilityOverrides: Bool { !effectiveEnabled.isEmpty || !snapshot.sidebarOmitted.isEmpty }
     private var busy: Bool { snapshot.isSaving || controller.updatingEntry != nil }
 
@@ -27,6 +28,7 @@ struct SidebarPagesSettingsView: View {
         let omitted: Set<NavigationPageID>
         let enabled: Set<NavigationPageID>
         let places: SidebarPlaceAvailability
+        let legacySidebar: Bool
     }
 
     private var availablePages: [SidebarNavigationCatalog.PageItem] {
@@ -58,9 +60,10 @@ struct SidebarPagesSettingsView: View {
             fixedDestinationsSection
         }
         .onChange(of: EditorInput(available: availablePages, arrangement: snapshot.arrangement,
-                                  omitted: snapshot.sidebarOmitted, enabled: effectiveEnabled, places: .current), initial: true) { _, input in
+                                  omitted: snapshot.sidebarOmitted, enabled: effectiveEnabled, places: .current,
+                                  legacySidebar: legacySidebar), initial: true) { _, input in
             sections = .init(input.available, arrangement: input.arrangement, omitted: input.omitted,
-                             enabled: input.enabled, places: input.places)
+                             enabled: input.enabled, places: input.places, legacySidebar: input.legacySidebar)
         }
         .themedGroupedPage()
         .environment(\.editMode, .constant(canEdit ? .active : .inactive))
@@ -227,7 +230,7 @@ struct SidebarPagesSettingsView: View {
                                 Text("Show").lineLimit(1).fixedSize().tapTargetHeight().contentShape(.rect)
                             }
                             .buttonStyle(.borderless)
-                            .disabled(busy || (page.isExtension && !controller.canUpdateSidebar(features: model.hubFeatures)))
+                            .disabled(busy)
                             .accessibilityLabel("Show \(page.title)")
                             .accessibilityHint("Shows this page in the sidebar and More across your devices.")
                             .accessibilityIdentifier("sidebar-page-restore-\(page.id.rawValue)")
@@ -238,7 +241,7 @@ struct SidebarPagesSettingsView: View {
                 Text("Hidden from Sidebar")
             } footer: {
                 if canUpdateSidebar {
-                    Text("Built-in pages stay hidden by default until enabled. Hiding a shortcut keeps the page and its notifications available.")
+                    Text("Sidebar pages stay hidden by default until enabled. Hiding a shortcut keeps the page and its notifications available.")
                 } else {
                     Text("This layout is read-only.")
                 }
@@ -278,7 +281,7 @@ struct SidebarPagesSettingsView: View {
                         count: page.supportsArrangement ? arrangeableCount : pages.count,
                         visibility: SidebarNavigationCatalog.visibility(of: page, in: snapshot.arrangement),
                         canEdit: rowCanEdit,
-                        canOmit: canUpdateSidebar && (!page.isExtension || controller.canUpdateSidebar(features: model.hubFeatures)),
+                        canOmit: canUpdateSidebar,
                         onMove: { offset in move(IndexSet(integer: index), to: offset, in: pages) },
                         onOmit: { update(.omit, page: page) },
                         onSelectVisibility: { next in
@@ -317,7 +320,7 @@ struct SidebarPagesSettingsView: View {
     }
 
     /// Reset to Default (#24252, #44514): resets sidebar visibility (`sidebar_enabled: []`, `sidebar_omitted: []`) back
-    /// to all built-in pages hidden, and resets any custom `pages` arrangement draft when present.
+    /// to all sidebar pages hidden, and resets any custom `pages` arrangement draft when present.
     @ViewBuilder private var resetSection: some View {
         if (canEdit && !snapshot.arrangement.isDefault) || (hasVisibilityOverrides && canUpdateSidebar) {
             Section {
@@ -335,7 +338,7 @@ struct SidebarPagesSettingsView: View {
                 .disabled(busy)
                 .accessibilityIdentifier("sidebar-pages-reset")
             } footer: {
-                Text(String(localized: "Puts every page back in its default order and visibility. Built-in pages return to hidden by default."))
+                Text(String(localized: "Puts every page back in its default order and visibility. Sidebar pages return to hidden by default."))
             }
         }
     }

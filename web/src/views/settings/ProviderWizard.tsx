@@ -96,9 +96,11 @@ import { hubHas, useStore } from "../../lib/store";
 import { Button, cx, Dialog, Loading, Spinner, toast } from "../../ui/atoms";
 import { SearchField } from "../../ui/SearchField";
 import { Icon, type IconName } from "../../ui/icons";
+import { ProviderBrandMark, providerGroupBrand, providerPresetBrand, type ProviderBrandId } from "../../ui/ProviderBrandMark";
 import { Segmented } from "../assistant/parts";
 import { InstallClaudeHelp } from "../assistant/ReadinessHelp";
 import { Pill, Switch } from "./SettingsParts";
+import { SettingsSelect } from "./SettingsSelect";
 import { AUTO_TEST_MS, BusyLine, CheckMark, Disclosure, FIELD, INPUT, KeyField, Labelled, LineAction, SecretField, SMALL, TextField } from "./ProviderFields";
 import { localBody, localFormFromLauncher, localFormFromView, localProblem, newLocalForm, type LocalForm, type RegisterFrom } from "../../lib/local-launcher";
 import { ProviderLocal } from "./ProviderLocal";
@@ -877,12 +879,21 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
               onByReference={keyRefs ? (on) => setF((x) => ({ ...x, key_by_reference: on, api_key: "" })) : undefined} />
             {f.kind === "api" && (
               <Labelled label={t("settings-providerwizard.via")} hint={t("settings-providerwizard.via_hint")}>
-                <select value={f.via_machine} onChange={(e) => set("via_machine")(e.target.value)} aria-label={t("settings-providerwizard.via")} className={INPUT}>
-                  <option value="">{t("settings-providerwizard.via_hub")}</option>
-                  {[...machines.map((m) => [m.id, m.name || m.id]), ...(f.via_machine && !machines.some((m) => m.id === f.via_machine) ? [[f.via_machine, f.via_machine]] : [])].map(([id, name]) => (
-                    <option key={id} value={id}>{name}</option>
-                  ))}
-                </select>
+                <SettingsSelect
+                  value={f.via_machine}
+                  onChange={set("via_machine")}
+                  ariaLabel={t("settings-providerwizard.via")}
+                  fullWidth
+                  align="left"
+                  className="h-9 px-3"
+                  options={[
+                    { value: "", label: t("settings-providerwizard.via_hub") },
+                    ...[...machines.map((m) => [m.id, m.name || m.id]), ...(f.via_machine && !machines.some((m) => m.id === f.via_machine) ? [[f.via_machine, f.via_machine]] : [])].map(([id, name]) => ({
+                      value: id,
+                      label: name,
+                    })),
+                  ]}
+                />
               </Labelled>
             )}
             <RequestHeaders f={f} setF={setF} hadHeaders={!!old?.has_headers} savedNames={old?.header_names} error={f.headers_touched ? headersProblem(f.headers) : ""} />
@@ -945,11 +956,11 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   );
 }
 
-/** A provider's tile in the list: the built-in ones a spark, an extension's its piece, the gateway a link. */
-function Tile({ icon }: { icon: IconName }) {
+/** A provider's tile in the list: known built-in providers draw their brand mark, unknown built-in ones a spark, an extension's its piece, the gateway a link. */
+function Tile({ icon, brand }: { icon: IconName; brand?: ProviderBrandId }) {
   return (
     <span aria-hidden className="flex size-8 shrink-0 items-center justify-center rounded-control bg-inset text-ink-2 shadow-hairline">
-      <Icon name={icon} size={15} />
+      {brand ? <ProviderBrandMark brand={brand} size={18} fallbackIcon={icon} fallbackSize={15} /> : <Icon name={icon} size={15} />}
     </span>
   );
 }
@@ -957,8 +968,9 @@ function Tile({ icon }: { icon: IconName }) {
 const presetIcon = (p: LauncherPreset): IconName => (p.plugin === BUILTIN_PLUGIN ? "spark" : "extension");
 
 /** A row of ①: its tile, title (an alias's in monospace), a line on what it is and a quieter one under it. */
-function PickRow({ icon, title, mono, detail, meta, badge, current, onClick }: {
+function PickRow({ icon, brand, title, mono, detail, meta, badge, current, onClick }: {
   icon: IconName;
+  brand?: ProviderBrandId;
   title: string;
   mono?: boolean;
   detail?: string;
@@ -971,13 +983,13 @@ function PickRow({ icon, title, mono, detail, meta, badge, current, onClick }: {
     <li className="border-b border-line last:border-b-0">
       <button type="button" onClick={onClick} aria-current={current ? "true" : undefined}
         className={cx("flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors pointer-coarse:min-h-14", current ? "bg-accent-tint" : "hover:bg-hover")}>
-        <Tile icon={icon} />
+        <Tile icon={icon} brand={brand} />
         <span className="min-w-0 flex-1">
           <span className="flex min-w-0 items-center gap-2">
             <span className={cx("truncate text-meta font-medium text-ink", mono && "font-mono")}>{title}</span>
             {badge && <Pill>{badge}</Pill>}
           </span>
-          {detail && <span className="mt-0.5 line-clamp-2 block text-submeta leading-relaxed text-ink-2">{detail}</span>}
+          {detail && <span className="mt-0.5 block truncate text-submeta text-ink-2">{detail}</span>}
           {meta && <span className="mt-0.5 block truncate text-submeta text-ink-3">{meta}</span>}
         </span>
         <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
@@ -1011,11 +1023,10 @@ function PickStep({ presets, error, choice, onPick, local, onPaste, found, onFou
           <li key={e.key} className="border-b border-line last:border-b-0">
             <button type="button" aria-expanded={openGroup === e.key} onClick={() => setOpenGroup(openGroup === e.key ? "" : e.key)}
               className="flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors pointer-coarse:min-h-14 hover:bg-hover">
-              <Tile icon="spark" />
+              <Tile icon="spark" brand={providerGroupBrand(e.key, e.presets)} />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-meta font-medium text-ink">{e.title}</span>
-                {e.description && <span className="mt-0.5 line-clamp-2 block text-submeta leading-relaxed text-ink-2">{e.description}</span>}
-                <span className="mt-0.5 block truncate text-submeta text-ink-3">{e.presets.map(presetVariantTitle).join(" · ")}</span>
+                {e.description && <span className="mt-0.5 block truncate text-submeta text-ink-2">{e.description}</span>}
               </span>
               <Icon name={openGroup === e.key ? "chevronDown" : "chevronRight"} size={12} stroke={2} className="shrink-0 text-ink-3" />
             </button>
@@ -1027,7 +1038,7 @@ function PickStep({ presets, error, choice, onPick, local, onPaste, found, onFou
                       className={cx("flex w-full items-center gap-3 py-2.5 pl-14 pr-3 text-left transition-colors pointer-coarse:min-h-14", choice === p.id ? "bg-accent-tint" : "hover:bg-hover")}>
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-meta font-medium text-ink">{presetVariantTitle(p)}</span>
-                        {p.description && <span className="mt-0.5 line-clamp-2 block text-submeta leading-relaxed text-ink-2">{p.description}</span>}
+                        {p.description && <span className="mt-0.5 block truncate text-submeta text-ink-2">{p.description}</span>}
                       </span>
                       <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
                     </button>
@@ -1037,7 +1048,7 @@ function PickStep({ presets, error, choice, onPick, local, onPaste, found, onFou
             )}
           </li>
         ) : (
-          <PickRow key={e.key} icon={presetIcon(e.preset)} title={presetTitle(e.preset)} detail={e.preset.description} meta={e.preset.plugin === BUILTIN_PLUGIN ? "" : presetSubtitle(e.preset)}
+          <PickRow key={e.key} icon={presetIcon(e.preset)} brand={providerPresetBrand(e.preset)} title={presetTitle(e.preset)} detail={e.preset.description} meta={e.preset.plugin === BUILTIN_PLUGIN ? "" : presetSubtitle(e.preset)}
             badge={e.preset.plugin === BUILTIN_PLUGIN ? undefined : t("settings-providerwizard.extension_badge")} current={choice === e.preset.id} onClick={() => onPick(e.preset.id)} />
         ))}
         <PickRow icon="link" title={t("settings-providerwizard.custom")} detail={t("settings-providerwizard.custom_detail")} current={choice === CUSTOM} onClick={() => onPick(CUSTOM)} />
@@ -1102,7 +1113,7 @@ function KeyStep({ preset, pf, setPf, keyTest, onRetest, onOther, assign, setAss
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-center gap-3 rounded-card bg-inset p-3 shadow-hairline">
-        <Tile icon={presetIcon(preset)} />
+        <Tile icon={presetIcon(preset)} brand={providerPresetBrand(preset)} />
         <span className="min-w-0 flex-1">
           <span className="block truncate text-meta font-medium text-ink">{presetTitle(preset)}</span>
           <span className="block truncate text-submeta text-ink-3">{builtin ? presetHost(preset) : t("settings-providerwizard.extension_note", { plugin: preset.plugin })}</span>
@@ -1151,13 +1162,16 @@ function KeyStep({ preset, pf, setPf, keyTest, onRetest, onOther, assign, setAss
         {assign !== null && nameField}
         <Labelled label={t("settings-providerwizard.default_model")} hint={preset.models_error ? t("settings-providerwizard.preset_models_error", { error: preset.models_error }) : t("settings-providerwizard.default_model_hint")}>
           {choices.length ? (
-            <select value={pf.model} onChange={(e) => setPf((x) => ({ ...x, model: e.target.value }))} aria-label={t("settings-providerwizard.default_model")} className={cx(INPUT, "font-mono")}>
-              {choices.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {presetModelLabel(m)}
-                </option>
-              ))}
-            </select>
+            <SettingsSelect
+              value={pf.model}
+              onChange={(v) => setPf((x) => ({ ...x, model: v }))}
+              ariaLabel={t("settings-providerwizard.default_model")}
+              fullWidth
+              mono
+              align="left"
+              className="h-9 px-3"
+              options={choices.map((m) => ({ value: m.id, label: presetModelLabel(m) }))}
+            />
           ) : (
             <input value={pf.model} onChange={(e) => setPf((x) => ({ ...x, model: e.target.value }))} placeholder={t("settings-providerwizard.main_model")} aria-label={t("settings-providerwizard.default_model")} autoComplete="off" spellCheck={false} className={cx(INPUT, "font-mono")} />
           )}
@@ -1438,17 +1452,20 @@ function ModelRow({ m, showEffort, isDefault, onChange, onDefault }: { m: FormMo
               </button>
             ))}
           </div>
-          <label className="flex items-center gap-1.5 text-submeta text-ink-3">
+          <div className="flex items-center gap-1.5 text-submeta text-ink-3">
             <span className="whitespace-nowrap">{t("settings-providerwizard.default_effort_short")}</span>
-            <select value={m.default_effort} onChange={(e) => onChange({ default_effort: e.target.value })} aria-label={t("settings-providerwizard.model_default_effort", { id: m.id })} className={SMALL}>
-              <option value="">{t("settings-providerwizard.unspecified")}</option>
-              {levels.map((e) => (
-                <option key={e} value={e}>
-                  {effortLabel(e)}
-                </option>
-              ))}
-            </select>
-          </label></>}
+            <SettingsSelect
+              value={m.default_effort}
+              onChange={(v) => onChange({ default_effort: v })}
+              ariaLabel={t("settings-providerwizard.model_default_effort", { id: m.id })}
+              align="left"
+              className="h-7 w-auto min-w-24 px-2 text-submeta"
+              options={[
+                { value: "", label: t("settings-providerwizard.unspecified") },
+                ...levels.map((e) => ({ value: e, label: effortLabel(e) })),
+              ]}
+            />
+          </div></>}
           <label className="flex min-w-0 max-w-full items-center gap-1.5 text-submeta text-ink-3">
             <span className="whitespace-nowrap">{t("settings-providerwizard.reported_model")}</span>
             <input
@@ -1562,14 +1579,18 @@ function Advanced({ f, setF, set, hadEnv }: {
         <TextField label={t("settings-providerwizard.compact_window")} value={f.compact_window} onChange={set("compact_window")} mono inputMode="numeric" placeholder={t("settings-providerwizard.same_as_model_context")} hint={t("settings-providerwizard.compact_window_hint")} />
         <TextField label={t("settings-providerwizard.max_context")} value={f.max_context} onChange={set("max_context")} mono inputMode="numeric" placeholder={t("settings-providerwizard.same_as_model_context")} />
         <Labelled label={t("settings-providerwizard.default_effort")}>
-          <select value={f.effort} onChange={(e) => set("effort")(e.target.value)} aria-label={t("settings-providerwizard.default_effort")} className={INPUT}>
-            <option value="">{t("settings-providerwizard.follow_model")}</option>
-            {EFFORT_LEVELS.map((e) => (
-              <option key={e} value={e}>
-                {effortLabel(e)}
-              </option>
-            ))}
-          </select>
+          <SettingsSelect
+            value={f.effort}
+            onChange={set("effort")}
+            ariaLabel={t("settings-providerwizard.default_effort")}
+            fullWidth
+            align="left"
+            className="h-9 px-3"
+            options={[
+              { value: "", label: t("settings-providerwizard.follow_model") },
+              ...EFFORT_LEVELS.map((e) => ({ value: e, label: effortLabel(e) })),
+            ]}
+          />
         </Labelled>
       </div>
       {launcher && (
@@ -1601,14 +1622,20 @@ function TierSelect({ label, hint, value, ids, def, auto, empty, onChange }: { l
         {auto && <Pill>{t("settings-providerwizard.tier_auto")}</Pill>}
       </span>
     }>
-      <select id={id} value={value} onChange={(e) => onChange(e.target.value)} aria-label={label} className={cx(INPUT, "font-mono")}>
-        <option value="">{empty ?? (def ? t("settings-providerwizard.same_as_default_named", { model: def }) : t("settings-providerwizard.same_as_default"))}</option>
-        {options.map((m) => (
-          <option key={m} value={m}>
-            {m}
-          </option>
-        ))}
-      </select>
+      <SettingsSelect
+        id={id}
+        value={value}
+        onChange={onChange}
+        ariaLabel={label}
+        fullWidth
+        mono
+        align="left"
+        className="h-9 px-3"
+        options={[
+          { value: "", label: empty ?? (def ? t("settings-providerwizard.same_as_default_named", { model: def }) : t("settings-providerwizard.same_as_default")) },
+          ...options.map((m) => ({ value: m, label: m })),
+        ]}
+      />
     </Labelled>
   );
 }

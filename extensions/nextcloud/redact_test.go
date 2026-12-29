@@ -2,9 +2,12 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 func clearProxyEnv(t *testing.T) {
@@ -417,5 +420,183 @@ func TestCredentialTokenRuleKeepsCommonFilenamesAndRedactsCredentials(t *testing
 		if got := redactSecrets(prose, "reader", "unrelated-password"); got != prose {
 			t.Fatalf("common filename prose changed %q -> %q", prose, got)
 		}
+	}
+}
+
+func TestRedactNormalizedPasswordAndBase64Variants(t *testing.T) {
+	clearProxyEnv(t)
+	for _, rawPassword := range []string{
+		"synthetic\u200b-nextcloud-app-password",
+		"synthetic\u200d-nextcloud-app-password",
+		"abc\u2060def",
+		"abc\ufeffdef",
+	} {
+		if !validPassword(rawPassword) {
+			t.Fatalf("validPassword rejected invisible-format password %q", rawPassword)
+		}
+		variants := []string{}
+		for _, v := range []string{rawPassword, normalizeMultiline(rawPassword), stripAllFormat(rawPassword)} {
+			if v == "" {
+				continue
+			}
+			duplicate := false
+			for _, seen := range variants {
+				if seen == v {
+					duplicate = true
+					break
+				}
+			}
+			if !duplicate {
+				variants = append(variants, v)
+			}
+		}
+		for _, variant := range variants {
+			out := redactSecrets("line "+variant+" end", "reader", rawPassword)
+			if strings.Contains(out, variant) || strings.Contains(out, rawPassword) || !strings.Contains(out, "[REDACTED]") {
+				t.Fatalf("password %q variant %q leaked: %q", rawPassword, variant, out)
+			}
+			for _, encoded := range []string{url.QueryEscape(variant), url.PathEscape(variant)} {
+				if encoded == variant {
+					continue
+				}
+				out := redactSecrets("line "+encoded+" end", "reader", rawPassword)
+				if strings.Contains(out, encoded) || strings.Contains(out, variant) {
+					t.Fatalf("password %q encoded variant %q leaked: %q", rawPassword, encoded, out)
+				}
+			}
+			basic := base64.StdEncoding.EncodeToString([]byte("reader:" + variant))
+			out = redactSecrets("Authorization: Basic "+basic, "reader", rawPassword)
+			if strings.Contains(out, basic) || strings.Contains(out, "[REDACTED]") && strings.Contains(out, basic) {
+				t.Fatalf("password %q normalized basic %q leaked: %q", rawPassword, basic, out)
+			}
+		}
+	}
+
+	clearProxyEnv(t)
+	t.Setenv("HTTPS_PROXY", "http://proxy\u200buser:proxy\u200bpass@proxy.example:8080")
+	out := redactSecrets("via proxyuser:proxypass and proxyuser and proxypass", "reader", "unrelated-password")
+	for _, leak := range []string{"proxyuser", "proxypass"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("proxy credential with invisible format leaked %q: %q", leak, out)
+		}
+	}
+
+	rawPassword := "synthetic\u200b-nextcloud-app-password"
+	modified, _ := parseLastModified("Tue, 10 Nov 2026 10:00:00 GMT")
+	entry := digestEntry{
+		Path:        "Notes/a.md",
+		Item:        fileEntry{Href: "/remote.php/dav/files/reader/Notes/a.md", DisplayName: "name " + normalizeMultiline(rawPassword), ContentType: "text/markdown", LastModified: "Tue, 10 Nov 2026 10:00:00 GMT", FileID: 1},
+		Kind:        "markdown",
+		Modified:    modified,
+		HasModified: true,
+	}
+	report := buildDigestReport([]digestEntry{entry}, digestArgs{Query: "notes", Kind: "all", Limit: 20}, modified, "reader", rawPassword)
+	if strings.Contains(report, normalizeMultiline(rawPassword)) || strings.Contains(report, rawPassword) {
+		t.Fatalf("digest report leaked normalized password: %q", report)
+	}
+	if !strings.Contains(report, "[REDACTED]") {
+		t.Fatalf("digest report missing redaction marker: %q", report)
+	}
+}
+
+func TestRedactShortProxyPasswordWithInvisibleFormatDoesNotOverRedact(t *testing.T) {
+	clearProxyEnv(t)
+	t.Setenv("HTTPS_PROXY", "http://proxyuser:pa\u200bss@proxy.example:8080")
+	for _, text := range []string{
+		"pass",
+		"a pass through the notes",
+		"Notes/pass.md",
+		"Notes/2026/pass.txt",
+		"password passphrase compass",
+	} {
+		if got := redactSecrets(text, "reader", "unrelated-password"); got != text {
+			t.Fatalf("short proxy password variant over-redacted %q -> %q", text, got)
+		}
+	}
+	// The raw proxy username (length >= 5) is still redacted.
+	if got := redactSecrets("via proxyuser end", "reader", "unrelated-password"); strings.Contains(got, "proxyuser") {
+		t.Fatalf("proxy username leaked: %q", got)
+	}
+	// The variant registry for proxy fragments skips short normalized forms.
+	dst := map[string]struct{}{}
+	addSecretVariantsMinLen(dst, "pa\u200bss", 5)
+	if _, ok := dst["pa\u200bss"]; !ok {
+		t.Fatal("raw variant of length >= 5 was not registered")
+	}
+	for _, short := range []string{"pass", url.QueryEscape("pass"), url.PathEscape("pass")} {
+		if _, ok := dst[short]; ok {
+			t.Fatalf("short normalized proxy variant %q was registered", short)
+		}
+	}
+	// The user password keeps full registration even when normalization shortens it.
+	full := map[string]struct{}{}
+	addSecretVariants(full, "pa\u200bss")
+	if _, ok := full["pass"]; !ok {
+		t.Fatal("user password normalized variant was not registered")
+	}
+}
+
+func TestRedactLongProxyPasswordWithInvisibleFormatStillRedactsAllVariants(t *testing.T) {
+	clearProxyEnv(t)
+	t.Setenv("HTTPS_PROXY", "http://proxy\u200buser:proxy\u200bpass@proxy.example:8080")
+	out := redactSecrets("via proxypass and proxyuser and proxyuser:proxypass end", "reader", "unrelated-password")
+	for _, leak := range []string{"proxypass", "proxyuser", "proxyuser:proxypass"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("long normalized proxy credential leaked %q: %q", leak, out)
+		}
+	}
+	if !strings.Contains(out, "[REDACTED]") {
+		t.Fatalf("long normalized proxy credential was not redacted: %q", out)
+	}
+	// A proxy fragment that reaches length 5 only after cleaning is registered.
+	dst := map[string]struct{}{}
+	addSecretVariantsMinLen(dst, "ab\u200bcd\u200bef", 5)
+	if _, ok := dst["abcdef"]; !ok {
+		t.Fatal("normalized variant of length 6 was not registered")
+	}
+	if _, ok := dst["ab\u200bcd\u200bef"]; !ok {
+		t.Fatal("raw variant of length >= 5 was not registered")
+	}
+}
+
+func TestSearchKeepsCommonWordPathsWhenProxySecretIsShortAfterCleaning(t *testing.T) {
+	clearProxyEnv(t)
+	t.Setenv("HTTPS_PROXY", "http://proxyuser:pa\u200bss@proxy.example:8080")
+	entries := []fileEntry{
+		digestItem("Notes/pass.md", "pass.md", "text/markdown", "Tue, 10 Nov 2026 10:00:00 GMT", 1, 10),
+		digestItem("Notes/pass.txt", "pass.txt", "text/plain", "Tue, 10 Nov 2026 10:00:00 GMT", 2, 10),
+		digestItem("Notes/keep.md", "keep.md", "text/markdown", "Tue, 10 Nov 2026 10:00:00 GMT", 3, 10),
+	}
+	contents := map[string]string{
+		"Notes/pass.md": "body pass",
+		"Notes/keep.md": "body keep",
+	}
+	f := newPageFixtureServer(t, entries, contents)
+	a := f.app()
+	v, err := a.page(t.Context(), pageUIRequest("en", 6), pageState{Query: "notes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wire.CheckView(v); err != nil {
+		t.Fatal(err)
+	}
+	want := "Notes/pass.md,Notes/pass.txt,Notes/keep.md"
+	if got := strings.Join(pageRowPaths(v.Sections[0]), ","); got != want {
+		t.Fatalf("common word paths were dropped: %s, want %s", got, want)
+	}
+	detail := withPageAction(pageUIRequest("en", 6), "detail", pageState{Query: "notes"}, map[string]string{"path": "Notes/pass.md"})
+	res, err := a.action(t.Context(), detail)
+	if err != nil || res.View == nil {
+		t.Fatalf("detail for Notes/pass.md: %+v %v", res, err)
+	}
+	if err := wire.CheckView(res.View); err != nil {
+		t.Fatal(err)
+	}
+	if decodePageViewState(t, res.View).Path != "Notes/pass.md" {
+		t.Fatalf("detail state = %+v", decodePageViewState(t, res.View))
+	}
+	raw, _ := json.Marshal(res.View)
+	if !strings.Contains(string(raw), "body pass") {
+		t.Fatalf("detail body was over-redacted: %s", raw)
 	}
 }

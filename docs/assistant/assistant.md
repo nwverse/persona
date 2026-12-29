@@ -2814,6 +2814,7 @@ operation then read as accepted and the bubble waited for the transcript and wen
   | Approval result | A refusal does not count toward the two sends allowed for uncertain delivery. The result stays with the conversation that asked. The owner is notified and the result leaves the queue on `assistant_supervision_runtime`, or when an ordinary Agent has stopped or its terminal has refused input continuously for 24 hours. If the same-ID retry for an ordinary Agent returns `channel_send_in_doubt`, the result leaves the queue and the owner is notified to check that conversation, even when there is no main conversation. The result, its marker and permission to retry stay with the original conversation. |
   | Persona's notices: a task's notice or end, a spawned conversation's notice, a chat's reply, the line to a sender | They leave the queue. A quiet task's "needs you" notice sends the push of the card it stood for (`relayMsg.Card`), a "failed" one the failed start's push. Every other one sends the owner one push saying the conversation refused an update (with `assistant_supervision_runtime`, the push that code always had). A chat's reply refused for good counts as gone for the gap between the chat's batches, so later batches wait and merge into one, and its push is sent once per conversation until a chat reply goes into it again or the day-long reply window ends. |
   | A message from another conversation (`conversation_send`, `conversation_new`) | It leaves the queue. The sending conversation gets one line saying the message was not delivered and will not be retried (`prompts/assistant/relay_refused.md`). The line is saved in the sender's queue before the message leaves this one (#44214); while that save fails the message stays and is tried again. A hand-over of the owner's words it was becomes `not_delivered` with the refusal's code (`docs/assistant/unified-entry.md`, "Across a relay"); the line is still the only thing the sender is told. |
+  | A card handed to a conversation, by itself or named in a supervision message | The message ends as above for its kind and the card moves on by itself. The conversation that raised the card gets one line saying which conversation did not get it and why (#44214). It is the same line as a sender's, worded for a card, and goes in with the next message there, so it starts no turn. |
 
   **Returning a task result.** A task enters pending review before the reviewer receives its result. When an
   Orchestrator model conflict prevents the send, Persona records the outcome on the judged turn before retiring
@@ -3450,6 +3451,12 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
 | `conversation_new` | Start a chat with an opening message, return id immediately without waiting; normal auto-title after first turn, excluding opening source context; optional `tags` apply the same limits and are saved with the new chat before the answer, an invalid set refusing the whole call |
 | `conversation_send` | Send to another chat, not itself |
 
+For `agent_read` and `conversation_read`, a truncated `summary` with tool errors keeps the count in the
+truncation notice (#48740). A later retry may have succeeded. To inspect the last non-empty error excerpt,
+repeat the same read with the suggested byte offset while the transcript is unchanged. The offset remains
+valid when redaction changes only later text. If it changes the excerpt or anything before it, the reader
+omits the offset. Use `offset=0` to page from the start.
+
 - **Archive only hides**: hub settings `assistant.archived` (session id → machine, time, actor), session list `archived: true`;
   `GET /api/v1/assistant` excludes by default, includes with `?archived=1`. No transcript deletion / hard delete. Main chat can't archive (API 400, tool error); replace through "New main chat" ("Compaction" above).
   - **Archive itself**: allowed ("We're done, archive this" in a side chat is natural). Finish the turn normally; an open chat on iOS, Android or the web stays open and is only hidden from lists;
@@ -3524,6 +3531,11 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
     - Any other result keeps its text, with a note that it may be a second copy.
     - When the second send is in doubt too, the result leaves the queue. The log names the message and the reason, and
       the owner is notified to look at the conversation.
+    - While the transcript can't be read, nothing is known, so the result waits and is not sent again. Once three reads in
+      a row failed and ten minutes are over since the first send, the owner is told once that it is not confirmed and still
+      looked for (`approval_unreadable_…`, noted on the queued message as `unreadable_told`). A computer that is offline, a
+      conversation that is not started and a scan that is not finished do not count. When it can be read again, the rules
+      above apply, and the notice of a result that leaves unconfirmed has its own id and key, so it still shows.
     - The owner's own words are only looked for, never sent again ("A try in doubt is never sent again by itself"
       above). A result can't do the same: it has no Retry and Delete, and one that the computer never got would be lost.
 - **The user's own queue** (#4342): a message the user sends while a chat works goes to its headless Claude at once and waits in Claude Code's

@@ -1,5 +1,42 @@
 # larkx changelog
 
+## 0.17.0 - 2026-12-29
+
+- Add the confirmed `larkx_forward` action to forward one known Feishu message as the signed-in user into 1 to 5 distinct known target chats (`chat`, `message_id`, `to`) after phone confirmation. The confirmation card shows the source sender, text excerpt and every target chat's title and id. The result reports each new message id and names rejected or uncertain targets; an uncertain target is never retried, and when every target is certainly rejected the request id is released for a later retry.
+- Recognize echoed copies of forwarded messages by their returned id or by chat and text, like hook forwards, so they stay the user's own messages and never trigger `/agent` or command hooks.
+
+## 0.16.0 - 2026-12-29
+
+- Add the read-only `larkx_pinned` tool to list a chat's pinned messages, newest first, with each message's id, sender, time and text.
+- Add confirmed `larkx_pin` and `larkx_unpin` actions for known messages in a chat. Unpinning looks up the pin id by message id before deleting it; the connector rejects unknown, cross-chat, system, recalled and deleted targets and keeps the same `request_id` idempotent.
+
+## 0.15.1 - 2026-12-29
+
+- Omit Feishu's `Typing` pseudo-reaction from reaction counts and the signed-in user's own reaction keys, so it never appears as an emoji reaction in message lists, context or emotion results.
+
+## 0.15.0 - 2026-12-29
+
+- Persona Messages attachments can quote a message or reply inside its thread: image and file uploads accept `reply_to` with the same checks as text replies and `thread=true` to continue that message's thread. The manifest now declares `attachment_replies`. Uploads without `reply_to` are sent as before.
+
+## 0.14.2 - 2026-12-29
+
+- Offer the signed-in account for ordinary Lark CLI Inbox replies when Feishu confirms the exact conversation. The sender hint explains that the reply posts as a new message. Threads and unverified destinations stay unavailable.
+
+## 0.14.1 - 2026-12-29
+
+- Mark whom each group message in an inbox item's context mentions, right after its sender: the signed-in user, everyone, or other people by name. The marks for the user and for everyone are the ones the hub's tier criteria already read. Before, a topic or opted-in group listed every mention on one neutral line, so a request to somebody else could be sorted as needing you.
+- Add the same marks to a group's main chat, where a message that mentions you carried none. Direct chats and a bot chat's main view are unchanged.
+- Tell the user from other people by account id, not by display name, so somebody with the same name is not taken for the user.
+- Keep a name in these lines, a sender's or a mentioned person's, from breaking the line or posing as a mark: colons and line breaks become spaces, full-width brackets become plain ones, and an `@` that would spell a mark is dropped. The names themselves are unchanged everywhere else.
+- Do not mark the user when Feishu flags a message as one that mentions you but its own mentions name everyone and not you. Such a message carries only the mark for everyone.
+
+## 0.14.0 - 2026-12-29
+
+- Add opt-in Owner Perspective guidance (`perspective_enabled`, default `false`) to `larkx` advanced settings so owners can model Decision-before-Style replies across four layers (`Persona`, `Perspective`, `Relationship`, `Style`) with zero behavior change when disabled.
+- Add `perspective_mode` (`draft_confirm` default / `direct`), `perspective_profile_file` (bounded safe relative Markdown file loader under the extension data directory with traversal, symlink, permission, and secret-file rejection, capped at 8,000 characters), `perspective_inline_notes` (bounded inline notes up to 4,000 characters), and `perspective_use_memory_hints` (default `true` when enabled, coordinating cleanly with available `enkeep-memory` and `outbound-style` capabilities without cross-extension imports).
+- Inject the Owner Perspective advisory block strictly after immutable security, context, and trusted-requester notices on `/agent` turns while preserving guest-DM wire airlock invariants, `guest_dm_review` / confirmation gates, and configured AI disclosure suffixes.
+- Add `en`, `zh-Hans`, and `ja` localization entries, `assistant/perspective-guide.md`, and `README.md` documentation for the 4-layer Perspective format, history distillation, blind testing, and draft-edit calibration.
+
 ## 0.13.3 - 2026-12-29
 
 - Treat the `"0"` root sentinel as no root when routing live topic-group messages, so topic-group roots still query `is_thread_chat` and keep their topic scope; clean `rootId`, `parentId` and `threadId` sentinels in decoded messages.

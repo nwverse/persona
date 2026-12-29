@@ -314,7 +314,7 @@ func (s *Service) followContinuations(ctx context.Context, items []*InboxItem) {
 	b.Hold()
 	linkedTo := map[*InboxItem]contMeta{}
 	for _, it := range items {
-		if !it.VisibilityExcluded && it.Agent != nil && it.Agent.TodoID != "" && inboxTaskLinkEligible(it) {
+		if !it.VisibilityExcluded && it.Agent != nil && it.Agent.TodoID != "" && it.TaskLinkEligible() {
 			src, title, rawURL, prov := inboxItemLinkMeta(it)
 			linkedTo[it] = contMeta{todoID: it.Agent.TodoID, src: src, title: title, rawURL: rawURL, prov: prov}
 		}
@@ -352,7 +352,7 @@ func (s *Service) followContinuations(ctx context.Context, items []*InboxItem) {
 	var writes []*ledger.Write
 	b.Hold()
 	for it, to := range moves {
-		if b.Held().Items()[it.ID] != it || it.VisibilityExcluded || it.Agent == nil || it.Agent.TodoID != linkedTo[it].todoID || !inboxTaskLinkEligible(it) {
+		if b.Held().Items()[it.ID] != it || it.VisibilityExcluded || it.Agent == nil || it.Agent.TodoID != linkedTo[it].todoID || !it.TaskLinkEligible() {
 			continue // moved or relinked meanwhile
 		}
 		w := ledger.BeginWrite(it)
@@ -374,15 +374,7 @@ func (s *Service) currentTaskOf(id string) (string, bool) {
 	} else if taskOpen(t) {
 		return id, true
 	}
-	next := map[string][]string{}
-	b := &s.tbriefs
-	b.mu.Lock()
-	for todo, l := range b.links {
-		if l.Continues != "" {
-			next[l.Continues] = append(next[l.Continues], todo)
-		}
-	}
-	b.mu.Unlock()
+	next := s.tbriefs.ContinuationMap()
 	seen := map[string]bool{id: true}
 	var open []string
 	for hop, line := 0, next[id]; hop < continuesHops && len(line) > 0; hop++ {
@@ -425,7 +417,7 @@ func inboxSignalOf(it *InboxItem, linked bool) (superviseSignal, bool) {
 		return superviseSignal{}, false
 	}
 	counted, last := a.Signaled()
-	if a.TodoID == "" || it.VisibilityExcluded || !it.Open() || it.ExternallyRouted() || it.Kind == KindBot || !inboxTaskLinkEligible(it) ||
+	if a.TodoID == "" || it.VisibilityExcluded || !it.Open() || it.ExternallyRouted() || it.Kind == KindBot || !it.TaskLinkEligible() ||
 		a.SentOf != "" && a.SentOf == it.Last ||
 		last != "" && last == it.Last {
 		return superviseSignal{}, false

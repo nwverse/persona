@@ -26,6 +26,13 @@ PYPI_INDEX = "https://pypi.org/simple"
 # A connection that lasted this long was fine: the next failure starts the backoff over.
 STEADY_SECONDS = 60
 BACKOFF_MOST = 60
+# Feishu reports a message's typing status in the reaction list under this pseudo type; it is not an emoji reaction.
+TYPING_REACTION = "Typing"
+
+
+def owner_reaction_keys(types):
+    """The signed-in user's own reaction keys, without Feishu's Typing pseudo-reaction."""
+    return [str(t) for t in types or [] if t and str(t) != TYPING_REACTION]
 
 
 class Expired(Exception):
@@ -1578,7 +1585,8 @@ class RealBackend:
             for reaction in item.get("reactions") or []:
                 key = str(reaction.get("type") or "")
                 count = reaction.get("count")
-                if re.fullmatch(r"[a-zA-Z0-9_+-]{1,64}", key) and type(count) is int and count > 0:
+                if (key != TYPING_REACTION and re.fullmatch(r"[a-zA-Z0-9_+-]{1,64}", key)
+                        and type(count) is int and count > 0):
                     out.setdefault(mid, {})[key] = count
                     if me and me in (str(uid) for uid in reaction.get("userIds") or []):
                         mine.setdefault(mid, []).append(key)
@@ -1596,7 +1604,8 @@ class RealBackend:
                 continue
             for r in item.get("reactions") or []:
                 kind = str(r.get("type") or "")
-                if kind and me in [str(u) for u in r.get("userIds") or []] and kind not in out[msg_id]:
+                if (kind and kind != TYPING_REACTION and me in [str(u) for u in r.get("userIds") or []]
+                        and kind not in out[msg_id]):
                     out[msg_id].append(kind)
         return out
 
@@ -1977,6 +1986,141 @@ class RealBackend:
             out.append(self._decode_raw_message(v, chat, thread_chat))
         return out
 
+    def pins(self, chat, limit=20):
+        """A chat's pinned messages, newest first (pin.PullChatPinsRequest), with sender names and decoded text."""
+        chat_id = _pin_id(chat, "chat_id")
+        count = max(1, min(_pin_number(limit, 20), 100))
+        resp = self._api_call("pin.PullChatPinsRequest", {
+            "chatId": chat_id, "count": count,
+            "isPullUserAllPin": True, "withMessages": True}) or {}
+        by_id = {}
+        raw_pined = resp.get("pinedMessages") or {}
+        if hasattr(raw_pined, "items"):
+            pairs = raw_pined.items()
+        elif isinstance(raw_pined, (list, tuple)):
+            pairs = [(None, item) for item in raw_pined]
+        else:
+            pairs = ()
+        for key, raw in pairs:
+            value = _message_dict(raw)
+            if not isinstance(value, dict):
+                continue
+            for ident in (value.get("id"), key):
+                text_id = str(ident or "").strip()
+                if text_id:
+                    by_id.setdefault(text_id, value)
+        me = ""
+        if self._auth is not None:
+            user = getattr(self._auth, "user_id", "")
+            if isinstance(user, (str, int)) and not isinstance(user, bool):
+                me = str(user)
+        names = {}
+        budget = [10]
+
+        def sender_name(sender):
+            if not sender:
+                return ""
+            if sender in names:
+                return names[sender]
+            name = ""
+            lookup = getattr(self._client, "get_user_name", None)
+            if callable(lookup) and budget[0] > 0:
+                budget[0] -= 1
+                try:
+                    got = lookup(sender, str(chat_id))
+                    if isinstance(got, str) and got.strip() and len(got.strip()) <= 256:
+                        name = got.strip()
+                except Exception:
+                    name = ""
+            names[sender] = name
+            return name
+
+        raw_pins = resp.get("pins") or []
+        if hasattr(raw_pins, "values"):
+            raw_pins = list(raw_pins.values())
+        elif not isinstance(raw_pins, (list, tuple)):
+            raw_pins = []
+        decoders = None
+        out = []
+        for pin in raw_pins:
+            if not isinstance(pin, dict) or _pin_number(pin.get("deletedTime")):
+                continue
+            mid = str(pin.get("messageId") or "").strip()
+            value = by_id.get(mid) or {}
+            if not isinstance(value, dict):
+                value = {}
+            msg_type, text = 0, ""
+            if value:
+                if decoders is None:
+                    from larkx.proto import decoders as decoders_module
+                    decoders = decoders_module
+                msg_type = decoders.enum_to_int(value.get("type", 0))
+                text, _ = decoders.decode_message_content(msg_type, value.get("content", b""))
+            sender = str(value.get("fromId") or "").strip()
+            created = value.get("createTime") or value.get("createTimeMs") or pin.get("createTime")
+            out.append({
+                "pin_id": str(pin.get("id") or "").strip(),
+                "message_id": mid,
+                "sender": sender,
+                "sender_name": sender_name(sender),
+                "mine": bool(me and sender == me),
+                "type_name": decoders.MSG_TYPE_NAMES.get(msg_type, "") if (value and decoders) else "",
+                "text": text or "",
+                "create_time": _pin_seconds(created),
+            })
+        out.sort(key=lambda p: p["create_time"] or 0, reverse=True)
+        return out
+
+    def _pin_write(self, req_name, payload):
+        try:
+            return self._api_call(req_name, payload)
+        except (Expired, RateLimitedError, SendRejectedError):
+            raise
+        except Exception as e:
+            response = getattr(e, "response", None)
+            status = getattr(response, "status_code", None)
+            if isinstance(status, int) and not isinstance(status, bool) and 400 <= status < 500:
+                raise SendRejectedError(status=status) from e
+            raise
+
+    def pin_add(self, chat, message_id):
+        """Pin one message in a chat (pin.PutPinRequest)."""
+        chat_id = _pin_id(chat, "chat_id")
+        mid = _pin_id(message_id, "message_id")
+        self._pin_write("pin.PutPinRequest", {"chatId": chat_id, "messageId": mid})
+        return True
+
+    def pin_remove(self, chat, message_id):
+        """Unpin one message: look up the pin id by message id, then delete that pin.
+
+        Only the DeletePinRequest can change the pin. Any failure while reading the pin (other than a rate limit
+        or an explicit refusal) is a PinPreparationError, so the caller knows nothing was sent and may retry.
+        """
+        chat_id = _pin_id(chat, "chat_id")
+        mid = _pin_id(message_id, "message_id")
+        try:
+            resp = self._api_call("pin.PullPinsByMessageIDsRequest", {"messageIds": [mid]}) or {}
+            raw = resp.get("pins") or {}
+            if hasattr(raw, "values"):
+                raw = list(raw.values())
+            elif not isinstance(raw, (list, tuple)):
+                raw = []
+            pins = [p for p in raw if isinstance(p, dict) and not _pin_number(p.get("deletedTime"))]
+            if not pins:
+                raise SendPreparationError("message is not pinned")
+            pin = pins[0]
+            pin_id = _pin_id(pin.get("id"), "pin_id")
+            raw_chat = pin.get("chatId")
+            pin_chat = chat_id
+            if raw_chat not in (None, "", 0, "0"):
+                pin_chat = _pin_id(raw_chat, "chat_id")
+        except (Expired, RateLimitedError, SendRejectedError, SendPreparationError):
+            raise
+        except Exception as e:
+            raise PinPreparationError("could not read the message's pin") from e
+        self._pin_write("pin.DeletePinRequest", {"id": pin_id, "chatId": pin_chat})
+        return True
+
     def chat_info(self, chat):
         return _chat_info(self._client.get_chat_info(chat))
 
@@ -1989,7 +2133,14 @@ class RealBackend:
         scope = "owner_dm" if (type(kind) is int and kind == 1) or kind == "P2P" else "unknown"
         if (type(kind) is int and kind in (2, 3)) or kind in ("GROUP", "TOPIC_GROUP"):
             scope = "group"
-        return {"scope": scope, "name": info.get("name") or ""}
+        proof = {"scope": scope, "name": info.get("name") or ""}
+        # Only a regular group or a direct chat can receive a plain cross-connector post.
+        if scope != "unknown" and info.get("openChatId"):
+            from .feed import classify_chat
+            chat_kind, _, topic = classify_chat(info)
+            if chat_kind in ("dm", "group") and not topic and info.get("chatMode") in (None, 0, 1, "0", "1", "DEFAULT"):
+                proof["open_chat_id"] = info["openChatId"]
+        return proof
 
     def outbound_user_dm(self, user):
         """Read-only lookup of the existing P2P chat for an exact user id.
@@ -2647,6 +2798,10 @@ class SendPreparationError(ValueError):
     """Building the message failed before the gateway was called."""
 
 
+class PinPreparationError(RuntimeError):
+    """Reading a message's pin for unpinning failed before any pin write was sent; nothing changed."""
+
+
 def _validate_forward_id(value, name):
     if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*", value):
         raise SendPreparationError("%s must be a non-empty numeric string" % name)
@@ -2667,6 +2822,41 @@ def _forwarded_message_id(response):
         if entry.message.id:
             return entry.message.id
     return ""
+
+
+def _pin_id(value, name):
+    if isinstance(value, bool) or value is None or isinstance(value, float):
+        raise SendPreparationError("%s must be a numeric int64 id" % name)
+    text = str(value).strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", text):
+        raise SendPreparationError("%s must be a numeric int64 id" % name)
+    number = int(text)
+    if number > 0x7FFFFFFFFFFFFFFF:
+        raise SendPreparationError("%s must be a numeric int64 id" % name)
+    return number
+
+
+def _pin_number(value, default=0):
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return default
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text and re.fullmatch(r"-?[0-9]+", text):
+            return int(text)
+    return default
+
+
+def _pin_seconds(value):
+    number = _pin_number(value)
+    if number <= 0:
+        return 0
+    return number // 1000 if number > 10 ** 12 else number
 
 
 class SendRejectedError(RuntimeError):

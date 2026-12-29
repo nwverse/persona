@@ -134,11 +134,19 @@ describe("ProviderWizard from presets", () => {
     expect(rows[2]).toContain("示例 Responses");
     expect(rows[3]).toContain("自定义兼容网关");
     expect(text()).not.toContain("Anthropic 官方");
+    // Built-in preset renders its brand mark; extension presets and custom gateway keep generic icons.
+    const items = [...document.body.querySelectorAll("ul li")];
+    expect(items[0]!.querySelector('[data-provider-brand="zhipu"]')).not.toBeNull();
+    expect(items[0]!.querySelector(".truncate.text-submeta")?.textContent).toBe("国内直接开通");
+    expect(items[0]!.querySelector(".line-clamp-2")).toBeNull();
+    expect(items[1]!.querySelector("[data-provider-brand]")).toBeNull();
+    expect(items[2]!.querySelector("[data-provider-brand]")).toBeNull();
+    expect(items[3]!.querySelector("[data-provider-brand]")).toBeNull();
   });
 
   it("shows grouped presets as one provider row, then its variants", async () => {
     const volc = (id: string, variant: string, title: string) => ({
-      id, plugin: "builtin", group: "volcengine", group_name: "火山方舟", group_description: "按量付费和套餐使用各自独立的 Key",
+      id, plugin: "builtin", group: "volcengine", group_name: "火山方舟", group_description: "火山引擎方舟平台，豆包等系列模型",
       variant_name: variant, name: title, display_name: title, description: `${title} 说明`, kind: "launcher",
       base_url: "https://ark.example.com/api", auth: "bearer", model: "m1",
     });
@@ -150,7 +158,12 @@ describe("ProviderWizard from presets", () => {
     await open();
     expect([...document.body.querySelectorAll("ul li")].map((li) => li.textContent ?? "")).toHaveLength(2);
     const group = [...document.body.querySelectorAll("button")].find((b) => b.textContent?.includes("火山方舟"))!;
+    expect(group.querySelector('[data-provider-brand="volcengine"]')).not.toBeNull();
     expect(group.getAttribute("aria-expanded")).toBe("false");
+    expect(group.textContent).toContain("火山引擎方舟平台，豆包等系列模型");
+    expect(group.textContent).not.toContain("Coding Plan");
+    expect(group.querySelector(".truncate.text-submeta")).not.toBeNull();
+    expect(group.querySelector(".line-clamp-2")).toBeNull();
     expect(document.body.querySelectorAll("ul ul li")).toHaveLength(0);
 
     act(() => group.click());
@@ -160,13 +173,48 @@ describe("ProviderWizard from presets", () => {
     expect(variants[0]).toContain("按量付费");
     expect(variants[1]).toContain("Coding Plan");
     expect(variants[2]).toContain("Agent Plan");
+    expect(document.body.querySelectorAll("ul ul .line-clamp-2")).toHaveLength(0);
+    expect(document.body.querySelectorAll("ul ul .truncate.text-submeta")).toHaveLength(3);
 
     act(() => [...document.body.querySelectorAll<HTMLButtonElement>("ul ul button")][1]!.click());
     await flush();
     expect(text()).toContain("火山方舟 Coding Plan");
+    expect(document.body.querySelector('[data-provider-brand="volcengine"]')).not.toBeNull();
     type(keyInput(), "sk-test-123456");
     await waitAutoTest();
     expect(keyTests()[0]!.body).toMatchObject({ preset: "builtin/volcengine-coding" });
+  });
+
+  it("uses SettingsSelect for preset default model without closing the wizard or submitting the form", async () => {
+    const onClose = vi.fn();
+    testPresets = [
+      {
+        id: "builtin/volcengine", plugin: "builtin", name: "Volcengine Ark", display_name: "火山方舟",
+        description: "火山引擎方舟平台，豆包等系列模型", kind: "launcher", base_url: "https://ark.example.com/api",
+        auth: "bearer", model: "coze-2-2-turbo-261215",
+        models: [
+          { id: "coze-2-2-turbo-261215", name: "Coze 2.2 Turbo" },
+          { id: "doubao-seed-evolving", name: "Doubao Seed Evolving" },
+        ],
+      },
+    ];
+    act(() => root.render(<ProviderWizard existing="new" onClose={onClose} onSaved={() => {}} />));
+    await flush();
+    act(() => button("火山方舟")!.click());
+    act(() => button("更多选项")!.click());
+    expect(document.body.querySelector("select")).toBeNull();
+    const trigger = document.body.querySelector<HTMLButtonElement>('button[data-settings-select][aria-label="默认模型"]')!;
+    expect(trigger).not.toBeNull();
+    expect(trigger.dataset.value).toBe("coze-2-2-turbo-261215");
+    expect(trigger.className).toContain("w-full");
+
+    act(() => trigger.click());
+    const items = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+    expect(items).toHaveLength(2);
+    act(() => items[1]!.click());
+    expect(trigger.dataset.value).toBe("doubao-seed-evolving");
+    expect(onClose).not.toHaveBeenCalled();
+    expect(calls.some((c) => c.method === "POST" && c.path.endsWith("/launchers"))).toBe(false);
   });
 
   it("takes only the key, tests it with the preset by itself, and saves it with assign", async () => {

@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
@@ -404,9 +405,9 @@ func (s *Service) refreshInstructions(ctx context.Context) {
 	}
 	targets := map[string][]string{machine: spaces}
 	archived, known := s.archive().Machines()
-	for _, m := range s.strictFleetMachines() {
+	for _, m := range s.listFleetMachines(false) {
 		if open, _ := s.nodeSessionsWhere(m.ID, func(c *proto.Session) bool {
-			return sessionauth.OpenInAssistantDir(c, m.assistantCwd(), m.manager, archived)
+			return sessionauth.OpenInAssistantDir(c, m.AssistantCwd(), m.Manager, archived)
 		}); known && len(open) > 0 && !s.sameMachine(m.ID, machine) {
 			targets[m.ID] = []string{""}
 		}
@@ -714,7 +715,7 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 		s.models().KeepStartRoutePick(ctx, &sess, p.Runtime, p.Channel, p.Model, p.Effort)
 	}
 	if role, ok := s.supervisionPolicyOf().AcceptedStartRole(ctx.Value(supervisionStartup{}), params); ok && sess.SessionID != "" {
-		if err := s.recordAcceptedSupervisionRole(context.WithoutCancel(ctx), machine, sess.SessionID, role); err != nil {
+		if err := s.directions().RecordAcceptedRole(context.WithoutCancel(ctx), machine, sess.SessionID, role); err != nil {
 			s.logf("record accepted assistant supervision role: %v", err)
 		}
 	}
@@ -1417,7 +1418,7 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 			s.endHeldChannelRuns(p.MachineID, p.SessionID)
 			s.ownerInterjects(p.SessionID, params)
 			if clarifyingCardOf(ctx) == "" && hasContent {
-				clarifyFlow.DetachPendingOnOwnerMessage(clarifyPortFor(s), p.MachineID, p.SessionID)
+				clarifyFlow.OwnerSpoke(resolvePortFor(s), p.MachineID, p.SessionID)
 			}
 		}
 	}
@@ -1579,7 +1580,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 		if main {
 			left = s.mainConversation().FirstMessage(ctx, p.SessionID, agent, text)
 		} else {
-			left = s.directions.handoffs.ConsumeForAgent(ctx, directionHandoffHost{s}, p.SessionID, agent, text)
+			left = s.directions().Handoffs().ConsumeForAgent(ctx, directionHandoffHost{s}, p.SessionID, agent, text)
 		}
 		own = own && left == text
 		text = left
@@ -1815,7 +1816,7 @@ func (s *Service) Rename(ctx context.Context, p RenameParams) (json.RawMessage, 
 	}
 	switch {
 	case directionTitle:
-		if err := s.setDirectionName(ctx, p.SessionID, title, directionByUser); err != nil {
+		if err := s.setDirectionName(ctx, p.SessionID, title, directionowner.ByUser); err != nil {
 			return nil, err
 		}
 	case strings.TrimSpace(title) == "":
@@ -1879,7 +1880,7 @@ func (s *Service) externalSessionScope(ctx context.Context, machine, sid string)
 		}
 		if sess.Cwd != "" {
 			m, known := s.fleetMachine(machine)
-			if !known || !m.isAssistant(sess) {
+			if !known || !fleetIsAssistant(m, sess) {
 				return false
 			}
 		}

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -76,9 +77,9 @@ func TestConnectorCallerRoles(t *testing.T) {
 	ctx, now := t.Context(), time.Now()
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	e.leaders("lead", "closed")
-	s.directions.mu.Lock()
-	s.directions.loaded, s.directions.m = true, map[string]*direction{"lead": {MachineID: "server", Project: "alpha"}, "closed": {MachineID: "server", Project: "beta", EndedAt: &now}}
-	s.directions.mu.Unlock()
+	setDirections(t, s, map[string]*directionowner.Direction{
+		"lead": {MachineID: "server", Project: "alpha"}, "closed": {MachineID: "server", Project: "beta", EndedAt: &now},
+	})
 	check := func(machine, id, origin string, mainTrack bool, want ...string) {
 		t.Helper()
 		if got := s.connectorCallerRoles(ctx, machine, id, origin, mainTrack); !slices.Equal(got, want) {

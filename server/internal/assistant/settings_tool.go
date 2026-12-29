@@ -16,6 +16,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
@@ -34,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/doneclose"
 	"github.com/nwverse/persona/server/internal/assistant/settings/idlecompact"
 	"github.com/nwverse/persona/server/internal/assistant/settings/processpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/settings/prvalidation"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
@@ -591,6 +593,16 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		{Setting: settings.ManagerEntry("assistant.tui_submit_confirm", getSet), get: func(ctx context.Context) (string, error) {
 			return fmt.Sprint(s.settings(ctx).Process.On(processpolicy.SubmitConfirmKey)), nil
 		}, set: s.setProcessSwitch(processpolicy.SubmitConfirmKey, "assistant."+processpolicy.SubmitConfirmKey+" is %v from the next interactive message.")},
+		{Setting: settings.ManagerEntry(prvalidation.CatalogRequireDeliveryPRKey, getSet), get: func(ctx context.Context) (string, error) {
+			return fmt.Sprint(s.settings(ctx).PRValidation.RequireDeliveryPR()), nil
+		}, set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+			return adaptSettingsChange(prvalidation.SetRequireDeliveryPR(ctx, raw, s.prValidationHost()))
+		}},
+		{Setting: settings.ManagerEntry(prvalidation.CatalogPRURLPrefixesKey, getSet), get: func(ctx context.Context) (string, error) {
+			return prvalidation.FormatPrefixes(s.settings(ctx).PRValidation.Prefixes()), nil
+		}, set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+			return adaptSettingsChange(prvalidation.SetPRURLPrefixes(ctx, raw, s.prValidationHost()))
+		}},
 		{Setting: settings.ManagerEntry("assistant.follow_defaults_across_agents", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.followAcrossAgents(ctx)), nil },
 			set: s.setFollowAcrossAgents},
@@ -897,7 +909,7 @@ func (s *Service) labsOwnSettings() []ownSetting {
 		},
 		func(k string, v *Settings) *string {
 			return map[string]*string{"visual_answers_density": &v.VisualAnswersDensity, "feature_channel": &v.FeatureChannel, "timezone": &v.Timezone}[k]
-		},
+		}, func(v *Settings) *[]string { return &v.OwnerAliases },
 		func(k string, v *Settings) **int {
 			return map[string]**int{"stale_todo_unstarted_after_minutes": &v.StaleTodoUnstartedAfterMinutes, "approval_inline_preview_max_chars": &v.ApprovalInlinePreviewMaxChars}[k]
 		},
@@ -986,7 +998,7 @@ func (s *Service) checkPersonaSettingLocation(ctx context.Context, call ToolCall
 	cfg := s.settings(ctx)
 	return settings.CheckSettingLocation(a.Action, a.Key, call.MachineID, call.SessionID, cfg.Main, cfg.mainRouteMachine(), s.sameMachine, func(id string) bool {
 		seat, ok := s.activeSupervisor(ctx, id)
-		d, host := s.directionOf(id), s.directionMachine(ctx, cfg, id)
+		d, host := s.directions().Of(id), s.directionMachine(ctx, cfg, id)
 		if call.SessionID != id || !ok || !seat.IsDirection() || d == nil || d.EndedAt != nil || d.Outside != nil ||
 			host != "" && !s.sameMachine(call.MachineID, host) {
 			return false
@@ -1008,7 +1020,7 @@ func (s *Service) batchSettingsHooks(call ToolCall) settings.BatchHooks {
 	return settings.NewBatchHooks(
 		func(ctx context.Context, req settings.BatchRequest) (context.Context, error) {
 			ctx, err := settings.BeginBatch[Settings, storedSettings](models.WithOwnerProfilePlan(ctx), req, s.store(),
-				models.BatchRows(req), s.layoutSetting().StorageKey, new(map[string]*direction), s.guardBatchWrite)
+				models.BatchRows(req), s.layoutSetting().StorageKey, directionowner.NewBatchRow(), s.guardBatchWrite)
 			if err != nil {
 				return nil, err
 			}
@@ -1051,18 +1063,7 @@ func (s *Service) guardBatchWrite(values map[string]any, write func() error) err
 		s.tasks.trustMu.Lock()
 		defer s.tasks.trustMu.Unlock()
 	}
-	if values[directionsKey] != nil {
-		s.directions.mu.Lock()
-		defer s.directions.mu.Unlock()
-	}
-	if err := write(); err != nil {
-		return err
-	}
-	if values[directionsKey] != nil {
-		s.directions.loaded = false
-		s.directions.seats.Invalidate()
-	}
-	return nil
+	return s.directions().GuardBatchWrite(values, write)
 }
 
 func (s *Service) prepareManagedSettingForBatch(ctx context.Context, action, key string, value json.RawMessage, l i18n.Lang) (settings.PreparedSetting, error) {
@@ -1071,7 +1072,7 @@ func (s *Service) prepareManagedSettingForBatch(ctx context.Context, action, key
 		return settings.PreparedSetting{}, err
 	}
 	if !found {
-		if err := settings.MissingManagedSettingError(s.moduleKernel(ctx), key, uiplacementshttp.ErrUnavailable, errNoDirection); err != nil {
+		if err := settings.MissingManagedSettingError(s.moduleKernel(ctx), key, uiplacementshttp.ErrUnavailable, directionowner.ErrNoDirection); err != nil {
 			return settings.PreparedSetting{}, err
 		}
 		return settings.PreparedSetting{}, errors.New("not a managed built-in setting; use a single persona_settings call")
@@ -1170,7 +1171,7 @@ func (s *Service) managedSettingTool(ctx context.Context, call ToolCall, a perso
 	if execution != nil {
 		return fail(fmt.Errorf("%s is no longer a managed built-in setting", a.Key))
 	}
-	if err := settings.MissingManagedSettingError(s.moduleKernel(ctx), a.Key, uiplacementshttp.ErrUnavailable, errNoDirection); err != nil {
+	if err := settings.MissingManagedSettingError(s.moduleKernel(ctx), a.Key, uiplacementshttp.ErrUnavailable, directionowner.ErrNoDirection); err != nil {
 		return proto.TextResult(err.Error(), true), true
 	}
 	return proto.ToolResult{}, false
@@ -2146,6 +2147,22 @@ func (s *Service) setProcessSwitch(key, applied string) func(context.Context, js
 	}
 }
 
+func (s *Service) prValidationHost() prvalidation.SettingsHost {
+	return prvalidation.NewFuncHost(
+		func(ctx context.Context) prvalidation.Settings { return s.settings(ctx).PRValidation },
+		func(ctx context.Context, fn func(*prvalidation.Settings) error) error {
+			if s.store() == nil {
+				return errors.New("no database on this hub")
+			}
+			_, err := s.updateSettings(ctx, func(v *Settings) error { return fn(&v.PRValidation) })
+			if err == nil {
+				s.settingsChanged(ctx)
+			}
+			return err
+		},
+	)
+}
+
 func (s *Service) setFollowAcrossAgents(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	return s.setBoolSettingWith(ctx, v, s.followAcrossAgents, "assistant.follow_defaults_across_agents is unchanged",
 		settings.BoolChangeCard("change_follow_defaults_across_agents"), func(v Settings) any { return v.Following.Image() }, func(v *Settings, on bool) { v.Following.Follow(on) },
@@ -2343,10 +2360,14 @@ func (s *Service) setPREventsRouteToAgent(ctx context.Context, v json.RawMessage
 }
 
 func (s *Service) setMainSupervisesOwnTasks(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.mainSupervisesOwnTasks, "assistant.main_supervises_own_tasks is unchanged",
-		settings.BoolChangeCard("change_main_supervises_own_tasks"), func(v *Settings) **bool { return &v.MainSupervisesOwnTasks },
-		"assistant.main_supervises_own_tasks is %v for the signals raised from now on (open tasks keep running; what the "+
-			"background supervisor was already sent it finishes).")
+	if string(bytes.TrimSpace(v)) == "null" {
+		return nil, errors.New("value must be true or false")
+	}
+	return s.setBoolSettingWith(ctx, v, s.mainSupervisesOwnTasks, "assistant.main_supervises_own_tasks is unchanged",
+		settings.BoolChangeCard("change_main_supervises_own_tasks"),
+		func(v Settings) any { return !s.independentSupervision(v) },
+		func(v *Settings, on bool) { v.selectMainSupervision(on, time.Now().UTC()) },
+		"assistant.main_supervises_own_tasks is %v. Independent review applies only to tasks Main dispatches after opting in.")
 }
 
 func (s *Service) setParkWatchAutoApprove(ctx context.Context, v json.RawMessage) (*ownChange, error) {
@@ -2892,7 +2913,7 @@ func (s *Service) rulebookOwnerReader(ctx context.Context, machine string, sessi
 }
 
 func (s *Service) rulebookDirectionProject(ctx context.Context, id string) (string, bool) {
-	if d, ok, _ := s.directionSnapshot(ctx, id); ok {
+	if d, ok, _ := s.directions().Snapshot(ctx, id); ok {
 		return d.Project, d.EndedAt == nil
 	}
 	return "", false

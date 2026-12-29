@@ -297,7 +297,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			}
 		}
 		if assistant && toolSetOf(ctx) == toolSetSupervise {
-			tools = roundTools(tools)
+			tools = roundTools(tools, s.independentSupervision(s.settings(ctx)) && s.isBackgroundCallerOn(ctx, machine, session))
 		}
 		callerSpace, spaceKnown, binding := s.extensionSpaceCall(ctx, machine, session)
 		visitorID := s.visitor(ctx, machine, session)
@@ -734,9 +734,12 @@ func (s *Service) toolLanguage(ctx context.Context) string {
 // externalSources constructs the stateless externalsources component (#7891).
 func (s *Service) externalSources() *externalsources.Component {
 	return assembly.NewExternalSources(s, s, assembly.ExternalSourcesPorts{
-		AuditFleetAutonomy:            s.auditFleetAutonomy,
-		CardWait:                      func() time.Duration { return settingCardWait },
-		Direction:                     s.externalSourceDirection,
+		AuditFleetAutonomy: s.auditFleetAutonomy,
+		CardWait:           func() time.Duration { return settingCardWait },
+		Direction: func(ctx context.Context, id string) (name string, exists, loaded bool) {
+			d, exists, loaded := s.directions().Snapshot(ctx, id)
+			return d.Name, exists, loaded
+		},
 		DispatchScheduleGuard:         s.dispatchScheduleGuard,
 		EnsureTodosLoaded:             s.ensureTodosLoaded,
 		InternalFleetAutonomyCallerOK: s.internalFleetAutonomyCallerOK,
@@ -804,21 +807,6 @@ func (s *Service) broadcastWatchesChanged(ctx context.Context) {
 	s.broadcastEvent(ctx, assistantwire.ExternalWatchesChangedEvent{Type: assistantwire.EventExternalWatchesChanged})
 }
 
-// externalSourceDirection reads the direction book (directions.go) under its lock.
-func (s *Service) externalSourceDirection(ctx context.Context, id string) (name string, exists, loaded bool) {
-	book := &s.directions
-	book.mu.Lock()
-	defer book.mu.Unlock()
-	if !s.directionsLocked(ctx) {
-		return "", false, false
-	}
-	d := book.m[id]
-	if d == nil {
-		return "", false, true
-	}
-	return d.Name, true, true
-}
-
 // externalSourceLeaders are the saved settings' Leaders, read through the task-workspace projection that already
 // counts them.
 func (s *Service) externalSourceLeaders(ctx context.Context) ([]string, bool) {
@@ -858,7 +846,7 @@ func (s *Service) todoBoundaryConstraints(todoID string, confirmed *PlanTask) *p
 	if confirmed != nil {
 		cBC = confirmed.BoundaryConstraints
 	}
-	if brief, ok := s.briefOfTodo(todoID); todoID != "" && ok {
+	if brief, ok := s.tbriefs.OfTodo(s, todoID); todoID != "" && ok {
 		bBC = brief.BoundaryConstraints
 	}
 	return gates.ResolveSessionBoundary(cBC, bBC)
