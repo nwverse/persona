@@ -17,11 +17,11 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
-	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
@@ -572,11 +572,11 @@ func (n *Node) readonlyCallGate(ctx context.Context, h *runtimeConn, id string, 
 	}
 	if enforce {
 		err = n.verifyRuntimeEnforcedReadonlyCall(h, roIDs, state, expectGen, expectCapGen)
-		if err == nil && mode != "" && !secgate.ReadonlyModeAllowed(mode, h.enforcedReadonlyMode(state.Launcher), modesCall) {
-			err = runtimeModesUnsupported(ctx)
+		if err == nil && mode != "" && !modelpool.ReadonlyModeAllowed(mode, h.enforcedReadonlyMode(state.Launcher), modesCall) {
+			err = modelpool.ReadonlyModesRefused(ctx, updateDeps{n})
 		}
 	} else if modesCall && runtimeextras.DirectModesReadonlyPrecheckBlocked(n.usesGuestModesPolicy(h, id), boundDispatch, mode) {
-		err = runtimeModesUnsupported(ctx)
+		err = modelpool.ReadonlyModesRefused(ctx, updateDeps{n})
 	}
 	return roIDs, enforce, state, err
 }
@@ -907,7 +907,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 					rowPerm, savedMode = n.runtimePermissionMode(h, p.SessionID), n.agyRuntimeMode(p.SessionID)
 				}
 				wireText := n.attachOriginalImageNotes(p.Text, p.Images)
-				input, err := runtimeextras.RuntimeSendBase(wireText, p.Model, p.PermissionMode, p.Images, opts.ClientMsgID, syntheticSegment, h.agent() == agyAgent, caps.Model, enforcedMode, n.runtimeAssistant(p.SessionID), rowPerm, savedMode, func() error { return runtimeModesUnsupported(ctx) })
+				input, err := runtimeextras.RuntimeSendBase(wireText, p.Model, p.PermissionMode, p.Images, opts.ClientMsgID, syntheticSegment, h.agent() == agyAgent, caps.Model, enforcedMode, n.runtimeAssistant(p.SessionID), rowPerm, savedMode, func() error { return modelpool.ReadonlyModesRefused(ctx, updateDeps{n}) })
 				if err != nil {
 					return err
 				}
@@ -1285,6 +1285,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if gateErr != nil {
 			return nil, gateErr, true
 		}
+		enforcedMode := h.enforcedReadonlyMode(st.Launcher)
 		out, err := call("session.modes", modeParams)
 		if useGuestPolicy && err != nil {
 			n.abortUnattestedGuest(ctx, h, pendingGuest, "")
@@ -1318,16 +1319,14 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			}
 		}
 		if err == nil && !useGuestPolicy {
-			refuseRO, clearRO := runtimeextras.DirectModesReadonlyReplyAction(enforceRO, n.isReadonlyProtected(h, p.SessionID), p.PermissionMode, resMode)
+			refuseRO, clearRO := runtimeextras.DirectModesReadonlyReplyAction(enforceRO, n.isReadonlyProtected(h, p.SessionID), p.PermissionMode, resMode, enforcedMode)
 			if clearRO {
 				h.clearPendingPlanMode(p.SessionID)
 				n.setRuntimeModeAck(p.SessionID, h, "")
+				effectiveMode = ""
 			}
 			if refuseRO {
-				return nil, runtimeModesUnsupported(ctx), true
-			}
-			if clearRO {
-				effectiveMode = ""
+				return nil, modelpool.ReadonlyModesRefused(ctx, updateDeps{n}), true
 			}
 		}
 		if err == nil && (h.agent() == agyAgent || h.agent() == cursorAgent) && p.PermissionMode != "" {

@@ -165,6 +165,7 @@ func (b *BusHub) CallRing(ctx context.Context, c assistantwire.CallRing) (assist
 }
 
 type busEvent struct {
+	end    *endObservation
 	name   string
 	params json.RawMessage
 	conn   uint64 // the connection it came on (BusHub.conns as it was read)
@@ -587,6 +588,7 @@ func (b *BusHub) afterHelloStageB(ctx context.Context, conn uint64, svc *Service
 	reported.seal()
 	b.status.AfterHello(ctx, liveStatus)
 	if svc != nil {
+		svc.pubMu.sender.Reset()
 		svc.workReconnected() // turns that ended while it was away are looked for at the next tick (agents_work.go)
 		go func() {
 			if b.client.Wait(ctx) == nil && conn == b.conns.Load() {
@@ -602,7 +604,7 @@ func (b *BusHub) afterHelloStageB(ctx context.Context, conn uint64, svc *Service
 		}()
 		go svc.channelsReconnected(context.WithoutCancel(ctx))
 		go svc.kernel.Helloed(context.WithoutCancel(ctx))
-		if h.SessionsPatch {
+		if h.SessionsPatch || h.ArchivedPatch {
 			svc.fleet.sentMu.Lock()
 			svc.fleet.sent.Reset()
 			svc.fleet.sentMu.Unlock()
@@ -1026,27 +1028,27 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		// The owner's message, which the hub sends and reports: its parameters may move a direction's notes block
 		// (direction_notes.go), settled by the hub's notice, or now when they are refused and nothing is sent. A
 		// message they were already given for is the hub's retry, which moves nothing: it is tied to its first attempt
-		// while that one waits for its notice (notesOwnerCarry).
+		// while that one waits for its notice (OwnerNotes).
 		msg, _ := p.Params["client_msg_id"].(string)
-		ctx, carry := s.notesOwnerCarry(ctx, p.SessionID, msg)
+		ctx, carry := s.directions().OwnerNotes(ctx, p.SessionID, msg)
 		params, err := s.SendParams(ctx, p)
 		if err != nil {
-			s.notesOwnerRefused(ctx, carry)
+			s.directions().OwnerNotesRefused(ctx, carry)
 			s.appSendRefused(p.MachineID, p.SessionID, err) // the hub sends nothing: no ConversationSent (northstar/north_star.go)
 			return nil, err
 		}
 		if target, _ := params[ownerApprovalHandledParam].(string); target != "" {
-			s.notesOwnerRefused(ctx, carry) // an approval is not a model turn or a conversation message
+			s.directions().OwnerNotesRefused(ctx, carry) // an approval is not a model turn or a conversation message
 			s.forgetUnusedOwnerRelayLater(ctx, p.SessionID, msg)
 			return map[string]any{"params": params}, nil
 		}
 		if _, err := s.withOwnerRelayLater(ctx, p.MachineID, p.SessionID, msg, params, true); err != nil {
-			s.notesOwnerRefused(ctx, carry)
+			s.directions().OwnerNotesRefused(ctx, carry)
 			s.reactions().Settle(ctx, ConversationSent{MachineID: p.MachineID, SessionID: p.SessionID, ClientMsgID: msg, Outcome: assistantwire.ConversationFailed})
 			s.appSendRefused(p.MachineID, p.SessionID, err)
 			return nil, err
 		}
-		s.notesOwnerSent(ctx, carry, msg)
+		s.directions().OwnerNotesSent(ctx, carry, msg)
 		if *note != "" {
 			return map[string]any{"params": params, "launcher_note": *note}, nil
 		}
@@ -1448,7 +1450,12 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		if err := decode(&p); err != nil {
 			return err
 		}
-		go s.TurnEnded(ctx, p)
+		if ev.end != nil {
+			obs := *ev.end
+			obs.machine = p.MachineID
+			ctx = context.WithValue(ctx, endObservationKey{}, obs)
+		}
+		go s.TurnEnded(s.observeEnd(ctx, p.MachineID, time.Now()), p)
 	case assistantwire.EventSessionsChanged:
 		var p DeviceSessions
 		if err := decode(&p); err != nil {
@@ -1525,7 +1532,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		if ev.conn == 0 || ev.conn == b.conns.Load() {
 			go s.Resync(ctx)
 		}
-	case assistantwire.EventFleetSessionsResync:
+	case assistantwire.EventFleetSessionsResync, assistantwire.EventFleetArchivedResync:
 		if ev.conn == 0 || ev.conn == b.conns.Load() {
 			s.FleetEvent(ctx, ev.name, ev.params)
 		}
@@ -1642,7 +1649,7 @@ func (s *Service) ConversationSent(ctx context.Context, r ConversationSent) {
 		s.availability().AvailOwnerFailed(r.MachineID, r.SessionID) // nothing was sent: no reply to wait for (availability/availability.go)
 	}
 	// A direction's notes block counts as given only once the node took the send (direction_notes.go).
-	s.notesOwnerOutcome(ctx, r.SessionID, r.ClientMsgID, outcome != northstar.OutcomeFailed)
+	s.directions().OwnerNotesOutcome(ctx, hubConnOf(ctx), r.SessionID, r.ClientMsgID, outcome != northstar.OutcomeFailed)
 	// Quiet messages kept for this conversation leave only once the node accepted the send (relay_later.go).
 	s.relayLaterOwnerOutcome(ctx, r.SessionID, r.ClientMsgID, outcome == northstar.OutcomeOK)
 	// An exact decision choice typed in a supervisor conversation settles only once delivered (#13041).

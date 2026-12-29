@@ -1125,7 +1125,7 @@ func (s *Service) digestEntryForCurrentSignal(ctx context.Context, g superviseSi
 		}
 	}
 	e, ok, retry := s.digestEntryRecheck(ctx, g, web, false)
-	if !ok && g.Kind == sigAsk && s.hasInFlightWakeAsk(g.Todo, g.To) {
+	if !ok && g.Kind == sigAsk && s.fleet.cards.WakeInFlight(g.Todo, g.To) {
 		return prompts.SuperviseEntry{}, false, true
 	}
 	return e, ok, retry
@@ -1225,6 +1225,19 @@ func (s *Service) todoReadyDigestEntry(ctx context.Context, g superviseSignal, w
 func (s *Service) digestEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool) {
 	e, ok, _ := s.digestEntryRecheck(ctx, g, web, false)
 	return e, ok
+}
+
+func (s *Service) sessionForSignal(g superviseSignal, agents []proto.Session) proto.Session {
+	var last proto.Session
+	for _, c := range agents {
+		if g.Session != "" && c.SessionID == g.Session && (g.Machine == "" || s.canonical(c.MachineID) == s.canonical(g.Machine)) {
+			return c
+		}
+		if g.Session == "" && c.UpdatedAt.After(last.UpdatedAt) {
+			last = c
+		}
+	}
+	return last
 }
 
 // digestEntryRecheck is digestEntry, allowing an already-tried queued sigDecisionReply whose queue admission set
@@ -1427,7 +1440,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		}
 	case sigNeedsYou:
 		if t.Quiet {
-			needs = supervisequeue.WaitingCards(s.fleet.activeCardViews(), time.Now(), func(machine, session string) bool {
+			needs = supervisequeue.WaitingCards(s.fleet.cards.Views(), time.Now(), func(machine, session string) bool {
 				_, linked := findActiveLinkedAgent(t, machine, session)
 				return linked
 			}, noticeAsk)
@@ -1619,7 +1632,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		_ = s.inboxReady(ctx) // the item's PRs now when the Inbox reads back; the ones the signal carries when it does not
 		if g.Inbox == nil || !s.supervise.inboxReminders.remindersEnabled(ctx) {
 			return prompts.SuperviseEntry{}, false, false // switch went off meanwhile
-		} else if foreign, err := s.inboxForeignPRChecked(ctx, t, g.Inbox.Item, s.inboxItemLinksNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...)); foreign || err != nil {
+		} else if foreign, err := s.inboxForeignPRChecked(ctx, t, g.Inbox.Item, s.inboxLinks().PRsNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...)); foreign || err != nil {
 			return prompts.SuperviseEntry{}, false, err != nil // another task's PR, or its PR roles unread now
 		}
 		if !s.supervise.inboxReminders.taskReceivesReminder(t, g.Inbox) {
@@ -1812,20 +1825,16 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		return e, true, false
 	}
 	// Where its agent is and what it said last: the whole last answer when it stopped, a line while it works.
-	agents := s.taskAgents(ctx, t)
-	var last proto.Session
-	for _, c := range agents {
-		if g.Session != "" && c.SessionID == g.Session || g.Session == "" && c.UpdatedAt.After(last.UpdatedAt) {
-			last = c
+	last := s.sessionForSignal(g, s.taskAgents(ctx, t))
+	e.AgentID = cmp.Or(last.SessionID, g.Session)
+	e.Session, e.Machine = short(e.AgentID), cmp.Or(last.MachineID, g.Machine)
+	if e.Machine != "" && e.AgentID != "" {
+		if m, ok := s.device(ctx, e.Machine); ok && m.Name != "" {
+			e.Machine = m.Name
 		}
 	}
 	if last.SessionID != "" {
 		e.LastAt = last.UpdatedAt
-		e.Session = short(last.SessionID)
-		e.AgentID = last.SessionID
-		if m, ok := s.device(ctx, last.MachineID); ok {
-			e.Machine = m.Name
-		}
 		text := strings.TrimSpace(last.LastText)
 		if g.Kind == sigReport {
 			text = "" // it said what it had to in the report
@@ -1852,8 +1861,6 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			text = closeout.Strip(text) // told above, in a form that cannot be cut in the middle
 		}
 		e.Last = clipMiddle(text, 600)
-	} else if g.Machine != "" {
-		e.Machine = g.Machine
 	}
 	advice := ""
 	if last.SessionID != "" {
@@ -1914,7 +1921,7 @@ func (s *Service) originDisplayName(ctx context.Context, cfg Settings, id string
 			return title
 		}
 	}
-	if d := s.directionOf(id); d != nil {
+	if d := s.directions().Of(id); d != nil {
 		if name := strings.TrimSpace(d.Name); name != "" {
 			return name
 		}

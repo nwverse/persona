@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/clientapps"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/feed"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
@@ -122,6 +123,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	modelLed := s.modelLedOrchestration(ctx)
 	c := prompts.AssistantContext{ScheduledWorkPlan: cleanRound && s.settings(ctx).workGuideOn(), ModelLed: modelLed, Autonomous: s.autonomousOrchestration(ctx), Snapshot: snapshot, Owner: s.owner(ctx),
 		Main: s.isMain(ctx, p.SessionID), Leader: s.isLeader(ctx, p.SessionID), Background: background, Direct: direct || leaderDirect, Language: answerLanguage(s.hello(ctx).Locale)}
+	c.Ordinary = !c.Main && !c.Leader && !background && !cleanRound && p.SessionID != "" && !s.hasPlanSupervisionRole(ctx, p.MachineID, p.SessionID) && !s.runsScheduledTask(ctx, p.SessionID)
 	_, toneOwner, _, toneOwnerCleared := s.toneSessionBlock(ctx, p.MachineID, p.SessionID, nil, true) // its own section, sent again only when it changes (H4)
 	switch {
 	case c.Main:
@@ -132,7 +134,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		dirIDs := s.activeConversationLineIDs(ctx, cfg, cfg.Leaders, hidden, convpins.SnapshotActiveConversationCap)
 		names := s.leaderNames(ctx, dirIDs)
 		convpins.AnnotateSnapshotNames(dirIDs, names, func(id string) (*assistantwire.LeaderProgressSnapshot, bool) {
-			if d := s.directionOf(id); d != nil {
+			if d := s.directions().Of(id); d != nil {
 				return d.Progress, d.ConversationOnly
 			}
 			return nil, false
@@ -149,7 +151,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	if (c.Main || c.Leader) && !background && !cleanRound {
 		c.Snapshot = appendSnapshotSection(c.Snapshot, s.rulebooks().Correction(ctx, p.MachineID, p.SessionID, time.Now()))
 	}
-	_, hasDirection, directionsLoaded := s.directionSnapshot(ctx, p.SessionID)
+	_, hasDirection, directionsLoaded := s.directions().Snapshot(ctx, p.SessionID)
 	livesnapshot.ApplyLiveOverrides(&c, background, cleanRound, toneOwner, toneOwnerCleared, directionsLoaded, hasDirection, s.hasActiveConversationNotes(ctx, p.SessionID), s.directionPrompt(ctx, p.SessionID))
 	s.notePromptProfile(p.SessionID, c)
 	text := prompts.RenderAssistantContext(c)
@@ -337,10 +339,8 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 		if background {
 			return
 		}
-		if mainKnown && cfg.Main != "" {
-			if plans, total, ok := s.snapshotPlansLive(ctx, loc, out.Now, hidden); ok {
-				out.Plans, out.PlansTotal = plans, total
-			}
+		if plans, total, ok := s.snapshotPlansLive(ctx, loc, out.Now, hidden, livesnapshot.NewOpenPlanTarget(scope, self, mainKnown)); ok {
+			out.Plans, out.PlansTotal = plans, total
 		}
 		out.RecentPlans = s.snapshotRecentPlans(ctx, recentConv, loc, out.Now, hidden)
 	})
@@ -353,7 +353,7 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	if leaderDirect && !main && !background {
 		// A direction leader under the direct prompt profile (leaderDirectOn): the direct snapshot of the tasks its scope
 		// shows. Without a main conversation the scope is "" and the leader sees every task, as under the standard profile.
-		return prompts.RenderSnapshotDirect(models.BriefingHintsSnapshot(ctx, s.models(), livesnapshot.Direct(out, scope, true)), out.Language), rev
+		return prompts.RenderSnapshotDirect(models.BriefingHintsSnapshot(ctx, s.models(), livesnapshot.KeepMissed(livesnapshot.Direct(out, scope, true), false)), out.Language), rev
 	}
 	visitor := s.visitor(ctx, machine, self)
 	if cfg.collaborationRolesOn() {
@@ -371,7 +371,7 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	} else if !main && scope == "" && self != "" && (cfg.Main != "" || s.runsScheduledTask(ctx, self)) {
 		out.NoOverview = true
 	}
-	out = livesnapshot.Scope(out, scope)
+	out = livesnapshot.KeepMissed(livesnapshot.Scope(out, scope), main && !background)
 	if out.NoOverview && s.live.phone.Active(machine, self, out.Now) && (!background || backgroundKeepsContext(cfg)) {
 		out.NoPhone, out.Apps = false, snap.Apps
 	}
@@ -602,7 +602,7 @@ func snapshotCalendar(live []connector.SnapshotData, now time.Time) *prompts.Sna
 }
 
 // followingViews maps listed following copies to the read package's pure view.
-func followingViews(items []InboxItem) []inboxread.FollowView {
+func followingViews(items []record.InboxItem) []inboxread.FollowView {
 	views := make([]inboxread.FollowView, 0, len(items))
 	for _, it := range items {
 		var since *time.Time
@@ -628,28 +628,25 @@ func (s *Service) snapshotPlans(ctx context.Context, loc *time.Location, now tim
 	return plans, total
 }
 
-func (s *Service) snapshotPlansLive(ctx context.Context, loc *time.Location, now time.Time, hidden map[string]bool) ([]prompts.SnapshotPlan, int, bool) {
-	main := s.settings(ctx).Main
-	if main == "" {
-		return nil, 0, false
-	}
-	items, plans, err := s.feed(ctx, main, now.Add(-7*24*time.Hour))
-	if err != nil {
-		return nil, 0, false
-	}
-	var views []livesnapshot.PlanView
-	seen := map[string]bool{}
-	for i := len(items) - 1; i >= 0; i-- {
-		it := items[i]
-		p := plans[it.Ref]
-		if it.Kind != feedPlan || seen[it.Ref] || p == nil || p.State != planOpen {
-			continue
-		}
-		seen[it.Ref] = true
-		views = append(views, s.planViewOf(p, false))
-	}
-	out, total := livesnapshot.BuildOpenPlans(views, loc, hidden)
-	return out, total, true
+func (s *Service) snapshotPlansLive(ctx context.Context, loc *time.Location, now time.Time, hidden map[string]bool, target ...livesnapshot.OpenPlanTarget) ([]prompts.SnapshotPlan, int, bool) {
+	return livesnapshot.SelectOpenPlans(target, s.settings(ctx).Main, loc, now, hidden,
+		func(conv string) ([]livesnapshot.PlanView, error) {
+			plans, err := plansFromRows(s.tasks.planBook.OpenFor(ctx, s.store(), conv))
+			return livesnapshot.MapPlans(plans, func(p *TaskPlan) (livesnapshot.PlanView, bool) {
+				if p == nil || p.directWorkerPlan() {
+					return livesnapshot.PlanView{}, false
+				}
+				return s.planViewOf(p, false), true
+			}), err
+		}, func(main string, since time.Time) ([]livesnapshot.PlanView, error) {
+			items, plans, err := s.feed(ctx, main, since)
+			return livesnapshot.MapFeedOpenPlans(items, func(it FeedItem) (string, livesnapshot.PlanView, bool) {
+				if p := plans[it.Ref]; it.Kind == feedPlan && p != nil && p.State == planOpen {
+					return it.Ref, s.planViewOf(p, false), true
+				}
+				return "", livesnapshot.PlanView{}, false
+			}), err
+		})
 }
 
 func (s *Service) planViewOf(p *TaskPlan, withLive bool) livesnapshot.PlanView {
@@ -668,7 +665,7 @@ func (s *Service) planViewOf(p *TaskPlan, withLive bool) livesnapshot.PlanView {
 		}
 		tasks[i] = livesnapshot.NewPlanTaskView(t.Title, t.Supervisor, agyMode, t.OwnerStarted, t.Skipped, t.TodoID, t.Queue != nil, t.Error, inFlight, failedStart, done, hasAgent)
 	}
-	return livesnapshot.NewPlanView(p.ID, p.State, p.Resolution, p.CreatedAt, p.UpdatedAt, tasks)
+	return livesnapshot.NewPlanView(p.ID, p.State, p.Resolution, p.CreatedAt, p.UpdatedAt, tasks).WithConversation(p.Conversation)
 }
 
 func (s *Service) snapshotRecentPlans(ctx context.Context, conv string, loc *time.Location, now time.Time, hidden map[string]bool) []prompts.SnapshotRecentPlan {

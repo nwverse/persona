@@ -101,7 +101,8 @@ struct MorePage: View {
             omitting: nav.snapshot.sidebarOmitted,
             enabling: nav.effectiveSidebarEnabled(features: model.hubFeatures),
             healthExtensionBacked: SidebarNavigationCatalog.hasHealthExtensionHomeSlot(in: ExtensionSlots.shared.pages),
-            arrangement: nav.confirmedArrangement
+            arrangement: nav.confirmedArrangement,
+            legacySidebar: nav.usesLegacySidebarVisibility(features: model.hubFeatures)
         )
         #else
         let cards = (main: pages, away: catalog.away)
@@ -363,8 +364,8 @@ struct MorePage: View {
 
     #if os(iOS) && canImport(PersonaNavigationSchedules)
     /// Apply v2 opt-in visibility (`sidebar_enabled`) and omissions (`sidebar_omitted`) to both grids after resolving
-    /// pins from the complete catalog. Built-in cards stay hidden unless explicitly enabled (and not omitted);
-    /// extension cards (`p:`) stay visible unless omitted.
+    /// pins from the complete catalog. All sidebar cards (built-in and extension `p:`) stay hidden unless explicitly
+    /// enabled (and not omitted).
     static func visibleCards(
         main: [Card],
         away: [Card],
@@ -372,13 +373,14 @@ struct MorePage: View {
         enabling enabled: Set<NavigationPageID> = [],
         healthExtensionBacked: Bool = false,
         arrangement: NavigationArrangement? = nil,
-        placementRule: HealthExtensionPlacementRule = .production
+        placementRule: HealthExtensionPlacementRule = .production,
+        legacySidebar: Bool = false
     ) -> (main: [Card], away: [Card]) {
         func included(_ card: Card) -> Bool {
             SidebarNavigationCatalog.showsEntry(
                 card.id, omitting: omitted, enabling: enabled,
                 healthExtensionBacked: healthExtensionBacked, arrangement: arrangement,
-                placementRule: placementRule
+                placementRule: placementRule, legacySidebar: legacySidebar
             )
         }
         return (main.filter(included), away.filter(included))

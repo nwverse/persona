@@ -1,5 +1,12 @@
 # Lessons: extension settings lifecycle
 
+- A frozen manifest also affects market-only uninstall receipts (#38391).
+  Exercise removal with the program compiled and with it absent. For a
+  retired importer, compare the entire transaction on an empty database.
+  A missing plugin row alone can hide a committed claim or module switch.
+  Exercise rollback after retaining an independent package's data too.
+  A stop-shell receipt can suppress a still-pending import in older builds.
+
 - A Monday overnight interval still includes Tuesday's early hours when
   Tuesday is a day off (#45078). Assign the shift by its start weekday
   and the message count by its actual date. Test the first morning of a
@@ -306,6 +313,11 @@
 - An Excel error and a string can both display `#DIV/0!` (#43990). Check the saved type and value.
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
+
+- A rolling seven-day leader can have no usage since Monday's budget reset
+  (#49235). Share the start of the week with the budget and check the total
+  against its recorded usage. Test both sides of Monday midnight after a
+  daylight saving change.
 
 - A model with unchanged usage can still lead yesterday's ranking (#48705).
   Select the previous local date before counting. Check a query just after

@@ -23,6 +23,30 @@ class ManifestTest(unittest.TestCase):
         requirement = int(self.manifest["engines"]["persona"][2:])
         self.assertGreaterEqual(requirement, 202612281734)
 
+    def test_agent_tools_is_an_explicit_read_only_allowlist(self):
+        connectors = self.manifest["contributes"]["connectors"]
+        tools = connectors[0]["agent_tools"]
+        self.assertEqual(
+            tools,
+            [
+                "larkx_status",
+                "larkx_chats",
+                "larkx_messages",
+                "larkx_pinned",
+                "larkx_history",
+                "larkx_context",
+                "larkx_search_messages",
+                "larkx_message_emotions",
+                "larkx_members",
+                "larkx_search_docs",
+                "larkx_read_doc",
+                "larkx_thread",
+                "larkx_search",
+            ],
+        )
+        self.assertNotIn("*", tools)
+        self.assertFalse(any("*" in name for name in tools))
+
     def test_every_configuration_property_has_the_expected_section(self):
         properties = self.manifest["configuration"]["properties"]
         actual = {name: field.get("section") for name, field in properties.items()}
@@ -80,6 +104,7 @@ class ManifestTest(unittest.TestCase):
             "command_hook_context": "advanced",
             "command_hook_quote": "advanced",
             "message_retention_days": "advanced",
+            "keep_recalled_messages": "advanced",
             "perspective_enabled": "advanced",
             "perspective_mode": "advanced",
             "perspective_profile_file": "advanced",
@@ -242,6 +267,18 @@ class ManifestTest(unittest.TestCase):
                 self.assertTrue(labels["description"])
                 self.assertEqual(set(labels["properties"]), set(props))
                 self.assertTrue(all(item["title"] for item in labels["properties"].values()))
+
+    def test_keep_recalled_messages_is_default_off_advanced_and_localized(self):
+        field = self.manifest["configuration"]["properties"]["keep_recalled_messages"]
+        self.assertEqual(field["type"], "boolean")
+        self.assertEqual(field["section"], "advanced")
+        self.assertIs(field["default"], False)
+        for language in ("en", "zh-Hans", "ja"):
+            with self.subTest(language=language):
+                path = Path(__file__).resolve().parents[1] / "l10n" / (language + ".json")
+                labels = json.loads(path.read_text(encoding="utf-8"))["configuration"]["keep_recalled_messages"]
+                self.assertTrue(labels["title"])
+                self.assertTrue(labels["description"])
 
     def test_perspective_options_are_default_off_bounded_and_localized(self):
         props = self.manifest["configuration"]["properties"]

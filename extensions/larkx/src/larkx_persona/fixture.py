@@ -23,6 +23,7 @@ class FixtureBackend:
     def __init__(self):
         self._polls = 0
         self.sent = []
+        self.media_calls = []
         self.reactions = []
         self.recalled = []
         self.owner_reacted = {}  # message id -> the user's own reaction types
@@ -106,7 +107,7 @@ class FixtureBackend:
         by_id = {x["id"]: dict(x, unreadable=False) for x in self._feed_items()}
         return {cid: by_id.get(cid, {"id": cid, "unreadable": False}) for cid in chat_ids}
 
-    def send(self, chat, text, root, mentions=(), reply_in_thread=True, *, plain_reply_to=None):
+    def send(self, chat, text, root, mentions=(), reply_in_thread=True, *, plain_reply_to=None, at_all=False):
         self.sent.append((chat, text, root))
         return "m_sent_%d" % len(self.sent)
 
@@ -114,7 +115,7 @@ class FixtureBackend:
         self.recalled.append(str(msg_id))
         return True
 
-    def edit_message(self, chat, msg_id, text, mentions=()):
+    def edit_message(self, chat, msg_id, text, mentions=(), at_all=False):
         self.sent.append(("edit", chat, msg_id, text))
         return True
 
@@ -160,8 +161,9 @@ class FixtureBackend:
             return {"kind": "image", "key": "img_up_%d" % len(self.sent)}
         return {"kind": "file", "key": "file_up_%d" % len(self.sent), "name": item["name"], "size": item["size"], "mime": item["mime"]}
 
-    def send_media(self, chat, uploaded, root):
+    def send_media(self, chat, uploaded, root, reply_in_thread=True):
         self.sent.append((chat, uploaded, root))
+        self.media_calls.append((chat, uploaded, root, reply_in_thread))
         return "m_sent_%d" % len(self.sent)
 
     def create_chat(self, user):

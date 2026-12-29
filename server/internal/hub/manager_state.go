@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -81,16 +82,10 @@ func (h *Hub) forgetManagerState(id string) {
 	f := &h.reported
 	f.mu.Lock()
 	delete(f.lives, id)
-	var gone []proto.Interaction
-	for ixID, ix := range f.interactions {
-		if ix.Manager == id {
-			gone = append(gone, ix)
-			delete(f.interactions, ixID)
-		}
-	}
+	gone := f.cards.ForgetManager(id) // the one allowed f.mu → cards.mu nesting
 	f.mu.Unlock()
 	for _, ix := range gone {
-		h.broadcastInteractionResolved(ix, interactionResolvedEvent(ix))
+		h.broadcastInteractionResolved(ix, proto.NewInteractionResolvedEvent(ix))
 	}
 	h.forgetMachineEntries(id) // what it reported of its machines (machine_entries.go)
 }
@@ -239,12 +234,7 @@ func (h *Hub) extReport() extwire.Report {
 			}
 		}
 		out.ScreenKeepAwake = out.ScreenKeepAwake || r.ScreenKeepAwake
-		before := slices.Clone(out.Looks) // an extension's looks come from the first manager that has it on
-		for _, l := range r.Looks {
-			if !slices.ContainsFunc(before, func(o extwire.LookPackage) bool { return o.Extension == l.Extension }) {
-				out.Looks = append(out.Looks, l)
-			}
-		}
+		personas.MergeReportLooks(&out, r)
 		beforeShells := slices.Clone(out.WebShells)
 		for _, ws := range r.WebShells {
 			if !slices.ContainsFunc(beforeShells, func(o extwire.WebShellRef) bool {

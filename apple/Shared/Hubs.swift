@@ -1,4 +1,5 @@
 import Foundation
+import PersonaClientInfo
 import PersonaWire
 
 // Several hubs on one device (docs/protocol/multi-hub.md, docs/archive/operations/plan-hub-mesh.md 4). Every hub paired is kept with its own
@@ -1128,7 +1129,7 @@ nonisolated enum HubStore {
         guard let g = group.flatMap({ registry.primary($0) != nil ? $0 : nil }) ?? registry.groups.first,
               let config = registry.primary(g)?.config else { throw NotPaired() }
         var client = APIClient(config: config, group: g)
-        TaskRouteCapabilities.apply(TaskRouteCapabilities.remembered(g), to: &client)
+        TaskRouteCapabilities.applyRemembered(TaskRouteCapabilities.remembered(g), to: &client)
         return client
     }
 
