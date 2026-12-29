@@ -446,7 +446,7 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 						typ = settle.ApplicabilityHereToo
 					}
 					whoEvents = append(whoEvents, settle.FinalizeApplicabilityLogEvent(settle.ApplicabilityLogEvent{
-						V: 1, At: now, Type: typ, Group: r.ID, Dimension: settle.CorrectionDimensionWho,
+						V: 1, At: now, Type: typ, Group: r.ID, Dimension: settle.CorrectionDimensionActor,
 						Actor: settle.ActorRole(role), By: settle.ApplicabilityBySupervisor,
 						Basis: settle.ApplicabilityBasis{Kind: settle.BasisSupervisorDecision, Ref: op.ID, Day: day},
 					}))
