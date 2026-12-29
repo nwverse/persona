@@ -205,7 +205,7 @@ func TestServedPublishRandomizedRealOnPublish(t *testing.T) {
 					scene := servedScenes()[rng.Intn(len(servedScenes()))]
 					res := readServedPage(t, a, scene.p)
 					ids := standingResultIDs(res)
-					if scene.verified && ids["synth-library-detail"] {
+					if scene.p.NonMainEntityRecallVerified && ids["synth-library-detail"] {
 						t.Fatalf("step %d leaked private detail", step)
 					}
 					if withdrawalPublished && ids["synth-garden-01"] {
@@ -308,7 +308,7 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 			if len(res.Entries) == 0 {
 				t.Fatalf("%s view empty during rebuild", scene.name)
 			}
-			if scene.verified && standingResultIDs(res)["synth-library-detail"] {
+			if scene.p.NonMainEntityRecallVerified && standingResultIDs(res)["synth-library-detail"] {
 				t.Fatalf("%s leaked private detail during rebuild", scene.name)
 			}
 		}
@@ -332,7 +332,7 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 		if len(res.Entries) == 0 {
 			t.Fatalf("%s view empty after swap", scene.name)
 		}
-		if scene.verified && standingResultIDs(res)["synth-library-detail"] {
+		if scene.p.NonMainEntityRecallVerified && standingResultIDs(res)["synth-library-detail"] {
 			t.Fatalf("%s leaked private detail after swap", scene.name)
 		}
 	}
