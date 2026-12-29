@@ -7,42 +7,11 @@ on:
         description: 'Optional Playwright grep filter (empty runs all P0 specs)'
         type: string
         default: ''
-  # The full P0 suite stays manual-only. A path-gated PR run executes just the strict Core Tasks smoke spec, so a
-  # task-domain change cannot merge while the MOCK_CORE_TASKS=1 needs-you surfaces regress (#38519 blind spot).
+  # The full P0 suite stays manual-only. Every PR triggers this workflow so the smoke can back a required check: the
+  # changes selection job decides from the synthetic merge diff whether the strict Core Tasks path moved, and the
+  # suite job is skipped (counted as passed) otherwise. A workflow-level paths filter would leave the check pending on
+  # unrelated PRs, which can never be required (docs/operations/testing.md "Android release compile", #27133).
   pull_request:
-    paths:
-      - .github/workflows/web-ui-e2e.yml
-      - scripts/ci/web-ui-e2e.sh
-      - scripts/mock/**
-      - web/e2e/ui/core-tasks-needs-you.spec.ts
-      # The spec finds controls by English labels and relies on the Playwright harness/global setup, so label catalog
-      # and harness changes must start this smoke too (the three locale catalogs change together per web/AGENTS.md).
-      - web/src/i18n/locales/**
-      - web/playwright.config.ts
-      - web/e2e/ui/fonts-check.ts
-      # App.tsx mounts every visited surface; main.tsx boots i18n/startup and the global stylesheet; the page shell,
-      # bundler config and locked dependencies decide what is built and which Playwright/Vite runs it.
-      - web/src/main.tsx
-      - web/src/styles.css
-      - web/src/App.tsx
-      - web/index.html
-      - web/vite.config.ts
-      - web/package.json
-      - web/package-lock.json
-      # The four surfaces share the store/domain projection in web/src/lib; keep the trigger broad there so a new
-      # adapter or classifier cannot silently bypass the gate.
-      - web/src/lib/**
-      - web/src/features/tasks/**
-      - web/src/views/assistant/**
-      - web/src/views/overview/**
-      - web/src/views/shell/**
-      - web/src/views/Home.tsx
-      - web/src/views/OverviewNeedsYouDecisions.tsx
-      - web/src/views/TodosSplitGate.tsx
-      - web/src/views/DirectionMarks.tsx
-      - web/src/views/Sidebar*.tsx
-      # Computes the per-row subtask statuses (needs_you pill) both sidebar implementations render.
-      - web/src/views/use-conversation-subtask-status.ts
 
 permissions:
   contents: read
@@ -52,8 +21,80 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Web UI E2E selection
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      core_tasks: ${{ steps.paths.outputs.core_tasks }}
+    steps:
+      # The synthetic merge and its two parents, as Git objects only: the diff below needs no file contents.
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          filter: blob:none
+          persist-credentials: false
+          sparse-checkout: /.github/workflows/web-ui-e2e.yml
+          sparse-checkout-cone-mode: false
+      - id: paths
+        name: Select PRs that touch the Core Tasks UI gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A manual run always executes the suite. So does a checkout that is not the two-parent synthetic merge:
+          # selection only skips the smoke for a diff it has read.
+          if [[ "$EVENT_NAME" != pull_request ]] || ! git rev-parse --verify -q HEAD^2 > /dev/null ||
+             git rev-parse --verify -q HEAD^3 > /dev/null; then
+            echo 'core_tasks=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Keep this list mirrored in scripts/ci/test_ci.py and test_ci.py's synthetic-merge selection test.
+          # Directory paths match everything beneath them; the Sidebar*.tsx glob uses Git's glob pathspec magic.
+          git diff --no-renames --name-only -z HEAD^1 HEAD -- \
+            .github/workflows/web-ui-e2e.yml \
+            scripts/ci/web-ui-e2e.sh \
+            scripts/mock \
+            web/e2e/ui/core-tasks-needs-you.spec.ts \
+            web/src/i18n/locales \
+            web/playwright.config.ts \
+            web/e2e/ui/fonts-check.ts \
+            web/src/main.tsx \
+            web/src/styles.css \
+            web/src/App.tsx \
+            web/index.html \
+            web/vite.config.ts \
+            web/package.json \
+            web/package-lock.json \
+            web/src/lib \
+            web/src/features/tasks \
+            web/src/features/external-sources \
+            web/src/views/assistant \
+            web/src/views/chat \
+            web/src/views/overview \
+            web/src/views/shell \
+            web/src/views/Home.tsx \
+            web/src/views/OverviewNeedsYouDecisions.tsx \
+            web/src/views/TodosSplitGate.tsx \
+            web/src/views/DirectionMarks.tsx \
+            ':(glob)web/src/views/Sidebar*.tsx' \
+            web/src/views/use-conversation-subtask-status.ts \
+            > "$RUNNER_TEMP/web-ui-e2e-paths"
+          if [[ -s "$RUNNER_TEMP/web-ui-e2e-paths" ]]; then
+            echo 'core_tasks=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'No Core Tasks UI input changed; the smoke is skipped.'
+            echo 'core_tasks=false' >> "$GITHUB_OUTPUT"
+          fi
+
   web-ui-e2e:
     name: Web P0 UI stability suite
+    needs: changes
+    # Only an explicit "false" skips: a selection that failed or never set its output still runs the smoke.
+    if: "!cancelled() && needs.changes.outputs.core_tasks != 'false'"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

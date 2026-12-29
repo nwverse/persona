@@ -6,7 +6,9 @@
 // needs_you decision (MOCK_CORE_TASKS_NEEDS_YOU=1, see scripts/mock/core_tasks_mock.py), serves the built web app
 // from the same origin (MOCK_WEB), and asserts that one task is visible and expandable in all four surfaces:
 //
-//   A. the sidebar direction row's Needs-you badge and its expanded task link,
+//   A. the sidebar direction row's Needs-you badge and its expanded same-task row, opened via the direction
+//      conversation's Direction details entry (#45605 flattened the disclosure to sub-Agents; the queued task has
+//      no inline link anymore),
 //   B. the main conversation bottom "Needs you" tray,
 //   C. the direction conversation bottom "Needs you" tray,
 //   D. the Overview "Needs you" decisions section.
@@ -176,9 +178,30 @@ test("the strict Core Tasks needs_you decision is consistent across all four sur
   await expect(directionBadge).toHaveText(new RegExp(`^${h.treeNeedsYou}\\s+need you$`));
   const expand = directionRow.getByRole("button", { name: /^Expand the open tasks of / }).first();
   await expand.click();
-  const sidebarTaskLink = directionRow.locator(`a[href^="/todos?id=${SMOKE_ID}"]`).first();
-  await expect(sidebarTaskLink).toBeVisible();
-  await expect(directionRow.locator(`[data-task-state="needs_you"]`).first()).toBeVisible();
+  // #45605 flattened the disclosure to the direction's sub-Agent rows; a task without a spawned Agent renders as a
+  // quiet queued row (data-direction-queued-task) instead of an inline /todos link. The same task id and state remain
+  // asserted there, so this surface cannot pass with the task hidden or in another state.
+  const sidebarTaskRow = directionRow.locator(`[data-direction-queued-task="${SMOKE_ID}"]`).first();
+  await expect(sidebarTaskRow).toBeVisible({ timeout: 20_000 });
+  await expect(sidebarTaskRow).toContainText(SMOKE_TITLE);
+  await expect(sidebarTaskRow.locator('[data-task-state="needs_you"]')).toBeVisible();
+  // The task detail moved out of the disclosure into the direction conversation header overflow ("···"). Open that
+  // entry and the same task from the direction detail list, proving the queued row is genuinely openable.
+  await page.goto(`${h.origin}/persona/${h.leaderId}`);
+  const headerMore = page.locator('header button[aria-label="More actions"]').first();
+  await expect(headerMore).toBeVisible({ timeout: 20_000 });
+  await headerMore.click();
+  const directionDetailsItem = page.getByRole("menuitem", { name: /Direction details/ }).first();
+  await expect(directionDetailsItem).toBeVisible();
+  await directionDetailsItem.click();
+  await page.waitForURL(new RegExp(`/tasks\\?direction=${h.leaderId}(?:&|$)`), { timeout: 20_000 });
+  const detailList = page.locator('[data-testid="direction-detail-todos-summary"]').first();
+  await expect(detailList).toBeVisible({ timeout: 20_000 });
+  const detailTaskButton = detailList.getByRole("button", { name: new RegExp(SMOKE_TITLE) }).first();
+  await expect(detailTaskButton).toBeVisible();
+  await detailTaskButton.click();
+  await page.waitForURL(new RegExp(`/tasks/${SMOKE_ID}(?:\\?|$)`), { timeout: 20_000 });
+  await expect(page.getByText(SMOKE_QUESTION).first()).toBeVisible({ timeout: 20_000 });
 
   // Open a conversation's Needs-you tray and expand the smoke row. Wait for the bounded detail enrichment to land
   // first: the backbone replaces the narrow summary row when the /tasks/{id} detail arrives, and clicking before

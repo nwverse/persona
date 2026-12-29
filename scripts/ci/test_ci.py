@@ -399,6 +399,61 @@ class PullRequestBaseTests(unittest.TestCase):
         self.git("checkout", "-q", "--detach", self.head)
         self.assertEqual(selected(), ["android=true"])
 
+    def test_web_ui_e2e_selection_runs_for_core_tasks_inputs_and_fails_closed(self):
+        # #38889/#49219: the web-ui-e2e smoke backs a required check, so every PR triggers the workflow and this
+        # selection step decides whether the suite job runs; a path filter on the trigger itself could not be required.
+        root = Path(__file__).resolve().parents[2]
+        workflow = yaml.load((root / ".github/workflows/web-ui-e2e.yml").read_text(), Loader=yaml.BaseLoader)
+        select = next(step["run"] for step in workflow["jobs"]["changes"]["steps"] if step.get("id") == "paths")
+        runner = self.output_file.parent
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GITHUB_")}
+        env.update(GITHUB_OUTPUT=str(self.output_file), RUNNER_TEMP=str(runner), EVENT_NAME="pull_request")
+
+        def selected(event="pull_request"):
+            self.output_file.write_text("")
+            result = subprocess.run([host_bash.bash(), "-c", select], cwd=self.repo, env=dict(env, EVENT_NAME=event),
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return self.output_file.read_text().splitlines()
+
+        # setUp's merge: the PR changed a doc while main gained a Web change; neither is a Core Tasks input.
+        self.assertEqual(selected(), ["core_tasks=false"])
+        self.assertEqual(selected("workflow_dispatch"), ["core_tasks=true"])
+        for path, expected in (
+            ("web/src/lib/store.ts", "true"),
+            ("web/src/views/SidebarDirectionContents.tsx", "true"),
+            ("web/src/views/chat/ChatView.tsx", "true"),
+            ("web/src/features/external-sources/DirectionDetail.tsx", "true"),
+            ("web/src/views/use-conversation-subtask-status.ts", "true"),
+            ("scripts/mock/core_tasks_mock.py", "true"),
+            ("scripts/ci/web-ui-e2e.sh", "true"),
+            ("web/e2e/ui/core-tasks-needs-you.spec.ts", "true"),
+            (".github/workflows/web-ui-e2e.yml", "true"),
+            ("web/package.json", "true"),
+            ("docs/operations/testing.md", "false"),
+            ("android/feature.kt", "false"),
+            ("web/src/views/SomeOtherPage.tsx", "false"),
+        ):
+            with self.subTest(path=path):
+                self.git("checkout", "-q", "--detach", self.tip)
+                head = self.commit(path, "changed\n", "the PR's change")
+                self.git("checkout", "-q", "--detach", self.tip)
+                self.git("merge", "-q", "--no-ff", "-m", "synthetic merge", head)
+                self.assertEqual(selected(), ["core_tasks=" + expected])
+        # Moving a Sidebar file away still changes a selected input (--no-renames).
+        self.git("checkout", "-q", "--detach", self.tip)
+        self.commit("web/src/views/SidebarOld.tsx", "x\n", "add sidebar file")
+        base = self.git("rev-parse", "HEAD")
+        self.git("mv", "web/src/views/SidebarOld.tsx", "web/src/views/SidebarMoved.tsx")
+        self.git("commit", "-q", "-m", "move it")
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "--detach", base)
+        self.git("merge", "-q", "--no-ff", "-m", "synthetic merge", head)
+        self.assertEqual(selected(), ["core_tasks=true"])
+        # Not the two-parent synthetic merge: nothing was compared, so the suite runs.
+        self.git("checkout", "-q", "--detach", self.head)
+        self.assertEqual(selected(), ["core_tasks=true"])
+
     def test_event_base_sha_is_only_a_fallback(self):
         parents = (self.tip, self.head)
         self.assertEqual(paths.resolve_base(event=self.event, parents=parents), self.tip)
@@ -475,36 +530,9 @@ class ManualWorkflowTests(unittest.TestCase):
                 'scripts/extensions/**',
                 '.github/workflows/extensions-publish.yml',
             ]}},
-            # The full P0 Playwright suite stays manual; PRs touching the strict Core Tasks path run only the
-            # MOCK_CORE_TASKS=1 needs-you smoke spec (#38519 blind spot).
-            'web-ui-e2e.yml': {'pull_request': {'paths': [
-                '.github/workflows/web-ui-e2e.yml',
-                'scripts/ci/web-ui-e2e.sh',
-                'scripts/mock/**',
-                'web/e2e/ui/core-tasks-needs-you.spec.ts',
-                'web/src/i18n/locales/**',
-                'web/playwright.config.ts',
-                'web/e2e/ui/fonts-check.ts',
-                'web/src/main.tsx',
-                'web/src/styles.css',
-                'web/src/App.tsx',
-                'web/index.html',
-                'web/vite.config.ts',
-                'web/package.json',
-                'web/package-lock.json',
-                'web/src/lib/**',
-                'web/src/features/tasks/**',
-                'web/src/views/assistant/**',
-                'web/src/views/overview/**',
-                'web/src/views/shell/**',
-                'web/src/views/Home.tsx',
-                'web/src/views/OverviewNeedsYouDecisions.tsx',
-                'web/src/views/TodosSplitGate.tsx',
-                'web/src/views/DirectionMarks.tsx',
-                'web/src/views/Sidebar*.tsx',
-                # Computes the per-row subtask statuses (needs_you pill) both sidebar implementations render.
-                'web/src/views/use-conversation-subtask-status.ts',
-            ]}},
+            # The full P0 Playwright suite stays manual; every PR triggers the workflow so the smoke can be a required
+            # check, and the changes selection job skips the suite unless the strict Core Tasks path moved (#38519).
+            'web-ui-e2e.yml': {'pull_request': ''},
         }
         for workflow in workflows:
             with self.subTest(workflow=workflow.name):
@@ -665,6 +693,79 @@ class ManualWorkflowTests(unittest.TestCase):
         # No signing material, protected environment, NDK, Rust or caches written from a PR.
         for absent in ('secrets.', 'environment:', 'ndk;', 'rustup', 'cache/save', 'continue-on-error'):
             self.assertNotIn(absent, text)
+
+    def test_web_ui_e2e_is_a_requireable_selector_gated_workflow(self):
+        # #49219 review P2: the smoke must back a required check, so the trigger is every pull_request and a tested
+        # selection job skips only unrelated PRs; workflow-level paths filters are forbidden here.
+        path = Path(__file__).resolve().parents[2] / '.github/workflows/web-ui-e2e.yml'
+        text = path.read_text()
+        workflow = yaml.load(text, Loader=yaml.BaseLoader)
+        self.assertEqual(workflow['on'], {'workflow_dispatch': {
+            'inputs': {'grep': {'description': 'Optional Playwright grep filter (empty runs all P0 specs)',
+                                'type': 'string', 'default': ''}}},
+            'pull_request': ''})
+        self.assertEqual(workflow['permissions'], {'contents': 'read'})
+        self.assertEqual(workflow['concurrency']['cancel-in-progress'], 'true')
+        jobs = workflow['jobs']
+        self.assertEqual(set(jobs), {'changes', 'web-ui-e2e'})
+        changes, suite = jobs['changes'], jobs['web-ui-e2e']
+        self.assertNotIn('if', changes)
+        self.assertEqual(changes['outputs'], {'core_tasks': '${{ steps.paths.outputs.core_tasks }}'})
+        checkout = changes['steps'][0]['with']
+        self.assertEqual((checkout['ref'], checkout['fetch-depth'], checkout['filter'],
+                         checkout['sparse-checkout'], checkout['persist-credentials']),
+                         ('${{ github.sha }}', '2', 'blob:none',
+                          '/.github/workflows/web-ui-e2e.yml', 'false'))
+        # The selector's pathspec list is the single gate definition; keep it exactly mirrored here so a path added
+        # to one side cannot silently drift (the synthetic-merge test above proves representative paths select).
+        selection_run = next(step["run"] for step in changes["steps"] if step.get("id") == "paths")
+        diff_args = selection_run.split("git diff --no-renames --name-only -z HEAD^1 HEAD --", 1)[1].split(
+            '> "$RUNNER_TEMP/web-ui-e2e-paths"', 1)[0]
+        actual_paths = set()
+        for line in diff_args.splitlines():
+            path = line.strip().rstrip("\\").strip()
+            if path:
+                actual_paths.add(path.strip("'\""))
+        self.assertEqual(actual_paths, {
+            ".github/workflows/web-ui-e2e.yml",
+            "scripts/ci/web-ui-e2e.sh",
+            "scripts/mock",
+            "web/e2e/ui/core-tasks-needs-you.spec.ts",
+            "web/src/i18n/locales",
+            "web/playwright.config.ts",
+            "web/e2e/ui/fonts-check.ts",
+            "web/src/main.tsx",
+            "web/src/styles.css",
+            "web/src/App.tsx",
+            "web/index.html",
+            "web/vite.config.ts",
+            "web/package.json",
+            "web/package-lock.json",
+            "web/src/lib",
+            "web/src/features/tasks",
+            "web/src/features/external-sources",
+            "web/src/views/assistant",
+            "web/src/views/chat",
+            "web/src/views/overview",
+            "web/src/views/shell",
+            "web/src/views/Home.tsx",
+            "web/src/views/OverviewNeedsYouDecisions.tsx",
+            "web/src/views/TodosSplitGate.tsx",
+            "web/src/views/DirectionMarks.tsx",
+            ":(glob)web/src/views/Sidebar*.tsx",
+            "web/src/views/use-conversation-subtask-status.ts",
+        })
+        # The required check keeps its stable display name and skips only on an explicit "false".
+        self.assertEqual(suite['name'], 'Web P0 UI stability suite')
+        self.assertEqual(suite['needs'], 'changes')
+        self.assertEqual(suite['if'], "!cancelled() && needs.changes.outputs.core_tasks != 'false'")
+        run_steps = [step for step in suite['steps'] if 'run' in step]
+        gate = next(step for step in run_steps if 'scripts/ci/web-ui-e2e.sh' in step['run'])
+        self.assertIn('core-tasks-needs-you', gate['run'])
+        # The gate keeps the cache save manual-main only and never writes PR caches.
+        save = next(step for step in suite['steps'] if 'cache/save' in str(step.get('uses', '')))
+        self.assertIn("github.event_name == 'workflow_dispatch'", save['if'])
+        self.assertIn("github.ref == 'refs/heads/main'", save['if'])
 
     def test_fast_guards_use_read_only_merge_checkouts_and_scope_go(self):
         path = Path(__file__).resolve().parents[2] / '.github/workflows/pr-fast-guards.yml'
