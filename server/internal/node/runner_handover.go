@@ -744,7 +744,7 @@ type runnerAdoption struct {
 // its runtime (runnerRuntime.restore) and put in the keeper for keeper.adopt; one that finished with evidence is
 // rebuilt too when its runner still answers, so the end of its answer is replayed, and released otherwise. A failed
 // Resume leaves the generation for the image the update watchdog restores (confirmation is refused meanwhile); a
-// failed TakeBack is final (salvageRunnerHandover). Only a resident Node calls it, at the start of Serve.
+// failed TakeBack is final (handover.RunnerRecovery). Only a resident Node calls it, at the start of Serve.
 func (n runnerAdoption) install() {
 	runnerHandover.Lock()
 	pending := runnerHandover.pending
@@ -759,26 +759,14 @@ func (n runnerAdoption) install() {
 	store := handover.NewStore(runnerHandoverStoreDir(n.dir))
 	hooks := &runnerHooks{}
 	snap := pending.snap
-	report := sessionhost.Report{Update: snap.Update, Generation: snap.Generation, Outcome: sessionhost.OutcomeRefused}
-	opts := []handover.Option{handover.WithInstance(n.version)}
-	if verify := handover.VerifyFaultHook(); verify != nil { // fault injection for drills and tests; nil unless the explicit env is set
-		opts = append(opts, handover.WithVerify(verify))
+	recovery := handover.RunnerRecovery{
+		Host: host, Logf: n.logf, Short: short, Retire: func(conv string) { retireRunnerRecord(n.dir, conv) },
+		Retry: func() (*handover.Coordinator, error) {
+			hooks := &runnerHooks{}
+			return handover.New(store, []sessionhost.Host{host}, hooks, hooks, handover.WithInstance(n.version))
+		},
 	}
-	var attached []sessionhost.Attached
-	c, err := handover.New(store, n.hosts(host, snap), hooks, hooks, opts...)
-	if err == nil && pending.unpublished {
-		snap, err = store.RecoverPending(snap.Generation - 1)
-	}
-	if err == nil {
-		if pending.resume {
-			report, attached, err = c.Resume(ctx, snap.Generation)
-		} else {
-			report, attached, err = c.TakeBack(ctx, snap.Generation)
-			if err != nil && !errors.Is(err, handover.ErrCommit) {
-				report, attached, snap, err = n.salvageRunnerHandover(ctx, c, store, host, snap, report, err)
-			}
-		}
-	}
+	report, attached, snap, err := recovery.Adopt(ctx, store, snap, pending.resume, pending.unpublished, n.version, n.hosts(host, snap), hooks, hooks)
 	accounted := map[string]bool{}
 	if err != nil {
 		n.logf("runner handover: generation %d not taken over (%s at %s): %v", snap.Generation, report.Outcome, report.FailedStage, err)
@@ -846,94 +834,6 @@ func (n runnerAdoption) install() {
 	}
 	runnerHandover.report = &report
 	runnerHandover.Unlock()
-}
-
-// salvageRunnerHandover finishes a take back that failed: it is final, so the sessions it could not account for are
-// released, the others are written as the same generation again and taken back once more. When it named none, or the
-// second take back fails too, every session of the generation is released and the generation closed.
-func (n runnerAdoption) salvageRunnerHandover(ctx context.Context, c *handover.Coordinator, store handover.Store, host runnerSessionHost, snap sessionhost.Snapshot, report sessionhost.Report, cause error) (sessionhost.Report, []sessionhost.Attached, sessionhost.Snapshot, error) {
-	n.logf("runner handover: take back of generation %d failed: %v; keeping what can be kept", snap.Generation, cause)
-	lost := map[sessionhost.ConvID]bool{}
-	panes := map[sessionhost.ConvID]bool{} // herdr panes: herdr keeps them, so they are never released here
-	for _, e := range append(slices.Clone(snap.Entries), snap.Companions...) {
-		if isPTYEntry(e) {
-			panes[e.Conv] = true
-		}
-	}
-	// With herdr panes in the take back an unexpected entry may be a pane herdr holds: only the runners the stdio host
-	// lists are released.
-	runners := map[sessionhost.ConvID]bool{}
-	if len(panes) > 0 {
-		if listed, lerr := host.List(ctx); lerr == nil {
-			for _, h := range listed {
-				runners[h.Conv] = true
-			}
-		}
-	}
-	for i, conv := range append(slices.Clone(report.Missing), report.Unexpected...) {
-		lost[conv] = true
-		if panes[conv] || (len(panes) > 0 && i >= len(report.Missing) && !runners[conv]) {
-			continue
-		}
-		retireRunnerRecord(n.dir, string(conv))
-		if err := host.Release(ctx, sessionhost.Ref{Conv: conv, Impl: sessionhost.ImplNodeRunner}, "not accounted for"); err != nil {
-			n.logf("runner conv=%s: release: %v", short(string(conv)), err)
-		}
-	}
-	// Only a take back that named what it could not account for is worth another try without those sessions; one that
-	// failed otherwise (a digest or generation mismatch, a host that could not be listed) would fail the same way again.
-	err := errors.New("nothing to leave out, so not tried again")
-	if len(lost) > 0 {
-		// The second try takes back the headless sessions alone: a herdr pane needs nothing taken back, and one the first
-		// try could not account for may still be listed by herdr, which would fail the second try the same way.
-		drop := func(e sessionhost.Hosted) bool { return lost[e.Conv] || panes[e.Conv] }
-		again := snap
-		again.Entries = slices.DeleteFunc(slices.Clone(snap.Entries), drop)
-		again.Companions = slices.DeleteFunc(slices.Clone(snap.Companions), drop)
-		retry := c
-		err = nil
-		if len(panes) > 0 {
-			hooks := &runnerHooks{}
-			retry, err = handover.New(store, []sessionhost.Host{host}, hooks, hooks, handover.WithInstance(n.version))
-		}
-		var written sessionhost.Snapshot
-		if err == nil {
-			written, err = store.Write(again)
-			if err != nil {
-				// Failed to publish the reduced set. The surviving readers
-				// still belong to the pending generation.
-				return report, nil, snap, fmt.Errorf("%w: %w", handover.ErrPublish, err)
-			}
-		}
-		if err == nil {
-			var retried sessionhost.Report
-			var attached []sessionhost.Attached
-			retried, attached, err = retry.TakeBack(ctx, written.Generation)
-			if errors.Is(err, handover.ErrCommit) {
-				return report, nil, written, err
-			}
-			if err == nil {
-				retried.Missing = append(retried.Missing, report.Missing...)
-				retried.Unexpected = append(retried.Unexpected, report.Unexpected...)
-				retried.Before = report.Before
-				retried.Cause = cause.Error()
-				return retried, attached, written, nil
-			}
-		}
-	}
-	for _, e := range append(slices.Clone(snap.Entries), snap.Companions...) {
-		if panes[e.Conv] {
-			continue
-		}
-		retireRunnerRecord(n.dir, string(e.Conv))
-		if rerr := host.Release(ctx, e.Ref(), "take back failed"); rerr != nil {
-			n.logf("runner conv=%s: release: %v", short(string(e.Conv)), rerr)
-		}
-	}
-	if cerr := store.Commit(snap.Generation); cerr != nil {
-		n.logf("runner handover: close generation %d: %v", snap.Generation, cerr)
-	}
-	return report, nil, snap, fmt.Errorf("%w; taking back the rest: %w", cause, err)
 }
 
 // counts: every runner the transaction counted, and the ones accounted for: taken over by this image (or finished
