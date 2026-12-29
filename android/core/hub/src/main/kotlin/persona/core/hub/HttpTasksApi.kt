@@ -80,6 +80,8 @@ import persona.core.contracts.generated.ExtensionViewChangedError
 
 private const val START_ANSWER_READ_TIMEOUT_SECONDS = 30L
 private const val TODO_REVISION_FEATURE = "todo_revision"
+/** The hub hello aggregate lists Core Task contracts only when every connected manager offers them. */
+private const val TASKS_CONTRACTS_FEATURE = "tasks_contracts_v1"
 private const val TODO_REVISION_HEADER = "X-Persona-Todos-Revision"
 internal const val TASKS_REVISION_HEADER = "X-Persona-Tasks-Revision"
 internal const val TASKS_OWNER_ROWS_HEADER = "X-Persona-Tasks-Owner-Rows"
@@ -400,6 +402,20 @@ class HttpTasksApi internal constructor(
     ) {
         is StreamGetResult.Ok -> result.value to result.revision
         is StreamGetResult.NotModified -> error("Unexpected 304 without If-None-Match")
+    }
+
+    /** Whether the current hello advertises the Core Task read contract (and therefore the task routes). */
+    private fun coreContractsDeclared(): Boolean =
+        features?.value?.contains(TASKS_CONTRACTS_FEATURE) == true
+
+    /**
+     * Discards state taken from the legacy `/todos` ledger once the hub declares the Core Task contract: its revision,
+     * cursors and per-id legacy source marks are incompatible with the new routes. Called under [todosFetchLock].
+     * Row data in [knownTodos] is kept and re-stamped by the next list/detail read.
+     */
+    private fun retireLegacyStateLocked() {
+        cachedTodoList = null
+        taskDomains.entries.removeIf { it.value == TaskDomain.LEGACY }
     }
 
     private suspend fun isRevisionCurrent(revision: String, core: Boolean): Pair<Boolean, Long?> = withContext(Dispatchers.IO) {
@@ -906,7 +922,14 @@ class HttpTasksApi internal constructor(
     override suspend fun todoList(): TodoListSnapshot = withContext(RequestManager("")) {
         todosFetchLock.withLock {
             val supportsRevision = features?.value?.contains(TODO_REVISION_FEATURE) == true
-            val cached = cachedTodoList
+            val coreDeclared = coreContractsDeclared()
+            var cached = cachedTodoList
+            // A legacy ledger cached before the hub advertised Core Tasks must not be revalidated through the old
+            // /todos/revision route: retire its revision, cursors and legacy source marks and fetch the task list.
+            if (cached != null && !cached.core && coreDeclared) {
+                retireLegacyStateLocked()
+                cached = null
+            }
             val revision = cached?.revision
             if (cached != null && revision != null && (cached.core || supportsRevision)) {
                 val (current, writeSeq) = isRevisionCurrent(revision, cached.core)
@@ -981,10 +1004,14 @@ class HttpTasksApi internal constructor(
 
     override suspend fun todoHistory(cursor: TodoHistoryCursor): TodoHistoryPage = withContext(RequestManager("")) {
         val core = cachedTodoList?.core == true
-        if (!core) return@withContext legacyTodoHistory(cursor)
+        val coreDeclared = coreContractsDeclared()
+        if (!core && !coreDeclared) return@withContext legacyTodoHistory(cursor)
         try {
+            // A cursor from the legacy ledger is not a valid task-page position. With Core advertised but no core
+            // ledger cached yet, restart the closed history at its first page instead of replaying the old cursor.
+            val pageCursor = if (core) cursor.cursor else null
             val result = streamGetConditional(
-                path("tasks", query = coreListQuery(cursor.cursor, filter = "closed", limit = TODO_CLOSED_LIMIT)),
+                path("tasks", query = coreListQuery(pageCursor, filter = "closed", limit = TODO_CLOSED_LIMIT)),
                 CoreTaskPageWire.serializer(),
                 extraHeaders = managerHeaders(cursor.manager),
                 revisionHeader = TASKS_REVISION_HEADER,
@@ -1047,7 +1074,10 @@ class HttpTasksApi internal constructor(
             listOf(null) + olderOwners.filterNot { it == defaultManager }.distinct()
         }
         var offline: HubFailure? = null
-        var legacy = knownDomain == TaskDomain.LEGACY
+        // A legacy source mark is stale once the hub declares Core Task routes: probe the new detail routes first and
+        // only select the legacy detail after a provable pre-handler miss. A hub that never declared the contract keeps
+        // reading the legacy row directly.
+        var legacy = knownDomain == TaskDomain.LEGACY && !coreContractsDeclared()
         for (manager in managers) {
             val owner = manager ?: knownManager
             if (!legacy && knownDomain != TaskDomain.PERSONAL) {
@@ -1349,7 +1379,13 @@ class HttpTasksApi internal constructor(
      * legacy twin, and no write has been issued at this point.
      */
     private suspend fun resolveWriteDomain(id: String): TaskDomain {
-        taskDomains[id]?.let { return it }
+        val cachedDomain = taskDomains[id]
+        if (cachedDomain != null) {
+            // A legacy source mark predating the Core capability declaration is not authoritative: re-resolve on
+            // the new routes; only a provable pre-handler miss selects the legacy twin.
+            if (cachedDomain != TaskDomain.LEGACY || !coreContractsDeclared()) return cachedDomain
+            taskDomains.remove(id)
+        }
         when (knownTodos[id]?.itemType) {
             "personal" -> return TaskDomain.PERSONAL.also { taskDomains[id] = it }
             "task" -> return TaskDomain.TASK.also { taskDomains[id] = it }
@@ -1418,7 +1454,7 @@ class HttpTasksApi internal constructor(
                     headers = managerHeaders(owner),
                 )
                 TaskDomain.LEGACY -> call(
-                    legacyTodoPath(*legacySegments.toTypedArray()),
+                    path(*legacySegments.toTypedArray()),
                     method,
                     body,
                     headers = managerHeaders(owner),

@@ -15,11 +15,13 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import persona.core.contracts.TodoDue
 import persona.core.contracts.api.AssistantManagerChoice
+import persona.core.contracts.api.TodoHistoryCursor
 import persona.core.domain.tasks.buildOverviewSnapshot
 import okhttp3.mockwebserver.MockWebServer
 import java.time.Instant
@@ -36,7 +38,10 @@ class TaskDomainMigrationHttpTest {
 
     @After fun clearManagers() = resetManagers()
 
-    private fun apiFor(server: MockWebServer): HttpTasksApi {
+    private fun apiFor(
+        server: MockWebServer,
+        features: MutableStateFlow<Set<String>> = MutableStateFlow(emptySet()),
+    ): HttpTasksApi {
         val http = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
         return HttpTasksApi({ path, method, body, options ->
             val requestBody = body?.toString()?.toRequestBody("application/json".toMediaType())
@@ -44,7 +49,7 @@ class TaskDomainMigrationHttpTest {
                 options.headers.forEach { (key, value) -> header(key, value) }
             }.build()
             http.newCall(request).execute()
-        }, MutableStateFlow(emptySet()))
+        }, features)
     }
 
     private fun RecordingServer(respond: (RecordedRequest) -> MockResponse): Pair<MockWebServer, MutableList<Seen>> {
@@ -358,6 +363,165 @@ class TaskDomainMigrationHttpTest {
                 afterAbsence.todos.map { row -> row.id },
             )
             assertEquals(3, personalReads)
+        }
+    }
+
+    @Test fun legacyListCacheIsRetiredAfterContractsAreAnnounced() = runBlocking {
+        val features = MutableStateFlow(setOf("todo_revision"))
+        var upgraded = false
+        var closedCalls = 0
+        val (server, seen) = RecordingServer { request ->
+            when (path(request)) {
+                "/api/v1/tasks" -> when {
+                    upgraded && request.requestUrl?.queryParameter("filter") == "closed" -> {
+                        closedCalls++
+                        if (closedCalls == 1) {
+                            json(
+                                """{"tasks":[{"id":"hist","done_at":"2026-12-01T00:00:00Z"}],"next_cursor":"new-next"}""",
+                                ownerRows = true,
+                            )
+                        } else {
+                            json("""{"tasks":[]}""", ownerRows = true)
+                        }
+                    }
+                    upgraded -> json("""{"tasks":[]}""", ownerRows = true)
+                    else -> json("""{"tasks":[]}""") // no owner_rows marker: older Hub
+                }
+                "/api/v1/todos" -> json(
+                    """{"todos":[{"id":"old1","title":"Old"}],"closed_next_cursor":"old-cursor","closed_has_more":true}""",
+                ).setHeader("X-Persona-Todos-Revision", "rev-old")
+                "/api/v1/modules/personal-todos/items" -> json("""{"items":[]}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it, features)
+            assertEquals(listOf("old1"), api.todoList().todos.map { row -> row.id })
+            assertEquals("old-cursor", api.todoList().closedCursors.singleOrNull()?.cursor)
+
+            // The hub upgrades and now advertises Core Task contracts on its next hello.
+            upgraded = true
+            features.value = setOf("todo_revision", "tasks_contracts_v1")
+            val requestsBeforeUpgrade = seen.size
+
+            // The legacy cursor must not be replayed against the task history endpoint, and the old revision probe
+            // must not run before the new list is fetched.
+            val history = api.todoHistory(TodoHistoryCursor(null, "old-cursor"))
+            assertEquals(listOf("hist"), history.todos.map { row -> row.id })
+            val historyRequest = seen.last { it.path.startsWith("/api/v1/tasks") }
+            assertEquals("closed", historyRequest.path.substringAfter("filter=", "").substringBefore("&"))
+            assertFalse(historyRequest.path.contains("cursor="))
+            assertTrue(
+                seen.drop(requestsBeforeUpgrade).none { it.path.startsWith("/api/v1/todos") },
+            )
+
+            val refreshed = api.todoList()
+            assertTrue(refreshed.todos.none { row -> row.id == "old1" })
+            assertTrue(seen.drop(requestsBeforeUpgrade).none { it.path == "/api/v1/todos/revision" })
+            assertTrue(seen.drop(requestsBeforeUpgrade).none { it.path.startsWith("/api/v1/todos?") })
+        }
+    }
+
+    @Test fun legacyMarkedDetailIsReadFromTasksAfterContractsAnnounced() = runBlocking {
+        val features = MutableStateFlow(setOf("todo_revision"))
+        var upgraded = false
+        val (server, seen) = RecordingServer { request ->
+            when {
+                path(request) == "/api/v1/tasks" -> json("""{"tasks":[]}""")
+                path(request) == "/api/v1/todos" -> json(
+                    """{"todos":[{"id":"old1","title":"Old","done_at":"2026-12-01T00:00:00Z"}]}""",
+                ).setHeader("X-Persona-Todos-Revision", "rev-old")
+                upgraded && path(request) == "/api/v1/tasks/old1" ->
+                    json("""{"task":{"id":"old1","title":"New"}}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it, features)
+            api.todoList()
+            upgraded = true
+            features.value = setOf("tasks_contracts_v1")
+            val row = api.todo("old1")
+            assertEquals("New", row?.title)
+            assertTrue(seen.any { it.method == "GET" && it.path == "/api/v1/tasks/old1" })
+            assertTrue(seen.none { it.path == "/api/v1/todos/old1" })
+        }
+    }
+
+    @Test fun legacyMarkedWriteIsResolvedAndSentToTasksAfterContractsAnnounced() = runBlocking {
+        val features = MutableStateFlow(setOf("todo_revision"))
+        var upgraded = false
+        val (server, seen) = RecordingServer { request ->
+            when {
+                path(request) == "/api/v1/tasks" -> json("""{"tasks":[]}""")
+                path(request) == "/api/v1/todos" -> json(
+                    """{"todos":[{"id":"old1","title":"Old"}]}""",
+                ).setHeader("X-Persona-Todos-Revision", "rev-old")
+                upgraded && request.method == "GET" && path(request) == "/api/v1/tasks/old1" ->
+                    json("""{"task":{"id":"old1","title":"Old"}}""")
+                upgraded && request.method == "PATCH" && path(request) == "/api/v1/tasks/old1" ->
+                    json("""{"task":{"id":"old1","title":"Renamed"}}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it, features)
+            api.todoList()
+            upgraded = true
+            features.value = setOf("tasks_contracts_v1")
+            val updated = api.patchTodo("old1", title = "Renamed")
+            assertEquals("Renamed", updated.title)
+            assertTrue(seen.any { it.method == "GET" && it.path == "/api/v1/tasks/old1" })
+            assertTrue(seen.any { it.method == "PATCH" && it.path == "/api/v1/tasks/old1" })
+            assertTrue(seen.none { it.path.startsWith("/api/v1/todos/") })
+        }
+    }
+
+    @Test fun knownOlderServerKeepsLegacyRevisionHistoryDetailAndWriteRoutes() = runBlocking {
+        val features = MutableStateFlow(setOf("todo_revision"))
+        val (server, seen) = RecordingServer { request ->
+            when (path(request)) {
+                "/api/v1/tasks" -> json("""{"tasks":[]}""")
+                "/api/v1/todos" -> json(
+                    """{"todos":[{"id":"old1","title":"Old"}]}""",
+                ).setHeader("X-Persona-Todos-Revision", "rev-old")
+                "/api/v1/todos/old1" -> when (request.method) {
+                    "GET" -> json("""{"todo":{"id":"old1","title":"Old"}}""")
+                    "PATCH" -> json("""{"todo":{"id":"old1","title":"Renamed"}}""")
+                    else -> error(404, "unexpected_route", request.path.orEmpty())
+                }
+                "/api/v1/todos/revision" -> json("", 200)
+                    .setHeader("X-Persona-Todos-Revision", "rev-new")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it, features)
+            api.todoList()
+            assertEquals("Old", api.todo("old1")?.title)
+            assertTrue(seen.none { it.path == "/api/v1/tasks/old1" })
+            assertEquals("Renamed", api.patchTodo("old1", title = "Renamed").title)
+            assertTrue(seen.any { it.method == "PATCH" && it.path == "/api/v1/todos/old1" })
+            assertTrue(seen.none { it.method == "PATCH" && it.path.startsWith("/api/v1/tasks/") })
+        }
+    }
+
+    @Test fun createOnOldServerRetriesLegacyOnceWithoutDuplicating() = runBlocking {
+        val (server, seen) = RecordingServer { request ->
+            when {
+                path(request) == "/api/v1/tasks" ->
+                    error(404, "not_found", "Not Found")
+                path(request) == "/api/v1/todos" ->
+                    json("""{"todo":{"id":"old-new","title":"Milk"}}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it)
+            val created = api.createTodo("Milk", "", null)
+            assertEquals("old-new", created.id)
+            assertEquals(1, seen.count { it.method == "POST" && it.path == "/api/v1/tasks" })
+            assertEquals(1, seen.count { it.method == "POST" && it.path == "/api/v1/todos" })
         }
     }
 }
