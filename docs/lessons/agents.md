@@ -1,5 +1,11 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Check both sides of an enforced read-only launch (#48865)
+
+A runtime can enforce a sandbox and still treat `default` as writable. Check the launcher's advertised modes,
+the exact start and follow-up requests, and the mode the node accepts back. Exercise a resume with only
+`resume` on the wire. Supplying a fresh `session_id` in the fixture can hide a second worker and lost history.
+
 ## A meeting update can finish silently (#48850)
 
 Antigravity can return a successful `end_turn` with only whitespace when a room update asks for silence.
@@ -90,6 +96,12 @@ to the plain command in its private start file and respect explicit choices, inc
 The CLI can still refuse access and paint its usual footer. Look for the current warning before typing and while
 confirming an unacknowledged submission. A refused start and an uncertain paste need different recovery text.
 Never include the account diagnostic in that text.
+
+## A runtime launcher can have no shell command (#48874)
+
+Without `caps.check`, a health probe uses the login shell even when the runtime owns starts. A missing
+command can then exclude a working launcher from retries. Exercise the registered name with an authenticated
+model turn and check that the probe leaves no conversation, worker or active provider request behind.
 
 ## Run companion fixtures with and without the runtime package (#34520)
 
