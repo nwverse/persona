@@ -841,7 +841,7 @@ func (h *handedTask) sendFailed(ctx context.Context, s *Service, err error) erro
 	}
 	if rerr := s.removeTodo(context.WithoutCancel(ctx), h.todo.ID); rerr != nil {
 		s.logf("agent_send: take back task %s: %v", h.todo.ID, rerr)
-		s.dropAdoption(ctx, h.todo.ID, err)
+		s.dropAdoption(context.WithoutCancel(ctx), h.todo.ID, err)
 		return fmt.Errorf("%w (task %s was closed again)", err, h.todo.ID)
 	}
 	return fmt.Errorf("%w (no task was made)", err)
