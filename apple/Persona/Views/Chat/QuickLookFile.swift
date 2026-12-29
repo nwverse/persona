@@ -212,6 +212,13 @@ final class FileThumbnails {
 
     func cached(_ key: String) -> UIImage? { images.object(forKey: key as NSString) }
 
+    /// Settings › Storage cleared the files: drop the decoded copies and retry state too.
+    func clearMemory() {
+        images.removeAllObjects()
+        failed.removeAll()
+        checked.removeAll()
+    }
+
     /// The thumbnail of a listed file, `side` points on its long edge; nil when there is none (and not asked again).
     func thumbnail(_ ref: FileRef, size: Int64, modified: Date?, side: CGFloat, scale: CGFloat, api: APIClient) async -> UIImage? {
         let key = Self.key(group: ref.group, machine: ref.machineID, path: ref.path, size: size, modified: modified)
