@@ -45,6 +45,16 @@ class WakeWordKwsTest {
     }
 
     @Test
+    fun lowercaseInitialBeatsUppercaseLetterTokenInBundledVocabulary() {
+        val compiler = compiler()
+        val result = compiler.compilePhrase("助理")
+
+        assertTrue(result.errors.joinToString { it.message }, result.isSuccess)
+        val tokens = result.phrases.single().tokens
+        assertEquals(listOf("zh", "ù", "l", "ǐ"), tokens)
+    }
+
+    @Test
     fun unknownPinyinTokenAndUnmappedCharacterAreStructuredFailures() {
         val compiler = compiler()
 

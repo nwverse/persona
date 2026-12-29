@@ -10,8 +10,8 @@ import kotlinx.coroutines.launch
 import persona.spacepro.voice.BargeInController
 
 internal const val CACHED_GREETING_TIMEOUT_MS = 5_000L
-internal const val TTS_INITIALIZATION_TIMEOUT_MS = 1_500L
-internal const val TTS_UTTERANCE_TIMEOUT_MS = 4_000L
+internal const val TTS_INITIALIZATION_TIMEOUT_MS = 8_000L
+internal const val TTS_UTTERANCE_TIMEOUT_MS = 8_000L
 
 /** The final audible tier, or interruption when the host explicitly stops the greeting. */
 enum class WakeGreetingPlayResult {
@@ -79,7 +79,7 @@ class WakeGreetingPlayer internal constructor(
         bargeIn = ControllerWakeGreetingBargeIn(bargeIn),
         fallbackCue = fallbackCue,
         cachedEngineFactory = { MediaPlayerGreetingEngine(scope) },
-        offlineEngineFactory = { AndroidTextToSpeechGreetingEngine(context.applicationContext, scope) },
+        offlineEngineFactory = { SherpaOnnxOfflineGreetingEngine(context.applicationContext, scope) },
     )
 
     private val lock = Any()

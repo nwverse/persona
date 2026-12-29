@@ -333,7 +333,14 @@ class ChineseWakePhraseCompiler(
                 if (trimmed.isEmpty() || trimmed.startsWith('#')) return@forEach
                 val token = trimmed.split(WHITESPACE, limit = 2).firstOrNull().orEmpty()
                 if (token.isEmpty()) return@forEach
-                byCanonical.putIfAbsent(canonical(token), token)
+                val key = canonical(token)
+                val existing = byCanonical[key]
+                // Prefer lowercase pinyin tokens over uppercase English letter tokens (e.g. 'l' over 'L').
+                if (existing == null ||
+                    (existing != existing.lowercase(Locale.ROOT) && token == token.lowercase(Locale.ROOT))
+                ) {
+                    byCanonical[key] = token
+                }
             }
         }
 

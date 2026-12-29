@@ -15,7 +15,7 @@ internal class ResidentCuePlayer(
     private val bargeIn: BargeInController,
 ) {
     private val generator: ToneGenerator? by lazy {
-        runCatching { ToneGenerator(AudioManager.STREAM_NOTIFICATION, VOLUME_PERCENT) }.getOrNull()
+        runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, VOLUME_PERCENT) }.getOrNull()
     }
 
     private val cache = VoiceCueCache<Int>(

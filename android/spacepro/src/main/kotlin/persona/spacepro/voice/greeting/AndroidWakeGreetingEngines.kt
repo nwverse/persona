@@ -2,15 +2,26 @@ package persona.spacepro.voice.greeting
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.util.Log
+import com.k2fsa.sherpa.onnx.GeneratedAudio
+import com.k2fsa.sherpa.onnx.OfflineTts
+import com.k2fsa.sherpa.onnx.OfflineTtsConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import java.io.File
+import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** All blocking native calls run on IO; completion listeners only update the state machine. */
@@ -209,6 +220,225 @@ internal class AndroidTextToSpeechGreetingEngine(
 }
 
 private fun speechAudioAttributes(): AudioAttributes = AudioAttributes.Builder()
-    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+    .setUsage(AudioAttributes.USAGE_MEDIA)
     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
     .build()
+
+/**
+ * On-device Chinese TTS backed by the bundled sherpa-onnx VITS model, for headsets like PICO Space Pro
+ * that ship without an Android system TTS engine. Falls back to Android TextToSpeech if assets are absent.
+ */
+internal class SherpaOnnxOfflineGreetingEngine(
+    context: Context,
+    private val scope: CoroutineScope,
+) : OfflineGreetingEngine {
+    private val applicationContext = context.applicationContext
+    private val lock = Any()
+    private val finished = AtomicBoolean(false)
+    @Volatile
+    private var stopped = false
+    private var track: AudioTrack? = null
+    private var fallbackTts: AndroidTextToSpeechGreetingEngine? = null
+    private var completion: ((Boolean) -> Unit)? = null
+
+    override fun start(text: String, onReady: () -> Unit, onFinished: (Boolean) -> Unit): Boolean {
+        completion = onFinished
+        val _ = scope.launch(Dispatchers.IO) {
+            if (stopped || finished.get()) return@launch
+            val generated = runCatching {
+                SherpaOnnxTtsRuntime.synthesize(applicationContext, text)
+            }.onFailure { error ->
+                val _ = runCatching { Log.w(TAG, "sherpa_tts_failed: ${error.message ?: error.javaClass.simpleName}") }
+            }.getOrNull()
+
+            if (stopped || finished.get()) return@launch
+            if (generated == null || generated.samples.isEmpty() || generated.sampleRate <= 0) {
+                startAndroidFallback(text, onReady, onFinished)
+                return@launch
+            }
+
+            val pcm = floatToPcm16(generated.samples)
+            val byteSize = pcm.size * 2
+            val audioTrack = runCatching {
+                AudioTrack.Builder()
+                    .setAudioAttributes(speechAudioAttributes())
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(generated.sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build(),
+                    )
+                    .setBufferSizeInBytes(byteSize.coerceAtLeast(4_096))
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+            }.getOrNull()
+            if (audioTrack == null || audioTrack.state != AudioTrack.STATE_INITIALIZED) {
+                val _ = runCatching { audioTrack?.release() }
+                complete(false)
+                return@launch
+            }
+
+            val accepted = synchronized(lock) {
+                if (stopped || finished.get()) return@synchronized false
+                track = audioTrack
+                true
+            }
+            if (!accepted) {
+                releaseAsync(audioTrack)
+                return@launch
+            }
+
+            val written = runCatching { audioTrack.write(pcm, 0, pcm.size) }.getOrDefault(-1)
+            if (written <= 0) {
+                complete(false)
+                return@launch
+            }
+            onReady()
+            val started = runCatching {
+                audioTrack.play()
+                true
+            }.getOrDefault(false)
+            if (!started) {
+                complete(false)
+                return@launch
+            }
+
+            val durationMs = ((pcm.size * 1_000L) / generated.sampleRate).coerceIn(200L, 7_500L) + 180L
+            delay(durationMs)
+            complete(true)
+        }
+        return true
+    }
+
+    private fun startAndroidFallback(
+        text: String,
+        onReady: () -> Unit,
+        onFinished: (Boolean) -> Unit,
+    ) {
+        val delegate = AndroidTextToSpeechGreetingEngine(applicationContext, scope)
+        val accepted = synchronized(lock) {
+            if (stopped || finished.get()) return@synchronized false
+            fallbackTts = delegate
+            true
+        }
+        if (!accepted) {
+            delegate.stop()
+            return
+        }
+        val ok = delegate.start(text, onReady) { success ->
+            synchronized(lock) { fallbackTts = null }
+            if (finished.compareAndSet(false, true)) onFinished(success)
+        }
+        if (!ok) complete(false)
+    }
+
+    override fun stop() {
+        stopped = true
+        if (!finished.compareAndSet(false, true)) return
+        val (activeTrack, activeFallback) = synchronized(lock) {
+            val t = track.also { track = null }
+            val f = fallbackTts.also { fallbackTts = null }
+            t to f
+        }
+        activeTrack?.let(::releaseAsync)
+        activeFallback?.stop()
+    }
+
+    private fun complete(success: Boolean) {
+        if (!finished.compareAndSet(false, true)) return
+        val activeTrack = synchronized(lock) { track.also { track = null } }
+        activeTrack?.let(::releaseAsync)
+        completion?.invoke(success)
+    }
+
+    private fun releaseAsync(audioTrack: AudioTrack) {
+        val _ = scope.launch(Dispatchers.IO) {
+            val _ = runCatching { audioTrack.stop() }
+            val _ = runCatching { audioTrack.release() }
+        }
+    }
+
+    private fun floatToPcm16(samples: FloatArray): ShortArray = ShortArray(samples.size) { index ->
+        val clamped = samples[index].coerceIn(-1.0f, 1.0f)
+        (clamped * Short.MAX_VALUE).toInt().toShort()
+    }
+
+    private companion object {
+        const val TAG = "PersonaResident"
+    }
+}
+
+private object SherpaOnnxTtsRuntime {
+    private const val ASSET_DIR = "tts/vits-icefall-zh-aishell3" // i18n-ignore: asset path
+    private const val CACHE_DIR = "tts/vits-icefall-zh-aishell3-v1" // i18n-ignore: asset path
+    private const val DEFAULT_SPEAKER_ID = 10
+    private const val DEFAULT_SPEED = 1.05f
+    private const val MAX_CACHE_ENTRIES = 16
+
+    private val initLock = Any()
+    private val genLock = Any()
+    @Volatile
+    private var tts: OfflineTts? = null
+    private val audioCache = ConcurrentHashMap<String, GeneratedAudio>()
+
+    fun synthesize(context: Context, text: String): GeneratedAudio? {
+        audioCache[text]?.let { return it }
+        val engine = getOrCreate(context) ?: return null
+        val generated = synchronized(genLock) {
+            audioCache[text]?.let { return@synchronized it }
+            engine.generate(text = text, sid = DEFAULT_SPEAKER_ID, speed = DEFAULT_SPEED)
+        }
+        if (generated.samples.isNotEmpty() && generated.sampleRate > 0) {
+            if (audioCache.size >= MAX_CACHE_ENTRIES) audioCache.clear()
+            audioCache[text] = generated
+            return generated
+        }
+        return null
+    }
+
+    private fun getOrCreate(context: Context): OfflineTts? {
+        tts?.let { return it }
+        return synchronized(initLock) {
+            tts?.let { return@synchronized it }
+            val dir = prepareModelDir(context) ?: return@synchronized null
+            val config = OfflineTtsConfig(
+                model = OfflineTtsModelConfig(
+                    vits = OfflineTtsVitsModelConfig(
+                        model = File(dir, "model.onnx").absolutePath,
+                        lexicon = File(dir, "lexicon.txt").absolutePath,
+                        tokens = File(dir, "tokens.txt").absolutePath,
+                    ),
+                    numThreads = 2,
+                    debug = false,
+                    provider = "cpu",
+                ),
+            )
+            OfflineTts(null, config).also { tts = it }
+        }
+    }
+
+    private fun prepareModelDir(context: Context): File? {
+        val names = context.assets.list(ASSET_DIR)?.toSet().orEmpty()
+        val required = listOf("model.onnx", "lexicon.txt", "tokens.txt") // i18n-ignore: asset names
+        if (!required.all { it in names }) return null
+        val destination = File(context.filesDir, CACHE_DIR).apply { val _ = mkdirs() }
+        for (name in required) {
+            val target = File(destination, name)
+            if (target.isFile && target.length() > 0L) continue
+            val temp = File(destination, "$name.tmp")
+            context.assets.open("$ASSET_DIR/$name").use { input ->
+                temp.outputStream().use { output ->
+                    val _ = input.copyTo(output)
+                }
+            }
+            if (!temp.renameTo(target)) {
+                val _ = target.delete()
+                if (!temp.renameTo(target)) {
+                    throw IOException("Could not install TTS asset $name")
+                }
+            }
+        }
+        return destination
+    }
+}
