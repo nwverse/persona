@@ -220,7 +220,7 @@ func TestEvidenceBackfillReadOnlyVerifyKeepsColdKeepAndFiles(t *testing.T) {
 	if err := reopened.Close(); err != nil {
 		t.Fatal(err)
 	}
-	afterVerifyFiles := snapshotStateTree(t, filepath.Join(f.backupRoot, "state"))
+	afterVerifyFiles := snapshotStateTree(t, f.stateDir)
 	if len(beforeVerifyFiles) != len(afterVerifyFiles) {
 		t.Fatalf("read-only verification changed file count %d -> %d", len(beforeVerifyFiles), len(afterVerifyFiles))
 	}
@@ -538,7 +538,7 @@ func newStagedBackfillFixture(t *testing.T) *stagedBackfillFixture {
 	evHot.N = 20
 	st.PutNewEntry(&entry.Entry{
 		ID: "e-hot-synthetic", Facet: entry.Interaction, Grain: entry.Action,
-		Text: "synthetic recent hot entry for preservation audit", Status: entry.Candidate,
+		Text: "synthetic recent hot entry for preservation audit", Status: entry.Stable,
 		Origin: entry.Behavior, Domain: entry.Work, Count: 1,
 		First: "2026-12-29", Last: "2026-12-29", ActiveDays: []string{"2026-12-29"},
 		Kinds: []string{entry.SrcChat}, Evidence: []entry.Evidence{evHot, func() entry.Evidence {

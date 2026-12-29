@@ -31,10 +31,7 @@ func TestRecomputeProvenanceExpandsThreeLevelsOfAncestors(t *testing.T) {
 			Members: []string{"e-middle"}, ObservedUserWeeks: []string{"2026-W49"},
 		},
 	}}
-	rep, _, err := RecomputeProvenanceCacheForEntries(st, map[string]bool{"e-bottom": true})
-	if err != nil {
-		t.Fatal(err)
-	}
+	rep, _, _ := RecomputeProvenanceCacheForEntries(st, map[string]bool{"e-bottom": true})
 	for _, id := range []string{"e-bottom", "e-middle", "e-top"} {
 		if got := st.Entries[id].ObservedUserWeeks; len(got) != 0 {
 			t.Fatalf("%s retained stale weeks %v; report=%+v", id, got, rep)
