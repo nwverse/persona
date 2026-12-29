@@ -474,7 +474,11 @@ func TestDiskSummaryPrivacyBlockAndRetry(t *testing.T) {
 		t.Fatal("clean revision was not available for delivery")
 	}
 	sourceEventHead(t, e, 2)
-	if !slices.Equal(logs, []string{"kb: project=bridge reason=summary_privacy_check"}) {
-		t.Fatal("expected only the project identifier and privacy block reason in the log")
+	want := []string{
+		"kb: retain position=1 status=sensitive",
+		"kb: project=bridge reason=summary_privacy_check",
+	}
+	if !slices.Equal(logs, want) {
+		t.Fatal("expected the retain outcome and a project privacy diagnostic without content")
 	}
 }
