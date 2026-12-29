@@ -35,7 +35,7 @@ func HandoffLeader(origin string, agrees bool, leader func(context.Context, stri
 func ResolveHandoffProject(ctx context.Context, host Host, explicit, machine, dir string, leader func(context.Context) string) (project string, directionRequired bool) {
 	e, err := host.Knowledge(ctx)
 	if err != nil || e == nil || e.Store == nil {
-		return "", false
+		return strings.TrimSpace(explicit), false // an unavailable store must not drop the project the task names
 	}
 	var slugs []string
 	if dir = strings.TrimSpace(dir); machine != "" && dir != "" {
