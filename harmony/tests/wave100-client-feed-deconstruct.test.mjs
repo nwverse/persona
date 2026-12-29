@@ -53,16 +53,21 @@ test('Wave 100: observable façades retain their trace, public API and export fi
   assert.deepEqual(declarations(client, [
     'ClientModel.pairingStorageGeneration(): string | undefined {',
     'ClientModel.isHealthModuleAllowed(): boolean {',
+    'ClientModel.isLiveObservedDecision(decision: Decision): boolean {',
+    'ClientModel.liveObservedSnapshotsForIds(ids: ReadonlySet<string>): QuickApprovalCardSnapshot[] {',
+    'ClientModel.pendingDecisionsForIds(ids: ReadonlySet<string>): Decision[] {',
     'ClientModel.sidebarEnabled(): string[] {',
     'ClientModel.supportsSidebarVisibilityV2(): boolean {',
     'ClientModel.canEditSidebarVisibilityV2(): boolean {',
     'ClientModel.setSidebarEnabled(key: string, enabled: boolean): Promise<boolean> {',
     'ClientModel.resetSidebarVisibility(): Promise<boolean> {',
+    'ClientModel.placementRegionActionVisible(regionId: string, id: string): boolean {',
     'ClientModel.async applyOverallRecommendation(plan: UIPlacementPlan | undefined, selectedKeys: readonly string[]): Promise<UIPlacementOverallOutcome> {',
     'ClientModel.async undoPublicProtectedPlacement(): Promise<UIPlacementUndoOutcome> {',
     'ClientModel.routinesBackgroundSeenAt(managerId: string = \'\'): string {',
+    'ClientModel.deleteAssistantConversation(row: ResourceRow): Promise<Record<string, Object> | undefined> {',
     'ClientModel.queueDraftStore(): ChatDraftStore {',
-    'ClientModel.async applyPendingWidgetTodoToggle(todoId: string, done: boolean, manager: string, claim: (proposed: string, replacing: string) => Promise<string>, admit?: () => boolean): Promise<WidgetTodoToggleResult> {'
+    'ClientModel.async applyPendingWidgetTodoToggle(todoId: string, done: boolean, manager: string, claim: (proposed: string, replacing: string) => Promise<string>, admit?: () => boolean, expectedVersion: number = -1, expectedUpdatedAt?: string, onApplied?: (version?: number, updatedAt?: string) => void): Promise<WidgetTodoToggleResult> {'
   ], ['  @Trace taskChangeRevision: number = 0;', '  @Trace revisionItemsVersion: number = 0;']), [
     [214, '8c7ac481a7ad09b80d69191b0d5d86dd7df6a012da15db2a1cb57c1a3cedd38a'],
     // Wave 108/110: modelQueue, scoped forward staging/quarantine/recovery/receipts, durable async useDemo.
