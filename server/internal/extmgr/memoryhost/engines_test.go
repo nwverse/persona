@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/negotiation"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func assertMemoryText(t *testing.T, reads []MemorySourceRead, text string) {
@@ -223,7 +224,7 @@ func TestLocalMemoryProviderRequiresLoopback(t *testing.T) {
 }
 
 func TestAllSharedProjectCompatibility(t *testing.T) {
-	caps := negotiation.Set{{Name: negotiation.MemoryEntriesContract, Methods: []negotiation.Method{{Name: extwire.MethodMemoryEntries, Contribution: "memory", Version: ContractVersion}}}}
+	caps := negotiation.Set{{Name: negotiation.MemoryEntriesContract, Methods: []negotiation.Method{{Name: extwire.MethodMemoryEntries, Contribution: "memory", Version: ContractVersion, AllSharedProjects: true}}}}
 	for _, mode := range []string{"new", "ignored", "rejected", "old-host", "empty", "dataset"} {
 		t.Run(mode, func(t *testing.T) {
 			b := memoryTestBounds()
@@ -249,7 +250,7 @@ func TestAllSharedProjectCompatibility(t *testing.T) {
 					}
 					switch mode {
 					case "rejected":
-						return errors.New("unknown field")
+						return &rpc.Error{Code: "unsupported", Message: "unsupported shared projects"}
 					case "ignored":
 						*out.(*json.RawMessage) = json.RawMessage(`{"contract_version":2,"dataset_id":"test","entries":[{"id":"global"}],"tagged":true,"has_more":false}`)
 						return nil
@@ -281,11 +282,11 @@ func TestAllSharedProjectCompatibility(t *testing.T) {
 			readMemoryEngine(ctx, caller, caps, b, Binding{Contribution: "memory", Dataset: "test", ShareQuery: true}, memorySceneRead{MemoryEntriesParams: p}, &read)
 			wantCalls, wantID := 1, "atlas"
 			switch mode {
-			case "ignored", "rejected":
+			case "rejected":
 				wantCalls = 2
 			case "new":
 				wantID = "beta"
-			case "dataset":
+			case "dataset", "ignored":
 				if read.Err == nil || calls != 1 {
 					t.Fatal(read, calls)
 				}

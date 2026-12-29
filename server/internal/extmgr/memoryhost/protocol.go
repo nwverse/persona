@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/negotiation"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryrpc"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 const ContractVersion = 2
@@ -78,7 +79,7 @@ func memoryAudience(space string, private bool) string {
 	return ext.MemoryScopeWorker
 }
 
-var errSharedProjectsUnsupported = errors.New("shared project read not acknowledged")
+var errSharedProjectsUnsupported = errors.New("shared project read unsupported")
 
 type memoryV2Caller struct {
 	Caller
@@ -103,10 +104,11 @@ func (c memoryV2Caller) Call(ctx context.Context, method string, params, out any
 		MemoryEntriesParams: p, ContractVersion: ContractVersion, Dataset: c.dataset,
 		IncludeAssistantOnly: private,
 	}, out)
-	if err != nil && p.AllSharedProjects && p.After == "" && ctx.Err() == nil {
-		return errSharedProjectsUnsupported
-	}
 	if err != nil {
+		var remote *rpc.Error
+		if p.AllSharedProjects && p.After == "" && errors.As(err, &remote) && remote.Code == wire.ErrorCodeUnsupported {
+			return errSharedProjectsUnsupported
+		}
 		return err
 	}
 	raw := *out.(*json.RawMessage)
@@ -114,9 +116,8 @@ func (c memoryV2Caller) Call(ctx context.Context, method string, params, out any
 		return ErrMemoryResponseTooLarge
 	}
 	var ack struct {
-		Version           int    `json:"contract_version"`
-		AllSharedProjects bool   `json:"all_shared_projects"`
-		Dataset           string `json:"dataset_id"`
+		Version int    `json:"contract_version"`
+		Dataset string `json:"dataset_id"`
 	}
 	if err := json.Unmarshal(raw, &ack); err != nil {
 		return errors.New("invalid memory contract response")
@@ -124,8 +125,13 @@ func (c memoryV2Caller) Call(ctx context.Context, method string, params, out any
 	if ack.Version != ContractVersion || ack.Dataset != c.dataset {
 		return errors.New("memory response does not match its negotiated contract or dataset")
 	}
-	if p.AllSharedProjects && !ack.AllSharedProjects {
-		return errSharedProjectsUnsupported
+	if p.AllSharedProjects {
+		var grant struct {
+			AllSharedProjects bool `json:"all_shared_projects"`
+		}
+		if json.Unmarshal(raw, &grant) != nil || !grant.AllSharedProjects {
+			return errors.New("shared project read not acknowledged")
+		}
 	}
 	return nil
 }
@@ -152,10 +158,13 @@ func readMemoryEngine(ctx context.Context, caller Caller, capabilities negotiati
 		return false
 	}
 	v2 := memoryV2Caller{Caller: caller, dataset: binding.Dataset, answerMost: b.AnswerMost, includeAssistantOnly: scene.includeAssistantOnly}
-	r.Pages, r.Err = readMemoryQuery(ctx, v2, &p, b, &r.Drops)
-	// Retry only an unsupported first page, under the original lease and deadline.
-	// Discard even a nonempty global-only response from a legacy v2 peer.
-	if p.AllSharedProjects && p.After == "" && errors.Is(r.Err, errSharedProjectsUnsupported) && ctx.Err() == nil {
+	// Legacy v2 peers ignore unknown fields. Keep their full deadline for
+	// the original scoped request instead of probing with a global read.
+	legacy := p.AllSharedProjects && !n.AllSharedProjects
+	if !legacy {
+		r.Pages, r.Err = readMemoryQuery(ctx, v2, &p, b, &r.Drops)
+	}
+	if legacy || errors.Is(r.Err, errSharedProjectsUnsupported) && ctx.Err() == nil {
 		p.AllSharedProjects = false
 		if b.WorkerFallbackProject != "" {
 			p.Projects = []string{b.WorkerFallbackProject}

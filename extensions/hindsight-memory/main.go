@@ -122,7 +122,7 @@ func program(client *http.Client) ext.Program {
 			"memory":   e.handleMemory,
 			"settings": settingsCheck,
 		},
-	}.WithScopedMemory(contributionID)
+	}.WithScopedMemory(contributionID).WithSharedProjectSearch()
 }
 
 func grantedEndpoint(endpoint string, network []string) bool {

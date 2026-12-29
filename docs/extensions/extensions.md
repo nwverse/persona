@@ -1893,8 +1893,12 @@ The host sends it under `assistant.agent_memory_cross_project` with `scope: "wor
 the main space and no project or topic selectors. Include the flag in cursor validation and acknowledge it
 with `all_shared_projects: true` on every page, including empty answers. Return only explicitly shared,
 uncategorized records with complete source references. The host checks the dataset and all source grants.
-If an older peer ignores or rejects the first request, the host discards that answer and retries once
-with the original task scope under the same deadline. Omission preserves the existing scope rules.
+Advertise support by setting `all_shared_projects: true` on the contribution's `memory.entries` method
+in the `memory.entries.contract` initialization capability. Go providers can chain
+`WithScopedMemory(...).WithSharedProjectSearch()`. Without this declaration, the host sends the original
+task-scoped request directly. Only an explicit `unsupported` RPC error on the first page permits a
+single task-scoped retry within the same deadline. An absent acknowledgement on an advertised read,
+a service error or a timeout fails the lookup. Ordinary reads ignore the new response field.
 
 The independent archive consumer reads verified source receipts. It uses the main space's `global` scope and
 `assistant_only` visibility for raw archive material, including chats linked to projects. It checks the current

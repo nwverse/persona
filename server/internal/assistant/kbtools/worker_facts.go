@@ -70,6 +70,13 @@ func (c *Component) WorkerSearch(store any, authorize func(context.Context) (str
 			generation = source.MemorySourcesGeneration()
 		}
 		scope := workerScope{project: project, all: c.crossProjectSearch(ctx)}
+		// Bind the complete batch to one local archive version, even when
+		// negotiation selects a legacy provider for this active lookup.
+		crossProject := scope.all
+		var mutation uint64
+		if crossProject {
+			mutation = e.Store.MutationVersion()
+		}
 		entries, ok := scope.read(ctx, c, e, strings.TrimSpace(query), &counts)
 		if !ok {
 			return nil, "unavailable", false
@@ -87,7 +94,8 @@ func (c *Component) WorkerSearch(store any, authorize func(context.Context) (str
 			return nil, "", false
 		}
 		rows, status, limited := scope.deliver(ctx, c, e, entries)
-		if scope.all && (ctx.Err() != nil || c.host.OutwardReader(ctx) || !c.crossProjectSearch(ctx) || versioned && source.MemorySourcesGeneration() != generation) {
+		if crossProject && (ctx.Err() != nil || c.host.OutwardReader(ctx) || !c.crossProjectSearch(ctx) ||
+			versioned && source.MemorySourcesGeneration() != generation || e.Store.MutationVersion() != mutation) {
 			return nil, "", false
 		}
 		for _, row := range rows {

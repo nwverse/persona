@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
@@ -23,6 +25,55 @@ func (h *crossProjectHost) WorkerCrossProjectSearch(context.Context) bool { retu
 func projectHit(slug string) wire.MemoryEntry {
 	return wire.MemoryEntry{ID: slug, Layer: "fact", Status: "active", Text: "Browser gate for " + slug, SourceRef: "project:" + slug, Subjects: []string{"project:" + slug}, Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: wire.MemoryPlaceID(slug)}}}}
 }
+
+func TestWorkerAsksAboutAnotherProject(t *testing.T) {
+	const question = "Which PR does Beta use for its browser gate?"
+	h := newHost(t)
+	var hits []wire.MemoryEntry
+	for _, tc := range []struct{ slug, answer string }{
+		{"beta", "Beta uses PR 202 for the browser gate."},
+		{"gamma", "Gamma uses PR 303 for the browser gate."},
+		{"atlas", "Atlas uses PR 101 for the browser gate."},
+	} {
+		if _, err := h.e.ApplyUser(kb.KindProject, tc.slug, kb.UserUpdate{Update: kb.Update{Summary: tc.answer}}); err != nil {
+			t.Fatal(err)
+		}
+		hit := projectHit(tc.slug)
+		hit.Text = tc.answer
+		hits = append(hits, hit)
+	}
+	calls := 0
+	reader := semanticReadFunc(func(p wire.MemoryEntriesParams, owner bool) []wire.MemoryEntriesResult {
+		calls++
+		if owner || p.Query != question || !p.AllSharedProjects || len(p.Projects) > 0 {
+			t.Fatal(p)
+		}
+		return []wire.MemoryEntriesResult{{Tagged: true, AllSharedProjects: true, Entries: hits}}
+	})
+	c := NewWithSync(h, reader, WithWorkerCrossProjectSearch(func(context.Context) bool { return true }))
+	search := c.WorkerSearch(&platformtest.MemStore{}, func(context.Context) (string, string) { return "task", "atlas" }, t.Logf)
+	raw, err := json.Marshal(map[string]string{"query": question, "scope": "memory"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	result := (&knowledge.Component{}).AgentKnowledgeCall(t.Context(), assistantwire.KBAgentSearch, raw, false, false, search)
+	elapsed := time.Since(start)
+	var out struct {
+		Status  string                       `json:"memory_status"`
+		Results []assistantwire.KBAgentMatch `json:"results"`
+	}
+	if result.IsError || len(result.Content) != 1 || json.Unmarshal([]byte(result.Content[0].Text), &out) != nil || out.Status != "ok" || len(out.Results) != 3 || calls != 1 || elapsed >= semanticSearchTimeout {
+		t.Fatalf("calls=%d elapsed=%s result=%+v", calls, elapsed, result)
+	}
+	t.Logf("calls=%d elapsed=%s results=%q", calls, elapsed, []string{out.Results[0].Text, out.Results[1].Text, out.Results[2].Text})
+	for i, want := range []string{"[project:atlas] Atlas uses PR 101 for the browser gate.", "[project:beta] Beta uses PR 202 for the browser gate.", "[project:gamma] Gamma uses PR 303 for the browser gate."} {
+		if out.Results[i].Text != want {
+			t.Fatalf("result %d: %q", i, out.Results[i].Text)
+		}
+	}
+}
+
 func TestWorkerCrossProjectSearch(t *testing.T) {
 	h := &crossProjectHost{newHost(t), true}
 	for _, slug := range []string{"atlas", "beta", "gamma"} {

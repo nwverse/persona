@@ -18,9 +18,10 @@ func TestInitializeResponseAddsMemoryEntriesCapability(t *testing.T) {
 			HostCapabilities []struct {
 				Name    string `json:"name"`
 				Methods []struct {
-					Contribution string `json:"contribution"`
-					Name         string `json:"name"`
-					Version      int    `json:"version"`
+					Contribution      string `json:"contribution"`
+					Name              string `json:"name"`
+					Version           int    `json:"version"`
+					AllSharedProjects bool   `json:"all_shared_projects"`
 				} `json:"methods"`
 			} `json:"host_capabilities"`
 		} `json:"result"`
@@ -32,7 +33,7 @@ func TestInitializeResponseAddsMemoryEntriesCapability(t *testing.T) {
 		t.Fatalf("host capabilities: %+v", frame.Result.HostCapabilities)
 	}
 	methods := frame.Result.HostCapabilities[0].Methods
-	if len(methods) != 1 || methods[0].Contribution != contributionID || methods[0].Name != "memory.entries" || methods[0].Version != 2 {
+	if len(methods) != 1 || methods[0].Contribution != contributionID || methods[0].Name != "memory.entries" || methods[0].Version != 2 || !methods[0].AllSharedProjects {
 		t.Fatalf("capability methods: %+v", methods)
 	}
 }
