@@ -422,6 +422,41 @@ func TestPhoneCurationEightStatesAndFourSurfaces(t *testing.T) {
 	}
 }
 
+func TestPhoneCard300EntriesReachLastAndSearch(t *testing.T) {
+	a := v4App(t)
+	seed(a)
+	a.c.St.Lock()
+	for i := 0; i < 300; i++ {
+		id := fmt.Sprintf("e-card-%03d", i)
+		a.c.St.S.Entries[id] = &entry.Entry{ID: id, Facet: entry.People, Person: "person:lark-u2", Part: entry.PartFact, Text: "synthetic card entry " + id, Status: entry.Stable}
+	}
+	a.c.St.Unlock()
+	s := page{Tab: tabPeople, Open: "card:person:lark-u2"}
+	for i := 0; i < 8; i++ {
+		_, s = act(t, a, s, "card:next", nil, "en")
+	}
+	v, _ := render(t, a, s, "en")
+	raw, _ := json.Marshal(v)
+	if !strings.Contains(string(raw), "e-card-299") {
+		t.Fatalf("last card entry missing at offset %q", s.Sub)
+	}
+	_, s = act(t, a, s, "card:search", map[string]string{"q": "e-card-299"}, "en")
+	v, _ = render(t, a, s, "en")
+	raw, _ = json.Marshal(v)
+	rows := 0
+	for _, it := range viewItems(v) {
+		if it.Type == wire.ComponentRow && strings.Contains(it.Title, "synthetic card entry") {
+			rows++
+			if !strings.Contains(it.Title, "e-card-299") {
+				t.Fatalf("wrong card search row %q", it.Title)
+			}
+		}
+	}
+	if rows != 1 {
+		t.Fatalf("card search returned %d entry rows, want 1", rows)
+	}
+}
+
 func TestPhoneSearchP95Synthetic32k(t *testing.T) {
 	if os.Getenv("PHONE_SEARCH_BENCH") == "" {
 		t.Skip("set PHONE_SEARCH_BENCH=1 in the managed CI slot")
