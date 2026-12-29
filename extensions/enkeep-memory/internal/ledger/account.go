@@ -1696,7 +1696,7 @@ func supervisorPriorUser(r *LedgerRule) bool {
 // an earlier user/seed confirmation.
 func applySupervisorConfirmation(r *LedgerRule, oldText string, oldUser, oldHard bool, at string) {
 	wordingChanged := oldText != r.Text
-	hardChanged := oldHard != (r.Status == StatusHard)
+	hardChanged := r.Status != StatusRetired && oldHard != (r.Status == StatusHard)
 	if oldUser && (wordingChanged || hardChanged) && r.UserConfirmedText == "" {
 		r.UserConfirmedText = oldText
 	}
