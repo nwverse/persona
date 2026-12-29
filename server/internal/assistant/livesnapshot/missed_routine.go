@@ -51,6 +51,14 @@ func missedOccurrenceAt(run schedule.ScheduleRun) time.Time {
 	return scheduleRunAt(run)
 }
 
+// A late start may have an earlier due time. Check only suspected gaps
+// with outstanding attempts, then keep looking for later missed slots.
+func (e *routineRunEvidence) hasAttempt(id string, due time.Time, runs []schedule.ScheduleRun) bool {
+	return e != nil && e.unresolved && slices.ContainsFunc(runs, func(r schedule.ScheduleRun) bool {
+		return r.RefID == id && !r.Manual && r.Phase.Unresolved() && cmp.Or(r.Due, r.Of, r.At).Equal(due)
+	})
+}
+
 func missedRoutineGrace(task schedule.Task) time.Duration {
 	grace := missedRoutineDefaultGrace
 	if task.CatchUpMinutes >= 30 {
@@ -116,14 +124,7 @@ func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, s
 				continue
 			}
 		}
-		if due, ok := unrecordedStartDue(task, e, now); ok {
-			// A late start can have an earlier due time. Only inspect history
-			// for a suspected gap with outstanding attempts.
-			if e != nil && e.unresolved && slices.ContainsFunc(runs, func(r schedule.ScheduleRun) bool {
-				return r.RefID == task.ID && !r.Manual && r.Phase.Unresolved() && missedOccurrenceAt(r).Equal(due)
-			}) {
-				continue
-			}
+		if due, ok := unrecordedStartDue(task, e, now); ok && !e.hasAttempt(task.ID, due, runs) {
 			out = append(out, missedFailure(task, owner(task), schedule.ScheduleRun{}, due, 1))
 			out[len(out)-1].Reason = "unrecorded_start"
 			continue

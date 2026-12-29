@@ -12,7 +12,7 @@ import (
 
 func TestMissedRoutineUnconfirmedIsOccurrenceScoped(t *testing.T) {
 	task := missedTestTask()
-	due := task.ArmedAt.Add(72*time.Hour + time.Hour)
+	due := task.ArmedAt.Add(73 * time.Hour)
 	previous := due.Add(-24 * time.Hour)
 	task.StatusRun, task.LastRun, task.LastPhase = previous, due.Add(time.Minute), "unconfirmed"
 	old := schedule.ScheduleRun{ID: "old", RefID: task.ID, Due: previous.Add(-24 * time.Hour), At: previous, Phase: "unconfirmed"}
@@ -36,7 +36,10 @@ func TestMissedRoutineUnconfirmedIsOccurrenceScoped(t *testing.T) {
 		current.Phase = phase
 		assertMissedCount(t, task, []schedule.ScheduleRun{old, current}, now, nil, 0)
 	}
-	task.LastRun = previous
+	// Matching a late start yesterday must still allow the cursor to advance
+	// to today's missing slot, even if yesterday never received a status.
+	task.StatusRun, task.LastRun = previous.Add(-24*time.Hour), previous.Add(time.Minute)
+	old.Due, old.At = previous, task.LastRun
 	got := assertMissedCount(t, task, []schedule.ScheduleRun{old}, now, nil, 1)
 	if got[0].Reason != "not_triggered" || !got[0].At.Equal(due) {
 		t.Fatalf("old phase masked a new missed slot: %+v", got)

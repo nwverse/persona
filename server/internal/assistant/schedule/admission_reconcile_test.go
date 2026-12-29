@@ -298,3 +298,46 @@ func TestAdmissionSweepExpiredAndLimited(t *testing.T) {
 		t.Fatalf("selected %d waits", n)
 	}
 }
+
+// Keep the real transaction, lease and row locks. Only withhold the successful
+// acknowledgement until the caller's write deadline expires.
+type lostAdmissionReply struct {
+	*db.DB
+	committed bool
+}
+
+func (s *lostAdmissionReply) CompareSettingsRevisions(ctx context.Context, expected map[string]int64, values map[string]any) (map[string]int64, bool, error) {
+	revs, saved, err := s.DB.CompareSettingsRevisions(ctx, expected, values)
+	if saved && err == nil && values[TasksKey] != nil && values[DelayedWaitsKey] != nil {
+		s.committed = true
+		<-ctx.Done()
+		return nil, false, ctx.Err()
+	}
+	return revs, saved, err
+}
+
+func TestAdmissionPostgresLostReply(t *testing.T) {
+	store := &lostAdmissionReply{DB: scheduleStore(t)}
+	kernelWriter(t, store.DB)
+	c, host, seed, due := admissionFixture(t, 2)
+	var tasks []Task
+	if ok, err := seed.Setting(t.Context(), TasksKey, &tasks); !ok || err != nil {
+		t.Fatalf("fixture tasks: %v, %v", ok, err)
+	}
+	if err := store.PutSettings(t.Context(), map[string]any{TasksKey: tasks, DelayedWaitsKey: DelayedWaitDoc{}}); err != nil {
+		t.Fatal(err)
+	}
+	host.store = store
+	c.RunDue(t.Context(), due)
+	requireWaits(t, c, 0)
+	c.RunDue(t.Context(), due.Add(time.Second))
+	requireWaits(t, c, 0)
+	var runs []ScheduleRun
+	if ok, err := store.Setting(t.Context(), RunsKey, &runs); err != nil || !ok {
+		t.Fatalf("read committed history: %v, %v", ok, err)
+	}
+	if !store.committed || host.sendCount() != 2 || len(runs) != 2 || runs[0].RefID == runs[1].RefID ||
+		!runs[0].Due.Equal(due) || !runs[1].Due.Equal(due) {
+		t.Fatalf("committed=%t sends=%d runs=%+v", store.committed, host.sendCount(), runs)
+	}
+}
