@@ -7,7 +7,7 @@ import { activityOf } from "./format";
 import { trayTaskRoots } from "./parked-task-roots";
 import { triage } from "./todo-triage";
 import { waitReason } from "./todo-wait-reason";
-import { failedToStart, isCancelled, makeSessionLookup, mostUrgentAgent, todoStatus, type SessionLookup, type Todo } from "./todos";
+import { failedToStart, isCancelled, makeSessionLookup, mostUrgentAgent, todoStatus, type SessionLookup, type Todo, type TodoAgent } from "./todos";
 import { queuedStart } from "./todo-lines";
 import type { TodoWaitKind, TodoWaitPRBlocker } from "./todo-wait-wire";
 import type { PlanInfo, PlanStep, PlanStepStatus, Session } from "./types";
@@ -449,13 +449,27 @@ function stoppedState(status: string | undefined): StoppedState | undefined {
   return status === "interrupted" || status === "failed" ? status : undefined;
 }
 
-/** The checklist of a task's own Agent and whether it stopped (#24551); empty when the Agent reports none.
- *  `status` is the row's own, where the caller has one. */
-export function planSteps(todo: Todo, lead: Session | undefined, lookup: SessionLookup, status?: string): Pick<RowSteps, "planItems" | "stopped"> {
-  const planItems = extractPlanItems(lead?.plan);
-  if (!planItems.length) return {};
-  const stopped = isTodoDone(todo) || isCancelled(todo) ? undefined : stoppedState(status ?? todoStatus(todo, lookup));
-  return { planItems, ...(stopped ? { stopped } : {}) };
+/** Task detail's Steps section (#49376): the checklist of the session the page resolved as the task's lead. */
+export interface LeadSteps {
+  /** The steps the node sent: all of them, or a window of a longer checklist (at most 12). */
+  items: PlanStep[];
+  /** Counted over the whole checklist, so `total` is more than `items` when only a window came. */
+  done: number;
+  total: number;
+  stopped?: StoppedState;
+}
+
+/** `link` is the task's link to `lead`. A failed start is the whole task's; an interruption is only ever this session's own,
+ *  not that of another Agent linked to the task. */
+export function leadPlanSteps(todo: Todo, link: TodoAgent | undefined, lead: Session | undefined, lookup: SessionLookup): LeadSteps | undefined {
+  const items = extractPlanItems(lead?.plan);
+  if (!link || !lead?.plan || !items.length) return undefined;
+  const { done, total } = lead.plan.total > items.length
+    ? lead.plan
+    : { done: items.filter((step) => step.status === "done").length, total: items.length };
+  const stopped = isTodoDone(todo) || isCancelled(todo) ? undefined
+    : stoppedState(failedToStart(todo) ? "failed" : todoStatus({ ...todo, agents: [link] }, lookup));
+  return { items, done, total, ...(stopped ? { stopped } : {}) };
 }
 
 interface StepContext {
@@ -552,7 +566,10 @@ export function buildRowSteps({ running, shelved = [], todos, sessions, lookup: 
       const timeDiff = (Date.parse(byId.get(a.todoId)?.created_at ?? "") || 0) - (Date.parse(byId.get(b.todoId)?.created_at ?? "") || 0);
       return timeDiff || a.todoId.localeCompare(b.todoId);
     });
-    out.set(id, { steps, ...(steps.length ? {} : planSteps(todo, liveLeadSession(todo, lookup), lookup, runningByTodoId.get(id)?.status)) });
+    const planItems = steps.length ? [] : extractPlanItems(liveLeadSession(todo, lookup)?.plan);
+    const stopped = planItems.length && !isTodoDone(todo) && !isCancelled(todo)
+      ? stoppedState(runningByTodoId.get(id)?.status ?? todoStatus(todo, lookup)) : undefined;
+    out.set(id, { steps, ...(planItems.length ? { planItems } : {}), ...(stopped ? { stopped } : {}) });
   }
   return out;
 }

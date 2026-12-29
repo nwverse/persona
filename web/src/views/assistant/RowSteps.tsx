@@ -11,7 +11,7 @@ import { DisclosureButton } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
 import { useClamped } from "../../ui/use-clamped";
-import { PlanStepRows, planStepsHeading, StoppedMark } from "./PlanStepRows";
+import { PlanStepRows, StoppedMark } from "./PlanStepRows";
 
 function StepRow({ step }: { step: OverviewStep }) {
   const done = step.state === "done";
@@ -99,7 +99,12 @@ export function RowStepsBody({ todoId, steps, original, hasSession = false }: { 
       done: steps.steps.filter((step) => step.state === "done").length,
       total: steps.steps.length,
     })
-    : planItems?.length ? planStepsHeading(planItems) : undefined;
+    : planItems?.length
+      ? t("assistant-tasks.overview_steps_heading_plan", {
+        done: planItems.filter((step) => step.status === "done").length,
+        total: planItems.length,
+      })
+      : undefined;
   return (
     <div data-row-steps={todoId} data-row-steps-source={steps.steps.length ? "children" : planItems?.length ? "plan" : "none"} className="flex min-w-0 flex-col gap-0.5 pb-2.5 pl-10 pr-3 pt-0.5">
       {heading && (

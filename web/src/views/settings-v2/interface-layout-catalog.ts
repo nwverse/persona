@@ -104,7 +104,7 @@ export interface WorkbenchItemDef {
   menuOnly?: boolean;
   /** Drawn in its own place whenever it is shown, never in the overflow menu. */
   neverInMenu?: boolean;
-  /** Drawn at one place whatever the region's order: shown or hidden only, never dragged and never given a position. */
+  /** Drawn at one place whatever the region's order: shown or hidden only, and no edit here moves it (`orderedEntries`). */
   unordered?: boolean;
   formFactors?: readonly UIPlacementFormFactor[];
   management?: WorkbenchManagementLink;
@@ -3193,6 +3193,15 @@ export function getWorkbenchRegion(id: string): WorkbenchRegionDef | undefined {
 
 export function getWorkbenchItem(id: string): { region: WorkbenchRegionDef; item: WorkbenchItemDef } | undefined {
   return ITEM_LOOKUP.get(id);
+}
+
+const UNORDERED_ITEMS: ReadonlySet<string> = new Set(
+  WORKBENCH_REGIONS.flatMap((region) => region.items.filter((item) => item.unordered).map((item) => item.id)),
+);
+
+/** The entries of an order that a move may name, as what it moves or what it goes before: all but the `unordered` ones. */
+export function orderedEntries<ID extends string>(order: readonly ID[]): ID[] {
+  return order.filter((id) => !UNORDERED_ITEMS.has(id));
 }
 
 /** Not marked common. Host-locked entries cannot be adjusted, so they are neither: they come and go with their region. */

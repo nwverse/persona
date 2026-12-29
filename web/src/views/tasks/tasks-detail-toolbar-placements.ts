@@ -73,6 +73,8 @@ export type TasksDetailHeaderActionID = Exclude<TasksDetailToolbarEntryID,
 
 export const TASKS_DETAIL_TOOLBAR_ENTRY_IDS = Object.keys(tasksDetailToolbarPlacementBinding.entries) as TasksDetailToolbarEntryID[];
 const KNOWN_IDS = new Set<string>(TASKS_DETAIL_TOOLBAR_ENTRY_IDS);
+// The Steps section has a place of its own: left in the order, it would shift the actions around it even while hidden.
+const ORDERED_IDS = TASKS_DETAIL_TOOLBAR_ENTRY_IDS.filter((id) => id !== TASKS_AGENT_STEPS);
 const STORY_IDS = new Set<string>(TASK_STORY_PLACEMENT_IDS);
 
 export interface ProjectedTasksDetailToolbar {
@@ -117,14 +119,14 @@ export function projectTasksDetailToolbar(
     visibility.set(id, entry.visibility);
   }
 
-  const order = orderPlacementGroup(TASKS_DETAIL_TOOLBAR_ENTRY_IDS, adopted);
+  const order = orderPlacementGroup(ORDERED_IDS, adopted);
   const cap = bucket?.limit !== undefined && bucket.limit >= 0 ? bucket.limit : undefined;
   const pinnedHeader: TasksDetailHeaderActionID[] = [];
   const spilledHeader: TasksDetailHeaderActionID[] = [];
   const explicitMoreHeader: TasksDetailHeaderActionID[] = [];
 
   for (const id of order) {
-    if (id === TASKS_OPEN_DELIVERABLES || id === TASKS_WATCH_INFO || id === TASKS_STORY_DIAGRAM || id === TASKS_AGENT_STEPS || STORY_IDS.has(id)) continue;
+    if (id === TASKS_OPEN_DELIVERABLES || id === TASKS_WATCH_INFO || id === TASKS_STORY_DIAGRAM || STORY_IDS.has(id)) continue;
     const actionId = id as TasksDetailHeaderActionID;
     const vis = visibility.get(id);
     if (vis === "pinned") {

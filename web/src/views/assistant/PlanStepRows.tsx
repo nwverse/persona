@@ -29,12 +29,15 @@ function planStepStatusLabel(status: PlanStep["status"]): string {
 }
 
 /** `stopped`: the row's own Agent was interrupted or failed, so the step it was on no longer moves: a red ×, not a turning arc. */
-function PlanStepRow({ step, index, stopped }: { step: PlanStep; index: number; stopped?: StoppedState }) {
+function PlanStepRow({ step, index, stopped, wrap }: { step: PlanStep; index: number; stopped?: StoppedState; wrap?: boolean }) {
   const halted = step.status === "in_progress" && stopped;
   const statusLabel = halted ? stateName(stopped) : planStepStatusLabel(step.status);
+  const badge = (step.status === "skipped" || step.status === "failed" || halted) && (
+    <Pill data-overview-plan-step-badge={halted ? stopped : step.status} tone={step.status === "failed" || halted ? "red" : undefined}>{statusLabel}</Pill>
+  );
   return (
-    <div data-overview-plan-step={index} data-overview-plan-step-status={halted ? stopped : step.status} className="flex min-w-0 items-center gap-2 py-1">
-      <span className="flex w-4 shrink-0 justify-center">
+    <div data-overview-plan-step={index} data-overview-plan-step-status={halted ? stopped : step.status} className={cx("flex min-w-0 gap-2 py-1", wrap ? "items-start" : "items-center")}>
+      <span className={cx("flex w-4 shrink-0 justify-center", wrap && "h-[1lh] items-center text-xs")}>
         {step.status === "done" ? (
           <Icon name="check" size={13} className="text-green" />
         ) : halted || step.status === "failed" ? (
@@ -50,7 +53,7 @@ function PlanStepRow({ step, index, stopped }: { step: PlanStep; index: number; 
       <span className="sr-only">{statusLabel}</span>
       <span
         className={cx(
-          "min-w-0 flex-1 truncate text-xs",
+          "min-w-0 flex-1 text-xs", wrap ? "[overflow-wrap:anywhere]" : "truncate",
           step.status === "done"
             ? "text-ink-2 line-through"
             : halted
@@ -63,25 +66,17 @@ function PlanStepRow({ step, index, stopped }: { step: PlanStep; index: number; 
                   ? "text-ink-3 line-through"
                   : "text-ink-2",
         )}
-        title={step.text}
+        title={wrap ? undefined : step.text}
       >
         {step.text}
       </span>
-      {(step.status === "skipped" || step.status === "failed" || halted) && (
-        <Pill data-overview-plan-step-badge={halted ? stopped : step.status} tone={step.status === "failed" || halted ? "red" : undefined}>{statusLabel}</Pill>
-      )}
+      {wrap && badge ? <span className="flex h-[1lh] shrink-0 items-center text-xs">{badge}</span> : badge}
     </div>
   );
 }
 
-/** "Steps · done/total" over an Agent's checklist. */
-export function planStepsHeading(steps: readonly PlanStep[]): string {
-  return t("assistant-tasks.overview_steps_heading_plan", {
-    done: steps.filter((step) => step.status === "done").length,
-    total: steps.length,
-  });
-}
-
-export function PlanStepRows({ steps, stopped }: { steps: readonly PlanStep[]; stopped?: StoppedState }) {
-  return <>{steps.map((step, index) => <PlanStepRow key={`${index}:${step.text}`} step={step} index={index} stopped={stopped} />)}</>;
+/** `wrap`: a long step takes as many lines as it needs, with its mark and badge on the first, where a touch screen has no
+ *  other way to read it whole. Without it, a step is one cut line. */
+export function PlanStepRows({ steps, stopped, wrap }: { steps: readonly PlanStep[]; stopped?: StoppedState; wrap?: boolean }) {
+  return <>{steps.map((step, index) => <PlanStepRow key={`${index}:${step.text}`} step={step} index={index} stopped={stopped} wrap={wrap} />)}</>;
 }

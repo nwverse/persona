@@ -193,12 +193,6 @@ export function selectFeedDomains(regions: readonly ResolvedWorkbenchRegion[], f
     .filter((group) => group.regions.length > 0);
 }
 
-/** The live entries a move may pass or anchor on: an unordered one is never a neighbor, so no move writes to it. */
-export function orderedLiveIdsOf({ items, liveEntryIds }: ResolvedWorkbenchRegion): readonly UIPlacementID[] {
-  const unordered = new Set<string>(items.filter(({ item }) => item.unordered).map(({ item }) => item.id));
-  return unordered.size ? liveEntryIds.filter((id) => !unordered.has(id)) : liveEntryIds;
-}
-
 export function reorderableOrderOf(resolved: ResolvedWorkbenchRegion) {
   const order: UIPlacementID[] = [];
   const adoptable: UIPlacementID[] = [];

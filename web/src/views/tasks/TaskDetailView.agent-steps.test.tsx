@@ -76,8 +76,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function render(tabbed: boolean, live: Session | undefined, over: Partial<TaskDetailsResponse["task"]> = {}) {
-  applyCompleteSessions(live ? [live] : [], [], {
+async function render(tabbed: boolean, live: Session | Session[] | undefined, over: Partial<TaskDetailsResponse["task"]> = {}) {
+  applyCompleteSessions(live ? [live].flat() : [], [], {
     assistant: { manager: "assistant", machine_id: "m1", conversations: [], task_detail_tabs: tabbed },
   });
   vi.stubGlobal("fetch", vi.fn(async (input: string) => {
@@ -106,14 +106,21 @@ async function render(tabbed: boolean, live: Session | undefined, over: Partial<
 const section = () => host.querySelector<HTMLElement>('[data-testid="task-agent-steps"]');
 const rows = (from: ParentNode) => [...from.querySelectorAll("[data-overview-plan-step]")];
 
-/** The rows an opened In progress row draws for the same checklist. */
-async function inProgressRows(stopped?: "interrupted" | "failed") {
+/** What a row says: its state, mark, words for a screen reader, text and badge. The two places differ only in how a long step wraps. */
+const saying = (row: Element) => {
+  const [mark, label, text, badge] = [...row.children];
+  return [row.getAttribute("data-overview-plan-step-status"), mark!.innerHTML, label!.textContent, text!.textContent, badge?.textContent ?? "",
+    row.querySelector("[data-overview-plan-step-badge]")?.className ?? "", [...text!.classList].filter((name) => name !== "truncate" && !name.includes("overflow-wrap"))];
+};
+
+/** The In progress row's own drawing of a checklist. */
+async function inProgressRow(planItems: PlanStep[], stopped?: "interrupted" | "failed") {
   const other = document.createElement("div");
   const tray = createRoot(other);
-  await act(async () => tray.render(<RowStepsBody todoId="todo_s" steps={{ steps: [], planItems: STEPS, stopped }} />));
-  const html = rows(other).map((row) => row.outerHTML);
+  await act(async () => tray.render(<RowStepsBody todoId="todo_s" steps={{ steps: [], planItems, stopped }} />));
+  const drawn = other.cloneNode(true) as HTMLElement;
   act(() => tray.unmount());
-  return html;
+  return drawn;
 }
 
 describe.each([false, true])("the Steps section (task_detail_tabs=%s)", (tabbed) => {
@@ -146,7 +153,7 @@ describe.each([false, true])("the Steps section (task_detail_tabs=%s)", (tabbed)
     expect(section()!.querySelector(".tasks-core-section-heading")!.textContent).toBe("Steps · 1/5");
     expect(rows(section()!).map((row) => row.getAttribute("data-overview-plan-step-status")))
       .toEqual(["done", "in_progress", "pending", "skipped", "failed"]);
-    expect(rows(section()!).map((row) => row.outerHTML)).toEqual(await inProgressRows());
+    expect(rows(section()!).map(saying)).toEqual(rows(await inProgressRow(STEPS)).map(saying));
     // The page is the task already: no button of the tray's row comes with the list.
     expect(section()!.querySelector("button, a")).toBeNull();
     const follows = (a: Element, b: Element) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
@@ -159,7 +166,42 @@ describe.each([false, true])("the Steps section (task_detail_tabs=%s)", (tabbed)
     show("pinned");
     await render(tabbed, session({ status: "idle", state: "idle", turn_error: "The model service stopped answering" }));
     expect(rows(section()!)[1]!.getAttribute("data-overview-plan-step-status")).toBe("interrupted");
-    expect(rows(section()!).map((row) => row.outerHTML)).toEqual(await inProgressRows("interrupted"));
+    expect(rows(section()!).map(saying)).toEqual(rows(await inProgressRow(STEPS, "interrupted")).map(saying));
+  });
+
+  const stoppedOne = { status: "idle", state: "idle", turn_error: "The model service stopped answering" } as const;
+  const links = (...ids: string[]) => ({ agents: ids.map((session_id) => ({ machine_id: "m1", session_id, linked_at: AT })) });
+  const underWay = () => rows(section()!)[1]!.getAttribute("data-overview-plan-step-status");
+
+  it.each([[["s1", "s2"]], [["s2", "s1"]]])("reads only the lead session: another Agent's interruption is not its own (linked %s)", async (order) => {
+    show("pinned");
+    // An unread session goes before an idle one, so s1 leads in either order.
+    await render(tabbed, [session({ status: "unread", state: "unread" }), session({ session_id: "s2", plan: undefined, ...stoppedOne })], links(...order));
+    expect(rows(section()!)).toHaveLength(STEPS.length);
+    expect(underWay()).toBe("in_progress");
+  });
+
+  it.each([[["s1", "s2"], "interrupted"], [["s2", "s1"], "in_progress"]] as const)("reads only the lead session: of two seen ones the first linked (%s) is %s", async (order, expected) => {
+    show("pinned");
+    // Both have a checklist; s1 was cut off and s2 was not.
+    await render(tabbed, [session(stoppedOne), session({ session_id: "s2", status: "idle", state: "idle" })], links(...order));
+    expect(underWay()).toBe(expected);
+  });
+
+  it("marks the step under way failed when the task could not start, whatever its session says", async () => {
+    show("pinned");
+    await render(tabbed, session({ status: "idle", state: "idle" }), { phase: "idle", idle: { reason: "start_failed" }, start_error: "No computer available" } as never);
+    expect(underWay()).toBe("failed");
+  });
+
+  it("wraps a long step whole, where the In progress row keeps it on one cut line", async () => {
+    const long: PlanStep[] = [{ text: "Draft the notes for the mobile apps and the web, with one example for each and a link to every change", status: "failed" }];
+    show("pinned");
+    await render(tabbed, session({ plan: plan(long) }));
+    const words = (row: Element) => row.children[2] as HTMLElement;
+    const [here, there] = [words(rows(section()!)[0]!), words(rows(await inProgressRow(long))[0]!)];
+    expect([here.classList.contains("truncate"), here.classList.contains("[overflow-wrap:anywhere]"), here.title]).toEqual([false, true, ""]);
+    expect([there.classList.contains("truncate"), there.classList.contains("[overflow-wrap:anywhere]"), there.title]).toEqual([true, false, long[0]!.text]);
   });
 
   it.each<[string, Session | undefined, Partial<TaskDetailsResponse["task"]>]>([
@@ -174,5 +216,31 @@ describe.each([false, true])("the Steps section (task_detail_tabs=%s)", (tabbed)
     await render(tabbed, live, over);
     expect(section()).toBeNull();
     expect(host.querySelector(`[data-ui-placement="${TASKS_AGENT_STEPS}"]`)).toBeNull();
+  });
+});
+
+describe("a checklist longer than the node sends (12 steps at most)", () => {
+  const sent: PlanStep[] = Array.from({ length: 12 }, (_, index) => ({ text: `Step ${index + 9}`, status: index < 11 ? "done" : "in_progress" }));
+  const partial = () => section()!.querySelector<HTMLElement>('[data-testid="task-agent-steps-partial"]');
+
+  it.each([
+    ["en", "Steps · 19/20", "Showing 12 of 20 steps"],
+    ["zh-Hans", "执行步骤 · 19/20", "仅显示 20 步中的 12 步"],
+    ["ja", "実行ステップ · 19/20", "全20ステップ中12件を表示"],
+  ])("counts the whole of it and says that a part is shown (%s)", async (lang, heading, note) => {
+    await initI18n(lang);
+    show("pinned");
+    await render(false, session({ plan: { done: 19, total: 20, items: sent } }));
+    expect(section()!.querySelector(".tasks-core-section-heading")!.firstElementChild!.textContent).toBe(heading);
+    expect(partial()!.textContent).toBe(note);
+    expect(rows(section()!)).toHaveLength(12);
+  });
+
+  it("says nothing more when every step is there, and leaves the In progress row's heading as it was", async () => {
+    show("pinned");
+    await render(false, session({ plan: { done: 11, total: 12, items: sent } }));
+    expect(section()!.querySelector(".tasks-core-section-heading")!.textContent).toBe("Steps · 11/12");
+    expect(partial()).toBeNull();
+    expect((await inProgressRow(sent)).querySelector("[data-row-steps-heading]")!.textContent).toBe("Steps · 11/12");
   });
 });

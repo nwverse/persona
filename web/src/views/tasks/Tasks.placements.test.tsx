@@ -80,6 +80,8 @@ import { setRoster } from "../../lib/managers";
 import { getState, patchAssistant } from "../../lib/store";
 import TaskDeliverables from "../assistant/TaskDeliverables";
 import { TaskWatchInfo } from "../assistant/TaskWatchInfo";
+import { createWorkbenchProjection } from "../settings-v2/layout-workbench/projection";
+import { TasksScene } from "../settings-v2/layout-workbench/preview/scenes/TasksScene";
 import { TaskDetailView } from "./TaskDetailView";
 import { TasksBasicPage } from "./TasksBasicPage";
 import {
@@ -430,6 +432,44 @@ describe("Tasks runtime placement wiring", () => {
     for (const label of ["Split task", "Unregistered tool", gate, decision, external]) {
       expect(menuLabels()).not.toContain(label);
     }
+  });
+
+  // The hub lists the adopted entries in its order; the others keep their shipped slots (#49376 review).
+  it.each([
+    ["regular", "hidden"], ["compact", "hidden"], ["regular", "pinned"], ["compact", "pinned"],
+  ] as const)("keeps the header's actions as Interface layout previews them, whatever the Steps section does (%s, steps %s)", async (form, steps) => {
+    stubTaskDetail();
+    placementsState.narrow = form === "compact";
+    const scope = uIPlacementScope(`web:${form}`);
+    const partial = (ids: string[]): PublicPlacements => {
+      const snapshot = makeSnapshot();
+      snapshot.effective = [{
+        scope, region_id: uIPlacementRegionID(TASKS_DETAIL_TOOLBAR_REGION), limit: 2,
+        entries: ids.map((id) => webEntry(id, id === TASKS_AGENT_STEPS ? steps : "pinned")),
+      }];
+      return snapshot;
+    };
+    const withSteps = partial([TASKS_DONE_CHECK, TASKS_AGENT_STEPS, TASKS_QUIET]);
+    const { visibility, showAgentSteps, ...actions } = projectTasksDetailToolbar(withSteps, form);
+    const { visibility: _, showAgentSteps: __, ...without } = projectTasksDetailToolbar(partial([TASKS_DONE_CHECK, TASKS_QUIET]), form);
+    expect(actions).toEqual(without);
+    expect(actions.pinnedHeader).toEqual([TASKS_DONE_CHECK, TASKS_QUIET]);
+    expect([visibility[TASKS_AGENT_STEPS], showAgentSteps]).toEqual([steps, steps === "pinned"]);
+
+    placementsState.value = withSteps;
+    const actionsIn = (bar: Element) => [...bar.querySelectorAll<HTMLElement>("[data-ui-placement]")].map((el) => el.dataset.uiPlacement);
+    await act(async () => root.render(<TaskDetailView taskId="todo_p53" manager="assistant" canWrite />));
+    await flush();
+    const shown = actionsIn(host.querySelector('[data-testid="task-detail-sticky-actions"]')!);
+    const regions = createWorkbenchProjection(withSteps)(scope, form);
+    await act(async () => root.render(
+      <TasksScene formFactor={form} regionsById={new Map(regions.map((region) => [region.region.id, region]))} activeRegionId={TASKS_DETAIL_TOOLBAR_REGION}
+        focusedItemId={null} showHidden={false} onSelectZone={() => {}} onSelectItem={() => {}} />,
+    ));
+    const previewed = actionsIn(host.querySelector('[data-testid="uil-preview-tasks"] .tasks-core-detail-bar')!)
+      .filter((id) => !id!.startsWith("protected/"));
+    expect(shown).toEqual([TASKS_DONE_CHECK, TASKS_QUIET]);
+    expect(previewed).toEqual(shown);
   });
 
   it("pins done-check and refresh in TaskDetailView while tucking handoff and keeping Done + More protected", async () => {
