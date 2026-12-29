@@ -2,7 +2,7 @@ import type { SidebarPrefs } from "./sidebar-pages";
 
 export const isExtensionPage = (k: string) => k.startsWith("p:");
 
-/** Built-in (non-extension) sidebar pages are hidden unless the hub's default list or an explicit opt-in names them (#45073; the everyday pages in `TOP_PAGES` are on by default). */
+/** Built-in (non-extension) sidebar pages (kept for grouping in Settings; all sidebar pages default to hidden under v2). */
 export const isBuiltInSidebarPage = (k: string) => !isExtensionPage(k);
 
 // Freeze existing Core destinations independently of NAV_PAGES. A new catalog entry, top flag or
@@ -16,16 +16,17 @@ export function sidebarPageEnabled({ k, modulePage }: { k: string; modulePage?: 
   return !!prefs && (prefs.shown.includes(k) || prefs.hidden.includes(k) || Object.hasOwn(prefs.assign ?? {}, k));
 }
 
-/** Whether a catalog page is visible in the sidebar / More list given `sidebar_enabled` (the hub's list, defaulting to
- *  `DefaultSidebarEnabled` under `navigation_sidebar_visibility_v2`) and `sidebar_omitted` (omitted extension/v1
- *  pages). Built-in pages are visible only when listed in `enabledBuiltIns` and not omitted; extension pages stay
- *  visible unless omitted. */
+/** Whether a catalog page is visible in the sidebar / More list given `sidebar_enabled` (explicitly opted-in pages)
+ *  and `sidebar_omitted` (v1/explicitly omitted pages). Under `navigation_sidebar_visibility_v2` (`legacySidebar = false`),
+ *  all sidebar pages (built-in and extension) stay hidden by default unless explicitly listed in `enabled` (and not omitted).
+ *  On pre-v2 hubs (`legacySidebar = true`), extension (`p:*`) pages remain visible unless omitted. */
 export function isSidebarPageVisible(
   k: string,
-  enabledBuiltIns?: ReadonlySet<string>,
+  enabled?: ReadonlySet<string>,
   omitted?: ReadonlySet<string>,
+  legacySidebar = false,
 ): boolean {
   if (omitted?.has(k)) return false;
-  if (isBuiltInSidebarPage(k)) return Boolean(enabledBuiltIns?.has(k));
-  return true;
+  if (legacySidebar && !isBuiltInSidebarPage(k)) return true;
+  return Boolean(enabled?.has(k));
 }

@@ -218,17 +218,17 @@ describe("the settings search's index", () => {
     if (lang !== "ja") finds("token", "devices", "devices");
   });
 
-  it.each(languages)("finds the assistant compaction chapter and its four groups in $lang", ({ t, searchSettings }) => {
+  it.each(languages)("finds the assistant compaction chapter and its three groups in $lang", ({ t, searchSettings }) => {
     for (const [key, anchor] of [
       ["title", "main-compact-window"],
       ["main_title", "main-compact-window"],
       ["idle_title", "idle-auto-compact"],
-      ["agy_title", "agy-idle-auto-compact"],
       ["release_title", "idle-release"],
     ]) {
       const label = t(`settings-autocompact.${key}`);
       expect(searchSettings(label).groups, label).toContainEqual(expect.objectContaining({ tab: "persona", anchor }));
     }
+    expect(searchSettings("Antigravity").groups.some((g) => g.anchor === "agy-idle-auto-compact")).toBe(false);
   });
 
   it.each(languages)("finds the AI twin by name and related words in $lang", ({ lang, t, searchSettings }) => {
@@ -359,11 +359,9 @@ describe("the settings search's index", () => {
     }));
   });
 
-  it.each(languages)("finds the strength muscle maps trial in Labs in $lang", ({ t, searchSettings }) => {
-    expect(searchSettings(t("settings-labs.health_strength_atlas_title")).groups).toContainEqual(expect.objectContaining({
-      tab: "labs",
-      anchor: "configuration-assistant-health-strength-atlas-health_strength_atlas",
-    }));
+  it.each(languages)("drops the graduated strength muscle maps Labs entry from search in $lang", ({ searchSettings }) => {
+    expect(searchSettings("strength muscle maps").groups.some((g) => g.anchor === "configuration-assistant-health-strength-atlas-health_strength_atlas")).toBe(false);
+    expect(searchSettings("力量训练肌群图").groups.some((g) => g.anchor === "configuration-assistant-health-strength-atlas-health_strength_atlas")).toBe(false);
   });
 
   it.each(languages)("finds the combined orchestration card by any of its switches in $lang", ({ t, searchSettings }) => {
@@ -469,7 +467,7 @@ describe("the settings search's index", () => {
       [/^coding-agent-role-permissions$/, "anchor={ROLE_PERMISSIONS_ANCHOR}", () => true],
       // Labs' anchored(group, child) draws its first argument as the card's data-settings-group.
       [/^(.+-lab)$/, "data-settings-group={group}", (group) => sources.includes(`anchored("${group}",`)],
-      [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => `configuration-${id}` === terminalLocalOutputAnchor || id === "sidebar-keep-place-keep_place" || /^channel-routing-feishu-(thread_(mode|idle_hours)|private_policy|group_policy)$/.test(id) || id === "assistant-main-context-menu-main_context_menu" || id === "assistant-timeline-highlights-timeline_highlights" || id === "assistant-agents-highlights-agents_highlights" || id === "kb-topic-tree-topic_tree" || id === "assistant-health-strength-atlas-health_strength_atlas"],
+      [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => `configuration-${id}` === terminalLocalOutputAnchor || id === "sidebar-keep-place-keep_place" || /^channel-routing-feishu-(thread_(mode|idle_hours)|private_policy|group_policy)$/.test(id) || id === "assistant-main-context-menu-main_context_menu" || id === "assistant-timeline-highlights-timeline_highlights" || id === "assistant-agents-highlights-agents_highlights" || id === "kb-topic-tree-topic_tree"],
     ];
     const drawn = (anchor: string) =>
       literals.has(anchor) ||

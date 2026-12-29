@@ -53,8 +53,11 @@ struct SettingsView: View {
                 legacySettingsList
                 #endif
             }
+            #if os(iOS)
             .environment(\.settingsActivePage, activePage)
             .environment(\.settingsSelectPage) { activePage = $0 }
+            .modifier(PhoneSettingsPage())
+            #endif
             .onChange(of: model.assistantManagerID) {
                 model.settingsPath = NavigationPath()
                 activePage = nil
@@ -502,6 +505,7 @@ enum SettingsPage: Hashable {
     case meetingTapes
     /// Settings › Session Triage (docs/assistant/agent-work.md「Switches」).
     case triage
+    case inboxTwin(manager: String? = nil)
     /// Assistant Profile › Standing Authorizations (#7002): the go-aheads Persona answers for the owner, each revocable.
     case standingAuthorizations
     /// Assistant Profile › Agent Follow-Up (#7005): how Persona starts and follows up the work it hands out.
@@ -602,7 +606,13 @@ private struct SettingsDestinations: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .navigationDestination(for: SettingsPage.self) { detailPage(destination($0)) }
+            .navigationDestination(for: SettingsPage.self) { page in
+                #if os(iOS)
+                detailPage(destination(page).modifier(PhoneSettingsPage(destination: page)))
+                #else
+                detailPage(destination(page))
+                #endif
+            }
             #if os(iOS) && canImport(PersonaIntegrations)
             .navigationDestination(for: IntegrationDetailRoute.self) { route in
                 detailPage(IntegrationDetailDestinationView(route: route))
@@ -690,6 +700,7 @@ private struct SettingsDestinations: ViewModifier {
         case .storage: StorageView()
         case .translation: TranslationSettingsView()
         case .triage: TriageSettingsView()
+        case .inboxTwin(let manager): InboxTwinSettingsView(manager: manager)
         case .standingAuthorizations: StandingAuthorizationsView()
         case .agentFollowUp: AgentFollowUpView()
         case .modelConfiguration: ModelConfigurationView()
@@ -1224,11 +1235,15 @@ struct AppGlyph: View {
     var size: CGFloat
     /// Scaled with the text size, as a mark in a row (`BrandMark`); the headers' are a fixed size.
     var scaled = false
+    @State private var loadedFace: (key: String, image: UIImage)?
 
     var body: some View {
         let p = model.persona
+        let faceKey = "\(p.id)|\(p.rev)|\(Int(size))|\(Int(displayScale))|\(model.personas.pictures)"
+        let cached = p.isBuiltin ? nil : model.personas.cachedAvatar(p, points: size, scale: displayScale)
+        let face = cached ?? (loadedFace?.key == faceKey ? loadedFace?.image : nil)
         Group {
-            if !p.isBuiltin, let face = model.personas.avatar(p, points: size, scale: displayScale) {
+            if !p.isBuiltin, let face {
                 Image(uiImage: face).resizable().interpolation(.high).scaledToFill()
             } else {
                 let icon = p.appIcon
@@ -1242,6 +1257,11 @@ struct AppGlyph: View {
         .clipShape(AppIconShape())
         .overlay(AppIconShape().stroke(Theme.cardStroke, lineWidth: scaled ? Theme.Size.hairline : Theme.Size.line))
         .accessibilityHidden(true) // decoration: Persona's name is beside it
+        .task(id: faceKey) {
+            guard !p.isBuiltin, model.personas.cachedAvatar(p, points: size, scale: displayScale) == nil else { return }
+            guard let decoded = await model.personas.loadAvatar(p, points: size, scale: displayScale), !Task.isCancelled else { return }
+            loadedFace = (faceKey, decoded)
+        }
     }
 
     /// Under Match System the page's look (read here so the glyph redraws when the system's changes); else the screen's.
@@ -1866,9 +1886,48 @@ struct MachinesSettingsRow: View {
     }
 }
 
+/// The native links and switches keep their own disclosure indicator, value and interaction.
+/// Reserve one column for the mark, not a tile. Align the separator to the first word at any text size.
+struct PhoneSettingsLabel<Content: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    let symbol: String
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        HStack(spacing: Theme.Space.m) {
+            ThemedIcon(Theme.Icon.outline(symbol), fitted: true)
+                .symbolRenderingMode(.monochrome)
+                .scaledFrame(width: Theme.Size.iconS, height: Theme.Size.iconS)
+                .scaledFrame(width: Theme.Size.iconL)
+                .foregroundStyle(Theme.PhoneChats.ink(scheme))
+                .accessibilityHidden(true)
+            content
+                .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+        }
+        .padding(.vertical, Theme.Space.s)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(.rect)
+    }
+}
+
+/// The title uses the phone shell's text step. Values and footnotes stay at the secondary level.
+struct PhoneSettingsTitle: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(Theme.Font.body)
+            .dynamicTypeSize(...Theme.interfaceLargestTypeSize)
+            .shellScaled()
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 /// A row of Settings' list: the system's label, with what it is set to on the right; in the BeautifulUI style its list
 /// row (a tinted tile, the name, the value) at the height the other styles' rows have.
 struct SettingsRow: View {
+    @Environment(\.phoneSettings) private var phoneSettings
     enum ValueLook { case plain, code, oneLine, digits }
     var title: String
     var symbol: String
@@ -1881,25 +1940,48 @@ struct SettingsRow: View {
     var iconURL: String? = nil
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI {
-            BUIListRow(title, value: value.flatMap { $0.isEmpty ? nil : $0 }) {
-                if let iconURL, ExtensionImageCache.url(iconURL) != nil {
-                    ExtensionLogo(url: iconURL, side: Theme.Size.iconL)
-                } else if let brand { SettingsBrandMark(asset: brand) } else { IconTile(symbol, tint: tint) }
-            }
-        } else if let value {
-            LabeledContent {
-                switch look {
-                case .plain: Text(value)
-                case .code: Text(value).font(Theme.Font.body.monospaced())
-                case .oneLine: Text(value).lineLimit(1)
-                case .digits: Text(value).monospacedDigit()
+        if phoneSettings, brand == nil, iconURL == nil {
+            PhoneSettingsLabel(symbol: symbol) {
+                if let value, !value.isEmpty {
+                    BesideOrUnder(gap: Theme.Space.s) {
+                        PhoneSettingsTitle(title: title)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        valueText(value)
+                            .font(Theme.Font.secondary)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                    }
+                } else {
+                    PhoneSettingsTitle(title: title)
                 }
-            } label: {
-                Label(title, systemImage: symbol)
             }
         } else {
-            Label(title, systemImage: symbol)
+            StyleAdaptiveView {
+                BUIListRow(title, value: value.flatMap { $0.isEmpty ? nil : $0 }) {
+                    if let iconURL, ExtensionImageCache.url(iconURL) != nil {
+                        ExtensionLogo(url: iconURL, side: Theme.Size.iconL)
+                    } else if let brand { SettingsBrandMark(asset: brand) } else { IconTile(symbol, tint: tint) }
+                }
+            } plain: {
+                if let value {
+                    LabeledContent {
+                        valueText(value)
+                    } label: {
+                        Label(title, systemImage: symbol)
+                    }
+                } else {
+                    Label(title, systemImage: symbol)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func valueText(_ value: String) -> some View {
+        switch look {
+        case .plain: Text(value)
+        case .code: Text(value).font(Theme.Font.body.monospaced())
+        case .oneLine: Text(value).lineLimit(1)
+        case .digits: Text(value).monospacedDigit()
         }
     }
 }
@@ -1909,6 +1991,7 @@ struct SettingsRow: View {
 /// rows and the rows that open a page start with the same mark. `tint` is the tile's, `iconColor` the bare symbol's in the
 /// other styles (nil leaves it the list's).
 struct SettingsSwitchRow: View {
+    @Environment(\.phoneSettings) private var phoneSettings
     var title: String
     var detail: String? = nil
     var symbol: String
@@ -1925,17 +2008,40 @@ struct SettingsSwitchRow: View {
     @Binding var isOn: Bool
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI {
-            BUIListRow(title, detail: detail, detailLines: .max,
-                       marks: stage.map { [BUIPill($0.text, tone: $0.inDevelopment ? .orange : .accent)] } ?? [],
-                       markSymbol: ownChoiceLabel == nil ? nil : Theme.Icon.user, markLabel: ownChoiceLabel) {
-                IconTile(symbol, tint: tint)
-            } trailing: {
-                Toggle(title, isOn: $isOn).labelsHidden().accessibilityIdentifier(accessibilityID ?? "")
-            }
-            .accessibilityElement(children: .contain)
+        if phoneSettings {
+            plainToggle
         } else {
-            Toggle(isOn: $isOn) {
+            StyleAdaptiveView {
+                BUIListRow(title, detail: detail, detailLines: .max,
+                           marks: stage.map { [BUIPill($0.text, tone: $0.inDevelopment ? .orange : .accent)] } ?? [],
+                           markSymbol: ownChoiceLabel == nil ? nil : Theme.Icon.user, markLabel: ownChoiceLabel) {
+                    IconTile(symbol, tint: tint)
+                } trailing: {
+                    Toggle(title, isOn: $isOn).labelsHidden().accessibilityIdentifier(accessibilityID ?? "")
+                }
+                .accessibilityElement(children: .contain)
+            } plain: {
+                plainToggle
+            }
+        }
+    }
+
+    private var plainToggle: some View {
+        Toggle(isOn: $isOn) {
+            if phoneSettings {
+                PhoneSettingsLabel(symbol: symbol) {
+                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                        PhoneSettingsTitle(title: title)
+                        if stage != nil || ownChoiceLabel != nil { marks }
+                        if let detail {
+                            Text(detail)
+                                .font(Theme.Font.secondary)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            } else {
                 Label {
                     if let detail {
                         VStack(alignment: .leading, spacing: Theme.Space.xxs) {
@@ -1950,8 +2056,8 @@ struct SettingsSwitchRow: View {
                     if let iconColor { ThemedIcon(symbol).foregroundStyle(iconColor) } else { ThemedIcon(symbol) }
                 }
             }
-            .accessibilityIdentifier(accessibilityID ?? "")
         }
+        .accessibilityIdentifier(accessibilityID ?? "")
     }
 }
 
@@ -1984,7 +2090,7 @@ extension View {
     /// so the list adds no inset above and below it on top (77.7 pt rows instead of the 52.3 pt the other styles have).
     /// Apply it to the rows (a `Group` of them), not the `Section`: on the section it takes the header's padding too, and
     /// not on a row inside a `NavigationLink`'s label (it does not reach the list there). Other styles keep the list's insets.
-    func bareListRow() -> some View { listRowVerticalInsets(AppStyle.current.usesBeautifulUI ? 0 : nil) }
+    func bareListRow() -> some View { bareListRowInsets() }
 
     /// A row of Settings' list that opens `value`: on the Mac it stays selected while that page is open beside the list
     /// (`MacSettingsRowSelection`, #2318). Nothing elsewhere.
@@ -2053,58 +2159,51 @@ struct SettingsListLink<Value: Hashable, Label: View>: View {
 
 /// A section's title in Settings: the list's own; in the BeautifulUI style its heading.
 struct SettingsHeading: View {
+    @Environment(\.phoneSettings) private var phoneSettings
     var text: String
     init(_ text: String) { self.text = text }
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI { BUISectionHeading(text).textCase(nil) } else { Text(text) }
+        if phoneSettings {
+            Text(text)
+                .font(Theme.Font.secondaryMedium)
+                .foregroundStyle(.secondary)
+                .textCase(nil)
+                .accessibilityAddTraits(.isHeader)
+        } else {
+            SettingsSectionTitle(text)
+        }
     }
 }
 
 /// Settings' buttons that are rows: the list's tinted button; in the BeautifulUI style a plain row (its tile carries the color).
 struct SettingsButtonLook: ViewModifier {
     func body(content: Content) -> some View {
-        if AppStyle.current.usesBeautifulUI { content.buttonStyle(.plain) } else { content }
+        content.plainButtonInBeautifulUI()
     }
 }
 
 extension EnvironmentValues {
     /// Settings is a sheet of its own (the iPad's, docs/apple/ios.md「iPad」): its × closes it, as over the shell.
     @Entry var settingsSheet = false
+    /// Opted in by the Chats-first settings list and its category pages only.
+    @Entry var phoneSettings = false
 }
 
-/// Applies Settings' `.pageSearchable` with `.automatic` placement under vertical side bars (iPhone Duo) to prevent
-/// UIKit's collapsible drawer search bar from entering a safe-area layout loop during interactive back-swipes (#12777).
+/// Applies Settings' `.pageSearchable` with `.automatic` placement under vertical side bars (iPhone Duo or DEBUG
+/// `-sideBars YES`) to prevent UIKit's collapsible drawer search bar from entering a safe-area layout loop during
+/// interactive back-swipes (#12777).
 struct SettingsSearchable: ViewModifier {
     @Binding var text: String
     let prompt: String
 
-    #if compiler(>=6.4) && os(iOS)
-    @available(iOS 27.1, *)
-    private struct VerticalEdgeAware: ViewModifier {
-        @Environment(\.toolbarVerticalEdge) private var edge
-        @Binding var text: String
-        let prompt: String
-
-        func body(content: Content) -> some View {
+    func body(content: Content) -> some View {
+        WithVerticalBars { sideBars in
             content.pageSearchable(
                 text: $text,
-                placement: SettingsView.searchPlacement(verticalBars: edge != nil),
+                placement: SettingsView.searchPlacement(verticalBars: sideBars),
                 prompt: prompt
             )
         }
-    }
-    #endif
-
-    func body(content: Content) -> some View {
-        #if compiler(>=6.4) && os(iOS)
-        if #available(iOS 27.1, *) {
-            content.modifier(VerticalEdgeAware(text: $text, prompt: prompt))
-        } else {
-            content.pageSearchable(text: $text, placement: SettingsView.searchPlacement(verticalBars: false), prompt: prompt)
-        }
-        #else
-        content.pageSearchable(text: $text, placement: SettingsView.searchPlacement(verticalBars: false), prompt: prompt)
-        #endif
     }
 }

@@ -6,7 +6,7 @@ import { readAssistantSnapshot, writeAssistantSnapshot } from "./assistant-snaps
 import { groupHoldText } from "./conversation-group-hold";
 import { conversationGroups, groupPreview } from "./conversation-groups";
 import { captureGroupWrite } from "./conversation-groups-scope";
-import { moveChatFromMenu, moveToGroup, renameGroup, resolveMenuGroupAction, saveGroups, ungroup } from "./conversation-groups-save";
+import { moveChatFromMenu, moveToGroup, renameGroup, resolveGroupListAction, resolveMenuGroupAction, saveGroups, ungroup } from "./conversation-groups-save";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "./manager-choice";
 import { OP_HEADER } from "./ops";
 import { getState, patchAssistant, refreshAssistant, reset, upsertSession } from "./store";
@@ -457,6 +457,26 @@ describe("atomic conversation group writes", () => {
     expect("context" in hiddenPinResolved).toBe(true);
   });
 
+  it("rebinds derived spawned chat moves and removals only while the live group is visible", async () => {
+    remote.conversations = [{ ...chat("child", ["a"]), origin: "spawned" }];
+    await refreshAssistant();
+    const action = capture()!;
+    const profile = action.profile;
+    const resolve = (requiredTag?: string, showTagGroups = true) => resolveMenuGroupAction(action, profile.conversations[0], () => ({
+      profile, groups: conversationGroups(profile), chats: profile.conversations, holdOptions: { derived: true, showTagGroups },
+    }), requiredTag);
+
+    patchAssistant({ settings_revision: "next" });
+    expect(resolve("b")).toMatchObject({ context: { settingsRevision: "next" } });
+    expect(resolve()).toMatchObject({ context: { settingsRevision: "next" } });
+    expect(resolve("b", false)).toEqual({ hold: "changed" });
+    patchAssistant({ conversation_groups: [b] });
+    expect(resolve("b")).toEqual({ hold: "changed" });
+    remote.conversations = [{ ...chat("child", ["other"]), origin: "spawned" }];
+    await refreshAssistant();
+    expect(resolve("b")).toEqual({ hold: "changed" });
+  });
+
   it("blocks older-hub fallback task chats and derived non-mine transitions while preserving derived task-origin directions", async () => {
     const fallbackTask: Session = { ...chat("c-fallback", ["a"]), origin: "" };
     const dirTask: Session = { ...chat("lead-task", ["a"]), origin: "task" };
@@ -503,5 +523,29 @@ describe("atomic conversation group writes", () => {
       holdOptions: { derived: true, taskChats },
     }), "b")).toEqual({ hold: "changed" });
     expect(writes()).toEqual([]);
+  });
+
+  it("rebinds group-list edits within the same scope with a fresh opId and rejects missing tags or retired scopes", async () => {
+    const initial = capture()!;
+    const added: ConversationGroup = { tag: "c", color: "purple" };
+    remote = { ...remote, settings_revision: "rev-2", conversation_groups: [a, b, added] };
+    await refreshAssistant();
+    fetcher.mockClear();
+
+    const rebound = resolveGroupListAction(initial, "a");
+    expect("context" in rebound).toBe(true);
+    if ("context" in rebound) {
+      expect(rebound.context.opId).not.toBe(initial.opId);
+      expect(rebound.context.expected).toEqual([a, b, added]);
+      expect(rebound.context.settingsRevision).toBe("rev-2");
+    }
+
+    // Missing required tag is rejected.
+    expect(resolveGroupListAction(initial, "gone")).toEqual({ hold: "changed" });
+
+    // Retired scope (re-pair or manager round-trip) is rejected even with a fresh profile.
+    setPairedToken("fixture");
+    await refreshAssistant();
+    expect(resolveGroupListAction(initial, "a")).toEqual({ hold: "changed" });
   });
 });

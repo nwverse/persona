@@ -13,6 +13,16 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestReadinessComputerTimeout(t *testing.T) {
+	f := newFakeHubRD1().withMachine()
+	f.devices = []assistantwire.Device{{ID: "server", Name: "Example", StatusTimedOut: true}}
+	r := getReadinessRD1(t, newStorelessServiceRD1(t, f), "", "")
+	c := readinessStepRD1(t, r, StepComputer)
+	if c.State != StepChecking || c.Code != CodeNodeReconnecting || c.Action != nil {
+		t.Fatalf("a timeout must not prompt a wake action: %+v", c)
+	}
+}
+
 // A computer that is not online is named, and said to be asleep rather than the hub unreachable.
 func TestReadinessComputerOffline(t *testing.T) {
 	f := newFakeHubRD1().withMachine()
@@ -60,16 +70,31 @@ func TestReadinessFullButUnverified(t *testing.T) {
 	}
 }
 
-// The node's self-check found no claude for the plain launcher: Claude Code is missing.
+// The node's self-check found no claude for the plain launcher: Claude Code is missing,
+// and connect_model is not offered as an alternative because an API key alone cannot start the main chat without a CLI.
 func TestReadinessClaudeMissing(t *testing.T) {
 	f, s, _ := readyMachineRD1(t)
 	f.doctor["server"] = "读不到 claude 的版本"
 	r := getReadinessRD1(t, s, "", "")
 	cl := readinessStepRD1(t, r, StepClaude)
 	if r.Mode != ReadinessSetup || nextOfRD1(r) != StepClaude || cl.State != StepProblem || cl.Code != proto.CodeClaudeMissing ||
-		cl.Action.ID != "install_claude" || len(cl.AltActions) != 1 || cl.AltActions[0].ID != "connect_model" ||
-		cl.Detail != "server 上还没装 Claude Code。装好它，或者改用 API Key。" {
+		cl.Action.ID != "install_claude" || len(cl.AltActions) != 0 ||
+		cl.Detail != "server 上还没装 Agent CLI，请先安装 Claude Code、Codex 等支持的命令行工具。" {
 		t.Fatalf("claude = %+v (%s)", cl, r.Mode)
+	}
+}
+
+// When plain claude is missing but the machine already has another main-chat-capable launcher (such as Codex),
+// readiness offers switching main chat to it instead of suggesting an API key.
+func TestReadinessClaudeMissingOffersSwitchWhenOtherMainChatLauncherPresent(t *testing.T) {
+	f, s, _ := readyMachineRD1(t)
+	f.doctor["server"] = "读不到 claude 的版本"
+	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "codex", Agent: "codex"}}}
+	r := getReadinessRD1(t, s, "", "")
+	cl := readinessStepRD1(t, r, StepClaude)
+	if cl.Code != proto.CodeClaudeMissing || cl.Action.ID != "install_claude" ||
+		len(cl.AltActions) != 1 || cl.AltActions[0].ID != "main_chat_model" {
+		t.Fatalf("claude = %+v", cl)
 	}
 }
 

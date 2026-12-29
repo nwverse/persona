@@ -77,6 +77,8 @@ type fakeHindsight struct {
 	createHTTPError, retainHTTPError          int
 	operationHTTPError                        int
 	retainContext                             string
+	observations                              [][]string
+	retainTimestamp                           string
 	submissions                               int
 	retainStarted                             chan struct{}
 }
@@ -137,7 +139,9 @@ func (f *fakeHindsight) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			OperationID string `json:"operation_id"`
 			Async       bool   `json:"async"`
 			Items       []struct {
-				DocumentID string            `json:"document_id"`
+				DocumentID string `json:"document_id"`
+				Timestamp  string
+				Scopes     [][]string        `json:"observation_scopes"`
 				Context    string            `json:"context"`
 				Content    string            `json:"content"`
 				Tags       []string          `json:"tags"`
@@ -159,6 +163,8 @@ func (f *fakeHindsight) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			item := p.Items[0]
 			f.retainContext = item.Context
+			f.observations = item.Scopes
+			f.retainTimestamp = item.Timestamp
 			for id, unit := range b.units {
 				if unit.DocumentID == item.DocumentID {
 					delete(b.units, id)
@@ -408,7 +414,9 @@ func TestHindsightBankAndScopeIsolation(t *testing.T) {
 func TestHindsightRecallCollapsesConsolidatedFacts(t *testing.T) {
 	f, e := newFake(t)
 	retain := func(source, project, text string) providerMemory {
-		r := retainComplete(t, e, fixtureRetain("default", source, project, text, 1))
+		p := fixtureRetain("default", source, project, text, 1)
+		p.Source.ID, p.Source.Segment = "thread", source
+		r := retainComplete(t, e, p)
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		for _, m := range f.banks[r.BankID].units {
@@ -480,7 +488,7 @@ func TestHindsightRecallCollapsesConsolidatedFacts(t *testing.T) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for i, refs := range [][]string{{"world", "other"}, {"other"}} {
+	for i, refs := range [][]string{{"thread"}, {"thread"}} {
 		got := page.Entries[3+i]
 		if !got.Observation || got.SourceRef != refs[0] || !slices.Equal(got.SourceRefs, refs) {
 			t.Fatalf("observation provenance: %+v", got)
@@ -499,11 +507,15 @@ func TestRetainContextReachesProvider(t *testing.T) {
 	f, e := newFake(t)
 	p := fixtureRetain("alpha", "source", "atlas", "VIOLET-731", 1)
 	p.Context = "Project summary: Planning"
+	p.Timestamp = "2026-01-01T17:52:00+05:45"
 	if _, err := e.retain(t.Context(), p); err != nil {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.retainTimestamp != p.Timestamp {
+		t.Fatal(f.retainTimestamp)
+	}
 	if f.retainContext != p.Context {
 		t.Fatal(f.retainContext)
 	}
@@ -1675,4 +1687,68 @@ func TestHindsightPurgeSkipsUnmanagedModel(t *testing.T) {
 		t.Fatalf("unexpected post-purge page: %+v %v", page, err)
 	}
 	retainComplete(t, restarted, fixtureGlobalRetain("three", "Third", "shared_with_workers"))
+}
+
+func TestHindsightRecallScorePolicy(t *testing.T) {
+	literal := providerMemory{Scores: &recallScores{}, Text: "記憶検索の結果"} // i18n-ignore: provider text
+	if !literal.supportsQuery("記憶検索") || literal.supportsQuery("") {    // i18n-ignore: query
+		t.Fatal("expected a nonempty literal match without a keyword score")
+	}
+	f, e := newFake(t)
+	r := retainComplete(t, e, fixtureRetain("default", "world", "atlas", "Orchard irrigation schedule", 1))
+	a := fixtureAccess("default", "atlas")
+	for _, tc := range []struct {
+		scores string
+		want   int
+	}{
+		{"null", 1},
+		{`{"final":1.09,"semantic":0.82,"keyword":null,"reranker":null}`, 0},
+		{`{"final":1.09,"keyword":0}`, 0},
+		{`{"final":1.09,"keyword":0.1,"reranker":null}`, 1},
+		{`{"final":0.001,"reranker":0.001,"keyword":null}`, 1},
+	} {
+		var scores *recallScores
+		if err := json.Unmarshal([]byte(tc.scores), &scores); err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		for id, m := range f.banks[r.BankID].units {
+			m.Scores = scores
+			f.banks[r.BankID].units[id] = m
+		}
+		f.mu.Unlock()
+		if got := len(recallFixture(t, e, a).Candidates); got != tc.want {
+			t.Errorf("scores %s: got %d, want %d", tc.scores, got, tc.want)
+		}
+	}
+}
+
+func TestHindsightRecallOptions(t *testing.T) {
+	f, e := newFake(t)
+	retainComplete(t, e, fixtureRetain("default", "world", "atlas", "Synthetic gate code", 1))
+	for _, tc := range []struct{ settings, rerank, floor string }{
+		{`{}`, `{"prune":true}`, ""},
+		{`{"recall_rerank_prune":false,"recall_min_score":1.08}`, `{"prune":false}`, `{"final":1.08}`},
+	} {
+		cfg := config{Endpoint: e.cfg.Endpoint, Enabled: true, OwnerID: e.cfg.OwnerID}
+		if err := json.Unmarshal([]byte(tc.settings), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		e.cfg, err = normalizeConfig(cfg, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		recallFixture(t, e, fixtureAccess("default", "atlas"))
+		f.mu.Lock()
+		body := f.recallBodies[len(f.recallBodies)-1]
+		f.mu.Unlock()
+		if string(body["rerank"]) != tc.rerank || string(body["min_scores"]) != tc.floor {
+			t.Errorf("unexpected options for %s: %s %s", tc.settings, body["rerank"], body["min_scores"])
+		}
+	}
+	negative := -0.1
+	if _, err := normalizeConfig(config{RecallMinScore: &negative}, ""); err == nil {
+		t.Fatal("accepted negative minimum")
+	}
 }

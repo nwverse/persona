@@ -87,7 +87,7 @@ import {
 import { forgetProviderNames, providerTitle } from "../../lib/provider-names";
 import { draftForm, editDraft, newPaste, PASTE_FEATURE, pasteChoice, withEditDraft, type EditDraft, type FoundAlias, type PasteState } from "../../lib/provider-paste";
 import { applyTiers, checkedIds, hasTiers, setTier, tierAdvice, tierLines, tiersSplit, withAutoTiers, type TierAdvice, type TierRow, type Tiers, type TierSlot } from "../../lib/provider-tiers";
-import { formScope, newScope, scopeBody, scopeFromView, scopeProblem, scopeShown, scopeSummary, type ScopeForm } from "../../lib/provider-scope";
+import { hasCustomDeviceScope, LAUNCHER_SCOPE_FEATURE, newDefaultScopeBody, newScope, scopeBody, scopeFromView, scopeProblem, type ScopeForm } from "../../lib/provider-scope";
 import { currentReadiness, readinessChanged, readinessSettled, useReadiness, type Readiness } from "../../lib/readiness";
 import { claudeMissing, claudeWorks } from "../../lib/readiness-claude";
 import { effortLabel } from "../../lib/routines";
@@ -96,9 +96,11 @@ import { hubHas, useStore } from "../../lib/store";
 import { Button, cx, Dialog, Loading, Spinner, toast } from "../../ui/atoms";
 import { SearchField } from "../../ui/SearchField";
 import { Icon, type IconName } from "../../ui/icons";
+import { ProviderBrandMark, providerGroupBrand, providerPresetBrand, type ProviderBrandId } from "../../ui/ProviderBrandMark";
 import { Segmented } from "../assistant/parts";
 import { InstallClaudeHelp } from "../assistant/ReadinessHelp";
 import { Pill, Switch } from "./SettingsParts";
+import { SettingsSelect } from "./SettingsSelect";
 import { AUTO_TEST_MS, BusyLine, CheckMark, Disclosure, FIELD, INPUT, KeyField, Labelled, LineAction, SecretField, SMALL, TextField } from "./ProviderFields";
 import { localBody, localFormFromLauncher, localFormFromView, localProblem, newLocalForm, type LocalForm, type RegisterFrom } from "../../lib/local-launcher";
 import { ProviderLocal } from "./ProviderLocal";
@@ -311,9 +313,12 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   const autoName = useStore((s) => hubHas(s.features, AUTO_NAME_FEATURE));
   // a hub that reads pasted settings and imports one alias: ① offers both
   const canPaste = useStore((s) => hubHas(s.features, PASTE_FEATURE));
-  // the device scope (docs/integrations/launchers.md "Device scope and on-demand delivery"): an existing provider's
-  // when its hub returns one, a new one's when the hub says it takes it
-  const scopeOn = useStore((s) => scopeShown(old, s.features));
+  // Device scope (docs/integrations/launchers.md "Device scope and on-demand delivery"): new providers sync to all
+  // confirmed computers automatically without showing a Devices section or step; editing keeps the Devices step only
+  // for existing providers that already have non-default multi-machine isolation or per-machine keys.
+  const hubFeatures = useStore((s) => s.features);
+  const hubScopeOn = hubFeatures.includes(LAUNCHER_SCOPE_FEATURE);
+  const showDevicesStep = hasCustomDeviceScope(old);
   const machines = useStore((s) => s.machines);
   // A provider's key may be a secret provider's reference (docs/extensions/secret-providers.md "Launcher keys").
   const keyRefs = useStore((s) => hubHas(s.features, "launcher_secret_references"));
@@ -325,7 +330,6 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   const autoAuth = useStore((s) => hubHas(s.features, AUTH_AUTO_FEATURE));
   const fitAuth = (x: ProviderForm) => (autoAuth ? x : withoutAutoAuth(x));
   const [scope, setScope] = useState<ScopeForm>(() => newScope());
-  const [devicesOpen, setDevicesOpen] = useState(false);
   const [remoteUrlsOpen, setRemoteUrlsOpen] = useState(false);
   const wasLoopback = useRef(false);
   const [local, setLocal] = useState<LocalForm>(newLocalForm);
@@ -376,7 +380,6 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
     setScope(scopeFromView(old) ?? newScope());
     const from = isNew ? register : null;
     setLocal(old?.local ? localFormFromView(old) : from ? localFormFromLauncher(from) : newLocalForm());
-    setDevicesOpen(false);
     setMore(false);
     // a link opens Add on the paste view, read at once (ProviderPaste)
     const fromLink = isNew && !!link;
@@ -438,7 +441,7 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   const presetFlow = isNew && choice !== CUSTOM && choice !== LOCAL && !pasting;
   const localFlow = !!old?.local || (isNew && choice === LOCAL);
   const presetReady = !!preset && (hubNames || !!pf.name.trim()) && !launcherNameProblem(pf.name) && !displayNameProblem(pf.display_name) && !!pf.api_key.trim() && !keyTest?.running;
-  const devicesProblem = scopeOn ? scopeProblem(scope) : "";
+  const devicesProblem = showDevicesStep ? scopeProblem(scope) : "";
   const canSave = step === "local" ? !localProblem(local, old) : !devicesProblem && (step === "key" ? presetReady : !problems.connect && !problems.models && !problems.advanced && (!hasLegacyChat || clearLegacyChat));
 
   const pick = (id: string) => {
@@ -628,14 +631,15 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
           give = hubNames && (assignSet ?? assignByDefault(claudeWorks(before), keyTest && !keyTest.running ? keyTest.result : null));
           noClaude = claudeMissing(before);
         }
-        const result = await api<AddResult>("/launchers", { method: "POST", json: { ...presetBody(preset, pf, give), ...(scopeOn ? scopeBody(scope, null, machines, give) : {}) } });
+        const result = await api<AddResult>("/launchers", { method: "POST", json: { ...presetBody(preset, pf, give), ...newDefaultScopeBody(hubFeatures, preset.kind) } });
         forgetProviderNames();
         onSaved();
         setAdded({ result, asked: give, fallback: pf.display_name.trim() || pf.name.trim() || presetTitle(preset), noClaude, direct });
         setStep("done");
         void readinessChanged();
       } else {
-        const body: Record<string, unknown> = step === "local" ? localBody(local, old) : { ...providerBody(f, old, clearLegacyChat, remoteUrlsOn), ...(scopeOn ? scopeBody(scope, old, machines) : {}) };
+        const scopeFields = isNew ? newDefaultScopeBody(hubFeatures, f.kind) : showDevicesStep ? scopeBody(scope, old, machines) : {};
+        const body: Record<string, unknown> = step === "local" ? localBody(local, old) : { ...providerBody(f, old, clearLegacyChat, remoteUrlsOn), ...scopeFields };
         // both answer {launcher}: a new one's startup ID and display name may be the hub's (#5029)
         const r = await api<AddResult>(isNew ? "/launchers" : `/launchers/${enc(String(body.name))}`, { method: isNew ? "POST" : "PUT", json: body });
         const name = providerTitle(r?.launcher ?? { name: String(body.name), display_name: String(body.display_name) });
@@ -664,8 +668,8 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
     }
   };
 
-  const devices: Step[] = scopeOn ? ["devices"] : [];
-  const steps: Step[] = localFlow ? (isNew && !register ? ["pick", "local"] : ["local"]) : !isNew ? ["connect", "models", ...devices] : presetFlow ? ["pick", "key", "done"] : ["pick", "connect", "models", ...devices];
+  const devices: Step[] = showDevicesStep ? ["devices"] : [];
+  const steps: Step[] = localFlow ? (isNew && !register ? ["pick", "local"] : ["local"]) : !isNew ? ["connect", "models", ...devices] : presetFlow ? ["pick", "key", "done"] : ["pick", "connect", "models"];
   const at = steps.indexOf(step);
   const stepProblem = step === "connect" ? problems.connect : step === "models" ? problems.models || problems.advanced : step === "devices" ? devicesProblem : "";
   const next = () => {
@@ -752,7 +756,7 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
                 {t("settings-providerwizard.next")}
               </Button>
             )}
-            {step === "models" && scopeOn && (
+            {step === "models" && showDevicesStep && (
               <Button tone="secondary" onClick={next}>
                 {t("settings-providerwizard.next")}
               </Button>
@@ -803,18 +807,12 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
         </label>}
 
         {step === "pick" && (pasting ? <ProviderPaste paste={paste} setPaste={setPaste} /> : (
-          <PickStep presets={presets} error={presetsError} choice={choice} onPick={pick} local={scopeOn}
+          <PickStep presets={presets} error={presetsError} choice={choice} onPick={pick} local={hubScopeOn}
             onPaste={canPaste ? () => (setError(""), setPasting(true)) : undefined} found={canPaste ? aliases : []} onFound={(a) => onImportAlias?.(a)} />
         ))}
 
         {step === "key" && preset && (
-          <KeyStep keyRefs={keyRefs} preset={preset} pf={pf} setPf={setPf} keyTest={keyTest} onRetest={() => void runKeyTest()} onOther={() => (setError(""), setChoice(""), setStep("pick"))} assign={hubNames ? assign : null} setAssign={setAssign} checking={pending && assignSet === null} works={works ? readiness?.machine?.name ?? "" : null} more={more} setMore={setMore}
-            devices={scopeOn && (
-              <Disclosure title={t("settings-providerwizard.step_devices")} open={devicesOpen} onToggle={() => setDevicesOpen((o) => !o)}
-                badge={devicesOpen ? undefined : scopeSummary(formScope(scope, hubNames && assign), (id) => machines.find((m) => m.id === id)?.name || id)}>
-                <ProviderScope scope={scope} setScope={setScope} old={null} kind={preset.kind} assign={hubNames && assign} />
-              </Disclosure>
-            )} />
+          <KeyStep keyRefs={keyRefs} preset={preset} pf={pf} setPf={setPf} keyTest={keyTest} onRetest={() => void runKeyTest()} onOther={() => (setError(""), setChoice(""), setStep("pick"))} assign={hubNames ? assign : null} setAssign={setAssign} checking={pending && assignSet === null} works={works ? readiness?.machine?.name ?? "" : null} more={more} setMore={setMore} />
         )}
 
         {step === "done" && added && <DoneStep added={added} readiness={readiness} />}
@@ -877,12 +875,21 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
               onByReference={keyRefs ? (on) => setF((x) => ({ ...x, key_by_reference: on, api_key: "" })) : undefined} />
             {f.kind === "api" && (
               <Labelled label={t("settings-providerwizard.via")} hint={t("settings-providerwizard.via_hint")}>
-                <select value={f.via_machine} onChange={(e) => set("via_machine")(e.target.value)} aria-label={t("settings-providerwizard.via")} className={INPUT}>
-                  <option value="">{t("settings-providerwizard.via_hub")}</option>
-                  {[...machines.map((m) => [m.id, m.name || m.id]), ...(f.via_machine && !machines.some((m) => m.id === f.via_machine) ? [[f.via_machine, f.via_machine]] : [])].map(([id, name]) => (
-                    <option key={id} value={id}>{name}</option>
-                  ))}
-                </select>
+                <SettingsSelect
+                  value={f.via_machine}
+                  onChange={set("via_machine")}
+                  ariaLabel={t("settings-providerwizard.via")}
+                  fullWidth
+                  align="left"
+                  className="h-9 px-3"
+                  options={[
+                    { value: "", label: t("settings-providerwizard.via_hub") },
+                    ...[...machines.map((m) => [m.id, m.name || m.id]), ...(f.via_machine && !machines.some((m) => m.id === f.via_machine) ? [[f.via_machine, f.via_machine]] : [])].map(([id, name]) => ({
+                      value: id,
+                      label: name,
+                    })),
+                  ]}
+                />
               </Labelled>
             )}
             <RequestHeaders f={f} setF={setF} hadHeaders={!!old?.has_headers} savedNames={old?.header_names} error={f.headers_touched ? headersProblem(f.headers) : ""} />
@@ -945,11 +952,11 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   );
 }
 
-/** A provider's tile in the list: the built-in ones a spark, an extension's its piece, the gateway a link. */
-function Tile({ icon }: { icon: IconName }) {
+/** A provider's tile in the list: known built-in providers draw their brand mark, unknown built-in ones a spark, an extension's its piece, the gateway a link. */
+function Tile({ icon, brand }: { icon: IconName; brand?: ProviderBrandId }) {
   return (
     <span aria-hidden className="flex size-8 shrink-0 items-center justify-center rounded-control bg-inset text-ink-2 shadow-hairline">
-      <Icon name={icon} size={15} />
+      {brand ? <ProviderBrandMark brand={brand} size={18} fallbackIcon={icon} fallbackSize={15} /> : <Icon name={icon} size={15} />}
     </span>
   );
 }
@@ -957,8 +964,9 @@ function Tile({ icon }: { icon: IconName }) {
 const presetIcon = (p: LauncherPreset): IconName => (p.plugin === BUILTIN_PLUGIN ? "spark" : "extension");
 
 /** A row of ①: its tile, title (an alias's in monospace), a line on what it is and a quieter one under it. */
-function PickRow({ icon, title, mono, detail, meta, badge, current, onClick }: {
+function PickRow({ icon, brand, title, mono, detail, meta, badge, current, onClick }: {
   icon: IconName;
+  brand?: ProviderBrandId;
   title: string;
   mono?: boolean;
   detail?: string;
@@ -971,13 +979,13 @@ function PickRow({ icon, title, mono, detail, meta, badge, current, onClick }: {
     <li className="border-b border-line last:border-b-0">
       <button type="button" onClick={onClick} aria-current={current ? "true" : undefined}
         className={cx("flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors pointer-coarse:min-h-14", current ? "bg-accent-tint" : "hover:bg-hover")}>
-        <Tile icon={icon} />
+        <Tile icon={icon} brand={brand} />
         <span className="min-w-0 flex-1">
           <span className="flex min-w-0 items-center gap-2">
             <span className={cx("truncate text-meta font-medium text-ink", mono && "font-mono")}>{title}</span>
             {badge && <Pill>{badge}</Pill>}
           </span>
-          {detail && <span className="mt-0.5 line-clamp-2 block text-submeta leading-relaxed text-ink-2">{detail}</span>}
+          {detail && <span className="mt-0.5 block truncate text-submeta text-ink-2">{detail}</span>}
           {meta && <span className="mt-0.5 block truncate text-submeta text-ink-3">{meta}</span>}
         </span>
         <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
@@ -1011,11 +1019,10 @@ function PickStep({ presets, error, choice, onPick, local, onPaste, found, onFou
           <li key={e.key} className="border-b border-line last:border-b-0">
             <button type="button" aria-expanded={openGroup === e.key} onClick={() => setOpenGroup(openGroup === e.key ? "" : e.key)}
               className="flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors pointer-coarse:min-h-14 hover:bg-hover">
-              <Tile icon="spark" />
+              <Tile icon="spark" brand={providerGroupBrand(e.key, e.presets)} />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-meta font-medium text-ink">{e.title}</span>
-                {e.description && <span className="mt-0.5 line-clamp-2 block text-submeta leading-relaxed text-ink-2">{e.description}</span>}
-                <span className="mt-0.5 block truncate text-submeta text-ink-3">{e.presets.map(presetVariantTitle).join(" · ")}</span>
+                {e.description && <span className="mt-0.5 block truncate text-submeta text-ink-2">{e.description}</span>}
               </span>
               <Icon name={openGroup === e.key ? "chevronDown" : "chevronRight"} size={12} stroke={2} className="shrink-0 text-ink-3" />
             </button>
@@ -1027,7 +1034,7 @@ function PickStep({ presets, error, choice, onPick, local, onPaste, found, onFou
                       className={cx("flex w-full items-center gap-3 py-2.5 pl-14 pr-3 text-left transition-colors pointer-coarse:min-h-14", choice === p.id ? "bg-accent-tint" : "hover:bg-hover")}>
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-meta font-medium text-ink">{presetVariantTitle(p)}</span>
-                        {p.description && <span className="mt-0.5 line-clamp-2 block text-submeta leading-relaxed text-ink-2">{p.description}</span>}
+                        {p.description && <span className="mt-0.5 block truncate text-submeta text-ink-2">{p.description}</span>}
                       </span>
                       <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
                     </button>
@@ -1037,7 +1044,7 @@ function PickStep({ presets, error, choice, onPick, local, onPaste, found, onFou
             )}
           </li>
         ) : (
-          <PickRow key={e.key} icon={presetIcon(e.preset)} title={presetTitle(e.preset)} detail={e.preset.description} meta={e.preset.plugin === BUILTIN_PLUGIN ? "" : presetSubtitle(e.preset)}
+          <PickRow key={e.key} icon={presetIcon(e.preset)} brand={providerPresetBrand(e.preset)} title={presetTitle(e.preset)} detail={e.preset.description} meta={e.preset.plugin === BUILTIN_PLUGIN ? "" : presetSubtitle(e.preset)}
             badge={e.preset.plugin === BUILTIN_PLUGIN ? undefined : t("settings-providerwizard.extension_badge")} current={choice === e.preset.id} onClick={() => onPick(e.preset.id)} />
         ))}
         <PickRow icon="link" title={t("settings-providerwizard.custom")} detail={t("settings-providerwizard.custom_detail")} current={choice === CUSTOM} onClick={() => onPick(CUSTOM)} />
@@ -1068,7 +1075,7 @@ function PickStep({ presets, error, choice, onPick, local, onPaste, found, onFou
 }
 
 /** (2) for a preset: only the key; it is tested by itself. The names and another model wait under "More options". */
-function KeyStep({ preset, pf, setPf, keyTest, onRetest, onOther, assign, setAssign, checking, works, more, setMore, devices, keyRefs }: {
+function KeyStep({ preset, pf, setPf, keyTest, onRetest, onOther, assign, setAssign, checking, works, more, setMore, keyRefs }: {
   preset: LauncherPreset;
   pf: PresetForm;
   setPf: React.Dispatch<React.SetStateAction<PresetForm>>;
@@ -1085,8 +1092,6 @@ function KeyStep({ preset, pf, setPf, keyTest, onRetest, onOther, assign, setAss
   works: string | null;
   more: boolean;
   setMore: (fn: (o: boolean) => boolean) => void;
-  /** The "Devices" disclosure, when the hub takes a scope. */
-  devices?: React.ReactNode;
   /** The hub takes a secret provider's reference for the key (`launcher_secret_references`). */
   keyRefs?: boolean;
 }) {
@@ -1102,7 +1107,7 @@ function KeyStep({ preset, pf, setPf, keyTest, onRetest, onOther, assign, setAss
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-center gap-3 rounded-card bg-inset p-3 shadow-hairline">
-        <Tile icon={presetIcon(preset)} />
+        <Tile icon={presetIcon(preset)} brand={providerPresetBrand(preset)} />
         <span className="min-w-0 flex-1">
           <span className="block truncate text-meta font-medium text-ink">{presetTitle(preset)}</span>
           <span className="block truncate text-submeta text-ink-3">{builtin ? presetHost(preset) : t("settings-providerwizard.extension_note", { plugin: preset.plugin })}</span>
@@ -1151,13 +1156,16 @@ function KeyStep({ preset, pf, setPf, keyTest, onRetest, onOther, assign, setAss
         {assign !== null && nameField}
         <Labelled label={t("settings-providerwizard.default_model")} hint={preset.models_error ? t("settings-providerwizard.preset_models_error", { error: preset.models_error }) : t("settings-providerwizard.default_model_hint")}>
           {choices.length ? (
-            <select value={pf.model} onChange={(e) => setPf((x) => ({ ...x, model: e.target.value }))} aria-label={t("settings-providerwizard.default_model")} className={cx(INPUT, "font-mono")}>
-              {choices.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {presetModelLabel(m)}
-                </option>
-              ))}
-            </select>
+            <SettingsSelect
+              value={pf.model}
+              onChange={(v) => setPf((x) => ({ ...x, model: v }))}
+              ariaLabel={t("settings-providerwizard.default_model")}
+              fullWidth
+              mono
+              align="left"
+              className="h-9 px-3"
+              options={choices.map((m) => ({ value: m.id, label: presetModelLabel(m) }))}
+            />
           ) : (
             <input value={pf.model} onChange={(e) => setPf((x) => ({ ...x, model: e.target.value }))} placeholder={t("settings-providerwizard.main_model")} aria-label={t("settings-providerwizard.default_model")} autoComplete="off" spellCheck={false} className={cx(INPUT, "font-mono")} />
           )}
@@ -1165,7 +1173,6 @@ function KeyStep({ preset, pf, setPf, keyTest, onRetest, onOther, assign, setAss
       </Disclosure>
       {/* folded with a mistake in it: Save is off, so say why here (#5029) */}
       {!more && hiddenProblem && <p role="alert" className="text-meta text-red">{hiddenProblem}</p>}
-      {devices}
     </div>
   );
 }
@@ -1318,7 +1325,7 @@ function DoneStep({ added, readiness }: { added: Added; readiness: Readiness | n
       )}
       {noClaude && help && (
         <div className="w-full max-w-[460px] text-left">
-          <InstallClaudeHelp machine={machine} />
+          <InstallClaudeHelp machine={machine} singleCliOnly />
         </div>
       )}
     </div>
@@ -1438,17 +1445,20 @@ function ModelRow({ m, showEffort, isDefault, onChange, onDefault }: { m: FormMo
               </button>
             ))}
           </div>
-          <label className="flex items-center gap-1.5 text-submeta text-ink-3">
+          <div className="flex items-center gap-1.5 text-submeta text-ink-3">
             <span className="whitespace-nowrap">{t("settings-providerwizard.default_effort_short")}</span>
-            <select value={m.default_effort} onChange={(e) => onChange({ default_effort: e.target.value })} aria-label={t("settings-providerwizard.model_default_effort", { id: m.id })} className={SMALL}>
-              <option value="">{t("settings-providerwizard.unspecified")}</option>
-              {levels.map((e) => (
-                <option key={e} value={e}>
-                  {effortLabel(e)}
-                </option>
-              ))}
-            </select>
-          </label></>}
+            <SettingsSelect
+              value={m.default_effort}
+              onChange={(v) => onChange({ default_effort: v })}
+              ariaLabel={t("settings-providerwizard.model_default_effort", { id: m.id })}
+              align="left"
+              className="h-7 w-auto min-w-24 px-2 text-submeta"
+              options={[
+                { value: "", label: t("settings-providerwizard.unspecified") },
+                ...levels.map((e) => ({ value: e, label: effortLabel(e) })),
+              ]}
+            />
+          </div></>}
           <label className="flex min-w-0 max-w-full items-center gap-1.5 text-submeta text-ink-3">
             <span className="whitespace-nowrap">{t("settings-providerwizard.reported_model")}</span>
             <input
@@ -1562,14 +1572,18 @@ function Advanced({ f, setF, set, hadEnv }: {
         <TextField label={t("settings-providerwizard.compact_window")} value={f.compact_window} onChange={set("compact_window")} mono inputMode="numeric" placeholder={t("settings-providerwizard.same_as_model_context")} hint={t("settings-providerwizard.compact_window_hint")} />
         <TextField label={t("settings-providerwizard.max_context")} value={f.max_context} onChange={set("max_context")} mono inputMode="numeric" placeholder={t("settings-providerwizard.same_as_model_context")} />
         <Labelled label={t("settings-providerwizard.default_effort")}>
-          <select value={f.effort} onChange={(e) => set("effort")(e.target.value)} aria-label={t("settings-providerwizard.default_effort")} className={INPUT}>
-            <option value="">{t("settings-providerwizard.follow_model")}</option>
-            {EFFORT_LEVELS.map((e) => (
-              <option key={e} value={e}>
-                {effortLabel(e)}
-              </option>
-            ))}
-          </select>
+          <SettingsSelect
+            value={f.effort}
+            onChange={set("effort")}
+            ariaLabel={t("settings-providerwizard.default_effort")}
+            fullWidth
+            align="left"
+            className="h-9 px-3"
+            options={[
+              { value: "", label: t("settings-providerwizard.follow_model") },
+              ...EFFORT_LEVELS.map((e) => ({ value: e, label: effortLabel(e) })),
+            ]}
+          />
         </Labelled>
       </div>
       {launcher && (
@@ -1601,14 +1615,20 @@ function TierSelect({ label, hint, value, ids, def, auto, empty, onChange }: { l
         {auto && <Pill>{t("settings-providerwizard.tier_auto")}</Pill>}
       </span>
     }>
-      <select id={id} value={value} onChange={(e) => onChange(e.target.value)} aria-label={label} className={cx(INPUT, "font-mono")}>
-        <option value="">{empty ?? (def ? t("settings-providerwizard.same_as_default_named", { model: def }) : t("settings-providerwizard.same_as_default"))}</option>
-        {options.map((m) => (
-          <option key={m} value={m}>
-            {m}
-          </option>
-        ))}
-      </select>
+      <SettingsSelect
+        id={id}
+        value={value}
+        onChange={onChange}
+        ariaLabel={label}
+        fullWidth
+        mono
+        align="left"
+        className="h-9 px-3"
+        options={[
+          { value: "", label: empty ?? (def ? t("settings-providerwizard.same_as_default_named", { model: def }) : t("settings-providerwizard.same_as_default")) },
+          ...options.map((m) => ({ value: m, label: m })),
+        ]}
+      />
     </Labelled>
   );
 }

@@ -6,9 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
+
+const actionWriteTimeout = 30 * time.Second
+
+func detachedWriteContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	base := context.Background()
+	if ctx != nil {
+		base = context.WithoutCancel(ctx)
+	}
+	return context.WithTimeout(base, actionWriteTimeout)
+}
 
 type reviewArgs struct {
 	Project string `json:"project"`
@@ -22,10 +33,14 @@ type commentArgs struct {
 }
 
 func (in commentArgs) validate() error {
+	return in.validateWithToken("")
+}
+
+func (in commentArgs) validateWithToken(token string) error {
 	if err := (reviewArgs{Project: in.Project, IID: in.IID}).validate(); err != nil {
 		return err
 	}
-	return validComment(in.Body)
+	return validateCommentForToken(in.Body, token)
 }
 
 func (in reviewArgs) validate() error {
@@ -52,7 +67,7 @@ func isBiDiControl(r rune) bool {
 }
 
 func isLineSeparator(r rune) bool {
-	return r == '\n' || r == '\r' || r == '\u2028' || r == '\u2029'
+	return r == '\n' || r == '\r' || r == '\u0085' || r == '\u2028' || r == '\u2029'
 }
 
 func sanitizeSingleLine(s string) string {
@@ -91,16 +106,35 @@ func validComment(body string) error {
 	return nil
 }
 
+// validateCommentForToken refuses a comment body that contains the configured
+// token, a recognized credential pattern, or a credential split by invisible
+// format characters. The body is normalized only for detection, so legitimate
+// orthographic format characters such as ZWNJ, ZWJ, emoji sequences and tabs
+// stay allowed and are previewed and sent exactly as written.
+func validateCommentForToken(body, token string) error {
+	if err := validComment(body); err != nil {
+		return err
+	}
+	if len(collectRedactionSpans(cleanMultilineText(body), token)) > 0 {
+		return errors.New("comment contains credentials or secrets")
+	}
+	return nil
+}
+
 func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
+	return describeActionWithToken(name, raw, "")
+}
+
+func describeActionWithToken(name string, raw json.RawMessage, token string) (map[string]any, error) {
 	if name == "gitlab_comment" {
 		var in commentArgs
 		if err := decode(raw, &in); err != nil {
 			return nil, err
 		}
-		if err := in.validate(); err != nil {
+		if err := in.validateWithToken(token); err != nil {
 			return nil, err
 		}
-		return map[string]any{"action": map[string]any{"name": name, "visible": "owner"}, "summary": fmt.Sprintf("Comment on MR !%d in project %s\n\n%s", in.IID, in.Project, in.Body)}, nil
+		return map[string]any{"action": map[string]any{"name": name, "visible": "owner"}, "summary": fmt.Sprintf("Comment on MR !%d in project %s\n\n%s", in.IID, redactedInline(in.Project, token), in.Body)}, nil
 	}
 	if name != "gitlab_approve" && name != "gitlab_unapprove" {
 		return nil, fmt.Errorf("unknown action %q", name)
@@ -115,9 +149,9 @@ func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
 	var summary string
 	switch name {
 	case "gitlab_approve":
-		summary = fmt.Sprintf("Approve MR !%d in project %s", in.IID, in.Project)
+		summary = fmt.Sprintf("Approve MR !%d in project %s", in.IID, redactedInline(in.Project, token))
 	case "gitlab_unapprove":
-		summary = fmt.Sprintf("Remove approval from MR !%d in project %s", in.IID, in.Project)
+		summary = fmt.Sprintf("Remove approval from MR !%d in project %s", in.IID, redactedInline(in.Project, token))
 	default:
 		return nil, fmt.Errorf("unknown action %q", name)
 	}
@@ -129,13 +163,18 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"text": text}, nil
+	token := ""
+	if c, _, _ := a.deps(); c != nil {
+		token = c.token
+	}
+	return map[string]any{"text": redactedInline(text, token)}, nil
 }
 
 func (a *app) executeAction(ctx context.Context, requestID, name string, raw json.RawMessage) (string, error) {
 	if err := validRequestID(requestID); err != nil {
 		return "", err
 	}
+	c, hub, receipts := a.deps()
 	var in reviewArgs
 	var body string
 	switch name {
@@ -144,7 +183,7 @@ func (a *app) executeAction(ctx context.Context, requestID, name string, raw jso
 		if err := decode(raw, &comment); err != nil {
 			return "", err
 		}
-		if err := comment.validate(); err != nil {
+		if err := comment.validateWithToken(clientToken(c)); err != nil {
 			return "", err
 		}
 		in, body = reviewArgs{Project: comment.Project, IID: comment.IID}, comment.Body
@@ -175,43 +214,54 @@ func (a *app) executeAction(ctx context.Context, requestID, name string, raw jso
 	}
 	rawKey := string(keyData)
 	keyDigest := hashReceiptKey(rawKey)
-	c, hub, receipts := a.deps()
 	var fn func() (string, error)
 	switch name {
 	case "gitlab_approve":
 		fn = func() (string, error) {
-			if err := c.approve(ctx, in.Project, in.IID); err != nil {
-				a.record(err)
+			writeCtx, cancel := detachedWriteContext(ctx)
+			defer cancel()
+			if err := c.approve(writeCtx, in.Project, in.IID); err != nil {
+				a.recordFor(c, err)
 				return "", err
+			}
+			a.recordFor(c, nil)
+			if hub != nil {
+				_ = hub.Invalidate(pageUI)
 			}
 			return fmt.Sprintf("Approved MR !%d", in.IID), nil
 		}
 	case "gitlab_unapprove":
 		fn = func() (string, error) {
-			if err := c.unapprove(ctx, in.Project, in.IID); err != nil {
-				a.record(err)
+			writeCtx, cancel := detachedWriteContext(ctx)
+			defer cancel()
+			if err := c.unapprove(writeCtx, in.Project, in.IID); err != nil {
+				a.recordFor(c, err)
 				return "", err
+			}
+			a.recordFor(c, nil)
+			if hub != nil {
+				_ = hub.Invalidate(pageUI)
 			}
 			return fmt.Sprintf("Removed approval from MR !%d", in.IID), nil
 		}
 	case "gitlab_comment":
 		fn = func() (string, error) {
-			if err := c.comment(ctx, in.Project, in.IID, body); err != nil {
-				a.record(err)
+			writeCtx, cancel := detachedWriteContext(ctx)
+			defer cancel()
+			if err := c.comment(writeCtx, in.Project, in.IID, body); err != nil {
+				a.recordFor(c, err)
 				return "", err
+			}
+			a.recordFor(c, nil)
+			if hub != nil {
+				_ = hub.Invalidate(pageUI)
 			}
 			return fmt.Sprintf("Commented on MR !%d", in.IID), nil
 		}
 	}
-	text, replayed, err := receipts.commitWithKeys(ctx, requestID, keyDigest, rawKey, c.ready, fn)
+	text, _, err := receipts.commitWithKeys(ctx, requestID, keyDigest, rawKey, c.ready, fn)
 	if err != nil {
 		return "", err
 	}
-	if !replayed {
-		a.record(nil)
-		if hub != nil {
-			_ = hub.Invalidate(pageUI)
-		}
-	}
-	return text, nil
+	return redactedInline(text, c.token), nil
 }

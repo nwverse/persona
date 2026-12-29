@@ -4,11 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
+	"sync"
 	"time"
 	"unicode"
 
@@ -16,6 +17,9 @@ import (
 )
 
 const managedTag = "persona-managed"
+const maxLedgerBytes = 16 << 20
+
+var errNotRegular = errors.New("ledger path is not a regular file")
 
 type partition struct {
 	OwnerID   string `json:"owner_id"`
@@ -100,28 +104,51 @@ func (s sourceRef) valid() bool {
 
 func (s sourceRef) documentID() string { return "doc-" + digest([]string{s.ID, s.Segment}) }
 
+func sourceTag(id, epoch string) string {
+	return "persona-source:" + digest([]string{id, epoch})
+}
+
 type documentRecord struct {
-	Project     string    `json:"project,omitempty"`
-	Topic       string    `json:"topic,omitempty"`
-	Source      sourceRef `json:"source"`
-	Scope       scope     `json:"scope"`
-	Visibility  string    `json:"visibility"`
-	Categories  []string  `json:"categories"`
-	Digest      string    `json:"digest"`
-	ContentHash string    `json:"content_hash"`
-	Operations  []string  `json:"operations,omitempty"`
-	Uncommitted bool      `json:"uncommitted,omitempty"`
-	Superseded  bool      `json:"superseded,omitempty"`
-	Purged      bool      `json:"purged,omitempty"`
+	// Freeze the scope with the intent so retries and readback agree after a mode switch.
+	DocumentOnly bool      `json:"document_only,omitempty"`
+	SourceScoped bool      `json:"source_scoped,omitempty"`
+	Epoch        string    `json:"epoch,omitempty"`
+	Project      string    `json:"project,omitempty"`
+	Topic        string    `json:"topic,omitempty"`
+	Source       sourceRef `json:"source"`
+	Scope        scope     `json:"scope"`
+	Visibility   string    `json:"visibility"`
+	Categories   []string  `json:"categories"`
+	Digest       string    `json:"digest"`
+	ContentHash  string    `json:"content_hash"`
+	Operations   []string  `json:"operations,omitempty"`
+	Uncommitted  bool      `json:"uncommitted,omitempty"`
+	Superseded   bool      `json:"superseded,omitempty"`
+	Purged       bool      `json:"purged,omitempty"`
 }
 
 func (d documentRecord) committed() bool { return !d.Uncommitted && !d.Purged && !d.Superseded }
 
-func (d documentRecord) tags() []string {
-	tags := []string{managedTag, d.Scope.tag(), visibilityTag(d.Visibility), documentTag(d.Source.documentID())}
+func (d documentRecord) scopeTags() []string {
+	tags := []string{managedTag, d.Scope.tag(), visibilityTag(d.Visibility)}
 	if d.Project != "" {
 		tags = append(tags, projectTag(d.Project))
 	}
+	if d.SourceScoped {
+		tags = append(tags, sourceTag(d.Source.ID, d.Epoch))
+	}
+	return tags
+}
+
+func (d documentRecord) observationTags() []string {
+	if d.DocumentOnly {
+		return d.tags()
+	}
+	return d.scopeTags()
+}
+
+func (d documentRecord) tags() []string {
+	tags := append(d.scopeTags(), documentTag(d.Source.documentID()))
 	if d.Topic != "" {
 		tags = append(tags, topicTag(d.Topic))
 	}
@@ -185,6 +212,7 @@ type intent struct {
 }
 
 type bankState struct {
+	Epochs     map[string]epochProgress  `json:"epochs,omitempty"`
 	Created    bool                      `json:"created"`
 	Creating   bool                      `json:"creating,omitempty"`
 	Generation uint64                    `json:"generation"`
@@ -196,10 +224,27 @@ type bankState struct {
 }
 
 type engine struct {
+	mu      *sync.RWMutex
 	cfg     config
 	client  *hindsightClient
 	dir     string
 	changed func(string)
+}
+
+func (e *engine) snapshot() (config, *hindsightClient, string, func(string)) {
+	if e.mu != nil {
+		e.mu.RLock()
+		defer e.mu.RUnlock()
+	}
+	return e.cfg, e.client, e.dir, e.changed
+}
+
+func (e *engine) currentConfig() config {
+	if e.mu != nil {
+		e.mu.RLock()
+		defer e.mu.RUnlock()
+	}
+	return e.cfg
 }
 
 type bank struct {
@@ -210,27 +255,35 @@ type bank struct {
 	changed        func(string)
 }
 
-func (e *engine) bankID(p partition) (string, error) {
-	if !e.cfg.Enabled || e.client == nil {
+func bankIDFor(cfg config, client *hindsightClient, p partition) (string, error) {
+	if !cfg.Enabled || client == nil {
 		return "", errNotReady
 	}
-	if p.OwnerID != e.cfg.OwnerID || !spacePattern.MatchString(p.SpaceID) || !validCoordinate(p.DatasetID) {
+	if p.OwnerID != cfg.OwnerID || !spacePattern.MatchString(p.SpaceID) || !validCoordinate(p.DatasetID) {
 		return "", errDenied
 	}
-	return e.cfg.BankPrefix + "-" + digest(p)[:32], nil
+	return cfg.BankPrefix + "-" + digest(p)[:32], nil
+}
+
+func (e *engine) bankID(p partition) (string, error) {
+	cfg, client, _, _ := e.snapshot()
+	return bankIDFor(cfg, client, p)
 }
 
 func (e *engine) openBank(ctx context.Context, p partition, write bool) (*bank, error) {
-	if write && !e.cfg.AllowWrites {
+	cfg, client, dir, changed := e.snapshot()
+	if write && !cfg.AllowWrites {
 		return nil, errDenied
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	b, err := e.bankFor(p)
+	id, err := bankIDFor(cfg, client, p)
 	if err != nil {
 		return nil, err
 	}
+	file := filepath.Join(dir, "banks", digest(cfg.Endpoint), id+".json")
+	b := &bank{id: id, path: "/v1/default/banks/" + id, file: file, client: client, changed: changed}
 	if err := b.acquire(ctx); err != nil {
 		return nil, err
 	}
@@ -238,13 +291,14 @@ func (e *engine) openBank(ctx context.Context, p partition, write bool) (*bank, 
 }
 
 func (e *engine) bankFor(p partition) (*bank, error) {
-	id, err := e.bankID(p)
+	cfg, client, dir, changed := e.snapshot()
+	id, err := bankIDFor(cfg, client, p)
 	if err != nil {
 		return nil, err
 	}
 	// Ledgers and operation receipts belong to a single service endpoint.
-	file := filepath.Join(e.dir, "banks", digest(e.cfg.Endpoint), id+".json")
-	return &bank{id: id, path: "/v1/default/banks/" + id, file: file, client: e.client, changed: e.changed}, nil
+	file := filepath.Join(dir, "banks", digest(cfg.Endpoint), id+".json")
+	return &bank{id: id, path: "/v1/default/banks/" + id, file: file, client: client, changed: changed}, nil
 }
 
 // A project summary has one current text. Retire its old private segment
@@ -253,7 +307,7 @@ func (e *engine) bankFor(p partition) (*bank, error) {
 func (s bankState) retirePrivateSummaries() {
 	latest := map[string]uint64{}
 	for _, d := range s.Documents {
-		if d.committed() && d.Visibility == "shared" && d.Project != "" && d.Source.ID == "project:"+d.Project && d.Scope == (scope{"project", d.Project}) {
+		if d.committed() && canonicalVisibility(d.Visibility) == "shared" && d.Project != "" && d.Source.ID == "project:"+d.Project && d.Scope == (scope{"project", d.Project}) {
 			latest[d.Source.ID] = max(latest[d.Source.ID], d.Source.Revision)
 		}
 	}
@@ -265,9 +319,65 @@ func (s bankState) retirePrivateSummaries() {
 	}
 }
 
+func checkBankDir(dir string) error {
+	for _, path := range []string{filepath.Dir(dir), dir} {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return errNotRegular
+		}
+	}
+	return nil
+}
+
+func ensureBankDir(dir string) error {
+	for _, path := range []string{filepath.Dir(dir), dir} {
+		info, err := os.Lstat(path)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return stateError()
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return stateError()
+		}
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return stateError()
+	}
+	if err := checkBankDir(dir); err != nil {
+		return stateError()
+	}
+	return nil
+}
+
+func readLedgerFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := openNoFollow(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return nil, errNotRegular
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil || int64(len(raw)) > maxBytes {
+		return nil, errNotRegular
+	}
+	return raw, nil
+}
+
 func (b *bank) loadState() (bankState, error) {
 	state := bankState{Documents: map[string]documentRecord{}, Models: map[string]modelRecord{}, Receipts: map[string]savedReceipt{}}
-	raw, err := os.ReadFile(b.file)
+	if err := checkBankDir(filepath.Dir(b.file)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return state, nil
+		}
+		return bankState{}, stateError()
+	}
+	raw, err := readLedgerFile(b.file, maxLedgerBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return state, nil
 	}
@@ -289,14 +399,14 @@ func (b *bank) acquire(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(b.file), 0700); err != nil {
-		return stateError()
+	if err := ensureBankDir(filepath.Dir(b.file)); err != nil {
+		return err
 	}
-	lock, err := os.OpenFile(b.file+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := openLockFile(b.file + ".lock")
 	if err != nil {
 		return stateError()
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockExclusive(lock); err != nil {
 		_ = lock.Close()
 		return errBusy
 	}
@@ -329,11 +439,23 @@ func (b *bank) update(ctx context.Context, fn func() error) error {
 
 func (b *bank) save() error {
 	b.state.retirePrivateSummaries()
+	b.state.retireEpochs()
 	raw, err := json.Marshal(b.state)
-	if err != nil {
+	if err != nil || int64(len(raw)) > maxLedgerBytes {
 		return stateError()
 	}
-	f, err := os.CreateTemp(filepath.Dir(b.file), ".ledger-*")
+	dir := filepath.Dir(b.file)
+	if err := ensureBankDir(dir); err != nil {
+		return err
+	}
+	if info, err := os.Lstat(b.file); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return stateError()
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return stateError()
+	}
+	f, err := os.CreateTemp(dir, ".ledger-*")
 	if err != nil {
 		return stateError()
 	}
@@ -346,12 +468,7 @@ func (b *bank) save() error {
 	if err != nil || closeErr != nil || os.Rename(f.Name(), b.file) != nil {
 		return stateError()
 	}
-	dir, err := os.Open(filepath.Dir(b.file))
-	if err != nil {
-		return stateError()
-	}
-	defer dir.Close()
-	if dir.Sync() != nil {
+	if syncDir(dir) != nil {
 		return stateError()
 	}
 	return nil
@@ -428,5 +545,12 @@ func (b *bank) begin(p *intent) error {
 }
 
 func (e *engine) deadline(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, time.Duration(e.cfg.TimeoutSeconds)*time.Second)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeoutSec := e.currentConfig().TimeoutSeconds
+	if timeoutSec <= 0 {
+		timeoutSec = 120
+	}
+	return context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 }

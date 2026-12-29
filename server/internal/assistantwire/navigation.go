@@ -16,10 +16,9 @@ const CapabilityNavigationTabs = "navigation_tabs"
 
 const CapabilityNavigationSidebarVisibilityV1 = "navigation_sidebar_visibility_v1"
 
-// CapabilityNavigationSidebarVisibilityV2: `sidebar_enabled` lists the built-in sidebar pages that are shown (including
-// the sidebar `settings` row). The everyday pages are in it by default (navprefs.DefaultSidebarEnabled, #45073);
-// `enable_page` / `disable_page` on PATCH /api/v1/navigation change it.
-// `sidebar_omitted` also permits omitting `settings` for compatibility with extension/v1 omission semantics.
+// CapabilityNavigationSidebarVisibilityV2: all sidebar pages (built-in pages including the sidebar `settings` row,
+// and `p:<extension>/<page>` extension pages) are hidden by default and enabled explicitly via `sidebar_enabled`
+// (`enable_page` / `disable_page` on PATCH /api/v1/navigation); `sidebar_omitted` retains v1 omission precedence.
 const CapabilityNavigationSidebarVisibilityV2 = "navigation_sidebar_visibility_v2"
 
 func init() { Routes = append(Routes, navigationRoutes...) }

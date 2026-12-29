@@ -32,6 +32,7 @@ import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
 import { keepStartPage } from "../../lib/start-page";
 import { getState, reset as resetStore } from "../../lib/store";
 import { getTranslatePrefs, setTranslatePrefs } from "../../lib/translate";
+import { Toasts } from "../../ui/atoms";
 import { SettingsV2Shell } from "./SettingsV2Shell";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -207,8 +208,8 @@ describe("Settings v2 GeneralPage", () => {
     await flush();
 
     const language = host.querySelector<HTMLElement>('[data-settings-group="general-basics"]')!;
-    expect(language.querySelector("[aria-expanded]")).toBeNull();
-    expect(language.querySelector("select")!.closest("[inert]")).toBeNull();
+    expect(language.querySelector('[data-group-title] [aria-expanded]')).toBeNull();
+    expect(language.querySelector("[data-settings-select]")!.closest("[inert]")).toBeNull();
 
     for (const anchor of ["settings-translation", "start-page", "templates", "about-persona"]) {
       const group = host.querySelector<HTMLElement>(`[data-settings-group="${anchor}"]`)!;
@@ -421,7 +422,10 @@ describe("Settings v2 GeneralPage", () => {
 
     // Dialog portals into document.body.
     const dialog = document.body;
-    expect(dialog.querySelector("[data-lark-chat-load-error]")).not.toBeNull();
+    const larkError = dialog.querySelector("[data-lark-chat-load-error]")!;
+    expect(larkError).not.toBeNull();
+    expect(larkError.textContent).toContain("The service ran into a problem");
+    expect(larkError.textContent).not.toContain("HTTP 500");
     expect(dialog.textContent).not.toContain("No Lark chats");
     const retry = dialog.querySelector<HTMLButtonElement>('[data-testid="lark-chat-retry"]');
     expect(retry).not.toBeNull();
@@ -531,22 +535,22 @@ describe("Settings v2 GeneralPage", () => {
     expect(host.querySelectorAll("[data-group]")).toHaveLength(5);
 
     // Change target language and reply display mode.
-    const targetSelect = host.querySelector<HTMLSelectElement>(
-      '[data-settings-row="translate-target"] select',
+    const targetSelect = host.querySelector<HTMLButtonElement>(
+      '[data-settings-row="translate-target"] [data-settings-select]',
     )!;
-    await act(async () => {
-      targetSelect.value = "ja";
-      targetSelect.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await act(async () => targetSelect.click());
+    const jaOption = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+      .find((el) => el.textContent?.includes("日本語"))!;
+    await act(async () => jaOption.click());
     expect(getTranslatePrefs().target).toBe("ja");
 
-    const replySelect = host.querySelector<HTMLSelectElement>(
-      '[data-settings-row="translate-reply-display"] select',
+    const replySelect = host.querySelector<HTMLButtonElement>(
+      '[data-settings-row="translate-reply-display"] [data-settings-select]',
     )!;
-    await act(async () => {
-      replySelect.value = "translation";
-      replySelect.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await act(async () => replySelect.click());
+    const translationOnly = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+      .find((el) => el.textContent?.includes("Translation only") || el.textContent?.includes("仅显示译文"))!;
+    await act(async () => translationOnly.click());
     expect(defaultReplyMode()).toBe("translation");
 
     // Toggle main chat controls and verify persistence.
@@ -557,14 +561,13 @@ describe("Settings v2 GeneralPage", () => {
     await act(async () => starredSwitch.click());
     expect(starredSwitch.getAttribute("aria-checked")).toBe("true");
 
-    const returnSelect = host.querySelector<HTMLSelectElement>(
-      '[data-settings-row="main-chat-return-position"] select',
+    const returnSelect = host.querySelector<HTMLButtonElement>(
+      '[data-settings-row="main-chat-return-position"] [data-settings-select]',
     )!;
-    await act(async () => {
-      returnSelect.value = "restore";
-      returnSelect.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    expect(returnSelect.value).toBe("restore");
+    await act(async () => returnSelect.click());
+    const menuItems = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+    await act(async () => menuItems[1]!.click());
+    expect(returnSelect.dataset.value).toBe("restore");
 
     // Clicking Translation model navigates to Models › uses › translate.
     const modelRow = host.querySelector<HTMLButtonElement>('[data-settings-row="translate-model"]')!;
@@ -651,9 +654,12 @@ describe("Settings v2 GeneralPage", () => {
       await revealGroup("start-page");
 
       const row = host.querySelector<HTMLElement>('[data-settings-row="open-on"]')!;
-      const select = row.querySelector<HTMLSelectElement>("select")!;
-      expect(select.value).toBe("p:health/home");
-      expect([...select.options].some((o) => o.disabled)).toBe(false);
+      const select = row.querySelector<HTMLButtonElement>("[data-settings-select]")!;
+      expect(select.dataset.value).toBe("p:health/home");
+      await act(async () => select.click());
+      const options = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+      expect(options.some((o) => o.disabled)).toBe(false);
+      await act(async () => select.click());
       expect(row.textContent).not.toContain("isn't available");
     } finally {
       keepStartPage("");
@@ -661,4 +667,27 @@ describe("Settings v2 GeneralPage", () => {
       resetManagerChoice();
     }
   });
+  it("strips the HTTP status tail from a failed translation save toast", async () => {
+    const purpose = { id: "translate", revision: 4, can_disable: true, disabled: false, effective: { provider: "openai", model: "gpt-4o-mini" } };
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).includes("/model-config/purposes/translate")) return Promise.resolve(json({}));
+      if (init?.method === "PATCH") {
+        return Promise.resolve(new Response(JSON.stringify({ user_message: "Translation setting could not be saved." }), {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        }));
+      }
+      return Promise.resolve(json({ purpose: { ...purpose }, providers: [{ id: "openai", name: "OpenAI" }] }));
+    }));
+    history.replaceState(null, "", "/settings?tab=general");
+    await act(async () => root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /><Toasts /></Suspense>));
+    await flush();
+    await revealGroup("settings-translation");
+    const row = host.querySelector<HTMLElement>('[data-settings-row="translate-allow"]')!;
+    await act(async () => row.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    await flush();
+    expect(document.body.textContent).toContain("Translation setting could not be saved.");
+    expect(document.body.textContent).not.toContain("HTTP 500");
+  });
+
 });

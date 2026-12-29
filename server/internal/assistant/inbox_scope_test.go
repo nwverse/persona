@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -58,9 +59,9 @@ func TestConnectorThingChannelIsKept(t *testing.T) {
 	h := newInboxHub(t)
 	now := time.Now()
 	apply := func(things ...connector.InboxThing) {
-		h.Service.inbox.mu.Lock()
-		defer h.Service.inbox.mu.Unlock()
-		h.Service.inbox.applyConnector("example", "Example", things, now)
+		h.Service.inbox.Hold()
+		defer h.Service.inbox.Release()
+		h.Service.inbox.bare().ApplyConnector("example", "Example", things, now)
 	}
 	apply(
 		channelThing("t1", &connectorwire.ThingChannel{ID: "room-1", Kind: "group", Name: " Release room "}, now.Add(-time.Hour)),
@@ -68,7 +69,7 @@ func TestConnectorThingChannelIsKept(t *testing.T) {
 		channelThing("t3", nil, now.Add(-time.Hour)),
 		channelThing("t4", &connectorwire.ThingChannel{Kind: "group"}, now.Add(-time.Hour)),
 	)
-	byThread := map[string]*InboxItem{}
+	byThread := map[string]*record.InboxItem{}
 	for _, it := range openItems(h) {
 		byThread[it.Connector.Thread] = it
 	}
@@ -112,13 +113,13 @@ func TestConnectorThingChannelIsKept(t *testing.T) {
 func TestInboxScopedList(t *testing.T) {
 	h := newInboxHub(t)
 	now := time.Now()
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{
+	h.Service.inbox.Hold()
+	h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{
 		channelThing("t1", &connectorwire.ThingChannel{ID: "room-1", Kind: "group", Name: "Release room"}, now.Add(-time.Hour)),
 		channelThing("t2", &connectorwire.ThingChannel{ID: "room-2", Kind: "direct"}, now.Add(-time.Hour)),
 		channelThing("t3", nil, now.Add(-time.Hour)),
 	}, now)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 
 	const id = "ext/agents/agent:reviewer"
 	down, asked := false, 0

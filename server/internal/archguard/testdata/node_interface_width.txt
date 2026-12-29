@@ -8,17 +8,16 @@
 # interface that is gone. Nothing raises them.
 agentexec/modelpool.UpdatePorts                   85
 assistant.ReapDeps                                81
-agentexec/termhost/herdr.BackfillDeps             72
-agentexec/termhost/herdr.FollowDeps               62
+agentexec/termhost/herdr.BackfillDeps             71
+agentexec/termhost/herdr.FollowDeps               60
 agentexec/modelpool.TerminalPort                  61
 agentexec/claude.ModeReflowPort                   56
-agentexec/termhost/herdr.ResumeDeps               56
-agentexec/claude.BgHost                           53
+agentexec/termhost/herdr.ResumeDeps               55
 assistant.W122GuestProcessDeps                    47
 agentexec/claude/desktop.DesktopNewPort           43
 assistant.CacheWarmDeps                           43
 agentexec/modelswitch.PlanHost                    40
-agentexec/termhost/herdr.BuildDeps                38
+agentexec/termhost/herdr.BuildDeps                37
 assistant.TaskInventoryDeps                       36
 assistant.Proc                                    35
 agentexec/codex/codexdesktop.Host                 34
@@ -35,7 +34,6 @@ assistant.W123RunnerAttachSink                    24
 taskworkspace/local.Host                          24
 agentexec/claude/desktop.DesktopOpenPort          23
 agentexec/termhost/orcahost.BridgeLocal           22
-agentexec/claude.BgMetaView                       21
 assistant.W122InterruptDeps                       21
 assistant.W123RoundDeps                           21
 agentexec/modelpool.AssistantModesPort            20
@@ -165,7 +163,6 @@ machineops/local.FileReadHost                     4
 screenport.Host                                   4
 screenport.Links                                  4
 sessionexec/assistant.ModeEditor                  4
-agentexec.ModelRunHost                            3
 agentexec/agy.DesktopBridgePeer                   3
 agentexec/agy.QueueHost                           3
 agentexec/agy/transcript.CheckpointStore          3
@@ -221,6 +218,7 @@ nodekit.Streams                                   2
 screenport.HelperSigner                           2
 screenport.Status                                 2
 agentexec.Checkpointer                            1
+agentexec.Closer                                  1
 agentexec.Discoverer                              1
 agentexec.HistoryReader                           1
 agentexec.HookInstaller                           1
@@ -231,7 +229,6 @@ agentexec.Resolver                                1
 agentexec.Restorer                                1
 agentexec.Sender                                  1
 agentexec.Starter                                 1
-agentexec.Stopper                                 1
 agentexec.TerminalDetector                        1
 agentexec.UsageReader                             1
 agentexec.cloner                                  1
@@ -260,7 +257,6 @@ larkgate.RelayPeer                                1
 machineops/doctor.UpdateSnapshotSource            1
 mcpcatalog.rpcCoded                               1
 nodekit.Attestor                                  1
-nodekit.NoServerHost                              1
 nodekit.subImager                                 1
 screenport.HelperInstaller                        1
 turnresume.PeerCall                               1

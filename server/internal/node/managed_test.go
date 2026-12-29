@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -241,10 +242,17 @@ func TestLauncherEnvEffort(t *testing.T) {
 		{Name: "p-override", Kind: "api", Model: "m1", Models: models, Effort: "high"},
 		{Name: "p-pinned", Kind: "api", Model: "m1", Models: models, Env: "CLAUDE_CODE_EFFORT_LEVEL=xhigh"},
 	})
-	// Default model effort
+	// The default model's effort is sent as per-model defaults and reaches the session model through launchEffort.
 	e1 := n.launcherEnv("p-default")
-	if e1["effort"] != "medium" {
-		t.Fatalf("p-default effort: %v, want medium", e1["effort"])
+	if e1["effort"] != nil {
+		t.Fatalf("p-default effort: %v, want no launcher-wide effort", e1["effort"])
+	}
+	defs, _ := e1["model_default_efforts"].(modelswitch.ModelEffortDefaults)
+	if defs["m1"] != "medium" {
+		t.Fatalf("p-default model_default_efforts: %v, want m1=medium", e1["model_default_efforts"])
+	}
+	if got := launchEffort("", defs, nil, "m1"); got != "medium" {
+		t.Fatalf("p-default launchEffort: %q, want medium", got)
 	}
 	for _, kv := range e1["env"].([]string) {
 		if strings.HasPrefix(kv, "CLAUDE_CODE_EFFORT_LEVEL=") {
@@ -290,38 +298,6 @@ func TestManagedClaudeLaunchKeepsPromptFile(t *testing.T) {
 	want := append([]string{"claude", "--append-system-prompt", "launcher prompt", "--effort", "high"}, caller...)
 	if err != nil || len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
 		t.Fatalf("managed launch = %q, %v, want prefix %q", got, err, want)
-	}
-}
-
-func TestLaunchArgsEffort(t *testing.T) {
-	// A start with --effort retains caller's effort and does not append provider's default
-	withEffort := launchArgv("claude", []string{"--effort", "max"}, nil, "medium", "", nil, "")
-	if !slices.Equal(withEffort, []string{"claude", "--effort", "max"}) {
-		t.Fatalf("with effort: got %v, want [claude --effort max]", withEffort)
-	}
-
-	// A start with --effort=value retains caller's effort
-	withEffortEq := launchArgv("claude", []string{"--effort=max"}, nil, "medium", "", nil, "")
-	if !slices.Equal(withEffortEq, []string{"claude", "--effort=max"}) {
-		t.Fatalf("with effort=: got %v, want [claude --effort=max]", withEffortEq)
-	}
-
-	// A start with caller args containing --effort retains caller's effort
-	withCallerEffort := launchArgv("claude", []string{"--effort", "max"}, []string{"--model", "custom"}, "medium", "", nil, "")
-	if !slices.Equal(withCallerEffort, []string{"claude", "--model", "custom", "--effort", "max"}) {
-		t.Fatalf("with caller effort: got %v, want [claude --model custom --effort max]", withCallerEffort)
-	}
-
-	// A start without --effort receives provider's default level as --effort <level>
-	withoutEffort := launchArgv("claude", []string{"--permission-mode", "plan"}, nil, "medium", "", nil, "")
-	if !slices.Equal(withoutEffort, []string{"claude", "--effort", "medium", "--permission-mode", "plan"}) {
-		t.Fatalf("without effort: got %v, want [claude --effort medium --permission-mode plan]", withoutEffort)
-	}
-
-	// When launcher's own args already specify --effort, provider default is not appended
-	withLauncherArgEffort := launchArgv("claude", nil, []string{"--effort", "low"}, "medium", "", nil, "")
-	if !slices.Equal(withLauncherArgEffort, []string{"claude", "--effort", "low"}) {
-		t.Fatalf("with launcher arg effort: got %v, want [claude --effort low]", withLauncherArgEffort)
 	}
 }
 

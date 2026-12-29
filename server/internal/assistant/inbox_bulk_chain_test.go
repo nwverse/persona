@@ -12,6 +12,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 type pendingChainIndex struct{}
@@ -34,20 +37,20 @@ func TestInboxBulkFilterIncludesIntermediatePendingOpen(t *testing.T) {
 					t.Run(fmt.Sprintf("depth=%d/bulk=%v/action=%s/%s", depth, bulkFirst, action, profile.name), func(t *testing.T) {
 						h, st := newBulkFailHub(t)
 						it := filingItem(h, "item")
-						h.Service.inbox.file(it, time.Now().Add(-time.Minute), "user")
-						h.Service.inbox.closeHandling(it, "user", time.Now().Add(-time.Minute))
+						h.Service.inbox.File(it, time.Now().Add(-time.Minute), "user")
+						h.Service.inbox.CloseHandling(it, "user", time.Now().Add(-time.Minute))
 						if depth == 8 {
 							for len(it.Chain) < chainMax {
-								h.Service.inbox.chainAdd(it, InboxChainEntry{Kind: ChainInstructed, Text: "Existing instruction"})
+								h.Service.inbox.ChainAdd(it, record.InboxChainEntry{Kind: ChainInstructed, Text: "Existing instruction"})
 							}
 						}
 						initialChain, initialSeq := slices.Clone(it.Chain), it.ChainSeq
 						arrived, source, tier := filingItem(h, "arrived"), filingItem(h, "source"), filingItem(h, "tier")
-						for _, item := range []*InboxItem{it, arrived, source, tier} {
-							item.Tier, item.Last = TierFYI, "1"
+						for _, item := range []*record.InboxItem{it, arrived, source, tier} {
+							item.Tier, item.Last = record.TierFYI, "1"
 						}
-						source.Source, tier.Tier = "example-source", TierAction
-						if failed := h.Service.saveInbox(context.Background(), []*InboxItem{it, arrived, source, tier}); len(failed) != 0 {
+						source.Source, tier.Tier = "example-source", record.TierAction
+						if failed := h.Service.inbox.Save(context.Background(), []*record.InboxItem{it, arrived, source, tier}); len(failed) != 0 {
 							t.Fatal("seeding stored rows failed")
 						}
 						mux := h.routes()
@@ -73,7 +76,7 @@ func TestInboxBulkFilterIncludesIntermediatePendingOpen(t *testing.T) {
 						var once sync.Once
 						var filtered map[string]any
 						var body string
-						var late *InboxItem
+						var late *record.InboxItem
 						stage := -1 // read and written only inside the serialized store calls
 						st.beforeContext = func(ctx context.Context) {
 							var marked bool
@@ -99,16 +102,16 @@ func TestInboxBulkFilterIncludesIntermediatePendingOpen(t *testing.T) {
 								if err != nil {
 									t.Fatal(err)
 								}
-								h.Service.inbox.mu.Lock()
+								h.Service.inbox.Hold()
 								arrived.Last = "2"
 								late = filingItem(h, "late")
-								late.Tier, late.Last, late.ArrivedOf, late.ArrivedAt = TierFYI, "1", "1", listedAt.Add(time.Second)
-								h.Service.inbox.mu.Unlock()
+								late.Tier, late.Last, late.ArrivedOf, late.ArrivedAt = record.TierFYI, "1", "1", listedAt.Add(time.Second)
+								h.Service.inbox.Release()
 								body = fmt.Sprintf(`{"action":%q,"filter":{"source":"mail","tier":"fyi"},"as_of":%q}`, action, asOf)
 								for i := 1; i < depth; i++ {
 									index := i
 									go func() { results[index] <- call(index) }()
-									waitForItem(t, h, it.ID, func(*InboxItem) bool { return h.Service.inbox.mark[it.ID] >= uint64(index+1) })
+									waitForItem(t, h, it.ID, func(*record.InboxItem) bool { return h.Service.inbox.look().Marks()[it.ID] >= uint64(index+1) })
 								}
 								if it.Open() || st.doneAt(it.ID) == nil {
 									t.Error("the current and stored endpoints should both be closed")
@@ -158,7 +161,7 @@ func TestInboxBulkFilterIncludesIntermediatePendingOpen(t *testing.T) {
 							t.Fatal("failed filings changed the original chain")
 						}
 						st.imu.Lock()
-						var row InboxItem
+						var row record.InboxItem
 						err := json.Unmarshal(st.rows[it.ID], &row)
 						st.imu.Unlock()
 						if err != nil || stateOf(h, &row) != stateOf(h, it) {
@@ -189,31 +192,31 @@ func TestInboxBulkFilterKeepsOlderPendingAfterNewerFailure(t *testing.T) {
 		t.Run(fmt.Sprint("depth=", depth), func(t *testing.T) {
 			h, st := newBulkFailHub(t)
 			it := filingItem(h, "item")
-			h.Service.inbox.file(it, time.Now().Add(-time.Minute), "user")
-			h.Service.inbox.closeHandling(it, "user", time.Now().Add(-time.Minute))
-			if failed := h.Service.saveInbox(context.Background(), []*InboxItem{it}); len(failed) != 0 {
+			h.Service.inbox.File(it, time.Now().Add(-time.Minute), "user")
+			h.Service.inbox.CloseHandling(it, "user", time.Now().Add(-time.Minute))
+			if failed := h.Service.inbox.Save(context.Background(), []*record.InboxItem{it}); len(failed) != 0 {
 				t.Fatal("seeding the closed row failed")
 			}
 			// Construct each request's real mutation phase, then choose a save order independently of mutex waiters.
-			var writes []*inboxFiling
+			var writes []*ledger.Filing
 			for i := 0; i < depth; i++ {
-				h.Service.inbox.mu.Lock()
-				w := h.Service.inbox.beginFiling(it, time.Now(), "user")
+				h.Service.inbox.Hold()
+				w := h.Service.inbox.BeginFiling(it, time.Now(), "user")
 				if i%2 == 0 {
 					it.DoneAt, it.DoneBy = nil, ""
 				} else {
-					h.Service.inbox.file(it, w.now, w.why)
-					w.close = true
+					h.Service.inbox.File(it, time.Now(), "user")
+					w.Close()
 				}
-				h.Service.inbox.settleFiling(w)
+				h.Service.inbox.SettleFiling(w)
 				writes = append(writes, w)
-				h.Service.inbox.mu.Unlock()
+				h.Service.inbox.Release()
 			}
 			mux := h.routes()
 			_, list := inboxCall(t, mux, "GET", "/api/v1/inbox", "")
 			body := fmt.Sprintf(`{"action":"done","filter":{"source":"mail"},"as_of":%q}`, list["as_of"])
 			st.failAll = true
-			if failed := h.Service.saveInboxFilings(context.Background(), writes[depth-1:]); !failed[it.ID] {
+			if failed := h.Service.inbox.SaveFilings(context.Background(), writes[depth-1:]); !failed[it.ID] {
 				t.Fatal("the newest pending reopen did not fail")
 			}
 			if it.Open() || st.doneAt(it.ID) == nil {
@@ -226,7 +229,7 @@ func TestInboxBulkFilterKeepsOlderPendingAfterNewerFailure(t *testing.T) {
 			}
 			for i, w := range writes[:depth-1] {
 				st.failAll = i%2 == 1 // older reopens commit, filings fail
-				if failed := h.Service.saveInboxFilings(context.Background(), []*inboxFiling{w}); failed[it.ID] != st.failAll {
+				if failed := h.Service.inbox.SaveFilings(context.Background(), []*ledger.Filing{w}); failed[it.ID] != st.failAll {
 					t.Fatalf("older stage %d outcome = %v", i, failed)
 				}
 			}

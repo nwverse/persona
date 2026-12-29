@@ -29,6 +29,7 @@ type app struct {
 	gen      uint64
 	lastOK   time.Time
 	lastErr  error
+	now      func() time.Time
 }
 
 type hubNotifier interface{ Invalidate(string) error }
@@ -51,11 +52,75 @@ func (a *app) snapshot() (*client, hubNotifier, *writeStore, uint64) {
 	return a.client, a.hub, a.receipts, a.gen
 }
 
+func (a *app) install(next *client, hub hubNotifier, store *writeStore) {
+	a.mu.Lock()
+	old := a.client
+	a.gen++
+	a.client = next
+	a.hub = hub
+	if store != nil {
+		a.receipts = store
+	}
+	a.lastOK, a.lastErr = time.Time{}, nil
+	a.mu.Unlock()
+	if old != nil && old.http != nil {
+		old.http.CloseIdleConnections()
+	}
+}
+
+func (a *app) installWithStore(dir string, next *client, hub hubNotifier) error {
+	targetPath, err := resolveWriteStorePath(dir)
+	if err != nil {
+		a.install(newClient("", ""), nil, nil)
+		return err
+	}
+	a.mu.RLock()
+	existing := a.receipts
+	a.mu.RUnlock()
+
+	var opened *writeStore
+	if existing == nil || existing.path != targetPath {
+		opened, err = openWriteStore(dir)
+		if err != nil {
+			a.install(newClient("", ""), nil, nil)
+			return err
+		}
+	}
+
+	a.mu.Lock()
+	old := a.client
+	if a.receipts == nil || a.receipts.path != targetPath {
+		if opened == nil {
+			a.mu.Unlock()
+			opened, err = openWriteStore(dir)
+			if err != nil {
+				a.install(newClient("", ""), nil, nil)
+				return err
+			}
+			a.mu.Lock()
+			old = a.client
+		}
+		if a.receipts == nil || a.receipts.path != targetPath {
+			a.receipts = opened
+		}
+	}
+	a.gen++
+	a.client = next
+	a.hub = hub
+	a.lastOK, a.lastErr = time.Time{}, nil
+	a.mu.Unlock()
+	if old != nil && old.http != nil {
+		old.http.CloseIdleConnections()
+	}
+	return nil
+}
+
 func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
 	if a == nil {
 		return nil, errors.New("missing application state")
 	}
 	if in == nil {
+		a.install(newClient("", ""), nil, nil)
 		return nil, errors.New("missing initialization parameters")
 	}
 	var cfg struct {
@@ -63,47 +128,40 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 	}
 	if rawCfg := bytes.TrimSpace(in.InitializeParams.Config); len(rawCfg) > 0 && !bytes.Equal(rawCfg, []byte("null")) {
 		if err := checkStrictJSONObject(rawCfg, maxArgsBytes, true, false); err != nil {
+			a.install(newClient("", ""), nil, nil)
 			return nil, errors.New("invalid YouTrack configuration JSON")
 		}
 	}
 	if err := in.Config(&cfg); err != nil {
+		a.install(newClient("", ""), nil, nil)
 		return nil, err
 	}
 	token, err := parseToken(in.Secrets["access_token"])
 	if err != nil {
+		a.install(newClient("", ""), nil, nil)
 		return nil, err
 	}
 	rawURL := strings.TrimSpace(cfg.InstanceURL)
 	if rawURL != "" {
 		if _, err := instanceURL(rawURL); err != nil {
+			a.install(newClient("", ""), nil, nil)
 			return nil, err
 		}
 	}
 	if rawURL == "" && token == "" {
-		a.mu.Lock()
-		a.gen++
-		a.client = newClient("", "")
-		a.hub = toHubNotifier(hub)
-		a.receipts = newWriteStore("")
-		a.lastOK, a.lastErr = time.Time{}, nil
-		a.mu.Unlock()
+		if err := a.installWithStore(in.Info().DataDir, newClient("", ""), toHubNotifier(hub)); err != nil {
+			return nil, err
+		}
 		return nil, nil
 	}
 	base, err := instanceURL(rawURL)
 	if err != nil {
+		a.install(newClient("", ""), nil, nil)
 		return nil, err
 	}
-	store, err := openWriteStore(in.Info().DataDir)
-	if err != nil {
+	if err := a.installWithStore(in.Info().DataDir, newClient(base, token), toHubNotifier(hub)); err != nil {
 		return nil, err
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.gen++
-	a.client = newClient(base, token)
-	a.hub = toHubNotifier(hub)
-	a.receipts = store
-	a.lastOK, a.lastErr = time.Time{}, nil
 	return nil, nil
 }
 
@@ -264,7 +322,11 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 	case "actions.list":
 		return map[string]any{"tools": actionTools}, nil
 	case "actions.describe":
-		return describeAction(in.Name, in.Args)
+		token := ""
+		if c, _, _, _ := a.snapshot(); c != nil {
+			token = c.token
+		}
+		return describeActionWithToken(in.Name, in.Args, token)
 	case "actions.do":
 		if err := validRequestID(in.RequestID); err != nil {
 			return nil, err

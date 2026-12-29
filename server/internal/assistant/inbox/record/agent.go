@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const (
@@ -103,6 +104,11 @@ type InboxAgent struct {
 	turnDraftSeqFor   string
 }
 
+// QueueClosed queues the note that tells the conversation its event is over; why says how.
+func (a *InboxAgent) QueueClosed(why string) {
+	a.QueueNote(InboxNote{Name: prompts.NoteClosed, Text: why})
+}
+
 // QueueNote adds a note to Pending, keeping 20 places for ordinary notes plus one for a recent retry instruction.
 func (a *InboxAgent) QueueNote(n InboxNote) {
 	a.Pending = inboxreconcile.QueueNote(a.Pending, n, func(n InboxNote) bool { return n.Retry })
@@ -115,6 +121,59 @@ func (a *InboxAgent) FoundGone(sid string) bool { return slices.Contains(a.Lost,
 // StartDue says a queued agent waits for no backoff or active group debounce.
 func (a *InboxAgent) StartDue(now time.Time) bool {
 	return (a.RetryAfter == nil || !a.RetryAfter.After(now)) && (a.DebounceUntil.IsZero() || !a.DebounceUntil.After(now))
+}
+
+func (it *InboxItem) RetryableFailure() bool {
+	failed := it.Handling != nil && it.Handling.State == HandlingFailed ||
+		it.Handling == nil && it.Agent != nil && it.Agent.State == AgentFailed
+	return it.Open() && failed && CurrentSuggestion(it) == nil && (it.Agent == nil || !it.Agent.SavingRetry())
+}
+
+// Retryable reports whether the item's processing failed and may be asked for again.
+func (it *InboxItem) Retryable() bool {
+	return it.RetryableFailure() && !it.ExternallyRouted() && (it.Agent == nil || it.Agent.State != AgentRunning && it.Agent.State != AgentQueued)
+}
+
+func (it *InboxItem) PrepareRetry(now time.Time) string {
+	a := &InboxAgent{Task: it.Summary, Reason: it.Reason}
+	if it.Agent != nil {
+		*a = *it.Agent
+		a.Pending = slices.Clone(a.Pending)
+		// The explicit retry schedules delivery of every retained note, including held source notices.
+		for index := range a.Pending {
+			a.Pending[index].Deferred = false
+		}
+	}
+	reason := a.Error
+	if h := it.Handling; h != nil {
+		reason = h.Error
+		if a.SessionID == "" {
+			a.MachineID, a.SessionID = h.MachineID, h.SessionID
+		}
+	}
+	// The superseded turn cannot write suggestions or finish an in-flight delivery against the new attempt.
+	a.ProcessingTurn = rand.Text()
+	a.Back, a.Wake, a.DeferredAt, a.WakeSlot = "", false, nil, false
+	a.Attempts, a.RetryAfter, a.DebounceUntil, a.StartedAt, a.DraftedAt, a.RecoveryAttempts, a.TurnRetries = 0, nil, time.Time{}, &now, nil, 0, 0
+	a.Lost = inboxreconcile.TrimLostSessions(a.Lost)
+	a.ClearDeliveryBackoff()
+	a.HoldForRetry()
+	it.Agent = a
+	// Of advances when escalation queues source messages. The pending notes above already carry those messages.
+	if a.SessionID != "" && a.Of != it.Last && it.Context != "" {
+		a.QueueNote(InboxNote{Name: prompts.NoteNewMessages, Context: it.Context})
+	}
+	a.Of = it.Last
+	return reason
+}
+
+func (a *InboxAgent) DeferRetry(now time.Time, ready bool) {
+	for index := range a.Pending {
+		a.Pending[index].Deferred = true
+	}
+	if ready {
+		a.DeferredAt, a.Wake = &now, false
+	}
 }
 
 func (a *InboxAgent) HasRetryNote() bool {
@@ -189,4 +248,64 @@ func (it *InboxItem) RetireTurn(reopening bool) {
 	if h := it.Handling; h != nil && (h.State == HandlingLooking || h.State == HandlingAgent) {
 		h.State = HandlingDone
 	}
+}
+
+// ForgetStoppedStart drops the notice of an Agent that stopped before it could start on its own: the user answered.
+func (it *InboxItem) ForgetStoppedStart() {
+	if it.Agent != nil && it.Agent.AutoAgentNotify != nil && it.Agent.AutoAgentNotify.AgentStopped {
+		it.Agent.AutoAgentNotify = nil
+	}
+}
+
+// ReleaseAgent clears what its processing conversation still was to be told or to do. off lets a later switch on resume it.
+func (it *InboxItem) ReleaseAgent(off bool) {
+	a := it.Agent
+	if a == nil {
+		return
+	}
+	for _, n := range a.Pending {
+		if n.Name == prompts.NoteTaskEvent && n.TaskID != "" {
+			it.ForgetTaskEvent(n.TaskID)
+		}
+	}
+	a.InterruptedByDisable = off
+	a.Pending, a.Wake, a.Back, a.RetryAfter, a.DebounceUntil = nil, false, "", nil, time.Time{}
+	a.DeferredAt, a.WakeSlot = nil, false
+	a.AutoAgentNotify = nil
+	a.RecoveryAttempts, a.TurnRetries = 0, 0
+	a.ClearDeliveryBackoff()
+}
+
+// LatestInstruction is what the user last told the draft to say; nil for nothing.
+func (it *InboxItem) LatestInstruction() *InboxChainEntry {
+	if it.ReplyInstruction != nil {
+		return it.ReplyInstruction
+	}
+	return ChainReplyInstruction(it.Chain)
+}
+
+// ClipTitle is a title as a conversation is told it.
+func ClipTitle(title string) string { return textfmt.Clip(textfmt.OneLine(title), 80) }
+
+// AgentSession is the conversation of the Agent the entry says was started; "" for another entry.
+func (e InboxChainEntry) AgentSession() string {
+	if e.Kind == ChainAgent && e.Link != nil {
+		return e.Link.SessionID
+	}
+	return ""
+}
+
+// LinkedTodos are the to-dos the item is linked to in any way; some may be "".
+func (it *InboxItem) LinkedTodos() []string {
+	var out []string
+	if it.Agent != nil {
+		out = append(append(out, it.Agent.TodoID), it.Agent.SpawnedTodoIDs...)
+	}
+	if it.TodoForward != nil {
+		out = append(out, it.TodoForward.TodoID)
+	}
+	if it.Follow != nil {
+		out = append(out, string(it.Follow.TaskID))
+	}
+	return out
 }

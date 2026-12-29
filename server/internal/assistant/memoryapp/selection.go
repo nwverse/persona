@@ -78,16 +78,17 @@ func SelectEntries(entries []proto.AssistantEntry, f Assembly, info func(proto.A
 		if !entryCarried(e, u, f, rule) {
 			continue
 		}
-		if ext && f.memoryCheck {
-			// The tail is appended before sizing; an over-budget entry is skipped whole, never truncated.
+		if ext && f.memoryCheck && f.role != RoleStanding {
+			// Dynamic and dispatch lines carry provenance before sizing; standing requirements stay clean. An
+			// over-budget entry is skipped whole, never truncated.
 			e.Text += ProvenanceTail(e.Where, f.memoryPlace, f.memoryMain, f.memoryLang)
 		}
 		size := len(e.Text)
 		var left *int
 		switch {
-		case ext && f.role == RoleStanding && f.renderStanding:
-			// Rendered selection charges heading and row IDs in one pass below.
-		case ext && (f.role == RoleStanding || f.role == RoleHandOffRules):
+		case ext && ((f.role == RoleStanding && f.renderStanding) || f.role == RoleHandOffRules):
+			// Full-delivery channels report size after selection; bytes never remove an eligible entry.
+		case ext && f.role == RoleStanding:
 			left = &extStandingLeft
 		case f.role == RoleStanding && EntryScene(u, f) == sceneuse.SceneSourceTrack:
 			left = &spaceLeft
@@ -286,12 +287,7 @@ func ClassifyEntry(e proto.AssistantEntry, toldSpace string, toldKnown, tagging,
 
 // SelectHandoff budgets standing rules and matched facts independently.
 func SelectHandoff(all []proto.AssistantEntry, f Assembly, info func(proto.AssistantEntry) sceneuse.InfoUse, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule, ext []Entry) ([]proto.AssistantEntry, []string) {
-	var ids []string
-	for _, e := range ext {
-		if e.IsStanding() {
-			ids = append(ids, ExtensionEntryIDPrefix+e.ID())
-		}
-	}
+	ids := HandoffRuleIDs(ext)
 	rules, facts := PartitionHandoff(all, ids)
 	rf := f
 	rf.role = RoleHandOffRules

@@ -56,24 +56,47 @@
 }
 
 /* ── Live Persona shell spatial ergonomics upgrades ──────────────────────────────────────────────────────── */
-:is(html.is-spatial, html[data-spatial="true"]) :is([data-sidebar-root], [data-side-panel]) {
-  -webkit-backdrop-filter: blur(28px) saturate(140%);
-  backdrop-filter: blur(28px) saturate(140%);
-  border-radius: var(--sp-radius-card);
+@media (prefers-reduced-transparency: no-preference) {
+  html[data-spatial-ready="true"] :is([data-sidebar-root], [data-side-panel]) {
+    -webkit-backdrop-filter: blur(28px) saturate(140%);
+    backdrop-filter: blur(28px) saturate(140%);
+    border-radius: var(--sp-radius-card);
+  }
+
+  html[data-spatial-ready="true"] [data-sidebar-rail] {
+    -webkit-backdrop-filter: blur(28px) saturate(140%);
+    backdrop-filter: blur(28px) saturate(140%);
+  }
 }
 
-:is(html.is-spatial, html[data-spatial="true"]) [data-sidebar-rail] {
-  gap: var(--sp-gap-min);
-  padding-block: var(--sp-gap-min);
-  -webkit-backdrop-filter: blur(28px) saturate(140%);
-  backdrop-filter: blur(28px) saturate(140%);
+/* Only enlarge the collapsed icon rail in genuine WebSpatial XR windows (data-spatial-ready="true"),
+   widening its column past 60px so spatial hit-targets never overflow the default 56px (lg:w-14) rail.
+   Plain PICO OS 6 Browser tabs keep the native compact rail geometry and tightly anchored badge dots. */
+@media (width >= 64rem) {
+  html[data-spatial-ready="true"] {
+    --sidebar-rail-w: 76px;
+  }
+
+  html[data-spatial-ready="true"] [data-sidebar-column]:has([data-sidebar-rail]),
+  html[data-spatial-ready="true"] [data-sidebar-column] > div:has(> [data-sidebar-rail]) {
+    width: var(--sidebar-rail-w);
+  }
 }
 
-:is(html.is-spatial, html[data-spatial="true"]) [data-sidebar-rail] :is(nav, div) {
-  gap: var(--sp-gap-min);
+html[data-spatial-ready="true"] [data-sidebar-rail] {
+  gap: 8px;
+  padding-block: 12px;
 }
 
-:is(html.is-spatial, html[data-spatial="true"]) [data-sidebar-rail] :is(a, button),
+html[data-spatial-ready="true"] [data-sidebar-rail] :is(nav, div) {
+  gap: 8px;
+}
+
+html[data-spatial-ready="true"] [data-sidebar-rail] :is(a, button) {
+  justify-content: center;
+}
+
+html[data-spatial-ready="true"] [data-sidebar-rail] :is(a, button),
 :is(html.is-spatial, html[data-spatial="true"]) .sp-spatial-action {
   min-width: var(--sp-hit-min);
   min-height: var(--sp-hit-min);

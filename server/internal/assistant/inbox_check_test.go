@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -16,26 +17,26 @@ import (
 
 // followCheckHub has one item waiting on the other side, with its next look already due and a processing conversation
 // ready to wake. The caller chooses how many earlier checks found no news.
-func followCheckHub(t *testing.T, checks int) (*inboxHub, *InboxItem, time.Time) {
+func followCheckHub(t *testing.T, checks int) (*inboxHub, *record.InboxItem, time.Time) {
 	t.Helper()
 	h, _, it := handledHub(t)
 	now := time.Now().UTC()
 	at := now.Add(-time.Minute)
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	it.Follow = &InboxFollow{Who: "张三", Next: "等他给报价", CheckAt: &at, Checks: checks}
 	it.Suggestion = nil
 	it.Agent.Pending = nil
 	it.Agent.Wake = false
 	it.Agent.Back = ""
-	h.Service.inbox.setHandling(it, HandlingWaiting, "", now)
-	h.Service.inbox.mu.Unlock()
+	it.SetHandling(record.HandlingWaiting, "", now)
+	h.Service.inbox.Release()
 	return h, it, now
 }
 
-func followCheckNoFailure(t *testing.T, h *inboxHub, it *InboxItem) {
+func followCheckNoFailure(t *testing.T, h *inboxHub, it *record.InboxItem) {
 	t.Helper()
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
 	for _, kind := range chainKinds(it) {
 		if kind == ChainFailed {
 			t.Fatalf("a check that returned to waiting recorded a failure: %v", chainKinds(it))
@@ -49,28 +50,28 @@ func followCheckNoFailure(t *testing.T, h *inboxHub, it *InboxItem) {
 func TestInboxCheckSkipsItemsThatMustNotRun(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		prepare func(*InboxItem, time.Time)
+		prepare func(*record.InboxItem, time.Time)
 	}{
-		{name: "not due", prepare: func(it *InboxItem, now time.Time) {
+		{name: "not due", prepare: func(it *record.InboxItem, now time.Time) {
 			at := now.Add(time.Hour)
 			it.Follow.CheckAt = &at
 		}},
-		{name: "current suggestion", prepare: func(it *InboxItem, now time.Time) {
-			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "可以，周四给你", At: now}
+		{name: "current suggestion", prepare: func(it *record.InboxItem, now time.Time) {
+			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, Text: "可以，周四给你", At: now}
 		}},
-		{name: "merged member", prepare: func(it *InboxItem, now time.Time) {
+		{name: "merged member", prepare: func(it *record.InboxItem, now time.Time) {
 			it.MergedInto = "lark:f1:parent"
 		}},
-		{name: "new content not escalated yet", prepare: func(it *InboxItem, now time.Time) {
+		{name: "new content not escalated yet", prepare: func(it *record.InboxItem, now time.Time) {
 			it.Last = "101"
 			it.Context = "飞书私聊（张三）的新消息：\n[11-05 12:00] 张三：报价好了"
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, it, now := followCheckHub(t, 0)
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			tc.prepare(it, now)
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Release()
 			before := stateOf(h, it)
 
 			h.Service.checkInboxFollowUps(context.Background(), InboxAgentConfig{Enabled: true}, now)
@@ -96,16 +97,16 @@ func TestInboxCheckAdmitsDueFollowUpAndDeliversNote(t *testing.T) {
 	if f == nil || f.Checks != 1 || f.CheckAt != nil || f.Due {
 		t.Fatalf("follow after the admitted check: %+v", f)
 	}
-	if state, wake, back := handlingNow(h, it); state != HandlingLooking || !wake || back != HandlingWaiting {
+	if state, wake, back := handlingNow(h, it); state != record.HandlingLooking || !wake || back != record.HandlingWaiting {
 		t.Fatalf("handling %q, wake %v, back %q", state, wake, back)
 	}
 	last := lastChain(h, it)
-	if last.Kind != ChainCheck || last.Via != ViaAssistant || strings.TrimSpace(last.Text) == "" || strings.Contains(last.Text, "{") {
+	if last.Kind != ChainCheck || last.Via != record.ViaAssistant || strings.TrimSpace(last.Text) == "" || strings.Contains(last.Text, "{") {
 		t.Fatalf("check step: %+v", last)
 	}
-	h.Service.inbox.mu.Lock()
-	pending := append([]inboxNote(nil), it.Agent.Pending...)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	pending := append([]record.InboxNote(nil), it.Agent.Pending...)
+	h.Service.inbox.Release()
 	if len(pending) != 1 || pending[0].Name != prompts.NoteCheck || pending[0].Who != "张三" ||
 		pending[0].Next != "等他给报价" || pending[0].Checks != 1 {
 		t.Fatalf("pending check note: %+v", pending)
@@ -126,12 +127,12 @@ func TestInboxCheckAdmitsDueFollowUpAndDeliversNote(t *testing.T) {
 			t.Errorf("the check note lacks %q:\n%s", want, text)
 		}
 	}
-	if state, wake, back := handlingNow(h, it); state != HandlingLooking || wake || back != HandlingWaiting {
+	if state, wake, back := handlingNow(h, it); state != record.HandlingLooking || wake || back != record.HandlingWaiting {
 		t.Fatalf("after delivery: handling %q, wake %v, back %q", state, wake, back)
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	left := len(it.Agent.Pending)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	if left != 0 {
 		t.Fatalf("%d notes left after delivery", left)
 	}
@@ -141,9 +142,9 @@ func TestInboxCheckAdmitsDueFollowUpAndDeliversNote(t *testing.T) {
 // not a silent wait and not a model call or a wake.
 func TestInboxCheckTwinOffReturnsCheckDue(t *testing.T) {
 	h, it, _ := followCheckHub(t, 0)
-	h.Service.inbox.mu.Lock()
-	it.Tier = TierFYI
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	it.Tier = record.TierFYI
+	h.Service.inbox.Release()
 	model, calls := captureModel(t, `{"tier":"action"}`)
 	h.in.setModel(model)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = false })
@@ -154,18 +155,18 @@ func TestInboxCheckTwinOffReturnsCheckDue(t *testing.T) {
 	if f == nil || f.CheckAt != nil || !f.Due || f.Checks != 0 {
 		t.Fatalf("follow with the twin off: %+v", f)
 	}
-	if state, wake, _ := handlingNow(h, it); state != HandlingDone || wake {
+	if state, wake, _ := handlingNow(h, it); state != record.HandlingDone || wake {
 		t.Fatalf("handling %q, wake %v", state, wake)
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	listed := it.Listed()
 	pending := len(it.Agent.Pending)
-	h.Service.inbox.mu.Unlock()
-	if listed.Now != NowCheckDue || listed.Status != StatusAction || listed.Tier != TierAction {
+	h.Service.inbox.Release()
+	if listed.Now != NowCheckDue || listed.Status != StatusAction || listed.Tier != record.TierAction {
 		t.Fatalf("listed with the twin off: now %q, status %q, tier %q", listed.Now, listed.Status, listed.Tier)
 	}
 	last := lastChain(h, it)
-	if last.Kind != ChainCheck || last.Via != ViaAssistant || strings.TrimSpace(last.Text) == "" || strings.Contains(last.Text, "{") {
+	if last.Kind != ChainCheck || last.Via != record.ViaAssistant || strings.TrimSpace(last.Text) == "" || strings.Contains(last.Text, "{") {
 		t.Fatalf("localized check step: %+v", last)
 	}
 	if pending != 0 || len(h.f.sentToAgents()) != 0 || len(calls()) != 0 {
@@ -177,9 +178,9 @@ func TestInboxCheckTwinOffReturnsCheckDue(t *testing.T) {
 // following the matter.
 func TestInboxCheckAfterThreeLooksAsksWithoutWake(t *testing.T) {
 	h, it, now := followCheckHub(t, inboxFollowUpAskChecks)
-	h.Service.inbox.mu.Lock()
-	it.Tier = TierFYI
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	it.Tier = record.TierFYI
+	h.Service.inbox.Release()
 	model, calls := captureModel(t, `{"tier":"action"}`)
 	h.in.setModel(model)
 
@@ -189,17 +190,17 @@ func TestInboxCheckAfterThreeLooksAsksWithoutWake(t *testing.T) {
 	if f == nil || f.Checks != inboxFollowUpAskChecks || f.CheckAt != nil || f.Due {
 		t.Fatalf("follow after three checks: %+v", f)
 	}
-	if state, wake, _ := handlingNow(h, it); state != HandlingDone || wake {
+	if state, wake, _ := handlingNow(h, it); state != record.HandlingDone || wake {
 		t.Fatalf("handling %q, wake %v", state, wake)
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	listed := it.Listed()
 	pending := len(it.Agent.Pending)
-	h.Service.inbox.mu.Unlock()
-	if listed.Now != NowFollowUpAsk || listed.Status != StatusAction || listed.Tier != TierAction {
+	h.Service.inbox.Release()
+	if listed.Now != NowFollowUpAsk || listed.Status != StatusAction || listed.Tier != record.TierAction {
 		t.Fatalf("listed after three checks: now %q, status %q, tier %q", listed.Now, listed.Status, listed.Tier)
 	}
-	if last := lastChain(h, it); last.Kind != ChainCheck || last.Via != ViaAssistant || strings.TrimSpace(last.Text) == "" {
+	if last := lastChain(h, it); last.Kind != ChainCheck || last.Via != record.ViaAssistant || strings.TrimSpace(last.Text) == "" {
 		t.Fatalf("last step after three checks: %+v", last)
 	}
 	if pending != 0 || len(h.f.sentToAgents()) != 0 || len(calls()) != 0 {
@@ -212,11 +213,11 @@ func TestInboxCheckAfterThreeLooksAsksWithoutWake(t *testing.T) {
 func TestInboxCheckWaitsForConcurrencyCapacity(t *testing.T) {
 	h, it, now := followCheckHub(t, 0)
 	busy := actionItem("busy", now)
-	busy.Agent = &InboxAgent{State: AgentRunning, MachineID: "server", SessionID: "busy"}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[busy.ID] = busy
-	h.Service.inbox.setHandling(busy, HandlingLooking, "", now)
-	h.Service.inbox.mu.Unlock()
+	busy.Agent = &record.InboxAgent{State: record.AgentRunning, MachineID: "server", SessionID: "busy"}
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[busy.ID] = busy
+	busy.SetHandling(record.HandlingLooking, "", now)
+	h.Service.inbox.Release()
 	cfg := InboxAgentConfig{Enabled: true, Concurrency: 1}
 	before := stateOf(h, it)
 
@@ -227,16 +228,16 @@ func TestInboxCheckWaitsForConcurrencyCapacity(t *testing.T) {
 	}
 
 	later := now.Add(time.Minute)
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.setHandling(busy, HandlingWaiting, "", later)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	busy.SetHandling(record.HandlingWaiting, "", later)
+	h.Service.inbox.Release()
 	h.Service.checkInboxFollowUps(context.Background(), cfg, later)
 
 	f := followOf(h, it)
 	if f == nil || f.Checks != 1 || f.CheckAt != nil {
 		t.Fatalf("follow after capacity freed: %+v", f)
 	}
-	if state, wake, back := handlingNow(h, it); state != HandlingLooking || !wake || back != HandlingWaiting {
+	if state, wake, back := handlingNow(h, it); state != record.HandlingLooking || !wake || back != record.HandlingWaiting {
 		t.Fatalf("after capacity freed: handling %q, wake %v, back %q", state, wake, back)
 	}
 }
@@ -258,7 +259,7 @@ func TestInboxCheckRecapOnlyRestoresWaiting(t *testing.T) {
 		t.Fatalf("follow after a recap-only check: %+v", f)
 	}
 	wantCheckIn(t, h, it, inboxFollowDefault, "recap-only check")
-	if state, wake, _ := handlingNow(h, it); state != HandlingWaiting || wake {
+	if state, wake, _ := handlingNow(h, it); state != record.HandlingWaiting || wake {
 		t.Fatalf("handling %q, wake %v", state, wake)
 	}
 	followCheckNoFailure(t, h, it)
@@ -282,9 +283,9 @@ func TestInboxCheckSweepRestoresWaiting(t *testing.T) {
 			h.Service.checkInboxFollowUps(ctx, cfg, now)
 			h.Service.deliverPending(ctx)
 			started := time.Now().Add(-tc.age)
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			it.Agent.StartedAt = &started
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Release()
 			status := proto.StatusIdle
 			if tc.working {
 				status = proto.StatusWorking
@@ -298,7 +299,7 @@ func TestInboxCheckSweepRestoresWaiting(t *testing.T) {
 				t.Fatalf("follow after %s: %+v", tc.name, f)
 			}
 			wantCheckIn(t, h, it, inboxFollowDefault, tc.name)
-			if state, wake, _ := handlingNow(h, it); state != HandlingWaiting || wake {
+			if state, wake, _ := handlingNow(h, it); state != record.HandlingWaiting || wake {
 				t.Fatalf("after %s: handling %q, wake %v", tc.name, state, wake)
 			}
 			followCheckNoFailure(t, h, it)
@@ -311,12 +312,12 @@ func TestInboxCheckSweepRestoresWaiting(t *testing.T) {
 func TestInboxCheckNewMessagesResetAndPermitAnother(t *testing.T) {
 	h, it, now := followCheckHub(t, 2)
 	ctx := context.Background()
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	it.Follow.Due = true
 	it.Last, it.TriagedAt = "101", "101"
 	it.Context = "飞书私聊（张三）的新消息：\n[11-05 12:00] 张三：报价还要等一下"
 	it.UpdatedAt = now
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 
 	if got := h.Service.inbox.escalate(now.Add(-time.Hour), now); len(got) != 1 {
 		t.Fatalf("new messages escalated %d items, want 1", len(got))
@@ -329,10 +330,10 @@ func TestInboxCheckNewMessagesResetAndPermitAnother(t *testing.T) {
 		t.Fatal(err)
 	}
 	later := time.Now().UTC()
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	at := later.Add(-time.Minute)
 	it.Follow.CheckAt = &at
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 
 	h.Service.checkInboxFollowUps(ctx, InboxAgentConfig{Enabled: true}, later)
 
@@ -340,12 +341,12 @@ func TestInboxCheckNewMessagesResetAndPermitAnother(t *testing.T) {
 	if f == nil || f.Checks != 1 || f.CheckAt != nil || f.Due {
 		t.Fatalf("follow on the later due check: %+v", f)
 	}
-	if state, wake, back := handlingNow(h, it); state != HandlingLooking || !wake || back != HandlingWaiting {
+	if state, wake, back := handlingNow(h, it); state != record.HandlingLooking || !wake || back != record.HandlingWaiting {
 		t.Fatalf("later check: handling %q, wake %v, back %q", state, wake, back)
 	}
-	h.Service.inbox.mu.Lock()
-	pending := append([]inboxNote(nil), it.Agent.Pending...)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	pending := append([]record.InboxNote(nil), it.Agent.Pending...)
+	h.Service.inbox.Release()
 	if len(pending) != 1 || pending[0].Name != prompts.NoteCheck || pending[0].Checks != 1 {
 		t.Fatalf("later check note: %+v", pending)
 	}
@@ -364,13 +365,13 @@ func TestInboxCheckUserActionsResetLooks(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, it, now := followCheckHub(t, 2)
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			it.Follow.Due = true
 			if tc.suggestion {
-				it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "可以，周四给你", At: now}
+				it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, Text: "可以，周四给你", At: now}
 				it.SuggestSeq = 1
 			}
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Release()
 
 			if code, out := suggestionCall(t, h, it.ID, tc.body); code != 200 {
 				t.Fatalf("%s: %d %v", tc.name, code, out)
@@ -386,11 +387,11 @@ func TestInboxCheckUserActionsResetLooks(t *testing.T) {
 // check_due without queuing a replacement conversation.
 func TestInboxCheckWithoutSessionReturnsCheckDue(t *testing.T) {
 	h, it, now := followCheckHub(t, 1)
-	h.Service.inbox.mu.Lock()
-	it.Tier = TierFYI
+	h.Service.inbox.Hold()
+	it.Tier = record.TierFYI
 	it.Agent.MachineID, it.Agent.SessionID = "", ""
 	it.Handling.MachineID, it.Handling.SessionID = "", ""
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	model, calls := captureModel(t, `{"tier":"action"}`)
 	h.in.setModel(model)
 
@@ -400,17 +401,17 @@ func TestInboxCheckWithoutSessionReturnsCheckDue(t *testing.T) {
 	if f == nil || f.Checks != 1 || f.CheckAt != nil || !f.Due {
 		t.Fatalf("follow without a conversation: %+v", f)
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	state, agentState, wake, pending := it.Handling.State, it.Agent.State, it.Agent.Wake, len(it.Agent.Pending)
 	listed := it.Listed()
-	h.Service.inbox.mu.Unlock()
-	if state != HandlingDone || agentState == AgentQueued || wake || pending != 0 {
+	h.Service.inbox.Release()
+	if state != record.HandlingDone || agentState == record.AgentQueued || wake || pending != 0 {
 		t.Fatalf("without a conversation: handling %q, agent %q, wake %v, %d notes", state, agentState, wake, pending)
 	}
-	if listed.Now != NowCheckDue || listed.Status != StatusAction || listed.Tier != TierAction {
+	if listed.Now != NowCheckDue || listed.Status != StatusAction || listed.Tier != record.TierAction {
 		t.Fatalf("listed without a conversation: now %q, status %q, tier %q", listed.Now, listed.Status, listed.Tier)
 	}
-	if last := lastChain(h, it); last.Kind != ChainCheck || last.Via != ViaAssistant ||
+	if last := lastChain(h, it); last.Kind != ChainCheck || last.Via != record.ViaAssistant ||
 		strings.TrimSpace(last.Text) == "" || strings.Contains(last.Text, "{") {
 		t.Fatalf("localized check step without a conversation: %+v", last)
 	}
@@ -425,8 +426,8 @@ func TestInboxCheckWithoutSessionReturnsCheckDue(t *testing.T) {
 
 // The due-look note, with and without who and a next step: the conversation reads all three parts.
 func TestInboxCheckTemplateGolden(t *testing.T) {
-	golden(t, "inbox_handling.check", renderNote(inboxNote{Name: prompts.NoteCheck, Who: "张三", Next: "等他给报价", Checks: 2}, "小明"))
-	golden(t, "inbox_handling.check_plain", renderNote(inboxNote{Name: prompts.NoteCheck, Checks: 1}, "小明"))
+	golden(t, "inbox_handling.check", renderNote(record.InboxNote{Name: prompts.NoteCheck, Who: "张三", Next: "等他给报价", Checks: 2}, "小明"))
+	golden(t, "inbox_handling.check_plain", renderNote(record.InboxNote{Name: prompts.NoteCheck, Checks: 1}, "小明"))
 }
 
 // A due look and a queued start share one pass's slots: the look is admitted first and takes the only one, so the
@@ -435,20 +436,20 @@ func TestInboxCheckTakesTheSlotBeforeQueuedStarts(t *testing.T) {
 	h, it, now := followCheckHub(t, 0)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled, c.Agent.Concurrency = true, 1 })
 	queued := actionItem("queued", now)
-	queued.Agent = &InboxAgent{State: AgentQueued, Task: "查 1013 是否合入", Of: queued.Last}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[queued.ID] = queued
-	h.Service.inbox.mu.Unlock()
+	queued.Agent = &record.InboxAgent{State: record.AgentQueued, Task: "查 1013 是否合入", Of: queued.Last}
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[queued.ID] = queued
+	h.Service.inbox.Release()
 
 	h.Service.handPass(context.Background())
 
 	if f := followOf(h, it); f == nil || f.Checks != 1 || f.CheckAt != nil {
 		t.Fatalf("the due look did not run in the pass: %+v", f)
 	}
-	if state, _, _ := handlingNow(h, it); state != HandlingLooking {
+	if state, _, _ := handlingNow(h, it); state != record.HandlingLooking {
 		t.Fatalf("the due look is %q, want looking", state)
 	}
-	if queued.Agent.State != AgentQueued || queued.Agent.SessionID != "" || h.f.made != 0 {
+	if queued.Agent.State != record.AgentQueued || queued.Agent.SessionID != "" || h.f.made != 0 {
 		t.Fatalf("a queued event started beside the due look: agent %+v, %d conversations started", queued.Agent, h.f.made)
 	}
 	if got := len(h.f.sentToAgents()); got != 1 || !strings.HasPrefix(h.f.sentToAgents()[0], "s1: ") {
@@ -457,7 +458,7 @@ func TestInboxCheckTakesTheSlotBeforeQueuedStarts(t *testing.T) {
 
 	// As long as the woken conversation is looking, the queued event still waits.
 	h.Service.handPass(context.Background())
-	if queued.Agent.State != AgentQueued || h.f.made != 0 {
+	if queued.Agent.State != record.AgentQueued || h.f.made != 0 {
 		t.Fatalf("the queued event started while the woken conversation is looking: %+v, %d starts", queued.Agent, h.f.made)
 	}
 }
@@ -468,17 +469,17 @@ func TestInboxCheckDoesNotCapSourceWakes(t *testing.T) {
 	h, due, now := followCheckHub(t, 0)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled, c.Agent.Concurrency = true, 1 })
 	busy := actionItem("busy", now)
-	busy.Agent = &InboxAgent{State: AgentRunning, MachineID: "server", SessionID: "busy", Of: busy.Last}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[busy.ID] = busy
-	h.Service.inbox.setHandling(busy, HandlingWaiting, "", now)
-	h.Service.inbox.mu.Unlock()
+	busy.Agent = &record.InboxAgent{State: record.AgentRunning, MachineID: "server", SessionID: "busy", Of: busy.Last}
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[busy.ID] = busy
+	busy.SetHandling(record.HandlingWaiting, "", now)
+	h.Service.inbox.Release()
 
 	// New messages for that event wake its conversation while the only slot is taken by the other one. A handled
 	// event takes its next content: the converse never triages the new messages first.
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	busy.Last, busy.Context, busy.UpdatedAt = "13", "飞书私聊（张三）的新消息：\n[11-05 12:00] 张三：报价好了", now
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	if got := h.Service.inbox.escalate(now.Add(-time.Hour), now); len(got) != 1 {
 		t.Fatalf("new messages escalated %d events, want 1", len(got))
 	}
@@ -496,9 +497,9 @@ func TestInboxCheckDoesNotCapSourceWakes(t *testing.T) {
 	if f := followOf(h, due); f == nil || f.Checks != 0 {
 		t.Fatalf("the due look ran beside the woken conversation: %+v", f)
 	}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.setHandling(busy, HandlingWaiting, "", now.Add(time.Minute))
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	busy.SetHandling(record.HandlingWaiting, "", now.Add(time.Minute))
+	h.Service.inbox.Release()
 	h.Service.checkInboxFollowUps(context.Background(), InboxAgentConfig{Enabled: true, Concurrency: 1}, now.Add(time.Minute))
 	if f := followOf(h, due); f == nil || f.Checks != 1 {
 		t.Fatalf("the due look was not admitted after the slot freed: %+v", f)
@@ -509,29 +510,29 @@ func TestInboxCheckDoesNotCapSourceWakes(t *testing.T) {
 // no follow at all is never due.
 func TestInboxCheckBoundaryAndNoFollow(t *testing.T) {
 	h, it, now := followCheckHub(t, 0)
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	at := now
 	it.Follow.CheckAt = &at
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	h.Service.checkInboxFollowUps(context.Background(), InboxAgentConfig{Enabled: true}, now)
 	if f := followOf(h, it); f == nil || f.Checks != 1 {
 		t.Fatalf("check_at exactly now is not due: %+v", f)
 	}
 
 	h2, it2, now2 := followCheckHub(t, 0)
-	h2.Service.inbox.mu.Lock()
+	h2.Service.inbox.Hold()
 	at2 := now2.Add(time.Second)
 	it2.Follow.CheckAt = &at2
-	h2.Service.inbox.mu.Unlock()
+	h2.Service.inbox.Release()
 	h2.Service.checkInboxFollowUps(context.Background(), InboxAgentConfig{Enabled: true}, now2)
 	if f := followOf(h2, it2); f == nil || f.Checks != 0 || f.CheckAt == nil {
 		t.Fatalf("a look a second away ran: %+v", f)
 	}
 
 	h3, it3, now3 := followCheckHub(t, 0)
-	h3.Service.inbox.mu.Lock()
+	h3.Service.inbox.Hold()
 	it3.Follow = nil
-	h3.Service.inbox.mu.Unlock()
+	h3.Service.inbox.Release()
 	before := stateOf(h3, it3)
 	h3.Service.checkInboxFollowUps(context.Background(), InboxAgentConfig{Enabled: true}, now3)
 	if after := stateOf(h3, it3); after != before {
@@ -551,9 +552,9 @@ func TestInboxCheckRunsOncePerDueTime(t *testing.T) {
 	if f := followOf(h, it); f == nil || f.Checks != 1 {
 		t.Fatalf("checks after two passes over one due time: %+v", f)
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	pending := len(it.Agent.Pending)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	if pending != 1 {
 		t.Fatalf("%d check notes queued for one due time", pending)
 	}
@@ -563,12 +564,12 @@ func TestInboxCheckRunsOncePerDueTime(t *testing.T) {
 // ordinary timeout keeps its failed state and its chain entry.
 func TestInboxCheckSweepStillFailsATurnNotWokenFromWaiting(t *testing.T) {
 	h, it, now := followCheckHub(t, 0)
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	it.Agent.Back = ""
 	started := now.Add(-5 * time.Minute)
 	it.Agent.StartedAt = &started
-	h.Service.inbox.setHandling(it, HandlingLooking, "", now)
-	h.Service.inbox.mu.Unlock()
+	it.SetHandling(record.HandlingLooking, "", now)
+	h.Service.inbox.Release()
 	h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking})
 
 	h.Service.sweepInboxAgents(context.Background(), InboxAgentConfig{Enabled: true, TimeoutMinutes: 1}, now)
@@ -586,9 +587,9 @@ func TestInboxCheckSweepStillFailsATurnNotWokenFromWaiting(t *testing.T) {
 // the user reads "Checked 3 times with no news. Keep following?").
 func TestInboxCheckTwinOffAfterThreeLooksKeepsTheCount(t *testing.T) {
 	h, it, now := followCheckHub(t, inboxFollowUpAskChecks)
-	h.Service.inbox.mu.Lock()
-	it.Tier = TierFYI
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	it.Tier = record.TierFYI
+	h.Service.inbox.Release()
 	model, calls := captureModel(t, `{"tier":"action"}`)
 	h.in.setModel(model)
 
@@ -598,18 +599,18 @@ func TestInboxCheckTwinOffAfterThreeLooksKeepsTheCount(t *testing.T) {
 	if f == nil || !f.Due || f.CheckAt != nil || f.Checks != inboxFollowUpAskChecks {
 		t.Fatalf("follow with the twin off after three looks: %+v", f)
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	state, listed := it.Handling.State, it.Listed()
-	h.Service.inbox.mu.Unlock()
-	if state != HandlingDone || listed.Status != StatusAction {
+	h.Service.inbox.Release()
+	if state != record.HandlingDone || listed.Status != StatusAction {
 		t.Fatalf("handling %q, status %q", state, listed.Status)
 	}
 	if listed.Now != NowFollowUpAsk && listed.Now != NowCheckDue {
 		t.Fatalf("now = %q, want follow_up_ask or check_due", listed.Now)
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	pending := len(it.Agent.Pending)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	if pending != 0 || len(h.f.sentToAgents()) != 0 || len(calls()) != 0 {
 		t.Fatalf("with the twin off: %d notes, %d sends, %d model calls", pending, len(h.f.sentToAgents()), len(calls()))
 	}
@@ -623,41 +624,41 @@ func TestInboxCheckThreeRoundsThenAsks(t *testing.T) {
 	cfg := InboxAgentConfig{Enabled: true, Concurrency: 1}
 	for round := 1; round <= inboxFollowUpAskChecks; round++ {
 		at := now.Add(time.Duration(round) * time.Minute)
-		h.Service.inbox.mu.Lock()
+		h.Service.inbox.Hold()
 		it.Follow.CheckAt = &at
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Release()
 		h.Service.checkInboxFollowUps(ctx, cfg, at)
 		f := followOf(h, it)
 		if f == nil || f.Checks != round {
 			t.Fatalf("round %d: follow %+v", round, f)
 		}
-		if state, wake, _ := handlingNow(h, it); state != HandlingLooking || !wake {
+		if state, wake, _ := handlingNow(h, it); state != record.HandlingLooking || !wake {
 			t.Fatalf("round %d: handling %q, wake %v", round, state, wake)
 		}
 		h.Service.deliverPending(ctx)
 		if _, err := suggestTool(t, h, `{"recap":"还是在等他报价"}`); err != nil {
 			t.Fatalf("round %d: %v", round, err)
 		}
-		if state, _, _ := handlingNow(h, it); state != HandlingWaiting {
+		if state, _, _ := handlingNow(h, it); state != record.HandlingWaiting {
 			t.Fatalf("round %d: a recap-only turn left the item %q", round, state)
 		}
 	}
 	at := now.Add(10 * time.Minute)
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	it.Follow.CheckAt = &at
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	h.Service.checkInboxFollowUps(ctx, cfg, at)
 
 	if f := followOf(h, it); f == nil || f.Checks != inboxFollowUpAskChecks || f.CheckAt != nil || f.Due {
 		t.Fatalf("after three looks: %+v", f)
 	}
-	if state, wake, _ := handlingNow(h, it); state != HandlingDone || wake {
+	if state, wake, _ := handlingNow(h, it); state != record.HandlingDone || wake {
 		t.Fatalf("after three looks: handling %q, wake %v", state, wake)
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	listed := it.Listed()
 	pending := len(it.Agent.Pending)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	if listed.Now != NowFollowUpAsk {
 		t.Fatalf("now after three looks = %q, want %q", listed.Now, NowFollowUpAsk)
 	}
@@ -672,17 +673,17 @@ func TestInboxCheckOneSlotAcrossTwoMatters(t *testing.T) {
 	h, first, now := followCheckHub(t, 0)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled, c.Agent.Concurrency = true, 1 })
 	second := actionItem("second", now)
-	second.Agent = &InboxAgent{State: AgentRunning, MachineID: "server", SessionID: "s2", Of: second.Last}
+	second.Agent = &record.InboxAgent{State: record.AgentRunning, MachineID: "server", SessionID: "s2", Of: second.Last}
 	at := now.Add(-time.Minute)
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[second.ID] = second
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[second.ID] = second
 	second.Follow = &InboxFollow{Who: "李四", Next: "等他回预算", CheckAt: &at}
-	h.Service.inbox.noteHandling(second, "server", "s2")
-	h.Service.inbox.setHandling(second, HandlingWaiting, "", now)
+	h.Service.inbox.NoteHandlingLocked(second, "server", "s2")
+	second.SetHandling(record.HandlingWaiting, "", now)
 	// Give the first matter the older check time, so its order in the pass is deterministic.
 	older := now.Add(-time.Hour)
 	first.Follow.CheckAt = &older
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 
 	ctx := context.Background()
 	cfg := InboxAgentConfig{Enabled: true, Concurrency: 1}
@@ -698,15 +699,15 @@ func TestInboxCheckOneSlotAcrossTwoMatters(t *testing.T) {
 	if f2.CheckAt == nil || !f2.CheckAt.Equal(at) {
 		t.Fatalf("the matter that waited lost its due time: %+v", f2)
 	}
-	if state, _, _ := handlingNow(h, second); state != HandlingWaiting {
+	if state, _, _ := handlingNow(h, second); state != record.HandlingWaiting {
 		t.Fatalf("the matter that waited is %q", state)
 	}
 
 	// Even with its own conversation now waiting again, the first matter does not free the slot: its woken turn is
 	// looking. Once that turn waits again, the second matter is admitted.
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.setHandling(first, HandlingWaiting, "", now)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	first.SetHandling(record.HandlingWaiting, "", now)
+	h.Service.inbox.Release()
 	h.Service.checkInboxFollowUps(ctx, cfg, now.Add(time.Second))
 	if f2b := followOf(h, second); f2b.Checks != 1 || f2b.CheckAt != nil {
 		t.Fatalf("the second matter after the slot freed: %+v", f2b)
@@ -726,10 +727,10 @@ func TestInboxCheckChainInTheUsersLanguage(t *testing.T) {
 			// Twin off: check_due with and without a next step.
 			for _, tc := range []struct{ name, next string }{{"due", "等他给报价"}, {"due_plain", ""}} {
 				h, it, now := followCheckHub(t, 0)
-				h.Service.inbox.lang = func() i18n.Lang { return lang }
-				h.Service.inbox.mu.Lock()
+				speak(&h.Service.inbox, lang)
+				h.Service.inbox.Hold()
 				it.Follow.Next = tc.next
-				h.Service.inbox.mu.Unlock()
+				h.Service.inbox.Release()
 				h.Service.checkInboxFollowUps(context.Background(), InboxAgentConfig{}, now)
 				last := lastChain(h, it)
 				if last.Kind != ChainCheck || last.Text != want[tc.name] {
@@ -738,13 +739,13 @@ func TestInboxCheckChainInTheUsersLanguage(t *testing.T) {
 			}
 			// Twin on: the admitted look, then the ask after three.
 			h, it, now := followCheckHub(t, 0)
-			h.Service.inbox.lang = func() i18n.Lang { return lang }
+			speak(&h.Service.inbox, lang)
 			h.Service.checkInboxFollowUps(context.Background(), InboxAgentConfig{Enabled: true}, now)
-			if last := lastChain(h, it); last.Text != want["started"] || last.Via != ViaAssistant {
+			if last := lastChain(h, it); last.Text != want["started"] || last.Via != record.ViaAssistant {
 				t.Fatalf("started: %+v, want %q", last, want["started"])
 			}
 			h2, it2, now2 := followCheckHub(t, inboxFollowUpAskChecks)
-			h2.Service.inbox.lang = func() i18n.Lang { return lang }
+			speak(&h2.Service.inbox, lang)
 			h2.Service.checkInboxFollowUps(context.Background(), InboxAgentConfig{Enabled: true}, now2)
 			if last := lastChain(h2, it2); last.Text != want["ask"] {
 				t.Fatalf("ask: %+v, want %q", last, want["ask"])
@@ -759,19 +760,19 @@ func TestInboxCheckChainInTheUsersLanguage(t *testing.T) {
 func TestInboxCheckNewContentIsNotADueCheck(t *testing.T) {
 	h, it, now := followCheckHub(t, 1)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = true })
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	it.Last, it.Context, it.UpdatedAt = "101", "飞书私聊（张三）的新消息：\n[11-05 12:00] 张三：报价好了", now
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 
 	h.Service.handPass(context.Background())
 
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	checks := it.Follow.Checks
 	kinds := chainKinds(it)
-	pending := append([]inboxNote(nil), it.Agent.Pending...)
+	pending := append([]record.InboxNote(nil), it.Agent.Pending...)
 	state := it.Handling.State
 	servedOf := it.Agent.Of
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	if checks != 0 {
 		t.Fatalf("the count after new content: %d, want 0 (escalate starts it over)", checks)
 	}
@@ -783,7 +784,7 @@ func TestInboxCheckNewContentIsNotADueCheck(t *testing.T) {
 			t.Fatalf("a due check was recorded beside new content: %v", kinds)
 		}
 	}
-	if state != HandlingLooking {
+	if state != record.HandlingLooking {
 		t.Fatalf("after new content: handling %q", state)
 	}
 	h.f.mu.Lock()
@@ -809,21 +810,21 @@ func TestInboxCheckNewContentIsNotADueCheck(t *testing.T) {
 func TestInboxCheckTwinOffKeepsWaitingForNewContent(t *testing.T) {
 	h, it, now := followCheckHub(t, 0)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = false })
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	it.Last, it.Context, it.UpdatedAt = "101", "飞书私聊（张三）的新消息：\n[11-05 12:00] 张三：报价好了", now
 	at := now.Add(-time.Minute)
 	it.Follow.CheckAt = &at
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 
 	h.Service.handPass(context.Background())
 
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	state := it.Handling.State
 	due, checks := it.Follow.Due, it.Follow.Checks
 	checkAt := it.Follow.CheckAt
 	kinds := chainKinds(it)
-	h.Service.inbox.mu.Unlock()
-	if state != HandlingWaiting || due || checks != 0 || checkAt == nil {
+	h.Service.inbox.Release()
+	if state != record.HandlingWaiting || due || checks != 0 || checkAt == nil {
 		t.Fatalf("new content with the twin off: handling %q, due %v, checks %d, check_at %v", state, due, checks, checkAt)
 	}
 	for _, k := range kinds {
@@ -840,16 +841,16 @@ func TestInboxCheckTwinOffKeepsWaitingForNewContent(t *testing.T) {
 func TestInboxCheckTwinOffWithoutNewContentIsDue(t *testing.T) {
 	h, it, now := followCheckHub(t, 2)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = false })
-	h.Service.inbox.mu.Lock()
-	it.Tier = TierFYI
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	it.Tier = record.TierFYI
+	h.Service.inbox.Release()
 
 	h.Service.checkInboxFollowUps(context.Background(), InboxAgentConfig{}, now)
 
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	state, listed, checks := it.Handling.State, it.Listed(), it.Follow.Checks
-	h.Service.inbox.mu.Unlock()
-	if state != HandlingDone || !it.Follow.Due || it.Follow.CheckAt != nil || checks != 2 {
+	h.Service.inbox.Release()
+	if state != record.HandlingDone || !it.Follow.Due || it.Follow.CheckAt != nil || checks != 2 {
 		t.Fatalf("twin off with no news: handling %q, follow %+v", state, it.Follow)
 	}
 	if listed.Now != NowCheckDue || listed.Status != StatusAction {

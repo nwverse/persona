@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -78,8 +80,8 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 		e.must(http.MethodPatch, "/api/v1/todos/"+closed.String(), `{"done":true}`)
 
 		id := notesMatch.String()
-		now := e.s.todoViewNow()
-		ask := &acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: now, Reason: "Choose a layout"}
+		now := e.s.viewBook.Now()
+		ask := &acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: now, Reason: "Choose a layout"}
 		if _, _, err := e.s.updateSupervision(ctx, id, func(v *Supervision) bool {
 			v.State = reviewNeedsUser
 			return true
@@ -91,10 +93,7 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 				Lifecycle: "open", ExecutionState: "waiting_owner", AskID: projection.DecisionAskID(now), CanWait: &ask.ForBriefing,
 			})
 		}
-		e.s.accept.mu.Lock()
-		e.s.accept.loaded = true
-		e.s.accept.asks = map[string]*acceptAsk{id: ask}
-		e.s.accept.mu.Unlock()
+		acceptancetest.PutAll(e.s.accept, map[string]*acceptance.Ask{id: ask})
 
 		list := func(args map[string]any) assistantwire.TaskList {
 			t.Helper()

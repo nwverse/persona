@@ -73,7 +73,12 @@ func (policy scope) evaluatePathsWithGlob(raw json.RawMessage, cwd string, exter
 			return policy.readPath(target, cwd, false)
 		}
 	}
-	segments, ok := shellread.CheckedPipelineWithOptions(line, stdinStage, check, inputCheck, allowInnerGlob)
+	var segments [][]string
+	if external != nil {
+		segments, ok = shellread.CheckedPipelineForDispatch(line, stdinStage, check, inputCheck, allowInnerGlob)
+	} else {
+		segments, ok = shellread.CheckedPipelineWithOptions(line, stdinStage, check, inputCheck, allowInnerGlob)
+	}
 	verdict := syntax
 	if ok {
 		// Node-local dispatch can propagate a validated literal `cd` through the
@@ -104,6 +109,9 @@ func (policy scope) evaluateSegments(segments [][]string, cwd string, external E
 			if handled, allowed := external(w[0], w[1:], cwd); handled {
 				if !allowed {
 					return Verdict{Code: "deny_gate_not_readonly", Subject: w[0]}
+				}
+				if policy.externalArgsTouchProtected(w, cwd) {
+					return Verdict{Code: "deny_protected_path", Subject: w[0]}
 				}
 				continue
 			}
@@ -475,7 +483,8 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 					matchesLongFlagPrefix(flag, "--exec", len("--exe")) ||
 					matchesLongFlagPrefix(flag, "--paginate", len("--pag")) ||
 					matchesLongFlagPrefix(flag, "--batch-command", len("--batch-co")) ||
-					matchesLongFlagPrefix(flag, "--write-commit-graph", len("--write-c")) {
+					matchesLongFlagPrefix(flag, "--write-commit-graph", len("--write-c")) ||
+					matchesLongFlagPrefix(flag, "--remerge-diff", len("--remerge")) {
 					return false
 				}
 				switch sub {
@@ -518,33 +527,42 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 							}
 							j++
 						}
-					case "--remerge-diff":
-						if sub == "diff-tree" {
+					case "--diff-merges":
+						if sub != "diff-tree" {
 							return false
 						}
-					case "--diff-merges":
-						if sub == "diff-tree" {
-							val := strings.TrimPrefix(a, flag+"=")
-							if !hasVal {
-								if j+1 >= len(rest) {
-									return false
-								}
-								j++
-								val = rest[j]
-							}
-							if val == "remerge" || val == "r" {
-								return false
-							}
-						}
-					}
-				case "range-diff":
-					switch flag {
-					case "--word-diff-regex", "--ignore-matching-lines", "--color-moved-ws", "--creation-factor", "--diff-merges":
+						val := strings.TrimPrefix(a, flag+"=")
 						if !hasVal {
 							if j+1 >= len(rest) {
 								return false
 							}
 							j++
+							val = rest[j]
+						}
+						if !isSafeGitDiffMergesValue(val) {
+							return false
+						}
+					}
+				case "range-diff":
+					switch flag {
+					case "--word-diff-regex", "--ignore-matching-lines", "--color-moved-ws", "--creation-factor":
+						if !hasVal {
+							if j+1 >= len(rest) {
+								return false
+							}
+							j++
+						}
+					case "--diff-merges":
+						val := strings.TrimPrefix(a, flag+"=")
+						if !hasVal {
+							if j+1 >= len(rest) {
+								return false
+							}
+							j++
+							val = rest[j]
+						}
+						if !isSafeGitDiffMergesValue(val) {
+							return false
 						}
 					}
 				case "log", "shortlog", "show":
@@ -557,23 +575,20 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 							}
 							j++
 						}
-					case "--remerge-diff":
-						if sub != "shortlog" {
+					case "--diff-merges":
+						if sub == "shortlog" {
 							return false
 						}
-					case "--diff-merges":
-						if sub != "shortlog" {
-							val := strings.TrimPrefix(a, flag+"=")
-							if !hasVal {
-								if j+1 >= len(rest) {
-									return false
-								}
-								j++
-								val = rest[j]
-							}
-							if val == "remerge" || val == "r" {
+						val := strings.TrimPrefix(a, flag+"=")
+						if !hasVal {
+							if j+1 >= len(rest) {
 								return false
 							}
+							j++
+							val = rest[j]
+						}
+						if !isSafeGitDiffMergesValue(val) {
+							return false
 						}
 					case "--committer", "--word-diff-regex", "--ignore-matching-lines", "--color-moved-ws", "--exclude",
 						"--diff-filter", "--src-prefix", "--dst-prefix":
@@ -996,6 +1011,18 @@ func (policy scope) safeReadonlyGitRemote(args []string, curCwd string) bool {
 		}
 	}
 	return true
+}
+
+// isSafeGitDiffMergesValue allows only non-remerge `--diff-merges` modes.
+// Rejecting `remerge`, `r`, empty, and unknown values prevents git log/show/
+// diff-tree/range-diff from re-running merges and invoking external merge drivers.
+func isSafeGitDiffMergesValue(val string) bool {
+	switch val {
+	case "off", "none", "on", "first-parent", "1", "separate", "m", "combined", "c", "dense-combined", "cc":
+		return true
+	default:
+		return false
+	}
 }
 
 func safeReadonlyGitCountObjects(args []string) bool {
@@ -1738,7 +1765,7 @@ func safeReadonlyGitConfigFlag(kv string) bool {
 		"status.short", "status.aheadbehind", "status.relativepaths",
 		"status.renames", "status.renamelimit",
 		"grep.linenumber", "grep.patterntype", "grep.extendedregexp",
-		"grep.fallbacktonoindex", "grep.fullname", "grep.threads", "grep.column",
+		"grep.fullname", "grep.threads", "grep.column",
 		"merge.conflictstyle", "merge.renamelimit",
 		"i18n.logoutputencoding", "i18n.commitencoding",
 		"format.pretty", "format.subjectprefix", "format.numbered",
@@ -1855,6 +1882,9 @@ func (policy scope) safeReadonlyChecksum(cmd string, args []string, cwd string) 
 		}
 	}
 	afterEnd := false
+	checkMode := false
+	seenDash := false
+	seenFile := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
@@ -1875,12 +1905,18 @@ func (policy scope) safeReadonlyChecksum(cmd string, args []string, cwd string) 
 			} else if !takesVal && inline {
 				return false
 			}
+			if key == "--check" {
+				checkMode = true
+			}
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for j := 1; j < len(arg); j++ {
 				ch := rune(arg[j])
 				if strings.ContainsRune(shortBool, ch) {
+					if ch == 'c' {
+						checkMode = true
+					}
 					continue
 				}
 				if strings.ContainsRune(shortVal, ch) {
@@ -1896,8 +1932,11 @@ func (policy scope) safeReadonlyChecksum(cmd string, args []string, cwd string) 
 			}
 			continue
 		}
-		if arg == "-" && !afterEnd {
-			continue
+		if arg == "-" {
+			seenDash = true
+			if !afterEnd {
+				continue
+			}
 		}
 		if policy.stdinOnly {
 			return false
@@ -1905,6 +1944,10 @@ func (policy scope) safeReadonlyChecksum(cmd string, args []string, cwd string) 
 		if !policy.readPath(arg, cwd, false) {
 			return false
 		}
+		seenFile = true
+	}
+	if checkMode && (policy.stdinOnly || seenDash || !seenFile) {
+		return false
 	}
 	return true
 }
@@ -2499,45 +2542,29 @@ func (policy scope) safeReadonlyFilterWithFiles(words []string, cwd string) bool
 		}
 		return true
 	}
-	query := shellread.StreamFilter
-	if query(words) {
+	if shellread.StreamFilter(words) {
 		return true
 	}
-	splitQuery := query
-	isAwk := words[0] == "awk"
-	for split := len(words) - 1; split >= 2; split-- {
-		if !splitQuery(words[:split]) {
-			continue
-		}
-		rest := words[split:]
-		afterDashDash := false
-		if rest[0] == "--" {
-			afterDashDash = true
-			rest = rest[1:]
-		}
-		if len(rest) == 0 {
-			continue
-		}
-		allOK := true
-		for _, f := range rest {
-			if !afterDashDash && strings.HasPrefix(f, "-") {
-				allOK = false
-				break
-			}
-			if isAwk && strings.Contains(f, "=") {
-				allOK = false
-				break
-			}
-			if !policy.readPath(f, cwd, false) {
-				allOK = false
-				break
-			}
-		}
-		if allOK {
-			return true
+	if policy.stdinOnly {
+		return false
+	}
+	var files []string
+	var ok bool
+	switch words[0] {
+	case "sed":
+		files, ok = shellread.SedFiles(words[1:])
+	case "awk":
+		files, ok = shellread.AwkFiles(words[1:])
+	}
+	if !ok || len(files) == 0 {
+		return false
+	}
+	for _, f := range files {
+		if !policy.readPath(f, cwd, false) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // Additional stdin consumers still pass through the full argument checks.

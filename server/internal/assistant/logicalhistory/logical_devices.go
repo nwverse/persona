@@ -206,7 +206,7 @@ func (s *Component) NodeSessionNoDB(machine, session string) (proto.Session, boo
 }
 
 // logicalDevices is s.devs when the store keeps logical conversations. Embedding the Devices interface promotes only
-// its methods, so optional capabilities (nodeAnnouncer, mcpWaitNotifier, machineRedeployer, ReportState) are asked of
+// its methods, so optional capabilities (nodeAnnouncer, mcpWaitNotifier, machinetools.Redeployer, ReportState) are asked of
 // PhysicalDevices(): asked of s.devs they would never be found (#12928). QueryNodeTraces is explicitly forwarded so
 // bus.NodeTraceQuerier assertions through BusOptions.Devices keep working (#39717). It is unexported; LogicalDevices is
 // its exported alias so the application package declares no exported record with an exported field.
@@ -242,6 +242,23 @@ func (c *Component) PhysicalDevices() ports.Devices {
 		return d.Devices
 	}
 	return c.w.DeviceLayer()
+}
+
+// ReconnectGrace identifies a retained device snapshot, which can report online
+// while a source read would wait for the new connection.
+func (c *Component) ReconnectGrace(machine string) bool {
+	if d := c.PhysicalDevices(); d != nil {
+		shown, ok := d.Shown(machine)
+		return ok && time.Now().Before(shown.Until)
+	}
+	return false
+}
+
+// Connected says whether machine's own node is connected to this process now and has listed its sessions on that
+// connection: neither a reconnect grace nor another computer a conversation moved to counts.
+func (c *Component) Connected(machine string) bool {
+	d := c.PhysicalDevices()
+	return d != nil && machine != "" && fleetinventory.CurrentConnectionFresh(d, machine)
 }
 
 // RootMachine is the id c is registered under when machine names the same computer (conversationhistory.RootMachine).

@@ -13,13 +13,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/suggestnext"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/closeout"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// heldBy is the card that holds the conversation's turn: not one asked without waiting (ask_later.go), nor a released prepared approval (#29260) or an ended one.
 func (s *Service) heldBy(ctx context.Context, machine, session string) *proto.Interaction {
 	var res struct {
 		Interactions []proto.Interaction `json:"interactions"`
@@ -27,20 +26,14 @@ func (s *Service) heldBy(ctx context.Context, machine, session string) *proto.In
 	if err := s.call(ctx, DeviceAll, DeviceInteractionsList, map[string]any{}, &res); err != nil {
 		return nil
 	}
-	for i, ix := range res.Interactions {
-		if ix.MachineID == machine && ix.SessionID == session && !ix.AskedWithoutWaiting() && !s.releasedCard(ix) {
-			return &res.Interactions[i]
-		}
-	}
-	return nil
+	return channelpace.HeldByInteraction(res.Interactions, machine, session, s.releasedCard)
 }
 
 func (s *Service) releasedCard(ix proto.Interaction) bool {
-	v, _ := s.fleet.cardView(ix.ID)
+	v, _ := s.fleet.cards.View(ix.ID)
 	return ix.Kind == proto.IxPermission && (v.PreparedWaiting() || v.PreparedTerminal())
 }
 
-// pendingIDs maps each waiting card's ID to its occurrence timestamp (nil when the hub could not be asked).
 func (s *Service) pendingIDs(ctx context.Context) map[string]time.Time {
 	var res struct {
 		Interactions []proto.Interaction `json:"interactions"`
@@ -48,11 +41,7 @@ func (s *Service) pendingIDs(ctx context.Context) map[string]time.Time {
 	if err := s.call(ctx, DeviceAll, DeviceInteractionsList, map[string]any{}, &res); err != nil {
 		return nil
 	}
-	out := make(map[string]time.Time, len(res.Interactions))
-	for _, ix := range res.Interactions {
-		out[ix.ID] = ix.CreatedAt
-	}
-	return out
+	return channelpace.PendingInteractionTimes(res.Interactions)
 }
 
 // checkChannelRun answers a run whose turn ended (channel.Run.Check and Decide), reporting when the current turn may need a mirror.
@@ -67,7 +56,8 @@ func (s *Service) checkChannelRun(id string) (mayMirror bool) {
 	defer prog.checking.Unlock()
 	c := &s.chans
 	c.mu.Lock()
-	recalled := r.Recalled
+	recalled, head, started, now := r.Recalled, r.Head, r.Started, c.clock()
+	msgIDs := slices.Clone(r.MsgIDs)
 	c.mu.Unlock()
 	if recalled { // its end did not go out when it was recalled (recallChannelRun): tried again
 		s.finishChannelRun(r, recalledResult())
@@ -75,6 +65,19 @@ func (s *Service) checkChannelRun(id string) (mayMirror bool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	if len(msgIDs) > 0 && !head {
+		waiting, allFailed, failedErr := s.keptMessages().RunMessageStatus(ctx, r.SessionID, msgIDs)
+		if handled, res := channelpace.KeptCheckDecision(waiting, allFailed, failedErr, started, now, s.botLang(ctx)); handled {
+			if res != nil {
+				s.finishChannelRun(r, res)
+				return
+			}
+			c.mu.Lock()
+			prog.unsettled = time.Time{}
+			c.mu.Unlock()
+			return true
+		}
+	}
 	sess, exists, err := s.sessionNow(ctx, r.MachineID, r.SessionID)
 	if err != nil {
 		return // the hub could not be asked: next tick
@@ -86,7 +89,7 @@ func (s *Service) checkChannelRun(id string) (mayMirror bool) {
 		look.Online = d.Online
 	} else if !look.Working {
 		held := s.heldBy(ctx, r.MachineID, r.SessionID)
-		look.Waiting = sess.Status == proto.StatusBlocked || held != nil
+		look.Waiting = sess.Status == proto.StatusBlocked || held != nil || s.transientRetryPending(ctx, r.MachineID, sess)
 		look.Failed = !look.Waiting && func() bool { e, _ := turnError(sess); return e != "" }()
 		if held != nil && prog.heldBy != held.ID { // said once per card, not on every tick
 			prog.heldBy = held.ID
@@ -431,7 +434,7 @@ func (s *Service) finishChannelRun(r *channel.Run, res *channel.Result) (unrelat
 	}
 	close(prog.done)
 	if id := r.Ext["clarify"]; id != "" {
-		clarifyFlow.ChannelEnded(clarifyPortFor(s), id, r.ID)
+		clarifyFlow.ChannelEnded(resolvePortFor(s), id, r.ID)
 	}
 	s.channelsChanged()
 	if ts, ok := sink.(channelTyping); ok && !others {
@@ -457,24 +460,107 @@ func (s *Service) answerAgain(prog *chanLive, now time.Time) bool {
 
 func cloneExt(m map[string]string) map[string]string { return maps.Clone(m) }
 
-// channelAnswered: the conversation's turn is (or just was, within the finished push's delay) answered in a channel, so the sync mirror leaves it alone.
+const (
+	transientPreTriageCap = channelpace.TransientPreTriageCap
+	transientPostSendCap  = channelpace.TransientPostSendCap
+)
+
 func (s *Service) channelAnswered(ctx context.Context, machine, session string) bool {
 	window := 30*time.Second + time.Duration(s.hello(ctx).DoneDelayMS)*time.Millisecond
 	c := &s.chans
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s.loadChannelStateLocked(ctx)
-	for _, r := range c.st.Runs {
-		if !r.ReceiptPending && r.MachineID == machine && r.SessionID == session {
-			return true
-		}
-	}
-	return c.mem.AnsweredWithin(machine, session, window, c.clock())
+	return channelpace.HasActiveRun(c.st.Runs, machine, session) || c.mem.AnsweredWithin(machine, session, window, c.clock())
 }
 
-// transientRetryTurn is a failed turn the mechanical auto-continue loop will retry, suppressing intermediate mirrors.
-func (s *Service) transientRetryTurn(ctx context.Context, sess proto.Session) bool {
-	return s.triageSwitches(ctx).transientOn() && turnErrorTransient(sess) && !modelretry.LocalNetworkFailure(sess.TurnError)
+// transientRetryPending reports whether the mechanical auto-continue loop will still retry sess's failed turn.
+// It is the single read-only source of truth shared by checkChannelRun keepalive and mirror suppression.
+func (s *Service) transientRetryPending(ctx context.Context, machine string, sess proto.Session) bool {
+	if machine == "" {
+		machine = sess.MachineID
+	}
+	if machine == "" || sess.SessionID == "" || !s.triageSwitches(ctx).transientOn() {
+		return false
+	}
+	if sess.Status == proto.StatusWorking || sess.Starting || sess.Status == proto.StatusOffline ||
+		sess.Status == proto.StatusBlocked || sess.PendingInteractions > 0 ||
+		sess.ReadOnlyReason != "" || sess.HiddenByDirectory() || s.isReviewer(machine, sess.SessionID) {
+		return false
+	}
+	if !turnErrorTransient(sess) && !s.invalidArgumentRecovers(ctx, sess) {
+		return false
+	}
+	k := [2]string{machine, sess.SessionID}
+	s.work.mu.Lock()
+	s.work.init()
+	var (
+		entry    db.SessionWork
+		hasEntry bool
+		tried    triedTurn
+		hasTried bool
+	)
+	if e := s.work.entries[k]; e != nil {
+		entry, hasEntry = *e, true
+	}
+	tried, hasTried = s.work.tried[k]
+	sentAt := s.work.sent[k]
+	retrying := s.work.retrying[k]
+	triaging := s.work.triaging[k]
+	s.work.mu.Unlock()
+
+	now := s.chans.clock()
+	cfg := s.triageCfg(ctx)
+
+	if hasEntry && sameTurn(sess, entry.TurnAt) {
+		if workRetiredForTurn(entry.Work, sess.UpdatedAt) || entry.Work.Deferred {
+			return false
+		}
+		if entry.Work.Phase != proto.WorkBlocked || entry.Work.On != proto.WaitTransient || !entry.Work.ResetsAt.IsZero() {
+			return false
+		}
+		if entry.WakeAt != nil {
+			_, _, _, stopped, _, _, _ := s.evalTransientStop(ctx, machine, sess, entry, cfg)
+			return !stopped
+		}
+		// Policy stops keep Max > 0 while a delivered continuation clears Max to 0 (agentdelivery.DeliverWake).
+		if entry.Work.Max > 0 {
+			return false
+		}
+		if retrying {
+			return true
+		}
+		if sentAt.IsZero() || sentAt.Before(entry.Work.At) {
+			return false
+		}
+		since := sentAt
+		if entry.UpdatedAt.After(since) {
+			since = entry.UpdatedAt
+		}
+		return channelpace.WithinTransientCap(now, since, channelpace.TransientPostSendCap)
+	}
+
+	// Pre-triage window: workTurnEnded has not persisted this turn yet (default settleOf = 15s).
+	if hasEntry && workRetiredForTurn(entry.Work, sess.UpdatedAt) {
+		return false
+	}
+	if !triaging && hasTried && sameTurn(sess, tried.turn) && !tried.modelFailed {
+		return false
+	}
+	if !channelpace.WithinTransientCap(now, sess.UpdatedAt, channelpace.TransientPreTriageCap) {
+		return false
+	}
+	candidate := db.SessionWork{
+		MachineID: machine,
+		SessionID: sess.SessionID,
+		TurnAt:    sess.UpdatedAt,
+		Work:      proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, Wait: clip(oneLine(sess.TurnError), 200)},
+	}
+	if hasEntry {
+		carryCounts(&candidate, entry, sess)
+	}
+	_, _, _, stopped, _, _, _ := s.evalTransientStop(ctx, machine, sess, candidate, cfg)
+	return !stopped
 }
 
 // channelTurnEnded: a conversation finished a turn (session.turn_ended). Its runs are checked at once; a turn nobody asked
@@ -489,18 +575,11 @@ func (s *Service) channelTurnEnded(ctx context.Context, machine, session string)
 	c := &s.chans
 	c.mu.Lock()
 	s.loadChannelStateLocked(ctx)
-	var ids []string
-	active := false
-	for _, r := range c.st.Runs {
-		if r.MachineID == machine && r.SessionID == session {
-			r.Seen = true
-			if p := c.live[r.ID]; p != nil {
-				p.checked = time.Time{} // a turn ended: look now, whatever the last look found
-			}
-			ids = append(ids, r.ID)
-			active = active || !r.ReceiptPending
+	ids, active := channelpace.TurnEndedRuns(c.st.Runs, machine, session, func(id string) {
+		if p := c.live[id]; p != nil {
+			p.checked = time.Time{}
 		}
-	}
+	})
 	c.mu.Unlock()
 	// Poll passive receipts too. Only live runs and confirmed current answers own this turn.
 	mirror := !active
@@ -528,13 +607,7 @@ func (s *Service) recallChannelRun(ch, ref, msgID string) {
 	c := &s.chans
 	c.mu.Lock()
 	s.loadChannelStateLocked(context.Background())
-	var r *channel.Run
-	for _, o := range c.st.Runs {
-		if o.Channel == ch && (o.ReplyTo == ref || slices.ContainsFunc(o.Folded, func(f channel.Folded) bool { return f.ReplyTo == ref })) {
-			r = o
-			break
-		}
-	}
+	r := channelpace.FindRecalledRun(c.st.Runs, ch, ref)
 	if r == nil || r.Held || r.Recalled || c.mem.Answering(r.ID) {
 		c.mu.Unlock()
 		return
@@ -545,6 +618,7 @@ func (s *Service) recallChannelRun(ch, ref, msgID string) {
 		c.mem.NoteRequests(r, c.clock(), msgID)
 		s.saveChannelStateLocked()
 		c.mu.Unlock()
+		s.keptMessages().DropWaiting(ctx, r.SessionID, msgID)
 		s.logf("channels: %s: a message recalled; the others are still answered", r.ID)
 		if sink, _ := s.sinkFor(ctx, ch); sink != nil {
 			if rs, ok := sink.(channelRecall); ok {
@@ -559,9 +633,14 @@ func (s *Service) recallChannelRun(ch, ref, msgID string) {
 	prog := c.live[r.ID]
 	in := prog != nil && prog.from != 0
 	pending := r.ReceiptPending
+	msgIDs := slices.Clone(r.MsgIDs)
 	c.mu.Unlock()
-	if pending {
-		s.finishChannelRun(r, recalledResult()) // the current turn may belong to another request
+	dropped := false
+	for _, id := range msgIDs {
+		dropped = s.keptMessages().DropWaiting(ctx, r.SessionID, id) || dropped
+	}
+	if pending || (dropped && !in) {
+		s.finishChannelRun(r, recalledResult())
 		return
 	}
 	if !in {

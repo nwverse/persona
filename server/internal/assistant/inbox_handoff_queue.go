@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
-	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -40,12 +40,9 @@ func (s *Service) queueInboxHandoff(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, err)
 		return
 	}
-	s.inbox.mu.Lock()
-	if it := s.inbox.items[in.Item]; it != nil {
-		generation := it.ExternalReviewGen
+	if generation, ok := s.inbox.ReviewGeneration(in.Item); ok {
 		in.ReviewGeneration = &generation
 	}
-	s.inbox.mu.Unlock()
 	if !s.admitInteractiveTurn(w, r, in.ClientID, interactiveTurnInput{Handoff: &in.queuedInboxHandoff}) {
 		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 	}
@@ -55,12 +52,9 @@ func (s *Service) validateQueuedHandoff(ctx context.Context, in queuedInboxHando
 	if err := s.inboxReady(ctx); err != nil {
 		return err
 	}
-	b := &s.inbox
-	b.mu.Lock()
-	it := b.items[in.Item]
-	b.mu.Unlock()
-	if it == nil {
-		return errNoInboxItem
+	it, ok := s.inbox.Live(in.Item)
+	if !ok {
+		return ledger.ErrNoItem
 	}
 	if !in.Main {
 		allowed, err := s.inboxVisibilityModelAllowed(ctx, it)
@@ -68,23 +62,10 @@ func (s *Service) validateQueuedHandoff(ctx context.Context, in queuedInboxHando
 			return err
 		}
 		if !allowed {
-			return errCannotReply
+			return record.ErrCannotReply
 		}
 	}
-	b.mu.Lock()
-	current := b.items[in.Item] == it && it.MergedInto == "" && (in.Version == "" || in.Version == record.VersionOf(it))
-	processing, reviewActive, generation := in.Session != nil && it.Agent != nil && in.Session.SessionID == it.Agent.SessionID && s.sameMachine(in.Session.MachineID, it.Agent.MachineID), it.ExternalReview != nil, it.ExternalReviewGen
-	b.mu.Unlock()
-	if processing {
-		return errCannotReply
-	}
-	if reviewActive || !inboxreconcile.ReviewGenerationMatches(generation, in.ReviewGeneration) {
-		return errStaleInboxTurn
-	}
-	if !current {
-		return errSuggestionStale
-	}
-	return nil
+	return handoffErr(s.inbox.QueuedHandoffRefusal(it, in.Session, in.ReviewGeneration, in.Version))
 }
 
 func (s *Service) deliverQueuedInboxHandoff(ctx context.Context, in queuedInboxHandoff, id string, device wireids.DeviceID) (interactiveTurnResult, error) {
@@ -126,7 +107,7 @@ func (s *Service) completeQueuedInboxHandoff(ctx context.Context, in queuedInbox
 	}
 	to := SessionRef{MachineID: sess.MachineID, SessionID: sess.SessionID}
 	_, _, err := s.recordHandoff(ctx, in.Item, handoffReq{Session: &to, ClientID: id, Kind: "conversation", Title: firstNonEmpty(sess.Title, in.Title), durable: true, markDone: in.MarkDone, targetSess: sess, reviewGeneration: in.ReviewGeneration})
-	if errors.Is(err, errNoInboxItem) {
+	if errors.Is(err, ledger.ErrNoItem) {
 		return nil // the user may have removed the source while the turn was going in
 	}
 	if err != nil {
@@ -135,7 +116,7 @@ func (s *Service) completeQueuedInboxHandoff(ctx context.Context, in queuedInbox
 	if in.MarkDone && in.Version != "" {
 		filed := s.setInboxBulk(ctx, bulkDone, []inboxBulkTarget{{ID: in.Item, Version: in.Version}}, nil, time.Time{}, time.Now())
 		if len(filed.Failed) > 0 {
-			return errInboxNotPersisted
+			return ledger.ErrNotPersisted
 		}
 	}
 	return nil

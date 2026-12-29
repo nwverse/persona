@@ -9,24 +9,25 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-func inboxWakeSlotsListedCompatFixture(withDeferredAt, withWakeSlot, withDeferredPending bool) *InboxItem {
+func inboxWakeSlotsListedCompatFixture(withDeferredAt, withWakeSlot, withDeferredPending bool) *record.InboxItem {
 	at := time.Date(2026, time.November, 14, 10, 30, 0, 123000000, time.UTC)
 	retryAfter := at.Add(5 * time.Minute)
-	item := &InboxItem{
+	item := &record.InboxItem{
 		ID:        "listed-compat",
 		Source:    "example",
 		Kind:      KindDM,
 		Title:     "A public title",
 		Preview:   "A public preview",
 		Count:     3,
-		Tier:      TierAction,
+		Tier:      record.TierAction,
 		Last:      "position-1",
 		UpdatedAt: at,
-		Agent: &InboxAgent{
-			State:      AgentRunning,
+		Agent: &record.InboxAgent{
+			State:      record.AgentRunning,
 			Task:       "Review the update",
 			Reason:     "A reply is needed",
 			MachineID:  "server",
@@ -45,7 +46,7 @@ func inboxWakeSlotsListedCompatFixture(withDeferredAt, withWakeSlot, withDeferre
 	}
 	item.Agent.WakeSlot = withWakeSlot
 	if withDeferredPending {
-		item.Agent.Pending = []inboxNote{{
+		item.Agent.Pending = []record.InboxNote{{
 			Name:     "agent_stopped",
 			Text:     "The agent result",
 			Machine:  "server",
@@ -78,15 +79,15 @@ func TestInboxWakeSlotsListedCompatibilityPersistence(t *testing.T) {
 	item := inboxWakeSlotsListedCompatFixture(true, true, true)
 	deferredAt := *item.Agent.DeferredAt
 	wantNote := item.Agent.Pending[0]
-	service.inbox.mu.Lock()
-	service.inbox.items[item.ID] = item
-	service.inbox.mu.Unlock()
+	service.inbox.Hold()
+	service.inbox.look().Items()[item.ID] = item
+	service.inbox.Release()
 
 	listed := item.Listed()
 	if _, err := json.Marshal(listed); err != nil {
 		t.Fatal(err)
 	}
-	if failed := service.saveInbox(ctx, []*InboxItem{item}); len(failed) != 0 {
+	if failed := service.inbox.Save(ctx, []*record.InboxItem{item}); len(failed) != 0 {
 		t.Fatalf("save after listed sanitization failed: %v", failed)
 	}
 
@@ -94,9 +95,9 @@ func TestInboxWakeSlotsListedCompatibilityPersistence(t *testing.T) {
 	if err := reloaded.inboxReady(ctx); err != nil {
 		t.Fatal(err)
 	}
-	reloaded.inbox.mu.Lock()
-	got := reloaded.inbox.items[item.ID]
-	reloaded.inbox.mu.Unlock()
+	reloaded.inbox.Hold()
+	got := reloaded.inbox.look().Items()[item.ID]
+	reloaded.inbox.Release()
 	if got == nil || got.Agent == nil {
 		t.Fatalf("reload lost the item or its Agent: %+v", got)
 	}

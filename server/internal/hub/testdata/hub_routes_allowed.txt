@@ -78,6 +78,7 @@ GET /api/v1/interactions
 GET /api/v1/interactions/history
 GET /api/v1/looks
 GET /api/v1/machines
+GET /api/v1/machines/{mid}/agent-clis/install # allowlisted agent CLI install status relay (machine_toolchain.go)
 GET /api/v1/machines/{mid}/agy-settings
 GET /api/v1/machines/{mid}/claude-settings
 GET /api/v1/machines/{mid}/codex-settings
@@ -146,7 +147,7 @@ GET {devicewire.DevelopmentPackagesPath}/{commit}/{version}/{file}
 GET {devicewire.RelayPath}
 GET {link.Path}
 GET {link.StreamPath}
-GET {peerPath}
+GET {federation.PeerPath}
 GET /i/{code}
 GET /i/{code}/docker
 PATCH /api/v1/looks/uploads/{id} # the hub keeps the looks: personas/ is its own directory (look_uploads.go)
@@ -211,6 +212,7 @@ POST /api/v1/machines/ssh/test
 POST /api/v1/machines/{id}/confirm
 POST /api/v1/machines/{id}/reject
 POST /api/v1/machines/{id}/revoke # full-device compromised-node one-click revocation (machine_remove.go)
+POST /api/v1/machines/{mid}/agent-clis/{cli}/install # allowlisted agent CLI install relay (machine_toolchain.go)
 POST /api/v1/machines/{mid}/doctor/fix
 POST /api/v1/machines/{mid}/files
 POST /api/v1/machines/{mid}/files/chmod
@@ -288,7 +290,7 @@ POST /api/v1/sessions/{mid}/{sid}/rewind
 POST /api/v1/sessions/{mid}/{sid}/screen/before
 POST /api/v1/sessions/{mid}/{sid}/seen
 POST {bus.JoinPath}
-POST {peerPairPath}
+POST {federation.PeerPairPath}
 PUT /api/v1/admin/hub
 PUT /api/v1/admin/machines/{id}
 PUT /api/v1/admin/network/access

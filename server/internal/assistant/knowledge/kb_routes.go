@@ -56,7 +56,6 @@ func (s *Component) routes() {
 		}
 		return hidden, false
 	}
-	s.host.RecordingRoutes(engine)
 	s.recordingResidentRoutes(engine)
 	s.kbSelectionRoutes()
 	s.kbOrganizingRoutes()
@@ -65,6 +64,7 @@ func (s *Component) routes() {
 	s.kbRecordingRoutes(engine)
 	s.kbRecordingMediaRoutes(engine)
 	s.kbStatsRoutes(engine)
+	s.kbRecentRoutes(engine, kinds, extHide)
 	s.kbTagsRoutes(engine, kinds, extHide)
 	s.route("GET /api/v1/kb/{kind}", func(w http.ResponseWriter, r *http.Request) {
 		s.kbPressure.noteInteraction(time.Now())
@@ -151,6 +151,11 @@ func (s *Component) routes() {
 		}
 		kb.FilterDetail(d, hidden)
 		var detailPayload any = d
+		if d.Kind == kb.KindProject && s.full(r) && r.Header.Get(assistantwire.ExtensionHeader) == "" {
+			if rows := projectContext(r.Context(), s.workspaces, d.ID); len(rows) > 0 {
+				detailPayload = kbwire.ProjectDetail{Detail: d, WorkspaceContext: rows}
+			}
+		}
 		if d.Kind == kb.KindRecording && s.full(r) {
 			explanations, privateAsks := e.Store.ReadPrivateLive(d.ID)
 			if len(explanations) > 0 || len(privateAsks) > 0 {
@@ -274,7 +279,7 @@ func (s *Component) routes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := kb.ValidateTimelineAckPayload(payload); err != nil {
+		if err := kb.ValidateUserUpdatePayload(payload); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
@@ -298,7 +303,7 @@ func (s *Component) routes() {
 			apierr.WriteJSON(w, map[string]any{"id": kb.AgentPlacementID(machine, session), "projects": slugs})
 			return
 		}
-		if (u.ProjectMode != nil || u.SourceURLs != nil) && !s.full(r) {
+		if (u.ProjectMode != nil || u.SummaryPolicy != nil || u.SourceURLs != nil) && !s.full(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-kb_routes.source_settings_forbidden"))
 			return
 		}

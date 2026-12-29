@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/testkit"
 	"net/http"
 	"net/http/httptest"
@@ -699,21 +700,14 @@ func TestDirectionClearFirstContext(t *testing.T) {
 	if status, out := clearTestPost(t, s, "lead-chat", ""); status != http.StatusOK {
 		t.Fatalf("clear HTTP %d: %v", status, out)
 	}
-	s.directions.mu.Lock()
-	if !s.directionsLocked(ctx) {
-		s.directions.mu.Unlock()
-		t.Fatal("direction settings unavailable")
-	}
-	s.directions.m["lead-chat"] = &direction{Notes: "Latest direction instruction"}
-	s.directions.mu.Unlock()
+	editDirections(t, s, func(m map[string]*directionowner.Direction) {
+		m["lead-chat"] = &directionowner.Direction{Notes: "Latest direction instruction"}
+	})
 	s.memoryEntries = &memEntrySource{entries: []proto.AssistantEntry{
 		{Type: "decision", By: "user", Trust: "user_verbatim", Status: "active", Text: "Respect the current decision", At: time.Now(), Scope: proto.AssistantEntryScope{Executor: "assistant", Personal: true}},
 		{Type: "decision", By: "user", Trust: "user_verbatim", Status: "active", Text: "Other project decision", At: time.Now(), Scope: proto.AssistantEntryScope{Executor: "assistant", Project: []string{"other-project"}, Personal: true}},
 	}}
-	s.live.mu.Lock()
-	s.live.snap = &prompts.Snapshot{Tasks: []prompts.SnapshotTask{{Title: "Old cached direction work", Owner: prompts.SnapshotOwner{Origin: "lead-chat"}}}}
-	s.live.at = time.Now()
-	s.live.mu.Unlock()
+	s.live.cache.Publish(&prompts.Snapshot{Tasks: []prompts.SnapshotTask{{Title: "Old cached direction work", Owner: prompts.SnapshotOwner{Origin: "lead-chat"}}}}, nil, false, 0, time.Now())
 	answer, ok, err := s.NodeAnswer(ctx, "server", "assistant.context", json.RawMessage(`{"session_id":"empty-chat","recovery_id":"previous-context"}`))
 	if err != nil || !ok {
 		t.Fatalf("first context: %+v %t %v", answer, ok, err)

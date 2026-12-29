@@ -213,7 +213,7 @@ struct TodoCutoverRegressionTests {
             return Data(self.taskList(rows).utf8)
         }
         hub.on("GET", "/api/v1/modules/personal-todos/items", json: #"""
-            {"items":[{"id":"p1","title":"Milk"},{"id":"p2","title":"Done","done_at":"2026-12-21T08:00:00Z"}]}
+            {"items":[{"id":"p1","title":"Milk","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z"},{"id":"p2","title":"Done","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z","done_at":"2026-12-21T08:00:00Z"}]}
             """#)
         hub.on("GET", "/api/v1/tasks/tw") { _ in Data(#"{"task":{"id":"tw","manager":"work","title":"tw","phase":"working","updated_at":"2026-12-21T08:00:00Z","created_at":"2026-12-20T08:00:00Z"}}"#.utf8) }
         hub.on("GET", "/api/v1/tasks/tn") { _ in Data(#"{"task":{"id":"tn","manager":"work","title":"tn","phase":"needs_you","updated_at":"2026-12-21T08:00:00Z","created_at":"2026-12-20T08:00:00Z","ask_pending":true,"ask":{"outcome":"decide","verdict":"decide","asked_at":"2026-12-21T08:00:00Z","risk":"safe","options":[{"label":"Yes"}]}}}"#.utf8) }
@@ -341,7 +341,7 @@ struct TodoCutoverRegressionTests {
     @Test func somedayRoutesPersonalOnlyAndCoreTaskRefusesWithoutNetwork() async throws {
         let hub = FakeHub()
         hub.taskRouteFeatures = features
-        hub.on("PUT", "/api/v1/modules/personal-todos/items/p1/someday", json: #"{"item":{"id":"p1","title":"Milk"}}"#)
+        hub.on("PUT", "/api/v1/modules/personal-todos/items/p1/someday", json: #"{"item":{"id":"p1","title":"Milk","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z"}}"#)
         let api = hub.client
         do {
             _ = try await api.setSomeday(id: "t1", until: nil, domain: .task)
@@ -382,22 +382,6 @@ struct TodoCutoverRegressionTests {
         #expect(taskItem.allowsProjectEdit && !taskItem.allowsSomedayAction)
         #expect(!personalItem.allowsProjectEdit && personalItem.allowsSomedayAction)
 
-        let taskFiled = TodoFiled(id: "t1", manager: nil, section: .todo, closed: false, rank: 0, inactive: false,
-                                  byView: true, quiet: false, partOf: nil, project: "kb", asks: [])
-        let personalFiled = TodoFiled(id: "p1", manager: nil, section: .todo, closed: false, rank: 0, inactive: false,
-                                      byView: true, quiet: false, partOf: nil, project: nil, asks: [])
-        let taskContent = TodoRowContentLogic.content(taskFiled, item: taskItem,
-                                                      view: CoreTaskViewBuilder.view(for: taskItem), now: .now)
-        let personalContent = TodoRowContentLogic.content(personalFiled, item: personalItem, view: nil, now: .now)
-        #expect(taskContent.projectEditable && !taskContent.somedayAllowed)
-        #expect(!TodoRowActionList.menu(taskContent).contains(.someday))
-        #expect(TodoRowActionList.menu(taskContent).contains(.project))
-        #expect(!TodoRowActionList.swipe(taskContent).contains(.someday))
-        #expect(!personalContent.projectEditable && personalContent.somedayAllowed)
-        #expect(!TodoRowActionList.menu(personalContent).contains(.project))
-        #expect(TodoRowActionList.menu(personalContent).contains(.someday))
-        #expect(TodoRowActionList.swipe(personalContent).contains(.someday))
-
         let hub = FakeHub()
         hub.taskRouteFeatures = features
         let store = TodoStore(cachedTodos: [personalItem], cacheWriter: nil, hubListChanged: {},
@@ -422,7 +406,7 @@ struct TodoCutoverRegressionTests {
         }
         hub.on("GET", "/api/v1/modules/personal-todos/items") { _ in
             if failPersonal { throw APIError(status: 503, message: "assistant offline") }
-            return Data(#"{"items":[{"id":"p1","title":"Milk"}]}"#.utf8)
+            return Data(#"{"items":[{"id":"p1","title":"Milk","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z"}]}"#.utf8)
         }
         let store = store(hub)
         defer { store.forget() }
@@ -445,9 +429,9 @@ struct TodoCutoverRegressionTests {
         hub.on("GET", "/api/v1/modules/personal-todos/items") { req in
             if req.headers[APIClient.managerHeader] == "work" {
                 if failWork { throw APIError(status: 503, message: "work manager offline") }
-                return Data(#"{"items":[{"id":"pw","title":"Work"}]}"#.utf8)
+                return Data(#"{"items":[{"id":"pw","title":"Work","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z"}]}"#.utf8)
             }
-            return Data(#"{"items":[{"id":"ph","title":"Home"}]}"#.utf8)
+            return Data(#"{"items":[{"id":"ph","title":"Home","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z"}]}"#.utf8)
         }
         let store = store(hub)
         defer { store.forget() }
@@ -470,7 +454,7 @@ struct TodoCutoverRegressionTests {
                                 ask: TodoAsk(outcome: "decide", verdict: "decide", askedAt: "2026-12-21T08:00:00Z"),
                                 delivery: TodoDelivery(state: "pr"), check: TodoCheck(verdict: "not_done", reason: "r"))
         previous.itemType = .task
-        let written = try JSONDecoder().decode(CoreTaskWrittenWire.self, from: Data(#"""
+        let written = try JSONDecoder().decode(TaskWritten.self, from: Data(#"""
             {"id":"t1","manager":"work","title":"New","notes":"","created_at":"2026-12-20T08:00:00Z",
              "updated_at":"2026-12-22T08:00:00Z","done_at":"2026-12-22T08:00:00Z","quiet":false,
              "project":"kb","priority":"high"}
@@ -527,7 +511,7 @@ struct TodoCutoverRegressionTests {
         hub.on("GET", "/api/v1/modules/personal-todos/items") { req in
             if req.headers[APIClient.managerHeader] == "work" {
                 return Data(#"""
-                {"items":[{"id":"pw","title":"Work"}],
+                {"items":[{"id":"pw","title":"Work","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z"}],
                  "due":{"groups":[
                    {"key":"overdue","total_count":2,"visible_count":2,"todo_ids":["shared","b"]},
                    {"key":"due_today","total_count":1,"visible_count":1,"todo_ids":["d"]}],
@@ -535,7 +519,7 @@ struct TodoCutoverRegressionTests {
                 """#.utf8)
             }
             return Data(#"""
-            {"items":[{"id":"ph","title":"Home"}],
+            {"items":[{"id":"ph","title":"Home","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z"}],
              "due":{"groups":[
                {"key":"overdue","total_count":1,"visible_count":1,"todo_ids":["a","shared"]},
                {"key":"later","total_count":1,"visible_count":1,"todo_ids":["c"]}],
@@ -569,7 +553,7 @@ struct TodoCutoverRegressionTests {
                                   line: TodoLine(key: TodoLineKey.agentAsks.rawValue),
                                   asks: [oldDecision, oldRetry])
 
-        let summaryWire = try JSONDecoder().decode(CoreTaskSummaryWire.self, from: Data(
+        let summaryWire = try JSONDecoder().decode(TaskSummary.self, from: Data(
             taskSummary("t1", phase: "idle").utf8))
         let summary = previous.mergingCoreSummary(summaryWire.todo(), routes: TaskRouteFeatures(features))
         #expect(summary.askPending == false)
@@ -611,7 +595,7 @@ struct TodoCutoverRegressionTests {
                                   asks: [oldDecision])
 
         func summary(_ since: String) throws -> TodoItem {
-            try JSONDecoder().decode(CoreTaskSummaryWire.self, from: Data(
+            try JSONDecoder().decode(TaskSummary.self, from: Data(
                 taskSummary("t1", phase: "needs_you", updatedAt: "2026-12-01T00:06:00Z",
                             extra: #""ask_pending":true,"needs":{"kind":"decision","since":"\#(since)"}"#).utf8)
             ).todo()
@@ -719,15 +703,16 @@ struct TodoCutoverRegressionTests {
         previous.quiet = true
         previous.corePhase = "idle"
 
-        let summaryWire = try JSONDecoder().decode(CoreTaskSummaryWire.self, from: Data(
+        let summaryWire = try JSONDecoder().decode(TaskSummary.self, from: Data(
             taskSummary("t1", phase: "idle").utf8))
         let oldSummary = previous.mergingCoreSummary(summaryWire.todo(), routes: oldRoutes)
         #expect(oldSummary.quiet == true && oldSummary.priority == "high")
         let modernSummary = previous.mergingCoreSummary(summaryWire.todo(), routes: modern)
         #expect(modernSummary.quiet == false && modernSummary.priority == nil)
 
-        let writtenWire = try JSONDecoder().decode(CoreTaskWrittenWire.self, from: Data(#"""
-            {"id":"t1","title":"Ship","updated_at":"2026-12-22T08:00:00Z","quiet":false}
+        let writtenWire = try JSONDecoder().decode(TaskWritten.self, from: Data(#"""
+            {"id":"t1","manager":"work","title":"Ship","notes":"","created_at":"2026-12-20T08:00:00Z",
+             "updated_at":"2026-12-22T08:00:00Z","quiet":false}
             """#.utf8))
         let oldWrite = previous.mergingCoreWrite(writtenWire.todo(), routes: oldRoutes)
         #expect(oldWrite.cancelledAt == previous.cancelledAt)
@@ -832,7 +817,7 @@ struct TodoCutoverRegressionTests {
 
         for until in [future, noDate] {
             let previous = cached(until: until)
-            let activeSummary = try JSONDecoder().decode(CoreTaskSummaryWire.self, from: Data(
+            let activeSummary = try JSONDecoder().decode(TaskSummary.self, from: Data(
                 taskSummary("t1", phase: "idle", extra: #""idle":{"reason":"stopped"}"#).utf8))
             let summaryMerged = previous.mergingCoreSummary(activeSummary.todo(), routes: TaskRouteFeatures(features))
             #expect(summaryMerged.somedayUntil == nil)
@@ -846,14 +831,14 @@ struct TodoCutoverRegressionTests {
             #expect(detailMerged.somedayUntil == nil)
             #expect(CoreTaskViewBuilder.view(for: detailMerged, now: now).section == .todo)
 
-            let workingSummary = try JSONDecoder().decode(CoreTaskSummaryWire.self, from: Data(
+            let workingSummary = try JSONDecoder().decode(TaskSummary.self, from: Data(
                 taskSummary("t1", phase: "working").utf8))
             let working = previous.mergingCoreSummary(workingSummary.todo(), routes: TaskRouteFeatures(features))
             #expect(working.somedayUntil == nil)
         }
 
         // No idle reason is ambiguous: it is what a current Someday row and an older Manager both send.
-        let deferredSummary = try JSONDecoder().decode(CoreTaskSummaryWire.self, from: Data(
+        let deferredSummary = try JSONDecoder().decode(TaskSummary.self, from: Data(
             taskSummary("t1", phase: "idle").utf8))
         let stillDeferred = cached(until: noDate).mergingCoreSummary(deferredSummary.todo(),
                                                                       routes: TaskRouteFeatures(features))
@@ -862,9 +847,9 @@ struct TodoCutoverRegressionTests {
 
         var reopenedPrevious = cached(until: noDate)
         reopenedPrevious.doneAt = Date(timeIntervalSince1970: 1_750_000_000)
-        let reopenReceipt = try JSONDecoder().decode(CoreTaskWrittenWire.self, from: Data(#"""
-            {"id":"t1","title":"Ship","updated_at":"2026-12-22T08:00:00Z",
-             "reopened_at":"2026-12-22T08:00:00Z","quiet":false}
+        let reopenReceipt = try JSONDecoder().decode(TaskWritten.self, from: Data(#"""
+            {"id":"t1","manager":"work","title":"Ship","notes":"","created_at":"2026-12-20T08:00:00Z",
+             "updated_at":"2026-12-22T08:00:00Z","reopened_at":"2026-12-22T08:00:00Z","quiet":false}
             """#.utf8))
         let reopened = reopenedPrevious.mergingCoreWrite(reopenReceipt.todo(),
                                                          routes: TaskRouteFeatures(features))
@@ -878,9 +863,9 @@ struct TodoCutoverRegressionTests {
                                                                    routes: TaskRouteFeatures(features))
         #expect(narrowReopened.somedayUntil == nil, "an older updated_at proves the receipt's reopen is new")
 
-        let unrelatedReceipt = try JSONDecoder().decode(CoreTaskWrittenWire.self, from: Data(#"""
-            {"id":"t1","title":"Ship","updated_at":"2026-12-22T08:00:00Z",
-             "reopened_at":"2023-11-14T22:13:20Z","quiet":false}
+        let unrelatedReceipt = try JSONDecoder().decode(TaskWritten.self, from: Data(#"""
+            {"id":"t1","manager":"work","title":"Ship","notes":"","created_at":"2026-12-20T08:00:00Z",
+             "updated_at":"2026-12-22T08:00:00Z","reopened_at":"2023-11-14T22:13:20Z","quiet":false}
             """#.utf8))
         let unrelated = cached(until: noDate).mergingCoreWrite(unrelatedReceipt.todo(),
                                                                routes: TaskRouteFeatures(features))
@@ -910,9 +895,9 @@ struct TodoCutoverRegressionTests {
         let detailMerged = cached.mergingCoreDetail(detail, routes: TaskRouteFeatures(features))
         #expect(detailMerged.somedayUntil == until)
 
-        let receipt = try JSONDecoder().decode(CoreTaskWrittenWire.self, from: Data(#"""
-            {"id":"t1","title":"Ship","updated_at":"2026-12-22T08:00:00.456Z",
-             "reopened_at":"2026-12-22T08:00:00.456Z","quiet":false}
+        let receipt = try JSONDecoder().decode(TaskWritten.self, from: Data(#"""
+            {"id":"t1","manager":"work","title":"Ship","notes":"","created_at":"2026-12-20T08:00:00Z",
+             "updated_at":"2026-12-22T08:00:00.456Z","reopened_at":"2026-12-22T08:00:00.456Z","quiet":false}
             """#.utf8))
         let writeMerged = cached.mergingCoreWrite(receipt.todo(), routes: TaskRouteFeatures(features))
         #expect(writeMerged.somedayUntil == until)
@@ -960,9 +945,9 @@ struct TodoCutoverRegressionTests {
         missingReopen.reopenedAt = nil
         let cachedMissingReopen = try await cachedThroughStateCache(missingReopen,
                                                                     name: "someday-next-second-updated")
-        let receipt = try JSONDecoder().decode(CoreTaskWrittenWire.self, from: Data(#"""
-            {"id":"t1","title":"Ship","updated_at":"2026-12-22T08:00:01.000Z",
-             "reopened_at":"2026-12-22T08:00:01.000Z","quiet":false}
+        let receipt = try JSONDecoder().decode(TaskWritten.self, from: Data(#"""
+            {"id":"t1","manager":"work","title":"Ship","notes":"","created_at":"2026-12-20T08:00:00Z",
+             "updated_at":"2026-12-22T08:00:01.000Z","reopened_at":"2026-12-22T08:00:01.000Z","quiet":false}
             """#.utf8))
         let laterWrite = cachedMissingReopen.mergingCoreWrite(receipt.todo(),
                                                               routes: TaskRouteFeatures(features))
@@ -971,9 +956,9 @@ struct TodoCutoverRegressionTests {
         var noPreviousClock = cached
         noPreviousClock.reopenedAt = nil
         noPreviousClock.updatedAt = nil
-        let sameSecondReceipt = try JSONDecoder().decode(CoreTaskWrittenWire.self, from: Data(#"""
-            {"id":"t1","title":"Ship","updated_at":"2026-12-22T08:00:00.456Z",
-             "reopened_at":"2026-12-22T08:00:00.456Z","quiet":false}
+        let sameSecondReceipt = try JSONDecoder().decode(TaskWritten.self, from: Data(#"""
+            {"id":"t1","manager":"work","title":"Ship","notes":"","created_at":"2026-12-20T08:00:00Z",
+             "updated_at":"2026-12-22T08:00:00.456Z","reopened_at":"2026-12-22T08:00:00.456Z","quiet":false}
             """#.utf8))
         let missingClock = noPreviousClock.mergingCoreWrite(sameSecondReceipt.todo(),
                                                            routes: TaskRouteFeatures(features))

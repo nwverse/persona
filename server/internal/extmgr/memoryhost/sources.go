@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/memoryrpc"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -36,6 +37,15 @@ import (
 // own MCP servers in the assistant (assistantMCPServers) and the skills in its data directory (extensionSkills).
 
 type MemoryReadBounds = extwire.MemoryReadBounds
+
+// MemoryTimeoutScope re-exports the caller-budget attribution carried by bounds.
+type MemoryTimeoutScope = extwire.MemoryTimeoutScope
+
+const (
+	MemoryTimeoutScopeUnspecified = extwire.MemoryTimeoutScopeUnspecified
+	MemoryTimeoutScopeMain        = extwire.MemoryTimeoutScopeMain
+	MemoryTimeoutScopeSearch      = extwire.MemoryTimeoutScopeSearch
+)
 
 // MemorySourceRead adds the host revocation check to the cross-manager result.
 type MemorySourceRead extwire.MemorySourceRead
@@ -66,9 +76,24 @@ type memoryChangedEvent struct {
 	Reason         string `json:"reason,omitempty"`
 }
 
+const (
+	memoryChangedAccepted  = "accepted"
+	memoryChangedDuplicate = "duplicate"
+	memoryChangedStale     = "stale"
+	memoryChangedInvalid   = "invalid"
+)
+
 type memorySourceKey struct {
 	extension    string
 	contribution string
+}
+
+type memoryScopeBackoff struct {
+	failures   int
+	retryAt    time.Time
+	probing    bool
+	probeOrder uint64
+	settled    uint64
 }
 
 type memorySourceState struct {
@@ -86,8 +111,11 @@ type memorySourceState struct {
 	failures                      int
 	retryAt                       time.Time
 	probing                       bool
-	dirtyReason                   string
-	lastFailed                    bool
+	probeOrder                    uint64
+	// timeouts holds independent caller-budget backoff per MemoryTimeoutScope.
+	timeouts    map[MemoryTimeoutScope]*memoryScopeBackoff
+	dirtyReason string
+	lastFailed  bool
 }
 
 type Tracker struct {
@@ -175,19 +203,20 @@ func (t *Tracker) DropExtension(ids ...string) {
 	t.dropMethods(ids...)
 }
 
-func (t *Tracker) markChanged(hp Runtime, epoch, procGen uint64, keys []memorySourceKey, dataGen uint64, current func() bool) bool {
+func (t *Tracker) markChanged(hp Runtime, epoch, procGen uint64, keys []memorySourceKey, dataGen uint64, current func() bool) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !current() {
-		return false
+		return memoryChangedStale
 	}
-	changed := false
+	changed, stale := false, false
 	for _, key := range keys {
 		prev := t.entries[key]
 		st := t.sourceState(key, hp, procGen, epoch)
 		restarted := prev != nil && prev != st
 		if dataGen > 0 {
 			if dataGen <= st.lastGen {
+				stale = stale || dataGen < st.lastGen
 				continue
 			}
 			st.lastGen = dataGen
@@ -204,8 +233,12 @@ func (t *Tracker) markChanged(hp Runtime, epoch, procGen uint64, keys []memorySo
 	if changed {
 		t.invalidateScenes()
 		t.targetedPending = true
+		return memoryChangedAccepted
 	}
-	return changed
+	if stale {
+		return memoryChangedStale
+	}
+	return memoryChangedDuplicate
 }
 
 func (t *Tracker) markProcessUp(hp Runtime, keys []memorySourceKey) bool {
@@ -265,15 +298,19 @@ func (t *Tracker) sourceState(key memorySourceKey, hp Runtime, procGen, epoch ui
 }
 
 type memoryReadLease struct {
-	state  *memorySourceState
-	ctx    context.Context
-	order  uint64
-	reason string
-	cached MemorySourceRead
-	reuse  bool
+	state       *memorySourceState
+	ctx         context.Context
+	order       uint64
+	reason      string
+	cached      MemorySourceRead
+	reuse       bool
+	scope       MemoryTimeoutScope
+	scopeState  *memoryScopeBackoff
+	sharedProbe bool
+	scopeProbe  bool
 }
 
-func (t *Tracker) beginRead(key memorySourceKey, hp Runtime, gen, epoch uint64, cfg *Config, targeted, scene bool, current func() bool) (memoryReadLease, error) {
+func (t *Tracker) beginRead(key memorySourceKey, hp Runtime, gen, epoch uint64, cfg *Config, targeted, scene bool, scope MemoryTimeoutScope, current func() bool) (memoryReadLease, error) {
 	now := t.clock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -293,24 +330,80 @@ func (t *Tracker) beginRead(key memorySourceKey, hp Runtime, gen, epoch uint64, 
 	if !scene {
 		delete(t.reconfigured, key)
 	}
-	lease := memoryReadLease{state: st, ctx: st.lifetime}
+	lease := memoryReadLease{state: st, ctx: st.lifetime, scope: scope}
 	if memoryrpc.CanReuseSourceCache(targeted, st.dirty, st.cachedOK, st.cachedAt, now, fresh) {
 		lease.cached, lease.reuse = cloneMemorySourceRead(st.cached), true
 	} else {
 		lease.reason = memoryrpc.ResolvePullReason(restarted, st.dirty, st.lastFailed, reconfigured, st.cachedOK, st.dirtyReason, st.cachedAt, now, fresh)
 	}
-	if !st.retryAt.IsZero() {
-		if now.Before(st.retryAt) || st.probing {
-			return lease, ErrSourceBackoff
-		}
+	// Evaluate the shared breaker and the caller-budget scope without mutating
+	// probe state. Only after both admit a read are probe slots claimed, so a
+	// rejected scope read never leaves the shared probing flag set.
+	sharedBlocked := !st.retryAt.IsZero() && (now.Before(st.retryAt) || st.probing)
+	sharedDue := !st.retryAt.IsZero() && !now.Before(st.retryAt) && !st.probing
+	var scopeState *memoryScopeBackoff
+	scopeBlocked, scopeDue := false, false
+	if scope != MemoryTimeoutScopeUnspecified {
+		scopeState = st.timeoutState(scope)
+		lease.scopeState = scopeState
+		scopeBlocked = !scopeState.retryAt.IsZero() && (now.Before(scopeState.retryAt) || scopeState.probing)
+		scopeDue = !scopeState.retryAt.IsZero() && !now.Before(scopeState.retryAt) && !scopeState.probing
+	}
+	if sharedBlocked || scopeBlocked {
+		// A healthy cached answer still serves pool reads while a breaker is
+		// open; scene reads and cache misses report the skip.
 		if !scene && lease.reuse {
 			return lease, nil
 		}
+		return lease, ErrSourceBackoff
+	}
+	if sharedDue && !scene && lease.reuse {
+		// A due pool read keeps serving the cached answer without a probe.
+		return lease, nil
+	}
+	if sharedDue {
 		st.probing = true
+		lease.sharedProbe = true
+	}
+	if scopeDue {
+		scopeState.probing = true
+		lease.scopeProbe = true
 	}
 	st.nextRead++
 	lease.order = st.nextRead
+	if lease.sharedProbe {
+		st.probeOrder = lease.order
+	}
+	if lease.scopeProbe && lease.scopeState != nil {
+		lease.scopeState.probeOrder = lease.order
+	}
 	return lease, nil
+}
+
+func (st *memorySourceState) timeoutState(scope MemoryTimeoutScope) *memoryScopeBackoff {
+	if st.timeouts == nil {
+		st.timeouts = map[MemoryTimeoutScope]*memoryScopeBackoff{}
+	}
+	s := st.timeouts[scope]
+	if s == nil {
+		s = &memoryScopeBackoff{}
+		st.timeouts[scope] = s
+	}
+	return s
+}
+
+// timeoutBackoffDelay mirrors the shared breaker's exponential schedule.
+func timeoutBackoffDelay(failures int) time.Duration {
+	delay := time.Second << min(failures-memoryFailuresBeforeBackoff, 6)
+	return min(delay, time.Minute)
+}
+
+// scopeLabel renders an in-process timeout scope for logs.
+func scopeLabel(scope MemoryTimeoutScope) string {
+	if scope == "" {
+		return "unspecified"
+	}
+	return string(scope)
 }
 
 func (t *Tracker) finishRead(lease memoryReadLease, read MemorySourceRead, scene, tried bool, parentErr error) {
@@ -318,24 +411,74 @@ func (t *Tracker) finishRead(lease memoryReadLease, read MemorySourceRead, scene
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	st := lease.state
-	if lease.ctx.Err() != nil || lease.order == 0 {
+	if lease.order == 0 {
 		return
 	}
-	if lease.order > st.settled {
-		st.probing = false
-		if tried && !errors.Is(parentErr, context.Canceled) {
+	releaseSharedProbe := func() {
+		if lease.sharedProbe && st.probeOrder == lease.order {
+			st.probing = false
+		}
+	}
+	releaseScopeProbe := func() {
+		if lease.scopeProbe && lease.scopeState != nil && lease.scopeState.probeOrder == lease.order {
+			lease.scopeState.probing = false
+		}
+	}
+	// A source-lifetime fence invalidates the read. Release only the probes this
+	// lease owns and never account for its outcome.
+	if lease.ctx.Err() != nil {
+		releaseSharedProbe()
+		releaseScopeProbe()
+		return
+	}
+	deadline := errors.Is(parentErr, context.DeadlineExceeded)
+	canceled := errors.Is(parentErr, context.Canceled)
+	// A caller deadline in a named scope belongs to that scope's breaker only.
+	scopeTimeout := deadline && lease.scope != MemoryTimeoutScopeUnspecified
+	accounted := tried && !canceled
+
+	// Scope ordering is independent of the shared watermark: a handoff timeout
+	// or a later read in another scope must never make this scope's outcome
+	// look stale. Each scope only accepts a newer order than its own settled.
+	if ss := lease.scopeState; ss != nil && lease.order > ss.settled {
+		switch {
+		case scopeTimeout:
+			ss.settled = lease.order
+			ss.failures++
+			if ss.failures >= memoryFailuresBeforeBackoff {
+				ss.retryAt = now.Add(timeoutBackoffDelay(ss.failures))
+			}
+		case accounted && read.Err == nil:
+			ss.settled = lease.order
+			ss.failures, ss.retryAt = 0, time.Time{}
+		case accounted && !deadline && read.Err != nil:
+			// A real error closes this scope's order without adding a timeout
+			// count; the shared breaker below owns the failure.
+			ss.settled = lease.order
+		}
+	}
+
+	// The shared settled watermark advances only on outcomes the shared
+	// breaker counts (success or a real connection/protocol error). Exempt
+	// handoff deadlines, canceled reads and reads that never ran leave it
+	// untouched, so a later-finishing earlier read is not shadowed.
+	if accounted && !scopeTimeout && lease.order > st.settled {
+		switch {
+		case deadline:
+			// An unattributed caller budget (handoff/pool read) is exempt.
+		case read.Err == nil:
 			st.settled = lease.order
-			if read.Err == nil {
-				st.failures, st.retryAt = 0, time.Time{}
-			} else {
-				st.failures++
-				if st.failures >= memoryFailuresBeforeBackoff {
-					delay := time.Second << min(st.failures-memoryFailuresBeforeBackoff, 6)
-					st.retryAt = now.Add(min(delay, time.Minute))
-				}
+			st.failures, st.retryAt = 0, time.Time{}
+		default:
+			st.settled = lease.order
+			st.failures++
+			if st.failures >= memoryFailuresBeforeBackoff {
+				st.retryAt = now.Add(timeoutBackoffDelay(st.failures))
 			}
 		}
 	}
+	releaseSharedProbe()
+	releaseScopeProbe()
 	if !scene && tried && lease.order > st.cachedRead {
 		st.cachedRead = lease.order
 		st.cachedOK = read.Err == nil
@@ -395,17 +538,20 @@ func (h *Service) MemorySourcesGeneration() uint64 {
 // values per process instance, invalidates only the affected source(s), and notifies downstream caches to refresh.
 func (ps *Sources) Changed(hp Runtime, p *extension.Extension, params json.RawMessage) {
 	if ps == nil || hp == nil || p == nil {
+		telemetry.MemoryChanged(memoryChangedInvalid)
 		return
 	}
 	id := p.Record.ID
 	live, epoch := ps.registry.SnapshotExactWithSettingsEpoch(id)
 	if live == nil || epoch&1 != 0 || ps.lookup(id) != hp || !memoryRuntimeEpoch(hp, epoch) {
+		ps.reportChanged(id, "", 0, "", memoryChangedStale, false, false)
 		return
 	}
 	if !extension.DeclaresMemorySources(p) {
 		if hp.MemorySignals().warned.CompareAndSwap(false, true) {
 			ps.logf("plugin %s: memory.changed ignored: extension does not declare memory_sources", id)
 		}
+		ps.reportChanged(id, "", 0, "", memoryChangedInvalid, false, false)
 		return
 	}
 	var ev memoryChangedEvent
@@ -414,6 +560,7 @@ func (ps *Sources) Changed(hp Runtime, p *extension.Extension, params json.RawMe
 			if hp.MemorySignals().warned.CompareAndSwap(false, true) {
 				ps.logf("plugin %s: memory.changed ignored: malformed params: %v", id, err)
 			}
+			ps.reportChanged(id, "", 0, "", memoryChangedInvalid, false, false)
 			return
 		}
 	}
@@ -432,16 +579,28 @@ func (ps *Sources) Changed(hp Runtime, p *extension.Extension, params json.RawMe
 		if contrib != "" && hp.MemorySignals().warned.CompareAndSwap(false, true) {
 			ps.logf("plugin %s: memory.changed ignored: unknown or disabled contribution %q", id, contrib)
 		}
+		ps.reportChanged(id, contrib, ev.DataGeneration, ev.Reason, memoryChangedInvalid, false, false)
 		return
 	}
 	gen := ps.tracker.procGeneration(hp)
-	if !ps.tracker.markChanged(hp, epoch, gen, keys, ev.DataGeneration, func() bool {
+	result := ps.tracker.markChanged(hp, epoch, gen, keys, ev.DataGeneration, func() bool {
 		return ps.memorySourceCurrent(id, hp, epoch, gen)
-	}) {
-		return
-	}
-	if ps.notify != nil {
+	})
+	changed := result == memoryChangedAccepted
+	notified := false
+	if changed && ps.notify != nil {
 		ps.notify()
+		notified = true
+	}
+	ps.reportChanged(id, contrib, ev.DataGeneration, ev.Reason, result, changed, notified)
+}
+
+// reportChanged logs only the bounded contribution and reason fields and sends the low-cardinality result metric.
+func (ps *Sources) reportChanged(id, contribution string, dataGeneration uint64, reason, result string, changed, notified bool) {
+	telemetry.MemoryChanged(result)
+	if ps.logf != nil {
+		ps.logf("plugin %s: memory.changed %s contribution=%q data_generation=%d reason=%q changed=%t notified=%t",
+			id, result, contribution, dataGeneration, reason, changed, notified)
 	}
 }
 
@@ -556,12 +715,17 @@ func (h *Service) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 		}
 		if r.Err != nil {
 			r.Pages, r.Drops = nil, nil
-			if !errors.Is(r.Err, ErrSourceBackoff) && !errors.Is(r.Err, ErrReadNotGranted) {
-				if cfg == nil {
-					ps.logf("plugin %s: memory.entries: none of its entries used this time: %v", r.Extension, r.Err)
-				} else {
-					ps.logf("plugin %s: memory.entries: configured source unavailable", r.Extension)
-				}
+			switch {
+			case errors.Is(r.Err, ErrSourceBackoff):
+				// A skipped source is otherwise invisible: record the reason with
+				// extension/contribution/scope only, never entry text or query content.
+				ps.logf("plugin %s contribution %s scope %s: memory.entries skipped: source backing off, no cached answer",
+					r.Extension, r.Contribution, scopeLabel(b.TimeoutScope))
+			case errors.Is(r.Err, ErrReadNotGranted):
+			case cfg == nil:
+				ps.logf("plugin %s: memory.entries: none of its entries used this time: %v", r.Extension, r.Err)
+			default:
+				ps.logf("plugin %s: memory.entries: configured source unavailable", r.Extension)
 			}
 		} else if cfg != nil {
 			budget -= trimMemoryEngineRead(&r, scene.Space, min(budget, targets[i].binding.MaxBytes), !primaryOnly)
@@ -661,7 +825,7 @@ func (ps *Sources) readMemorySource(ctx context.Context, b MemoryReadBounds, sce
 	}
 	out.generation = gen
 	key := memorySourceKey{extension: src.Extension, contribution: src.Contribution}
-	out.lease, r.Err = ps.tracker.beginRead(key, out.hp, gen, epoch, cfg, targeted, scene != nil, func() bool {
+	out.lease, r.Err = ps.tracker.beginRead(key, out.hp, gen, epoch, cfg, targeted, scene != nil, b.TimeoutScope, func() bool {
 		return ps.memorySourceCurrent(key.extension, out.hp, epoch, gen)
 	})
 	lease := out.lease

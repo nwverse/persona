@@ -1245,8 +1245,12 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 		if role == "assistant" || role == "agent" || role == "agent_draft" || role == "bot" || strings.EqualFold(strings.TrimSpace(ev.Speaker), "agent") {
 			hasAgentEvidence = true
 		}
-		if sc := string(ev.SessionClass); sc != "" {
-			sessionClasses = append(sessionClasses, sc)
+		var hint entry.SessionQuoteHint
+		if st != nil {
+			hint = st.QuoteHint(ev.Ref)
+		}
+		if sc := entry.ResolveEvidenceSessionProvenance(ev, hint).Class; sc != "" {
+			sessionClasses = append(sessionClasses, string(sc))
 		}
 		if provenance.IsAgentSessionEvidence(ev.Source, ev.Ref) {
 			s3Count++
@@ -1967,7 +1971,23 @@ func recallSourcesFromLedger(led *ledger.State, tombstones []entry.LineageTombst
 			Entities:     ents,
 		})
 	}
-	return out
+	return filterEffectiveLedgerRecallSources(led, tombstones, out)
+}
+
+func filterEffectiveLedgerRecallSources(led *ledger.State, tombstones []entry.LineageTombstone, srcs []memsrc.RecallSource) []memsrc.RecallSource {
+	if led == nil || len(srcs) == 0 {
+		return srcs
+	}
+	sup := led.SupersededRuleSetWithTombstones(tombstones)
+	kept := srcs[:0]
+	for _, src := range srcs {
+		r := led.Rules[src.LineageKey]
+		if r == nil || !r.Active() || led.IsRuleTombstonedWithExtra(r, tombstones) || sup[r.ID] {
+			continue
+		}
+		kept = append(kept, src)
+	}
+	return kept
 }
 
 // recallSourcesFromStances projects only published, active, non-superseded

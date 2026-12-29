@@ -120,7 +120,7 @@ func replyPolicyReview8WorkbenchAction(h *inboxHub, value map[string]any, form m
 	h.Service.workbenchInboxAction(context.Background(), action)
 }
 
-func replyPolicyReview8OrdinaryItemLegacy(h *inboxHub, it *InboxItem) {
+func replyPolicyReview8OrdinaryItemLegacy(h *inboxHub, it *record.InboxItem) {
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 	it.ReplyCategory, it.ReplyMode = "ordinary_coordination", "owner_draft"
 	it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
@@ -216,12 +216,12 @@ func TestInboxReplyPolicyReportedProgressCannotEvictRewriteAuthorizationLegacySc
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"`+ordinary+`"}`); err != nil {
 		t.Fatal(err)
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	for i := 0; i < chainMax; i++ {
-		h.Service.inbox.chainAdd(it, InboxChainEntry{Kind: ChainReported, Detail: "synthetic-progress-" + strconv.Itoa(i)})
+		h.Service.inbox.ChainAdd(it, record.InboxChainEntry{Kind: ChainReported, Detail: "synthetic-progress-" + strconv.Itoa(i)})
 	}
-	h.Service.inbox.mu.Unlock()
-	if _, err := suggestTool(t, h, `{"kind":"reply","text":"Changed replacement after rewrite instruction eviction"}`); !errors.Is(err, errReplyPolicyDenied) {
+	h.Service.inbox.Release()
+	if _, err := suggestTool(t, h, `{"kind":"reply","text":"Changed replacement after rewrite instruction eviction"}`); !errors.Is(err, record.ErrReplyPolicyDenied) {
 		t.Fatalf("evicted rewrite instruction authorized an unclassified replacement: %v", err)
 	}
 	if g := record.CurrentSuggestion(it); g == nil || g.Text != ordinary {
@@ -252,9 +252,9 @@ func checkFailedPublicationMarkerSurvivesConcurrentMetadataReload(t *testing.T, 
 	v.ordinary(h, it)
 	v.draft(t, h, "Synthetic draft whose failed-publication marker must persist")
 	st := replyPolicyDraftOneShotFail(h.st, func() {
-		h.Service.inbox.mu.Lock()
-		h.Service.inbox.touched(it.ID)
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Hold()
+		h.Service.inbox.Touched(it.ID)
+		h.Service.inbox.Release()
 	})
 	h.Service.setStore(func() Store { return st })
 	h.Service.inbox.onDemandDraftSaveHook = func() {
@@ -270,10 +270,10 @@ func checkFailedPublicationMarkerSurvivesConcurrentMetadataReload(t *testing.T, 
 	if err := restarted.inboxReady(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	restarted.inbox.mu.Lock()
-	loaded := restarted.inbox.items[it.ID]
-	g := mirroredLegacyReply(loaded)
-	restarted.inbox.mu.Unlock()
+	restarted.inbox.Hold()
+	loaded := restarted.inbox.look().Items()[it.ID]
+	g := record.MirroredLegacyReply(loaded)
+	restarted.inbox.Release()
 	if g == nil {
 		t.Fatal("reload lost the unpublished mirror")
 	}
@@ -337,7 +337,7 @@ func (*replyPolicyReview8Connector) Manifest() connector.Manifest {
 	return connector.Manifest{Capabilities: []connector.Capability{connector.CapInbox}, Kinds: []string{KindDM}}
 }
 
-func replyPolicyReview8NonLarkLegacy(t *testing.T) (*inboxHub, *replyPolicyReview8Connector, *InboxItem) {
+func replyPolicyReview8NonLarkLegacy(t *testing.T) (*inboxHub, *replyPolicyReview8Connector, *record.InboxItem) {
 	t.Helper()
 	h, _, it := handledHub(t)
 	c := &replyPolicyReview8Connector{&recoveryReplier{}}
@@ -345,14 +345,14 @@ func replyPolicyReview8NonLarkLegacy(t *testing.T) (*inboxHub, *replyPolicyRevie
 	cfg := legacyReplyPolicyTestConfig()
 	cfg.Sources = nil
 	h.setConfig(func(out *assistantwire.InboxConfig) { out.ReplyPolicy = cfg })
-	h.Service.inbox.mu.Lock()
-	delete(h.Service.inbox.items, it.ID)
+	h.Service.inbox.Hold()
+	delete(h.Service.inbox.look().Items(), it.ID)
 	it.ID = "synthetic:omitted-sources"
 	it.Source = "synthetic"
 	it.Lark = nil
 	it.Connector = &InboxConnector{Thread: "omitted-sources", ReplyTo: "synthetic-target", CanReply: true}
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.Release()
 	it.ReplyCategory, it.ReplyMode = "approval_permission", "owner_only"
 	it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 	return h, c, it
@@ -361,18 +361,18 @@ func replyPolicyReview8NonLarkLegacy(t *testing.T) (*inboxHub, *replyPolicyRevie
 func TestInboxReplyPolicyOmittedSourcesNonLarkCoverAllStagesLegacySchema(t *testing.T) {
 	t.Run("queue", func(t *testing.T) {
 		h, _, it := replyPolicyReview8NonLarkLegacy(t)
-		it.Agent = &InboxAgent{State: AgentQueued}
+		it.Agent = &record.InboxAgent{State: record.AgentQueued}
 		it.Handling = nil
 		before := len(conversationStarts(h.f))
 		h.Service.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
 		if got := len(conversationStarts(h.f)); got != before {
 			t.Errorf("omitted sources excluded a non-Lark restricted queue item: %d conversations started", got-before)
 		}
-		checkPolicyReleased(t, it, h.Service.inbox.userLang())
+		checkPolicyReleased(t, it, h.Service.inbox.UserLang())
 	})
 	t.Run("suggestion", func(t *testing.T) {
 		h, _, it := replyPolicyReview8NonLarkLegacy(t)
-		if _, err := suggestTool(t, h, `{"kind":"reply","text":"Restricted non-Lark draft with omitted sources"}`); !errors.Is(err, errReplyPolicyDenied) {
+		if _, err := suggestTool(t, h, `{"kind":"reply","text":"Restricted non-Lark draft with omitted sources"}`); !errors.Is(err, record.ErrReplyPolicyDenied) {
 			t.Errorf("omitted sources excluded non-Lark suggestion authorization: %v", err)
 		}
 		if record.CurrentSuggestion(it) != nil {
@@ -522,7 +522,7 @@ func checkWorkbenchFeishuActionDispatch(t *testing.T, v replyPolicySchema) {
 	}
 }
 
-func replyPolicyReview8OrdinaryItem(h *inboxHub, it *InboxItem) {
+func replyPolicyReview8OrdinaryItem(h *inboxHub, it *record.InboxItem) {
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
 	replyPolicyTestClassify(it, "ordinary_coordination", "owner_draft", "test-v1")
 }
@@ -533,8 +533,8 @@ type replyPolicySchema struct {
 	legacy     bool
 	config     func() *assistantwire.InboxReplyPolicyConfig        // the enabled test policy
 	off        func() *assistantwire.InboxReplyPolicyConfig        // the policy switched off
-	ordinary   func(*inboxHub, *InboxItem)                         // the policy on, the item ordinary_coordination
-	restricted func(*InboxItem)                                    // the item approval_permission, owner_only, unreviewed
+	ordinary   func(*inboxHub, *record.InboxItem)                  // the policy on, the item ordinary_coordination
+	restricted func(*record.InboxItem)                             // the item approval_permission, owner_only, unreviewed
 	suggest    func(*testing.T, *inboxHub, string) (string, error) // the suggestion the test starts from
 	denied     func(error) bool                                    // the policy's refusal
 	draft      func(*testing.T, *inboxHub, string)                 // the model that writes the draft
@@ -544,12 +544,12 @@ type replyPolicySchema struct {
 var legacyReplyPolicySchema = replyPolicySchema{
 	legacy: true, config: legacyReplyPolicyTestConfig, ordinary: replyPolicyReview8OrdinaryItemLegacy, suggest: suggestTool,
 	off: func() *assistantwire.InboxReplyPolicyConfig { return nil },
-	restricted: func(it *InboxItem) {
+	restricted: func(it *record.InboxItem) {
 		it.ReplyCategory, it.ReplyMode = "approval_permission", "owner_only"
 		it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 		it.ReplyReviewed = false
 	},
-	denied:   func(err error) bool { return errors.Is(err, errReplyPolicyDenied) },
+	denied:   func(err error) bool { return errors.Is(err, record.ErrReplyPolicyDenied) },
 	draft:    func(t *testing.T, h *inboxHub, text string) { h.in.model = fakeModel(t, text) },
 	classify: func(*testing.T, *inboxHub) {},
 }
@@ -557,7 +557,7 @@ var legacyReplyPolicySchema = replyPolicySchema{
 var currentReplyPolicySchema = replyPolicySchema{
 	config: replyPolicyTestConfig, ordinary: replyPolicyReview8OrdinaryItem, suggest: suggestOrdinaryReplyForFixture,
 	off: func() *assistantwire.InboxReplyPolicyConfig { return &assistantwire.InboxReplyPolicyConfig{} },
-	restricted: func(it *InboxItem) {
+	restricted: func(it *record.InboxItem) {
 		replyPolicyTestSetCategory(it, "approval_permission")
 		replyPolicyTestSetRoute(it, "owner_only")
 		replyPolicyTestSetContentVersion(it, record.ReplyPolicyContentVersion(it))
@@ -655,11 +655,11 @@ func TestInboxReplyPolicyReportedProgressCannotEvictRewriteAuthorization(t *test
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"`+ordinary+`"}`); err != nil {
 		t.Fatal(err)
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	for i := 0; i < chainMax; i++ {
-		h.Service.inbox.chainAdd(it, InboxChainEntry{Kind: ChainReported, Detail: "synthetic-progress-" + strconv.Itoa(i)})
+		h.Service.inbox.ChainAdd(it, record.InboxChainEntry{Kind: ChainReported, Detail: "synthetic-progress-" + strconv.Itoa(i)})
 	}
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"Changed replacement after rewrite instruction eviction"}`); !replyPolicyDenied(err) {
 		t.Fatalf("evicted rewrite instruction authorized an unclassified replacement: %v", err)
 	}
@@ -678,7 +678,7 @@ func TestInboxReplyPolicyReportedProgressCannotEvictRewriteAuthorization(t *test
 	}
 }
 
-func replyPolicyReview8NonLark(t *testing.T) (*inboxHub, *replyPolicyReview8Connector, *InboxItem) {
+func replyPolicyReview8NonLark(t *testing.T) (*inboxHub, *replyPolicyReview8Connector, *record.InboxItem) {
 	t.Helper()
 	h, _, it := handledHub(t)
 	c := &replyPolicyReview8Connector{&recoveryReplier{}}
@@ -686,14 +686,14 @@ func replyPolicyReview8NonLark(t *testing.T) (*inboxHub, *replyPolicyReview8Conn
 	cfg := replyPolicyTestConfig()
 	cfg.Sources = nil
 	h.setConfig(func(out *assistantwire.InboxConfig) { out.ReplyPolicy = cfg })
-	h.Service.inbox.mu.Lock()
-	delete(h.Service.inbox.items, it.ID)
+	h.Service.inbox.Hold()
+	delete(h.Service.inbox.look().Items(), it.ID)
 	it.ID = "synthetic:omitted-sources"
 	it.Source = "synthetic"
 	it.Lark = nil
 	it.Connector = &InboxConnector{Thread: "omitted-sources", ReplyTo: "synthetic-target", CanReply: true}
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.Release()
 	replyPolicyTestClassify(it, "approval_permission", "owner_only", "test-v1")
 	return h, c, it
 }
@@ -701,14 +701,14 @@ func replyPolicyReview8NonLark(t *testing.T) (*inboxHub, *replyPolicyReview8Conn
 func TestInboxReplyPolicyOmittedSourcesNonLarkCoverAllStages(t *testing.T) {
 	t.Run("queue", func(t *testing.T) {
 		h, _, it := replyPolicyReview8NonLark(t)
-		it.Agent = &InboxAgent{State: AgentQueued}
+		it.Agent = &record.InboxAgent{State: record.AgentQueued}
 		it.Handling = nil
 		before := len(conversationStarts(h.f))
 		h.Service.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
 		if got := len(conversationStarts(h.f)); got != before {
 			t.Errorf("omitted sources excluded a non-Lark restricted queue item: %d conversations started", got-before)
 		}
-		checkReplyPolicyReleased(t, it, h.Service.inbox.userLang())
+		checkReplyPolicyReleased(t, it, h.Service.inbox.UserLang())
 	})
 	t.Run("suggestion", func(t *testing.T) {
 		h, _, it := replyPolicyReview8NonLark(t)
@@ -732,7 +732,7 @@ func TestInboxReplyPolicyOmittedSourcesNonLarkCoverAllStages(t *testing.T) {
 			replyPolicyTestSetContentVersion(it, record.ReplyPolicyContentVersion(it))
 			// The compiled revision covers Sources too; the default test-policy helper would otherwise reject this fixture
 			// before the reserved-send window it is meant to exercise.
-			replyPolicyTestEnsureSnapshot(it).PolicyRevision = compileReplyPolicy(authorized).revision
+			replyPolicyTestEnsureSnapshot(it).PolicyRevision = record.CompileReplyPolicy(authorized).Revision()
 		}
 		g := finalReviewInstallMirror(h, it, "Authorized non-Lark mirror before the source list changes")
 		h.in.setModel(fakeModel(t, `{"category":"ordinary_coordination"}`))

@@ -8,7 +8,8 @@
 // 5. About Persona (desktop app local options when available, source code, Developing Persona diagnostics)
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
-import { errorText, getToken, isAbort } from "../../lib/api";
+import { getToken, isAbort } from "../../lib/api";
+import { plainErrorText } from "./plain-error-text";
 import { hasSlots } from "../../lib/extension-slots";
 import { setMainChatReturnPosition, useMainChatReturnPosition } from "../../lib/main-chat-return-choice";
 import { otherManager, shownManager, useChosenManager } from "../../lib/manager-choice";
@@ -31,7 +32,7 @@ import {
 } from "../../lib/translate";
 import { noteTranslationOff } from "../../lib/translation-switch";
 import { useWorkspaceBoardSetting } from "../../lib/workspace-board-setting";
-import { Button, cx, Dialog, IconButton, Loading, toast } from "../../ui/atoms";
+import { Button, Dialog, IconButton, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { setReplyMotionEnabled, useReplyMotionSetting } from "../../ui/stream/reply-motion";
 import { LarkAvatar } from "../inbox/InboxParts";
@@ -46,9 +47,9 @@ import {
   Group,
   Row,
   SettingMetaBadge,
-  settingsFieldClass,
   Switch,
 } from "../settings/SettingsParts";
+import { SettingsSelect } from "../settings/SettingsSelect";
 import { chooseStartPage } from "../settings/StartPage";
 import { TemplatesGroup } from "../settings/Templates";
 
@@ -95,7 +96,7 @@ function TranslationCard({ onModel }: { onModel: () => void }) {
     } catch (e) {
       // Changed on another device meanwhile (409), or not saved: show what the server has.
       setModel(await modelPurpose("translate").catch(() => ({ ...model!, purpose })));
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
     } finally {
       setSwitching(false);
     }
@@ -171,20 +172,19 @@ function TranslationCard({ onModel }: { onModel: () => void }) {
               wrapHint
               stackOnNarrow
             >
-              <select
+              <SettingsSelect
                 value={replyMode}
                 disabled={off}
-                onChange={(e) => {
-                  const mode = e.target.value as ReplyTranslationMode;
-                  setDefaultReplyMode(mode);
-                  setReplyMode(mode);
+                options={[
+                  { value: "bilingual", label: t("chat-messageactions.translation_bilingual") },
+                  { value: "translation", label: t("chat-messageactions.translation_only") },
+                ]}
+                onChange={(mode) => {
+                  setDefaultReplyMode(mode as ReplyTranslationMode);
+                  setReplyMode(mode as ReplyTranslationMode);
                 }}
-                className={cx(settingsFieldClass, "min-w-36 max-sm:w-full")}
-                aria-label={t("settings-translationsettings.reply_display")}
-              >
-                <option value="bilingual">{t("chat-messageactions.translation_bilingual")}</option>
-                <option value="translation">{t("chat-messageactions.translation_only")}</option>
-              </select>
+                ariaLabel={t("settings-translationsettings.reply_display")}
+              />
             </Row>
             <TranslationDisplayPreview mode={replyMode} />
           </div>
@@ -199,18 +199,12 @@ function TranslationCard({ onModel }: { onModel: () => void }) {
               wrapHint
               stackOnNarrow
             >
-              <select
+              <SettingsSelect
                 value={prefs.target}
-                onChange={(e) => setTranslatePrefs({ target: e.target.value })}
-                className={cx(settingsFieldClass, "min-w-36 max-sm:w-full")}
-                aria-label={t("settings-translationsettings.target")}
-              >
-                {LANGUAGES.map((l) => (
-                  <option key={l.code} value={l.code}>
-                    {l.name}
-                  </option>
-                ))}
-              </select>
+                options={LANGUAGES.map((l) => ({ value: l.code, label: l.name }))}
+                onChange={(target) => setTranslatePrefs({ target })}
+                ariaLabel={t("settings-translationsettings.target")}
+              />
             </Row>
 
             <Row
@@ -307,7 +301,7 @@ function TranslationChatPicker({
       })
       .catch((e) => {
         if (isAbort(e) || controller.signal.aborted) return;
-        setError(errorText(e));
+        setError(plainErrorText(e));
         setFailed(true);
         setChoices([]);
         setLoading(false);
@@ -480,24 +474,24 @@ function StartAndChatCard() {
         wrapHint
         stackOnNarrow
       >
-        <select
+        <SettingsSelect
           value={resolvedStartKey}
-          onChange={(e) => void chooseStartPage(e.target.value)}
-          aria-label={t("settings.start_page_open_on")}
-          className={cx(settingsFieldClass, "min-w-36 max-sm:w-full")}
-        >
-          <option value="">{t("settings.start_page_main")}</option>
-          {pages.map((p) => (
-            <option key={p.k} value={p.k}>
-              {pageName(p)}
-            </option>
-          ))}
-          {!listed && (
-            <option value={resolvedStartKey} disabled>
-              {gone ? t("settings.start_page_unavailable") : t("settings.start_page_checking")}
-            </option>
-          )}
-        </select>
+          options={[
+            { value: "", label: t("settings.start_page_main") },
+            ...pages.map((p) => ({ value: p.k, label: pageName(p) })),
+            ...(!listed
+              ? [
+                  {
+                    value: resolvedStartKey,
+                    label: gone ? t("settings.start_page_unavailable") : t("settings.start_page_checking"),
+                    disabled: true,
+                  },
+                ]
+              : []),
+          ]}
+          onChange={(v) => void chooseStartPage(v)}
+          ariaLabel={t("settings.start_page_open_on")}
+        />
       </Row>
 
       <CompactRowHints.Provider value={false}>
@@ -555,17 +549,15 @@ function StartAndChatCard() {
         stackOnNarrow
         anchor="main-chat-return-position"
       >
-        <select
+        <SettingsSelect
           value={returnPosition}
-          onChange={(e) =>
-            setMainChatReturnPosition(e.target.value === "restore" ? "restore" : "latest")
-          }
-          aria-label={t("settings.main_chat_return_position")}
-          className={cx(settingsFieldClass, "min-w-36 max-sm:w-full")}
-        >
-          <option value="latest">{t("settings.main_chat_return_latest")}</option>
-          <option value="restore">{t("settings.main_chat_return_restore")}</option>
-        </select>
+          options={[
+            { value: "latest", label: t("settings.main_chat_return_latest") },
+            { value: "restore", label: t("settings.main_chat_return_restore") },
+          ]}
+          onChange={(v) => setMainChatReturnPosition(v === "restore" ? "restore" : "latest")}
+          ariaLabel={t("settings.main_chat_return_position")}
+        />
       </Row>
     </Group>
   );

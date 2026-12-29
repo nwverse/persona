@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -48,8 +49,8 @@ func TestFillMigratedWhere(t *testing.T) {
 		{"another tag keeps it", "Example Group", []connector.Tag{{Key: connector.TagSender, Value: "alice", Name: "Alice"}}, "Example Group"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			it := &InboxItem{ID: "lark:10:5", Source: "lark", Where: c.start}
-			fillMigrated(it, connector.InboxThing{Thread: "chat:10", Kind: KindDM, Title: "Latest message", Last: "5", Tags: c.tags,
+			it := &record.InboxItem{ID: "lark:10:5", Source: "lark", Where: c.start}
+			source.FillMigrated(it, connector.InboxThing{Thread: "chat:10", Kind: KindDM, Title: "Latest message", Last: "5", Tags: c.tags,
 				Extra: &connector.ThingExtra{Source: "lark", Count: 1}})
 			if it.Where != c.want {
 				t.Fatalf("where %q, want %q", it.Where, c.want)
@@ -80,7 +81,7 @@ func TestMigratedInboxWhere(t *testing.T) {
 	}
 	p.things = []connector.InboxThing{chat("5", "Example Group")}
 	h.collectInbox(ctx, roundPoll)
-	it := h.Service.inbox.items["lark:10:5"]
+	it := h.Service.inbox.look().Items()["lark:10:5"]
 	if it == nil || it.Where != "Example Group" {
 		t.Fatalf("item %+v", it)
 	}
@@ -92,7 +93,7 @@ func TestMigratedInboxWhere(t *testing.T) {
 	// The chat is renamed in the source: the next move carries the new name.
 	p.things[0] = chat("6", "Renamed Group")
 	h.collectInbox(ctx, roundPoll)
-	if it = h.Service.inbox.items["lark:10:5"]; it == nil || it.Last != "6" || it.Where != "Renamed Group" {
+	if it = h.Service.inbox.look().Items()["lark:10:5"]; it == nil || it.Last != "6" || it.Where != "Renamed Group" {
 		t.Fatalf("a rename did not follow: %+v", it)
 	}
 
@@ -101,7 +102,7 @@ func TestMigratedInboxWhere(t *testing.T) {
 		Extra: &connector.ThingExtra{Source: "lark", Account: "feishu", AccountName: "飞书", LegacyID: "doc:n1:100", Count: 1,
 			StartedAt: now, Doc: rawJSON(InboxDoc{NoticeID: "n1", Type: "sheet"})}})
 	h.collectInbox(ctx, roundPoll)
-	doc := h.Service.inbox.items["doc:n1:100"]
+	doc := h.Service.inbox.look().Items()["doc:n1:100"]
 	if doc == nil || doc.Where != "" {
 		t.Fatalf("doc item %+v", doc)
 	}
@@ -120,7 +121,7 @@ func TestMigratedInboxWhere(t *testing.T) {
 // The mute menu's chat entry is named by where the item happens (the chat's name), the title only when there is none:
 // what it mutes by (tag and value) does not change.
 func TestMutesOfWhere(t *testing.T) {
-	it := &InboxItem{Source: "lark", Title: "Latest message", Where: "Example Group", Lark: &InboxLark{FeedID: "f1"}}
+	it := &record.InboxItem{Source: "lark", Title: "Latest message", Where: "Example Group", Lark: &InboxLark{FeedID: "f1"}}
 	if got := fmt.Sprint(record.MutesOf(it)); got != "[{chat f1 Example Group}]" {
 		t.Fatalf("mutes: %s", got)
 	}
@@ -134,11 +135,11 @@ func TestMutesOfWhere(t *testing.T) {
 // Muting by that entry still mutes the chat's id, as before.
 func TestInboxWhereListed(t *testing.T) {
 	h := muteHub(t)
-	it := &InboxItem{ID: "lark:F1:5", Source: "lark", Kind: KindGroup, Title: "示例 A 周四下午可以", Where: "Example Group",
+	it := &record.InboxItem{ID: "lark:F1:5", Source: "lark", Kind: KindGroup, Title: "示例 A 周四下午可以", Where: "Example Group",
 		UpdatedAt: time.Now(), Last: "5", Count: 1, Lark: &InboxLark{FeedID: "F1", IsGroup: true, SenderID: "u1"}, Sender: "丙"}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.Release()
 	mux := h.routes()
 
 	code, out := inboxCall(t, mux, "GET", "/api/v1/inbox", "")
@@ -177,12 +178,12 @@ func TestMigratedRenameOnABlockOnlyWrite(t *testing.T) {
 	}
 	p.things = []connector.InboxThing{thing("Example Group", "")}
 	h.collectInbox(ctx, roundPoll)
-	if it := h.Service.inbox.items["lark:10:5"]; it == nil || it.Where != "Example Group" {
+	if it := h.Service.inbox.look().Items()["lark:10:5"]; it == nil || it.Where != "Example Group" {
 		t.Fatalf("first write: %+v", it)
 	}
 	p.things[0] = thing("Renamed Group", "m5") // same last message, another block (read further in the chat)
 	h.collectInbox(ctx, roundPoll)
-	if it := h.Service.inbox.items["lark:10:5"]; it == nil || it.Lark == nil || it.Lark.ReplyTo != "m5" || it.Where != "Renamed Group" {
+	if it := h.Service.inbox.look().Items()["lark:10:5"]; it == nil || it.Lark == nil || it.Lark.ReplyTo != "m5" || it.Where != "Renamed Group" {
 		t.Fatalf("a rename on a blocks-only write did not follow: where %q, block %+v", it.Where, it.Lark)
 	}
 }
@@ -193,12 +194,12 @@ func TestMigratedRenameOnABlockOnlyWrite(t *testing.T) {
 func TestConnectorItemWhere(t *testing.T) {
 	h := newInboxHub(t)
 	now := time.Now()
-	apply := func(tags []connector.Tag, last string) *InboxItem {
-		h.Service.inbox.mu.Lock()
-		defer h.Service.inbox.mu.Unlock()
+	apply := func(tags []connector.Tag, last string) *record.InboxItem {
+		h.Service.inbox.Hold()
+		defer h.Service.inbox.Release()
 		th := thing(last, now)
 		th.Tags = tags
-		h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{th}, now)
+		h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{th}, now)
 		return openItems(h)[0]
 	}
 	repo := func(name string) []connector.Tag {
@@ -225,13 +226,13 @@ func TestConnectorItemWhere(t *testing.T) {
 // restore an old chat name, and the listed JSON carries the current one.
 func TestPutEventWhere(t *testing.T) {
 	h := newInboxHub(t)
-	source := assistantwire.InboxSource{ID: "lark", Name: "Chat"}
+	chat := assistantwire.InboxSource{ID: "lark", Name: "Chat"}
 	thing := connector.InboxThing{ID: "lark:10:5", Thread: "chat:10", Kind: KindGroup, At: time.Now(), Tags: chatTags("Example Group"),
 		Extra: &connector.ThingExtra{Source: "lark", Count: 1, Lark: rawJSON(InboxLark{FeedID: "10", IsGroup: true, StartPosition: "5"})}}
 	existing := ""
-	write := func(last, name, title string, byModel bool) *InboxItem {
+	write := func(last, name, title string, byModel bool) *record.InboxItem {
 		thing.Last, thing.Title, thing.Tags = last, title, chatTags(name)
-		it := h.Service.putEvent(source, thing.Thread, plannedEvent{existing: existing, messages: []string{last}, title: title, tier: TierAction}, thing, byModel)
+		it := putEvent(h.Service, chat, thing.Thread, source.Plan(existing, last).Worded(title, "", "").Ranked(record.TierAction, "", false), thing, byModel)
 		existing = thing.ID
 		return it
 	}
@@ -269,8 +270,8 @@ func TestFillConnectorItemWhere(t *testing.T) {
 		{"none keeps it", "Existing place", "Existing place", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			it := &InboxItem{Where: tc.start}
-			fillConnectorItem(it, connector.InboxThing{Tags: tc.tags})
+			it := &record.InboxItem{Where: tc.start}
+			source.FillConnector(it, connector.InboxThing{Tags: tc.tags})
 			if it.Where != tc.want {
 				t.Fatalf("where = %q, want %q", it.Where, tc.want)
 			}

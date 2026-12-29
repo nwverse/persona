@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
@@ -21,20 +23,20 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// schedule is the Service's schedule component (internal/assistant/schedule, #23799).
 func (s *Service) schedule() *schedule.Component {
 	if c := s.backgroundComponents.schedule.Load(); c != nil {
 		return c
 	}
 	c := schedule.NewWithFeatures(scheduleHost{s, s, s, s, s}, scheduleBriefing{s}, s.pageRoutine(), s.pushRoutine, schedule.WithOwnedSlotResolver(schedule.OwnedSlotResolver(&s.moduleRuntime)),
-		schedule.WithWaits(&s.fleet, &s.questions, s.fleetOn))
+		schedule.WithWaits(cardWaits{s}, &s.questions, s.fleetOn),
+		askround.ScheduleChecks(s, &s.askTodos, &s.live.asked, s.routineChecks, s.privateSeats, s.outwardReader, s.toolVisibilityRefusal))
 	c.SetParkWake(s.listParkWakeOns, s.applyParkWakeOn)
 	c.SetScriptNodeCapable(func(m string) bool { return routinecheck.ScheduledScriptCapable(m, s.devs) })
 	s.backgroundComponents.schedule.CompareAndSwap(nil, c)
 	return s.backgroundComponents.schedule.Load()
 }
+func (s *Service) ScheduleComponent() *schedule.Component { return s.schedule() }
 
-// scheduleHost forwards the schedule component's Host to Service.
 type scheduleHost struct {
 	platform.Base
 	platform.Routes
@@ -50,6 +52,9 @@ var _ schedule.LauncherFallbackHost = scheduleHost{}
 func (h scheduleHost) ActiveExternalWatchWake(machine string, session string, now time.Time) (assistantwire.ExternalWatchID, bool) {
 	mark, ok := h.s.activeExternalWatchWake(machine, session, now)
 	return mark.watchID, ok
+}
+func (h scheduleHost) ArchiveQuietScheduledConversation(ctx context.Context, machine, sid string, rev int64, updated time.Time) (bool, error) {
+	return h.s.archive().CheckQuiet(ctx, h.s.store(), h.s.supervisors(ctx), h.s.Session, machine, sid, rev, updated)
 }
 func (h scheduleHost) ArmFanoutWake(w schedule.DelayedWait, persisted bool) {
 	h.s.armFanoutWake(w, persisted)
@@ -183,9 +188,11 @@ func (h scheduleHost) NodeCall(ctx context.Context, machine string, method strin
 
 func (h scheduleHost) NodeLayer() bool { return h.s.nodeLayer() }
 
-func (h scheduleHost) NoteAsked(session string) { h.s.noteAsked(session) }
+func (h scheduleHost) NoteAsked(session string) { h.s.fleet.done.NoteAsked(session, time.Now()) }
 
-func (h scheduleHost) NoteReportTurn(session string) { h.s.noteReportTurn(session) }
+func (h scheduleHost) NoteReportTurn(session string) {
+	h.s.fleet.done.NoteReportTurn(session, time.Now())
+}
 
 func (h scheduleHost) ObserveStoreWriteErr(err error) { h.s.observeStoreWriteErr(err) }
 
@@ -260,7 +267,7 @@ func (h scheduleHost) FallbackLaunchers(ctx context.Context, tier, machine strin
 }
 
 func (h scheduleHost) EscalateScheduleFailure(ctx context.Context, machine, session, title, text string) {
-	a := inboxPostArgs{Title: title, Summary: text, Tier: TierAction, Reason: title}
+	a := inboxPostArgs{Title: title, Summary: text, Tier: record.TierAction, Reason: title}
 	if _, err := h.s.postToInbox(ctx, machine, session, a, time.Now()); err != nil {
 		h.s.logf("schedule escalation: Inbox row: %v", err)
 	}
@@ -312,7 +319,6 @@ func (h scheduleHost) StartTaskConversation(ctx context.Context, t schedule.Task
 	return h.s.startTaskConversation(ctx, t, text, ex, newSessionID)
 }
 
-// PageRoutineRunRecorded finalizes a pending startup grant after the initial durable run record exists.
 func (h scheduleHost) PageRoutineRunRecorded(ctx context.Context, routine, runID, machine, session string) {
 	h.s.pageRoutineRunRecorded(ctx, routine, runID, machine, session)
 }
@@ -352,7 +358,6 @@ func (h scheduleHost) ValidateTaskSelections(ctx context.Context, machine string
 
 func (h scheduleHost) WorkEntry(k [2]string) (db.SessionWork, bool) { return h.s.workEntry(k) }
 
-// The root's rules and shared constants the schedule asks for (schedule.map's c.host ident lines).
 func (scheduleHost) AgentState(sess proto.Session, seenAt time.Time) string {
 	return agentState(sess, seenAt)
 }
@@ -608,10 +613,7 @@ func (hook scheduleBriefing) Prepare(ctx context.Context, task *schedule.Task, a
 
 func (hook scheduleBriefing) InputsQuiet(ctx context.Context, task schedule.Task, at time.Time) bool {
 	service := hook.s
-	service.accept.mu.Lock()
-	loaded := service.accept.loaded
-	service.accept.mu.Unlock()
-	if !loaded || !service.todosLoaded() || !service.inboxBookLoaded() || service.inboxHasBriefingUpdates(at.Add(-24*time.Hour)) {
+	if !service.accept.Loaded() || !service.todosLoaded() || !service.inboxBookLoaded() || service.inboxHasBriefingUpdates(at.Add(-24*time.Hour)) {
 		return false
 	}
 	if !briefingadapt.ExternalInputsAbsent(ctx, service.appCall) {

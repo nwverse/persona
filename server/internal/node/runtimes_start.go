@@ -15,6 +15,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -260,6 +261,11 @@ func (n *Node) readonlyStartIDsBlocked(h *runtimeConn, protected bool, ids ...st
 	})
 }
 
+func (h *runtimeConn) enforcedReadonlyMode(launcher string) string {
+	l, _ := h.launcherNamed(cmp.Or(launcher, h.helloLauncher()))
+	return secgate.EnforcedReadonlyMode(h.agent(), l.PermissionModes)
+}
+
 // runtimeStartOn starts a session in runtime h (session.start): the directory, the first message, the launcher picked
 // and what the form chose with it (model, permission mode, effort), the kind of agent a launcher it does not have
 // starts (agent_type, caps.same_kind), the session to continue. Fields are sent only when set: a runtime that knows
@@ -298,9 +304,8 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	enforcedResume := hasStickyBinding || (p.Resume != "" && n.enforcedReadonlyRuntimeOf(p.Resume) != "")
 	_, isEngineRuntime := engineRuntimes[h.id()]
 	h.mu.Lock()
-	capsReadonly := h.hello.Caps.Readonly
+	capsReadonly, startCapGen := h.hello.Caps.Readonly, h.capGen
 	h.mu.Unlock()
-	startCapGen := h.currentCapGen()
 	startGen := h.currentProfileGen()
 	_, discoveredWrapper := discoveredAgyWrapperEnv(p.Launcher)
 	launcherAgent, launcherKnown := h.launcherIdentity(p.Launcher)
@@ -312,15 +317,12 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		return nil, nil, readonlyStartUnsupported()
 	}
 	if enforceRO {
-		p.EnforceReadonly, p.PermissionMode = true, proto.ModeDefault
-	}
-	if wantEnforceRO && isEngineRuntime && !h.isDaemon() {
+		p.EnforceReadonly, p.PermissionMode = true, h.enforcedReadonlyMode(p.Launcher)
+	} else if wantEnforceRO && isEngineRuntime && !h.isDaemon() {
 		p.PermissionMode, p.EnforceReadonly = proto.ModePlan, true
 	}
-	if p.PermissionMode == "plan" {
-		if !runtimeextras.PlanStartReadonlyAllowed(p.PermissionMode, capsReadonly) {
-			return nil, nil, readonlyStartUnsupported()
-		}
+	if !runtimeextras.PlanStartReadonlyAllowed(p.PermissionMode, capsReadonly) {
+		return nil, nil, readonlyStartUnsupported()
 	}
 	// A remote companion owns its filesystem. For a fresh local start, check the
 	// requested directory on this node before the companion can spawn a worker.
@@ -512,14 +514,14 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 			s.StartedByPersona = true
 		}
 	}
-	roEvidence := readonlyStartEvidence{enforce: enforceRO, sandbox: agyOSSandbox, dispatch: p.EnforceReadonly && (enforceRO || isEngineRuntime)}
+	roEvidence := acceptedStart{runtime: runtimeextras.ReadonlyRuntimeBinding(enforceRO, h.id()), sandbox: agyOSSandbox, dispatch: enforceRO || p.EnforceReadonly && isEngineRuntime}
 	if enforceRO && !h.isDaemon() {
 		roStartID = runtimeextras.StartTaintCandidateID(s.SessionID, roPredictedIDs, runtimeIDRe.MatchString, n.readonlyExcludedID(h, beforeOwned))
 		if s.SessionID != "" && !slices.Contains(roPredictedIDs, s.SessionID) && beforeOwned[s.SessionID] {
 			return nil, nil, readonlyStartUnsupported()
 		}
 	}
-	if enforceRO && !h.isDaemon() && s.PermissionMode != "" && s.PermissionMode != proto.ModeDefault {
+	if enforceRO && !h.isDaemon() && s.PermissionMode != "" && s.PermissionMode != p.PermissionMode {
 		return nil, nil, n.refusedAnswer(ctx, h, p, s.SessionID, beforeOwned, readonlyStartUnsupported())
 	}
 	acceptedTranscript := runtimeextras.StartTranscriptPath(s.SessionID, row.Transcript, namesTranscript, n.transcriptPath)
@@ -563,9 +565,7 @@ func (n *Node) refusedAnswer(ctx context.Context, h *runtimeConn, p runtimeStart
 }
 
 // recordAgyRuntimeStart persists an explicit Antigravity mode because the companion keeps it in memory only.
-type readonlyStartEvidence struct{ enforce, sandbox, dispatch bool }
-
-func (n *Node) recordAgyRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeStartParams, ev readonlyStartEvidence) {
+func (n *Node) recordAgyRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeStartParams, start acceptedStart) {
 	if h == nil || h.agent() != agyAgent || s == nil || s.SessionID == "" || n.state == nil {
 		return
 	}
@@ -574,109 +574,36 @@ func (n *Node) recordAgyRuntimeStart(h *runtimeConn, s *proto.Session, p runtime
 	if src.Role != "" {
 		src = sourceSession(src, s.SessionID)
 	}
-	launcher := cmp.Or(p.Launcher, s.Launcher, agyAgent)
+	if p.Resume == "" && p.PermissionMode == "" && !managedAgy && !start.dispatch && src.Role == "" {
+		return
+	}
+	start.launcher, start.cwd, start.dispatch = cmp.Or(p.Launcher, s.Launcher, agyAgent), cmp.Or(s.Cwd, p.Cwd), start.dispatch || p.EnforceReadonly
 	if p.Resume != "" {
-		n.state.updateOrCreate(s.SessionID, sessionState{ModelSource: src, Launcher: launcher, Cwd: cmp.Or(s.Cwd, p.Cwd), StartedAt: time.Now().UTC()}, func(st *sessionState) bool {
-			changed := n.applyReadonlyStartEvidence(st, ev, h, launcher, cmp.Or(s.Cwd, p.Cwd), p.EnforceReadonly)
-			if src.Role != "" && st.ModelSource != src {
-				st.ModelSource = src
-				changed = true
-			}
-			if st.StartedAt.IsZero() {
-				st.StartedAt = time.Now().UTC()
-				changed = true
-			}
-			return changed
-		})
+		n.state.acceptAgyResume(s.SessionID, start, src)
 		return
 	}
-	if p.PermissionMode == "" && !managedAgy && !ev.enforce && !ev.dispatch && src.Role == "" {
-		return
+	mode, degraded, asked := runtimeextras.AgyStartModeDecision(start.runtime != "", p.PermissionMode, s.PermissionMode)
+	if asked {
+		s.AutoDegraded = s.AutoDegraded || degraded
+		n.setAutoDegraded(s.SessionID, degraded)
 	}
-	mode, autoDegraded, trackDegraded := runtimeextras.AgyStartModeDecision(ev.enforce, p.PermissionMode, s.PermissionMode)
-	if trackDegraded {
-		if autoDegraded {
-			s.AutoDegraded = true
-		}
-		n.setAutoDegraded(s.SessionID, autoDegraded)
-	}
-	if n.state.update(s.SessionID, func(st *sessionState) bool {
-		changed := false
-		if mode != "" && st.AppMode != mode {
-			st.AppMode = mode
-			changed = true
-		}
-		if n.applyReadonlyStartEvidence(st, ev, h, launcher, cmp.Or(s.Cwd, p.Cwd), p.EnforceReadonly) {
-			changed = true
-		}
-		if p.PermissionMode != "" && st.AutoDegraded != autoDegraded {
-			st.AutoDegraded = autoDegraded
-			changed = true
-		}
-		if managedAgy && st.EnforceReadonlyRuntime == "" && st.Launcher != launcher {
-			st.Launcher = launcher
-			changed = true
-		}
-		if h.remoteAgent() && !st.RemoteAgent {
-			st.RemoteAgent = true
-			changed = true
-		}
-		if src.Role != "" && st.ModelSource != src {
-			st.ModelSource = src
-			changed = true
-		}
-		return changed
-	}) {
-		return
-	}
-	n.state.put(s.SessionID, sessionState{ModelSource: src, Launcher: launcher, Cwd: cmp.Or(s.Cwd, p.Cwd), Model: cmp.Or(s.Model, p.Model), ModelEffort: cmp.Or(s.Effort, p.Effort), AppMode: mode, AutoDegraded: autoDegraded, DispatchReadonly: runtimeextras.ReadonlyStartDispatch(ev.enforce, ev.dispatch, p.EnforceReadonly), EnforceReadonlyRuntime: runtimeextras.ReadonlyRuntimeBinding(ev.enforce, h.id()), EnforceReadonlyOSSandbox: ev.enforce && ev.sandbox, RemoteAgent: h.remoteAgent(), StartedAt: time.Now().UTC()})
-}
-func (n *Node) applyReadonlyStartEvidence(st *sessionState, ev readonlyStartEvidence, h *runtimeConn, launcher, cwd string, requested bool) bool {
-	return runtimeextras.ApplyReadonlyStartState(&st.DispatchReadonly, &st.EnforceReadonlyRuntime, &st.EnforceReadonlyOSSandbox, &st.Launcher, &st.Cwd, runtimeextras.ReadonlyRuntimeBinding(ev.enforce, h.id()), ev.sandbox, launcher, cwd, ev.enforce || ev.dispatch, requested)
+	start.model, start.effort, start.remote = cmp.Or(s.Model, p.Model), cmp.Or(s.Effort, p.Effort), h.remoteAgent()
+	n.state.acceptAgyStart(s.SessionID, start, mode, asked, degraded, src, managedAgy)
 }
 
 // recordRuntimeStart remembers a new local companion session even when later runtime inventories omit its origin.
 // Only engine runtimes get an EngineRuntime binding, which also lets them resume an unlisted Agent without a transcript.
-func (n *Node) recordRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeStartParams, transcript string, ev readonlyStartEvidence) {
+func (n *Node) recordRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeStartParams, transcript string, start acceptedStart) {
 	if n.state == nil {
 		return
 	}
-	model := cmp.Or(strings.TrimSpace(s.Model), strings.TrimSpace(p.Model))
-	effort := cmp.Or(strings.TrimSpace(s.Effort), strings.TrimSpace(p.Effort))
-	launcher := cmp.Or(s.Launcher, p.Launcher)
-	cwd := cmp.Or(s.Cwd, p.Cwd)
-	if n.state.update(s.SessionID, func(st *sessionState) bool {
-		changed := n.applyReadonlyStartEvidence(st, ev, h, launcher, cwd, p.EnforceReadonly)
-		if h.remoteAgent() && !st.RemoteAgent {
-			st.RemoteAgent = true
-			changed = true
-		}
-		if transcript != "" && st.LaunchTranscript == "" {
-			st.LaunchTranscript = transcript
-			n.state.indexStartAlias(s.SessionID, transcript)
-			changed = true
-		}
-		if model != "" && st.Model != model {
-			st.Model = model
-			changed = true
-		}
-		if effort != "" && st.ModelEffort != effort {
-			st.ModelEffort = effort
-			changed = true
-		}
-		return changed
-	}) {
-		return
-	}
-	engine := engineRuntimes[h.id()]
-	n.state.put(s.SessionID, sessionState{Launcher: launcher, Cwd: cwd, StartedAt: time.Now().UTC(), Model: model, ModelEffort: effort, DispatchReadonly: runtimeextras.ReadonlyStartDispatch(ev.enforce, ev.dispatch, p.EnforceReadonly), EnforceReadonlyRuntime: runtimeextras.ReadonlyRuntimeBinding(ev.enforce, h.id()), EnforceReadonlyOSSandbox: ev.enforce && ev.sandbox, EngineRuntime: engine, RemoteAgent: h.remoteAgent(), LaunchTranscript: transcript})
+	start.launcher, start.cwd, start.remote, start.dispatch = cmp.Or(s.Launcher, p.Launcher), cmp.Or(s.Cwd, p.Cwd), h.remoteAgent(), start.dispatch || p.EnforceReadonly
+	start.model, start.effort = cmp.Or(strings.TrimSpace(s.Model), strings.TrimSpace(p.Model)), cmp.Or(strings.TrimSpace(s.Effort), strings.TrimSpace(p.Effort))
+	n.state.acceptStart(s.SessionID, start, transcript, engineRuntimes[h.id()])
 }
 
-// listStarted records a newly started session immediately (before runtime.sessions) and runs recomputeOwners;
+// listStartedAtGen records a newly started session immediately (before runtime.sessions) and runs recomputeOwners;
 // transcript is the Claude transcript the started row names (runtimetranscript.go, transcriptMoved).
-func (n *Node) listStarted(h *runtimeConn, started proto.Session, transcript string) (*proto.Session, error) {
-	return n.listStartedAtGen(h, h.currentProfileGen(), started, transcript)
-}
 func (n *Node) listStartedAtGen(h *runtimeConn, startGen uint64, started proto.Session, transcript string) (*proto.Session, error) {
 	n.runtimes.mu.Lock()
 	seq := n.runtimes.roTaintSeq

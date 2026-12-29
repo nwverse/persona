@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -31,35 +32,23 @@ func TestAgentPermissionNonOwnerRoutedAndSixClassesStillPush(t *testing.T) {
 	e.sessions("server", convs...)
 	e.f.setSessions("server", convs...)
 	now := time.Now().UTC()
-	unsupervised := proto.Interaction{
-		ID: "ix_perm_unsupervised", MachineID: "mac", SessionID: "standalone-agent",
-		Kind: proto.IxPermission, ToolName: "Bash", Summary: "git status",
-		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	permission := func(id, machine, session, tool, summary string) proto.Interaction {
+		return proto.Interaction{ID: id, MachineID: machine, SessionID: session, Kind: proto.IxPermission, ToolName: tool, Summary: summary, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
 	}
+	unsupervised := permission("ix_perm_unsupervised", "mac", "standalone-agent", "Bash", "git status")
 	uDone := e.raise(unsupervised)
 	e.noticeWith("conv1", "interaction_id="+unsupervised.ID)
 	if !e.lastShown(unsupervised.ID).Delegating {
 		t.Fatal("unsupervised permission was not marked delegating")
 	}
-	mainOwn := proto.Interaction{
-		ID: "ix_perm_main_own", MachineID: "server", SessionID: "conv1",
-		Kind: proto.IxPermission, ToolName: "Read", Summary: "/tmp/report.md",
-		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
-	}
+	mainOwn := permission("ix_perm_main_own", "server", "conv1", "Read", "/tmp/report.md")
 	mDone := e.raise(mainOwn)
 	waitFor(t, "main permission routed to independent reviewer", func() bool { return hasRelayFrom(e.s, "bg1", cardAgentPermission, "interaction_id="+mainOwn.ID) })
-	outward := proto.Interaction{
-		ID: "ix_perm_outward", MachineID: "mac", SessionID: "standalone-agent",
-		Kind: proto.IxPermission, ToolName: "Bash", Summary: "delete user records permanently",
-		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
-	}
+	outward := permission("ix_perm_outward", "mac", "standalone-agent", "Bash", "delete user records permanently")
 	oDone := e.raise(outward)
 	waitFor(t, "six-class permission pushed to owner", func() bool { return e.pushesOf(outward.ID) == 1 })
-	secretIx := proto.Interaction{
-		ID: "ix_perm_secret", MachineID: "mac", SessionID: "standalone-agent",
-		Kind: proto.IxPermission, ToolName: "Bash", Summary: "enter password", Secret: true,
-		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
-	}
+	secretIx := permission("ix_perm_secret", "mac", "standalone-agent", "Bash", "enter password")
+	secretIx.Secret = true
 	sDone := e.raise(secretIx)
 	waitFor(t, "secret permission pushed to owner", func() bool { return e.pushesOf(secretIx.ID) == 1 })
 	e.settle()
@@ -149,7 +138,7 @@ func TestStandalonePermissionReturnsToAppWhenMainIsUnavailable(t *testing.T) {
 	if e.lastShown(ix.ID).Delegating {
 		t.Fatal("unhandled permission is still held by the unavailable conversation")
 	}
-	if _, ok := e.s.routedTo(ix.ID, "conv1", true); ok {
+	if _, ok := e.s.fleet.cards.AnswersFrom(ix.ID, "conv1", true); ok {
 		t.Fatal("main conversation can still answer after the app took over")
 	}
 	e.s.drainHeldRelays(context.Background(), at)
@@ -193,7 +182,7 @@ func TestStandalonePermissionGoesStraightToApp(t *testing.T) {
 			if got := e.lastShown(ix.ID); got.Delegating || got.Private != private {
 				t.Fatalf("app received Delegating=%t Private=%t", got.Delegating, got.Private)
 			}
-			if _, ok := e.s.routedTo(ix.ID, "conv1", true); ok {
+			if _, ok := e.s.fleet.cards.AnswersFrom(ix.ID, "conv1", true); ok {
 				t.Fatal("main conversation can answer a card sent directly to the app")
 			}
 			if n := e.pushesOf(ix.ID); n != 0 {
@@ -240,6 +229,7 @@ func TestConnectorGateOutwardWritePushesToOwnerAndCountsAsCategory3(t *testing.T
 	waitFor(t, "non-permission card still routed to main", func() bool {
 		return hasRelayFrom(e.s, "conv1", cardAgentQuestion, "interaction_id="+spoofedQuestion.ID)
 	})
+	waitFor(t, "the routed question shown on the apps", func() bool { _, ok := e.shown(spoofedQuestion.ID); return ok }) // after its route is set
 	e.settle()
 	if n := e.pushesOf(spoofedQuestion.ID); n != 0 {
 		t.Fatalf("spoofed question pushed %d times", n)
@@ -370,14 +360,17 @@ func TestSupervisingConversationsRouteTheirOwnInternalCards(t *testing.T) {
 // owner without a push, and no queued or original relay can wake the reviewer about it any more.
 func releasedAtHold(t *testing.T, e *routeEnv, q proto.Interaction, reviewer string) {
 	t.Helper()
-	r := routedRoute(t, e, q.ID)
-	wake := routedCardRelay(q, cardAgentQuestion, r.routedAt, prompts.RoutedCard{})
-	if _, _, live := e.s.standaloneWakeLiveRung(wake, r.routedAt); r.at() != reviewer || !live || !r.standaloneUntil.Before(q.ExpiresAt) {
-		t.Fatalf("%s with %q (wake live %v) held until %v, expires %v", q.ID, r.at(), live, r.standaloneUntil, q.ExpiresAt)
+	routedAt, _ := cardbooktest.RungHeld(t, &e.s.fleet.cards, q.ID)
+	until := routedAt.Add(min(askHoldFor, q.ExpiresAt.Sub(routedAt)/2))
+	wake := routedCardRelay(q, cardAgentQuestion, routedAt, prompts.RoutedCard{})
+	for _, at := range []time.Time{routedAt, until.Add(-time.Nanosecond)} {
+		if to, _, live := e.s.fleet.cards.LiveRung(wake.wake(""), at); to != reviewer || !live || !until.Before(q.ExpiresAt) {
+			t.Fatalf("%s with %q (wake live %v at %v) held until %v, expires %v", q.ID, to, live, at, until, q.ExpiresAt)
+		}
 	}
-	e.s.askTick(r.standaloneUntil)
+	e.s.askTick(until)
 	for _, m := range append(append(laterFor(e.s, reviewer), queuedRelays(e.s, reviewer)...), wake) {
-		if _, _, live := e.s.standaloneWakeLiveRung(m, r.standaloneUntil); m.Card == q.ID && live {
+		if _, _, live := e.s.fleet.cards.LiveRung(m.wake(""), until); m.Card == q.ID && live {
 			t.Fatalf("released %s still wakes %s: %+v", q.ID, reviewer, m)
 		}
 	}
@@ -413,34 +406,16 @@ func TestAgentQuestionNonOwnerRoutedAndSixClassesStillPush(t *testing.T) {
 		return relayRouteDelivered(e.s, tq.ID, "lead1") || hasRelayFrom(e.s, "lead1", cardAgentQuestion, "interaction_id="+tq.ID)
 	})
 	releasedAtHold(t, e, tq, "lead1")
-	scr := proto.Interaction{
-		ID: "scr_auto_mode", MachineID: "mac", SessionID: "standalone-scr",
-		Kind: proto.IxScreen, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
-		Dialog: &screen.Dialog{
-			Question: "Make auto mode your default permission mode?",
-			Rev:      "r1",
-			Options: []screen.Option{
-				{Key: "1", Label: "Yes, set auto mode", Keys: []string{"enter"}},
-				{Key: "2", Label: "No, keep manual mode", Keys: []string{"down", "enter"}},
-			},
-		},
+	dialog := func(id, session, question, yes, no string) proto.Interaction {
+		return proto.Interaction{ID: id, MachineID: "mac", SessionID: session, Kind: proto.IxScreen, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+			Dialog: &screen.Dialog{Question: question, Rev: "r1", Options: []screen.Option{{Key: "1", Label: yes, Keys: []string{"enter"}}, {Key: "2", Label: no, Keys: []string{"down", "enter"}}}}}
 	}
+	scr := dialog("scr_auto_mode", "standalone-scr", "Make auto mode your default permission mode?", "Yes, set auto mode", "No, keep manual mode")
 	scrDone := e.raise(scr)
 	waitFor(t, "unsupervised screen routed to main", func() bool {
 		return hasRelayFrom(e.s, "conv1", cardAgentQuestion, "interaction_id="+scr.ID) || relayRouteDelivered(e.s, scr.ID, "conv1")
 	})
-	trust := proto.Interaction{
-		ID: "scr_trust_folder", MachineID: "mac", SessionID: "standalone-trust",
-		Kind: proto.IxScreen, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
-		Dialog: &screen.Dialog{
-			Question: "Quick safety check: Is this a project you trust?",
-			Rev:      "r2",
-			Options: []screen.Option{
-				{Key: "1", Label: "Yes, I trust this folder", Keys: []string{"enter"}},
-				{Key: "2", Label: "No, exit", Keys: []string{"down", "enter"}},
-			},
-		},
-	}
+	trust := dialog("scr_trust_folder", "standalone-trust", "Quick safety check: Is this a project you trust?", "Yes, I trust this folder", "No, exit")
 	trustDone := e.raise(trust)
 	waitFor(t, "folder trust screen pushed to owner", func() bool { return e.pushesOf(trust.ID) == 1 })
 	e.s.fleet.mu.Lock()
@@ -537,10 +512,7 @@ func TestCloseUnavailableInternalReviewerFailsClosed(t *testing.T) {
 			ix := askQuestion("ix_unavailable_reviewer", "standalone-q")
 			ix.ToolName = "AskUserQuestion"
 			e.s.record(ix)
-			e.hold(ix)
-			e.s.fleet.mu.Lock()
-			done := e.s.fleet.interactions[ix.ID].done
-			e.s.fleet.mu.Unlock()
+			done := cardbooktest.AnswersTo(t, &e.s.fleet.cards, pendCard(e.s, cardbooktest.Card{Ix: ix}))
 			if !e.s.closeUnavailableInternalReviewer(ix, cardAgentQuestion, tc.to, tc.home) {
 				t.Fatal("unavailable reviewer was not recognized")
 			}
@@ -957,19 +929,10 @@ func TestHandNonOwnerCardInDoubtDefersHoldAndRecoversOnSilentFinish(t *testing.T
 	ix := askPermission("ix_nonowner_doubt", "standalone-agent")
 	ix.ToolInput = json.RawMessage(`{"command":"git status"}`)
 	now := time.Now().UTC()
-	e.s.fleet.mu.Lock()
-	e.s.fleet.interactions[ix.ID] = &pending{
-		ix: ix,
-		route: &askRoute{
-			machine:         "server",
-			ladder:          []string{"conv1"},
-			routedAt:        now,
-			since:           now,
-			held:            now,
-			standaloneUntil: now.Add(time.Hour),
-		},
-	}
-	e.s.fleet.mu.Unlock()
+	pendCard(e.s, cardbooktest.Card{
+		Ix:    ix,
+		Route: cardbooktest.ReviewedBy("", "server", "conv1", 0, now),
+	})
 	msg := routedCardRelay(ix, cardAgentPermission, now, prompts.RoutedCard{Language: "zh-Hans"})
 	onceID := relayMsgID("conv1", msg)
 	landedText := prompts.RelayMessageText(msg.Text, &proto.MessageSource{Kind: proto.SourceSupervision}, onceID)
@@ -1008,16 +971,9 @@ func TestHandNonOwnerCardQueuedDefersHoldAndRecoversAfterPriorTurnEnds(t *testin
 	ix := askPermission("ix_nonowner_queued", "standalone-agent")
 	ix.ToolInput = json.RawMessage(`{"command":"git status"}`)
 	now := time.Now().UTC()
-	putPending(e.s, &pending{
-		ix: ix,
-		route: &askRoute{
-			machine:         "server",
-			ladder:          []string{"conv1"},
-			routedAt:        now,
-			since:           now,
-			held:            now,
-			standaloneUntil: now.Add(time.Hour),
-		},
+	pendCard(e.s, cardbooktest.Card{
+		Ix:    ix,
+		Route: cardbooktest.ReviewedBy("", "server", "conv1", 0, now),
 	})
 	msg := routedCardRelay(ix, cardAgentPermission, now, prompts.RoutedCard{Language: "zh-Hans"})
 	onceID := relayMsgID("conv1", msg)
@@ -1126,15 +1082,14 @@ func TestRelayChainCardAgentPlanHoldsSupervisionAndAllowsSilentFinish(t *testing
 		Kind: proto.IxPlan, ToolName: "ExitPlanMode", Summary: "Proceed with refactor plan",
 		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 	}
-	p := pendingCard(e.s, ix)
+	pendingCard(e.s, ix)
 	if !e.s.routeOnChain(ix) {
 		t.Fatal("dispatched agent IxPlan card did not route on custody chain")
 	}
 	e.noticeWith("lead1", "interaction_id="+ix.ID)
 	waitFor(t, "chain IxPlan card delivered to lead1", func() bool {
-		e.s.fleet.mu.Lock()
-		defer e.s.fleet.mu.Unlock()
-		return p.route != nil && p.route.delivered
+		_, unsent, gone := e.s.fleet.cards.SignalFor(ix.ID, "") // its first rung would still get a signal
+		return !gone && !unsent && cardbooktest.RungOf(&e.s.fleet.cards, ix.ID) == "lead1"
 	})
 	if send := e.f.lastSend(t); send[holdPushesParam] != true {
 		t.Fatalf("relayChainCard IxPlan hold_pushes = %v, want true", send[holdPushesParam])
@@ -1144,14 +1099,9 @@ func TestRelayChainCardAgentPlanHoldsSupervisionAndAllowsSilentFinish(t *testing
 	}
 	e.s.askTick(now.Add(askHoldFor + time.Minute))
 	e.noticeWith("conv1", "interaction_id="+ix.ID)
-	waitFor(t, "climbed chain IxPlan card delivered to conv1", func() bool {
-		e.s.fleet.mu.Lock()
-		defer e.s.fleet.mu.Unlock()
-		return p.route != nil && p.route.at() == "conv1" && p.route.delivered
+	waitFor(t, "climbed chain IxPlan card delivered to conv1, with an active supervisionHold", func() bool {
+		return cardbooktest.RungOf(&e.s.fleet.cards, ix.ID) == "conv1" && e.s.queuedFor("conv1") == 0 && e.s.supervising("conv1")
 	})
-	if !e.s.supervising("conv1") {
-		t.Fatal("climbed relayChainCard IxPlan did not install active supervisionHold on conv1")
-	}
 	msg := routedCardRelay(ix, cardAgentPlan, now, prompts.RoutedCard{Language: "zh-Hans"})
 	if !msg.standalonePermission() || !msg.holdsSupervisionTurn() {
 		t.Fatal("cardAgentPlan relayMsg not recognized by standalonePermission / holdsSupervisionTurn")
@@ -1685,7 +1635,7 @@ func TestSpaceChainTaskAskEscalateStaysInternalAndFoldable(t *testing.T) {
 		if err := json.Unmarshal([]byte(escOut), &escDoc); err != nil || !escDoc.Background || !strings.Contains(escDoc.Message, "the owner is not asked") {
 			t.Fatalf("space-chain ask_escalate output = %q, want structured background climb result", escOut)
 		}
-		if at, _, _, told, _ := chainState(s, p); at != "lead" || told {
+		if at, told := chainState(s, p); at != "lead" || told {
 			t.Fatalf("card state after space-chain climb: at=%q told=%v, want at=lead told=false", at, told)
 		}
 		finishOut, err := runJSON(t, s, "writing", "supervision_finish", map[string]any{
@@ -1734,7 +1684,7 @@ func TestSpaceChainTaskAskEscalateStaysInternalAndFoldable(t *testing.T) {
 		if err != nil {
 			t.Fatalf("owner ask_escalate failed: %v", err)
 		}
-		if _, _, _, told, _ := chainState(s, p); !told {
+		if _, told := chainState(s, p); !told {
 			t.Fatal("owner ask_escalate did not hand card to owner")
 		}
 		if raw, err := runJSON(t, s, "writing", "supervision_finish", map[string]any{

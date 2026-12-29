@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -56,7 +57,7 @@ func TestExpiredQuestionNeedsYouAndOriginalChoiceReturnsOnce(t *testing.T) {
 	ix, _ := e.expire()
 	todo := e.onlyAskTodo()
 	view := expiredQuestionPayload(e, todo.ID)
-	if view.Ask == nil || view.Ask.Outcome != outcomeDecide || view.Ask.Question != ix.Questions[0].Question {
+	if view.Ask == nil || view.Ask.Outcome != acceptance.OutcomeDecide || view.Ask.Question != ix.Questions[0].Question {
 		t.Fatalf("expired owner question must have an answerable ask, not Not started: %+v", view)
 	}
 	if view.Origin != "" || len(view.Agents) != 0 || view.Supervision != nil || view.Ask.AskConversation != "c1x1x1" {
@@ -487,9 +488,9 @@ func TestExpiredQuestionAskCarriesItsDeadline(t *testing.T) {
 					}
 				}
 				e.s.askTodos.Unlock()
-				before := e.s.trevision.writes.Load()
+				before := e.s.revision.Writes()
 				e.s.askDefaultFailed(context.Background(), todo.ID)
-				if e.s.trevision.writes.Load() == before {
+				if e.s.revision.Writes() == before {
 					t.Fatal("a failed default left an open list's revision as it was")
 				}
 			}

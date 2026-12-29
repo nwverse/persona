@@ -8,9 +8,10 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { credentialOwner, subscribeCredentialOwner, enc, api } from "../../../lib/api";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../../lib/mesh";
 import { createPortal } from "react-dom";
-import { ago, sessionDisplayTab, sessionTitle, sessionTitleDetail, shortPath, activityOf, tabLabel } from "../../../lib/format";
+import { sessionDisplayTab, sessionTitle, sessionTitleDetail, shortPath, activityOf, tabLabel } from "../../../lib/format";
 import { useHerdrTabName } from "../../../lib/agents-display";
-import { appCommands, commandKeys, contextCommands, filterCommands, inboxHits, orderGroups, palettePages, palettePlaces, parseQuery, placeHits, openPaletteWith, setPaletteQuery, terminalHits, usePalette, type InboxHit, type MachinePanes, type PaletteCommand, type PaletteContext, type PaletteNavPage, type PlaceHit, type PlaceInput, type TerminalHit } from "../../../lib/palette";
+import { appCommands, commandKeys, contextCommands, filterCommands, palettePages, palettePlaces, parseQuery, openPaletteWith, setPaletteQuery, usePalette, type PaletteCommand, type PaletteContext, type PaletteNavPage, type PlaceInput } from "../../../lib/palette";
+import { inboxHits, orderGroups, placeHits, terminalHits, type InboxHit, type MachinePanes, type PlaceHit, type TerminalHit } from "../../../lib/palette-search";
 import { isDone, itemRoute, needFullInbox, useInbox, type InboxItem } from "../../../lib/inbox";
 import type { SidebarPrefs } from "../../../lib/sidebar-pages";
 import { useNavPages } from "../navigation/Sidebar";
@@ -48,6 +49,7 @@ import { draftLine } from "../../../lib/row-line";
 import { SecondLine } from "../../../ui/SecondLine";
 import { Icon } from "../../../ui/icons";
 import { useEscapeClose, useModalFocus } from "../../../ui/overlay";
+import { When } from "../../../ui/When";
 import { useCloseOnBack } from "../../../lib/back-close";
 import { copyFileMention, FilesHeading, FilesNotice, FileResultRow, openFileHit, usePaletteFiles, type FileRow, type PaletteFiles } from "../../palette/FilesSection";
 import { AgentConditions } from "../../palette/AgentConditions";
@@ -886,7 +888,7 @@ function PaletteView({
     const back = previousChat(recentChats, sessions, assistant?.conversations ?? [], resolveConversationRoute);
     const extra: PaletteCommand[] = [
       ...(back ? [{ id: "app:previous-chat", title: t("palette.previous_chat"), detail: chatTitle(back.s, back.to.name === "persona", false, preferTab), section: SCOPE_LABEL.global, icon: "undo" as const, keywords: "back previous last recent 返回 上一个 最近", run: () => go(back.to) }] : []), // i18n-ignore: search words in both languages, as PLACE_WORDS
-      { id: "app:new-agent", title: t("palette.new_agent"), section: SCOPE_LABEL.global, icon: "plus", keywords: "new agent", run: onNewAgent },
+      { id: "app:new-agent", title: t("palette.new_agent"), section: SCOPE_LABEL.global, icon: "plus", keywords: "new agent work session 新建 工作会话", run: onNewAgent }, // i18n-ignore: bilingual command search keywords
       { id: "app:new-conversation", title: t("palette.new_conversation"), section: SCOPE_LABEL.global, icon: "chat", keywords: "persona new", run: () => go({ name: "persona-new" }) },
       ...(homeOn && agentSearch ? agentSearch.terminalCommands(machines, machinePanes, SCOPE_LABEL.global, go).map((cmd) => ({ ...cmd, paletteEnabled: true })) : []),
       { id: "app:open-split-stage", title: t("palette.open_split_stage"), section: SCOPE_LABEL.global, icon: "grid", keywords: "split stage multi pane 分屏 多屏", run: () => go({ name: "split" }) }, // i18n-ignore: bilingual command search keywords
@@ -945,7 +947,16 @@ function PaletteView({
   useCloseOnBack(open && !managing, onClose, closeOnBack && narrow);
   // the field takes the focus on every open (opened again on its way out, it is not mounted anew)
   useEffect(() => {
-    if (open && !managing) input.current?.focus({ preventScroll: true });
+    if (!open || managing) return;
+    input.current?.focus({ preventScroll: true });
+    try { performance.mark("persona.palette.open"); } catch {}
+    const raf = requestAnimationFrame(() => {
+      try {
+        performance.mark("persona.palette.ready");
+        performance.measure("persona.palette.open", "persona.palette.open", "persona.palette.ready");
+      } catch {}
+    });
+    return () => cancelAnimationFrame(raf);
   }, [open, managing]);
 
   const command = mode === "command";
@@ -1201,7 +1212,7 @@ function PaletteView({
                       <span className={ROW_TITLE}>{r.hit.item.title}</span>
                       <span className={ROW_DETAIL}>{[r.hit.item.sender, r.hit.item.preview].filter(Boolean).join(t("palette.sender_separator"))}</span>
                     </span>
-                    <span className={ROW_END}>{ago(r.hit.item.updated_at)}</span>
+                    <When at={r.hit.item.updated_at} className={ROW_END} />
                   </>
                 ) : (
                   <>
@@ -1292,7 +1303,7 @@ function PaletteView({
                     <span className={ROW_DETAIL}>{meta}</span>
                   )}
                 </span>
-                <span className={ROW_END}>{st === "offline" || h.assistant ? ago(h.s.updated_at) : STATE_LABEL[st]}</span>
+                {st === "offline" || h.assistant ? <When at={h.s.updated_at} className={ROW_END} /> : <span className={ROW_END}>{STATE_LABEL[st]}</span>}
               </button>
               ),
             };

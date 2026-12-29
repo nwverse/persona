@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"strings"
 	"testing"
 	"time"
@@ -48,9 +49,9 @@ func TestTaskPlanInboxExplicitSourcePersistsAndKeepsItsExactHandoff(t *testing.T
 	if !ok || todo.InboxItem != it.ID || len(todo.Agents) != 1 {
 		t.Fatalf("reload lost the to-do's source or Agent: %+v", todo)
 	}
-	again.inbox.mu.Lock()
-	defer again.inbox.mu.Unlock()
-	source := again.inbox.items[it.ID]
+	again.inbox.Hold()
+	defer again.inbox.Release()
+	source := again.inbox.look().Items()[it.ID]
 	if source.Agent == nil || source.Agent.TodoID != id || !source.Open() {
 		t.Fatalf("reload lost the Inbox-to-task back-reference: %+v", source)
 	}
@@ -88,7 +89,7 @@ func TestTaskPlanInboxAutoSourceIgnoresOtherContexts(t *testing.T) {
 					target, _ = newTaskService(t)
 				}
 				it := taskInboxItem(t, target, "example:source", "box", conversation)
-				target.inbox.mu.Lock()
+				target.inbox.Hold()
 				switch why {
 				case "filed":
 					it.DoneAt = new(time.Now())
@@ -101,7 +102,7 @@ func TestTaskPlanInboxAutoSourceIgnoresOtherContexts(t *testing.T) {
 				case "no operation":
 					it.Handoffs[0].Op = ""
 				}
-				target.inbox.mu.Unlock()
+				target.inbox.Release()
 			}
 			raw := taskInboxArgs("")
 			if why == "text only" {
@@ -124,13 +125,13 @@ func TestTaskPlanInboxExplicitSourceRespectsHandoffPolicy(t *testing.T) {
 			t.Run(strings.Join(kinds, "+")+"/"+eligible, func(t *testing.T) {
 				const conversation = "inbox-auto-policy"
 				s, f := newTaskService(t)
-				var excluded []*InboxItem
+				var excluded []*record.InboxItem
 				for _, kind := range kinds {
 					it := taskInboxItem(t, s, "example:"+kind, "box", conversation)
-					s.inbox.mu.Lock()
+					s.inbox.Hold()
 					it.Source, it.Kind = "larkcli", kind
 					it.Connector = taskNotification("cli_example")
-					s.inbox.mu.Unlock()
+					s.inbox.Release()
 					excluded = append(excluded, it)
 				}
 				var want string
@@ -138,9 +139,9 @@ func TestTaskPlanInboxExplicitSourceRespectsHandoffPolicy(t *testing.T) {
 					it := taskInboxItem(t, s, "example:human", "box", conversation)
 					want = it.ID
 					if eligible == "legacy human" {
-						s.inbox.mu.Lock()
+						s.inbox.Hold()
 						it.Source, it.Kind, it.Connector = "larkcli", KindBot, taskNotification("ou_example")
-						s.inbox.mu.Unlock()
+						s.inbox.Release()
 					}
 				}
 				if _, err := s.toolTaskPlanFrom(t.Context(), "box", conversation, taskInboxArgs(want)); err != nil {
@@ -178,13 +179,13 @@ func TestTaskPlanInboxExplicitSourceRetainsStartChecks(t *testing.T) {
 			if _, err := s.toolTaskPlanFrom(t.Context(), "box", conversation, taskInboxArgs(it.ID)); err != nil {
 				t.Fatal(err)
 			}
-			s.inbox.mu.Lock()
+			s.inbox.Hold()
 			if why == "filed" {
 				it.DoneAt = new(time.Now())
 			} else {
 				it.Source, it.Kind = "larkcli", "bot_handoff"
 			}
-			s.inbox.mu.Unlock()
+			s.inbox.Release()
 			started, err := s.startPlan(t.Context(), planOf(t, s, conversation).ID, nil, false)
 			if err != nil || started.Tasks[0].Error == "" || started.Tasks[0].TodoID != "" {
 				t.Fatalf("an explicit source bypassed the Start recheck: %+v, %v", started, err)

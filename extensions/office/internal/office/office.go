@@ -30,8 +30,11 @@ const usage = `usage:
   personad office notes-template <file.md>                  print an empty numbered JSON script for a deck
   personad office pptx <file.md> --speaker-notes <file.json>   include selected plain-text notes
   personad office notes <file.pptx> [--slide N [--text]]    locate saved speaker notes without editing
+  personad office word-diff <old.docx> <new.docx>           compare stored body and table text, with optional --excerpts
   personad office review <file.docx>                        find saved edits, comments and hidden runs
   personad office compare <old.xlsx> <new.xlsx>             compare saved cells and sheets without editing
+  personad office compare <old.xlsx> <new.xlsx> --sheet NAME --key A,B [--header N] [--after-header N] [--moves]
+                                                           match records by key and columns by text headers
 Writing prints {"file": <absolute path>, …what check says}. Exit 0 ok, 1 failed, 2 usage.`
 
 const maxInputBytes int64 = 64 << 20 // at most 64 MiB for Markdown, JSON or CSV source input
@@ -82,7 +85,7 @@ func readRegularFile(path string, maxBytes int64) ([]byte, error) {
 }
 
 // Usage is the command's lines in personad's usage text.
-const Usage = `  personad office docx|pptx|xlsx|check|compare|review|notes|notes-template …
+const Usage = `  personad office docx|pptx|xlsx|check|compare|word-diff|review|notes|notes-template …
                            write a Word document or a deck from Markdown, a workbook from JSON / CSV, or say what is in
                            one (the office skill): personad office --help`
 
@@ -99,6 +102,9 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	}
 	if kind == "notes" {
 		return notesCommand(args[1:], stdout, stderr)
+	}
+	if kind == "word-diff" {
+		return wordCompareCommand(args[1:], stdout, stderr)
 	}
 	if kind == "review" {
 		return reviewCommand(args[1:], stdout, stderr)

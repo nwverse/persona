@@ -3,6 +3,7 @@ package agentexec
 import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // SendRequest is one message to a session and what goes with it. A zero field is not sent. Where an empty value says
@@ -17,6 +18,11 @@ type SendRequest struct {
 	Unseen bool
 	// Steer: the message joins the running turn. WakeOnSend: another session's message may wake this one.
 	Steer, WakeOnSend bool
+	// EchoSession is the companion session alias a pane send's echo record is keyed by, when the call addressed a pane
+	// through that alias.
+	EchoSession wireids.SessionID
+	// Source is the provenance attached to the owner's echo record.
+	Source *proto.MessageSource
 
 	Model, Effort string
 	Orchestrator  *proto.OrchestratorConfig

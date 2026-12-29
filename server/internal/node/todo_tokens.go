@@ -73,22 +73,20 @@ func (n *Node) reconcileTodoTokens(ctx context.Context) error {
 	}
 
 	// Resolve session IDs to live pane IDs (#873, #892).
-	// Seed from n.agents first because its keys are the public session IDs sent by hub.
-	// Only fall back to host-reported AgentSession for panes not covered by n.agents.
+	// Seed from the committed live rows first because their keys are the public session IDs sent by hub.
+	// Only fall back to host-reported AgentSession for panes not covered by the live rows.
 	paneToLiveSession := make(map[string]string)
 	sessionToPane := make(map[string]string)
 
-	// 1. From n.agents: authoritative for the public session IDs hub sends.
-	n.mu.Lock()
-	for sid, a := range n.agents {
+	// 1. From the committed live rows: authoritative for the public session IDs hub sends.
+	for sid, a := range n.panes.View().Agents() {
 		if a.PaneID != "" && livePaneIDs[a.PaneID] {
 			paneToLiveSession[a.PaneID] = sid
 			sessionToPane[sid] = a.PaneID
 		}
 	}
-	n.mu.Unlock()
 
-	// 2. Fall back to host-reported AgentSession only for panes n.agents does not cover, and only for a session that
+	// 2. Fall back to host-reported AgentSession only for panes the live rows do not cover, and only for a session that
 	// has no pane yet: the same session open in two panes (`claude --resume` it in a second one) keeps its marks on the
 	// pane it already has, instead of moving them to the other (#948).
 	for _, a := range agents {

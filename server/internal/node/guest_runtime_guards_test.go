@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -577,10 +578,10 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		if got := n.guestOf(subID); len(got) != 2 || !slices.Contains(got, "agent_read") || !slices.Contains(got, "kb_search") {
 			t.Fatalf("guestOf(%q) = %v, want [agent_read kb_search]", subID, got)
 		}
-		if n.guestToolAllowed(subID, "owner_secret_tool") {
+		if nodeassistant.W122GuestToolAllowed(w122GuestDeps{n: n}, subID, "owner_secret_tool") {
 			t.Fatal("guestToolAllowed allowed non-guest tool for guest @sub1")
 		}
-		if !n.guestToolAllowed(subID, "agent_read") {
+		if !nodeassistant.W122GuestToolAllowed(w122GuestDeps{n: n}, subID, "agent_read") {
 			t.Fatal("guestToolAllowed rejected allowed tool for guest @sub1")
 		}
 
@@ -3167,4 +3168,45 @@ func TestGuestRuntimeGuardsRound18Regressions(t *testing.T) {
 			t.Fatal("agySessionSafeIdleCheck returned true for guest session after state load")
 		}
 	})
+}
+
+// A startup rollback clears the attested worker even when the plugin's close refuses or fails: unlike a user close,
+// the authorization is revoked whatever the owner answers.
+func TestRollbackCloseClearsAuthEvenWhenCloseFails(t *testing.T) {
+	n, _ := runtimeNode(t)
+	nodeSide, compSide := net.Pipe()
+	t.Cleanup(func() { _ = nodeSide.Close(); _ = compSide.Close() })
+	compPeer := rpc.New("comp", compSide)
+	compPeer.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+		if method == "session.close" {
+			return nil, &rpc.Error{Code: "busy", Message: "not now"}
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	nodePeer := rpc.New("node", nodeSide)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = compPeer.Serve(ctx, compSide) }()
+	go func() { _ = nodePeer.Serve(ctx, nodeSide) }()
+
+	h := n.runtimes.add(nodePeer)
+	hello := runtimeHello{Runtime: agyAgent, Agent: agyAgent, Name: "Antigravity"}
+	hello.Caps.Close = true
+	if _, _, err := n.runtimes.registerHello(h, hello, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	const id = "agy-rollback-close-fail"
+	h.mu.Lock()
+	h.attestedPIDs = map[string]attestedWorker{id: {pid: 4242}}
+	h.mu.Unlock()
+
+	if err := n.closeUnattestedRuntimeSession(context.Background(), h, id); err == nil {
+		t.Fatal("want the close error returned")
+	}
+	h.mu.Lock()
+	_, stillBound := h.attestedPIDs[id]
+	h.mu.Unlock()
+	if stillBound {
+		t.Fatal("the rollback must clear the attested worker even when the close fails")
+	}
 }

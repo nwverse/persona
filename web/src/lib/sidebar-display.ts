@@ -1,9 +1,8 @@
 // Local display preferences for the Web sidebar (#27527, #44362):
 // 1. Per-row metadata visibility on Persona chats & pinned direction rows (todo tag, direction badge,
 //    machine badge, fork/origin icon, timestamp, and secondary status/count hints). Machine badge starts hidden.
-// 2. Per-entry visibility for primary navigation and More pages (the everyday built-in pages are enabled by default
-//    via the hub's sidebar_enabled list, #45073; other built-ins need an explicit opt-in; installed extension nav_page
-//    entries start shown until hidden), chosen in Settings › Appearance
+// 2. Per-entry visibility for primary navigation and More pages (all built-in and extension sidebar pages start hidden
+//    by default until explicitly enabled), chosen in Settings › Appearance
 //    (views/settings-v2/AppearancePagesCard.tsx). Settings stays reachable through AssistantSwitcherMenu, ⌘,/⌘K, and the
 //    mobile tab bar even when the sidebar Settings row is hidden. Hiding only removes the sidebar/More entry while
 //    keeping direct routes and ⌘K quick search reachable.
@@ -250,6 +249,9 @@ export const useSyncedSidebarVisibility = () => useStore((state) => state.conn =
 export const useSyncedSidebarVisibilityV2 = () => useStore((state) => state.conn === "online" && hasSidebarVisibilityV2(state.features));
 /** True once the current Hub hello has negotiated v2 visibility, including while reconnecting/offline so cached shared opt-ins stay rendered. */
 export const useNegotiatedSidebarVisibilityV2 = () => useStore((state) => hasSidebarVisibilityV2(state.features));
+/** True when the connected Hub advertises v1 sidebar visibility without v2, so extension (`p:*`) pages remain visible unless omitted. */
+export const useLegacySidebarVisibility = () =>
+  useStore((state) => hasSidebarVisibility(state.features) && !hasSidebarVisibilityV2(state.features));
 
 export function useHiddenNavPages(): ReadonlySet<string> {
   const local = useSyncExternalStore(subscribeNav, getHiddenNavPages, () => EMPTY_HIDDEN);
@@ -318,10 +320,14 @@ function saveLocalEnabledNavPages(keys: Iterable<string>) {
 export function setLocalEnabledNavPage(key: string, enabled: boolean) {
   if (!key) return;
   const cur = getLocalEnabledNavPages();
-  if (cur.has(key) === enabled) return;
+  const clearLegacyHealth = key === "p:health/home" && !enabled && cur.has("health");
+  if (cur.has(key) === enabled && !clearLegacyHealth) return;
   const next = new Set(cur);
   if (enabled) next.add(key);
-  else next.delete(key);
+  else {
+    next.delete(key);
+    if (clearLegacyHealth) next.delete("health");
+  }
   saveLocalEnabledNavPages(next);
 }
 

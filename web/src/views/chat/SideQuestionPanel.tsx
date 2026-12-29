@@ -1,5 +1,5 @@
 // Side-question drafts and saved conversations share one right-hand tab strip.
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { currentLanguage, t } from "../../i18n";
 import { credentialOwner, errorText } from "../../lib/api";
 import { sessionTitle } from "../../lib/format";
@@ -9,15 +9,19 @@ import { showSide } from "../../lib/side-panel";
 import { closeSideQuestion, rememberSideQuestion, replaceSideQuestion, sideDraftKey, sideQuestionDrafts, useSideQuestionTabs } from "../../lib/side-question-tabs";
 import { getSession, useStore } from "../../lib/store";
 import type { Session } from "../../lib/types";
+import { useFixedPlacements } from "../../lib/ui-placements-fixed";
 import { useChildSessions } from "../../lib/use-child-sessions";
 import { Button, Loading, Pill, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { PanelHeader } from "../../ui/PanelHeader";
 import { TabPanel, Tabs, type TabItem } from "../../ui/Tabs";
+import { sideChatActionsPlacementBinding } from "./side-chat-placements";
 import { ChatView } from "../shell/chat/ChatView";
 import { Composer, type Outgoing } from "../shell/chat/Composer";
 
-export function SidesPanel({ mid, sid, side, at, onClose }: { mid: string; sid: string; side?: string; at?: string; onClose: () => void }) {
+export function SidesPanel({ mid, sid, side, at, kept, onClose }: { mid: string; sid: string; side?: string; at?: string; kept?: boolean; onClose: () => void }) {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const parent = useStore(() => getSession(mid, sid));
   const features = useStore((s) => s.features);
   const assistant = useStore((s) => s.assistant);
@@ -31,14 +35,33 @@ export function SidesPanel({ mid, sid, side, at, onClose }: { mid: string; sid: 
   const selected = side === "empty" ? undefined : side ?? tabs.at(-1)?.id;
   const draft = tabs.find((r) => r.id === selected && r.draft);
   const shown = sides.find((s) => s.session_id === selected) ?? (selected ? getSession(mid, selected) : undefined);
-  const canCreate = canAskOnTheSide(parent, features, assistant);
+  const placed = useFixedPlacements(sideChatActionsPlacementBinding);
+  const canCreate = canAskOnTheSide(parent, features, assistant) && placed["core/conversation.side-chat-new"];
+  const showHistory = placed["core/conversation.side-chat-history"];
   useEffect(() => {
-    if (side && side !== "empty" && !side.startsWith("draft:")) rememberSideQuestion(mid, sid, side);
-    else if (!side && !tabs.length && sides.length) {
+    if (side?.startsWith("draft:")) {
+      if (!tabs.some((r) => r.id === side && r.draft)) {
+        const next = tabs.at(-1)?.id ?? sides[0]?.session_id;
+        if (next) showSide(mid, sid, next);
+        else if (kept) { if (kids.loaded) onCloseRef.current(); }
+        else showSide(mid, sid, "empty");
+      }
+      return;
+    }
+    if (side && side !== "empty") {
+      if (!kept || shown) rememberSideQuestion(mid, sid, side);
+      else if (kids.loaded) {
+        const next = (tabs.some((r) => r.id === side) ? closeSideQuestion(mid, sid, side) : tabs.at(-1)?.id) ?? sides[0]?.session_id;
+        if (next) showSide(mid, sid, next);
+        else onCloseRef.current();
+      }
+    } else if (!side && !tabs.length && sides.length) {
       rememberSideQuestion(mid, sid, sides[0]!.session_id);
       showSide(mid, sid, sides[0]!.session_id);
+    } else if (!side && kept && kids.loaded && !tabs.length && !sides.length) {
+      onCloseRef.current();
     }
-  }, [mid, sid, side, tabs.length, sides]);
+  }, [mid, sid, side, kept, tabs, sides, shown, kids.loaded]);
   const close = (id: string) => {
     const next = closeSideQuestion(mid, sid, id);
     if (id === selected) showSide(mid, sid, next ?? "empty");
@@ -55,9 +78,9 @@ export function SidesPanel({ mid, sid, side, at, onClose }: { mid: string; sid: 
       onClose={close} closeLabel={t("side-question.close_tab")} className="shrink-0 px-3"
       end={<div className="flex items-center gap-1">
         {canCreate && <button type="button" aria-label={t("side-question.new")} title={t("side-question.new")} onClick={() => parent && void openSideQuestion(parent)} className="flex size-8 shrink-0 items-center justify-center rounded-control text-ink-2 hover:bg-hover"><Icon name="plus" size={16} /></button>}
-        <button type="button" aria-label={t("side-question.history")} title={t("side-question.history")} aria-expanded={history} onClick={() => setHistory(!history)} className="flex size-8 shrink-0 items-center justify-center rounded-control text-ink-2 hover:bg-hover"><Icon name="list" size={16} /></button>
+        {showHistory && <button type="button" aria-label={t("side-question.history")} title={t("side-question.history")} aria-expanded={history} onClick={() => setHistory(!history)} className="flex size-8 shrink-0 items-center justify-center rounded-control text-ink-2 hover:bg-hover"><Icon name="list" size={16} /></button>}
       </div>} />
-    {history && <div className="max-h-64 shrink-0 overflow-y-auto border-b border-line p-2" aria-label={t("side-question.history")}>
+    {showHistory && history && <div className="max-h-64 shrink-0 overflow-y-auto border-b border-line p-2" aria-label={t("side-question.history")}>
       {savedDrafts.map((draft) => <button key={draft.id} type="button" onClick={() => pick(draft.id)} className="block w-full truncate rounded-control px-2 py-1.5 text-left text-meta text-ink-2 hover:bg-hover">{t("side-question.new")}</button>)}
       {sides.map((s) => <button key={s.session_id} type="button" onClick={() => pick(s.session_id)} className="block w-full truncate rounded-control px-2 py-1.5 text-left text-meta text-ink-2 hover:bg-hover">{sessionTitle(s)}</button>)}
       {!sides.length && !savedDrafts.length && <p className="p-2 text-meta text-ink-3">{t("chat-teampanel.no_sides")}</p>}

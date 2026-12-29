@@ -57,7 +57,7 @@ function DrawerPages({ active = "home" }: { active?: string }) {
 beforeEach(() => {
   optInModules("health");
   localStorage.clear();
-  restoreLocalEnabledNavPages(["home", "inbox", "health", "todos", "routines", "kb", "machines", "settings"]);
+  restoreLocalEnabledNavPages(["home", "inbox", "health", "todos", "routines", "kb", "machines", "settings", "p:example-garden/garden", "p:example-notes/notes", "p:example-odd/odd"]);
   // More open, so the pages waiting under it (Health, the extensions' pages) are drawn, in the list and on the rail
   localStorage.setItem("fold:pages:more", "0");
   setSidebarCollapsed(false);
@@ -78,8 +78,6 @@ afterEach(() => {
 
 describe("Monochrome (the default)", () => {
   it("draws the sidebar's page list as before: the quiet ink, the open one's ink, no style", async () => {
-    // the pages used now and then are under More explicitly (#45073 lists them by default), so the More icon checks
-    for (const key of Object.values(MENU_PAGES)) setPageShown(key, false);
     act(() => root.render(<Sidebar route={{ name: "inbox" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     // the built-in pages' rows and the extensions' alike

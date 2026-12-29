@@ -309,7 +309,7 @@ func NewBusHub(o BusOptions) *BusHub {
 	capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1, assistantwire.CapabilityFeedTail,
 		assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes,
 		assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityModelOverrideWrites,
-		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAgentForks, assistantwire.CapabilityAssistantAsideImages)
+		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAgentForks, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages)
 	b.status = bus.NewManagerStatusReporter(b.client, func() ([]string, []string) {
 		svc := b.service()
 		caps := withRecording(withPools(slices.Clone(capabilities), svc), svc)
@@ -1026,27 +1026,27 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		// The owner's message, which the hub sends and reports: its parameters may move a direction's notes block
 		// (direction_notes.go), settled by the hub's notice, or now when they are refused and nothing is sent. A
 		// message they were already given for is the hub's retry, which moves nothing: it is tied to its first attempt
-		// while that one waits for its notice (notesOwnerCarry).
+		// while that one waits for its notice (OwnerNotes).
 		msg, _ := p.Params["client_msg_id"].(string)
-		ctx, carry := s.notesOwnerCarry(ctx, p.SessionID, msg)
+		ctx, carry := s.directions().OwnerNotes(ctx, p.SessionID, msg)
 		params, err := s.SendParams(ctx, p)
 		if err != nil {
-			s.notesOwnerRefused(ctx, carry)
+			s.directions().OwnerNotesRefused(ctx, carry)
 			s.appSendRefused(p.MachineID, p.SessionID, err) // the hub sends nothing: no ConversationSent (northstar/north_star.go)
 			return nil, err
 		}
 		if target, _ := params[ownerApprovalHandledParam].(string); target != "" {
-			s.notesOwnerRefused(ctx, carry) // an approval is not a model turn or a conversation message
+			s.directions().OwnerNotesRefused(ctx, carry) // an approval is not a model turn or a conversation message
 			s.forgetUnusedOwnerRelayLater(ctx, p.SessionID, msg)
 			return map[string]any{"params": params}, nil
 		}
 		if _, err := s.withOwnerRelayLater(ctx, p.MachineID, p.SessionID, msg, params, true); err != nil {
-			s.notesOwnerRefused(ctx, carry)
+			s.directions().OwnerNotesRefused(ctx, carry)
 			s.reactions().Settle(ctx, ConversationSent{MachineID: p.MachineID, SessionID: p.SessionID, ClientMsgID: msg, Outcome: assistantwire.ConversationFailed})
 			s.appSendRefused(p.MachineID, p.SessionID, err)
 			return nil, err
 		}
-		s.notesOwnerSent(ctx, carry, msg)
+		s.directions().OwnerNotesSent(ctx, carry, msg)
 		if *note != "" {
 			return map[string]any{"params": params, "launcher_note": *note}, nil
 		}
@@ -1146,7 +1146,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 	case assistantwire.MethodHealthDeep:
 		return handleBusRequest(ctx, assistantwire.HealthDeepMethod, decode,
 			func(ctx context.Context, _ buswire.None) (assistantwire.HealthDeepReport, error) {
-				return dbpools.HealthDeepWithDevices(ctx, s.store(), b.opts.Extensions, s.devs, dbpools.ManagerBreakerProbe(ctx, s.modelsComponent.Load(), s.cardBurstTracker(), b.opts.Extensions, s.background.rounds.breakerSnapshots, s.softFailTracker().BreakerSnapshots, s.autonomyEngine().TaintExecPolicyBreakerSnapshots, stopLossCtrl(s).BreakerSnapshots)), nil
+				return dbpools.HealthDeepWithDevices(ctx, s.store(), b.opts.Extensions, s.devs, dbpools.ManagerBreakerProbe(ctx, s.modelsComponent.Load(), s.cardBurstTracker(), b.opts.Extensions, s.background.BreakerSnapshots, s.softFailTracker().BreakerSnapshots, s.autonomyEngine().TaintExecPolicyBreakerSnapshots, stopLossCtrl(s).BreakerSnapshots)), nil
 			})
 	case assistantwire.MethodGitHubAuthStatus:
 		return handleBusRequest(ctx, assistantwire.GitHubAuthStatusMethod, decode,
@@ -1177,7 +1177,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			if method == extwire.MethodAuthorize && err == nil {
 				if a, ok := out.(extwire.Authorized); ok && a.Extension != "" {
 					a.Owner = extwire.OwnerThirdParty
-					if s.extensionIsOwner(ctx, a.Extension) {
+					if s.infoAccess().ExtensionIsOwner(ctx, a.Extension) {
 						a.Owner = extwire.OwnerConfirmed
 					}
 					return a, nil
@@ -1288,7 +1288,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				}
 				if err == nil && p.Method == DeviceSessionItems {
 					out = s.logicalHistory().OverlayBranches(pre, machine, p.Params, out)
-					out = memoryapp.OverlayTurnMemoryInjections(pre, s.store(), settings.DefaultOn(s.settings(pre).MemoryTurnDisplay), s.logicalSessionRoot(pre, memoryapp.SessionItemsID(p.Params)), p.Params, out)
+					out = memoryapp.OverlayTurnMemoryInjections(pre, s.store(), settings.BoolOn(s.settings(pre).MemoryTurnDisplay), s.logicalSessionRoot(pre, memoryapp.SessionItemsID(p.Params)), p.Params, out)
 				}
 				return out, managerhost.DispatchError(pre, err)
 			}
@@ -1303,7 +1303,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				}
 				if err == nil && p.Method == DeviceSessionItems {
 					out = s.logicalHistory().OverlayBranches(pre, machine, p.Params, out)
-					out = memoryapp.OverlayTurnMemoryInjections(pre, s.store(), settings.DefaultOn(s.settings(pre).MemoryTurnDisplay), s.logicalSessionRoot(pre, memoryapp.SessionItemsID(p.Params)), p.Params, out)
+					out = memoryapp.OverlayTurnMemoryInjections(pre, s.store(), settings.BoolOn(s.settings(pre).MemoryTurnDisplay), s.logicalSessionRoot(pre, memoryapp.SessionItemsID(p.Params)), p.Params, out)
 				}
 				return out, entryDeadline(pre, err)
 			}
@@ -1343,7 +1343,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 							raw = s.viewsComp().OverlayTimelineHighlights(ctx, d.Canonical(p.MachineID), hp.SessionID, raw)
 						}
 						raw = s.logicalHistory().OverlayBranches(ctx, d.Canonical(p.MachineID), p.Params, raw)
-						out = memoryapp.OverlayTurnMemoryInjections(ctx, s.store(), settings.DefaultOn(s.settings(ctx).MemoryTurnDisplay), s.logicalSessionRoot(ctx, memoryapp.SessionItemsID(p.Params)), p.Params, raw)
+						out = memoryapp.OverlayTurnMemoryInjections(ctx, s.store(), settings.BoolOn(s.settings(ctx).MemoryTurnDisplay), s.logicalSessionRoot(ctx, memoryapp.SessionItemsID(p.Params)), p.Params, raw)
 					}
 				}
 				out = s.logicalHistory().PlainRewindPreview(ctx, d.Canonical(p.MachineID), p, out)
@@ -1642,7 +1642,7 @@ func (s *Service) ConversationSent(ctx context.Context, r ConversationSent) {
 		s.availability().AvailOwnerFailed(r.MachineID, r.SessionID) // nothing was sent: no reply to wait for (availability/availability.go)
 	}
 	// A direction's notes block counts as given only once the node took the send (direction_notes.go).
-	s.notesOwnerOutcome(ctx, r.SessionID, r.ClientMsgID, outcome != northstar.OutcomeFailed)
+	s.directions().OwnerNotesOutcome(ctx, hubConnOf(ctx), r.SessionID, r.ClientMsgID, outcome != northstar.OutcomeFailed)
 	// Quiet messages kept for this conversation leave only once the node accepted the send (relay_later.go).
 	s.relayLaterOwnerOutcome(ctx, r.SessionID, r.ClientMsgID, outcome == northstar.OutcomeOK)
 	// An exact decision choice typed in a supervisor conversation settles only once delivered (#13041).

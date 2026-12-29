@@ -90,10 +90,11 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 	if bridge, ok := assistant.(interface{ RecordingBridge() any }); ok {
 		opts.RecordingBridge = bridge.RecordingBridge
 	}
+	var recordingWriter *meetingbook.RecordingRuntime
 	if runtime, ok := assistant.(interface {
 		RecordingRuntime() *meetingbook.RecordingRuntime
 	}); ok {
-		opts.RecordingRuntime = runtime.RecordingRuntime()
+		recordingWriter = runtime.RecordingRuntime()
 	}
 	if opts.ClaimedModule == nil {
 		if store, ok := opts.Store.(healthhost.OwnershipStore); ok {
@@ -133,7 +134,13 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 		}
 		return healthSpace.Admit(ctx, extensionID, toolID, call, binding)
 	}
+	// The recording module owns its private bridges and run credentials; this
+	// is the single composition registration the extension manager reaches
+	// through the generic Runtime seam.
+	var currentManager *extmgr.Manager
+	AttachRecording(&opts, recordingWriter, func() *extmgr.Manager { return currentManager })
 	healthManager = extmgr.New(opts)
+	currentManager = healthManager
 	host := healthManager
 	healthSpace = healthtell.NewSpacePolicy(host)
 	peers.host.Store(&generation{host, host.Run})

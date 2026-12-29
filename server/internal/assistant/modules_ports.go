@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/filetransfer"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/isolatedreview"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
@@ -88,7 +89,7 @@ func (p briefTaskPort) BoardRows(ctx context.Context, lang, web string, now time
 }
 
 func (p briefTaskPort) AskCopy(todoID, lang string) (modapi.BriefAsk, bool) {
-	a, ok := p.s.askCopy(todoID)
+	a, ok := p.s.accept.Ask(todoID)
 	if !ok {
 		return modapi.BriefAsk{}, false
 	}
@@ -100,7 +101,7 @@ func (p briefTaskPort) AskCopy(todoID, lang string) (modapi.BriefAsk, bool) {
 	return modapi.BriefAsk{
 		Links: append([]visualLink(nil), a.Links...), Changed: a.Changed, Conclusion: a.Conclusion,
 		Outcome: a.Outcome, Recommend: a.Recommend, Verdict: clip(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes),
-		RecommendText: recommendText(l, &a), Decide: decideAsk(&a),
+		RecommendText: recommendText(l, &a), Decide: a.IsDecision(),
 	}, true
 }
 
@@ -297,7 +298,7 @@ func (p briefInboxPort) FollowingSignals(ctx context.Context) []modapi.BriefInbo
 	return toBriefInboxSignals(p.s.followingInboxItems(ctx))
 }
 
-func toBriefInboxSignals(items []InboxItem) []modapi.BriefInboxSignal {
+func toBriefInboxSignals(items []record.InboxItem) []modapi.BriefInboxSignal {
 	return inboxread.BriefSignals(followingViews(items))
 }
 
@@ -424,7 +425,7 @@ func (s *Service) secondOpinionPlanInput(p *TaskPlan) assistantwire.SecondOpinio
 		}
 		in.Tasks[i] = item
 	}
-	if d := s.directionOf(string(in.DirectionID)); d != nil {
+	if d := s.directions().Of(string(in.DirectionID)); d != nil {
 		in.DirectionName, in.DirectionGoal = d.Name, d.Notes
 	}
 	return in
@@ -523,7 +524,7 @@ func (p briefDeliveryPort) SendFallback(ctx context.Context, req modapi.BriefFal
 	}
 
 	// deliver preserves this stable notification ID (push/pushResult would replace it with a random one).
-	s.noteAsked(req.Run.SessionID)
+	s.fleet.done.NoteAsked(req.Run.SessionID, time.Now())
 	space, spaceKnown := s.schedule().TaskSpace(ctx, req.Run.RefID)
 	entry := notificationEntry{
 		id:         "ntf_brief_fallback_" + req.ID,
@@ -706,7 +707,7 @@ func (h webPublishHost) AgentTodoLinks(ctx context.Context, machine, session, cw
 			sup = t.Supervision.Supervisor
 		}
 		if t.PlanID != "" {
-			plans, err := h.s.taskPlanMap(ctx, []string{t.PlanID})
+			plans, err := h.s.planReads().byID(ctx, []string{t.PlanID})
 			if err != nil {
 				return nil, err
 			}
@@ -732,13 +733,10 @@ func (h webPublishHost) AgentParentSession(ctx context.Context, machine, session
 		}
 	}
 	h.s.ensureLegacySubagentsLoaded(ctx)
-	f := &h.s.fleet
+	idx := &h.s.fleet.subagents
 	if h.s.store() != nil {
 		if st, err := h.s.a2aStore(); err == nil {
-			f.subagentsMu.RLock()
-			_, checked := f.subagentsChecked[canon][session]
-			f.subagentsMu.RUnlock()
-			if !checked {
+			if len(idx.MissingChecked(canon, []string{session})) > 0 {
 				rows, err := st.A2ALaunchesForTargets(ctx, canon, []string{session})
 				if err != nil {
 					return "", "", "", false, err
@@ -747,13 +745,11 @@ func (h webPublishHost) AgentParentSession(ctx context.Context, machine, session
 			}
 		}
 	}
-	f.subagentsMu.RLock()
-	link, ok := f.subagents[[2]string{canon, session}]
+	parentMachine, parentSession, _, origin, _, ok := idx.Get(canon, session)
 	if !ok && machine != canon {
-		link, ok = f.subagents[[2]string{machine, session}]
+		parentMachine, parentSession, _, origin, _, ok = idx.Get(machine, session)
 	}
-	f.subagentsMu.RUnlock()
-	return link.ParentMachine, link.ParentSession, link.Origin, ok && link.ParentSession != "", nil
+	return parentMachine, parentSession, origin, ok && parentSession != "", nil
 }
 
 func (h webPublishHost) RoutineConversation(ctx context.Context, machine, session string) (bool, error) {

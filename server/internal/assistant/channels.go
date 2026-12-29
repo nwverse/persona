@@ -68,6 +68,7 @@ type channelsBook struct {
 	routingMu sync.Mutex
 	mu        sync.Mutex
 	bindings  channelpace.BindingQueue
+	recovery  channelpace.Recovery
 	// Load pending receipts before admitting new traffic so alias joins and pruning
 	// see the same queues after a restart.
 	admissionsLoaded bool
@@ -293,21 +294,6 @@ func (s *Service) saveChannelStateLocked() error {
 		return err
 	}
 	return nil
-}
-
-func (s *Service) setChannelTarget(ctx context.Context, binding threadBindingRef, target channel.Target) error {
-	c := &s.chans
-	c.routingMu.Lock()
-	defer c.routingMu.Unlock()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.bindingCurrent(binding) {
-		return nil
-	}
-	s.loadChannelsLocked(ctx)
-	p := c.prefsForUpdate(binding.channel)
-	p.Target = &target
-	return s.saveChannelsLocked(binding.channel, p)
 }
 
 // noteChannelConversation remembers that channel id's message went to a conversation (the detail's recent list, the

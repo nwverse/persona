@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -708,7 +709,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	t.verifiedReportChannel = entry.VerifiedEntry()
 	entry.Readonly, entry.Language = t.Readonly, language
-	contract, committed := s.committedBriefOfTodo(t.TodoID)
+	contract, committed := s.tbriefs.CommittedOfTodo(s, t.TodoID)
 	if !committed && t.Brief != nil {
 		contract = *t.Brief
 	}
@@ -778,8 +779,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			background = strings.TrimSpace(background + "\n\n" + decisions)
 		}
 	}
-	// Carry approved memory only after the owner confirmed this plan.
-	carried := s.handOffMemory(ctx, *t, m.ID)
+	handoffTask := *t
+	handoffTask.Goal = contract.Goal
+	carried := s.handOffMemory(ctx, handoffTask, m.ID)
 	if memory := carried.dispatch.Slot(); memory != "" {
 		background = strings.TrimSpace(background + "\n\n" + memory)
 		noteCtx, todoID := context.WithoutCancel(ctx), t.TodoID
@@ -947,6 +949,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	s.setPlanThen(ctx, m.ID, params, t.Capability)
 	if assistantwire.TaskEnforcesReadonly(t.Readonly, t.Resolved) {
 		params["enforce_readonly"] = true
+	}
+	if len(t.ToolEnv) > 0 {
+		params["tool_env"] = maps.Clone(t.ToolEnv)
 	}
 	if t.BoundaryConstraints.Active() {
 		if err := s.requireNodeBoundary(m, t.BoundaryConstraints); err != nil {
@@ -1463,7 +1468,7 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 	if t.ExecutionDecisionID != "" && permconfirm.CheckSelection(t.Runtime, t.Channel, resolved) != nil {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, permconfirm.ErrExecutionPermissionChanged
 	}
-	if t.Resolved != nil && !t.Resolved.SameExplicitChoices(resolved) {
+	if t.Resolved != nil && !t.Resolved.SameExplicitChoicesForModel(resolved, t.Model) {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, errors.New("resolved launch drifted from explicit preflight choices")
 	}
 	cp, params := resolved.WithReadonlyMode(readonlyModeOf(s.settings(ctx))), map[string]any{}

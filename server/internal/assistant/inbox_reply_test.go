@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
@@ -14,9 +15,9 @@ import (
 // what collection gathers into the item while the reply is out keeps it open.
 
 // stillOpen says, under the inbox's lock, whether it is open, and its Last and DoneBy.
-func stillOpen(h *inboxHub, it *InboxItem) (bool, string, string) {
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
+func stillOpen(h *inboxHub, it *record.InboxItem) (bool, string, string) {
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
 	return it.Open(), it.Last, it.DoneBy
 }
 
@@ -102,7 +103,7 @@ func TestReplyFilesWhenNothingNewCameIn(t *testing.T) {
 	it := openItem(t, h)
 	c.during = func() { // read on GitHub meanwhile, with a newer move: collection files it as read
 		c.things = []connector.InboxThing{thing("b", now)}
-		c.things[0].Tier, c.things[0].Read = TierFYI, true
+		c.things[0].Tier, c.things[0].Read = record.TierFYI, true
 		h.collectInbox(ctx, roundPoll)
 		if open, _, _ := stillOpen(h, it); open {
 			t.Error("the test's collection did not file the item")
@@ -128,15 +129,15 @@ func TestMigratedReplyKeepsMessagesThatCameInMeanwhile(t *testing.T) {
 	racing := &extensionLarkRacing{extensionLark: p}
 	h.addConnector(racing, true)
 	now := time.Now()
-	it := &InboxItem{ID: "lark:10:3", Source: "lark", Kind: KindDM, Account: "feishu", AccountName: "飞书", Title: "Alice", Last: "3", Count: 1,
+	it := &record.InboxItem{ID: "lark:10:3", Source: "lark", Kind: KindDM, Account: "feishu", AccountName: "飞书", Title: "Alice", Last: "3", Count: 1,
 		StartedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour), Lark: &InboxLark{AccountID: 1, FeedID: "10", StartPosition: "3"}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.Release()
 	racing.during = func() { // Alice writes again while the reply is out
-		h.Service.inbox.mu.Lock()
+		h.Service.inbox.Hold()
 		it.Last, it.Count, it.Preview = "5", 2, "还有一件事"
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Release()
 	}
 
 	if _, err := h.Service.replyInbox(ctx, it.ID, "在的"); err != nil {
@@ -166,7 +167,6 @@ func TestReplyRepeatWritesTheRowThatFailed(t *testing.T) {
 	ctx := context.Background()
 	h, st := newBulkFailHub(t)
 	h.in.svc = h.Service
-	h.Service.inbox.init()
 	c := &inboxConnector{things: []connector.InboxThing{thing("a", time.Now().Add(-time.Minute))}}
 	h.addConnector(c, false)
 	h.collectInbox(ctx, roundPoll)

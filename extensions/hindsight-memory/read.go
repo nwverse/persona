@@ -16,10 +16,19 @@ import (
 )
 
 func (e *engine) configuredPartition(space string) partition {
-	return partition{OwnerID: e.cfg.OwnerID, SpaceID: space, DatasetID: e.cfg.DatasetID}
+	cfg := e.currentConfig()
+	return partition{OwnerID: cfg.OwnerID, SpaceID: space, DatasetID: cfg.DatasetID}
+}
+
+// A missing scores object is a legacy response. In passthrough mode the
+// fused rank alone does not distinguish a relevant hit from a nearest neighbor.
+type recallScores struct {
+	Reranker *float64 `json:"reranker"`
+	Keyword  *float64 `json:"keyword"`
 }
 
 type providerMemory struct {
+	Scores      *recallScores     `json:"scores,omitempty"`
 	ID          string            `json:"id"`
 	Text        string            `json:"text"`
 	Type        string            `json:"type"`
@@ -33,6 +42,15 @@ type providerMemory struct {
 	State       string            `json:"state"`
 	Edited      string            `json:"edited_at"`
 	Invalidated string            `json:"invalidated_at"`
+}
+
+func (m providerMemory) supportsQuery(query string) bool {
+	s := m.Scores
+	if s == nil || s.Reranker != nil || (s.Keyword != nil && *s.Keyword > 0) {
+		return true
+	}
+	// The keyword arm can miss a literal phrase in unsegmented text.
+	return utf8.RuneCountInString(query) >= 2 && strings.Contains(m.Text, query)
 }
 
 func (m providerMemory) kind() string {
@@ -98,18 +116,30 @@ func (b *bank) candidate(a access, m providerMemory, facts map[string]providerMe
 		if len(parents) == 0 {
 			return c, false
 		}
+		var first documentRecord
+		documentOnly := b.client != nil && b.client.documentOnly
 		for i, id := range parents {
 			fact, ok := facts[id]
 			if !ok || fact.ID != id || !providerIDPattern.MatchString(id) {
 				return c, false
 			}
 			d, ok := b.factDocument(a, fact)
-			if !ok || !hasTags(m.Tags, d.tags()) {
+			if !ok || !hasTags(m.Tags, d.observationTags()) {
+				return c, false
+			}
+			if !d.SourceScoped && !hasTags(m.Tags, d.tags()) {
 				return c, false
 			}
 			if i == 0 {
+				first = d
 				c.Project = d.projectID()
 				c.Topic, c.Scope, c.Visibility = d.knowledgeTopic(), d.Scope, d.Visibility
+			}
+			if (documentOnly || first.DocumentOnly || d.DocumentOnly) && first.Source.documentID() != fact.DocumentID {
+				return c, false
+			}
+			if first.SourceScoped != d.SourceScoped || d.SourceScoped && (first.Source.ID != d.Source.ID || first.Epoch != d.Epoch) {
+				return c, false
 			}
 			if c.Topic != d.knowledgeTopic() {
 				c.Topic = ""
@@ -171,7 +201,7 @@ type recallResponse struct {
 	Facts   map[string]providerMemory `json:"source_facts"`
 }
 
-func (b *bank) recallCandidates(a access, res recallResponse) []candidate {
+func (b *bank) recallCandidates(a access, res recallResponse, query string) []candidate {
 	type match struct {
 		candidate
 		parents []string
@@ -179,6 +209,9 @@ func (b *bank) recallCandidates(a access, res recallResponse) []candidate {
 	var matches []match
 	rawFacts := make(map[string]candidate)
 	for _, m := range res.Results {
+		if !m.supportsQuery(query) {
+			continue
+		}
 		c, allowed := b.candidate(a, m, res.Facts)
 		if !allowed {
 			continue
@@ -214,6 +247,30 @@ func (b *bank) recallCandidates(a access, res recallResponse) []candidate {
 		add(m.candidate)
 	}
 	return candidates
+}
+
+// A project or topic filter may admit records via document tags. New
+// observations have neither document nor topic tags. Include only exact
+// observation tag sets of eligible documents, then verify every parent.
+func (s bankState) observationFilter(a access, tags []string) any {
+	leaf := map[string]any{"tags": tags, "match": "any_strict"}
+	choices := []any{leaf}
+	seen := map[string]bool{}
+	for _, d := range s.Documents {
+		if d.DocumentOnly || !d.SourceScoped || !a.allowsDocument(d) || d.Project != "" && slices.Contains(tags, projectTag(d.Project)) {
+			continue
+		}
+		scopeTags := d.observationTags()
+		key := strings.Join(scopeTags, "\x00")
+		if !seen[key] {
+			choices = append(choices, map[string]any{"tags": scopeTags, "match": "exact"})
+			seen[key] = true
+		}
+	}
+	if len(choices) == 1 {
+		return leaf
+	}
+	return map[string]any{"or": choices}
 }
 
 func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, error) {
@@ -258,6 +315,21 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 		p.MaxTokens = 4096
 	}
 	groups := []any{map[string]any{"tags": []string{managedTag}, "match": "all_strict"}}
+	var excluded []string
+	for id, d := range b.state.Documents {
+		if d.Superseded {
+			excluded = append(excluded, documentTag(id))
+			// Private and shared summaries can have the same source.
+			// Only a retired chat generation has an exclusive source tag.
+			if d.SourceScoped && d.Epoch != "" {
+				excluded = append(excluded, sourceTag(d.Source.ID, d.Epoch))
+			}
+		}
+	}
+	if len(excluded) > 0 {
+		slices.Sort(excluded)
+		groups = append(groups, map[string]any{"not": map[string]any{"tags": slices.Compact(excluded), "match": "any_strict"}})
+	}
 	if !p.allTopics {
 		groups = append(groups, map[string]any{"tags": scopeTags, "match": "any_strict"})
 	}
@@ -276,7 +348,7 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 		if len(tags) == 0 {
 			return result, nil
 		}
-		groups = append(groups, map[string]any{"tags": tags, "match": "any_strict"})
+		groups = append(groups, b.state.observationFilter(p.access, tags))
 	}
 	if p.topic != "" {
 		tags := []string{topicTag(p.topic)}
@@ -285,17 +357,26 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 				tags = append(tags, documentTag(id))
 			}
 		}
-		groups = append(groups, map[string]any{"tags": tags, "match": "any_strict"})
+		groups = append(groups, b.state.observationFilter(p.access, tags))
+	}
+	cfg := e.currentConfig()
+	prune := true
+	if cfg.RecallRerankPrune != nil {
+		prune = *cfg.RecallRerankPrune
 	}
 	var res recallResponse
 	query := map[string]any{
 		"query": p.Query, "budget": "mid", "max_tokens": p.MaxTokens,
-		"types": []string{"world", "experience", "observation"},
+		"rerank": map[string]bool{"prune": prune},
+		"types":  []string{"world", "experience", "observation"},
 		// The adapter folds only authorized parents and keeps their full text.
 		"prefer_observations": false,
 		// Hindsight rejects a flat tags filter alongside compound groups.
 		"tag_groups": groups,
 		"include":    map[string]any{"source_facts": map[string]int{"max_tokens": p.MaxTokens}},
+	}
+	if floor := cfg.RecallMinScore; floor != nil {
+		query["min_scores"] = map[string]float64{"final": *floor}
 	}
 	if err := b.client.request(ctx, http.MethodPost, b.path+"/memories/recall", query, &res); err != nil || res.Results == nil {
 		result.Degraded = "provider_unavailable"
@@ -313,7 +394,7 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 	// the newest ledger so only its committed document records authorize the
 	// provider response. Purge tombstones remain a hard fence.
 	b.state = current
-	result.Candidates = b.recallCandidates(p.access, res)
+	result.Candidates = b.recallCandidates(p.access, res, strings.TrimSpace(p.Query))
 	if len(result.Candidates) > p.Limit {
 		result.Truncated = true
 		result.Candidates = result.Candidates[:p.Limit]
@@ -504,12 +585,11 @@ func (e *engine) mutate(ctx context.Context, p mutateRequest) (receipt, error) {
 }
 
 // entriesInteractiveTimeout bounds one interactive memory.entries read on the
-// adapter side. The host applies its own (often shorter) scene deadline, so
-// this only caps the adapter; 1.5s is the task's relaxed interactive bound for
-// a cold multilingual embedding. Measured Hindsight embedding itself is fast
+// adapter side. The host applies its own scene deadline (2s for automatic
+// recall), so this ceiling stays above it and never cuts a read short. Measured Hindsight embedding itself is fast
 // (~70ms); a CPU cross-encoder rerank can dominate and is governed by the
 // service/bank configuration, not this deadline.
-const entriesInteractiveTimeout = 1500 * time.Millisecond
+const entriesInteractiveTimeout = 2500 * time.Millisecond
 
 // entriesEnvelope is the published memory.entries params plus the host's
 // opt-in v2 contract fields. They ride the same RPC and stay private to the
@@ -577,7 +657,8 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	if p.Contribution != contributionID || p.Limit < 1 || p.Limit > 500 || len(p.After) > 512 {
 		return out, invalid("Invalid memory.entries request.")
 	}
-	if !e.cfg.Enabled {
+	cfg := e.currentConfig()
+	if !cfg.Enabled {
 		return out, errNotReady
 	}
 	if env.ContractVersion != 0 && env.ContractVersion != 2 {
@@ -586,13 +667,13 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	v2 := env.ContractVersion == 2
 	// The private v2 engine grant carries the configured dataset. A mismatch is
 	// an out-of-scope read and must never downgrade to the broader path.
-	if v2 && env.DatasetID != e.cfg.DatasetID {
+	if v2 && env.DatasetID != cfg.DatasetID {
 		return out, errDenied
 	}
 	// An empty page still belongs to the negotiated dataset. The host treats
 	// a missing acknowledgement as a legacy response.
 	if v2 {
-		out.ContractVersion, out.DatasetID = 2, e.cfg.DatasetID
+		out.ContractVersion, out.DatasetID = 2, cfg.DatasetID
 	}
 	if p.Domain != "" && p.Domain != "work" && p.Domain != "general" {
 		return out, nil
@@ -646,6 +727,9 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 			origin = ""
 		}
 		entry := wire.MemoryEntry{Topic: c.Topic, ID: "hs-" + digest([]any{a.partition, c.ID}), Text: c.Text, Status: "active", OriginSpace: origin, Categories: c.Categories, Layer: "fact", Domain: "work", Rank: 1000 - i, SourceRef: c.Sources[0].ID}
+		if _, err := time.Parse(time.RFC3339Nano, c.Mentioned); err == nil {
+			entry.UpdatedAt = c.Mentioned
+		}
 		if observation {
 			entry.Observation = true
 			for _, source := range c.Sources {
@@ -799,12 +883,13 @@ func (e *engine) entriesAccess(env entriesEnvelope) (access, error) {
 }
 
 func (e *engine) recallRPC(ctx context.Context, raw json.RawMessage) (any, error) {
+	cfg := e.currentConfig()
 	var header struct {
 		Visibility json.RawMessage `json:"visibility"`
 		OwnerID    string          `json:"owner_id"`
 		MaxTokens  int             `json:"max_tokens"`
 	}
-	if json.Unmarshal(raw, &header) != nil || header.OwnerID != e.cfg.OwnerID {
+	if json.Unmarshal(raw, &header) != nil || header.OwnerID != cfg.OwnerID {
 		return nil, errDenied
 	}
 	if len(header.Visibility) > 0 && header.Visibility[0] == '[' {
@@ -815,8 +900,17 @@ func (e *engine) recallRPC(ctx context.Context, raw json.RawMessage) (any, error
 			Project string `json:"project"`
 			Topic   string `json:"topic"`
 		}
-		if json.Unmarshal(raw, &legacy) != nil || legacy.Space != "" && legacy.Space != legacy.SpaceID {
+		if json.Unmarshal(raw, &legacy) != nil {
 			return nil, errDenied
+		}
+		if legacy.Space != "" {
+			if legacy.SpaceID != "" && legacy.SpaceID != legacy.Space {
+				return nil, errDenied
+			}
+			legacy.SpaceID = legacy.Space
+		}
+		if legacy.SpaceID == "" {
+			legacy.SpaceID = "main"
 		}
 		if legacy.Project != "" {
 			if !validCoordinate(legacy.Project) {
@@ -829,7 +923,7 @@ func (e *engine) recallRPC(ctx context.Context, raw json.RawMessage) (any, error
 		return e.recall(ctx, legacy.recallRequest)
 	}
 	var env entriesEnvelope
-	if json.Unmarshal(raw, &env) != nil || env.DatasetID != e.cfg.DatasetID || env.Visibility == "" {
+	if json.Unmarshal(raw, &env) != nil || env.DatasetID != cfg.DatasetID || env.Visibility == "" {
 		return nil, errDenied
 	}
 	a, err := e.entriesAccess(env)

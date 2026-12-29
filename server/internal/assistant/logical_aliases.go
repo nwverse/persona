@@ -57,7 +57,7 @@ func (s *Service) logicalSessionRoot(ctx context.Context, session string) string
 
 func (s *Service) explicitAssistantOwner(cfg Settings, sid string) string {
 	var dirMachine string
-	if d := s.directionOf(sid); d != nil && d.Outside == nil {
+	if d := s.directions().Of(sid); d != nil && d.Outside == nil {
 		dirMachine = d.MachineID
 	}
 	return logicalrow.ExplicitOwner(sid, cfg.Main, cfg.mainRouteMachine(), cfg.BackgroundSupervisor, cfg.BackgroundSupervisorMachineID, cfg.MachineID, dirMachine)
@@ -72,7 +72,7 @@ func (s *Service) listsAssistantSession(machine, sid string) bool {
 		return false
 	}
 	sess, listed := s.nodeSession(machine, sid)
-	return listed && (sess.Assistant || m.isAssistant(sess))
+	return listed && (sess.Assistant || fleetIsAssistant(m, sess))
 }
 
 func (s *Service) dedupeAssistantConversations(cfg Settings, rows []proto.Session) []proto.Session {
@@ -94,7 +94,7 @@ func (s *Service) historySession(ctx context.Context, machine, sid string) (prot
 	if s.devs != nil {
 		if c, ok := s.logicalHistory().PhysicalDevices().Session(machine, sid); ok {
 			if m, exists := s.fleetMachine(machine); exists {
-				c.Assistant = m.isAssistant(c)
+				c.Assistant = fleetIsAssistant(m, c)
 			}
 			return c, true
 		}
@@ -121,7 +121,7 @@ func (s *Service) historyEligible(ctx context.Context, machine, sid string) bool
 	}
 	if c, ok := s.durableHistory().Quiet(machine, sid); ok { // its machine lists it no more: judged as a listed one
 		m, known := s.fleetMachine(machine)
-		return c.PaneID == "" && (known && m.isAssistant(c) || !known && c.Assistant)
+		return c.PaneID == "" && (known && fleetIsAssistant(m, c) || !known && c.Assistant)
 	}
 	return sid == cfg.Main && machine == cfg.mainRouteMachine()
 }

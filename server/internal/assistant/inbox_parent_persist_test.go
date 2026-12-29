@@ -4,6 +4,8 @@ package assistant
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"net/http"
 	"testing"
 	"time"
@@ -23,35 +25,35 @@ func TestSetInboxParentWriteFailure(t *testing.T) {
 	if code := put(`{"kind":"inbox","id":"a"}`); code != http.StatusInternalServerError {
 		t.Fatalf("link with the store down: %d, want 500", code)
 	}
-	if p := h.Service.inbox.items["b"].Parent; p != nil || st.hasRow("b") {
+	if p := h.Service.inbox.look().Items()["b"].Parent; p != nil || st.hasRow("b") {
 		t.Fatalf("the failed link moved the item in memory or wrote a row: %+v", p)
 	}
 	st.failAll = false
-	if code := put(`{"kind":"inbox","id":"a"}`); code != 200 || h.Service.inbox.items["b"].Parent == nil || !st.saved("b") {
-		t.Fatalf("link retry: code=%d parent=%v saved=%v", code, h.Service.inbox.items["b"].Parent, st.saved("b"))
+	if code := put(`{"kind":"inbox","id":"a"}`); code != 200 || h.Service.inbox.look().Items()["b"].Parent == nil || !st.saved("b") {
+		t.Fatalf("link retry: code=%d parent=%v saved=%v", code, h.Service.inbox.look().Items()["b"].Parent, st.saved("b"))
 	}
 	st.failAll = true
 	if code := put(`null`); code != http.StatusInternalServerError {
 		t.Fatalf("clear with the store down: %d, want 500", code)
 	}
-	if h.Service.inbox.items["b"].Parent == nil {
+	if h.Service.inbox.look().Items()["b"].Parent == nil {
 		t.Fatal("the failed clear took the item off in memory")
 	}
 	st.failAll = false
-	if code := put(`null`); code != 200 || h.Service.inbox.items["b"].Parent != nil {
-		t.Fatalf("clear retry: code=%d parent=%+v", code, h.Service.inbox.items["b"].Parent)
+	if code := put(`null`); code != 200 || h.Service.inbox.look().Items()["b"].Parent != nil {
+		t.Fatalf("clear retry: code=%d parent=%+v", code, h.Service.inbox.look().Items()["b"].Parent)
 	}
 }
 
 // waitForItem polls until landed holds; landed nil waits for generation 2, which reveals two same-valued writes.
-func waitForItem(t *testing.T, h *inboxHub, id string, landed func(*InboxItem) bool) {
+func waitForItem(t *testing.T, h *inboxHub, id string, landed func(*record.InboxItem) bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		h.Service.inbox.mu.Lock()
-		it := h.Service.inbox.items[id]
-		good := (landed == nil && h.Service.inbox.mark[id] >= 2) || (landed != nil && it != nil && landed(it))
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Hold()
+		it := h.Service.inbox.look().Items()[id]
+		good := (landed == nil && h.Service.inbox.look().Marks()[id] >= 2) || (landed != nil && it != nil && landed(it))
+		h.Service.inbox.Release()
 		if good {
 			return
 		}
@@ -78,26 +80,26 @@ func storedParent(st *inboxMemStore, id string) string {
 func TestInboxRollbackSkipsReplacedItem(t *testing.T) {
 	for _, tc := range []struct {
 		name, id, method, path, body string
-		moved                        func(*InboxItem) bool
+		moved                        func(*record.InboxItem) bool
 	}{
-		{"parent", "b", "PUT", "/api/v1/inbox/b/parent", `{"kind":"inbox","id":"a"}`, func(it *InboxItem) bool { return it.Parent != nil }},
-		{"done", "s", "POST", "/api/v1/inbox/s/done", `{"done":true}`, func(it *InboxItem) bool { return it.DoneAt != nil }},
+		{"parent", "b", "PUT", "/api/v1/inbox/b/parent", `{"kind":"inbox","id":"a"}`, func(it *record.InboxItem) bool { return it.Parent != nil }},
+		{"done", "s", "POST", "/api/v1/inbox/s/done", `{"done":true}`, func(it *record.InboxItem) bool { return it.DoneAt != nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, st := newBulkFailHub(t)
 			mux := h.routes()
 			seedFailItems(h, "a", "b", "s")
-			old := h.Service.inbox.items[tc.id]
+			old := h.Service.inbox.look().Items()[tc.id]
 			st.failAll = true
 			st.failHook = func(id string) {
-				h.Service.inbox.mu.Lock()
-				h.Service.inbox.items[id] = mailItem(id, "shop@example.com", "Shop")
-				h.Service.inbox.mu.Unlock()
+				h.Service.inbox.Hold()
+				h.Service.inbox.look().Items()[id] = mailItem(id, "shop@example.com", "Shop")
+				h.Service.inbox.Release()
 			}
 			if code, _ := inboxCall(t, mux, tc.method, tc.path, tc.body); code != 500 {
 				t.Fatalf("the failed request: %d, want 500", code)
 			}
-			if newer := h.Service.inbox.items[tc.id]; !newer.Open() || tc.moved(newer) {
+			if newer := h.Service.inbox.look().Items()[tc.id]; !newer.Open() || tc.moved(newer) {
 				t.Fatalf("the rollback wrote onto the replacement item: %+v", newer)
 			}
 			if !tc.moved(old) {
@@ -113,16 +115,16 @@ func TestInboxBulkRollbackSkipsMovedItems(t *testing.T) {
 	h, st := newBulkFailHub(t)
 	mux := h.routes()
 	seedFailItems(h, "a", "b", "c")
-	oldB, oldC := h.Service.inbox.items["b"], h.Service.inbox.items["c"]
+	oldB, oldC := h.Service.inbox.look().Items()["b"], h.Service.inbox.look().Items()["c"]
 	st.fail = map[string]bool{"b": true, "c": true}
 	st.failHook = func(id string) {
-		h.Service.inbox.mu.Lock()
+		h.Service.inbox.Hold()
 		if id == "b" {
-			h.Service.inbox.items["b"] = mailItem(id, "shop@example.com", "Shop") // replaced
+			h.Service.inbox.look().Items()["b"] = mailItem(id, "shop@example.com", "Shop") // replaced
 		} else {
-			delete(h.Service.inbox.items, id) // forgotten
+			delete(h.Service.inbox.look().Items(), id) // forgotten
 		}
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Release()
 	}
 	_, out := inboxCall(t, mux, "POST", "/api/v1/inbox/bulk", `{"action":"done","ids":["a","b","c"]}`)
 	if got := jsonIDs(out["failed"]); len(got) != 2 || got[0] != "b" || got[1] != "c" {
@@ -131,11 +133,11 @@ func TestInboxBulkRollbackSkipsMovedItems(t *testing.T) {
 	if got := jsonIDs(out["ids"]); len(got) != 1 || got[0] != "a" {
 		t.Fatalf("ids = %v, want [a]", got)
 	}
-	if newer := h.Service.inbox.items["b"]; newer == nil || !newer.Open() || newer == oldB {
+	if newer := h.Service.inbox.look().Items()["b"]; newer == nil || !newer.Open() || newer == oldB {
 		t.Fatalf("the replacement for b was filed, lost or never installed: %+v", newer)
 	}
-	if h.Service.inbox.items["c"] != nil || h.Service.inbox.items["a"].Open() {
-		t.Fatalf("c was recreated or a stayed open: c=%+v a-open=%v", h.Service.inbox.items["c"], h.Service.inbox.items["a"].Open())
+	if h.Service.inbox.look().Items()["c"] != nil || h.Service.inbox.look().Items()["a"].Open() {
+		t.Fatalf("c was recreated or a stayed open: c=%+v a-open=%v", h.Service.inbox.look().Items()["c"], h.Service.inbox.look().Items()["a"].Open())
 	}
 	if oldB.DoneAt == nil || oldC.DoneAt == nil {
 		t.Fatal("the rollback rewound the loser pointers instead of leaving the failed marks on them")
@@ -145,27 +147,27 @@ func TestInboxBulkRollbackSkipsMovedItems(t *testing.T) {
 // A failed write must not rewind a newer state another request wrote on the same pointer while that request was
 // queued on b.saving — including two same-valued writes (two unlinks, two reopens), told apart by the generation.
 func TestInboxFailedWriteKeepsConcurrentRequest(t *testing.T) {
-	dismissed := func(it *InboxItem) bool { return it.DoneBy == "dismissed" }
+	dismissed := func(it *record.InboxItem) bool { return it.DoneBy == "dismissed" }
 	for _, tc := range []struct {
 		name, failID, firstMethod, firstPath, firstBody, secondMethod, secondPath, secondBody string
 		ids                                                                                   []string
 		seed                                                                                  func(h *inboxHub)
-		landed                                                                                func(*InboxItem) bool // nil: wait for generation 2 (same value twice)
+		landed                                                                                func(*record.InboxItem) bool // nil: wait for generation 2 (same value twice)
 		bulk                                                                                  bool
 		check                                                                                 func(t *testing.T, h *inboxHub)
 	}{
 		{"parent", "b", "PUT", "/api/v1/inbox/b/parent", `{"kind":"inbox","id":"a"}`,
 			"PUT", "/api/v1/inbox/b/parent", `{"kind":"inbox","id":"c"}`, []string{"a", "b", "c"}, nil,
-			func(it *InboxItem) bool { return it.Parent != nil && it.Parent.ID == "c" }, false,
+			func(it *record.InboxItem) bool { return it.Parent != nil && it.Parent.ID == "c" }, false,
 			func(t *testing.T, h *inboxHub) {
-				if p := h.Service.inbox.items["b"].Parent; p == nil || p.ID != "c" || storedParent(h.st, "b") != "c" {
+				if p := h.Service.inbox.look().Items()["b"].Parent; p == nil || p.ID != "c" || storedParent(h.st, "b") != "c" {
 					t.Fatalf("parent c did not survive: memory=%+v row=%q", p, storedParent(h.st, "b"))
 				}
 			}},
 		{"done", "s", "POST", "/api/v1/inbox/s/done", `{"done":true}`,
 			"POST", "/api/v1/inbox/s/done", `{"done":true,"dismiss":true}`, []string{"s"}, nil, dismissed, false,
 			func(t *testing.T, h *inboxHub) {
-				if it := h.Service.inbox.items["s"]; it.Open() || it.DoneBy != "dismissed" || h.st.done["s"] == nil {
+				if it := h.Service.inbox.look().Items()["s"]; it.Open() || it.DoneBy != "dismissed" || h.st.done["s"] == nil {
 					t.Fatalf("the dismissed file did not survive: %+v", it)
 				}
 			}},
@@ -173,32 +175,32 @@ func TestInboxFailedWriteKeepsConcurrentRequest(t *testing.T) {
 			"POST", "/api/v1/inbox/b/done", `{"done":true,"dismiss":true}`, []string{"a", "b"}, nil, dismissed, true,
 			func(t *testing.T, h *inboxHub) {
 				for _, id := range []string{"a", "b"} {
-					if h.Service.inbox.items[id].Open() || h.st.done[id] == nil {
+					if h.Service.inbox.look().Items()[id].Open() || h.st.done[id] == nil {
 						t.Fatalf("%s did not stay filed", id)
 					}
 				}
-				if h.Service.inbox.items["b"].DoneBy != "dismissed" {
-					t.Fatalf("b holds %q, want dismissed", h.Service.inbox.items["b"].DoneBy)
+				if h.Service.inbox.look().Items()["b"].DoneBy != "dismissed" {
+					t.Fatalf("b holds %q, want dismissed", h.Service.inbox.look().Items()["b"].DoneBy)
 				}
 			}},
 		{"unlink", "b", "PUT", "/api/v1/inbox/b/parent", `null`,
 			"PUT", "/api/v1/inbox/b/parent", `null`, []string{"a", "b"},
 			func(h *inboxHub) {
-				h.Service.inbox.items["b"].Parent = &InboxParent{Kind: ParentInbox, ID: "a", By: ParentByUser}
+				h.Service.inbox.look().Items()["b"].Parent = &record.InboxParent{Kind: ledger.ParentInbox, ID: "a", By: ledger.ParentByUser}
 			},
 			nil, false, func(t *testing.T, h *inboxHub) {
-				if h.Service.inbox.items["b"].Parent != nil || storedParent(h.st, "b") != "" {
-					t.Fatalf("the unlink was rewound: memory=%+v row=%q", h.Service.inbox.items["b"].Parent, storedParent(h.st, "b"))
+				if h.Service.inbox.look().Items()["b"].Parent != nil || storedParent(h.st, "b") != "" {
+					t.Fatalf("the unlink was rewound: memory=%+v row=%q", h.Service.inbox.look().Items()["b"].Parent, storedParent(h.st, "b"))
 				}
 			}},
 		{"reopen", "s", "POST", "/api/v1/inbox/s/done", `{"done":false}`,
 			"POST", "/api/v1/inbox/s/done", `{"done":false}`, []string{"s"},
 			func(h *inboxHub) {
 				t0 := time.Time{}
-				h.Service.inbox.items["s"].DoneAt, h.Service.inbox.items["s"].DoneBy = &t0, "user"
+				h.Service.inbox.look().Items()["s"].DoneAt, h.Service.inbox.look().Items()["s"].DoneBy = &t0, "user"
 			}, nil, false, func(t *testing.T, h *inboxHub) {
-				if !h.Service.inbox.items["s"].Open() || h.st.done["s"] != nil {
-					t.Fatalf("the reopen was rewound: %+v", h.Service.inbox.items["s"])
+				if !h.Service.inbox.look().Items()["s"].Open() || h.st.done["s"] != nil {
+					t.Fatalf("the reopen was rewound: %+v", h.Service.inbox.look().Items()["s"])
 				}
 			}},
 	} {

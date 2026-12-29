@@ -86,7 +86,7 @@ func checkMonthWindow(t *testing.T, name, utc, start, end string, days int) {
 			reads++
 			return now
 		}}
-		r, err := s.readUsage(name)
+		r, err := s.readUsage(name, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -172,6 +172,9 @@ func TestMonthToDateDiscovery(t *testing.T) {
 		tool := entry.(map[string]any)
 		props := tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
 		if field, ok := props["range"].(map[string]any); ok && slices.Contains(field["enum"].([]any), "month_to_date") {
+			if !slices.Contains(field["enum"].([]any), "yesterday") {
+				t.Errorf("%s missing yesterday", tool["name"])
+			}
 			if !slices.Contains(field["enum"].([]any), "last_month") {
 				t.Errorf("%s missing last_month", tool["name"])
 			}

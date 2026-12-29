@@ -4,9 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { appSocketReady, syncConversationFeatures, applyMachine, checkSocket, connect, disconnect, evaluateHubCompat, getState, onAppSocket, onHello, onPrivateUIStream, onHubEvent, onUIPlacementMessage, reconnectNow, refresh, refreshAssistant, refreshTodos, reset, send } from "./store";
 import { clientCompatRefusal, isWriteBlockedByCompat } from "./api";
 import { offlineNow } from "./feedback";
+import { resetRoster, setRoster } from "./managers";
 import { liveEntry, resetLive } from "./live";
 import { messageFeedback } from "./message-send";
 import { clientInstance } from "./device-id";
+import { CROSS_TAB_RELOAD_LOCK_KEY, RELOAD_LOCK_LEASE_MS, resetEdgeAuthForTests } from "./edge-auth";
+import { preserveForSignInReload, registerSignInPreserver, resetSignInPreservationForTests, signInPreservationState } from "./sign-in-preservation";
 
 let firstMessages: Promise<void> | undefined;
 let mainPending = false;
@@ -69,6 +72,7 @@ beforeEach(() => {
 
 afterEach(() => {
   reset();
+  resetRoster();
   resetLive();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -513,7 +517,7 @@ describe("a slow refresh() does not put back an older snapshot", () => {
     online([]);
     await settle();
     expect(fetched(fetcher)).not.toContain("/api/v1/todos");
-    held["/assistant"][0]({ main: "main", tasks_kernel: true });
+    held["/assistant"][0]({ main: "main" });
     await vi.advanceTimersByTimeAsync(4250);
     expect(fetched(fetcher)).not.toContain("/api/v1/tasks");
     expect(fetched(fetcher)).not.toContain("/api/v1/todos");
@@ -523,15 +527,50 @@ describe("a slow refresh() does not put back an older snapshot", () => {
     expect(fetched(fetcher)).not.toContain("/api/v1/todos");
   });
 
-  it("bounds discovery when a kernel profile arrives but the relay never advertises", async () => {
+  it("releases immediately on the first interval once the default manager roster entry is known without the contract", async () => {
     mainPending = true;
+    setRoster({ default: "assistant", managers: [{ id: "assistant", name: "assistant", online: true }] });
     const held = holdFetch(["/assistant", "/tasks"]);
     online([]);
-    held["/assistant"][0]({ main: "main", tasks_kernel: true });
-    await vi.advanceTimersByTimeAsync(7999);
-    expect(fetched(fetcher)).not.toContain("/api/v1/tasks");
+    held["/assistant"][0]({ main: "main" });
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
     await vi.advanceTimersByTimeAsync(1);
+    // The roster entry exists and omits the contract (hub omits false), so a legacy hub is known and does not wait
+    // through the second four-second interval.
+    expect(fetched(fetcher)).toContain("/api/v1/todos");
+    expect(fetched(fetcher)).not.toContain("/api/v1/tasks");
+  });
+
+  it("extends discovery only while the default manager roster entry has not arrived", async () => {
+    mainPending = true;
+    // No roster yet: the profile alone must not settle the contract status.
+    setRoster(null);
+    const held = holdFetch(["/assistant", "/tasks"]);
+    online([]);
+    held["/assistant"][0]({ main: "main" });
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    // The roster arrives without the contract: the next interval releases to legacy.
+    setRoster({ default: "assistant", managers: [{ id: "assistant", name: "assistant", online: true }] });
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(fetched(fetcher)).toContain("/api/v1/todos");
+    expect(fetched(fetcher)).not.toContain("/api/v1/tasks");
+  });
+
+  it("keeps waiting while the default manager is offline in the roster", async () => {
+    mainPending = true;
+    // The hub sends no task flags for a disconnected manager, so the entry says nothing about its contract yet.
+    setRoster({ default: "assistant", managers: [{ id: "assistant", name: "assistant", online: false }] });
+    const held = holdFetch(["/assistant", "/tasks"]);
+    online([]);
+    held["/assistant"][0]({ main: "main" });
+    await vi.advanceTimersByTimeAsync(4250);
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    last().push({ type: "features_changed", features: ["tasks_contracts_v1"] });
+    await settle();
     expect(fetched(fetcher)).toContain("/api/v1/tasks");
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
   });
 
   it("bounds the wait for an older hub and drops a deferred read at logout", async () => {
@@ -1458,6 +1497,39 @@ describe("resumed hello requires the same non-empty stream (I8_ResumedNeedsCurso
       expect(query.get("event_seq")).toBe("7");
     } finally {
       off();
+    }
+  });
+
+  it("clears the edge-auth reload lock and notifies recovery on WebSocket hello", () => {
+    const storageMap = new Map<string, string>([
+      ["persona.token", "tok"],
+      [CROSS_TAB_RELOAD_LOCK_KEY, JSON.stringify({ owner: "peer-tab", nonce: "n-1", at: Date.now(), expiresAt: Date.now() + RELOAD_LOCK_LEASE_MS })],
+    ]);
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => void storageMap.set(k, v),
+      removeItem: (k: string) => void storageMap.delete(k),
+    });
+    vi.stubGlobal("window", {
+      setTimeout: (f: () => void, ms: number) => setTimeout(f, ms),
+      clearTimeout: (t: number) => clearTimeout(t),
+      dispatchEvent,
+    });
+    const unregister = registerSignInPreserver({ hasWork: () => true });
+    try {
+      expect(preserveForSignInReload()).toBe(false);
+      expect(signInPreservationState().required).toBe(true);
+
+      online();
+
+      expect(signInPreservationState().required).toBe(false);
+      expect(storageMap.has(CROSS_TAB_RELOAD_LOCK_KEY)).toBe(false);
+      expect(dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "persona:edge-auth-recovered" }));
+    } finally {
+      unregister();
+      resetSignInPreservationForTests();
+      resetEdgeAuthForTests(null);
     }
   });
 });

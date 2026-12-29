@@ -66,7 +66,7 @@ func (h *Hub) artifactErr(w http.ResponseWriter, r *http.Request, status int, co
 // for every owner artifact endpoint (no master token, no node/link, no manager/assistant,
 // no extension, no watch/scoped/readonly/pair tokens, on both single-user and registered hubs).
 func (h *Hub) admitArtifactHumanOwner(r *http.Request) (db.ArtifactHumanCaller, *db.DB, error) {
-	if h.isMember() || forwardedLocal(r) {
+	if h.peerComponent().IsMember() || forwardedLocal(r) {
 		return db.ArtifactHumanCaller{}, nil, db.ErrOwnerAdmission
 	}
 	p, ok := r.Context().Value(principalKey{}).(principal)
@@ -391,7 +391,7 @@ func (h *Hub) artifactInteractionGate(w http.ResponseWriter, r *http.Request, in
 
 	// If the interaction is currently tracked in fleetCache and its manager is online,
 	// let fleet_link.go forward the resolution so the waiting question card resolves cleanly.
-	_, pending := h.pendingInteraction(interactionID)
+	_, pending := h.reported.cards.Find(interactionID)
 	if pending && draft.SourceManager != "" && h.busConnOf(draft.SourceManager) != nil {
 		return false
 	}

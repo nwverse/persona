@@ -46,7 +46,7 @@ func TestIdleAgentIsClosed(t *testing.T) {
 		t.Fatalf("the todo lost its agent: %+v", a)
 	}
 	off := 0
-	setSettings(t, s, func(v *Settings) { v.IdleCloseHours = &off })
+	setSettings(t, s, func(v *Settings) { v.Closing.SetIdleHours(off) })
 	seen[[2]string{"box", "free"}] = time.Now().Add(-100 * time.Hour)
 	s.closeIdleAgents(ctx, refused, nil, seen)
 	assertFakeRetired(t, f, "free")
@@ -131,7 +131,7 @@ func TestDoneCloseOpenTodoGateRefusesUnsafeSessions(t *testing.T) {
 			assertFakeRetired(t, f)
 			if !tc.missing {
 				s.orphanWatch(t.Context(), now.Add(time.Minute))
-				if o, ok := s.orphanOf(todo.ID); ok {
+				if o, ok := s.orphans.Snapshot(todo.ID); ok {
 					t.Fatalf("the still-running Agent was reported as an orphan: %+v", o)
 				}
 			}
@@ -172,7 +172,7 @@ func TestDoneCloseOnParkedTodoLeavesNoOrphan(t *testing.T) {
 	f.setSessions("box", row)
 	s.orphanWatch(ctx, now.Add(3*time.Minute))
 	cur, _ := s.openTodoOfAgent("box", "session-a")
-	if o, ok := s.orphanOf(todo.ID); ok {
+	if o, ok := s.orphans.Snapshot(todo.ID); ok {
 		t.Fatalf("orphan watch recorded a false orphan: %+v", o)
 	}
 	if sig, ok := s.orphanSignal(cur); ok {

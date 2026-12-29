@@ -89,7 +89,11 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.extensions.stats.redact = h.redactOwnSecrets
 	h.startTokenRecord(ctx) // before any extension starts with a token (extension_scopes.go)
 	h.startConnectors(ctx)  // the extensions' connectors join here (attachExtensions)
-	h.startRecordingBridges()
+	if h.opts.Runtime != nil {
+		if admission := h.opts.Runtime.Start(); admission != nil {
+			h.opts.AudioStreamAdmission = admission
+		}
+	}
 	h.startExtensions(ctx)
 	h.startSpacesMigration(ctx) // existing users only; an installed/disabled choice wins
 	h.startSubscriptions(ctx)   // after the connectors it pulls from
@@ -162,11 +166,8 @@ func (h *Manager) shutdown() {
 		h.DrainExtensions(context.Background(), ExtensionDrainRequest{Reason: "manager_shutdown", TimeoutMS: int(shutdownDrainGrace.Milliseconds())})
 	}
 	h.stopExtensions()
-	h.closeSessionBridge()
-	h.closeAudioBridge()
-	h.closeTranscriptionBridge()
-	if h.opts.RecordingRuntime != nil {
-		h.opts.RecordingRuntime.CloseCandidateCapture()
+	if h.opts.Runtime != nil {
+		h.opts.Runtime.Close()
 	}
 	h.stopCollab() // the group turns in flight (collab_host.go)
 	if h.schedules != nil {
@@ -325,7 +326,7 @@ func (h *Manager) SocketRelay(options Options) *Manager {
 	}
 	stopped := make(chan struct{})
 	close(stopped)
-	return &Manager{opts: options, stopped: stopped, cfg: &Config{}, guestDM: guestdm.NopService{}}
+	return &Manager{opts: options, stopped: stopped, cfg: &Config{}, guestDM: guestdm.NewRegistry(nil)}
 }
 
 // assistantSocket hands one of assistantwire.SocketRoutes to the assistant in this process (Options.AssistantSocket).
@@ -939,7 +940,7 @@ func (h *Manager) report() extwire.Report {
 				r.PushGradingExtensions = append(r.PushGradingExtensions, p.Record.ID)
 			}
 			hp := ps.get(p.Record.ID)
-			if hp != nil && hp.kind == "voice" {
+			if hp != nil && len(p.Manifest.Items("voice")) != 0 {
 				r.VoiceExtensions = append(r.VoiceExtensions, p.Record.ID)
 			}
 			if hp == nil || hp.proc == nil || hp.proxy == nil {
@@ -950,7 +951,6 @@ func (h *Manager) report() extwire.Report {
 			}
 		}
 		slices.Sort(r.PushGradingExtensions)
-		slices.Sort(r.VoiceExtensions)
 		r.Modules = h.reportModules() // the modules approved installed extensions supply (module_providers.go)
 	}
 	for _, m := range h.machinesNow() {
@@ -1234,21 +1234,9 @@ func (h *Manager) extensionLooks() []extwire.LookPackage {
 			return
 		}
 		for _, l := range p.Manifest.Looks() {
-			files := map[string][]byte{}
-			ok := true
-			for _, f := range l.Files() {
-				b, err := extension.ReadLookFile(p.Dir, f)
-				if err == nil && strings.HasSuffix(f, ".svg") {
-					b, err = extension.CleanSVG(b)
-				}
-				if err != nil {
-					h.logf("look %s of %s left out: %s: %v", l.ID, p.Record.ID, f, err)
-					ok = false
-					break
-				}
-				files[f] = b
-			}
-			if !ok {
+			files, err := extension.ReadLookPackageFiles(l, p.Dir)
+			if err != nil {
+				h.logf("look %s of %s left out: %v", l.ID, p.Record.ID, err)
 				continue
 			}
 			item, _ := json.Marshal(l)

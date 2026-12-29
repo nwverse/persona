@@ -101,8 +101,6 @@ describe("folding the whole sidebar", () => {
     setPageShown("home", true);
     setPageShown("inbox", true);
     setPageShown("todos", true);
-    // #45073 keeps the everyday pages in the list by default; tuck the pages used now and then under More explicitly
-    for (const k of ["routines", "kb", "machines", "settings"]) setPageShown(k, false);
     act(() => root.render(<SidebarRail route={{ name: "settings" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     const links = [...host.querySelectorAll("nav a")].map((a) => a.getAttribute("aria-label"));
@@ -638,6 +636,7 @@ describe("the main conversation: Persona chats' first row, pinned (the owner, 20
   });
 
   it("stays on show however「Persona 对话」and Agents are folded", async () => {
+    await withAgent();
     await load();
     act(() => button("Persona 对话")!.click());
     act(() => button("Agents")!.click());

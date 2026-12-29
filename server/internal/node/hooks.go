@@ -436,7 +436,7 @@ func (n *Node) dispatchReadonlyClassifier(ctx context.Context, sid string, fallb
 		if !valid {
 			return false, false
 		}
-		return secgate.MatchDispatchReadonlyPrefix(cfg.Policy.ReadOnlyCLIPrefixes, cmd, args)
+		return secgate.MatchDispatchReadonlyPolicy(cfg.Policy, cmd, args, localProgram)
 	}
 }
 
@@ -604,9 +604,7 @@ func (n *Node) paneCaller(pane string) string {
 	if id := n.sessionOfPane(pane); id != "" {
 		return id
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.panes.Session(pane)
+	return n.panes.View().Session(pane)
 }
 
 func (n *Node) replay() *hooks.Replay {
@@ -633,7 +631,7 @@ func (n *Node) observeReplay(req sockRequest, in hookInput, at time.Time) (strin
 	stopSig := n.hooks.Record(req, in, at)
 	if !req.ReportOnly {
 		if paneKindOK(n, req.Pane) && !n.ahead.PaneTaken(req.Pane) {
-			n.bindPane(req.Pane, sid)
+			n.bindPaneSeen(req.Pane, sid, func() time.Time { return at })
 		}
 	}
 	n.rememberTranscript(in)

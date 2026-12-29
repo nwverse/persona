@@ -6,7 +6,7 @@ import { MODULES } from "../../modules";
 import { requestedModelsPage } from "../settings/models-pages";
 import type { Tab } from "../settings/nav";
 import { SEARCH_INDEX, searchSettings, type SearchGroup } from "../settings/search";
-import { searchV2Settings, V2_EXTRA_SEARCH } from "./registry";
+import { detectModifiedCategories, searchV2Settings, V2_EXTRA_SEARCH } from "./registry";
 
 // The rendered owners in CategoryContent and its pages, independent of the compatibility map.
 // Include unchanged routes so a new indexed address requires an explicit ownership decision.
@@ -23,7 +23,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["general", { category: "safety" }, ["outward-confirmation"]],
   ["appearance", { category: "appearance" }, [
     "appearance", "theme", "surface-style", "theme-color", "reply-highlight", "extension-theme", "typography", "text-size", "chat-width", "chat-composer-width", "tray-height", "font",
-    "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "directions-max-visible", "directions-order", "sidebar-time-sort", "phone-nav", "turn-loading",
+    "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "directions-order", "sidebar-time-sort", "phone-nav", "turn-loading",
     "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "nav-rail-side",
   ]],
   ["persona", { category: "automation" }, [
@@ -40,12 +40,12 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     // where upstream keeps appending anchors, so those appends merge without touching this block.
     "accept-goal-landing-check", "accept-unlanded-followup", "handoff-requires-structure",
     "stale-todo-enabled", "stale-todo-after-minutes", "stale-todo-brief-after-minutes", "stale-todo-owner-after-minutes",
+    "main-compact-window", "idle-auto-compact", "idle-release",
   ]],
-  ["persona", { category: "models" }, ["main-compact-window", "idle-auto-compact", "agy-idle-auto-compact", "idle-release"]],
   ["persona", { category: "safety" }, [
     "coding-agent-permission", "coding-agent-role-permissions", "agent-approval-routing", "default-permissions", "readonly-mode", "approval-mirror-main", "rule-suggestions", "owner-reply-approval", "standing-authorizations",
   ]],
-  ["persona", { category: "memory" }, ["knows", "memory-dreaming", "standing-memory", "direction-notes", "task-lessons"]],
+  ["persona", { category: "memory" }, ["knows", "memory-dreaming", "memory-turn-display", "standing-memory", "direction-notes", "task-lessons"]],
   ["persona", { category: "repositories" }, ["repositories", "repository-mirror-defaults"]],
   ["persona", { category: "skills" }, ["skills"]],
   ["persona", { category: "assistant" }, ["runs-on", "runs-on-machine", "runs-on-cwd"]],
@@ -76,6 +76,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ]],
   ["labs", { category: "labs" }, [
     "labs", "verify-drawer-lab", "review-report-lab", "readable-work-rows-lab", "session-insights-lab",
+    "main-tray-exclude-directions-lab",
     "meeting-auto-join-lab",
     "online-meetings-lab",
     "task-detail-tabs-lab",
@@ -85,7 +86,6 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "configuration-assistant-agents-highlights-agents_highlights",
     "configuration-sidebar-keep-place-keep_place",
     "configuration-kb-topic-tree-topic_tree",
-    "configuration-assistant-health-strength-atlas-health_strength_atlas",
     "configuration-terminal-local-output-local_output",
     "health-main-chat-lab",
   ]],
@@ -191,5 +191,50 @@ describe("Settings v2 search destinations", () => {
       verifyResult(group!, { category: "models" });
       expect(requestedModelsPage("", `#${entry.anchor}`, null)).toBe(entry.modelsPage);
     }
+  });
+
+  it("keeps legacy compaction search on persona while routing Settings v2 search and Modified-only to Automation", () => {
+    const compactionAnchors = [
+      "main-compact-window",
+      "idle-auto-compact",
+      "idle-release",
+    ] as const;
+
+    for (const anchor of compactionAnchors) {
+      const entry = SEARCH_INDEX.find((item) => item.anchor === anchor)!;
+      expect(searchSettings(entry.group).groups, anchor).toContainEqual(expect.objectContaining({ tab: "persona", anchor }));
+      expect(searchV2Settings(entry.group, false, true, false, null).items, anchor).toContainEqual(
+        expect.objectContaining({ category: "automation", anchor }),
+      );
+      expect(
+        searchV2Settings(entry.group, false, true, false, null).items.some(
+          (item) => item.category === "models" && item.anchor === anchor,
+        ),
+        anchor,
+      ).toBe(false);
+    }
+
+    const onModified = detectModifiedCategories({ main_compact_window: 250_000 }, false);
+    expect(onModified.has("automation")).toBe(true);
+    expect(onModified.has("models")).toBe(false);
+
+    for (const customized of [
+      { main_compact_window: 0 },
+      { idle_auto_compact: false },
+      { idle_auto_compact_minutes: 45 },
+      { idle_auto_compact_tokens: 450_000 },
+      { idle_release_minutes: 35 },
+    ]) {
+      const set = detectModifiedCategories(customized, false);
+      expect(set.has("automation"), JSON.stringify(customized)).toBe(true);
+      expect(set.has("models"), JSON.stringify(customized)).toBe(false);
+    }
+    expect(detectModifiedCategories({
+      main_compact_window: 400_000,
+      idle_auto_compact: true,
+      idle_auto_compact_minutes: 30,
+      idle_auto_compact_tokens: 300_000,
+      idle_release_minutes: 20,
+    }, false).has("automation")).toBe(false);
   });
 });

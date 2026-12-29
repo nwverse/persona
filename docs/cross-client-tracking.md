@@ -19,6 +19,8 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [mobile-chats-first](#mobile-chats-first) | `P2` | `feature` | `n/a` | `n/a` | `experiment` | `experiment` | `experiment` |
+| [inbox-twin-computer-and-retry](#inbox-twin-computer-and-retry) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [workspace-project-groups](#workspace-project-groups) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [orca-bot-rows](#orca-bot-rows) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `gap` |
 | [reply-visualizations](#reply-visualizations) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
@@ -95,8 +97,53 @@
 | [main-background-to-notifications](#main-background-to-notifications) | `P1` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `experiment` |
 | [plan-owner-confirm-unverified](#plan-owner-confirm-unverified) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [queued-model-change](#queued-model-change) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
+| [decision-reply-images](#decision-reply-images) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
+| [partial-plan-dismissal](#partial-plan-dismissal) | `P2` | `sync-fix` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
+| [assistant-computer-migration](#assistant-computer-migration) | `P1` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `gap` |
+| [passed-up-conversation-cards](#passed-up-conversation-cards) | `P1` | `sync-fix` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 
 ## Item profiles
+
+### mobile-chats-first
+
+**Title:** Mobile Chats first layout trial (follow iOS) · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Offer an opt-in, device-local Chats first toggle in Labs that resumes Main Chat or the last selected conversation, draft and reading position without mutating shared navigation layout, console templates, shared pins or Messages placement.
+   - Open full-width conversation history from the two-stroke history button or leading-edge swipe over a stationary chat, keeping Main Chat separate from Pinned and Recent chats with search and New Chat.
+   - Provide the Chats-to-More bottom strip with up to four editable shortcuts (drag and tap-based editing, Done to commit, Cancel/interruption/owner change to discard), keeping Agents reachable in More and restoring the previous layout when turned off.
+2. **Impact**: Mobile users on Android and HarmonyOS cannot yet try the iOS conversation-first phone layout and editable More shortcut bar, leaving mobile UX trials fragmented across platforms.
+3. **Rollout**: Device-local opt-in Labs trial (default off). Turning it off restores the previous navigation layout without changing server state or shared sidebar preferences.
+4. **Client status**:
+   - **Server** (`n/a`): Device-local mobile shell presentation trial; adds no server routes, wire fields or shared profile writes.
+   - **Web** (`n/a`): Web shipped its own default chat-first home screen and progressive Agents sidebar disclosure separately (#48955); this entry tracks the mobile device-local Chats first trial aligned to iOS.
+   - **iOS** (`experiment`): Opt-in iPhone trial behind Settings › About & Labs › Labs › This Device › Chats first (#42803, #43491): resumes conversations over a stationary chat with full-width history, editable up-to-four-shortcut More strip and reversible rollback.
+   - **Android** (`experiment`): Opt-in Android compact-phone trial behind Settings › Labs › This device › Chats first (#49077, #49136, #49172, following iOS #42803/#43491): live light/dark/reduced-motion preview, pairing/assistant-scoped chat/draft/reading resume, full-screen stationary-chat history with custom groups and pinned Unpin-only swipe guard, editable up-to-four-shortcut More strip (drag and tap), direct Labs/About access in Settings, and lossless rollback.
+   - **Harmony** (`experiment`): Opt-in HarmonyOS compact-phone trial behind Settings › Labs › This Device › Chats first (#49078, following iOS #42803/#43491): scoped chat/draft/reading resume, full-screen stationary-chat history with pinned Unpin-only swipe guard, editable up-to-four-shortcut More strip and lossless rollback. Host/domain tests pass; DevEco API 26 HAP build and device light/dark verification remain pending SDK/device access.
+5. **Exit bar**: Android and HarmonyOS ship the opt-in device-local Chats first trial matching the iOS reference contract (history layer, stationary chat, four-shortcut More bar, reversible rollback) with light/dark verification.
+6. **Evidence**:
+   - Issues: [#42803](https://github.com/nwverse/persona/issues/42803), [#43491](https://github.com/nwverse/persona/issues/43491), [#48955](https://github.com/nwverse/persona/issues/48955), [#49077](https://github.com/nwverse/persona/issues/49077), [#49078](https://github.com/nwverse/persona/issues/49078), [#49136](https://github.com/nwverse/persona/issues/49136), [#49172](https://github.com/nwverse/persona/issues/49172)
+   - Paths: `docs/design/DESIGN_SYSTEM.md`, `apple/Persona/App/PhoneChatResume.swift`, `apple/Persona/DesignSystem/PhoneChats.swift`, `apple/Persona/DesignSystem/ShellTabBar.swift`, `apple/Persona/Views/Settings/LabsSettingsView.swift`, `apple/Persona/Views/Shell/MoreTab.swift`, `apple/Persona/Views/Shell/PhoneBarEditor.swift`, `apple/Persona/Views/Shell/PhoneChatTabs.swift`, `android/core/domain/src/main/kotlin/persona/core/domain/navigation/PhoneChatNavigation.kt`, `android/core/designsystem/src/main/kotlin/persona/core/designsystem/PhoneChatsComponents.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/PhoneChatResume.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/PhoneChatsHistory.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/LabsScreen.kt`, `android/app/src/main/java/persona/android/ui/PhoneChatsShell.kt`, `android/app/src/main/java/persona/android/ui/Root.kt`, `harmony/entry/src/main/ets/core/PhoneChats.ts`, `harmony/entry/src/main/ets/models/PhoneChatsController.ets`, `harmony/entry/src/main/ets/components/settings/PhoneFirstTrialViews.ets`, `harmony/entry/src/main/ets/components/LabsSettingsPage.ets`
+
+### inbox-twin-computer-and-retry
+
+**Title:** Choose a computer for the AI twin and retry failed Inbox items · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Offer a computer and its connection status in AI twin settings, with a choice to follow the assistant default.
+   - Show Retry failed only for failed items in view or in the selection. Keep requests scoped to their manager.
+2. **Impact**: People using multiple computers can keep Inbox processing available and recover failed items together.
+3. **Rollout**: An unset computer follows the assistant default. Older clients can still retry individual items.
+4. **Client status**:
+   - **Server** (`shipped`): PR 1a adds live settings, owner confirmation, physical failover and visibility-checked bulk retry.
+   - **Web** (`shipped`): PR 1a adds the computer selector and contextual retry actions.
+   - **iOS** (`shipped`): Native AI twin settings include a computer picker. Selection mode retries failed items by manager and asks first from ten items.
+   - **Android** (`gap`): A follow-up slice will add native settings and bulk retry.
+   - **Harmony** (`shipped`): Native AI twin settings include a computer picker with assistant-default fallback (#47998). Inbox selection mode retries failed items scoped by manager with confirmation from ten items (#48002).
+5. **Exit bar**: Each client can select or reset the computer and retry only eligible failed items.
+6. **Evidence**:
+   - Issues: [#45607](https://github.com/nwverse/persona/issues/45607)
+   - Paths: `server/internal/extmgr/inbox_twin_settings.go`, `server/internal/assistant/inbox_bulk.go`, `web/src/views/settings/InboxTwinSettings.tsx`, `web/src/views/inbox/InboxList.tsx`, `apple/Persona/Views/Settings/InboxTwinSettingsModel.swift`, `apple/Persona/Views/Settings/InboxTwinSettingsView.swift`, `apple/Persona/App/InboxBulk.swift`, `apple/Persona/App/InboxStore.swift`, `apple/Persona/Views/Inbox/InboxProjection.swift`, `apple/Persona/Views/Inbox/InboxView.swift`, `apple/Shared/InboxModels.swift`, `harmony/entry/src/main/ets/core/InboxTwinSettings.ts`, `harmony/entry/src/main/ets/components/settings/InboxTwinSettingsPage.ets`, `harmony/entry/src/main/ets/core/InboxBulkRetry.ts`, `harmony/entry/src/main/ets/models/InboxWorkspace.ets`, `harmony/entry/src/main/ets/components/InboxWorkspacePage.ets`
 
 ### workspace-project-groups
 
@@ -1455,11 +1502,11 @@
    - **iOS** (`shipped`): Unified instant Pin / Unpin on iPhone and iPad; deleted `DirectionMembershipSheet` / `DirectionRowIndicator` / `MoveToMenu`, removed All Chats `Directions Only` filter and role-confirmation dialogs, and gated disclosure chevrons and task-board columns on open tasks (#31365, #44883).
    - **Android** (`shipped`): Unified instant Pin / Unpin; deleted `DirectionMembershipSheet`, `DirectionActionConfirmDialog`, and `MoveToDirectionSheet`, removed inline badges and All Chats `Directions` filter, gated disclosure on tasks, and preserved Core UI Governance visibility bindings (#31372, #44895, #44921).
    - **Harmony** (`shipped`): Unified instant Pin / Unpin in a single `Pinned` section; deleted `DirectionMembershipSheet`, retired direction-filing menus/badges/filter chip, and filtered taskless pinned chats from task-board groupings (#31350, #44850).
-   - **Desktop**: Standalone macOS retired inline direction badges and aligned Loom sidebar disclosure and Pin / Unpin (#31365, #44883). Electron follows Web (#31358, #44914).
+   - **Desktop**: Electron follows Web (#31358, #44914). The former Loom-based standalone macOS client was removed in #45641.
 5. **Exit bar**: All clients expose unified instant Pin / Unpin without manual direction-filing UI, unpinning preserves live side supervision, and legacy hubs/clients continue to interoperate during rolling upgrades.
 6. **Evidence**:
-   - Issues & PRs: [#31269](https://github.com/nwverse/persona/issues/31269), [#32533](https://github.com/nwverse/persona/issues/32533), [#44826](https://github.com/nwverse/persona/issues/44826), [#44914](https://github.com/nwverse/persona/pull/44914), [#44883](https://github.com/nwverse/persona/pull/44883), [#44895](https://github.com/nwverse/persona/pull/44895), [#44921](https://github.com/nwverse/persona/pull/44921), [#44850](https://github.com/nwverse/persona/pull/44850)
-   - Paths: `server/internal/assistant/convpins/integration/service_test.go`, `server/internal/assistant/convpins/integration/postgres_test.go`, `web/src/views/SidebarConversationPins.test.tsx`, `apple/PersonaTests/ConversationPinsTests.swift`, `apple/Mac/Tests/PersonaMacLoomTests/ConversationSidebarTests.swift`, `android/core/data/src/test/kotlin/persona/core/data/AssistantConversationPinsTest.kt`, `harmony/tests/conversation-pins.test.mjs`
+   - Issues: [#31269](https://github.com/nwverse/persona/issues/31269), [#32533](https://github.com/nwverse/persona/issues/32533), [#44826](https://github.com/nwverse/persona/issues/44826), [#44914](https://github.com/nwverse/persona/issues/44914), [#44883](https://github.com/nwverse/persona/issues/44883), [#44895](https://github.com/nwverse/persona/issues/44895), [#44921](https://github.com/nwverse/persona/issues/44921), [#44850](https://github.com/nwverse/persona/issues/44850)
+   - Paths: `server/internal/assistant/convpins/integration/service_test.go`, `server/internal/assistant/convpins/integration/postgres_test.go`, `web/src/views/SidebarConversationPins.test.tsx`, `apple/PersonaTests/ConversationPinsTests.swift`, `android/core/data/src/test/kotlin/persona/core/data/AssistantConversationPinsTest.kt`, `harmony/tests/conversation-pins.test.mjs`
 
 ### new-conversation-call
 
@@ -1520,7 +1567,7 @@
 5. **Exit bar**: Every client offers upcoming meetings, joining now, booking one meeting or a series, and the bookings list against the generic API.
 6. **Evidence**:
    - Issues: [#33037](https://github.com/nwverse/persona/issues/33037), [#33038](https://github.com/nwverse/persona/issues/33038), [#33039](https://github.com/nwverse/persona/issues/33039), [#35367](https://github.com/nwverse/persona/issues/35367), [#37919](https://github.com/nwverse/persona/issues/37919)
-   - Paths: `schema/wire/meetings.schema.json`, `server/internal/meetings/bookings.go`, `server/internal/meetingwire/provider.go`, `server/internal/modules/lark/meetingbot/meeting_provider.go`, `harmony/entry/src/main/ets/models/MeetingsWire.ets`, `harmony/entry/src/main/ets/core/MeetingsBooking.ts`, `harmony/entry/src/main/ets/models/MeetingsBookingModel.ets`, `harmony/entry/src/main/ets/components/KnowledgeWorkspacePage.ets`, `harmony/entry/src/main/ets/components/MeetingsBookingSection.ets`, `harmony/entry/src/ohosTest/ets/test/MeetingsAutoJoinBotE2E.test.ets`
+   - Paths: `schema/wire/meetings.schema.json`, `server/internal/meetings/bookings.go`, `server/internal/meetingwire/provider.go`, `server/internal/modules/lark/meetingbot/meeting_provider.go`, `harmony/entry/src/main/ets/models/MeetingsWire.ets`, `harmony/entry/src/main/ets/core/MeetingsBooking.ts`, `harmony/entry/src/main/ets/models/MeetingsBookingModel.ets`, `harmony/entry/src/main/ets/components/KnowledgeWorkspacePage.ets`, `harmony/entry/src/ohosTest/ets/test/MeetingsAutoJoinBotE2E.test.ets`
 
 ### meetings-auto-join-rules
 
@@ -1663,3 +1710,85 @@
 6. **Evidence**:
    - Issues: [#38181](https://github.com/nwverse/persona/issues/38181), [#38215](https://github.com/nwverse/persona/issues/38215), [#38280](https://github.com/nwverse/persona/issues/38280), [#38346](https://github.com/nwverse/persona/issues/38346), [#38360](https://github.com/nwverse/persona/issues/38360), [#38384](https://github.com/nwverse/persona/issues/38384)
    - Paths: `integrations/antigravity/src/pending-model.ts`, `server/internal/node/runtimes_events.go`, `web/src/lib/session-panel.ts`, `web/src/lib/session-models.ts`, `apple/Persona/Views/Chat/SessionModes.swift`, `apple/Persona/App/AppModel+QueuedModel.swift`, `harmony/entry/src/main/ets/core/QueuedModelChange.ts`, `harmony/entry/src/main/ets/models/SessionComposerModes.ets`, `harmony/entry/src/main/ets/components/SessionComposerModeChip.ets`, `harmony/entry/src/main/ets/components/AssistantModelSheet.ets`, `harmony/tests/wave108-queue.mjs`
+
+### decision-reply-images
+
+**Title:** Support image attachments in Needs-you decision custom replies · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Check `hello.features` for `decision_reply_images` before offering image attachments in a Needs-you decision custom reply composer.
+   - Send validated, scaled `images` (`[{mime, data, name?}]`) on `POST /api/v1/todos/{id}/asks/{ask}/answer` (or `/tasks/{id}/asks/{ask}/answer` / `POST /api/v1/assistant/conversations/{id}/route`), supporting image-only or text+image replies.
+   - Show thumbnail preview, preparing state, and removal before send, and retain draft + images on recoverable failures.
+2. **Impact**: People answering a Needs-you decision card in their own words can attach screenshots or reference images directly without leaving the card.
+3. **Rollout**: Gated on `decision_reply_images` advertised by the Hub when all connected managers support it. Older managers reject image-bearing replies fail-closed with `501 decision_reply_images_unsupported` (`delivered: "none"`); image-less replies stay unchanged.
+4. **Client status**:
+   - **Server** (`shipped`): Accepts `images` on `TodoAskAnswer` and conversation route decision answers, validates against Hub image limits, persists in `decision_images` under the `reply:` namespace, enforces replay digest matching, and forwards images to live/resumed/successor Agents and supervisor handoffs (#45841).
+   - **Web** (`shipped`): Supports clipboard paste, drag-and-drop, opt-in file picker (`core/conversation.decision-reply-images`, default hidden), thumbnail preview/removal, and image-only or text+image sends in `DecisionReply.tsx` (#45841).
+   - **iOS** (`gap`): Decision custom reply UI still accepts text only; generated `TodoAskAnswer.images` wire field is available.
+   - **Android** (`gap`): Decision custom reply UI still accepts text only; generated `TodoAskAnswer.images` wire field is available.
+   - **Harmony** (`gap`): Decision custom reply UI still accepts text only; generated `TodoAskAnswer.images` wire field is available.
+5. **Exit bar**: Every client supporting Needs-you custom replies allows attaching scaled images when `decision_reply_images` is advertised.
+6. **Evidence**:
+   - Issues: [#45841](https://github.com/nwverse/persona/issues/45841)
+   - Paths: `schema/wire/todo-view.schema.json`, `server/internal/assistant/task/taskapp/decision_reply_images.go`, `server/internal/hub/httpauth/side_images.go`, `web/src/views/assistant/DecisionReply.tsx`, `web/src/views/assistant/DecisionReply.images.test.tsx`
+
+### partial-plan-dismissal
+
+**Title:** Dismiss remaining tasks on a partially started plan · **Priority:** `P2` · **Kind:** `sync-fix`
+
+1. **Client changes** (`sync-fix`):
+   - Keep a started plan actionable while a task has `permission_deferred`, even with an existing to-do ID.
+   - Accept the settled plan as started and preserve the tasks already running.
+2. **Impact**: Owners can clear a blocked plan without stopping work or closing a to-do.
+3. **Rollout**: Uses the existing dismissal route. Older servers may return the unchanged partial plan, which stays pending.
+4. **Client status**:
+   - **Server** (`shipped`): Versioned dismissal and withdrawal skip deferred tasks, and the feed carries the settled plan.
+   - **Web** (`shipped`): The dismissal button shows the number of deferred tasks.
+   - **iOS** (`shipped`): The existing plan footer and store already support dismissal on pending plans.
+   - **Android** (`shipped`): Both card styles use the deferred flag for pending rows and leave skipped tasks out of the started count.
+   - **Harmony** (`shipped`): The card and tray share the deferred flag and accept a settled started response.
+5. **Exit bar**: Dismissal removes the plan from pending work and preserves every started assignment.
+6. **Evidence**:
+   - Issues: [#6739](https://github.com/nwverse/persona/issues/6739), [#35807](https://github.com/nwverse/persona/issues/35807)
+   - Paths: `server/internal/assistant/task/taskapp/integration/partial_plan_test.go`, `web/src/views/assistant/PlanPermissionPreview.test.tsx`, `apple/Persona/Views/Assistant/Tasks/TaskViews.swift`, `android/core/contracts/src/main/kotlin/persona/core/contracts/Tasks.kt`, `harmony/tests/assistant-feed.test.mjs`
+
+### assistant-computer-migration
+
+**Title:** Move an assistant setup between computers with preview and rollback · **Priority:** `P1` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Expose read-only preflight, durable progress, safe retries and conditional rollback through the manager API.
+   - Add a lazy Web wizard under Assistant Runs on, with explicit personal-file opt-in and preserved copies on undo.
+   - Offer the native migration wizard beside the iOS default computer setting.
+2. **Impact**: Owners can move conversations, scheduled tasks, the Inbox execution computer and selected personal notes without editing internal settings.
+3. **Rollout**: Web and iOS ship the experimental entry hidden by default. Android and HarmonyOS remain later slices.
+4. **Client status**:
+   - **Server** (`experiment`): Migration batches, snapshots, retries and rollback are implemented for the experimental owner-confirmed flow.
+   - **Web** (`experiment`): The lazy settings wizard covers preflight, confirmation, progress, retry and undo behind the governed entry.
+   - **iOS** (`experiment`): Interface Layout enables the native wizard for preview, confirmation, progress, retry and undo.
+   - **Android** (`gap`): No migration entry or client flow is implemented yet.
+   - **Harmony** (`gap`): No migration entry or client flow is implemented yet.
+5. **Exit bar**: Every supported client presents the same server-computed readiness, failure and rollback states, and the optional entries are explicitly enabled.
+6. **Evidence**:
+   - Issues: [#48620](https://github.com/nwverse/persona/issues/48620)
+   - Paths: `apple/Persona/Views/Settings/AssistantMigrationSheet.swift`, `apple/Persona/Views/Settings/AssistantMigrationModel.swift`, `apple/PersonaTests/AssistantMigrationTests.swift`, `server/internal/assistant/settings/migrate/state.go`, `server/internal/assistant/settings/migrate/migrate_rapid_test.go`, `server/internal/assistantwire/migration.go`, `web/src/views/settings-v2/AssistantPage.tsx`, `web/src/views/settings-v2/AssistantMigrationWizard.tsx`, `spec/cross-client-tracking.yaml`
+
+### passed-up-conversation-cards
+
+**Title:** Show cards passed up from another conversation in the main chat · **Priority:** `P1` · **Kind:** `sync-fix`
+
+1. **Client changes** (`sync-fix`):
+   - List a card passed up to the owner (no longer `delegating`, with `delegate` words) from another Persona conversation in the main chat's Needs you, count it once and answer it in place.
+   - Keep a card its reviewer still holds, and a question asked of the owner in that conversation, out of the main chat.
+2. **Impact**: A direction's question no longer waits unseen after the main chat was told that the user is asked.
+3. **Rollout**: The rule reads existing wire fields, so no hub change is needed and older clients keep today's behavior.
+4. **Client status**:
+   - **Server** (`shipped`): The hand-over fields and the `persona_cards` count already cover these cards.
+   - **Web** (`shipped`): Main chat docks, lists, counts and answers the card under the asking conversation's name.
+   - **iOS** (`gap`): The main conversation's tray reads only its own session's cards.
+   - **Android** (`shipped`): The main chat tray, its card pager and the home-screen widget share the rule.
+   - **Harmony** (`gap`): The tray skips every Assistant session but the open conversation.
+5. **Exit bar**: Every client replays spec/fixtures/passed-up-cards and lists the card in the main chat exactly once.
+6. **Evidence**:
+   - Issues: [#49160](https://github.com/nwverse/persona/issues/49160)
+   - Paths: `spec/fixtures/passed-up-cards/cases.json`, `web/src/lib/main-chat-cards.ts`, `android/core/domain/src/main/kotlin/persona/core/domain/tasks/TrayNeedsYou.kt`

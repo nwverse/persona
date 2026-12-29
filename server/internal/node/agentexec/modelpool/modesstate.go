@@ -56,7 +56,7 @@ const (
 	tuiModeStepNoComposer = "no_composer" // no composer and no dialog
 )
 
-// decideTuiModeStep classifies one read of the TUI during tuiSetMode. dialogHead carries the dialog title for the
+// decideTuiModeStep classifies one read of the TUI during DriveTuiMode. dialogHead carries the dialog title for the
 // refusal's data when the step is tuiModeStepDialog.
 func decideTuiModeStep(screenText, target string) (step string, dialogHead string) {
 	if screen.Choosing(screenText) || screen.ParseDialog(screenText) != nil {
@@ -153,6 +153,18 @@ func (p StoppedSettingsPatch) ChangedAny() bool { return p.changedAny }
 // treats as an escalation and revokes the guest.
 func guestModeEscalation(replyMode string) bool {
 	return replyMode != "" && replyMode != proto.ModeDefault
+}
+
+// ReadonlyModeAllowed permits a continuation to echo its enforced mode. A
+// session.modes request cannot set a mode, even to the current value.
+func ReadonlyModeAllowed(requested, enforced string, modesCall bool) bool {
+	return requested == "" || !modesCall && requested == enforced && (enforced == proto.ModeDefault || enforced == proto.ModePlan)
+}
+
+// ReadonlyModesReplyAllowed accepts an omitted or unchanged mode on a model
+// or effort update. An explicit permission change is never such an update.
+func ReadonlyModesReplyAllowed(requested, reply, enforced string) bool {
+	return requested == "" && ReadonlyModeAllowed(reply, enforced, false)
 }
 
 // reconcileRuntimeMode applies the two post-call rules to a runtime session.modes reply: an inbox reply may not land

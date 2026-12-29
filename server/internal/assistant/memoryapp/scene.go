@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -28,6 +29,7 @@ type Entry struct {
 	record       wire.MemoryEntry
 	id           string
 	source       string
+	workerShared bool
 	sceneMatched bool
 	where        *proto.AssistantEntryWhere
 	who          *proto.AssistantEntryWho
@@ -60,6 +62,12 @@ func (e Entry) AllSources(allowed func(string) bool) bool {
 	return true
 }
 
+// WithVerifiedWorkerShare records a verified grant for display only.
+func (e Entry) WithVerifiedWorkerShare() Entry {
+	e.workerShared = true
+	return e
+}
+
 // AtObservation uses the time of a verified local source revision.
 func (e Entry) AtObservation(stamp time.Time) Entry {
 	if !stamp.IsZero() {
@@ -73,10 +81,9 @@ func (e Entry) Inferred() bool    { return e.record.Observation }
 func (e Entry) IsStanding() bool  { return e.record.Standing }
 
 // AtSource attaches the authenticated source and the page-level trust decision.
+// Internal source coordinates stay in SourceRef/SourceRefs: they are provenance
+// for the UI and authorization, never text shown to the model or the user.
 func (e Entry) AtSource(source string, tagged, sceneMatched bool) Entry {
-	if e.record.Observation {
-		e.record.Text = inferencePrefix(e.record.SourceRefs) + e.record.Text
-	}
 	e.source, e.sceneMatched = source, sceneMatched && tagged
 	if !tagged {
 		e.record.OriginSpace = UnknownTrack
@@ -494,12 +501,34 @@ type turnKey struct{}
 
 // WithTurn retains the resolved space on a first turn before the conversation
 // index knows the new session. An empty index result must never widen the scope.
-func WithTurn(ctx context.Context, space, query string) context.Context {
-	return context.WithValue(ctx, turnKey{}, [2]string{space, query})
+type turnFacts struct {
+	space string
+	query string
+	known bool
 }
+
+func WithTurn(ctx context.Context, space, query string) context.Context {
+	return context.WithValue(ctx, turnKey{}, turnFacts{space: space, query: query, known: space != ""})
+}
+
+func WithTurnKnown(ctx context.Context, space string, spaceKnown bool, query string) context.Context {
+	return context.WithValue(ctx, turnKey{}, turnFacts{space: space, query: query, known: space != "" || spaceKnown})
+}
+
 func Turn(ctx context.Context) (string, string) {
-	facts, _ := ctx.Value(turnKey{}).([2]string)
-	return facts[0], facts[1]
+	facts, _ := ctx.Value(turnKey{}).(turnFacts)
+	return facts.space, facts.query
+}
+
+func TurnKnown(ctx context.Context) (string, bool, string) {
+	facts, _ := ctx.Value(turnKey{}).(turnFacts)
+	return facts.space, facts.known, facts.query
+}
+
+// WithTrustedStartContext marks ctx as a personal-memory assembly read so trusted
+// non-outward starts are allowed while Start() is still in flight.
+func WithTrustedStartContext(ctx context.Context) context.Context {
+	return requestrole.WithTrustedStartContext(ctx)
 }
 
 // Searchable requires live, tagged query results. A provider fallback pool

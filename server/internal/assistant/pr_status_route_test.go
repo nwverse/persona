@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/coalesce"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -50,7 +51,7 @@ func TestPRCoalesceCrossChannelSuppression(t *testing.T) {
 	if got := s.prFeedback.prWindow.Peek(s.inboxPRObservation(todo, url)); got != coalesce.VerdictDuplicate {
 		t.Fatalf("inbox verdict = %v, want duplicate", got)
 	}
-	res := s.deliverInboxForwardToTodo(t.Context(), &InboxItem{ID: "github:pr42", Source: "github", Last: "c1"}, todo, url, "", nil)
+	res := s.deliverInboxForwardToTodo(t.Context(), &record.InboxItem{ID: "github:pr42", Source: "github", Last: "c1"}, todo, url, "", nil)
 	if !res.coalesced || !res.commitLedger || res.status != TodoForwardFallback || res.sessionID != "" {
 		t.Fatalf("parked inbox fallback = %+v, want coalesced with ledger and no relay", res)
 	}
@@ -1249,11 +1250,11 @@ func forwardInboxNow(s *Service) {
 }
 
 // forwardReceipts are the forwarding receipts of the Inbox items, by kind@id.
-func forwardReceipts(s *Service) map[string]*InboxTodoForward {
-	out := map[string]*InboxTodoForward{}
-	s.inbox.mu.Lock()
-	defer s.inbox.mu.Unlock()
-	for _, it := range s.inbox.items {
+func forwardReceipts(s *Service) map[string]*record.InboxTodoForward {
+	out := map[string]*record.InboxTodoForward{}
+	s.inbox.Hold()
+	defer s.inbox.Release()
+	for _, it := range s.inbox.look().Items() {
 		out[cmp.Or(it.Kind, "?")+"@"+it.ID] = it.TodoForward
 	}
 	return out
@@ -1353,12 +1354,12 @@ func TestPRInboxEventsReachOnlyTheDeliveringTask(t *testing.T) {
 	for _, at := range []time.Time{now, now.Add(parkPRReviewAfter)} { // the conflict on 12 is the delivering task's Inbox item
 		s.sweepPRStatuses(ctx, at)
 	}
-	comment := func(n int) *InboxItem {
-		return &InboxItem{ID: fmt.Sprintf("github:pr%d", n), Source: "github", Kind: KindMention, Title: "Review", Sender: "maintainer",
+	comment := func(n int) *record.InboxItem {
+		return &record.InboxItem{ID: fmt.Sprintf("github:pr%d", n), Source: "github", Kind: KindMention, Title: "Review", Sender: "maintainer",
 			Last: "c1", UpdatedAt: now, Connector: &InboxConnector{Thread: fmt.Sprintf("example/app#%d", n), URL: pr(n) + "#issuecomment-1"}}
 	}
 	judged, onMR := comment(13), comment(16)
-	judged.Agent, onMR.Connector.URL = &InboxAgent{State: AgentSkipped, TodoID: ids["reference"], TaskMatchOf: "c1", TaskMatchHigh: true}, mergeRequest+"#note_2"
+	judged.Agent, onMR.Connector.URL = &record.InboxAgent{State: record.AgentSkipped, TodoID: ids["reference"], TaskMatchOf: "c1", TaskMatchHigh: true}, mergeRequest+"#note_2"
 	s.setTaskStage(ctx, ids["reference"], "review", mergeRequest+"#note_1")
 	putItems(s, judged, comment(14), comment(15), onMR)
 	forwardInboxNow(s)
@@ -1406,9 +1407,9 @@ func TestPRInboxEventsReachOnlyTheDeliveringTask(t *testing.T) {
 	t.Run("conflict item", func(t *testing.T) {
 		err := s.publishReviewConflict(ctx, ids["waiter"], TodoPRStatus{URL: pr(14), State: "open", HeadOID: "head", BaseOID: "base",
 			Own: true, Conflicts: true, CheckedAt: now})
-		s.inbox.mu.Lock()
-		items := len(s.inbox.items)
-		s.inbox.mu.Unlock()
+		s.inbox.Hold()
+		items := len(s.inbox.look().Items())
+		s.inbox.Release()
 		if err != nil || items != len(receipts) {
 			t.Fatalf("the waited PR's conflict became the waiting task's Inbox item: %v, %d items", err, items)
 		}
@@ -1491,12 +1492,12 @@ func TestPRInboxEventsLeaveATaskThatRemovedThePR(t *testing.T) {
 			}
 			relink()
 			now := time.Now().UTC()
-			putItems(s, &InboxItem{ID: "github:pr21", Source: "github", Kind: KindMention, Title: "Review", Sender: "maintainer", Last: "c1",
+			putItems(s, &record.InboxItem{ID: "github:pr21", Source: "github", Kind: KindMention, Title: "Review", Sender: "maintainer", Last: "c1",
 				UpdatedAt: now, Connector: &InboxConnector{Thread: "example/app#21", URL: pr + "#issuecomment-1"}})
 			s.linkInboxTaskURLs(ctx)
-			s.inbox.mu.Lock()
-			linkedTo := cmp.Or(s.inbox.items["github:pr21"].Agent, &InboxAgent{}).TodoID
-			s.inbox.mu.Unlock()
+			s.inbox.Hold()
+			linkedTo := cmp.Or(s.inbox.look().Items()["github:pr21"].Agent, &record.InboxAgent{}).TodoID
+			s.inbox.Release()
 			forwardInboxNow(s)
 			s.setTaskStage(ctx, ids["delivery"], "review", pr)
 			linkPRs(t, store, ids["delivery"], repository.LinkRoleDelivery, pr)
@@ -1528,24 +1529,24 @@ func TestPRInboxEventsLeaveATaskThatRemovedThePR(t *testing.T) {
 // to it), and a task waiting for its owner hears nothing of it either, not even news queued while it delivered the PR.
 func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 	const mr, pr = "https://gitlab.com/example/app/-/merge_requests/40", "https://github.com/example/app/pull/40"
-	mrMail := func(it *InboxItem) {
-		it.Source, it.Kind, it.Connector, it.Mail = "mail", KindMail, nil, &InboxMail{AccountID: "m1", MessageID: "<merge_request_40_note_7@gitlab.example.com>"}
+	mrMail := func(it *record.InboxItem) {
+		it.Source, it.Kind, it.Connector, it.Mail = "mail", record.KindMail, nil, &record.InboxMail{AccountID: "m1", MessageID: "<merge_request_40_note_7@gitlab.example.com>"}
 	}
 	for _, shape := range []struct {
 		name, url, bound string
-		set              func(it *InboxItem)
+		set              func(it *record.InboxItem)
 	}{
-		{"merge request thread", mr, "https://gitlab.com/example/app/-/issues/39", func(it *InboxItem) {
+		{"merge request thread", mr, "https://gitlab.com/example/app/-/issues/39", func(it *record.InboxItem) {
 			it.Source, it.Kind, it.Connector = "gitlab", KindMention, &InboxConnector{Thread: "example/app!40", URL: mr + "#note_1"}
 		}},
-		{"merge request mail", mr, mr, func(it *InboxItem) { mrMail(it); it.Body = "Please look at " + mr + "/diffs#note_7." }},
-		{"merge request mail naming it in its subject", mr, mr, func(it *InboxItem) { mrMail(it); it.Title = "Pipeline failed for " + mr }},
-		{"merge request mail after a reply", mr, mr, func(it *InboxItem) {
+		{"merge request mail", mr, mr, func(it *record.InboxItem) { mrMail(it); it.Body = "Please look at " + mr + "/diffs#note_7." }},
+		{"merge request mail naming it in its subject", mr, mr, func(it *record.InboxItem) { mrMail(it); it.Title = "Pipeline failed for " + mr }},
+		{"merge request mail after a reply", mr, mr, func(it *record.InboxItem) {
 			mrMail(it)
 			it.BodyOf, it.Preview, it.Context = "c0", "A long reply quoting the review.", "Unread mail:\nView it on GitLab: "+mr+"#note_8"
 		}},
-		{"pull request mail", pr, "https://github.com/example/app/issues/39", func(it *InboxItem) {
-			it.Source, it.Kind, it.Connector, it.Mail = "mail", KindMail, nil, &InboxMail{AccountID: "m1", MessageID: "<example/app/pull/40/c1@example.com>"}
+		{"pull request mail", pr, "https://github.com/example/app/issues/39", func(it *record.InboxItem) {
+			it.Source, it.Kind, it.Connector, it.Mail = "mail", record.KindMail, nil, &record.InboxMail{AccountID: "m1", MessageID: "<example/app/pull/40/c1@example.com>"}
 		}},
 	} {
 		t.Run(shape.name+", made a reference after a comment was forwarded", func(t *testing.T) {
@@ -1556,12 +1557,12 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 			s.setTaskStage(ctx, ids["former"], "review", shape.url)
 			linkPRs(t, store, ids["former"], repository.LinkRoleDelivery, shape.bound)
 			waitOnPR(s, ids["waiter"], shape.url, now.Add(-time.Minute))
-			it := &InboxItem{ID: "item40", Title: "Review", Sender: "maintainer", Last: "c1", Count: 1, UpdatedAt: now, Agent: &InboxAgent{TodoID: ids["former"]}}
+			it := &record.InboxItem{ID: "item40", Title: "Review", Sender: "maintainer", Last: "c1", Count: 1, UpdatedAt: now, Agent: &record.InboxAgent{TodoID: ids["former"]}}
 			shape.set(it)
 			putItems(s, it)
-			s.inbox.mu.Lock()
+			s.inbox.Hold()
 			queued, _ := inboxSignalOf(it, true)
-			s.inbox.mu.Unlock()
+			s.inbox.Release()
 			forwardInboxNow(s)
 			s.linkInboxTaskURLs(ctx)
 			linked := linkedTo(s, it)
@@ -1571,9 +1572,9 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 			if err = cmp.Or(err, json.Unmarshal(raw, &kept)); err != nil || len(sentBySession(f)["former"]) != 1 || linked != ids["former"] {
 				t.Fatalf("the delivering task was not sent the first comment or lost it, or its signal not kept: %q, %q, %v", sentBySession(f), linked, err)
 			}
-			s.inbox.mu.Lock()
-			delete(s.inbox.items, it.ID)
-			s.inbox.mu.Unlock()
+			s.inbox.Hold()
+			delete(s.inbox.look().Items(), it.ID)
+			s.inbox.Release()
 			failed := superviseSignal{Todo: ids["former"], Kind: sigInbox, Report: inboxForwardFailure, Key: "item40@c1", Inbox: &prompts.SuperviseInbox{Item: it.ID, URL: shape.url, Count: 1}}
 			if _, holds := s.digestEntry(ctx, kept, ""); holds {
 				t.Errorf("a signal queued while the task delivered the PR was told once its item left memory")
@@ -1582,9 +1583,9 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 			if _, holds := s.digestEntry(ctx, failed, ""); holds {
 				t.Errorf("a forward that failed while the task delivered the PR was told")
 			}
-			s.inbox.mu.Lock()
+			s.inbox.Hold()
 			it.Last, it.Count, it.Preview, it.UpdatedAt = "c2", 2, "Please fix CI.", now.Add(time.Minute)
-			s.inbox.mu.Unlock()
+			s.inbox.Release()
 			forwardInboxNow(s)
 			s.linkInboxTaskURLs(ctx)
 			if linked, got := linkedTo(s, it) == ids["former"], pendingKinds(s, ids["former"]); linked || len(sentBySession(f)["former"]) != 1 ||
@@ -1600,11 +1601,11 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 			holdDigest(s)
 			it := linkedItem(s, "item41", todo.ID, "c1", "Please rebase.", 1)
 			queued := func(last string) (g superviseSignal) { // the comment's external information queued for the task
-				s.inbox.mu.Lock()
+				s.inbox.Hold()
 				shape.set(it)
 				it.Last = last
-				s.inbox.mu.Unlock()
-				s.superviseInbox(t.Context(), []*InboxItem{it}, map[*InboxItem]bool{it: true})
+				s.inbox.Release()
+				s.superviseInbox(t.Context(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
 				s.supervise.mu.Lock()
 				defer s.supervise.mu.Unlock()
 				for k, p := range s.supervise.pending {
@@ -1645,14 +1646,14 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 			turnInboxSignalsOn(t, s)
 			s.setTaskStage(t.Context(), ids["former"], "review", shape.url)
 			linkPRs(t, store, ids["former"], repository.LinkRoleDelivery, shape.bound)
-			it := &InboxItem{ID: "item42", Title: "Review", Sender: "maintainer", Last: "c1", Count: 1, UpdatedAt: time.Now(), Agent: &InboxAgent{TodoID: ids["former"]}}
+			it := &record.InboxItem{ID: "item42", Title: "Review", Sender: "maintainer", Last: "c1", Count: 1, UpdatedAt: time.Now(), Agent: &record.InboxAgent{TodoID: ids["former"]}}
 			shape.set(it)
 			putItems(s, it)
 			fault.Down.Store(true) // the comment waits uncounted, in no queued signal's place, for the next pass
-			s.superviseInbox(t.Context(), []*InboxItem{it}, map[*InboxItem]bool{it: true})
+			s.superviseInbox(t.Context(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
 			unread := pendingKinds(s, ids["former"])
 			fault.Down.Store(false)
-			s.superviseInbox(t.Context(), []*InboxItem{it}, nil)
+			s.superviseInbox(t.Context(), []*record.InboxItem{it}, nil)
 			s.supervise.mu.Lock()
 			g, queued := s.supervise.pending[ids["former"]+"|"+sigInbox]
 			s.supervise.mu.Unlock()
@@ -1677,16 +1678,16 @@ func TestAnInboxItemIsAboutItsOwnPR(t *testing.T) {
 	forwardInbox(t, s, f, nil)
 	s.setTaskStage(ctx, ids["both"], "review", pr(61))
 	linkPRs(t, store, ids["both"], repository.LinkRoleDelivery, pr(61), "https://github.com/example/app/issues/60")
-	ci := &InboxItem{ID: "mail:ci64", Source: "mail", Kind: KindMail, Last: "m1", UpdatedAt: now, Body: "CI failed on " + pr(64) + ", which fixes " +
-		"https://github.com/example/app/issues/60.", Mail: &InboxMail{AccountID: "m1", MessageID: "<ci-64@ci.example.com>"}}
-	mention := &InboxItem{ID: "mail:pr62", Source: "mail", Kind: KindMail, Last: "c1", UpdatedAt: now, Preview: "This blocks " + pr(61) + ".",
-		Mail: &InboxMail{AccountID: "m1", MessageID: "<example/app/pull/62/c2@example.com>"}}
-	putItems(s, mention, ci, &InboxItem{ID: "github:pr61", Source: "github", Kind: KindMention, Last: "c1", UpdatedAt: now,
+	ci := &record.InboxItem{ID: "mail:ci64", Source: "mail", Kind: record.KindMail, Last: "m1", UpdatedAt: now, Body: "CI failed on " + pr(64) + ", which fixes " +
+		"https://github.com/example/app/issues/60.", Mail: &record.InboxMail{AccountID: "m1", MessageID: "<ci-64@ci.example.com>"}}
+	mention := &record.InboxItem{ID: "mail:pr62", Source: "mail", Kind: record.KindMail, Last: "c1", UpdatedAt: now, Preview: "This blocks " + pr(61) + ".",
+		Mail: &record.InboxMail{AccountID: "m1", MessageID: "<example/app/pull/62/c2@example.com>"}}
+	putItems(s, mention, ci, &record.InboxItem{ID: "github:pr61", Source: "github", Kind: KindMention, Last: "c1", UpdatedAt: now,
 		Connector: &InboxConnector{Thread: "example/app#61", URL: pr(61) + "#issuecomment-1", Tags: []connector.Tag{{Key: "pr_url", Value: pr(62)}}}})
 	waitOnPR(s, ids["waiter"], "https://github.com/example/app/issues/60", now.Add(-time.Minute)) // nor to a task waiting on the issue
 	forwardInboxNow(s)
-	if s.linkInboxTaskURLs(ctx); forwardReceipts(s)[KindMail+"@mail:pr62"] != nil || linkedTo(s, mention) != "" || forwardReceipts(s)[KindMail+"@mail:ci64"] != nil || linkedTo(s, ci) != "" ||
-		s.inboxForeignPR(ctx, todoNow(s, ids["both"]), "github:pr61", s.inboxItemLinksNow("github:pr61", "", pr(62))) {
+	if s.linkInboxTaskURLs(ctx); forwardReceipts(s)[record.KindMail+"@mail:pr62"] != nil || linkedTo(s, mention) != "" || forwardReceipts(s)[record.KindMail+"@mail:ci64"] != nil || linkedTo(s, ci) != "" ||
+		s.inboxForeignPR(ctx, todoNow(s, ids["both"]), "github:pr61", s.inboxLinks().PRsNow("github:pr61", "", pr(62))) {
 		t.Errorf("another PR's mail that mentions the task's PR or issue went or linked to it (or to a task waiting on the issue), or a tag (or a stale signal) moved its own: %+v", forwardReceipts(s))
 	}
 	for stage, item := range map[string]string{"https://ghe.example.com/Team/App/pull/945": "https://ghe.example.com/team/app/pull/945#issuecomment-1",
@@ -1699,7 +1700,7 @@ func TestAnInboxItemIsAboutItsOwnPR(t *testing.T) {
 		t.Errorf("a query or anchor changed which review a link names")
 	}
 	waitOnPR(s, ids["waiter"], pr(63), now.Add(-time.Minute))
-	it := &InboxItem{ID: "github:pr63", Source: "github", Kind: KindMention, Last: "c1", UpdatedAt: now, Connector: &InboxConnector{Thread: "example/app#63", URL: pr(63)}}
+	it := &record.InboxItem{ID: "github:pr63", Source: "github", Kind: KindMention, Last: "c1", UpdatedAt: now, Connector: &InboxConnector{Thread: "example/app#63", URL: pr(63)}}
 	putItems(s, it)
 	forwardInboxNow(s)
 	s.todos.mu.Lock()
@@ -1730,7 +1731,7 @@ func TestAConflictNoticeNeverReachesATaskWaitingOnThePR(t *testing.T) {
 		t.Fatalf("the delivering task did not get its PR's conflict alone: %q", sent)
 	}
 	waitOnPR(s, ids["waiter"], pr(53), now.Add(-time.Minute))
-	putItems(s, &InboxItem{ID: "github:conflict53", Source: "github", Kind: "review_conflict", Title: "PR 53", Sender: "Review status monitor",
+	putItems(s, &record.InboxItem{ID: "github:conflict53", Source: "github", Kind: "review_conflict", Title: "PR 53", Sender: "Review status monitor",
 		Last: "h53", UpdatedAt: now.Add(time.Second), Preview: "Review has merge conflicts: " + pr(53), Context: "Review has merge conflicts: " + pr(53),
 		Connector: &InboxConnector{Thread: "review-conflict:" + pr(53) + "@h53", URL: pr(53)}})
 	forwardInboxNow(s)
@@ -1740,7 +1741,7 @@ func TestAConflictNoticeNeverReachesATaskWaitingOnThePR(t *testing.T) {
 	setPRRole(t, s, store, ids["delivery"], repository.LinkRoleReference, pr(51))
 	waitOnPR(s, ids["delivery"], pr(51), now)
 	for _, kind := range []string{"review_conflict", KindMention} { // a forward that failed while the task delivered the PR
-		putItems(s, &InboxItem{ID: "github:" + kind, Source: "github", Kind: kind, Last: "h", UpdatedAt: now, Connector: &InboxConnector{URL: pr(51)}})
+		putItems(s, &record.InboxItem{ID: "github:" + kind, Source: "github", Kind: kind, Last: "h", UpdatedAt: now, Connector: &InboxConnector{URL: pr(51)}})
 		failed := superviseSignal{Todo: ids["delivery"], Kind: sigInbox, Report: inboxForwardFailure, Key: kind, Inbox: &prompts.SuperviseInbox{Item: "github:" + kind, URL: pr(51)}}
 		fault.Spare.Store(1) // its queued notice's PR roles unread from the second read on: it waits for them, never moot
 		fault.Down.Store(true)
@@ -1753,18 +1754,18 @@ func TestAConflictNoticeNeverReachesATaskWaitingOnThePR(t *testing.T) {
 	if forwardInboxNow(s); len(sentBySession(f)["delivery"]) != 1 {
 		t.Fatalf("a comment on a PR the task made a reference reached its Agent through its wait: %q", sentBySession(f)["delivery"])
 	}
-	it := &InboxItem{ID: "github:pr51", Source: "github", Kind: KindMention, Last: "c1", Count: 1, UpdatedAt: now, Agent: &InboxAgent{TodoID: ids["delivery"]},
+	it := &record.InboxItem{ID: "github:pr51", Source: "github", Kind: KindMention, Last: "c1", Count: 1, UpdatedAt: now, Agent: &record.InboxAgent{TodoID: ids["delivery"]},
 		Connector: &InboxConnector{Thread: "example/app#51", URL: pr(51) + "#issuecomment-1"}}
 	putItems(s, it)
-	s.inbox.mu.Lock()
+	s.inbox.Hold()
 	g, _ := inboxSignalOf(it, true)
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 	fault.Down.Store(true) // its PR roles unread as the Agent was to hear it: neither sent nor told, and uncounted again
 	s.inboxToAgent(ctx, g)
 	fault.Down.Store(false)
-	s.inbox.mu.Lock()
+	s.inbox.Hold()
 	again, ok := inboxSignalOf(it, false)
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 	if !ok || again.Inbox.Count != 1 || len(sentBySession(f)["delivery"]) != 1 || slices.ContainsFunc(pendingKinds(s, ids["delivery"]), func(k string) bool { return strings.HasPrefix(k, sigInbox) }) {
 		t.Fatalf("a comment whose task's PR roles were unread was sent, told, or left counted: next pass %v, sent %q, signals %v", ok, sentBySession(f)["delivery"], pendingKinds(s, ids["delivery"]))
 	}

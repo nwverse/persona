@@ -46,7 +46,7 @@ import remarkGfm from "../../ui/remark-gfm-parse";
 import type { MenuItem } from "../../ui/menu-model";
 import { cardLine } from "./dock";
 import { ANSWERED_LIST_MAX, cardFold, nextWaiting, showsAnswered } from "./dock-cards";
-import { useCardCut, useFitsAboveRow } from "./card-cut";
+import { scrollBox, useCardCut, useFitsAboveRow } from "./card-cut";
 import { FoldRow } from "./FoldRow";
 import { answeredShown, answeredTally, keptAnswers, latestAnswer, nextRun, runPosition, tallyDetail, answeredHideAt } from "./card-stack";
 import { CardDetails, CardText, WholeText } from "./CardDetails";
@@ -633,8 +633,8 @@ const questionBodyLinks: Components = {
 const foldedQuestionBodyLinks: Components = { a: ({ children }) => <>{children}</> };
 
 /** A question's body, or with `option` an option's preview (lib/option-preview.ts): a well folded past the body's limit,
- *  with Show full text. An option's preview is monospace plain text, its lines and indentation kept (a mockup's columns),
- *  under its option and lined up with the option's words. */
+ *  with Show full text right under the fading line, where the text stops. An option's preview is monospace plain text, its
+ *  lines and indentation kept (a mockup's columns), under its option and lined up with the option's words. */
 function QuestionBodyPreview({ text, markdown, option = false }: { text: string; markdown: boolean; option?: boolean }) {
   const id = useId();
   const [open, setOpen] = useState(false);
@@ -642,6 +642,23 @@ function QuestionBodyPreview({ text, markdown, option = false }: { text: string;
   const limit = useRef<HTMLSpanElement>(null);
   const [size, setSize] = useState({ height: 0, limit: 0 });
   const cut = size.height > size.limit;
+  // What stays where it is on screen while the fold moves: the text as it opens, the button as it closes. When the options
+  // under it are taller than the scroll box, the browser alone can open the text above the view or leave the button there.
+  const place = useRef<{ el: Element; top: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const held = place.current;
+    const box = limit.current?.parentElement;
+    const scroller = held && scrollBox(held.el);
+    if (!held || !box || !scroller) return;
+    let frame = 0;
+    const hold = () => {
+      scroller.scrollTop += held.el.getBoundingClientRect().top - held.top;
+      if (box.getAnimations?.().length) frame = requestAnimationFrame(hold);
+    };
+    hold();
+    return () => cancelAnimationFrame(frame);
+  }, [open]);
 
   useLayoutEffect(() => {
     const words = content.current;
@@ -663,10 +680,6 @@ function QuestionBodyPreview({ text, markdown, option = false }: { text: string;
   return (
     <div data-question-body data-option-preview={option || undefined} className={cx("min-w-0 rounded-control bg-inset px-3 py-2 font-normal",
       option ? "ml-3 font-mono text-label leading-snug text-ink-2" : "mb-2 text-meta leading-relaxed text-ink")}>
-      {cut && (
-        <DisclosureButton kind="full" open={open} onToggle={() => setOpen((value) => !value)} controls={id}
-          className="mb-1 -ml-2 motion-reduce:[&_*]:transition-none" />
-      )}
       <div id={id} className="question-body-preview relative overflow-clip" data-folded={cut && !open || undefined}
         style={open && cut ? { maxHeight: size.height } : undefined}>
         <span ref={limit} className="question-body-limit" aria-hidden="true" />
@@ -680,6 +693,15 @@ function QuestionBodyPreview({ text, markdown, option = false }: { text: string;
           ) : cut && !open ? text : cardLinkWords(text)}
         </div>
       </div>
+      {cut && (
+        <DisclosureButton kind="full" open={open} controls={id} className="mt-1 -ml-2 motion-reduce:[&_*]:transition-none"
+          onToggle={() => {
+            const box = limit.current?.parentElement;
+            const el = open ? box?.nextElementSibling : box;
+            place.current = el ? { el, top: el.getBoundingClientRect().top } : null;
+            setOpen((value) => !value);
+          }} />
+      )}
     </div>
   );
 }
@@ -1242,8 +1264,9 @@ const FROM_MAX = 48;
 
 /** "From subagent · <type>" for a subagent's card, its type on one line and cut to FROM_MAX; for a child session's card
  *  on its parent's page (#5120, `folded_under`), the child's title the same way, "From worker · <title>" for a lead's
- *  worker's (#5180, `folded_as`) and "From side session · <title>" for a side session's (#7944); empty otherwise. */
-export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" | "folded_under" | "folded_as" | "session_title"> & Partial<Pick<Interaction, "kind" | "tool_name" | "tool_use_id" | "folded_side" | "questions">>): string {
+ *  worker's (#5180, `folded_as`), "From side session · <title>" for a side session's (#7944) and "From <title>" for
+ *  another Persona conversation's (`from_conversation`); empty otherwise. */
+export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" | "folded_under" | "folded_as" | "session_title"> & Partial<Pick<Interaction, "kind" | "tool_name" | "tool_use_id" | "folded_side" | "questions" | "from_conversation">>): string {
   if (ix.kind && isConversationReplyCard({
     kind: ix.kind,
     tool_name: ix.tool_name,
@@ -1258,6 +1281,7 @@ export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" |
   const name = ix.folded_under ? oneLine(ix.session_title) || t("chat-subagentcard.untitled_task") : ix.agent_id?.trim() ? oneLine(ix.agent_type) : "";
   if (!name || (!ix.folded_under && name.toLowerCase() === "main")) return "";
   const agent = name.length > FROM_MAX ? `${name.slice(0, FROM_MAX - 1)}…` : name;
+  if (ix.from_conversation) return t("lib-elicitation.from_conversation", { agent });
   if (ix.folded_under && isSide(ix)) return t("lib-elicitation.from_side", { agent });
   return ix.folded_under && ix.folded_as === "worker" ? t("lib-elicitation.from_worker", { agent }) : t("lib-elicitation.from_subagent", { agent });
 }
@@ -1450,7 +1474,7 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
         </p>
       )}
     >
-      {toRead ? (
+      {toRead || ix.kind === "permission" ? (
         <Suspense fallback={<Loading />}><CardToReadBody ix={ix} fallback={detail && detail !== title ? detail : undefined} /></Suspense>
       ) : (
         detail && detail !== title && <p className="text-meta leading-snug break-words whitespace-pre-wrap text-ink-2">{detail}</p>
@@ -1836,7 +1860,8 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
   const from = ix.folded_under && (ix.kind !== "permission" || isSecretRun(ix) || isSecretHandoff(ix) || isCommandInput(ix)) ? permissionFrom(ix) : "";
   // what it asks in one line, as the folded cards' line says it (the command of a tool approval, a question)
   const about = cardLine(ix);
-  const disabled = pending || (!canApprove && !managerWork && !toRead && !handBackOnly);
+  // a held or read-only card has no answers to lock, and its Expand and Details must work where the session cannot be answered
+  const disabled = pending || (!canApprove && !managerWork && !held && !handBackOnly);
   // drawn by a module (the last branch above): no Card, so no header or ⋯ to carry the pager's controls
   const moduleDrawn = Boolean(renderer) && !held && !isSessionReview(ix) && !["question", "plan", "permission", "elicitation"].includes(ix.kind) && !isSecretRun(ix) && !isSecretHandoff(ix);
   // To decide's controls go over the card when it has no header for them, or when it cannot be answered here (its
@@ -1866,7 +1891,7 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
               </div>
             )}
             <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined, viewSource: undefined, position: undefined, onCollapse: undefined } : decision}>
-              <fieldset disabled={disabled} className={canApprove || toRead ? "contents" : undefined}>{card}</fieldset>
+              <fieldset disabled={disabled} className={canApprove || held ? "contents" : undefined}>{card}</fieldset>
             </DecisionCardContext.Provider>
             {!held && ix.kind !== "question" && <DelegateContext lines={delegateLines(ix.delegate)} className="mx-1" />}
             {!held && Boolean(ix.delegate?.links?.length) && <div data-delegate-links className="flex min-w-0 flex-col gap-1 px-1"><EvidenceLinks ask={{ links: ix.delegate?.links }} todoId="" /></div>}

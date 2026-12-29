@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -81,8 +82,8 @@ func TestAssistantStartAuthorizesRuntimeDiscovery(t *testing.T) {
 			if origin == OriginInbox {
 				f.inbox = newFakeInbox()
 				f.inbox.cfg.Agent.Enabled = true
-				it := &InboxItem{ID: "event", Title: "Message", Agent: &InboxAgent{State: AgentRunning, ProcessingTurn: "runtime-discovery"}}
-				s.inbox.items = map[string]*InboxItem{it.ID: it}
+				it := &record.InboxItem{ID: "event", Title: "Message", Agent: &record.InboxAgent{State: record.AgentRunning, ProcessingTurn: "runtime-discovery"}}
+				s.inbox.look().SetItems(map[string]*record.InboxItem{it.ID: it})
 				session.MachineID, session.SessionID, err = s.startInboxAgent(context.Background(),
 					InboxAgentConfig{Enabled: true, Machine: "other"}, it, "Handle this message")
 			} else {
@@ -190,7 +191,7 @@ func TestTaskConversationRetainsPrivateOriginAndRedactsEveryReminderCopy(t *test
 			t.Fatal("legacy task reminder exposed private text")
 		}
 	}
-	if (larkHost{s: e.s}).ReminderTodo(t.Context(), task.ID) != nil {
+	if (larkHost{channelData: channelData{s: e.s}}).ReminderTodo(t.Context(), task.ID) != nil {
 		t.Fatal("private reminder exposed task text")
 	}
 	title, body := e.s.reminderLarkText(t.Context(), task, time.Now(), time.Now())

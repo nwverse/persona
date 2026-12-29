@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -51,7 +52,7 @@ func TestContinuationStopsAndReleasesLiveAgent(t *testing.T) {
 			if todoCount(e.s) != 1 || got.Title != todo.Title || got.Notes != todo.Notes {
 				t.Fatalf("continuation split or replaced the original to-do: %+v", got)
 			}
-			if kept, ok := e.s.briefOfTodo(todo.ID); !ok || kept.ID != brief.ID {
+			if kept, ok := e.s.tbriefs.OfTodo(e.s, todo.ID); !ok || kept.ID != brief.ID {
 				t.Fatalf("brief changed: %+v", kept)
 			}
 			e.f.mu.Lock()
@@ -99,7 +100,7 @@ func TestContinuationUnknownStartKeepsPredecessor(t *testing.T) {
 		t.Fatalf("unknown start dispatched %d times", len(starts))
 	}
 	next := PlanTask{ReuseTodo: todo.ID, Continues: todo.ID}
-	if _, err := e.s.takeTodoForTask(ctx, "next-plan", "m1", &next); err == nil {
+	if _, _, err := e.s.takeTodoForTask(ctx, "next-plan", "m1", &next); err == nil {
 		t.Fatal("another plan could dispatch before the previous start was confirmed")
 	}
 	assertOneStopFor(t, e.todoEnv, "agent01")
@@ -199,7 +200,7 @@ func TestContinuationReopensClosedTodo(t *testing.T) {
 			if got.DoneAt != nil || got.ReopenedAt == nil || todoCount(e.s) != 1 {
 				t.Fatalf("closed to-do was not reopened in place: %+v; count=%d", got, todoCount(e.s))
 			}
-			if kept, ok := e.s.briefOfTodo(todo.ID); !ok || kept.ID != brief.ID {
+			if kept, ok := e.s.tbriefs.OfTodo(e.s, todo.ID); !ok || kept.ID != brief.ID {
 				t.Fatalf("reopened task lost its brief: %+v", kept)
 			}
 			if store != nil {
@@ -226,9 +227,7 @@ func TestContinuationStopFailureDoesNotSplitOrReleaseTodo(t *testing.T) {
 	if todoCount(e.s) != 1 || len(e.f.starts) != 0 || todoNow(e.s, "todo_x").Agents[0].ReleasedAt != nil {
 		t.Fatalf("failed takeover changed ownership or started a replacement: %q", result)
 	}
-	e.s.tasks.mu.Lock()
-	defer e.s.tasks.mu.Unlock()
-	if e.s.tasks.reusing["todo_x"] {
+	if held, busy := e.s.tasks.starts.TakeoverStatus("todo_x"); held || busy {
 		t.Fatal("failed takeover retained its admission hold")
 	}
 }
@@ -305,7 +304,7 @@ func TestReadonlyCodexContinuationBecomesWritableOnSameTodo(t *testing.T) {
 			if closed {
 				e.must("PATCH", "/api/v1/todos/"+id, `{"done":true}`)
 			}
-			brief, _ := e.s.briefOfTodo(id)
+			brief, _ := e.s.tbriefs.OfTodo(e.s, id)
 			next := first
 			next.Readonly, next.Permission = false, ""
 			next.Continues, next.ContinuesWhy = id, "Diagnosis is complete; implement the requested fix."
@@ -333,7 +332,7 @@ func TestReadonlyCodexContinuationBecomesWritableOnSameTodo(t *testing.T) {
 			if strings.Contains(prompt, "本任务只读") || !strings.Contains(prompt, "This continuation is writable") {
 				t.Fatalf("writable replacement kept an ambiguous read-only prompt: %q", prompt)
 			}
-			if kept, _ := e.s.briefOfTodo(id); kept.ID != brief.ID || plan.Tasks[0].Readonly || plan.Tasks[0].TodoID != id || todoCount(e.s) != 1 {
+			if kept, _ := e.s.tbriefs.OfTodo(e.s, id); kept.ID != brief.ID || plan.Tasks[0].Readonly || plan.Tasks[0].TodoID != id || todoCount(e.s) != 1 {
 				t.Fatalf("writable replacement changed the to-do or brief: %+v, %+v", plan.Tasks[0], kept)
 			}
 			previous, err := e.s.loadPlan(ctx, original.ID)
@@ -411,6 +410,14 @@ func TestContinuationAfterMainHandoverRetiresFormerConversationBinding(t *testin
 			previous, err := e.s.loadPlan(ctx, original.ID)
 			if err != nil || previous.Tasks[0].TodoID != "" {
 				t.Fatalf("the former conversation's execution binding was not retired: %+v (%v)", previous, err)
+			}
+			// Its feed never names the plan that took over, so the apps tell this from a start still under way by what stays
+			// (spec/fixtures/plan-continuation).
+			if kept := previous.Tasks[0]; kept.TodoWriteSeq == 0 || kept.ReservedTodoID != id {
+				t.Fatalf("the retired binding lost its mark %d or kept id %q", kept.TodoWriteSeq, kept.ReservedTodoID)
+			}
+			if _, plans, err := e.s.feed(ctx, "m1", time.Time{}); err != nil || plans[original.ID] == nil || plans[plan.ID] != nil {
+				t.Fatalf("the former conversation's feed names %d plans (%v)", len(plans), err)
 			}
 			current := todoNow(e.s, id)
 			replacement := current.Agents[1]
@@ -557,11 +564,10 @@ func TestContinuationTakeoverHoldPreventsConcurrentReplacement(t *testing.T) {
 	putTodo(e.s, Todo{ID: "todo_x", Title: "Ship the fix", Origin: "m1",
 		Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
 	task := PlanTask{ReuseTodo: "todo_x", Continues: "todo_x"}
-	if _, err := e.s.takeTodoForTask(ctx, "first-plan", "m1", &task); err != nil {
-		t.Fatal(err)
-	}
-	defer e.s.releaseTakenTodo("todo_x")
-	if _, err := e.s.takeTodoForTask(ctx, "second-plan", "m1", &task); err == nil || !strings.Contains(err.Error(), "another plan") {
+	_, hold, err := e.s.takeTodoForTask(ctx, "first-plan", "m1", &task)
+	mustDo(t, err)
+	defer e.s.tasks.starts.Finish(hold, proto.Session{}, false)
+	if _, _, err := e.s.takeTodoForTask(ctx, "second-plan", "m1", &task); err == nil || !strings.Contains(err.Error(), "another plan") {
 		t.Fatalf("concurrent continuation was not refused: %v", err)
 	}
 	if len(e.f.stopped) != 1 || todoCount(e.s) != 1 {

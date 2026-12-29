@@ -278,7 +278,7 @@ private final class FakeDayAudioHub: Sendable {
             duration: duration,
             level: level
         )
-        _ = try store.store(header: header, audio: Data([0x01, 0x02, 0x03, 0x04]))
+        _ = try await store.storeAsync(header: header, audio: Data([0x01, 0x02, 0x03, 0x04]))
         await store.update(dayID) { record in
             record.chunks[seq]?.state = state
             record.chunks[seq]?.sentences = sentences
@@ -307,6 +307,12 @@ private final class FakeDayAudioHub: Sendable {
         }
         return live.hubID
     }
+}
+
+/// Always-in-foreground app state for tests.
+@MainActor final class RecordingDayForeground: RecordingDayAppState {
+    var inForeground: Bool { true }
+    func beginGrant(named name: String, onExpiry: @escaping @MainActor () -> Void) -> RecordingDayGrant? { nil }
 }
 
 /// Background launch app state with no foreground visibility or UIKit grant, matching `BGProcessingTask` cold start.
@@ -731,7 +737,7 @@ private final class FakeDayAudioHub: Sendable {
             duration: 10,
             level: -65
         )
-        _ = try h.store.store(header: silentHeader, audio: Data([1, 2]))
+        _ = try await h.store.storeAsync(header: silentHeader, audio: Data([1, 2]))
         await h.store.update(silentDayID) { record in
             record.chunks[0]?.state = .skipped
             record.closedAt = audioAnchor.addingTimeInterval(10)
@@ -1042,7 +1048,7 @@ private final class FakeDayAudioHub: Sendable {
             duration: 10,
             level: -25
         )
-        _ = try h.store.store(header: header, audio: Data([1, 2, 3]))
+        _ = try await h.store.storeAsync(header: header, audio: Data([1, 2, 3]))
         await h.store.update(oldHubDay) { record in
             record.chunks[0]?.state = .transcribed
             record.closedAt = audioAnchor.addingTimeInterval(10)

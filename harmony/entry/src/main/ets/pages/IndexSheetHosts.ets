@@ -13,6 +13,7 @@ import { Symbols } from '../design/Symbols';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { ComputerScreenPage } from '../components/ComputerScreenPage';
 import { MachineDirectory } from '../components/MachineDirectory';
+import type { UIPlacementFormFactor } from '../core/UIPlacementProjection';
 import { WorkspacePlacementTabs } from '../components/WorkspacePlacementTabs';
 import { SessionTools } from '../components/SessionTools';
 import { SessionWorkspace } from '../models/SessionWorkspace';
@@ -23,8 +24,9 @@ import { ShellBannerMetrics, shellBannerMetrics } from '../models/ShellBannerMet
 
 export function buildIndexDocScannerConfig(docScanType: string, maxPages: number): DocumentScannerConfig {
   const cfg = new DocumentScannerConfig();
+  const safePages = Number.isFinite(maxPages) ? Math.floor(maxPages) : 1;
   cfg.supportType = docScanType === 'sheet' ? [DocType.SHEET, DocType.DOC] : [DocType.DOC];
-  cfg.maxShotCount = Math.max(1, Math.min(20, maxPages));
+  cfg.maxShotCount = Math.max(1, Math.min(20, safePages));
   cfg.saveOptions = [SaveOption.JPG];
   cfg.isGallerySupported = true;
   return cfg;
@@ -176,6 +178,19 @@ export struct IndexDocScannerModal {
   @Param docScanMaxPages: number = 1;
   @Param scanGeneration: number = 0;
   @Event onFinish: (uris: string[], expectedGeneration: number) => void = (_u: string[], _g: number) => {};
+  private finishedGeneration: number = -1;
+
+  aboutToAppear(): void {
+    if (!NativeVisionTools.isDocScanSupported()) {
+      this.finishOnce([]);
+    }
+  }
+
+  private finishOnce(uris: string[]): void {
+    if (this.finishedGeneration === this.scanGeneration) return;
+    this.finishedGeneration = this.scanGeneration;
+    this.onFinish(uris, this.scanGeneration);
+  }
 
   build() {
     SystemThemeScope() {
@@ -184,7 +199,7 @@ export struct IndexDocScannerModal {
           DocumentScanner({
             scannerConfig: buildIndexDocScannerConfig(this.docScanType, this.docScanMaxPages),
             onResult: (code: number, _saveType: SaveOption, uris: string[]): void => {
-              this.onFinish(code === 200 && Array.isArray(uris) ? uris : [], this.scanGeneration);
+              this.finishOnce(code === 200 && Array.isArray(uris) ? uris : []);
             }
           })
             .width('100%')
@@ -194,7 +209,7 @@ export struct IndexDocScannerModal {
       .width('100%')
       .height('100%')
       .backgroundColor(Colors.canvas)
-      .onDisAppear(() => this.onFinish([], this.scanGeneration))
+      .onDisAppear(() => this.finishOnce([]))
     }
   }
 }
@@ -217,7 +232,7 @@ export struct IndexManagerChoiceRow {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 12 }) {
         Stack({ alignContent: Alignment.BottomEnd }) {
-          Text(Array.from(this.row.title || this.row.id)[0])
+          Text(Array.from(this.row.title || this.row.id || '?')[0])
             .fontSize(Tokens.interfaceFontVp(17, this.env.fontScale))
             .minFontScale(Tokens.typeMinScale('bodyUi'))
             .maxFontScale(Tokens.typeMaxScale('bodyUi'))
@@ -297,6 +312,7 @@ export struct IndexManagerChoiceRow {
 @ComponentV2
 export struct IndexPhoneMachineDirectoryHost {
   @Require @Param model: ClientModel;
+  @Require @Param placementFormFactor: UIPlacementFormFactor;
   @Param selected: ResourceRow | undefined = undefined;
   @Param active: boolean = false;
   @Event onMachine: (row: ResourceRow) => void = (_row: ResourceRow) => {};
@@ -311,6 +327,7 @@ export struct IndexPhoneMachineDirectoryHost {
   build() {
     MachineDirectory({
       model: this.model,
+      placementFormFactor: this.placementFormFactor,
       selected: this.selected,
       settingsScope: true,
       settingsHeading: !this.selected,
@@ -405,8 +422,29 @@ export struct IndexActiveRecordingBanner {
   @Require @Param activeRecordings: ActiveRecordingsStore;
   @Local private bannerMetrics: ShellBannerMetrics = shellBannerMetrics;
   @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private clockNowMs: number = Date.now();
   @Event onOpenRecordings: () => void = () => {};
   @Event onConfirmStop: (rec: ActiveHubRecording) => void = (_rec: ActiveHubRecording) => {};
+  private clockTimer: number = -1;
+
+  aboutToAppear(): void {
+    this.stopClockTimer();
+    this.clockNowMs = Date.now();
+    this.clockTimer = setInterval((): void => {
+      this.clockNowMs = Date.now();
+    }, 1000) as Object as number;
+  }
+
+  aboutToDisappear(): void {
+    this.stopClockTimer();
+  }
+
+  private stopClockTimer(): void {
+    if (this.clockTimer !== -1) {
+      clearInterval(this.clockTimer);
+      this.clockTimer = -1;
+    }
+  }
 
   build() {
     Column({ space: 6 }) {
@@ -422,7 +460,7 @@ export struct IndexActiveRecordingBanner {
               .fontColor(Colors.ink)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text([rec.name || tr('knowledge_kind_meetings'), formatElapsedRecordingClock(rec.startedAtMs)].filter((v: string) => !!v).join(' · '))
+            Text([rec.name || tr('knowledge_kind_meetings'), formatElapsedRecordingClock(rec.startedAtMs, this.clockNowMs)].filter((v: string) => !!v).join(' · '))
               .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('label'))
               .maxFontScale(Tokens.typeMaxScale('label'))
@@ -476,7 +514,7 @@ export struct IndexActiveRecordingBanner {
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
         .id('shell.active_recording.banner')
-      }, (rec: ActiveHubRecording) => rec.id + ':' + rec.name + ':' + (this.activeRecordings.isStopping(rec.id) ? '1' : '0'))
+      }, (rec: ActiveHubRecording) => rec.id + ':' + rec.name + ':' + rec.device + ':' + String(rec.startedAtMs) + ':' + (this.activeRecordings.isStopping(rec.id) ? '1' : '0'))
     }
     .width('100%')
     .padding({ left: Tokens.page, right: Tokens.page, top: this.bannerMetrics.activeRecordingBannerTopPadding(Tokens.spaceXs), bottom: Tokens.spaceXs })

@@ -11,34 +11,34 @@ import PersonaWire
 
 nonisolated enum RecordingDayAudioDefaults {
     /// Opt-in switch mirroring hub setting `assistant.recording_day_audio_upload`. Off by default.
-    static let uploadEnabledKey = "recording.day.audioUpload"
+    static let uploadEnabledKey = PrefKey.recordingDayAudioUpload.name
     /// Local device network preference: upload all-day audio on Wi-Fi only. On by default.
-    static let wifiOnlyKey = "recording.day.audioWiFiOnly"
+    static let wifiOnlyKey = PrefKey.recordingDayAudioWiFiOnly.name
     /// Cached hub capability advertised via `GET /api/v1/recordings` (`day_audio_staging`).
-    static let stagingSupportedKey = "recording.day.audioStagingSupported"
+    static let stagingSupportedKey = PrefKey.recordingDayAudioStagingSupported.name
 
     static func uploadEnabled(_ defaults: UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey: uploadEnabledKey)
+        defaults.pref(.recordingDayAudioUpload)
     }
 
     static func setUploadEnabled(_ on: Bool, _ defaults: UserDefaults = .standard) {
-        defaults.set(on, forKey: uploadEnabledKey)
+        defaults.setPref(on, for: .recordingDayAudioUpload)
     }
 
     static func wifiOnly(_ defaults: UserDefaults = .standard) -> Bool {
-        (defaults.object(forKey: wifiOnlyKey) as? Bool) ?? true
+        defaults.pref(.recordingDayAudioWiFiOnly)
     }
 
     static func setWiFiOnly(_ on: Bool, _ defaults: UserDefaults = .standard) {
-        defaults.set(on, forKey: wifiOnlyKey)
+        defaults.setPref(on, for: .recordingDayAudioWiFiOnly)
     }
 
     static func stagingSupported(_ defaults: UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey: stagingSupportedKey)
+        defaults.pref(.recordingDayAudioStagingSupported)
     }
 
     static func setStagingSupported(_ on: Bool, _ defaults: UserDefaults = .standard) {
-        defaults.set(on, forKey: stagingSupportedKey)
+        defaults.setPref(on, for: .recordingDayAudioStagingSupported)
     }
 }
 
@@ -1197,7 +1197,7 @@ final class RecordingDayAudioSync {
                 record.parts[i].audioSealed = true
                 if let until { record.parts[i].audioUntil = until }
             }
-            _ = await store.flush(id)
+            _ = await store.flushSyncState(id)
             return .progressed
         } catch {
             let reaction = RecordingDayAudioReaction(error)
@@ -1208,7 +1208,7 @@ final class RecordingDayAudioSync {
                     guard let i = record.parts.firstIndex(where: { $0.part == part.part && $0.hubID == part.hubID }) else { return }
                     record.parts[i].audioSealed = true
                 }
-                _ = await store.flush(id)
+                _ = await store.flushSyncState(id)
                 return .progressed
             case .noDayAudio:
                 // Hub recognizes `/audio/complete` but has no staged audio for this part (e.g. lost or pruned): never
@@ -1222,7 +1222,7 @@ final class RecordingDayAudioSync {
                         record.chunks[seq]?.audioUploadedParts = uploaded.isEmpty ? nil : uploaded
                     }
                 }
-                _ = await store.flush(id)
+                _ = await store.flushSyncState(id)
                 return .stop(.failed)
             case .closed:
                 await markPartClosed(id: id, partNumber: part.part, hubID: part.hubID)
@@ -1283,7 +1283,7 @@ final class RecordingDayAudioSync {
             guard let i = record.parts.firstIndex(where: { $0.part == partNumber && $0.hubID == hubID }) else { return }
             record.parts[i].audioUntil = until
         }
-        _ = await store.flush(id)
+        _ = await store.flushSyncState(id)
     }
 
     private func markUploaded(id: UUID, partNumber: Int, hubID: UUID, seqs: [Int], startedAt: Date?,
@@ -1316,7 +1316,7 @@ final class RecordingDayAudioSync {
             guard let i = record.parts.firstIndex(where: { $0.part == partNumber && $0.hubID == hubID }) else { return }
             record.parts[i].audioClosed = true
         }
-        _ = await store.flush(id)
+        _ = await store.flushSyncState(id)
     }
 
     /// Runs one network request inside a cancellable detached task tracked by `cancelActiveTransfer`, so network

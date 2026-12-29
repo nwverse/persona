@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/watchstall"
@@ -298,7 +299,7 @@ func (s *Service) realProgressAt(agents []proto.Session) time.Time {
 // stuckStartQueued reports a start that is waiting or on its way. Its queue reports wait details independently.
 func (s *Service) stuckStartQueued(ctx context.Context, t Todo) bool {
 	if len(t.Agents) > 0 {
-		return s.taskStartOnWay(t.ID)
+		return s.taskStartInFlight(t.ID)
 	}
 	_, waiting := s.stuckStart(ctx, t, nil)
 	return waiting
@@ -307,7 +308,7 @@ func (s *Service) stuckStartQueued(ctx context.Context, t Todo) bool {
 // stuckStart checks a no-Agent to-do against the current execution binding. A reused to-do keeps its original
 // PlanID (possibly empty), and an open plan card has no execution binding.
 func (s *Service) stuckStart(ctx context.Context, t Todo, history func(context.Context) ([]*TaskPlan, error)) (dispatchedAt time.Time, waiting bool) {
-	if s.taskStartOnWay(t.ID) {
+	if s.taskStartInFlight(t.ID) {
 		return time.Time{}, true
 	}
 	p, i, err := s.currentPlanAssignmentIn(ctx, t, history)
@@ -318,9 +319,9 @@ func (s *Service) stuckStart(ctx context.Context, t Todo, history func(context.C
 	if p != nil && p.State == planStarted && !p.Tasks[i].Skipped {
 		task = p.Tasks[i]
 		dispatchedAt = p.UpdatedAt
-		if brief, ok := s.briefOfTodo(t.ID); ok {
+		if brief, ok := s.tbriefs.OfTodo(s, t.ID); ok {
 			for _, event := range slices.Backward(brief.Log) {
-				if event.Kind == briefEventDispatch && event.Todo == t.ID && event.PlanID == p.ID {
+				if event.Kind == briefs.EventDispatch && event.Todo == t.ID && event.PlanID == p.ID {
 					dispatchedAt = event.At
 					break
 				}
@@ -384,7 +385,7 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 			heldDeadline[t.ID] = true
 			continue
 		}
-		c, ok, maxDue := watchStallCase(cfg.Settings, t, now)
+		c, ok, maxDue := watchStallCase(cfg.WatchStall, t, now)
 		var agents []proto.Session
 		var dispatchedAt time.Time
 		starting := false
@@ -445,7 +446,7 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 		}
 		var escalateSeconds int
 		if watchstall.IsCause(c.cause) {
-			escalateSeconds = int(watchstall.EscalateDuration(cfg.Settings) / time.Second)
+			escalateSeconds = int(watchstall.EscalateDuration(cfg.WatchStall) / time.Second)
 		} else {
 			var retries *startAutoRetries
 			if c.cause == stuckFailed {
@@ -559,7 +560,7 @@ func (s *Service) stuckSignalHolds(ctx context.Context, g superviseSignal) bool 
 		return false
 	}
 	if watchstall.IsCause(cause) {
-		_, still, _ := watchStallCase(s.settings(ctx).Settings, t, time.Now())
+		_, still, _ := watchStallCase(s.settings(ctx).WatchStall, t, time.Now())
 		return still
 	}
 	if cause != stuckNotStarted && cause != stuckOverdue {
@@ -594,7 +595,7 @@ func (s *Service) stuckSignalHolds(ctx context.Context, g superviseSignal) bool 
 }
 
 func (s *Service) deadlineHeld(t Todo) bool {
-	a, readable, has := s.askCopyReadable(t.ID)
-	return !readable || has && decisionOpen(&a, t) || t.WaitState != nil && t.WaitState.WaitingOn == "user" ||
+	a, readable, has := s.accept.Read(t.ID)
+	return !readable || has && a.Open(taskFacts(t)) || t.WaitState != nil && t.WaitState.WaitingOn == "user" ||
 		taskapp.OwnerActionHeld(t.Supervision.state(t)) || t.Supervision.parking() != nil
 }
