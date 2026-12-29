@@ -313,9 +313,11 @@ func (o *op) bundle(p project, t ext.Todo) (string, error) {
 	}
 	inputs := []any{}
 	for _, id := range graph.Parents(t) {
-		x, e := o.node(p, id)
-		if e != nil {
-			return "", e
+		// External predecessors stay in after when satisfied; read them from the full visible
+		// snapshot for the launch prompt instead of requiring project membership.
+		x := o.findTodo(id)
+		if x == nil {
+			return "", errors.New("无法读取前驱信息，刷新后重试")
 		}
 		rows, err := o.c.Decisions(o, id)
 		if err != nil {
@@ -393,8 +395,10 @@ func (o *op) agent(p project, cmd string, a args, auto bool) (string, error) {
 			return "", errors.New("非安全自动范围，禁止自动启动")
 		}
 		for _, id := range t.After {
-			x, e := o.node(p, id)
-			if e != nil || !accepted(*x, t.RequireAcceptedAfter) {
+			// Cross-project predecessors stay in after once satisfied; look them up in the full
+			// visible snapshot (with closed-history backfill) rather than the project node map.
+			x := o.findTodo(id)
+			if x == nil || !accepted(*x, t.RequireAcceptedAfter) {
 				return "", errors.New("前驱尚未完成")
 			}
 		}

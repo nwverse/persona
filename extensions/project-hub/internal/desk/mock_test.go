@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -23,6 +24,8 @@ import (
 )
 
 // Outbound allowlist: any unlisted route (including outbound messages or hard deletes) immediately fails the test.
+var uuidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
 type fixture struct {
 	mu            sync.Mutex
 	onList        func(context.Context)
@@ -154,6 +157,14 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reply := func(v any) {
 		if e := json.NewEncoder(w).Encode(v); e != nil {
 			f.t.Error(e)
+		}
+	}
+	// The real hub validates X-Persona-Op-Id as a UUID on writes.
+	if r.Method != http.MethodGet && r.Header.Get("X-Persona-Op-Id") != "" {
+		if !uuidRE.MatchString(r.Header.Get("X-Persona-Op-Id")) {
+			w.WriteHeader(http.StatusBadRequest)
+			reply(map[string]any{"code": "bad_request", "error": "operation id must be a UUID"})
+			return
 		}
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1/")

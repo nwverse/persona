@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -499,6 +500,21 @@ func TestUpdateFallbackPreservesDayDate(t *testing.T) {
 	}
 	if legacy["due_date"] != "2026-12-29" {
 		t.Fatalf("legacy update must keep due_date: %v", legacy)
+	}
+}
+
+func TestNewOpIDIsUUID(t *testing.T) {
+	re := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	seen := map[string]bool{}
+	for i := 0; i < 100; i++ {
+		id := newOpID()
+		if !re.MatchString(id) {
+			t.Fatalf("op id %q is not a UUIDv4", id)
+		}
+		if seen[id] {
+			t.Fatalf("op id reused: %s", id)
+		}
+		seen[id] = true
 	}
 }
 
