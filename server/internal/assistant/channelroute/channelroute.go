@@ -169,24 +169,21 @@ func (r Routing) legacyKeys(m channel.Message) Keys {
 		keys.directChat = ""
 	}
 	switch {
-	case m.ChatKind.Known() == channel.ChatKindDirect && r.mode == channel.ThreadModePerChatAndTopic:
-		markRootAnchor(&keys, m, topic, DirectKey(chatID))
-	case isGroupLike(m.ChatKind) && (r.mode == channel.ThreadModePerChatAndTopic ||
+	case kind == channel.ChatKindDirect && r.mode == channel.ThreadModePerChatAndTopic:
+		markRootAnchor(&keys, m, chatID, topic, DirectKey(chatID))
+	case isGroupLike(kind) && (r.mode == channel.ThreadModePerChatAndTopic ||
 		r.mode == channel.ThreadModePerGroupAndTopic):
-		markRootAnchor(&keys, m, topic, GroupKey(chatID))
+		markRootAnchor(&keys, m, chatID, topic, GroupKey(chatID))
 	}
 	return keys
 }
 
 // markRootAnchor enables first-binding inheritance from the root message anchor for one structured topic split.
 // The caller decides whether the routing mode/effective policy splits this chat's topics. Visitor window routes and
-// opaque legacy thread keys never qualify because the topic is not the primary key here.
-func markRootAnchor(keys *Keys, m channel.Message, topic, chatKey string) {
-	if m.GuestWindowRoute || m.Guest != nil || topic == "" || keys.primary != topic || chatKey == "" {
-		return
-	}
-	chatID := strings.TrimSpace(m.ChatID)
-	if chatID == "" {
+// opaque legacy thread keys never qualify because the topic is not the primary key here. chatID and topic are the
+// trimmed coordinates the keys were built from, so whitespace-padded inputs stay equivalent.
+func markRootAnchor(keys *Keys, m channel.Message, chatID, topic, chatKey string) {
+	if m.GuestWindowRoute || m.Guest != nil || chatID == "" || topic == "" || keys.primary != topic || chatKey == "" {
 		return
 	}
 	keys.rootAnchor = true

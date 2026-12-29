@@ -327,9 +327,9 @@ func (r Routing) policyKeys(m channel.Message) Keys {
 	}
 	switch {
 	case kind == channel.ChatKindDirect && perChat:
-		markRootAnchor(&keys, m, topic, DirectKey(chatID))
+		markRootAnchor(&keys, m, chatID, topic, DirectKey(chatID))
 	case isGroupLike(kind) && groupPolicy == channel.GroupPolicyHybrid():
-		markRootAnchor(&keys, m, topic, GroupKey(chatID))
+		markRootAnchor(&keys, m, chatID, topic, GroupKey(chatID))
 	}
 	return keys
 }
