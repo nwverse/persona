@@ -291,6 +291,7 @@ var nodeIDMints = map[string]string{
 	"Node.runtimeAsk":              "a runtime's question's key",
 	"Node.sendCodexDesktop":        "a message's client id",
 	"Node.sourceClaudeSettingsFor": "a settings file's name",
+	"Node.spawnClaudeWithOS":       "an interactive bridge launch that owns stdin inputs, not a session",
 	"RuntimeHost.runOrcaBridge":    "an Orca bridge connection's instance",
 	"assistantProc.writeInput":     "a written message's id",
 	"channelStartBook.call":        "a channel start's lease",
