@@ -604,7 +604,7 @@ func (s *Service) seedThreadBinding(id, key, machine, session string) bool {
 	s.loadChannelsLocked(context.Background())
 	p := s.chans.prefsForUpdate(id)
 	keys := channelroute.For(channel.View{Capabilities: channel.Capabilities{Threads: true}}, "").Keys(channel.Message{Thread: key})
-	ref, err := s.resolveThreadTopicLocked(context.Background(), threadBindingRef{channel: id, channelGeneration: s.chans.bindings.Generation(id), idleTTL: channelThreadsKeepFor}, p, keys, s.saveChannelsLocked)
+	ref, err := s.resolveThreadTopicLocked(threadBindingRef{channel: id, channelGeneration: s.chans.bindings.Generation(id), idleTTL: channelThreadsKeepFor}, p, keys, s.saveChannelsLocked)
 	s.chans.mu.Unlock()
 	return err == nil && s.routeChannel(context.Background(), &ref, channel.Target{Kind: channel.TargetConversation, MachineID: machine, SessionID: session}) == nil
 }

@@ -74,12 +74,12 @@ func (s *Service) resolveThreadBindingLocked(ctx context.Context, id string, m c
 	if keys.Primary() == "" {
 		return ref, nil
 	}
-	return s.resolveThreadTopicLocked(ctx, ref, p, keys, save)
+	return s.resolveThreadTopicLocked(ref, p, keys, save)
 }
 
 // resolveThreadTopicLocked saves newly observed aliases with admission. Single-key messages
 // can then reserve the same queue even while the first delivery is waiting for the node.
-func (s *Service) resolveThreadTopicLocked(ctx context.Context, ref threadBindingRef, p channelPrefs, keys channelroute.Keys, save func(string, channelPrefs) error) (threadBindingRef, error) {
+func (s *Service) resolveThreadTopicLocked(ref threadBindingRef, p channelPrefs, keys channelroute.Keys, save func(string, channelPrefs) error) (threadBindingRef, error) {
 	c := &s.chans
 	keys = channelroute.ResolveRouteKeys(p.ThreadTopics, keys, c.clock().UTC(), ref.idleTTL)
 	var primary, alias channelTopicID
@@ -99,19 +99,10 @@ func (s *Service) resolveThreadTopicLocked(ctx context.Context, ref threadBindin
 	}
 
 	now := c.clock().UTC()
-	inherit, err := s.rootConversationForNewTopicLocked(ctx, ref, p, keys, primary, alias, now)
-	if err != nil {
-		return threadBindingRef{}, err
-	}
 	if !ref.isThread() {
 		ref.topic = newChannelTopicID()
 	}
-	p.ThreadTopics = channelroute.BindKeys(p.ThreadTopics, keys, ref.topic, now, ref.idleTTL)
-	if inherit != nil {
-		topic := p.ThreadTopics.Entities[ref.topic]
-		topic.Binding = *inherit
-		p.ThreadTopics.Entities[ref.topic] = topic
-	}
+	p.ThreadTopics = channelroute.BindKeysWithRoot(p.ThreadTopics, keys, ref.topic, now, ref.idleTTL, c.st.ChannelAnchor, ref.channel)
 	c.pruneThreadTopics(ref, p, now)
 	if len(p.ThreadTopics.Aliases) > channelroute.ThreadsKeep {
 		return threadBindingRef{}, errChannelTopicsBusy
@@ -121,51 +112,6 @@ func (s *Service) resolveThreadTopicLocked(ctx context.Context, ref threadBindin
 	}
 	ref.generation = p.ThreadTopics.Entities[ref.topic].Generation
 	return ref, nil
-}
-
-// rootConversationForNewTopicLocked resolves the conversation that handled the root message of a topic split. It only
-// runs when neither the structured topic key nor its opaque alias has an entity yet, so an existing binding, a reset
-// generation or an in-flight first delivery is never overwritten. The chat-level route must still carry an active
-// binding: an expired chat route follows the normal idle rule and the topic starts fresh. The anchor is the durable
-// evidence of the root message's destination; the chat binding supplies its last-active time. Missing anchors, other
-// chats/channels and visitor window routes return nil, and the caller opens the topic's own conversation. The caller
-// holds c.mu; this only reads in-memory state.
-func (s *Service) rootConversationForNewTopicLocked(ctx context.Context, ref threadBindingRef, p channelPrefs, keys channelroute.Keys, primary, alias channelTopicID, now time.Time) (*channelThread, error) {
-	if primary != "" || alias != "" {
-		return nil, nil
-	}
-	chatID, topicID, chatKey, ok := keys.RootAnchor()
-	if !ok || chatID == "" || topicID == "" || chatKey == "" {
-		return nil, nil
-	}
-	if keys.Primary() != channelroute.TopicKey(chatID, topicID) {
-		// A later key resolution rewrote the topic (legacy fallback or mismatch protection); do not inherit.
-		return nil, nil
-	}
-	if p.ThreadTopics == nil {
-		return nil, nil
-	}
-	chatTopicID := p.ThreadTopics.Aliases[chatKey]
-	if chatTopicID == "" {
-		return nil, nil
-	}
-	chatTopic, exists := p.ThreadTopics.Entities[chatTopicID]
-	if !exists || !channelroute.BindingActive(chatTopic.Binding, now, ref.idleTTL) {
-		return nil, nil
-	}
-	c := &s.chans
-	s.loadChannelStateLocked(ctx)
-	if !c.stLoaded {
-		// The admission host loads state before resolving bindings, but the larkx caller may reach this path first;
-		// fail retryably rather than opening a second conversation while the anchor set is unreadable.
-		return nil, errChannelsUnread
-	}
-	machine, session, found := c.st.ChannelAnchor.ConversationForRoot(ref.channel, chatID, topicID)
-	if !found {
-		return nil, nil
-	}
-	// The anchor's machine is canonical at write time; keep it so DeviceName and session.get address the same node.
-	return &channelThread{MachineID: wireids.MachineID(machine), SessionID: wireids.SessionID(session), At: now}, nil
 }
 
 func (s *Service) lookupThreadBinding(r threadBindingRef) *channelThread {
