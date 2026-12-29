@@ -491,7 +491,7 @@ func TestRefusedRelayLeavesNoMarkOnTheOwnersTurn(t *testing.T) {
 	}
 	svc.TurnStarted(ctx, mainRef)
 	if askOutward(t, ctx, svc, hub, "main-sess", "ix_owner_after_first_refusal") {
-		t.Fatal("the owner's turn after an explicit refusal wrote outward without the owner")
+		t.Fatal("the owner's own turn after the explicit refusal was asked to confirm")
 	}
 
 	// The owner's turn ended; advance the receiver wait and present the idle list, which gives the queue its retry.
@@ -513,7 +513,7 @@ func TestRefusedRelayLeavesNoMarkOnTheOwnersTurn(t *testing.T) {
 	// The owner's next turn after the second refusal is clean as well, observed directly rather than by polling asks.
 	svc.TurnStarted(ctx, mainRef)
 	if askOutward(t, ctx, svc, hub, "main-sess", "ix_owner_after_second_refusal") {
-		t.Fatal("a second explicit refusal left its mark on the owner's next turn")
+		t.Fatal("the owner's own turn after the second explicit refusal was asked to confirm")
 	}
 }
 

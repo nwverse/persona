@@ -535,16 +535,17 @@ func TestOutwardWriteCardIsLintedOverEveryVisibleField(t *testing.T) {
 	<-done
 }
 
-// relayHub is the test hub noting each message the assistant sends into a conversation (assistant.send).
-// relayHub hands the text of every assistant.send to sent; with queued, the node answers each as queued behind a turn
-// already running in its conversation, else as taken at once (queued: false); with fail, it fails each with that
-// error (an answer lost in doubt). With queuedLine, the transcript shows the last message sent as a line still queued
-// (Claude Code's queued_command). With hold, each answer waits until hold is closed.
+// relaySendRecord is one assistant.send observed by relayHub, with the stable once_id and the exact text sent.
 type relaySendRecord struct {
 	onceID string
 	text   string
 }
 
+// relayHub is the test hub noting each message the assistant sends into a conversation (assistant.send).
+// relayHub hands the text of every assistant.send to sent; with queued, the node answers each as queued behind a turn
+// already running in its conversation, else as taken at once (queued: false); with fail, it fails each with that
+// error (an answer lost in doubt). With queuedLine, the transcript shows the last message sent as a line still queued
+// (Claude Code's queued_command). With hold, each answer waits until hold is closed.
 type relayHub struct {
 	*autonomyTestHub
 	sent       chan string
