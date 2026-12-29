@@ -1656,7 +1656,7 @@ func (s *State) EditRuleText(id, newText, at string, actor ...string) bool {
 	if by == ConfirmedBySupervisor {
 		if r.UserConfirmedText == "" && oldText != newText &&
 			(r.ConfirmedBy == "user" || r.HardReason == HardUserConfirmed) {
-			r.UserConfirmedText = r.Text
+			r.UserConfirmedText = oldText
 		}
 		r.ConfirmedBy = ConfirmedBySupervisor
 		if r.Status == StatusHard {

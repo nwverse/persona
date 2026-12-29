@@ -438,7 +438,7 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 		rec := &entry.DispositionRecord{OpID: op.ID, Action: d.Action, Destination: d.Destination, Target: d.Target,
 			Reason: strings.TrimSpace(d.Reason), Landed: strings.TrimSpace(d.Landed), At: now}
 		for _, cid := range d.CorrectionIDs {
-			e := st.MutateEntry(correctionEntryID(cid))
+			e := a.c.St.MutateEntry(correctionEntryID(cid))
 			if e == nil {
 				return "", fmt.Errorf("ledger op %s committed but correction %s is unavailable", op.ID, cid)
 			}
@@ -472,7 +472,7 @@ func (a *app) undoDispositionLocked(h *ledger.Holder, id string) (string, error)
 	}
 	if op.UndoneAt == "" {
 		st := a.c.St.S
-		if _, err := h.Update(func(ls *ledger.State) (bool, error) {
+		if err := h.Update(func(ls *ledger.State) (bool, error) {
 			_, err := ls.UndoDisposition(id, a.localNow().Format(time.RFC3339Nano), st)
 			return err == nil, err
 		}); err != nil {
@@ -482,7 +482,7 @@ func (a *app) undoDispositionLocked(h *ledger.Holder, id string) (string, error)
 	}
 	st := a.c.St.S
 	for _, cid := range op.Disposition.CorrectionIDs {
-		e := st.MutateEntry(cid)
+		e := a.c.St.MutateEntry(cid)
 		if e == nil {
 			continue
 		}

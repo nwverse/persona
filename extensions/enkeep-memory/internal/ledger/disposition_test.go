@@ -118,8 +118,8 @@ func TestUndoComparesOnlyDecidedContentAndBlocksChangedText(t *testing.T) {
 	if _, err := s.UndoDisposition(op.ID, "2026-12-30", nil); err != nil {
 		t.Fatalf("daily metadata should not block: %v", err)
 	}
-	if r.Text != "Synthetic rule rule-a" {
-		t.Fatalf("before text not restored: %q", r.Text)
+	if got := s.Rules[r.ID].Text; got != "Synthetic rule rule-a" {
+		t.Fatalf("before text not restored: %q", got)
 	}
 
 	r2 := dispLedgerRule("rule-b", StatusActive)
