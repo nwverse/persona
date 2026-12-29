@@ -297,7 +297,7 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 	if len(lines) > 0 && lines[len(lines)-1].at.After(last) {
 		last = lines[len(lines)-1].at
 	}
-	ids, body, stamp, err := conversationBatch(lines, cp, !w.Working && !w.More && time.Since(last) >= 2*time.Minute)
+	ids, body, stamp, err := conversationBatch(lines, cp, !w.Working && !w.More && time.Since(last) >= chatRetainWindow)
 	if errors.Is(err, errRetainChanged) {
 		// The request may have committed before its acknowledgement was lost.
 		// Reconcile by the original operation before regrouping surviving lines.
