@@ -88,7 +88,6 @@ func publishServedStateBackground(a *app, c *curate.Curator, st *store.State) {
 	defer c.St.Unlock()
 	c.St.Replace(st)
 	c.PublishBackground()
-	c.Publish()
 }
 
 func readServedPage(t *testing.T, a *app, p memsrc.Params) memsrc.Result {
@@ -197,8 +196,9 @@ func TestServedPublishRandomizedRealOnPublish(t *testing.T) {
 					c.St.Replace(st)
 					if !withdrawn && rng.Intn(2) == 1 {
 						c.PublishBackground()
+					} else {
+						c.Publish()
 					}
-					c.Publish()
 					c.St.Unlock()
 					withdrawalPublished = withdrawn
 				case 2:
@@ -286,16 +286,19 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var buildCalls atomic.Int32
+	var once sync.Once
 	var builds atomic.Int32
 	restore := memsrc.SetStandingBuildHooksForTest(func() {
 		builds.Add(1)
-		if buildCalls.Add(1) == 1 {
-			close(entered)
-			<-release
-		}
 	}, nil)
 	defer restore()
+	a.onWarmBuildError = func() error {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+		return nil
+	}
 
 	publishServedStateBackground(a, c, servedPublishState(9, "new"))
 	select {
