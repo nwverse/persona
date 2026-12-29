@@ -236,6 +236,7 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 	if a.memCacheGeneration() <= genP {
 		t.Fatal("modifying referenced project did not invalidate memCache")
 	}
+	a.waitWarmPool()
 
 	warmRead("before-sess-change")
 	genS := a.memCacheGeneration()

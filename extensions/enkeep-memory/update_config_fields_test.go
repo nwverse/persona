@@ -437,6 +437,7 @@ func newConfigPublishRaceApp(t *testing.T) (*app, *configPublishProbe) {
 	a.overviewRefreshCore(st, false)
 	a.portraitRefreshLightCore(st, false)
 	a.portraitRefreshLightCore(st, false)
+	a.waitWarmPool()
 
 	probe := &configPublishProbe{}
 	a.onPublishRefreshHook = probe.record
