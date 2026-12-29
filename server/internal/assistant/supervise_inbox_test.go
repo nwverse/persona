@@ -227,6 +227,14 @@ func insertLinkedItem(s *Service, id, todoID, last, preview string) *record.Inbo
 	return it
 }
 
+// assertSignaled checks the in-memory supervisor cursor of an item's agent.
+func assertSignaled(t *testing.T, a *record.InboxAgent, want int, last, why string) {
+	t.Helper()
+	if c, l := a.Signaled(); c != want || l != last {
+		t.Fatalf("%s: signaled = %d %q, want %d %q", why, c, l, want, last)
+	}
+}
+
 // assertInboxSilent fails when the task keeps a pending inbox signal or the hub emitted a notice.
 func assertInboxSilent(t *testing.T, s *Service, f *fakeHub, todoID, why string) {
 	t.Helper()
@@ -236,8 +244,8 @@ func assertInboxSilent(t *testing.T, s *Service, f *fakeHub, todoID, why string)
 }
 
 // An unreadable visibility read before Take leaves the item uncounted and unqueued; the direct-agent route queues the
-// supervisor signal on its second read failure; a configured deny hides after Take counts it, and a persistent exclusion
-// marker keeps the supervisor silent for both routes (#43790).
+// supervisor signal on its second read failure; a deny quarantines the live item before Take, whereas a marker-less
+// pass snapshot is counted but hidden from the tell; a persistent exclusion marker keeps both routes silent (#43790).
 func TestInboxSignalConfigErrorRetries(t *testing.T) {
 	for _, mode := range []string{"loop", "agent", "unlinked", "excluded", "agent-excluded"} {
 		t.Run(mode, func(t *testing.T) {
@@ -338,42 +346,33 @@ func TestInboxSignalConfigErrorRetries(t *testing.T) {
 				}
 				assertInboxSilent(t, s, f, todo.ID, "unlinked item")
 			case "excluded":
-				h := &inboxHub{Service: s, f: f, in: in}
 				todo := supervisedTodo(t, s, "修登录崩溃")
 				it := insertLinkedItem(s, "lark:synthetic-private:1", todo.ID, "12", "今天能修好吗？")
-				h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
+				hidden := insertLinkedItem(s, "lark:synthetic-private:hidden", todo.ID, "12", "今天能修好吗？")
 				in.mu.Lock()
-				// The queued empty config answers the admission read and admits; the configured deny answers the
-				// later signal read, so the item is hidden after Take counts it.
-				in.configQueue = []assistantwire.InboxConfig{{}}
+				// Two passes, two reads each: admission allows, the signal read denies. The deny quarantines every
+				// matching stored row, so the clean snapshot pass runs first and the live item pass afterwards.
+				deny := assistantwire.InboxConfig{Visibility: visibilityTestConfig()}
+				in.configQueue = []assistantwire.InboxConfig{{}, deny, {}, deny}
 				in.mu.Unlock()
-				in.mu.Lock()
-				// The queued empty config admits the admission read; the configured quarantine deny answers the
-				// later signal read. The pass owns a snapshot copy (as production passes do); quarantine marks the
-				// stored row, while Take counts the snapshot and the hidden flag suppresses the tell.
-				in.configQueue = []assistantwire.InboxConfig{{}}
-				in.mu.Unlock()
-				pass := inboxread.Clone(*it)
-				s.superviseInbox(ctx, []*record.InboxItem{&pass}, map[*record.InboxItem]bool{&pass: true})
-				assertInboxSilent(t, s, f, todo.ID, "configured denial")
-				if c, last := pass.Agent.Signaled(); c != 1 || last != "12" {
-					t.Fatalf("hidden pass snapshot must be counted once without being told: %d %q", c, last)
-				}
-				s.superviseInbox(ctx, []*record.InboxItem{&pass}, nil)
-				assertInboxSilent(t, s, f, todo.ID, "excluded next pass")
-				if c, last := pass.Agent.Signaled(); c != 1 || last != "12" {
-					t.Fatalf("second pass rolled the count back: %d %q", c, last)
-				}
 
-				// The stored row is quarantined now: with the configuration restored to the legacy allow config,
-				// the marker alone must still keep superviseInbox silent (folded from the removed
-				// TestInboxVisibilityTaskNotificationsFailClosed).
-				h.setConfig(func(c *assistantwire.InboxConfig) { *c = assistantwire.InboxConfig{} })
+				// The snapshot copy carries no marker, so the hidden flag suppresses the tell while Take counts it once.
+				pass := inboxread.Clone(*hidden)
+				s.superviseInbox(ctx, []*record.InboxItem{&pass}, map[*record.InboxItem]bool{&pass: true})
+				assertInboxSilent(t, s, f, todo.ID, "hidden snapshot")
+				assertSignaled(t, pass.Agent, 1, "12", "hidden snapshot")
+
+				// Production passes the live ledger item: the earlier deny quarantined it before Take, so it is
+				// neither counted nor told and the marker stays on the item.
 				s.superviseInbox(ctx, []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
-				assertInboxSilent(t, s, f, todo.ID, "persistent marker")
+				assertInboxSilent(t, s, f, todo.ID, "live quarantined item")
+				assertSignaled(t, it.Agent, 0, "", "live quarantined item")
+				if !it.VisibilityExcluded {
+					t.Fatal("the live item was not marked VisibilityExcluded")
+				}
 			case "agent-excluded":
 				h := &inboxHub{Service: s, f: f, in: in}
-				todo := supervisedTodo(t, s, "修登录崩溃")
+				todo := agentTask(t, s, f)
 				beforeSends := len(sentToAgent(f))
 				for _, persistent := range []bool{false, true} {
 					id := "lark:synthetic-private:agent-denied"
