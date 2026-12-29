@@ -56,11 +56,12 @@ func (h *Hub) machineOpsDeps() httpauth.MachineOpsDeps {
 				fn(w, r, m.cfg.ID, h.machineNodeCall(m))
 			})
 		},
-		Logf:              h.logf,
-		MachineList:       h.machineList,
-		ExtensionManager:  extensionManager,
-		MachineOwner:      h.machineOwner,
-		RequestLang:       h.requestLang,
-		LocalizedMachines: localizedMachines,
+		Logf:                h.logf,
+		InvalidateReadiness: h.invalidateAssistantReadiness,
+		MachineList:         h.machineList,
+		ExtensionManager:    extensionManager,
+		MachineOwner:        h.machineOwner,
+		RequestLang:         h.requestLang,
+		LocalizedMachines:   localizedMachines,
 	}
 }

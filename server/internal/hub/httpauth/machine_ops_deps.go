@@ -1,6 +1,7 @@
 package httpauth
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"time"
@@ -41,6 +42,10 @@ type machineOpsDeps struct {
 	WithMachine func(fn func(w http.ResponseWriter, r *http.Request, machineID string, call MachineNodeCall)) http.HandlerFunc
 	// Logf writes the hub request log line after a successful process kill.
 	Logf func(format string, args ...any)
+
+	// InvalidateReadiness notifies the owning assistant manager to drop cached readiness probes
+	// for machineID (best-effort, used after an allowlisted agent CLI install completes).
+	InvalidateReadiness func(ctx context.Context, machineID string)
 
 	// GET /api/v1/machines projection. MachineList builds the fleet cards; ExtensionManager reports the
 	// extension token's manager (empty for other credentials); MachineOwner is the manager carrying a machine;
