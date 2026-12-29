@@ -50,7 +50,7 @@ func (b *inboxBook) captureExternalInbox(it *InboxItem, sourceEvent []string) {
 
 func (b *inboxBook) captureTerminalExternalInbox(it *InboxItem, ref assistantwire.ExternalRef, state assistantwire.ExternalEntityState, cursor string) bool {
 	if !b.externalCapture || it == nil || len(it.ExternalPath) == 0 || !state.IsTerminal() ||
-		it.VisibilityExcluded || b.mutedBy(it) != nil || it.Kind == "bot_handoff" {
+		it.VisibilityExcluded || b.MutedByLocked(it) != nil || it.Kind == "bot_handoff" {
 		return false
 	}
 	ev := inboxExternalUpdate(it)
@@ -151,7 +151,7 @@ func (s *Service) prepareExternalInbox(ctx context.Context, changed []*InboxItem
 	}
 	b := &s.inbox
 	refs := map[assistantwire.ExternalRef]bool{}
-	b.mu.Lock()
+	b.Hold()
 	for _, it := range changed {
 		if it.CheckingRoute() {
 			for _, event := range it.CapturedMoves() {
@@ -161,7 +161,7 @@ func (s *Service) prepareExternalInbox(ctx context.Context, changed []*InboxItem
 			}
 		}
 	}
-	b.mu.Unlock()
+	b.Release()
 	if len(refs) == 0 {
 		return
 	}
@@ -171,8 +171,8 @@ func (s *Service) prepareExternalInbox(ctx context.Context, changed []*InboxItem
 	}
 	now := time.Now().UTC()
 	owner := s.hello(ctx).Owner
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.Hold()
+	defer b.Release()
 	for _, it := range changed {
 		if !it.CheckingRoute() {
 			continue
@@ -182,7 +182,7 @@ func (s *Service) prepareExternalInbox(ctx context.Context, changed []*InboxItem
 		if len(moves) == 0 {
 			continue
 		}
-		if it.VisibilityExcluded || b.mutedBy(it) != nil || isSelfAuthoredInboxItem(it, owner, nil) {
+		if it.VisibilityExcluded || b.MutedByLocked(it) != nil || isSelfAuthoredInboxItem(it, owner, nil) {
 			it.RouteChecked(nil)
 			continue
 		}

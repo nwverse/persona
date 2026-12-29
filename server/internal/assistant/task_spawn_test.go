@@ -10,8 +10,11 @@ import (
 	"testing"
 	"time"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -45,7 +48,9 @@ const spawnArgs = `{"title":"Check the regression","prompt":"Inspect the tests a
 
 func TestTaskSpawnStaysOnCallersSupervisedTodo(t *testing.T) {
 	s, f, before := spawnFixture(t, "codex", "plan")
-	s.tbriefs.briefs[s.tbriefs.links[before.ID].Brief].rec.OutOfBounds = []string{"Do not change the wire schema."}
+	briefstest.ReplaceRecord(t, &s.tbriefs, s, before.ID, func(rec *briefs.BriefRecord) {
+		rec.OutOfBounds = []string{"Do not change the wire schema."}
+	})
 	tools := s.sessionMCPTools(t.Context(), "box", "s1", false, false)
 	if !toolListed(tools, "task_spawn") || toolListed(tools, "task_plan") {
 		t.Fatalf("ordinary task Agent's tools: %+v", tools)
@@ -142,12 +147,9 @@ func TestTaskSpawnExplicitProjectAndDirectionBeatForeignCwd(t *testing.T) {
 				s.todos.mu.Unlock()
 			} else {
 				setSettings(t, s, func(v *Settings) { v.Main = "main"; v.Leaders = []string{"conv1"} })
-				s.directions.mu.Lock()
-				if !s.directionsLocked(ctx) {
-					t.Fatal("directions unreadable")
-				}
-				s.directions.m["conv1"] = &direction{Project: "explicit", By: directionByUser}
-				s.directions.mu.Unlock()
+				editDirections(t, s, func(m map[string]*directionowner.Direction) {
+					m["conv1"] = &directionowner.Direction{Project: "explicit", By: directionowner.ByUser}
+				})
 			}
 			f.setLocale("en")
 			res := s.mcpCall(ctx, "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)
@@ -539,9 +541,11 @@ func TestTaskSpawnKeepsExactGatewayID(t *testing.T) {
 				f.presets = []models.LauncherPreset{{ID: provider.Preset, Kind: tc.presetKind, API: "messages", Models: presetModels}}
 			}
 			putLaunchers(t, s, provider)
+			if tc.kind == "api" {
+				f.launcherList = append(f.launcherList, proto.Launcher{Name: "claude", Agent: "claude", Source: "zshrc"})
+			} // #40806: API gateway launcher is not the machine's own CLI
 			f.agentModels = map[string][]proto.AgentModel{name: {{ID: route, Resolved: reply}}}
-			f.setSessions("box", proto.Session{SessionID: "s1", Agent: "claude", Launcher: name, Cwd: "/code/app",
-				PermissionMode: "plan", Host: "herdr", Model: reply, Status: proto.StatusWorking})
+			f.setSessions("box", proto.Session{SessionID: "s1", Agent: "claude", Launcher: name, Cwd: "/code/app", PermissionMode: "plan", Host: "herdr", Model: reply, Status: proto.StatusWorking})
 			if err := s.patchPlanTask(ctx, todo.PlanID, 0, func(p *PlanTask) { p.Launcher, p.Model = name, "" }); err != nil {
 				t.Fatal(err)
 			}

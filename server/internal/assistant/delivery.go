@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -58,8 +60,8 @@ func (d *TodoDelivery) held() bool {
 // deliveryClosable: a task delivered so far may be closed.
 func deliveryClosable(state string) bool { return state == deliveryLive || state == deliveryNone }
 
-func (t Todo) hasStructuredDelivery(brief TaskBrief) bool {
-	return t.hasTaskRuntime() || brief.workModeDeclared() || brief.CompletionModeNow.Valid()
+func (t Todo) hasStructuredDelivery(brief briefs.TaskBrief) bool {
+	return t.hasTaskRuntime() || brief.WorkModeWasDeclared() || brief.CompletionModeNow.Valid()
 }
 
 // judgedDelivery validates the legacy done judge's JSON fields. Gate text is for display.
@@ -91,6 +93,32 @@ func deliveryStage(state string) string {
 		return "deploy"
 	}
 	return ""
+}
+
+// displayStage projects progress for readers without advancing the task's recorded stage.
+func (t Todo) displayStage(delivery *TodoDelivery) string {
+	if t.StageKind == "general" {
+		return t.Stage
+	}
+	var prs taskview.PRProgress
+	observe := func(p *TodoPRStatus) {
+		if p != nil && p.URL != "" {
+			prs.Observe(p.State, p.Review, p.Checks, p.Draft, p.Conflicts)
+		}
+	}
+	primary := t.PRStatus
+	if t.PRURL != "" {
+		primary = prFacts(t, t.PRURL)
+	}
+	observe(primary)
+	for i := range t.OtherPRs {
+		observe(&t.OtherPRs[i])
+	}
+	floor := ""
+	if delivery != nil {
+		floor = deliveryStage(delivery.State)
+	}
+	return prs.Stage(t.Stage, floor, t.PRURL != "" && primary == nil || len(t.PRs) > len(t.OtherPRs))
 }
 
 // setTaskDelivery keeps the delivery in the stage ledger and on the to-do.

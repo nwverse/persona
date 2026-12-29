@@ -547,10 +547,12 @@ func (s *fakeTurnStore) ClaimTurnResume(_ context.Context, f db.TurnResumeFence,
 
 // claimRow is what the ledger's claim leaves in the row.
 func claimRow(r *db.TurnExecution, token string) {
-	r.Reason = ""
-	if r.AutoResumeCount >= 1 {
+	if r.Reason == db.TurnResumeRefused || r.Reason == db.TurnResumeLastTry {
 		r.Reason = db.TurnResumeLastTry
+	} else {
+		r.Reason = ""
 	}
+	r.Attempt++
 	r.State, r.AutoResumeCount, r.ClaimToken = db.TurnResuming, 1, token
 }
 func (s *fakeTurnStore) ReopenRefusedTurn(_ context.Context, t db.TurnExecution) (bool, error) {
@@ -593,6 +595,8 @@ type fakeTurnHost struct {
 	sentParams     []map[string]any
 	sendErr        error
 	appCalls       int
+	appMethods     []string
+	appParams      []map[string]any
 	restartNotices []db.TurnExecution
 }
 
@@ -648,8 +652,12 @@ func (h *fakeTurnHost) Call(_ context.Context, _, method string, params, _ any) 
 	}
 	return h.sendErr
 }
-func (h *fakeTurnHost) AppCall(_ context.Context, _, _ string, _, _ any) error {
+func (h *fakeTurnHost) AppCall(_ context.Context, _, method string, params, _ any) error {
 	h.appCalls++
+	h.appMethods = append(h.appMethods, method)
+	if p, ok := params.(map[string]any); ok {
+		h.appParams = append(h.appParams, p)
+	}
 	return nil
 }
 func (h *fakeTurnHost) FinishRestart(ctx context.Context, t db.TurnExecution, reason, _ string) (bool, error) {
@@ -1096,6 +1104,7 @@ func TestTurnResumeDoesNotContinueSafeguardsRefusal(t *testing.T) {
 		toolOK             = `{"type":"user","uuid":"tr-t1","timestamp":"2026-01-01T12:00:03Z","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok","is_error":false}]}}`
 		narrationWithQuote = `{"type":"assistant","uuid":"a-nq","timestamp":"2026-01-01T12:00:02Z","isSidechain":false,"message":{"id":"m-nq","model":"fallback-model","role":"assistant","stop_reason":"tool_use","content":[{"type":"text","text":"Checking why the doc mentions: This request has been flagged for possible cybersecurity risk. Safeguards sometimes flag harmless images."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sample"}}]}}`
 		claudeRefusal      = `{"type":"assistant","uuid":"a1","timestamp":"2026-01-01T12:00:04Z","isSidechain":false,"isApiErrorMessage":true,"message":{"id":"m1","model":"<synthetic>","role":"assistant","stop_reason":"refusal","content":[{"type":"text","text":"API Error: Opus 5.5's safeguards flagged this message"}]}}`
+		geminiRefusal      = `{"type":"assistant","uuid":"a1g","timestamp":"2026-01-01T12:00:04Z","isSidechain":false,"error":"invalid_request","apiErrorStatus":400,"isApiErrorMessage":true,"message":{"id":"m1g","model":"<synthetic>","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"API Error: 400 Request blocked due to prohibited content guidelines. Please modify your input and retry."}]}}`
 		claudePolicy       = `{"type":"assistant","uuid":"a2","timestamp":"2026-01-01T12:00:04Z","isSidechain":false,"isApiErrorMessage":true,"message":{"id":"m2","model":"<synthetic>","role":"assistant","stop_reason":"refusal","content":[{"type":"text","text":"API Error: unable to respond to this request, which appears to violate our Usage Policy."}]}}`
 		claudeBusy         = `{"type":"assistant","uuid":"a-503","timestamp":"2026-01-01T12:00:04Z","isSidechain":false,"error":"server_error","apiErrorStatus":503,"isApiErrorMessage":true,"message":{"id":"m-503","model":"<synthetic>","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"API Error: 503 Service Unavailable"}]}}`
 		claudeBusyNamed    = `{"type":"assistant","uuid":"a-503m","timestamp":"2026-01-01T12:00:04Z","isSidechain":false,"error":"server_error","apiErrorStatus":503,"isApiErrorMessage":true,"message":{"id":"m-503m","model":"<synthetic>","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"API Error: 503 Service Unavailable for fallback-model"}]}}`
@@ -1120,6 +1129,7 @@ func TestTurnResumeDoesNotContinueSafeguardsRefusal(t *testing.T) {
 	}{
 		{"claude no-fallback row and refusal reply", []string{noFallbackRow, claudeRefusal}},
 		{"claude text-only safeguards refusal", []string{claudeRefusal}},
+		{"gemini prohibited content guidelines refusal", []string{geminiRefusal}},
 		{"claude tool work followed by refusal", []string{toolUse, toolOK, noFallbackRow, claudeRefusal}},
 		{"claude no-fallback row and policy wording", []string{noFallbackRow, claudePolicy}},
 		{"claude fallback row then fallback 404 record", []string{fallbackRow, fallback404Record}},
@@ -1158,6 +1168,7 @@ func TestTurnResumeDoesNotContinueSafeguardsRefusal(t *testing.T) {
 		{"failed tool quoting codex bio_policy wording", []string{toolUse, toolErr("fixture: This content was flagged for possible biological risk.")}},
 		{"failed tool quoting codex invalid_prompt wording", []string{toolUse, toolErr("fixture: Invalid prompt: we've limited access to this content for safety reasons.")}},
 		{"failed tool quoting claude safeguards sometimes flag wording", []string{toolUse, toolErr("fixture: Safeguards sometimes flag harmless images.")}},
+		{"failed tool quoting gemini prohibited content guidelines wording", []string{toolUse, toolErr("fixture: Request blocked due to prohibited content guidelines.")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sent, state := runParsed(t, tc.lines...)
@@ -1173,6 +1184,7 @@ func TestTurnResumeDoesNotContinueSafeguardsRefusal(t *testing.T) {
 		"The doc notes: This content was flagged for possible biological risk.",
 		"Example message: Invalid prompt: we've limited access to this content for safety reasons.",
 		"Claude says: Safeguards sometimes flag harmless images.",
+		"Gemini says: Request blocked due to prohibited content guidelines. Please modify your input and retry.",
 		"Explanation: The model's safeguards flagged this message.",
 	} {
 		t.Run("ordinary assistant text quoting refusal/"+quote[:24], func(t *testing.T) {
@@ -1390,5 +1402,113 @@ func TestCheckAnswerAcrossSegments(t *testing.T) {
 				t.Fatalf("read transcript on %s/%s", host.readMachine, host.readSession)
 			}
 		})
+	}
+}
+
+func TestReviewTurnRecovery(t *testing.T) {
+	const accepted = `{"verdict":"accepted"}`
+	const closed = "Created At: 2026-01-01T00:00:00Z\nCompleted At: 2026-01-01T00:00:01Z\nOutput:\nTask todo_example is accepted and closed. Tell the user the result in a line or two if they are waiting for it, and hand out or schedule anything that follows."
+	for _, tc := range []struct {
+		name, input, receipt string
+		resume               bool
+	}{
+		{"accepted", accepted, closed, true},
+		{"internal receipt", accepted, `{"background":true}`, true},
+		{"cancelled", `{"verdict":"cancelled"}`, "Cancelled", true},
+		{"owner action", accepted, `{"owner_action":true}`, false},
+		{"confirmed delivery", accepted, "Task todo_example is accepted and closed. Its result is in the originating conversation.", false},
+		{"conclusion card", accepted, "Task todo_example is accepted and closed. Its conclusion card (the verdict, why in a sentence, the link) went to the user in Lark", false},
+		{"user verification", `{"verdict":"accepted","user_check":true}`, "Awaiting verification", false},
+		{"decision", `{"verdict":"needs_user"}`, "Decision card sent.", false},
+		{"rework", `{"verdict":"rework"}`, "Sent back", true},
+		{"rework by another model", `{"verdict":"rework"}`, "Rework round 2 of 10 is started on the next model candidate. When the agent stops again you get a message to review it again.", true},
+		{"rework escalated", `{"verdict":"rework"}`, "Rework round 2 of 3 is handed to the owner (waits for the user).", false},
+		{"parked", `{"verdict":"parked"}`, "Parked", true},
+		{"postponement decision", `{"verdict":"parked"}`, "The owner was asked whether to postpone it", false},
+		{"final answer", accepted, closed, false},
+		{"earlier question", accepted, closed, false},
+	} {
+		for _, settle := range []bool{false, true} {
+			name := tc.name + "/startup"
+			if settle {
+				name = tc.name + "/end then startup"
+			}
+			t.Run(name, func(t *testing.T) {
+				h := newResumeHarness()
+				if tc.name == "earlier question" {
+					h.fh.items[1].ToolName = "mcp__persona__ask_user"
+				}
+				h.fh.items = append(h.fh.items,
+					proto.Item{ID: "review", Seq: 13, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "review", ToolName: "mcp__persona__task_review", ToolInput: json.RawMessage(tc.input)},
+					proto.Item{ID: "receipt", Seq: 14, Role: "user", Kind: proto.KindToolResult, ToolUseID: "review", Text: tc.receipt},
+				)
+				if tc.name == "final answer" {
+					h.fh.items = append(h.fh.items, proto.Item{ID: "answer", Seq: 15, Role: "assistant", Kind: proto.KindText, Text: "All done."})
+				}
+				if settle {
+					h.comp.SettleLedger(t.Context(), "m1", proto.Session{SessionID: "s1"})
+				}
+				for range 2 {
+					New(h.host).Sweep(t.Context(), time.Now())
+				}
+				if tc.resume {
+					if h.row().State != db.TurnResuming || h.fs.claimCalls != 1 || !slices.Equal(h.fh.sentMethods, []string{assistantwire.DeviceSessionSendOnce}) {
+						t.Fatalf("want one continuation, got state=%s claims=%d sends=%v", h.row().State, h.fs.claimCalls, h.fh.sentMethods)
+					}
+				} else if h.row().State != db.TurnDone || h.sends() != 0 || h.fs.claimCalls != 0 {
+					t.Fatalf("want settled without dispatch, got state=%s sends=%v", h.row().State, h.fh.sentMethods)
+				}
+			})
+		}
+	}
+}
+
+func TestInterruptedPlanResumesOnceWithActiveMode(t *testing.T) {
+	active := logwire.Segment{ID: "segment", MachineID: "m1", SessionID: "s1", State: "active",
+		Engine: "pi|runtime:pi-review", Launcher: "pi-review", PermissionMode: proto.ModePlan}
+	store := newFakeTurnStore(&db.LogicalConversation{MachineID: "m1", SessionID: "s1", Epoch: 1, Segments: []logwire.Segment{active}})
+	host := &fakeTurnHost{store: store, items: rapidEligibleItems(rapidOwnerID),
+		execution: proto.AssistantExecution{State: proto.ExecutionStopped, Source: "runtime", Harness: "pi"}}
+	New(host).RecordOwner(t.Context(), "m1", "s1", rapidOwnerID, "check logs", nil)
+	for range 2 {
+		New(host).Sweep(t.Context(), time.Now())
+	}
+	if store.claimCalls != 1 || !slices.Equal(host.sentMethods, []string{assistantwire.DeviceSessionSendOnce}) {
+		t.Fatalf("claims=%d sends=%v", store.claimCalls, host.sentMethods)
+	}
+	params := host.sentParams[0]
+	id, _ := params["client_msg_id"].(string)
+	if params["permission_mode"] != proto.ModePlan || params["launcher"] != active.Launcher || params["session_id"] != active.SessionID ||
+		!transcript.IsAutoResumeContinuationID(id) {
+		t.Fatalf("continuation lost the active plan: %v", params)
+	}
+}
+
+func TestInterruptedSupervisionReviewResumesOnce(t *testing.T) {
+	conv := &db.LogicalConversation{
+		MachineID: "m1", SessionID: "agy-main", Epoch: 1,
+		Segments: []logwire.Segment{{
+			ID: "seg-1", MachineID: "m1", SessionID: "agy-main", State: "active", Engine: "agy|runtime:antigravity", Launcher: "agy",
+		}},
+	}
+	store := newFakeTurnStore(conv)
+	host := &fakeTurnHost{
+		store:     store,
+		execution: proto.AssistantExecution{State: proto.ExecutionStopped, Source: "runtime", Harness: "agy"},
+	}
+	text := prompts.RelayMessageText("Review the work.\n"+prompts.SuperviseRoundMarker, &proto.MessageSource{Kind: proto.SourceSupervision}, "review-round")
+	New(host).RecordManagerCall(t.Context(), "m1", assistantwire.DeviceAssistantSend, map[string]any{
+		"session_id": "agy-main", "text": text, "once_id": "review-round", "supervise_round": true,
+	}, nil, true)
+	host.items = []proto.Item{
+		{ID: "owner", Seq: 10, Role: "user", Kind: proto.KindText, Text: text},
+		{ID: "call", Seq: 11, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "review", ToolName: "persona_tool_call", ToolInput: json.RawMessage(`{"name":"task_review","arguments":{"verdict":"accepted"}}`)},
+		{ID: "result", Seq: 12, Role: "user", Kind: proto.KindToolResult, ToolUseID: "review", Text: "Task todo_example is accepted and closed. Tell the user the result in a line or two if they are waiting for it."},
+	}
+	for range 2 {
+		New(host).Sweep(t.Context(), time.Now())
+	}
+	if store.claimCalls != 1 || !slices.Equal(host.sentMethods, []string{assistantwire.DeviceSessionSendOnce}) {
+		t.Fatalf("claims=%d sends=%v", store.claimCalls, host.sentMethods)
 	}
 }

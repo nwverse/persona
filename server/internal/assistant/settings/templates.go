@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -61,6 +62,7 @@ var templateExcludedKeys = map[string]bool{
 	WorkflowBudgetSettingToolKey:        true,
 	RelayMaxHopsKey:                     true,
 	"assistant.standing_authorizations": true,
+	OwnerAliasesKey:                     true,
 	"assistant.outbound_identity":       true,
 	OutboundUserConfirmKey:              true,
 	"assistant.outbound_privacy":        true,
@@ -211,19 +213,19 @@ func OwnSettingCardTitle(key, fallbackTitle string, cardTitle func(i18n.Lang) st
 	if cardTitle != nil {
 		return cardTitle(l)
 	}
-	if k, ok := CardTitleKeys[key]; ok {
+	if k := CardTitleKey(key); k != "" {
 		return i18n.T(l, "assistant-settings_tool."+k)
 	}
 	return fallbackTitle
 }
 
-// MissingManagedSettingError reports a known reason why a managed setting key is absent, or nil when it is simply unknown.
-func MissingManagedSettingError(key string, errUIUnavailable, errNoDirection error) error {
+// MissingManagedSettingError reports a known reason why a managed setting key is absent, or nil when it is simply
+// unknown. k supplies the loaded module registrations so a compiled-but-off module's registered key answers the same
+// "module is off" as the legacy module keys.
+func MissingManagedSettingError(k *kernel.Kernel, key string, errUIUnavailable, errNoDirection error) error {
 	switch {
 	case key == UIPlacementsKey:
 		return errUIUnavailable
-	case key == RetiredModelLedBundleKey:
-		return ErrModelLedBundleRetired
 	}
 	if _, ok := DirectionPromptID(key); ok {
 		return errNoDirection
@@ -231,7 +233,10 @@ func MissingManagedSettingError(key string, errUIUnavailable, errNoDirection err
 	if _, ok := DirectionAutoReviewPolicyID(key); ok {
 		return errNoDirection
 	}
-	return MissingModuleSetting(key)
+	if err := MissingModuleSetting(key); err != nil {
+		return err
+	}
+	return RegisteredSettingUnavailable(k, key)
 }
 
 // IsTemplateExcluded reports whether a template may never carry key.

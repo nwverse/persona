@@ -414,6 +414,118 @@ func TestInstanceURLAddsKeyCodeAndFormat(t *testing.T) {
 	}
 }
 
+func TestInstanceURLPreservesEncodedRoutes(t *testing.T) {
+	base, err := parseInstance("https://rsshub.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := instance{base: base}
+
+	cases := []struct {
+		name            string
+		raw             string
+		wantRoute       string
+		wantURL         string
+		wantEscapedPath string
+	}{
+		{
+			name:            "browser url with percent-encoded non-ascii segment",
+			raw:             "https://rsshub.example/weibo/keyword/%E4%BA%BA%E5%B7%A5",
+			wantRoute:       "/weibo/keyword/%E4%BA%BA%E5%B7%A5",
+			wantURL:         "https://rsshub.example/weibo/keyword/%E4%BA%BA%E5%B7%A5",
+			wantEscapedPath: "/weibo/keyword/%E4%BA%BA%E5%B7%A5",
+		},
+		{
+			name:            "browser url with percent-encoded slash",
+			raw:             "https://rsshub.example/dockerhub/build/library%2Fnginx",
+			wantRoute:       "/dockerhub/build/library%2Fnginx",
+			wantURL:         "https://rsshub.example/dockerhub/build/library%2Fnginx",
+			wantEscapedPath: "/dockerhub/build/library%2Fnginx",
+		},
+		{
+			name:            "raw utf-8 route encodes once",
+			raw:             "/weibo/keyword/\u4eba\u5de5",
+			wantRoute:       "/weibo/keyword/\u4eba\u5de5",
+			wantURL:         "https://rsshub.example/weibo/keyword/%E4%BA%BA%E5%B7%A5",
+			wantEscapedPath: "/weibo/keyword/%E4%BA%BA%E5%B7%A5",
+		},
+		{
+			name:            "direct route with percent-encoded slash",
+			raw:             "/dockerhub/build/library%2Fnginx",
+			wantRoute:       "/dockerhub/build/library%2Fnginx",
+			wantURL:         "https://rsshub.example/dockerhub/build/library%2Fnginx",
+			wantEscapedPath: "/dockerhub/build/library%2Fnginx",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src, err := parseSource(tc.raw, base)
+			if err != nil {
+				t.Fatalf("parseSource(%q): %v", tc.raw, err)
+			}
+			if src.Route != tc.wantRoute {
+				t.Fatalf("parseSource(%q).Route = %q, want %q", tc.raw, src.Route, tc.wantRoute)
+			}
+			u, err := in.url(src)
+			if err != nil {
+				t.Fatalf("instance.url(%+v): %v", src, err)
+			}
+			if got := u.String(); got != tc.wantURL {
+				t.Fatalf("instance.url(%+v) = %q, want %q", src, got, tc.wantURL)
+			}
+			if got := u.EscapedPath(); got != tc.wantEscapedPath {
+				t.Fatalf("instance.url(%+v).EscapedPath() = %q, want %q", src, got, tc.wantEscapedPath)
+			}
+		})
+	}
+
+	// Instance mounted under a percent-encoded path prefix must strip the prefix without duplicating it.
+	prefixedBase, err := parseInstance("https://rsshub.example/my%20rss")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefixedSrc, err := parseSource("https://rsshub.example/my%20rss/weibo/keyword/%E4%BA%BA%E5%B7%A5", prefixedBase)
+	if err != nil {
+		t.Fatalf("parseSource with escaped base prefix: %v", err)
+	}
+	if prefixedSrc.Route != "/weibo/keyword/%E4%BA%BA%E5%B7%A5" {
+		t.Fatalf("prefixed Route = %q, want %q", prefixedSrc.Route, "/weibo/keyword/%E4%BA%BA%E5%B7%A5")
+	}
+	prefixedURL, err := (instance{base: prefixedBase}).url(prefixedSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := prefixedURL.String(), "https://rsshub.example/my%20rss/weibo/keyword/%E4%BA%BA%E5%B7%A5"; got != want {
+		t.Fatalf("prefixed instance.url = %q, want %q", got, want)
+	}
+
+	// Percent-encoded dot segments must not bypass segment traversal validation.
+	for _, bad := range []string{"/a/%2e%2e/b", "/a/%2e/b", "https://rsshub.example/a/%2e%2e/b"} {
+		if got, err := parseSource(bad, base); err == nil {
+			t.Errorf("parseSource(%q) unexpectedly accepted as %+v", bad, got)
+		}
+	}
+
+	// End-to-end fetch must deliver single-escaped paths on the wire.
+	var gotEscapedPath, gotDecodedPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotEscapedPath = r.URL.EscapedPath()
+		gotDecodedPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprint(w, rssSample)
+	}))
+	defer srv.Close()
+
+	a, _, _ := testApp(t, nil, config{InstanceURL: srv.URL}, "")
+	if _, _, _, err := a.subscribe(context.Background(), srv.URL+"/weibo/keyword/%E4%BA%BA%E5%B7%A5", "", ""); err != nil {
+		t.Fatalf("subscribe encoded url: %v", err)
+	}
+	if gotEscapedPath != "/weibo/keyword/%E4%BA%BA%E5%B7%A5" || gotDecodedPath != "/weibo/keyword/\u4eba\u5de5" {
+		t.Fatalf("wire path = escaped %q decoded %q, want %q / %q", gotEscapedPath, gotDecodedPath, "/weibo/keyword/%E4%BA%BA%E5%B7%A5", "/weibo/keyword/\u4eba\u5de5")
+	}
+}
+
 // --- a fake RSSHub ---
 
 type fakeHub struct {
@@ -618,7 +730,7 @@ func TestRefreshAllAndCap(t *testing.T) {
 	for i := range entriesMost + 20 {
 		many = append(many, parsedEntry{Key: fmt.Sprint(i), Title: fmt.Sprint(i), Published: time.Unix(int64(i)*60, 0)})
 	}
-	if n := mergeEntries(fd, many, time.Now()); n != entriesMost+20 || len(fd.Entries) != entriesMost || fd.Entries[0].Title != fmt.Sprint(entriesMost+19) {
+	if n := mergeEntries(fd, many, time.Now()); n != entriesMost || len(fd.Entries) != entriesMost || fd.Entries[0].Title != fmt.Sprint(entriesMost+19) {
 		t.Fatalf("merge %d %d %s", n, len(fd.Entries), fd.Entries[0].Title)
 	}
 	if _, err := a.markRead("", nil, true, true); err != nil || a.feeds().unread() != 0 || hub.lastBadge() != "" {
@@ -772,10 +884,20 @@ func TestManifestMatchesTheCode(t *testing.T) {
 
 func TestConformance(t *testing.T) {
 	f := newFakeHub(t)
-	a := newApp(t.Logf)
+	stop := func(a *app) *app {
+		t.Cleanup(func() {
+			a.mu.Lock()
+			if a.cancel != nil {
+				a.cancel()
+			}
+			a.mu.Unlock()
+		})
+		return a
+	}
+	a := stop(newApp(t.Logf))
 	cfg, _ := json.Marshal(config{InstanceURL: f.srv.URL, RefreshMinutes: 60})
 	exttest.Check(t, manifest, exttest.Serve(t, program(a)), cfg)
-	h := exttest.CheckConnectors(t, manifest, exttest.Serve(t, program(newApp(t.Logf))), cfg)
+	h := exttest.CheckConnectors(t, manifest, exttest.Serve(t, program(stop(newApp(t.Logf)))), cfg)
 	var st wire.ConnectorStatus
 	if err := h.Call("connector.status", wire.ConnectorParams{Contribution: connectorID}, &st); err != nil || st.State != wire.ConnectorStateOk {
 		t.Fatalf("status %+v %v", st, err)
@@ -818,7 +940,7 @@ func TestToolsAndActions(t *testing.T) {
 		t.Fatalf("tools.list %v %v", res, err)
 	}
 	res, _ = call(t, a, "actions.list", p("", nil))
-	if len(res["tools"].([]any)) != 3 {
+	if len(res["tools"].([]any)) != 4 {
 		t.Fatalf("actions.list %v", res)
 	}
 

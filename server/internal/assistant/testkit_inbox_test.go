@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
@@ -231,6 +232,139 @@ func (in *fakeInbox) hubModels() HubModels {
 	return out
 }
 
+func (in *fakeInbox) prepareOutbound(ctx context.Context, a assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
+	replyTo := strings.TrimSpace(a.ReplyTo)
+	if a.ReplyInThread && replyTo == "" {
+		return assistantwire.InboxOutboundPrepareResult{}, errors.New("reply_in_thread requires reply_to")
+	}
+	var res assistantwire.InboxOutboundPrepareResult
+	channel := outboundvoice.ChannelFamily(a.Channel)
+	prepCtx := ctx
+	if a.DefaultIdentity.Valid() {
+		prepCtx = connectorwire.WithPreferredOutboundIdentity(prepCtx, a.DefaultIdentity)
+	}
+	connectorFilter := strings.TrimSpace(a.Connector)
+	type phase1Entry struct {
+		conn         connector.Connector
+		sender       connector.OutboundSender
+		canonical    string
+		replyPreview string
+		options      []assistantwire.InboxOutboundOption
+	}
+	var entries []phase1Entry
+	for _, c := range in.conns {
+		if connectorFilter != "" && c.ID() != connectorFilter {
+			continue
+		}
+		s, ok := connector.OutboundSenderOf(c)
+		if !ok {
+			continue
+		}
+		res.HasCapOutboundSend = true
+		pr, perr := s.PrepareOutbound(prepCtx, connectorwire.OutboundPrepare{
+			Channel: channel, Target: a.Target, Text: a.Text, Mentions: a.Mentions,
+			ReplyTo: replyTo, ReplyInThread: a.ReplyInThread, SourceAccount: a.SourceAccount,
+		})
+		if perr != nil || !pr.Supported {
+			continue
+		}
+		var opts []assistantwire.InboxOutboundOption
+		for _, opt := range pr.Options {
+			opts = append(opts, assistantwire.InboxOutboundOption{
+				Key:               proto.SenderKey(c.ID() + ":" + opt.OptionKey),
+				Connector:         c.ID(),
+				OptionKey:         opt.OptionKey,
+				Label:             opt.Label,
+				Detail:            opt.Detail,
+				Identity:          opt.Identity,
+				ChatScope:         opt.ChatScope,
+				DispatchTarget:    a.Target,
+				ResolvedTarget:    opt.ResolvedTarget,
+				ResolvedName:      opt.ResolvedName,
+				Disabled:          opt.Disabled,
+				UnavailableReason: opt.UnavailableReason,
+				Hint:              outboundtext.SanitizeDisplay(opt.Hint, 200),
+				InlineTags:        pr.InlineTags, PlainMentions: pr.PlainMentions[opt.OptionKey],
+			})
+		}
+		entries = append(entries, phase1Entry{
+			conn: c, sender: s, canonical: strings.TrimSpace(pr.CanonicalTarget),
+			replyPreview: outboundtext.SanitizeDisplay(pr.ReplyPreview, outboundtext.MaxReplyPreviewRunes),
+			options:      opts,
+		})
+	}
+	seenCanon := map[string]bool{}
+	for _, e := range entries {
+		if e.canonical != "" && !seenCanon[e.canonical] {
+			seenCanon[e.canonical] = true
+			res.CanonicalTargets = append(res.CanonicalTargets, e.canonical)
+		}
+	}
+	slices.Sort(res.CanonicalTargets)
+	if connectorFilter == "" && len(res.CanonicalTargets) == 1 && res.CanonicalTargets[0] != a.Target {
+		canonical := res.CanonicalTargets[0]
+		for i := range entries {
+			hasResolved := false
+			for _, opt := range entries[i].options {
+				if !opt.Disabled || opt.ResolvedTarget != "" {
+					hasResolved = true
+					break
+				}
+			}
+			if entries[i].canonical != "" || hasResolved {
+				continue
+			}
+			phase2ReplyTo := replyTo
+			if phase2ReplyTo != "" {
+				phase2ReplyTo = "cross-channel-reply"
+			}
+			pr2, perr2 := entries[i].sender.PrepareOutbound(prepCtx, connectorwire.OutboundPrepare{
+				Channel: channel, Target: canonical, Text: a.Text, Mentions: a.Mentions,
+				ReplyTo: phase2ReplyTo, ReplyInThread: a.ReplyInThread, SourceAccount: a.SourceAccount,
+			})
+			if perr2 != nil || !pr2.Supported {
+				continue
+			}
+			var opts2 []assistantwire.InboxOutboundOption
+			for _, opt := range pr2.Options {
+				disabled := opt.Disabled
+				unavail := opt.UnavailableReason
+				hint := opt.Hint
+				if a.ReplyInThread && !disabled {
+					disabled = true
+					unavail = "cannot reply inside the original thread across channels"
+					hint = ""
+				}
+				opts2 = append(opts2, assistantwire.InboxOutboundOption{
+					Key:               proto.SenderKey(entries[i].conn.ID() + ":" + opt.OptionKey),
+					Connector:         entries[i].conn.ID(),
+					OptionKey:         opt.OptionKey,
+					Label:             opt.Label,
+					Detail:            opt.Detail,
+					Identity:          opt.Identity,
+					ChatScope:         opt.ChatScope,
+					DispatchTarget:    canonical,
+					ResolvedTarget:    opt.ResolvedTarget,
+					ResolvedName:      opt.ResolvedName,
+					Disabled:          disabled,
+					UnavailableReason: unavail,
+					Hint:              hint,
+					InlineTags:        pr2.InlineTags, PlainMentions: pr2.PlainMentions[opt.OptionKey],
+				})
+			}
+			entries[i].options = opts2
+			entries[i].replyPreview = ""
+		}
+	}
+	for _, e := range entries {
+		res.Options = append(res.Options, e.options...)
+		if replyTo != "" && res.ReplyPreview == "" && outboundvoice.HasEnabledOption(e.options) {
+			res.ReplyPreview = e.replyPreview
+		}
+	}
+	return res, nil
+}
+
 // answer answers the inbox's app calls; ok false for any other.
 func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bool, error) {
 	if p.AppID != AppInbox {
@@ -384,158 +518,6 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 			}
 		}
 		out = res
-	case assistantwire.InboxOutboundPrepare:
-		var a assistantwire.InboxOutboundPrepareParams
-		_ = json.Unmarshal(p.Params, &a)
-		replyTo := strings.TrimSpace(a.ReplyTo)
-		if a.ReplyInThread && replyTo == "" {
-			return nil, true, errors.New("reply_in_thread requires reply_to")
-		}
-		var res assistantwire.InboxOutboundPrepareResult
-		channel := a.Channel
-		if channel == "larkcli" {
-			channel = "lark"
-		}
-		prepCtx := ctx
-		if a.DefaultIdentity.Valid() {
-			prepCtx = connectorwire.WithPreferredOutboundIdentity(prepCtx, a.DefaultIdentity)
-		}
-		connectorFilter := strings.TrimSpace(a.Connector)
-		type phase1Entry struct {
-			conn         connector.Connector
-			sender       connector.OutboundSender
-			canonical    string
-			replyPreview string
-			options      []assistantwire.InboxOutboundOption
-			supported    bool
-		}
-		var entries []phase1Entry
-		for _, c := range in.conns {
-			if connectorFilter != "" && c.ID() != connectorFilter {
-				continue
-			}
-			s, ok := connector.OutboundSenderOf(c)
-			if !ok {
-				continue
-			}
-			res.HasCapOutboundSend = true
-			pr, perr := s.PrepareOutbound(prepCtx, connectorwire.OutboundPrepare{
-				Channel: channel, Target: a.Target, Text: a.Text, Mentions: a.Mentions,
-				ReplyTo: replyTo, ReplyInThread: a.ReplyInThread, SourceAccount: a.SourceAccount,
-			})
-			if perr != nil || !pr.Supported {
-				continue
-			}
-			var opts []assistantwire.InboxOutboundOption
-			for _, opt := range pr.Options {
-				opts = append(opts, assistantwire.InboxOutboundOption{
-					Key:               proto.SenderKey(c.ID() + ":" + opt.OptionKey),
-					Connector:         c.ID(),
-					OptionKey:         opt.OptionKey,
-					Label:             opt.Label,
-					Detail:            opt.Detail,
-					Identity:          opt.Identity,
-					ChatScope:         opt.ChatScope,
-					DispatchTarget:    a.Target,
-					ResolvedTarget:    opt.ResolvedTarget,
-					ResolvedName:      opt.ResolvedName,
-					Disabled:          opt.Disabled,
-					UnavailableReason: opt.UnavailableReason,
-					Hint:              outboundtext.SanitizeDisplay(opt.Hint, 200),
-				})
-			}
-			entries = append(entries, phase1Entry{
-				conn: c, sender: s, canonical: strings.TrimSpace(pr.CanonicalTarget),
-				replyPreview: outboundtext.SanitizeDisplay(pr.ReplyPreview, outboundtext.MaxReplyPreviewRunes),
-				options:      opts, supported: true,
-			})
-		}
-		seenCanon := map[string]bool{}
-		for _, e := range entries {
-			if e.canonical != "" && !seenCanon[e.canonical] {
-				seenCanon[e.canonical] = true
-				res.CanonicalTargets = append(res.CanonicalTargets, e.canonical)
-			}
-		}
-		slices.Sort(res.CanonicalTargets)
-		canonical := ""
-		conflict := false
-		for _, e := range entries {
-			if e.canonical == "" {
-				continue
-			}
-			if canonical == "" {
-				canonical = e.canonical
-			} else if canonical != e.canonical {
-				conflict = true
-				break
-			}
-		}
-		if connectorFilter == "" && !conflict && canonical != "" && canonical != a.Target {
-			for i := range entries {
-				hasResolved := false
-				for _, opt := range entries[i].options {
-					if !opt.Disabled || opt.ResolvedTarget != "" {
-						hasResolved = true
-						break
-					}
-				}
-				if entries[i].canonical != "" || hasResolved {
-					continue
-				}
-				phase2ReplyTo := replyTo
-				if phase2ReplyTo != "" {
-					phase2ReplyTo = "cross-channel-reply"
-				}
-				pr2, perr2 := entries[i].sender.PrepareOutbound(prepCtx, connectorwire.OutboundPrepare{
-					Channel: channel, Target: canonical, Text: a.Text, Mentions: a.Mentions,
-					ReplyTo: phase2ReplyTo, ReplyInThread: a.ReplyInThread, SourceAccount: a.SourceAccount,
-				})
-				if perr2 != nil || !pr2.Supported {
-					continue
-				}
-				var opts2 []assistantwire.InboxOutboundOption
-				for _, opt := range pr2.Options {
-					disabled := opt.Disabled
-					unavail := opt.UnavailableReason
-					hint := opt.Hint
-					if a.ReplyInThread && !disabled {
-						disabled = true
-						unavail = "cannot reply inside the original thread across channels"
-						hint = ""
-					}
-					opts2 = append(opts2, assistantwire.InboxOutboundOption{
-						Key:               proto.SenderKey(entries[i].conn.ID() + ":" + opt.OptionKey),
-						Connector:         entries[i].conn.ID(),
-						OptionKey:         opt.OptionKey,
-						Label:             opt.Label,
-						Detail:            opt.Detail,
-						Identity:          opt.Identity,
-						ChatScope:         opt.ChatScope,
-						DispatchTarget:    canonical,
-						ResolvedTarget:    opt.ResolvedTarget,
-						ResolvedName:      opt.ResolvedName,
-						Disabled:          disabled,
-						UnavailableReason: unavail,
-						Hint:              hint,
-					})
-				}
-				entries[i].options = opts2
-				entries[i].replyPreview = ""
-			}
-		}
-		for _, e := range entries {
-			res.Options = append(res.Options, e.options...)
-			if replyTo != "" && res.ReplyPreview == "" && e.replyPreview != "" {
-				for _, opt := range e.options {
-					if !opt.Disabled {
-						res.ReplyPreview = e.replyPreview
-						break
-					}
-				}
-			}
-		}
-		out = res
 	case assistantwire.InboxOutboundSend:
 		var a assistantwire.InboxOutboundSendParams
 		_ = json.Unmarshal(p.Params, &a)
@@ -548,10 +530,7 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 			}
 			break
 		}
-		channel := a.Channel
-		if channel == "larkcli" {
-			channel = "lark"
-		}
+		channel := outboundvoice.ChannelFamily(a.Channel)
 		sr, serr := s.SendOutbound(ctx, connectorwire.OutboundSend{
 			RequestKey:     a.RequestKey,
 			OptionKey:      a.OptionKey,
@@ -807,16 +786,16 @@ func (s *inboxMemStore) DoneInboxItems(_ context.Context, q db.InboxDoneQuery) (
 	if s.fail != nil {
 		return nil, s.fail
 	}
-	b := newInbox()
+	b := newHeldInbox()
 	for id, raw := range s.rows {
 		var it InboxItem
 		if json.Unmarshal(raw, &it) == nil && s.done[id] != nil {
 			it.ID, it.DoneAt = id, s.done[id]
-			b.items[id] = &it
+			b.look().Items()[id] = &it
 		}
 	}
 	var out []db.InboxRow
-	for _, it := range b.doneItems(q) {
+	for _, it := range b.DoneItemsLocked(q, false, nil, nil) {
 		out = append(out, db.InboxRow{ID: it.ID, Data: s.rows[it.ID], UpdatedAt: it.UpdatedAt, DoneAt: it.DoneAt})
 	}
 	return out, nil
@@ -834,15 +813,15 @@ func (s *inboxMemStore) DoneInboxDays(_ context.Context, zone string, connectors
 	if err != nil {
 		return nil, err
 	}
-	b := newInbox()
+	b := newHeldInbox()
 	for id, raw := range s.rows {
 		var it InboxItem
 		if json.Unmarshal(raw, &it) == nil && s.done[id] != nil {
 			it.ID, it.DoneAt = id, s.done[id]
-			b.items[id] = &it
+			b.look().Items()[id] = &it
 		}
 	}
-	return b.doneDays(loc, connectors), nil
+	return b.DoneDaysLocked(loc, connectors, false, nil, nil), nil
 }
 
 // inboxWriteFails makes every row write fail (on) or succeed again.
@@ -937,7 +916,7 @@ func newInboxHubWith(t *testing.T, kbo *knowledge.Options) *inboxHub {
 	in := newFakeInbox()
 	f.inbox = in
 	st := newInboxMemStore()
-	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), KB: kbo})
+	s := New(Options{Hub: f, PrepareOutbound: f.prepareOutbound, Store: func() Store { return st }, Logf: testLogf(t), KB: kbo})
 	if kbo != nil {
 		t.Cleanup(s.knowledge.End)
 	}
@@ -946,7 +925,6 @@ func newInboxHubWith(t *testing.T, kbo *knowledge.Options) *inboxHub {
 	setModel(t, s, purposeTriage, ModelBinding{Provider: "legacy.triage"})
 	setModel(t, s, models.PurposeTranslate, ModelBinding{Provider: "legacy.kb"})
 	h := &inboxHub{Service: s, f: f, in: in, st: st}
-	h.Service.inbox.init()
 	return h
 }
 
@@ -963,7 +941,6 @@ func (h *inboxHub) asExtension(id string, on bool) {
 	h.in.mu.Lock()
 	h.in.extension[id] = on
 	h.in.mu.Unlock()
-	h.Service.inbox.init()
 	h.Service.inbox.srcMu.Lock()
 	if on {
 		h.Service.inbox.extensions[id] = true
@@ -1366,9 +1343,9 @@ func cardHub(t *testing.T) (*inboxHub, *replierConnector, *InboxItem) {
 	it := &InboxItem{ID: "example:1", Source: "example", Last: "m1", UpdatedAt: time.Now(),
 		Connector: &InboxConnector{Thread: "example-org/example-repo#12", CanReply: true},
 		Agent:     &InboxAgent{State: AgentRunning, SessionID: "s1", TodoID: todo.ID}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.Release()
 	return h, rc, it
 }
 
@@ -1466,7 +1443,7 @@ func thing(last string, at time.Time) connector.InboxThing {
 
 func openItems(h *inboxHub) []*InboxItem {
 	var out []*InboxItem
-	for _, it := range h.Service.inbox.items {
+	for _, it := range h.Service.inbox.look().Items() {
 		if it.Open() {
 			out = append(out, it)
 		}
@@ -1689,9 +1666,9 @@ func artifactInboxItem(s *Service, id, url string) *InboxItem {
 	it := &InboxItem{ID: id, Source: "github", Kind: KindMention, Title: "Review update", Sender: "maintainer",
 		Last: id, Count: 1, Preview: "Please check the reported failure.", UpdatedAt: time.Now(),
 		Connector: &InboxConnector{Thread: "example/project#7", URL: url}}
-	s.inbox.mu.Lock()
-	s.inbox.items[id] = it
-	s.inbox.mu.Unlock()
+	s.inbox.Hold()
+	s.inbox.look().Items()[id] = it
+	s.inbox.Release()
 	return it
 }
 
@@ -2004,7 +1981,7 @@ func groupHub(t *testing.T, g *groupLark, model *ai.Client) (*inboxHub, *inboxMe
 			UpdatedAt: yesterday, DoneAt: &yesterday, DoneBy: "user", Meta: json.RawMessage(`{"messages":["m900"]}`),
 			Group: &InboxGroup{Connector: "lark", Thread: "chat:F1"}, Lark: &InboxLark{AccountID: 1, FeedID: "F1", IsGroup: true}},
 	} {
-		h.Service.inbox.items[it.ID] = it
+		h.Service.inbox.look().Items()[it.ID] = it
 	}
 	return h, st
 }
@@ -2028,15 +2005,15 @@ func handledHub(t *testing.T) (*inboxHub, *extensionLark, *InboxItem) {
 		Last: "100", Count: 1, StartedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute), Tier: TierAction, TriagedAt: "100",
 		Summary: "张三问报价", Reason: "私聊直接提问", Context: "飞书私聊（张三）的新消息：\n[11-05 10:00] 张三：周五前能给报价吗？",
 		Lark: &InboxLark{AccountID: 1, FeedID: "f1", StartPosition: "100"}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.Release()
 	h.Service.inbox.escalate(now.Add(-time.Hour), now)
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	it.Agent.State, it.Agent.MachineID, it.Agent.SessionID, it.Agent.Pending, it.Agent.Wake = AgentRunning, "server", "s1", nil, false
-	h.Service.inbox.noteHandling(it, "server", "s1")
-	h.Service.inbox.setHandling(it, HandlingLooking, "", now)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.NoteHandlingLocked(it, "server", "s1")
+	it.SetHandling(HandlingLooking, "", now)
+	h.Service.inbox.Release()
 	h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking})
 	return h, lark, it
 }
@@ -2060,9 +2037,9 @@ func suggestTool(t *testing.T, h *inboxHub, args string) (string, error) {
 }
 
 func inboxTestProcessingTurn(h *inboxHub, session string) string {
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
-	if it := h.Service.inbox.itemOfAgent(session); it != nil {
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
+	if it := itemOfAgent(h, session); it != nil {
 		return it.Agent.ProcessingTurn
 	}
 	return ""
@@ -2090,8 +2067,8 @@ func toldConv(t *testing.T, h *inboxHub, want string) string {
 }
 
 func recordedHandoffCounts(h *inboxHub, it *InboxItem) (handoffs, chain int) {
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
 	return len(it.Handoffs), len(it.Chain)
 }
 
@@ -2123,9 +2100,9 @@ func handoffHub(t *testing.T) (*inboxHub, *extensionLark, *InboxItem) {
 		Last: "100", Count: 1, StartedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute), Tier: TierAction, TriagedAt: "100",
 		Summary: "张三问报价", Context: "飞书私聊（张三）的新消息：\n[11-05 10:00] 张三：周五前能给报价吗？",
 		Lark: &InboxLark{AccountID: 1, FeedID: "f1", StartPosition: "100"}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.Release()
 	setSettings(t, h.Service, func(v *Settings) { v.Main = "m1" })
 	h.f.setSessions("server", proto.Session{SessionID: "m1", Assistant: true, Status: proto.StatusIdle})
 	return h, lark, it
@@ -2204,16 +2181,6 @@ func (s originErrorStore) Setting(ctx context.Context, key string, out any) (boo
 	return s.Store.Setting(ctx, key, out)
 }
 
-// waitNeedsYouIdle waits for the one teller to finish, including a queued change.
-func waitNeedsYouIdle(t *testing.T, s *Service) {
-	t.Helper()
-	waitFor(t, "the inbox count teller to finish", func() bool {
-		s.inbox.needsYouMu.Lock()
-		defer s.inbox.needsYouMu.Unlock()
-		return !s.inbox.needsYou.telling
-	})
-}
-
 // setHub makes h s's hub; tests swap the hub with it, never with s.hub = h. Background callers (the "Needs you"
 // teller, broadcastEvent, publish) read s.hub through currentHub() under s.hubMu, and setHub swaps it under that
 // lock. It does not wait for the teller: in a synctest bubble a wait's sleep moves the clock, and the bubble's timers
@@ -2241,8 +2208,8 @@ func (c *replyRacingConnector) Reply(ctx context.Context, r connector.InboxReply
 // openItem is the one open item of h's inbox.
 func openItem(t *testing.T, h *inboxHub) *InboxItem {
 	t.Helper()
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
 	open := openItems(h)
 	if len(open) != 1 {
 		t.Fatalf("open items: %d", len(open))
@@ -2293,16 +2260,16 @@ func setNotes(s *Service, id, notes string) {
 }
 
 func putItems(s *Service, items ...*InboxItem) {
-	s.inbox.mu.Lock()
+	s.inbox.Hold()
 	for _, it := range items {
-		s.inbox.items[it.ID] = it
+		s.inbox.look().Items()[it.ID] = it
 	}
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 }
 
 func linkedTo(s *Service, it *InboxItem) string {
-	s.inbox.mu.Lock()
-	defer s.inbox.mu.Unlock()
+	s.inbox.Hold()
+	defer s.inbox.Release()
 	if it.Agent == nil {
 		return ""
 	}
@@ -2310,9 +2277,9 @@ func linkedTo(s *Service, it *InboxItem) string {
 }
 
 func newInbox() *inboxBook {
-	b := &inboxBook{}
-	b.init()
-	return b
+	s := &Service{logf: func(string, ...any) {}}
+	s.inbox.assemble(inboxHost{s})
+	return &s.inbox
 }
 
 var errMuteStoreDown = &storeDown{}
@@ -2340,9 +2307,9 @@ func translateHub(t *testing.T) (h *inboxHub, en, zh *InboxItem, translated func
 	zh = &InboxItem{ID: "mail:a:u:8", Source: "mail", Kind: KindMail, Title: "下周的分享能不能提前到周二？",
 		Preview: "周四我临时要出差，分享能不能挪到周二下午？", Last: "8", BodyOf: "8", UpdatedAt: time.Now(),
 		Mail: &InboxMail{AccountID: "a", Mailbox: "INBOX", UIDs: []uint32{8}}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[en.ID], h.Service.inbox.items[zh.ID] = en, zh
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[en.ID], h.Service.inbox.look().Items()[zh.ID] = en, zh
+	h.Service.inbox.Release()
 	return h, en, zh, func() int { return len(calls()) }
 }
 

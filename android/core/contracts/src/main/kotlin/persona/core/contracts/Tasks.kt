@@ -54,6 +54,8 @@ data class PlanTask(
     val permission: String? = null,
     /** Read-only permission deferral metadata returned when a batch plan partially starts. */
     @SerialName("permission_deferred") val permissionDeferred: Boolean? = null,
+    /** Settled without a start: the owner dropped this task or existing work covers it. Read-only. */
+    val skipped: Boolean? = null,
     @SerialName("permission_confirmation") val permissionConfirmation: TaskPermissionPreview? = null,
     @SerialName("native_permission") val nativePermission: String? = null,
     val readonly: Boolean? = null,
@@ -61,6 +63,13 @@ data class PlanTask(
     @SerialName("todo_id") val todoId: String? = null,
     /** Hub to-do write high-water mark when this task acquired [todoId]; absent from older hubs. */
     @SerialName("todo_write_seq") val todoWriteSeq: Long? = null,
+    /**
+     * The to-do this task carries on in or runs on instead of a new one, and the id the hub kept for the one it makes.
+     * All three stay when a later plan carries that to-do on and the hub clears [todoId] (#11854). Read-only.
+     */
+    val continues: String? = null,
+    @SerialName("reuse_todo") val reuseTodo: String? = null,
+    @SerialName("reserved_todo_id") val reservedTodoId: String? = null,
     val error: String? = null,
     /** Why the start failed; its arguments carry a launcher name or a terminal question. */
     @SerialName("error_code") val errorCode: String? = null,
@@ -136,7 +145,7 @@ data class TaskPlan(
 ) {
     /** True when a started plan still holds tasks deferred by a partial permission start. */
     val hasDeferredTasks: Boolean
-        get() = state == "started" && tasks.any { it.permissionDeferred == true && it.todoId.isNullOrBlank() }
+        get() = state == "started" && tasks.any { it.permissionDeferred == true }
 
     /** True while a plan is open or still has deferred tasks waiting for confirmation on this card. */
     val isPendingStart: Boolean
@@ -144,7 +153,11 @@ data class TaskPlan(
 
     /** Number of tasks waiting to start on this plan card. */
     val pendingTaskCount: Int
-        get() = if (state == "open") tasks.size else tasks.count { it.permissionDeferred == true && it.todoId.isNullOrBlank() }
+        get() = if (state == "open") tasks.size else tasks.count { it.permissionDeferred == true }
+
+    /** The tasks a started plan dispatched. A deferred or skipped task can name a to-do of another plan. */
+    val dispatchedTasks: List<PlanTask>
+        get() = tasks.filter { it.permissionDeferred != true && it.skipped != true }
 }
 
 /** A message card's reply that went out: when, and what it said. */
@@ -901,8 +914,12 @@ object PlanTaskSerializer : WireSerializer<PlanTask>(PlanTask.generatedSerialize
             resolved = null,
             dispatch = null,
             todoWriteSeq = null,
+            continues = null,
+            reuseTodo = null,
+            reservedTodoId = null,
             prerequisites = null,
             permissionDeferred = null,
+            skipped = null,
             permissionConfirmation = null,
             nativePermission = null,
             rolePipeline = null,

@@ -4,12 +4,19 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTaskCache, taskID, taskManagerID, type TaskDetailsResponse, type TaskSummary } from "../../features/tasks";
+import { t } from "../../i18n";
 import { credentialOwner } from "../../lib/api";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { reset } from "../../lib/store";
 import { buildCausalTraceView, clearWorkspaceCache, type WorkspaceTaskTrace } from "./api";
+import { defaultWorkspaceBatchPolicy, type WorkspaceBatchPolicy } from "./batch-eligibility";
 import { TaskWorkspaceBoard } from "./TaskWorkspaceBoard";
 import { TaskWorkspaceDetailContext } from "./TaskWorkspaceDetailContext";
+import {
+  WorkspaceDecisionsPanel,
+  WorkspaceMaintenancePanel,
+  WorkspaceMergeTrainPanel,
+} from "./TaskWorkspaceGovernance";
 import { useTaskTitleHydration } from "./useTaskTitleHydration";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -209,6 +216,7 @@ describe("TaskWorkspaceBoard governance cockpit (P4-7)", () => {
                       verdict: "needs_user",
                       question: "When should we ship?",
                       asked_at: "2026-12-01T10:00:00Z",
+                      risk: "safe",
                       recommend: "Wait",
                       options: [{ label: "Ship now" }, { label: "Wait" }],
                     },
@@ -221,6 +229,8 @@ describe("TaskWorkspaceBoard governance cockpit (P4-7)", () => {
                       verdict: "needs_user",
                       question: "When should we ship?",
                       asked_at: "2026-12-01T10:05:00Z",
+                      risk: "safe",
+                      recommend: "Wait",
                       options: [{ label: "Ship now" }, { label: "Wait" }],
                     },
                   },
@@ -231,6 +241,7 @@ describe("TaskWorkspaceBoard governance cockpit (P4-7)", () => {
                     ask: {
                       verdict: "Begin fixes?",
                       asked_at: "2026-12-01T10:06:00Z",
+                      risk: "safe",
                       options: [
                         { label: "Start fixes", execution_permission: { mode: "auto", source: "agent", allowed_modes: ["auto"] } },
                         { label: "Wait" },
@@ -623,6 +634,799 @@ describe("TaskWorkspaceBoard governance cockpit (P4-7)", () => {
     await flush();
     expect(host.querySelector('[data-testid="tw-loading"]')).toBeNull();
     expect(host.querySelector('[data-testid="tw-buckets"]')).not.toBeNull();
+  });
+});
+
+describe("WorkspaceDecisionsPanel batch risk gate", () => {
+  const permission = {
+    mode: "auto",
+    source: "agent",
+    allowed_modes: ["auto"],
+  };
+
+  function decisionGroupsResponse(items: unknown[]) {
+    return {
+      total_pending: items.length,
+      groups: [
+        {
+          key: "g1",
+          cause_kind: "shared_cause",
+          label: "Release choice",
+          count: items.length,
+          items,
+        },
+      ],
+    };
+  }
+
+  function renderPanel(props: {
+    onSelectTask?: (id: string, manager?: string) => void;
+    batchPolicy?: WorkspaceBatchPolicy;
+  } = {}) {
+    act(() =>
+      root.render(
+        <WorkspaceDecisionsPanel
+          manager="team-mgr"
+          owner={credentialOwner()}
+          canWrite
+          refreshTick={0}
+          resolveTitle={(id) => id}
+          onSelectTask={props.onSelectTask ?? vi.fn()}
+          onMutated={vi.fn()}
+          batchPolicy={props.batchPolicy}
+        />,
+      ),
+    );
+  }
+
+  it("keeps open, missing-risk, unknown-risk, and permission items out of group select and select-all", async () => {
+    const batchPayloads: { body: unknown; manager: string | null }[] = [];
+    const onSelectTask = vi.fn();
+    const items = [
+      {
+        task_id: "safe_a",
+        ask_id: "ask-safe-a",
+        asked_at: "2026-12-01T10:00:00Z",
+        ask: {
+          verdict: "needs_user",
+          question: "Ship?",
+          asked_at: "2026-12-01T10:00:00Z",
+          risk: "safe",
+          recommend: "Wait",
+          options: [{ label: "Ship now" }, { label: "Wait" }],
+        },
+      },
+      {
+        task_id: "safe_b",
+        ask_id: "ask-safe-b",
+        asked_at: "2026-12-01T10:05:00Z",
+        ask: {
+          verdict: "needs_user",
+          question: "Ship?",
+          asked_at: "2026-12-01T10:05:00Z",
+          risk: "safe",
+          recommend: "Wait",
+          options: [{ label: "Wait" }],
+        },
+      },
+      {
+        task_id: "open_c",
+        ask_id: "ask-open-c",
+        asked_at: "2026-12-01T10:06:00Z",
+        ask: {
+          verdict: "needs_user",
+          question: "Ship?",
+          asked_at: "2026-12-01T10:06:00Z",
+          risk: "open",
+          recommend: "Wait",
+          options: [{ label: "Ship now" }, { label: "Wait" }],
+        },
+      },
+      {
+        task_id: "missing_d",
+        ask_id: "ask-missing-d",
+        asked_at: "2026-12-01T10:07:00Z",
+        ask: {
+          verdict: "needs_user",
+          question: "Ship?",
+          asked_at: "2026-12-01T10:07:00Z",
+          recommend: "Wait",
+          options: [{ label: "Wait" }],
+        },
+      },
+      {
+        task_id: "unknown_e",
+        ask_id: "ask-unknown-e",
+        asked_at: "2026-12-01T10:08:00Z",
+        ask: {
+          verdict: "needs_user",
+          question: "Ship?",
+          asked_at: "2026-12-01T10:08:00Z",
+          risk: "pending",
+          recommend: "Wait",
+          options: [{ label: "Wait" }],
+        },
+      },
+      {
+        task_id: "perm_f",
+        ask_id: "ask-perm-f",
+        asked_at: "2026-12-01T10:09:00Z",
+        ask: {
+          verdict: "Begin fixes?",
+          asked_at: "2026-12-01T10:09:00Z",
+          risk: "safe",
+          recommend: "Wait",
+          options: [{ label: "Start fixes", execution_permission: permission }, { label: "Wait" }],
+        },
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        const headers = new Headers(init?.headers);
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/groups") {
+          return json(decisionGroupsResponse(items));
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/batch" && init?.method === "POST") {
+          batchPayloads.push({
+            body: JSON.parse(String(init.body)),
+            manager: headers.get(MANAGER_HEADER),
+          });
+          return json({
+            succeeded: 2,
+            failed: 0,
+            results: [
+              { task_id: "safe_a", ok: true },
+              { task_id: "safe_b", ok: true },
+            ],
+          });
+        }
+        return json({});
+      }),
+    );
+
+    renderPanel({ onSelectTask });
+    await flush();
+
+    const item = (id: string) =>
+      host.querySelector(`[data-testid="tw-decision-item"][data-task-id="${id}"]`)!;
+    expect(host.querySelectorAll('[data-testid="tw-decision-item"]').length).toBe(6);
+    for (const id of ["safe_a", "safe_b"]) {
+      expect(item(id).querySelector("input[type=checkbox]"), id).not.toBeNull();
+    }
+    for (const id of ["open_c", "missing_d", "unknown_e", "perm_f"]) {
+      expect(item(id).querySelector("input[type=checkbox]"), id).toBeNull();
+    }
+    expect(host.querySelector('[data-testid="tw-decision-quick-safe_a-Wait"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tw-decision-quick-safe_a-Ship now"]')).toBeNull();
+    for (const id of ["open_c", "missing_d", "unknown_e", "perm_f"]) {
+      expect(host.querySelector(`[data-testid="tw-decision-quick-${id}-Wait"]`), id).toBeNull();
+    }
+    for (const id of ["open_c", "missing_d", "unknown_e"]) {
+      expect(
+        host.querySelector(`[data-testid="tw-decision-open-hint-${id}"]`)?.textContent,
+        id,
+      ).toContain(t("task-workspace.decisions_risk_open_hint"));
+      expect(host.querySelector(`[data-testid="tw-decision-view-details-${id}"]`), id).not.toBeNull();
+    }
+    expect(host.querySelector('[data-testid="tw-decision-open-hint-perm_f"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tw-decision-review-perm_f"]')).not.toBeNull();
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decision-view-details-open_c"]')!.click());
+    expect(onSelectTask).toHaveBeenCalledWith("open_c", "team-mgr");
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decision-select-group-g1"]')!.click());
+    await flush();
+    for (const id of ["safe_a", "safe_b"]) {
+      expect(item(id).getAttribute("data-selected"), id).toBe("true");
+    }
+    for (const id of ["open_c", "missing_d", "unknown_e", "perm_f"]) {
+      expect(item(id).getAttribute("data-selected"), id).toBe("false");
+    }
+    expect(
+      [...host.querySelectorAll<HTMLButtonElement>('[data-testid="tw-batch-option-chip"]')].map(
+        (button) => button.textContent,
+      ),
+    ).toEqual(["Wait"]);
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decision-select-group-g1"]')!.click());
+    await flush();
+    expect(item("safe_a").getAttribute("data-selected")).toBe("false");
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decisions-select-all"]')!.click());
+    await flush();
+    for (const id of ["safe_a", "safe_b"]) {
+      expect(item(id).getAttribute("data-selected"), id).toBe("true");
+    }
+    for (const id of ["open_c", "missing_d", "unknown_e", "perm_f"]) {
+      expect(item(id).getAttribute("data-selected"), id).toBe("false");
+    }
+
+    const waitChip = [...host.querySelectorAll<HTMLButtonElement>('[data-testid="tw-batch-option-chip"]')].find(
+      (button) => button.textContent === "Wait",
+    )!;
+    act(() => waitChip.click());
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decisions-submit-batch"]')!.click());
+    await flush();
+
+    expect(batchPayloads).toHaveLength(1);
+    expect(batchPayloads[0]).toEqual({
+      manager: "team-mgr",
+      body: {
+        items: [
+          {
+            task_id: "safe_a",
+            expected_ask_id: "ask-safe-a",
+            expected_asked_at: "2026-12-01T10:00:00Z",
+            option: "Wait",
+          },
+          {
+            task_id: "safe_b",
+            expected_ask_id: "ask-safe-b",
+            expected_asked_at: "2026-12-01T10:05:00Z",
+            option: "Wait",
+          },
+        ],
+      },
+    });
+  });
+
+  it("renders and submits only the recommended quick option with ask fences", async () => {
+    const batchPayloads: unknown[] = [];
+    const items = [
+      {
+        task_id: "safe_q",
+        ask_id: "ask-safe-q",
+        asked_at: "2026-12-01T11:00:00Z",
+        ask: {
+          verdict: "needs_user",
+          question: "Ship?",
+          asked_at: "2026-12-01T11:00:00Z",
+          risk: "safe",
+          recommend: "Wait",
+          options: [{ label: "Ship now" }, { label: "Wait" }],
+        },
+      },
+      {
+        task_id: "open_q",
+        ask_id: "ask-open-q",
+        asked_at: "2026-12-01T11:05:00Z",
+        ask: {
+          verdict: "needs_user",
+          question: "Ship?",
+          asked_at: "2026-12-01T11:05:00Z",
+          risk: "open",
+          recommend: "Wait",
+          options: [{ label: "Ship now" }, { label: "Wait" }],
+        },
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/groups") {
+          return json(decisionGroupsResponse(items));
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/batch" && init?.method === "POST") {
+          batchPayloads.push(JSON.parse(String(init.body)));
+          return json({ succeeded: 1, failed: 0, results: [{ task_id: "safe_q", ok: true }] });
+        }
+        return json({});
+      }),
+    );
+
+    renderPanel();
+    await flush();
+
+    expect(host.querySelector('[data-testid="tw-decision-quick-safe_q-Wait"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tw-decision-quick-safe_q-Ship now"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tw-decision-quick-open_q-Wait"]')).toBeNull();
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decision-quick-safe_q-Wait"]')!.click());
+    await flush();
+
+    expect(batchPayloads).toEqual([
+      {
+        items: [
+          {
+            task_id: "safe_q",
+            expected_ask_id: "ask-safe-q",
+            expected_asked_at: "2026-12-01T11:00:00Z",
+            option: "Wait",
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("refreshes after ask_stale without replaying and localizes batch_item_ineligible", async () => {
+    let groupsCalls = 0;
+    const batchPayloads: unknown[] = [];
+    const items = [
+      {
+        task_id: "safe_a",
+        ask_id: "ask-safe-a",
+        asked_at: "2026-12-01T10:00:00Z",
+        ask: {
+          verdict: "needs_user",
+          asked_at: "2026-12-01T10:00:00Z",
+          risk: "safe",
+          recommend: "Wait",
+          options: [{ label: "Wait" }],
+        },
+      },
+      {
+        task_id: "safe_b",
+        ask_id: "ask-safe-b",
+        asked_at: "2026-12-01T10:05:00Z",
+        ask: {
+          verdict: "needs_user",
+          asked_at: "2026-12-01T10:05:00Z",
+          risk: "safe",
+          recommend: "Wait",
+          options: [{ label: "Wait" }],
+        },
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/groups") {
+          groupsCalls++;
+          return json(decisionGroupsResponse(items));
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/batch" && init?.method === "POST") {
+          batchPayloads.push(JSON.parse(String(init.body)));
+          return json({
+            succeeded: 0,
+            failed: 2,
+            results: [
+              {
+                task_id: "safe_a",
+                ok: false,
+                error: {
+                  status: 409,
+                  code: "ask_stale",
+                  message: "The pending question changed before your reply was applied.",
+                },
+              },
+              {
+                task_id: "safe_b",
+                ok: false,
+                error: {
+                  status: 409,
+                  code: "batch_item_ineligible",
+                  message: "server detail",
+                },
+              },
+            ],
+          });
+        }
+        return json({});
+      }),
+    );
+
+    renderPanel();
+    await flush();
+    const callsBeforeSubmit = groupsCalls;
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decisions-select-all"]')!.click());
+    await flush();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-batch-option-chip"]')!.click());
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decisions-submit-batch"]')!.click());
+    await flush();
+    await flush();
+
+    expect(batchPayloads).toHaveLength(1);
+    expect(groupsCalls).toBeGreaterThan(callsBeforeSubmit);
+    const staleRow = host.querySelector('[data-testid="tw-decision-receipt-item"][data-task-id="safe_a"]')!;
+    expect(staleRow.getAttribute("data-error-code")).toBe("ask_stale");
+    expect(staleRow.textContent).toContain(t("task-workspace.decisions_result_stale"));
+    const ineligibleRow = host.querySelector('[data-testid="tw-decision-receipt-item"][data-task-id="safe_b"]')!;
+    expect(ineligibleRow.getAttribute("data-error-code")).toBe("batch_item_ineligible");
+    expect(ineligibleRow.textContent).toContain(t("task-workspace.decisions_result_ineligible"));
+    expect(ineligibleRow.textContent).toContain(t("task-workspace.decisions_result_ineligible_hint"));
+    expect(ineligibleRow.textContent).not.toContain("server detail");
+
+    const callsBeforeRecheck = groupsCalls;
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decisions-recheck"]')!.click());
+    await flush();
+    expect(groupsCalls).toBeGreaterThan(callsBeforeRecheck);
+    expect(batchPayloads).toHaveLength(1);
+  });
+
+  it("maps a thrown batch_item_ineligible error to the localized hint", async () => {
+    const items = [
+      {
+        task_id: "safe_a",
+        ask_id: "ask-safe-a",
+        asked_at: "2026-12-01T10:00:00Z",
+        ask: {
+          verdict: "needs_user",
+          asked_at: "2026-12-01T10:00:00Z",
+          risk: "safe",
+          recommend: "Wait",
+          options: [{ label: "Wait" }],
+        },
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/groups") {
+          return json(decisionGroupsResponse(items));
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/batch" && init?.method === "POST") {
+          return json({ code: "batch_item_ineligible", error: "ineligible" }, 409);
+        }
+        return json({});
+      }),
+    );
+
+    renderPanel();
+    await flush();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decision-quick-safe_a-Wait"]')!.click());
+    await flush();
+
+    expect(host.querySelector('[data-testid="tw-decisions-error"]')?.textContent).toContain(
+      t("task-workspace.decisions_result_ineligible_hint"),
+    );
+  });
+
+  it("ignores repeated submit clicks while a batch request is in flight", async () => {
+    let batchCalls = 0;
+    let resolveBatch!: (response: Response) => void;
+    const items = [
+      {
+        task_id: "safe_a",
+        ask_id: "ask-safe-a",
+        asked_at: "2026-12-01T10:00:00Z",
+        ask: {
+          verdict: "needs_user",
+          asked_at: "2026-12-01T10:00:00Z",
+          risk: "safe",
+          recommend: "Wait",
+          options: [{ label: "Wait" }],
+        },
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/groups") {
+          return json(decisionGroupsResponse(items));
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/batch" && init?.method === "POST") {
+          batchCalls++;
+          return new Promise<Response>((resolve) => {
+            resolveBatch = resolve;
+          });
+        }
+        return json({});
+      }),
+    );
+
+    renderPanel();
+    await flush();
+    const button = host.querySelector<HTMLButtonElement>('[data-testid="tw-decision-quick-safe_a-Wait"]')!;
+    act(() => {
+      button.click();
+      button.click();
+    });
+    await flush();
+    expect(batchCalls).toBe(1);
+    resolveBatch(
+      new Response(JSON.stringify({ succeeded: 1, failed: 0, results: [{ task_id: "safe_a", ok: true }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await flush();
+    expect(batchCalls).toBe(1);
+  });
+
+  it("clears selection and batch drafts when a refresh turns a selected item open", async () => {
+    let risk = "safe";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/groups") {
+          return json(
+            decisionGroupsResponse([
+              {
+                task_id: "safe_a",
+                ask_id: "ask-safe-a",
+                asked_at: "2026-12-01T10:00:00Z",
+                ask: {
+                  verdict: "needs_user",
+                  question: "Ship?",
+                  asked_at: "2026-12-01T10:00:00Z",
+                  risk,
+                  recommend: "Wait",
+                  options: [{ label: "Wait" }],
+                },
+              },
+            ]),
+          );
+        }
+        return json({});
+      }),
+    );
+
+    renderPanel();
+    await flush();
+    act(() => host.querySelector<HTMLInputElement>('[data-testid="tw-decision-check-safe_a"]')!.click());
+    await flush();
+    act(() => setInputValue(host.querySelector<HTMLInputElement>('[data-testid="tw-decisions-batch-reply"]')!, "hold on"));
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-batch-option-chip"]')!.click());
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="tw-batch-option-chip"]')!.getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+
+    risk = "open";
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decisions-refresh"]')!.click());
+    await flush();
+
+    const item = host.querySelector('[data-testid="tw-decision-item"][data-task-id="safe_a"]')!;
+    expect(item.getAttribute("data-selected")).toBe("false");
+    expect(item.getAttribute("data-batchable")).toBe("false");
+    expect(host.querySelector('[data-testid="tw-decisions-batch-bar"]')).toBeNull();
+
+    risk = "safe";
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decisions-refresh"]')!.click());
+    await flush();
+    act(() => host.querySelector<HTMLInputElement>('[data-testid="tw-decision-check-safe_a"]')!.click());
+    await flush();
+
+    expect(host.querySelector<HTMLInputElement>('[data-testid="tw-decisions-batch-reply"]')!.value).toBe("");
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="tw-batch-option-chip"]')!.getAttribute("aria-pressed")).toBe(
+      "false",
+    );
+  });
+
+  it("clears selection when a refresh replaces ask_id for the same safe task", async () => {
+    let askId = "ask-safe-a";
+    const askedAt = "2026-12-01T10:00:00Z";
+    const batchPayloads: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/groups") {
+          return json(
+            decisionGroupsResponse([
+              {
+                task_id: "safe_a",
+                ask_id: askId,
+                asked_at: askedAt,
+                ask: {
+                  verdict: "needs_user",
+                  question: "Ship?",
+                  asked_at: askedAt,
+                  risk: "safe",
+                  recommend: "Wait",
+                  options: [{ label: "Wait" }],
+                },
+              },
+            ]),
+          );
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/batch" && init?.method === "POST") {
+          batchPayloads.push(JSON.parse(String(init.body)));
+          return json({ succeeded: 1, failed: 0, results: [{ task_id: "safe_a", ok: true }] });
+        }
+        return json({});
+      }),
+    );
+
+    renderPanel();
+    await flush();
+    act(() => host.querySelector<HTMLInputElement>('[data-testid="tw-decision-check-safe_a"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-testid="tw-decisions-batch-bar"]')).not.toBeNull();
+
+    askId = "ask-safe-a-round-2";
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decisions-refresh"]')!.click());
+    await flush();
+
+    expect(host.querySelector('[data-testid="tw-decisions-batch-bar"]')).toBeNull();
+    expect(
+      host
+        .querySelector('[data-testid="tw-decision-item"][data-task-id="safe_a"]')!
+        .getAttribute("data-selected"),
+    ).toBe("false");
+
+    act(() => host.querySelector<HTMLInputElement>('[data-testid="tw-decision-check-safe_a"]')!.click());
+    await flush();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-batch-option-chip"]')!.click());
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decisions-submit-batch"]')!.click());
+    await flush();
+
+    expect(batchPayloads).toEqual([
+      {
+        items: [
+          {
+            task_id: "safe_a",
+            expected_ask_id: "ask-safe-a-round-2",
+            expected_asked_at: askedAt,
+            option: "Wait",
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("mutation anti-vacuity: an ignore-ask_id policy mutant keeps a stale round selection", async () => {
+    let askId = "ask-round-1";
+    const askedAt = "2026-12-01T10:00:00Z";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/groups") {
+          return json(
+            decisionGroupsResponse([
+              {
+                task_id: "round_a",
+                ask_id: askId,
+                asked_at: askedAt,
+                ask: {
+                  verdict: "needs_user",
+                  question: "Ship?",
+                  asked_at: askedAt,
+                  risk: "safe",
+                  recommend: "Wait",
+                  options: [{ label: "Wait" }],
+                },
+              },
+            ]),
+          );
+        }
+        return json({});
+      }),
+    );
+    const mutant: WorkspaceBatchPolicy = {
+      ...defaultWorkspaceBatchPolicy,
+      selectionFenceMatches: (item, fence) => fence.asked_at === item.asked_at,
+    };
+
+    renderPanel({ batchPolicy: mutant });
+    await flush();
+    act(() => host.querySelector<HTMLInputElement>('[data-testid="tw-decision-check-round_a"]')!.click());
+    await flush();
+
+    askId = "ask-round-2";
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decisions-refresh"]')!.click());
+    await flush();
+
+    const kept =
+      host
+        .querySelector('[data-testid="tw-decision-item"][data-task-id="round_a"]')!
+        .getAttribute("data-selected") === "true";
+    const violations = kept ? ["selection:round_a"] : [];
+    expect(violations).not.toEqual([]);
+  });
+
+  it("mutation anti-vacuity: stale auto-replay policy mutant violates the no-replay invariant", async () => {
+    let post = 0;
+    const batchPayloads: unknown[] = [];
+    const items = [
+      {
+        task_id: "safe_a",
+        ask_id: "ask-safe-a",
+        asked_at: "2026-12-01T10:00:00Z",
+        ask: {
+          verdict: "needs_user",
+          asked_at: "2026-12-01T10:00:00Z",
+          risk: "safe",
+          recommend: "Wait",
+          options: [{ label: "Wait" }],
+        },
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/groups") {
+          return json(decisionGroupsResponse(items));
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/batch" && init?.method === "POST") {
+          post++;
+          batchPayloads.push(JSON.parse(String(init.body)));
+          if (post === 1) {
+            return json({
+              succeeded: 0,
+              failed: 1,
+              results: [
+                {
+                  task_id: "safe_a",
+                  ok: false,
+                  error: { status: 409, code: "ask_stale", message: "stale ask" },
+                },
+              ],
+            });
+          }
+          return json({ succeeded: 1, failed: 0, results: [{ task_id: "safe_a", ok: true }] });
+        }
+        return json({});
+      }),
+    );
+    const mutant: WorkspaceBatchPolicy = {
+      ...defaultWorkspaceBatchPolicy,
+      followUpAfterReceipt: (receipt, sent) => ({
+        refresh: true,
+        replay: receipt.results.some((result) => !result.ok && result.error?.code === "ask_stale") ? sent : [],
+      }),
+    };
+
+    renderPanel({ batchPolicy: mutant });
+    await flush();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decision-quick-safe_a-Wait"]')!.click());
+    await flush();
+    await flush();
+
+    expect(batchPayloads).toHaveLength(2);
+    expect(batchPayloads[1]).toEqual(batchPayloads[0]);
+    const staleSeen = true;
+    const violations = staleSeen && batchPayloads.length > 1 ? [`replayed_after_ask_stale:${batchPayloads.length}`] : [];
+    expect(violations).not.toEqual([]);
+  });
+
+  it("mutation anti-vacuity: allow-submit-always policy mutant violates the single-flight invariant", async () => {
+    const batchPayloads: unknown[] = [];
+    const items = [
+      {
+        task_id: "safe_a",
+        ask_id: "ask-safe-a",
+        asked_at: "2026-12-01T10:00:00Z",
+        ask: {
+          verdict: "needs_user",
+          asked_at: "2026-12-01T10:00:00Z",
+          risk: "safe",
+          recommend: "Wait",
+          options: [{ label: "Wait" }],
+        },
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/groups") {
+          return json(decisionGroupsResponse(items));
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/batch" && init?.method === "POST") {
+          batchPayloads.push(JSON.parse(String(init.body)));
+          return json({ succeeded: 1, failed: 0, results: [{ task_id: "safe_a", ok: true }] });
+        }
+        return json({});
+      }),
+    );
+    const mutant: WorkspaceBatchPolicy = {
+      ...defaultWorkspaceBatchPolicy,
+      allowSubmit: () => true,
+    };
+
+    renderPanel({ batchPolicy: mutant });
+    await flush();
+    const button = host.querySelector<HTMLButtonElement>('[data-testid="tw-decision-quick-safe_a-Wait"]')!;
+    act(() => {
+      button.click();
+      button.click();
+    });
+    await flush();
+    await flush();
+
+    expect(batchPayloads).toHaveLength(2);
+    const violations = batchPayloads.length === 1 ? [] : [`single_flight:${batchPayloads.length}`];
+    expect(violations).not.toEqual([]);
   });
 });
 
@@ -1202,5 +2006,312 @@ describe("useTaskTitleHydration batched cold reads", () => {
     act(() => root.render(<Harness />));
     await flush();
     expect(requested).toHaveLength(16);
+  });
+});
+
+describe("TaskWorkspaceGovernance manager-switch isolation", () => {
+  it("clears previous manager decisions immediately on switch and ignores late batch receipts", async () => {
+    let resolveGroupsB!: (res: Response) => void;
+    let resolveBatchA!: (res: Response) => void;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        const headers = new Headers(init?.headers);
+        const mgr = headers.get(MANAGER_HEADER);
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/groups") {
+          if (mgr === "mgr-a") {
+            return json({
+              total_pending: 1,
+              groups: [
+                {
+                  key: "singleton:todo_mgr_a",
+                  cause_kind: "singleton",
+                  label: "Mgr A ask",
+                  count: 1,
+                  items: [
+                    {
+                      task_id: "todo_mgr_a",
+                      ask_id: "ask-a",
+                      asked_at: "2026-12-01T10:00:00Z",
+                      ask: {
+                        verdict: "needs_user",
+                        question: "Ship Mgr A?",
+                        risk: "safe",
+                        recommend: "Ship",
+                        options: [{ label: "Ship" }],
+                      },
+                    },
+                  ],
+                },
+              ],
+            });
+          }
+          return new Promise<Response>((resolve) => {
+            resolveGroupsB = resolve;
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/batch" && init?.method === "POST") {
+          return new Promise<Response>((resolve) => {
+            resolveBatchA = resolve;
+          });
+        }
+        return json({});
+      }),
+    );
+
+    const owner = credentialOwner();
+    act(() =>
+      root.render(
+        <WorkspaceDecisionsPanel
+          manager="mgr-a"
+          owner={owner}
+          canWrite
+          refreshTick={0}
+          resolveTitle={(id) => id}
+          onSelectTask={vi.fn()}
+          onMutated={vi.fn()}
+        />,
+      ),
+    );
+    await flush();
+    expect(host.querySelector('[data-testid="tw-decision-item"][data-task-id="todo_mgr_a"]')).not.toBeNull();
+
+    // Start quick-option batch submit on mgr-a (stays in flight).
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decision-quick-todo_mgr_a-Ship"]')!.click());
+    await flush();
+
+    // Switch to mgr-b while mgr-b's decision groups and mgr-a's batch submit are both in flight.
+    act(() =>
+      root.render(
+        <WorkspaceDecisionsPanel
+          manager="mgr-b"
+          owner={owner}
+          canWrite
+          refreshTick={0}
+          resolveTitle={(id) => id}
+          onSelectTask={vi.fn()}
+          onMutated={vi.fn()}
+        />,
+      ),
+    );
+    expect(host.querySelector('[data-testid="tw-decision-item"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tw-decisions-empty"]')).toBeNull();
+
+    // Resolve mgr-b groups first: quick option must be enabled, not blocked by mgr-a's pending batch.
+    resolveGroupsB(
+      new Response(
+        JSON.stringify({
+          total_pending: 1,
+          groups: [
+            {
+              key: "singleton:todo_mgr_b",
+              cause_kind: "singleton",
+              label: "Mgr B ask",
+              count: 1,
+              items: [
+                {
+                  task_id: "todo_mgr_b",
+                  ask_id: "ask-b",
+                  asked_at: "2026-12-01T11:00:00Z",
+                  ask: {
+                    verdict: "needs_user",
+                    question: "Ship Mgr B?",
+                    risk: "safe",
+                    recommend: "Wait",
+                    options: [{ label: "Wait" }],
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await flush();
+    const btnB = host.querySelector<HTMLButtonElement>('[data-testid="tw-decision-quick-todo_mgr_b-Wait"]')!;
+    expect(btnB).not.toBeNull();
+    expect(btnB.disabled).toBe(false);
+
+    // Late batch receipt from mgr-a must not appear under mgr-b.
+    resolveBatchA(
+      new Response(
+        JSON.stringify({ succeeded: 1, failed: 0, results: [{ task_id: "todo_mgr_a", ok: true }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await flush();
+    expect(host.querySelector('[data-testid="tw-decisions-receipt"]')).toBeNull();
+  });
+
+  it("deduplicates synchronous maintenance clicks and ignores stale manager retitle previews", async () => {
+    let retitleCalls = 0;
+    let resolveRetitleA!: (res: Response) => void;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/retitle" && init?.method === "POST") {
+          retitleCalls++;
+          return new Promise<Response>((resolve) => {
+            resolveRetitleA = resolve;
+          });
+        }
+        return json({});
+      }),
+    );
+
+    const owner = credentialOwner();
+    act(() =>
+      root.render(
+        <WorkspaceMaintenancePanel
+          manager="mgr-a"
+          owner={owner}
+          canWrite
+          taskOptions={[]}
+          directionOptions={[]}
+          onSelectTask={vi.fn()}
+          onMutated={vi.fn()}
+        />,
+      ),
+    );
+    await flush();
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-maint-tab-retitle"]')!.click());
+    const previewBtn = host.querySelector<HTMLButtonElement>('[data-testid="tw-retitle-preview-btn"]')!;
+    act(() => {
+      previewBtn.click();
+      previewBtn.click();
+    });
+    await flush();
+    expect(retitleCalls).toBe(1);
+
+    // Switch to mgr-b while mgr-a's preview is still in flight.
+    act(() =>
+      root.render(
+        <WorkspaceMaintenancePanel
+          manager="mgr-b"
+          owner={owner}
+          canWrite
+          taskOptions={[]}
+          directionOptions={[]}
+          onSelectTask={vi.fn()}
+          onMutated={vi.fn()}
+        />,
+      ),
+    );
+    await flush();
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="tw-retitle-preview-btn"]')!.disabled).toBe(false);
+
+    // Late preview from mgr-a must not populate mgr-b's panel.
+    resolveRetitleA(
+      new Response(
+        JSON.stringify({
+          dry_run: true,
+          todos: [{ id: "todo_mgr_a", old_title: "Old A", new_title: "New A" }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await flush();
+    expect(host.querySelector('[data-testid="tw-retitle-preview-list"]')).toBeNull();
+  });
+
+  it("clears previous manager merge train snapshot immediately when switching managers", async () => {
+    let resolveTrainB!: (res: Response) => void;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        const headers = new Headers(init?.headers);
+        const mgr = headers.get(MANAGER_HEADER);
+        if (url.pathname === "/api/v1/modules/task-workspace/mergetrain") {
+          if (mgr === "mgr-a") {
+            return json({
+              repos: [
+                {
+                  repo_key: "example/alpha",
+                  head: {
+                    todo_id: "todo_a",
+                    pr_number: 11,
+                    state: "active",
+                    policy: "auto_merge",
+                    approved: true,
+                    position: 1,
+                    conflicts: false,
+                  },
+                  queue: [],
+                },
+              ],
+              by_todo: {},
+            });
+          }
+          return new Promise<Response>((resolve) => {
+            resolveTrainB = resolve;
+          });
+        }
+        return json({});
+      }),
+    );
+
+    const owner = credentialOwner();
+    act(() =>
+      root.render(
+        <WorkspaceMergeTrainPanel
+          manager="mgr-a"
+          owner={owner}
+          refreshTick={0}
+          resolveTitle={(id) => id}
+          onSelectTask={vi.fn()}
+        />,
+      ),
+    );
+    await flush();
+    expect(host.querySelector('[data-testid="tw-mergetrain-repo"]')?.textContent).toContain("example/alpha");
+
+    // Cold switch to mgr-b: must not display mgr-a's merge train or flash empty while loading.
+    act(() =>
+      root.render(
+        <WorkspaceMergeTrainPanel
+          manager="mgr-b"
+          owner={owner}
+          refreshTick={0}
+          resolveTitle={(id) => id}
+          onSelectTask={vi.fn()}
+        />,
+      ),
+    );
+    expect(host.querySelector('[data-testid="tw-mergetrain-repo"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tw-mergetrain-empty"]')).toBeNull();
+
+    resolveTrainB(
+      new Response(
+        JSON.stringify({
+          repos: [
+            {
+              repo_key: "example/beta",
+              head: {
+                todo_id: "todo_b",
+                pr_number: 22,
+                state: "active",
+                policy: "auto_merge",
+                approved: true,
+                position: 1,
+                conflicts: false,
+              },
+              queue: [],
+            },
+          ],
+          by_todo: {},
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await flush();
+    expect(host.querySelector('[data-testid="tw-mergetrain-repo"]')?.textContent).toContain("example/beta");
   });
 });

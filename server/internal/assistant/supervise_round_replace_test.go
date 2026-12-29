@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/task/background"
 	"github.com/nwverse/persona/server/internal/proto"
 	"slices"
 	"strings"
@@ -18,9 +19,9 @@ func drainingRound(s *Service, id string, going bool) {
 	defer b.mu.Unlock()
 	s.relayLocked(context.Background())
 	if going {
-		b.draining[id] = true
+		markSending(b, id)
 	} else {
-		delete(b.draining, id)
+		b.sending.Release(id)
 	}
 }
 
@@ -29,6 +30,11 @@ func TestBackgroundNotRetiredWhileAMessageGoesIn(t *testing.T) {
 	s, f, _, _ := newRoundService(t)
 	ctx := context.Background()
 	bg := withBackgroundBG1(t, s, f)
+	const real = "5a0f3c1e-7f2b-4f0a-9a51-2f1f6f3f9d10" // a real session id is longer than the logs show
+	s.superviseRoundAnswered(real, superviseRoundReply{Context: "kept", Why: "no_anchor"})
+	if why := outgrownOf(s, real); why != "no_anchor" {
+		t.Fatalf("a full session id was not remembered as outgrown: %q", why)
+	}
 	s.superviseRoundAnswered(bg, superviseRoundReply{Context: "kept", Why: "no_anchor"})
 	drainingRound(s, bg, true)
 	if id, gone := s.ensureBackground(ctx); id != bg || gone != "" {
@@ -143,7 +149,7 @@ func TestBackgroundOversizedOnlyWhereRoundsRestart(t *testing.T) {
 	s, f, _, _ := newRoundService(t)
 	ctx := context.Background()
 	bg := withBackgroundBG1(t, s, f)
-	big := backgroundTranscriptLimit + 1
+	big := background.TranscriptLimit + 1
 	for _, res := range []superviseRoundReply{{Context: "kept", Why: "unsupported", TranscriptBytes: big}, {Context: "kept", Why: "busy", TranscriptBytes: big}} {
 		s.superviseRoundAnswered(bg, res)
 		if why := outgrownOf(s, bg); why != "" {

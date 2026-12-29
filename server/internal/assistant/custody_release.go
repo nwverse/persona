@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
@@ -81,7 +82,7 @@ func (s *Service) custodyReleaseStop(ctx context.Context, req custodyReleaseRequ
 	res := custodyReleaseResult{Active: true}
 	if blocked {
 		res.BlockedRejected = idleclose.CancelPendingConfirmations(s.pendingInteractions(), func(mid string) bool { return s.sameMachine(mid, am.ID) }, c.SessionID, s.resolve, func(id string, err error) {
-			if !errors.Is(err, errNotPending) {
+			if !errors.Is(err, cardanswer.ErrNotPending) {
 				s.logf("custody stop %s: reject pending card %s: %v", short(c.SessionID), id, err)
 			}
 		})
@@ -306,13 +307,9 @@ func (s *Service) closeDoneA2ASubagents(ctx context.Context, refused taskCloseRe
 	}
 	type candidate struct{ machine, session, taskID string }
 	var cands []candidate
-	s.fleet.subagentsMu.RLock()
-	for key, link := range s.fleet.subagents {
-		if link.A2ATaskID != "" {
-			cands = append(cands, candidate{machine: key[0], session: key[1], taskID: link.A2ATaskID})
-		}
+	for key, taskID := range s.fleet.subagents.TasksByA2A() {
+		cands = append(cands, candidate{machine: key[0], session: key[1], taskID: taskID})
 	}
-	s.fleet.subagentsMu.RUnlock()
 	if len(cands) == 0 {
 		clear(seen)
 		return

@@ -4,9 +4,9 @@ import { useEffect, useMemo } from "react";
 import { t } from "../i18n";
 import { offerSessionDelete } from "../lib/agent-archives";
 import { canMarkAgentSeen, canPromoteUnread, flipMute, flipPin, handToPersona, interruptAgent, keepInUnread, snoozeAgent, unsnoozeAgent } from "../lib/agent-actions";
-import { isSessionSnoozed, snoozePresetUntil } from "../lib/session-snooze";
+import { isSessionSnoozed } from "../lib/session-snooze";
+import { snoozePresetUntil } from "../lib/session-snooze-presets";
 import { errorText } from "../lib/api";
-import { canFileSessionToDirection } from "../lib/direction-sessions-gate";
 import { ownRow } from "../lib/folded-rows";
 import { resumeCommand, sessionCanRename, sessionMenuActions } from "../lib/format";
 import { machineWithHub } from "../lib/mesh";
@@ -38,14 +38,13 @@ export function agentRowMenuItems(
   s: Session,
   o: AgentRowMenuItemsOptions & { placements?: PublicPlacements; formFactor?: UIPlacementFormFactor },
 ): MenuItem[] {
-  const { onRename, onDelete, onLinkTodo, onMoveToDirection } = o;
+  const { onRename, onDelete, onLinkTodo } = o;
   // "Live link" shows when the chat's ⋯ shows it (sessionMenuActions), and does the same (#3405); so do Archive and Close…
   // A child can make its parent row look busy or unread. These actions target the Agent itself.
   const own = ownRow(s);
   const allowed = sessionMenuActions(own);
   const features = o.features ?? getState().features;
   const copy = (text: string) => (o.onCopy ? runControlled(() => o.onCopy!(text), o.onNotice) : void copyText(text));
-  const showMoveToDirection = Boolean(onMoveToDirection && (o.canMoveToDirection ?? canFileSessionToDirection(s, { features })));
   const formFactor = o.formFactor ?? "regular";
   const projected = projectAgentRowMenu(o.placements, formFactor);
   const items: MenuItem[] = [
@@ -137,10 +136,6 @@ export function agentRowMenuItems(
     ...(onLinkTodo && s.todo ? [
       // projected core/agents.row-unlink-todo menu row
       { key: "unlink-todo", label: t("agentmenus.unlink"), icon: "x" as const, onSelect: () => (o.onUnlinkTodo ? runControlled(() => o.onUnlinkTodo!(s, s.todo!.id), o.onNotice) : void unlinkTodo(s, s.todo!.id, o.onNotice)) },
-    ] : []),
-    ...(showMoveToDirection ? [
-      // projected core/agents.row-move-direction menu row
-      { key: "move-to-direction", label: t("agentmenus.move_to_direction"), icon: "folder" as const, ...(!onLinkTodo ? { divider: true } : {}), onSelect: () => onMoveToDirection!(s) },
     ] : []),
     ...(s.cwd ? [
       // projected core/agents.row-copy-folder menu row
@@ -243,7 +238,7 @@ function AgentRowMenuView({ s, anchor, at, onClose, pinned, muted, features, onl
   const before = useMemo(
     () => agentRowMenuItems(s, { pinned, muted, features, placements: publicPlacements, formFactor, ...o }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `o` carries inline callbacks per render; recompute cleanly with placement changes
-    [s, pinned, muted, features, publicPlacements, formFactor, o.onRename, o.onDelete, o.onLinkTodo, o.onMoveToDirection, o.onSelectRow, o.onCustomSnooze, o.onSnooze, o.onUnsnooze],
+    [s, pinned, muted, features, publicPlacements, formFactor, o.onRename, o.onDelete, o.onLinkTodo, o.onSelectRow, o.onCustomSnooze, o.onSnooze, o.onUnsnooze],
   );
   const place = at ?? { anchor };
   const menuKey = `${s.machine_id}/${s.session_id}`;

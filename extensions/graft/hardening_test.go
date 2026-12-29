@@ -1,12 +1,17 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -230,4 +235,241 @@ func TestDetailViewEmptyAndOversizedFieldsAndReceiptFileMode(t *testing.T) {
 	if info.Mode().Perm() != 0600 {
 		t.Fatalf("write-receipts.json mode=%o, want 0600", info.Mode().Perm())
 	}
+}
+
+type idleCloseTransport struct{ closed atomic.Int32 }
+
+func (tr *idleCloseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+func (tr *idleCloseTransport) CloseIdleConnections() { tr.closed.Add(1) }
+
+func graftInitParams(dir, baseURL, token string) *ext.Init {
+	return &ext.Init{InitializeParams: wire.InitializeParams{
+		Extension: &wire.ExtensionInfo{ID: "graft", DataDir: dir},
+		Config:    []byte(`{"instance_url":"` + baseURL + `"}`),
+		Secrets:   map[string]string{"access_token": token},
+	}}
+}
+
+func TestInitClearsCredentialsAndClosesIdleConnections(t *testing.T) {
+	t.Run("empty init clears previous client, token, and status", func(t *testing.T) {
+		f := newFakeGraft(t)
+		a := newApp()
+		dir := t.TempDir()
+		if _, err := a.init(t.Context(), graftInitParams(dir, f.srv.URL, testToken), nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.callTool(t.Context(), "graft_radar", json.RawMessage(`{"owner":"acme","repo":"app"}`)); err != nil {
+			t.Fatal(err)
+		}
+		tr := &idleCloseTransport{}
+		a.client.http.Transport = tr
+
+		emptyIn := &ext.Init{InitializeParams: wire.InitializeParams{
+			Extension: &wire.ExtensionInfo{ID: "graft", DataDir: dir},
+		}}
+		if _, err := a.init(t.Context(), emptyIn, nil); err != nil {
+			t.Fatalf("empty init failed: %v", err)
+		}
+		if tr.closed.Load() != 1 {
+			t.Fatalf("old client idle close count = %d, want 1", tr.closed.Load())
+		}
+		if a.client.token != "" || a.client.base != "" {
+			t.Fatalf("stale credentials survived empty init: base=%q token=%q", a.client.base, a.client.token)
+		}
+		st := a.status()
+		if st["state"] != "not_configured" {
+			t.Fatalf("status state = %v, want not_configured", st["state"])
+		}
+		if _, hasSync := st["last_sync"]; hasSync {
+			t.Fatalf("stale last_sync survived empty init: %v", st)
+		}
+		if _, err := a.callTool(t.Context(), "graft_radar", json.RawMessage(`{"owner":"acme","repo":"app"}`)); err == nil {
+			t.Fatal("callTool succeeded after credentials were cleared")
+		}
+	})
+
+	t.Run("failed re-init clears previous client and closes idle connections", func(t *testing.T) {
+		a := newApp()
+		a.client = newClient("https://old.example.com", testToken)
+		tr := &idleCloseTransport{}
+		a.client.http.Transport = tr
+
+		blocked := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blocked, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.init(t.Context(), graftInitParams(blocked, "https://graft.example.com", testToken), nil); err == nil {
+			t.Fatal("expected init failure for non-directory DataDir")
+		}
+		if tr.closed.Load() != 1 {
+			t.Fatalf("old client idle close count = %d, want 1", tr.closed.Load())
+		}
+		if a.client.token != "" || a.client.base != "" {
+			t.Fatalf("stale credentials survived failed init: base=%q token=%q", a.client.base, a.client.token)
+		}
+		if got := a.status()["state"]; got != "not_configured" {
+			t.Fatalf("status state = %v, want not_configured", got)
+		}
+	})
+
+	t.Run("nil hub passed to init does not become typed-nil interface", func(t *testing.T) {
+		f := newFakeGraft(t)
+		a := newApp()
+		if _, err := a.init(t.Context(), graftInitParams(t.TempDir(), f.srv.URL, testToken), nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.doAction(t.Context(), "nil-hub-req-1", "graft_comment",
+			json.RawMessage(`{"owner":"acme","repo":"app","number":28348,"body":"nil hub check"}`)); err != nil {
+			t.Fatalf("doAction with nil hub failed: %v", err)
+		}
+	})
+}
+
+func TestConcurrentInitAndReadsAreRaceFree(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+testToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/persona/repos/acme/app/pulls":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"number": "28348", "title": "PR", "state": "open", "mergeable": "clean", "author": "alice", "head_ref": "a", "base_ref": "main"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/acme/app/radar":
+			_ = json.NewEncoder(w).Encode(radarReport{Repo: "acme/app", BaseBranch: "main"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/persona/repos/acme/app/pulls/28348/comments":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(comment{ID: "cmt-1", ChangeNumber: 28348, Body: "ok"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+	a := newApp()
+	if _, err := a.init(t.Context(), graftInitParams(dir, srv.URL, testToken), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	wg.Add(4)
+
+	go func() {
+		defer wg.Done()
+		for i := range 25 {
+			if i%2 == 0 {
+				_, _ = a.init(ctx, graftInitParams(dir, srv.URL, testToken), nil)
+			} else {
+				_, _ = a.init(ctx, &ext.Init{InitializeParams: wire.InitializeParams{
+					Extension: &wire.ExtensionInfo{ID: "graft", DataDir: dir},
+				}}, nil)
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for range 30 {
+			_, _ = a.callTool(ctx, "graft_radar", json.RawMessage(`{"owner":"acme","repo":"app"}`))
+			_ = a.status()
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		req := &ext.UIRequest{UIParams: wire.UIParams{
+			Locale: "en", UIVersion: 6,
+			State: ext.EncodeState(pageState{Mode: "list", Owner: "acme", Repo: "app"}),
+		}}
+		for range 30 {
+			_, _ = a.render(ctx, req)
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for i := range 15 {
+			_, _ = a.doAction(ctx, fmt.Sprintf("race-req-%d", i), "graft_comment",
+				json.RawMessage(`{"owner":"acme","repo":"app","number":28348,"body":"concurrent check"}`))
+		}
+	}()
+
+	wg.Wait()
+}
+
+type staticErrorTransport struct{ err error }
+
+func (tr staticErrorTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, tr.err
+}
+
+func TestTransportRedactionCancelStatusAndTokenValidation(t *testing.T) {
+	t.Run("transport errors redact proxy credentials and bearer token", func(t *testing.T) {
+		a := newApp()
+		const secretTok = "graft_tok_super_secret_98765"
+		const proxyPass = "proxy_secret_pw_12345"
+		a.client = newClient("https://graft.example.com", secretTok)
+		a.client.http.Transport = staticErrorTransport{
+			err: fmt.Errorf(`proxyconnect tcp: dial tcp: proxy https://proxyuser:%s@proxy.example.com:8080 refused (Authorization: Bearer %s)`, proxyPass, secretTok),
+		}
+
+		_, err := a.callTool(t.Context(), "graft_radar", json.RawMessage(`{"owner":"acme","repo":"app"}`))
+		if err == nil {
+			t.Fatal("expected transport error")
+		}
+		statusErr, _ := a.status()["error"].(string)
+		for _, text := range []string{err.Error(), statusErr} {
+			for _, leaked := range []string{secretTok, proxyPass, "proxyuser:"} {
+				if strings.Contains(text, leaked) {
+					t.Fatalf("leaked credential %q in %q", leaked, text)
+				}
+			}
+		}
+	})
+
+	t.Run("canceled read preserves context.Canceled and does not poison status", func(t *testing.T) {
+		f := newFakeGraft(t)
+		a := f.app(t)
+		if _, err := a.callTool(t.Context(), "graft_radar", json.RawMessage(`{"owner":"acme","repo":"app"}`)); err != nil {
+			t.Fatalf("initial read failed: %v", err)
+		}
+		if st := a.status(); st["state"] != "ok" {
+			t.Fatalf("initial status = %v, want ok", st)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err := a.callTool(ctx, "graft_radar", json.RawMessage(`{"owner":"acme","repo":"app"}`))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled read err = %v, want errors.Is(context.Canceled)", err)
+		}
+		if st := a.status(); st["state"] != "ok" || st["error"] != nil {
+			t.Fatalf("canceled read poisoned status: %v", st)
+		}
+	})
+
+	t.Run("control characters in token are rejected without hitting network", func(t *testing.T) {
+		hits := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		c := newClient(srv.URL, "bad\r\ntoken")
+		_, err := c.radar(t.Context(), "acme", "app")
+		if !errors.Is(err, errToken) {
+			t.Fatalf("control-char token err = %v, want errToken", err)
+		}
+		if hits != 0 {
+			t.Fatalf("expected 0 HTTP hits for malformed token, got %d", hits)
+		}
+	})
 }

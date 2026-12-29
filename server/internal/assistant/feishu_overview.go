@@ -117,7 +117,7 @@ func (s *Service) overviewTodos(ctx context.Context, l i18n.Lang, web string, ad
 		}
 		md := "**" + botcard.EscapeMarkdown(clip(oneLine(t.Title), 40)) + "**"
 		if t.StageKind != "general" { // general work has no strip, as on the other cards and in the apps (#11590)
-			md += "\n" + stageBar(l, t.Stage, false) // open work: never done
+			md += "\n" + stageBar(l, t.displayStage(currentDelivery(t)), false) // open work: never done
 		}
 		add(md, bs)
 	}
@@ -126,7 +126,7 @@ func (s *Service) overviewTodos(ctx context.Context, l i18n.Lang, web string, ad
 func (s *Service) sessionAssistantLocal(machine, session string) bool {
 	m, ok := s.fleetMachine(machine)
 	sess, found := s.nodeSession(machine, session)
-	return ok && found && m.isAssistant(sess)
+	return ok && found && fleetIsAssistant(m, sess)
 }
 
 // packOverview splits entries with the reports' greedy packer; labels get no divider, each card has a fallback.

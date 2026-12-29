@@ -24,7 +24,7 @@ func TestInboxTaskOwnerBotHandoffPolicy(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			it := &InboxItem{Source: tc.source, Kind: tc.kind, Connector: taskNotification("ou_example")}
-			if got := inboxTaskLinkEligible(it); got != tc.want {
+			if got := it.TaskLinkEligible(); got != tc.want {
 				t.Fatalf("eligibility = %v, want %v", got, tc.want)
 			}
 		})
@@ -110,11 +110,11 @@ func TestInboxTaskOwnerBotHandoffDoesNotFollowContinuation(t *testing.T) {
 	previous := supervisedTodo(t, s, "Old work")
 	next := supervisedTodo(t, s, "Continuing work")
 	closeTodo(t, s, previous.ID)
-	continuesTask(s, next.ID, previous.ID)
+	continuesTask(t, s, next.ID, previous.ID)
 	it := heldItem(s, previous.ID)
-	s.inbox.mu.Lock()
+	s.inbox.Hold()
 	it.Source, it.Kind, it.Connector = "larkcli", "bot_handoff", taskNotification("ou_example")
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 
 	s.superviseInbox(context.Background(), []*InboxItem{it}, nil)
 	if got := linkOf(s, it); got != previous.ID {

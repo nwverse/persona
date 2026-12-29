@@ -232,7 +232,7 @@ class NarrowSidebarDrawerTest {
                             prefs = hideAll,
                             moreExpanded = moreExpanded,
                             iconMode = iconMode,
-                            sidebarEnabled = listOf("inbox", "todos", "machines", "settings"),
+                            sidebarEnabled = listOf("inbox", "todos", "machines", "p:ext/dash", "settings"),
                             onToggleMore = { moreExpanded = !moreExpanded },
                         )
                     }
@@ -285,7 +285,7 @@ class NarrowSidebarDrawerTest {
                             entries = entries,
                             prefs = prefs,
                             moreExpanded = false,
-                            sidebarEnabled = listOf("inbox", "machines", "settings"),
+                            sidebarEnabled = listOf("inbox", "machines", "p:ext/solo", "settings"),
                             onToggleMore = {},
                         )
                     }
@@ -760,7 +760,7 @@ class NarrowSidebarDrawerTest {
         // Recent ⓘ info button opens lightweight dialog with Web recent_chats_help text and closes cleanly.
         rule.onNodeWithTag("sidebar-recent-info").performClick()
         rule.onNode(
-            hasText("按最近活跃时间排列。主对话、方向、置顶与已归档对话，以及定时任务与后台工作产生的对话不在此处显示。") and hasAnyAncestor(isDialog()),
+            hasText("按最近活跃时间排列。主对话、置顶与已归档对话，以及定时任务与后台工作产生的对话不在此处显示。") and hasAnyAncestor(isDialog()),
         ).assertExists()
         rule.onNode(hasText("关闭") and hasAnyAncestor(isDialog())).performClick()
         rule.onAllNodesWithText("按最近活跃时间排列。", substring = true).assertCountEquals(0)

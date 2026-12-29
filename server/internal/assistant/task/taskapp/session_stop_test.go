@@ -4,11 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -74,7 +74,7 @@ func TestProbeSessionStop(t *testing.T) {
 			if ok != tc.park || (row != nil) != tc.read || row != nil && (row.MachineID != "box" || !ProvenStoppedRow(*row)) {
 				t.Fatalf("got row=%+v stopped=%v", row, ok)
 			}
-			if SessionConfirmedMissing(tc.err) != tc.missing || inboxreconcile.SessionInfoConfirmedMissing(tc.err) != tc.missing {
+			if SessionConfirmedMissing(tc.err) != tc.missing {
 				t.Fatal("proof of a stop changed missing-session semantics")
 			}
 		})
@@ -220,4 +220,18 @@ func TestStartedRowTakesProofOfTheStop(t *testing.T) {
 	t.Run("any rows", rapid.MakeCheck(func(t *rapid.T) {
 		check(t, rapid.SliceOfN(rapid.IntRange(0, len(rows)-1), 0, 5).Draw(t, "rows"), rapid.Bool().Draw(t, "current"), rapid.Bool().Draw(t, "missing"))
 	}))
+}
+
+func TestStopErrSaysSessionGoneLegacyForm(t *testing.T) {
+	const ompID = "omp-w1-p2"
+	legacy := &rpc.Error{Message: fmt.Sprintf("invalid session id %q", ompID)}
+	if StopErrSaysSessionGone(legacy, ompID) {
+		t.Fatal("legacy invalid-id text must not be forgiven for a non-agy id")
+	}
+	if !StopErrSaysSessionGone(&rpc.Error{Code: proto.CodeNotFound, Message: "gone"}, ompID) {
+		t.Fatal("typed not_found must remain authoritative for every id form")
+	}
+	if !LegacyAgyPaneID("agy-ab12cd34") || LegacyAgyPaneID("agy-11111111-2222-3333-4444-555555555555") || LegacyAgyPaneID(ompID) {
+		t.Fatal("LegacyAgyPaneID must accept a short agy pane id and reject companion uuid / non-agy ids")
+	}
 }

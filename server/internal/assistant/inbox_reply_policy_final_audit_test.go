@@ -40,7 +40,7 @@ func TestInboxReplyPolicyReplacementReclassifiesChangedTextLegacySchema(t *testi
 		t.Fatalf("first instructed replacement was not published: %v", err)
 	}
 	const restricted = "Changed replacement that requests approval permission"
-	if _, err := suggestTool(t, h, `{"kind":"reply","text":"`+restricted+`"}`); !errors.Is(err, errReplyPolicyDenied) {
+	if _, err := suggestTool(t, h, `{"kind":"reply","text":"`+restricted+`"}`); !errors.Is(err, record.ErrReplyPolicyDenied) {
 		t.Errorf("changed replacement reused the previous text's generated-text authorization: %v", err)
 	}
 	got := calls()
@@ -81,13 +81,13 @@ func TestInboxReplyPolicyUnknownAttemptOutranksPolicyFailureLegacySchema(t *test
 	if err := restarted.inboxReady(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	restarted.inbox.mu.Lock()
-	loaded := restarted.inbox.items[it.ID]
+	restarted.inbox.Hold()
+	loaded := restarted.inbox.look().Items()[it.ID]
 	var persisted *InboxSuggestionAttempt
 	if loaded != nil {
 		persisted = record.SuggestionAttempt(loaded, 1)
 	}
-	restarted.inbox.mu.Unlock()
+	restarted.inbox.Release()
 	if persisted == nil || persisted.Status != suggestionUnknown {
 		t.Fatalf("uncertain outcome was not persisted through reload: %+v", persisted)
 	}
@@ -242,9 +242,9 @@ func checkFailedDraftCannotSendAfterStoreRecovery(t *testing.T, v replyPolicySch
 		const generated = "Draft whose only publication write fails once"
 		v.draft(t, h, generated)
 		st := replyPolicyDraftOneShotFail(h.st, func() {
-			h.Service.inbox.mu.Lock()
-			h.Service.inbox.touched(it.ID)
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Hold()
+			h.Service.inbox.Touched(it.ID)
+			h.Service.inbox.Release()
 		})
 		h.Service.setStore(func() Store { return st })
 		text, err := h.Service.draftReply(t.Context(), it.ID, "")
@@ -268,7 +268,7 @@ func checkFailedDraftCannotSendAfterStoreRecovery(t *testing.T, v replyPolicySch
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, lark, it := newFailedDraft(t)
-			g := mirroredLegacyReply(it)
+			g := record.MirroredLegacyReply(it)
 			if g == nil {
 				t.Fatal("test setup did not retain the unpublished mirror")
 			}
@@ -311,15 +311,15 @@ func TestInboxReplyPolicyFailedDraftReplacementIsFreshAuthorizationLegacySchema(
 	const generated = "Republished draft whose first publication failed"
 	h.in.model = fakeModel(t, generated)
 	st := replyPolicyDraftOneShotFail(h.st, func() {
-		h.Service.inbox.mu.Lock()
-		h.Service.inbox.touched(it.ID)
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Hold()
+		h.Service.inbox.Touched(it.ID)
+		h.Service.inbox.Release()
 	})
 	h.Service.setStore(func() Store { return st })
 	if text, err := h.Service.draftReply(t.Context(), it.ID, ""); err == nil || text != "" {
 		t.Fatalf("failed publication returned text: text=%q err=%v", text, err)
 	}
-	if g := mirroredLegacyReply(it); g == nil || !g.ReplyPublicationFailed {
+	if g := record.MirroredLegacyReply(it); g == nil || !g.ReplyPublicationFailed {
 		t.Fatalf("test setup did not retain the failed-publication tombstone: %+v", g)
 	}
 	if len(lark.got) != 0 {
@@ -386,20 +386,20 @@ func TestInboxReplyPolicyOmittedSourcesCoverAllStagesLegacySchema(t *testing.T) 
 		it.ReplyCategory, it.ReplyMode = "approval_permission", "owner_only"
 		it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 		it.Agent = &InboxAgent{State: AgentQueued}
-		h.Service.inbox.items[it.ID] = it
+		h.Service.inbox.look().Items()[it.ID] = it
 		before := len(conversationStarts(h.f))
 		h.Service.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
 		if got := len(conversationStarts(h.f)); got != before {
 			t.Errorf("omitted sources disabled queue authorization: %d conversations started", got-before)
 		}
-		checkPolicyReleased(t, it, h.Service.inbox.userLang())
+		checkPolicyReleased(t, it, h.Service.inbox.UserLang())
 	})
 	t.Run("suggestion", func(t *testing.T) {
 		h, _, it := handledHub(t)
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = policy() })
 		it.ReplyCategory, it.ReplyMode = "approval_permission", "owner_only"
 		it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
-		if _, err := suggestTool(t, h, `{"kind":"reply","text":"Restricted draft with omitted policy sources"}`); !errors.Is(err, errReplyPolicyDenied) {
+		if _, err := suggestTool(t, h, `{"kind":"reply","text":"Restricted draft with omitted policy sources"}`); !errors.Is(err, record.ErrReplyPolicyDenied) {
 			t.Errorf("omitted sources disabled suggestion authorization: %v", err)
 		}
 		if record.CurrentSuggestion(it) != nil {
@@ -412,7 +412,7 @@ func TestInboxReplyPolicyOmittedSourcesCoverAllStagesLegacySchema(t *testing.T) 
 		it.ReplyCategory, it.ReplyMode = "approval_permission", "owner_only"
 		it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 		g := finalReviewInstallMirror(h, it, "Restricted mirror with omitted policy sources")
-		if _, err := h.Service.replyInboxChecked(t.Context(), it.ID, g.Text, recoveryFreshID, false, nil, nil); !errors.Is(err, errReplyPolicyDenied) {
+		if _, err := h.Service.replyInboxChecked(t.Context(), it.ID, g.Text, recoveryFreshID, false, nil, nil); !errors.Is(err, record.ErrReplyPolicyDenied) {
 			t.Errorf("omitted sources disabled final-send authorization: %v", err)
 		}
 		if len(lark.got) != 0 {
@@ -481,13 +481,13 @@ func TestInboxReplyPolicyUnknownAttemptOutranksPolicyFailure(t *testing.T) {
 	if err := restarted.inboxReady(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	restarted.inbox.mu.Lock()
-	loaded := restarted.inbox.items[it.ID]
+	restarted.inbox.Hold()
+	loaded := restarted.inbox.look().Items()[it.ID]
 	var persisted *InboxSuggestionAttempt
 	if loaded != nil {
 		persisted = record.SuggestionAttempt(loaded, 1)
 	}
-	restarted.inbox.mu.Unlock()
+	restarted.inbox.Release()
 	if persisted == nil || persisted.Status != suggestionUnknown {
 		t.Fatalf("uncertain outcome was not persisted through reload: %+v", persisted)
 	}
@@ -573,15 +573,15 @@ func TestInboxReplyPolicyFailedDraftReplacementIsFreshAuthorization(t *testing.T
 	const generated = "Republished draft whose first publication failed"
 	replyPolicyOrdinaryDraftModel(t, h, generated)
 	st := replyPolicyDraftOneShotFail(h.st, func() {
-		h.Service.inbox.mu.Lock()
-		h.Service.inbox.touched(it.ID)
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Hold()
+		h.Service.inbox.Touched(it.ID)
+		h.Service.inbox.Release()
 	})
 	h.Service.setStore(func() Store { return st })
 	if text, err := h.Service.draftReply(t.Context(), it.ID, ""); err == nil || text != "" {
 		t.Fatalf("failed publication returned text: text=%q err=%v", text, err)
 	}
-	if g := mirroredLegacyReply(it); g == nil || !g.ReplyPublicationFailed {
+	if g := record.MirroredLegacyReply(it); g == nil || !g.ReplyPublicationFailed {
 		t.Fatalf("test setup did not retain the failed-publication tombstone: %+v", g)
 	}
 	if len(lark.got) != 0 {
@@ -647,13 +647,13 @@ func TestInboxReplyPolicyOmittedSourcesCoverAllStages(t *testing.T) {
 		it.Source = "lark"
 		replyPolicyTestClassify(it, "approval_permission", "owner_only", "test-v1")
 		it.Agent = &InboxAgent{State: AgentQueued}
-		h.Service.inbox.items[it.ID] = it
+		h.Service.inbox.look().Items()[it.ID] = it
 		before := len(conversationStarts(h.f))
 		h.Service.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
 		if got := len(conversationStarts(h.f)); got != before {
 			t.Errorf("omitted sources disabled queue authorization: %d conversations started", got-before)
 		}
-		checkReplyPolicyReleased(t, it, h.Service.inbox.userLang())
+		checkReplyPolicyReleased(t, it, h.Service.inbox.UserLang())
 	})
 	t.Run("suggestion", func(t *testing.T) {
 		h, _, it := handledHub(t)

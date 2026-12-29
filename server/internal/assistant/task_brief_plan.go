@@ -8,7 +8,9 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -53,15 +55,12 @@ func (s *Service) readonlyWriteApproval(ctx context.Context, id string) (time.Ti
 
 func (s *Service) openSuccessor(id string) (Todo, bool) {
 	found, ok := gates.FindOpenSuccessor(id, func(cur string) []string {
-		s.tbriefs.mu.Lock()
-		s.tbriefs.init()
 		var out []string
-		for todo, l := range s.tbriefs.links {
-			if l.Continues != "" && l.Continues == cur {
-				out = append(out, todo)
+		for pred, successors := range s.tbriefs.ContinuationMap() {
+			if pred == cur {
+				out = append(out, successors...)
 			}
 		}
-		s.tbriefs.mu.Unlock()
 		return out
 	}, func(todo string) bool { t, ok := s.todoNow(todo); return ok && t.DoneAt == nil && !t.Cancelled() })
 	if !ok {
@@ -100,27 +99,9 @@ func (s *Service) takeOver(ctx context.Context, conversation string, t *PlanTask
 		t.Capability = "readonly"
 		return nil
 	}
-	stage := s.todoStages(ctx)[id]
-	readonly := stage.Readonly || stage.ReadonlyOrigin
-	if !readonly && (todo.PlanID != "" || todo.Origin != "") {
-		if plan, at, err := s.currentPlanAssignment(ctx, todo); err == nil {
-			prior := plan.Tasks[at]
-			readonly = taskapp.IsReadonlyTask(prior.Readonly, cmp.Or(prior.StartPermission, prior.Permission), prior.Capability)
-		} else if !errors.Is(err, errTaskNotInPlan) {
-			return err
-		}
-		if !readonly {
-			// A later plan that never started must not hide the read-only assignment that actually ran.
-			if plans, histErr := s.planAssignmentCandidates(ctx, id); histErr == nil {
-				for _, plan := range plans {
-					for _, prior := range plan.Tasks {
-						if prior.TodoID == id && taskapp.IsReadonlyTask(prior.Readonly, cmp.Or(prior.StartPermission, prior.Permission), prior.Capability) {
-							readonly = true
-						}
-					}
-				}
-			}
-		}
+	readonly, roErr := todoHasReadonlyHistory(ctx, s, todo)
+	if roErr != nil {
+		return roErr
 	}
 	why := ""
 	if t.Continues != "" {
@@ -161,6 +142,29 @@ func (s *Service) takeOver(ctx context.Context, conversation string, t *PlanTask
 	return err
 }
 
+func todoHasReadonlyHistory(ctx context.Context, s *Service, todo Todo) (bool, error) {
+	st, stErr := s.readonlyReportStage(ctx, todo.ID)
+	pred, hasPred := s.todoPredecessor(ctx, todo)
+	isRO := func(p PlanTask) bool {
+		return taskapp.IsReadonlyTask(p.Readonly, cmp.Or(p.StartPermission, p.Permission), p.Capability)
+	}
+	return dispatchcap.TodoHasReadonlyHistory(st.Readonly, st.ReadonlyOrigin, stErr, hasPred && pred.executionNeedsApproval(),
+		len(todo.Agents), func(i int) bool {
+			r, ok := s.resolvedLaunchFor(ctx, todo.Agents[i].MachineID, todo.Agents[i].SessionID)
+			return ok && r.Todo == todo.ID && r.Capability == "readonly"
+		}, todo.PlanID != "" || todo.Origin != "",
+		func() (bool, error) {
+			plan, at, err := s.currentPlanAssignment(ctx, todo)
+			return err == nil && plan != nil && at >= 0 && at < len(plan.Tasks) && isRO(plan.Tasks[at]), err
+		}, func(err error) bool { return errors.Is(err, errTaskNotInPlan) },
+		func() (bool, error) {
+			plans, err := s.planAssignmentCandidates(ctx, todo.ID)
+			return slices.ContainsFunc(plans, func(pl *TaskPlan) bool {
+				return slices.ContainsFunc(pl.Tasks, func(p PlanTask) bool { return p.TodoID == todo.ID && isRO(p) })
+			}), err
+		})
+}
+
 func (s *Service) observeReadonlyGuard(todo Todo, caller string) {
 	if caller == cmp.Or(supervisorOf(todo), todo.DirectionID) {
 		s.autopull.ObserveGuard(todo.ID, caller, false)
@@ -181,14 +185,14 @@ func (s *Service) freshReadonlyContinuation(ctx context.Context, machine, conver
 // show before "Start": who asked is read off the conversation once (briefOrigin); a task that continues another takes
 // that task's brief, with its criteria and expected time as they stand. The optional contracts from task_plan
 // are in task order.
-func (s *Service) planBriefs(ctx context.Context, machine, conversation string, tasks []PlanTask, contracts ...taskContract) error {
+func (s *Service) planBriefs(ctx context.Context, machine, conversation string, tasks []PlanTask, contracts ...briefs.TaskContract) error {
 	return s.planBriefsFromOrigin(ctx, machine, conversation, tasks, nil, contracts...)
 }
 
-func (s *Service) planBriefsFromOrigin(ctx context.Context, machine, conversation string, tasks []PlanTask, origin *briefRecord, contracts ...taskContract) error {
+func (s *Service) planBriefsFromOrigin(ctx context.Context, machine, conversation string, tasks []PlanTask, origin *briefs.BriefRecord, contracts ...briefs.TaskContract) error {
 	for i := range tasks {
 		t := &tasks[i]
-		var contract taskContract
+		var contract briefs.TaskContract
 		if i < len(contracts) {
 			contract = contracts[i]
 		}
@@ -207,10 +211,10 @@ func (s *Service) planBriefsFromOrigin(ctx context.Context, machine, conversatio
 			if err != nil {
 				return fmt.Errorf("task %d: continues: %v", i+1, err)
 			}
-			if t.ScopeRevision != "" && t.ScopeRevision != brief.scopeRevision().Format(time.RFC3339Nano) {
+			if t.ScopeRevision != "" && t.ScopeRevision != brief.ScopeRevision().Format(time.RFC3339Nano) {
 				return fmt.Errorf("task %d: the scope of %s changed; read its brief and plan the continuation again", i+1, prev.ID)
 			}
-			if contract.changesFrom(brief) != (taskContract{}) {
+			if contract.ChangesFrom(brief) != (briefs.TaskContract{}) {
 				return dispatchmatch.ContinuationContractError(i+1, prev.ID, true, prev.closedForGood())
 			}
 			// Its own prompt stays its own; what done means is the brief's, as its scope changes left it.
@@ -218,13 +222,13 @@ func (s *Service) planBriefsFromOrigin(ctx context.Context, machine, conversatio
 			// automatic only now, through this task_plan dispatch, with the system default unless explicitly overridden.
 			if t.EstimateSource == "" {
 				if brief.EstimateSourceNow != "" {
-					t.ExpectMinutes, t.EstimateSource = automaticEstimate(brief.ExpectNow, brief.EstimateSourceNow)
+					t.ExpectMinutes, t.EstimateSource = briefs.AutomaticEstimate(brief.ExpectNow, brief.EstimateSourceNow)
 					t.EstimateEvidence = brief.EstimateEvidenceNow
 				} else {
-					t.ExpectMinutes, t.EstimateSource = automaticEstimate(0, "")
+					t.ExpectMinutes, t.EstimateSource = briefs.AutomaticEstimate(0, "")
 				}
 			} else {
-				t.ExpectMinutes, t.EstimateSource = automaticEstimate(t.ExpectMinutes, t.EstimateSource)
+				t.ExpectMinutes, t.EstimateSource = briefs.AutomaticEstimate(t.ExpectMinutes, t.EstimateSource)
 			}
 			t.DoneWhen = brief.Criteria
 			t.BoundaryConstraints = proto.MergeBoundaryConstraints(brief.BoundaryConstraints, t.BoundaryConstraints)
@@ -236,32 +240,32 @@ func (s *Service) planBriefsFromOrigin(ctx context.Context, machine, conversatio
 			origin = &o
 		}
 		rec := *origin
-		if current, ok := s.committedBriefOfTodo(t.ReuseTodo); ok {
-			if contract.changesFrom(current) != (taskContract{}) {
+		if current, ok := s.tbriefs.CommittedOfTodo(s, t.ReuseTodo); ok {
+			if contract.ChangesFrom(current) != (briefs.TaskContract{}) {
 				reused, _ := s.todoNow(t.ReuseTodo)
 				return dispatchmatch.ContinuationContractError(i+1, t.ReuseTodo, false, reused.closedForGood())
 			}
-			rec.taskContract = taskContract{WorkMode: current.WorkModeNow, CompletionMode: current.CompletionModeNow, WorkModeDeclared: current.workModeDeclared()}
+			rec.TaskContract = briefs.TaskContract{WorkMode: current.WorkModeNow, CompletionMode: current.CompletionModeNow, WorkModeDeclared: current.WorkModeWasDeclared()}
 		} else {
 			if err := taskapp.ValidateDeliveryMode(s.deliveryGate(ctx), "", contract.CompletionMode); err != nil {
 				return fmt.Errorf("task %d: %w", i+1, err)
 			}
-			rec.taskContract = contract.withDefaultWorkMode(t.Readonly)
+			rec.TaskContract = contract.WithDefaultWorkMode(t.Readonly)
 		}
 		if t.EstimateCalibration {
 			s.estimateNewPlanTask(ctx, conversation, t)
 		} else {
-			t.ExpectMinutes, t.EstimateSource = automaticEstimate(t.ExpectMinutes, t.EstimateSource)
+			t.ExpectMinutes, t.EstimateSource = briefs.AutomaticEstimate(t.ExpectMinutes, t.EstimateSource)
 		}
 		rec.ID, rec.CreatedAt = "brief_"+randomHex(8), time.Now().UTC()
 		rec.EstimateEvidence = t.EstimateEvidence
 		rec.DistinctFrom = slices.Clone(t.DistinctFrom)
 		rec.RepositoryDuplicateWarnings = slices.Clone(t.RepositoryDuplicateWarnings)
 		rec.Goal, rec.DoneWhen, rec.ExpectMinutes, rec.EstimateSource, rec.OutOfBounds, rec.BoundaryConstraints = firstNonEmpty(t.Goal, t.Title), t.DoneWhen, t.ExpectMinutes, t.EstimateSource, t.OutOfBounds, t.BoundaryConstraints.Clone()
-		if rec.StartedBy != briefByOwner {
+		if rec.StartedBy != briefs.ByOwner {
 			rec.Reason = t.StartedWhy
 		}
-		v := (&taskBrief{rec: rec}).view()
+		v := briefs.ViewRecord(rec)
 		t.Brief = &v
 	}
 	return nil
@@ -271,17 +275,17 @@ func (s *Service) checkContinuationScope(t *PlanTask) error {
 	if t.Continues == "" {
 		return nil
 	}
-	current, ok := s.briefOfTodo(t.Continues)
+	current, ok := s.tbriefs.OfTodo(s, t.Continues)
 	var bID string
 	var bRev time.Time
 	if t.Brief != nil {
-		bID, bRev = t.Brief.ID, t.Brief.scopeRevision()
+		bID, bRev = t.Brief.ID, t.Brief.ScopeRevision()
 	}
-	if err := gates.CheckContinuationScopeChange(ok, t.Brief != nil, current.ID, bID, current.scopeRevision(), bRev, t.Continues); err != nil {
+	if err := gates.CheckContinuationScopeChange(ok, t.Brief != nil, current.ID, bID, current.ScopeRevision(), bRev, t.Continues); err != nil {
 		return err
 	}
 	if ok && t.Brief != nil && !current.ClockAt.Equal(t.Brief.ClockAt) {
-		t.ExpectMinutes, t.EstimateSource = automaticEstimate(current.ExpectNow, current.EstimateSourceNow)
+		t.ExpectMinutes, t.EstimateSource = briefs.AutomaticEstimate(current.ExpectNow, current.EstimateSourceNow)
 		t.EstimateEvidence, t.Brief = current.EstimateEvidenceNow, &current
 	}
 	return nil
@@ -294,17 +298,17 @@ func continuationScopeChanged(todoID string) error { return gates.ErrContinuatio
 // gets an explicit round id and estimate source. A plan saved before briefs gets a reconstructed brief.
 func (s *Service) briefStarted(ctx context.Context, p *TaskPlan, t *PlanTask, todo Todo) {
 	startedAt := time.Now().UTC()
-	t.ExpectMinutes, t.EstimateSource = automaticEstimate(t.ExpectMinutes, t.EstimateSource)
+	t.ExpectMinutes, t.EstimateSource = briefs.AutomaticEstimate(t.ExpectMinutes, t.EstimateSource)
 	briefID := ""
-	if current, ok := s.briefOfTodo(todo.ID); ok {
+	if current, ok := s.tbriefs.OfTodo(s, todo.ID); ok {
 		briefID = current.ID // a reused to-do keeps its brief and gains a new dispatch round below
 	} else if t.Continues != "" {
 		prev, ok, err := s.todo(ctx, t.Continues)
 		if err == nil && ok {
-			var brief TaskBrief
+			var brief briefs.TaskBrief
 			brief, err = s.ensureTaskBrief(ctx, prev)
 			if err == nil {
-				err = s.linkTaskBrief(ctx, brief.ID, todo.ID, prev.ID, t.ContinuesWhy)
+				err = s.tbriefs.Link(ctx, s, brief.ID, todo.ID, prev.ID, t.ContinuesWhy)
 				briefID = brief.ID
 			}
 		}
@@ -317,14 +321,14 @@ func (s *Service) briefStarted(ctx context.Context, p *TaskPlan, t *PlanTask, to
 		}
 	}
 	if briefID == "" {
-		rec := briefRecord{StartedBy: briefByUnknown, Conversation: p.Conversation, Goal: firstNonEmpty(t.Goal, t.Title),
+		rec := briefs.BriefRecord{StartedBy: briefs.ByUnknown, Conversation: p.Conversation, Goal: firstNonEmpty(t.Goal, t.Title),
 			DoneWhen: t.DoneWhen, ExpectMinutes: t.ExpectMinutes, EstimateSource: t.EstimateSource,
 			EstimateEvidence: t.EstimateEvidence, OutOfBounds: t.OutOfBounds, BoundaryConstraints: t.BoundaryConstraints.Clone(), DistinctFrom: slices.Clone(t.DistinctFrom), RepositoryDuplicateWarnings: slices.Clone(t.RepositoryDuplicateWarnings)}
 		if t.Brief != nil && !t.Brief.Reconstructed && t.Continues == "" {
-			rec = t.Brief.briefRecord
+			rec = t.Brief.BriefRecord
 		}
 		rec.CreatedAt = startedAt // the clock starts when the work is handed out, not when it was proposed
-		v, err := s.putTaskBrief(ctx, rec, todo.ID)
+		v, err := s.tbriefs.Create(ctx, s, rec, todo.ID)
 		if err != nil {
 			s.logf("task %s: brief: %v", todo.ID, err)
 			return
@@ -332,17 +336,10 @@ func (s *Service) briefStarted(ctx context.Context, p *TaskPlan, t *PlanTask, to
 		briefID = v.ID
 	}
 	roundID := p.ID + "/" + todo.ID + "@" + startedAt.Format(time.RFC3339Nano)
-	_, changed, err := s.changeBrief(ctx, briefID, func(tb *taskBrief) bool {
-		for _, e := range tb.st.Log {
-			if e.Kind == briefEventDispatch && e.RoundID == roundID {
-				return false
-			}
-		}
-		tb.st.Log = append(tb.st.Log, BriefEvent{At: startedAt, Kind: briefEventDispatch, Todo: todo.ID,
-			Source: "task_plan", PlanID: p.ID, RoundID: roundID, ExpectMinutes: t.ExpectMinutes,
-			EstimateSource: t.EstimateSource, EstimateEvidence: t.EstimateEvidence})
-		return true
-	})
+	dispatch := briefs.BriefEvent{At: startedAt, Kind: briefs.EventDispatch, Todo: todo.ID,
+		Source: "task_plan", PlanID: p.ID, RoundID: roundID, ExpectMinutes: t.ExpectMinutes,
+		EstimateSource: t.EstimateSource, EstimateEvidence: t.EstimateEvidence}
+	_, changed, err := s.tbriefs.RecordDispatch(ctx, s, briefID, dispatch, roundID)
 	if err != nil {
 		s.logf("task %s: dispatch record: %v", todo.ID, err)
 		return

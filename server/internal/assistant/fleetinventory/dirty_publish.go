@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -146,15 +147,10 @@ func InteractionDigestFromProto(ix, disp proto.Interaction) InteractionDigestIte
 }
 
 // HashPendingInteractions returns a stable digest over one machine's pending interaction map.
-func HashPendingInteractions[P any](
-	machine string, pending map[string]P, unpack func(P) (ix, disp proto.Interaction),
-) uint64 {
-	var items []InteractionDigestItem
-	for _, p := range pending {
-		ix, disp := unpack(p)
-		if ix.MachineID == machine {
-			items = append(items, InteractionDigestFromProto(ix, disp))
-		}
+func HashPendingInteractions(pending []fleetstate.ActiveCardView) uint64 {
+	items := make([]InteractionDigestItem, 0, len(pending))
+	for _, v := range pending {
+		items = append(items, InteractionDigestFromProto(v.Ix(), v.Display()))
 	}
 	return HashInteractions(items)
 }
@@ -371,10 +367,22 @@ type DirtyBook struct {
 
 // ConsumeDelta fetches machine's incremental delta since the last consumed revision and advances the cursor.
 func (d *DirtyBook) ConsumeDelta(machine string, fetch func(sinceRev uint64) (devices.SessionDelta, bool)) devices.SessionDelta {
+	return d.consumeDelta(machine, 0, func(sinceRev, _ uint64) (devices.SessionDelta, bool) {
+		return fetch(sinceRev)
+	})
+}
+
+// ConsumeDeltaUntil fetches the delta bounded by untilRev, the revision captured with the event's list snapshot.
+// It advances the cursor only to the returned revision, so a slower projection cannot consume a newer event's delta.
+func (d *DirtyBook) ConsumeDeltaUntil(machine string, untilRev uint64, fetch func(sinceRev, untilRev uint64) (devices.SessionDelta, bool)) devices.SessionDelta {
+	return d.consumeDelta(machine, untilRev, fetch)
+}
+
+func (d *DirtyBook) consumeDelta(machine string, untilRev uint64, fetch func(sinceRev, untilRev uint64) (devices.SessionDelta, bool)) devices.SessionDelta {
 	d.mu.Lock()
 	prevRev := d.lastDeltaRev[machine]
 	d.mu.Unlock()
-	delta, found := fetch(prevRev)
+	delta, found := fetch(prevRev, untilRev)
 	if !found {
 		return devices.NewFullSessionDelta(0)
 	}
@@ -382,7 +390,9 @@ func (d *DirtyBook) ConsumeDelta(machine string, fetch func(sinceRev uint64) (de
 	if d.lastDeltaRev == nil {
 		d.lastDeltaRev = map[string]uint64{}
 	}
-	d.lastDeltaRev[machine] = delta.Revision()
+	if delta.Revision() > d.lastDeltaRev[machine] {
+		d.lastDeltaRev[machine] = delta.Revision()
+	}
 	d.mu.Unlock()
 	return delta
 }

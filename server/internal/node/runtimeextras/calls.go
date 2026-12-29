@@ -10,11 +10,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A Codex answer can pin the pane that showed a particular revision. The
@@ -204,20 +207,6 @@ func HasScopedSession[V any](m map[string]V, sessionID string, keep func(V) bool
 	return false
 }
 
-// RetirementTokenFromClose extracts an optional retirement_token string from a companion session.close response.
-func RetirementTokenFromClose(answer json.RawMessage) string {
-	if len(answer) == 0 || !bytes.Contains(answer, []byte("retirement_token")) {
-		return ""
-	}
-	var res struct {
-		Token string `json:"retirement_token"`
-	}
-	if json.Unmarshal(answer, &res) != nil {
-		return ""
-	}
-	return strings.TrimSpace(res.Token)
-}
-
 // MergeRetireGuardResult formats the session.retire_guarded response map, carrying any companion retirement token.
 func MergeRetireGuardResult(closed bool, token string) map[string]any {
 	out := map[string]any{"closed": closed, "guard_verified": true}
@@ -295,18 +284,16 @@ func OKResult(err error) any {
 	return map[string]any{"ok": true}
 }
 
-// WithFlag adds flag: true to a map result when answer carries that boolean flag.
-func WithFlag(res any, answer json.RawMessage, flag string) any {
-	if m, ok := res.(map[string]any); ok && RuntimeAnswerFlag(answer, flag) {
-		m[flag] = true
+// SentResult is a send's answer to the manager: nil after an error, else ok, and queued when the message only waits.
+func SentResult(queued bool, err error) any {
+	if err != nil {
+		return nil
+	}
+	res := map[string]any{"ok": true}
+	if queued {
+		res["queued"] = true
 	}
 	return res
-}
-
-// RuntimeAnswerFlag reports whether a JSON object answer has field flag set to true.
-func RuntimeAnswerFlag(answer json.RawMessage, flag string) bool {
-	var a map[string]json.RawMessage
-	return len(answer) != 0 && json.Unmarshal(answer, &a) == nil && string(a[flag]) == "true"
 }
 
 // IsRPCError reports whether err wraps *rpc.Error.
@@ -341,41 +328,6 @@ func CloseCancelMeta(force, idleRetire, allowIdleRetire bool, source, reason str
 		defaultReason = "force_close"
 	}
 	return nodekit.ResolveCancelMeta("session_close", defaultReason, source, reason)
-}
-
-// RuntimeCloseParams constructs the companion session.close RPC payload with optional force, guarded idle-retire, and cancel metadata fields.
-func RuntimeCloseParams(sessionID string, force, idleRetire, allowIdleRetire bool, expectedRev *int64, expectedUpdatedAt, interactionID string, interactionIDs []string, sourceReason ...string) map[string]any {
-	closeParams := map[string]any{"session_id": sessionID}
-	if force {
-		closeParams["force"] = true
-		if expectedRev != nil {
-			closeParams["expected_rev"] = *expectedRev
-		}
-		if interactionID != "" {
-			closeParams["interaction_id"] = interactionID
-		}
-		if len(interactionIDs) > 0 {
-			closeParams["interaction_ids"] = interactionIDs
-		}
-	}
-	if idleRetire && allowIdleRetire {
-		closeParams["idle_retire"] = true
-		if expectedRev != nil {
-			closeParams["expected_rev"] = *expectedRev
-		}
-		if expectedUpdatedAt != "" {
-			closeParams["expected_updated_at"] = expectedUpdatedAt
-		}
-	}
-	var source, reason string
-	if len(sourceReason) > 0 {
-		source = sourceReason[0]
-	}
-	if len(sourceReason) > 1 {
-		reason = sourceReason[1]
-	}
-	nodekit.ApplyCancelMeta(closeParams, source, reason)
-	return closeParams
 }
 
 // RuntimeSendNowParams builds the companion session.queue.send_now RPC payload along with resolved cancel metadata.
@@ -609,31 +561,28 @@ func ValidateRuntimeModesOrigin(model, permMode string, orch *proto.Orchestrator
 	return nil
 }
 
-// BuildRuntimeSendBase constructs the base session.send input map before launcher/cursor/steer augmentation.
-func BuildRuntimeSendBase(sessionID, text, model, permMode string, images []proto.Image, clientMsgID string, syntheticSegment, isAgy, capsModel, enforceRO, isAssistant bool, rowPermMode, savedAgyMode string, modesUnsupported func() error) (map[string]any, error) {
-	input := map[string]any{"session_id": sessionID, "text": text}
-	if len(images) > 0 {
-		input["images"] = images
-	}
+// RuntimeSendBase is a message to a runtime's session before the launcher, Cursor and steering add to it. An empty
+// client_msg_id is sent as one, except for a segment's message, whose id is the node's own.
+func RuntimeSendBase(text, model, permMode string, images []proto.Image, clientMsgID string, syntheticSegment, isAgy, capsModel bool, enforcedMode string, isAssistant bool, rowPermMode, savedAgyMode string, modesUnsupported func() error) (agentexec.SendRequest, error) {
+	req := agentexec.SendRequest{Delivery: agentexec.Delivery{Text: text, Images: images}, EmptyID: !syntheticSegment}
 	if !syntheticSegment {
-		input["client_msg_id"] = clientMsgID
+		req.ClientMsgID = wireids.ClientMsgID(clientMsgID)
 	}
-	if isAgy && capsModel && model != "" {
-		input["model"] = model
+	if isAgy && capsModel {
+		req.Model = model
 	}
-	if enforceRO {
-		if permMode != "" && permMode != proto.ModeDefault {
-			return nil, modesUnsupported()
+	switch {
+	case enforcedMode != "":
+		if !modelpool.ReadonlyModeAllowed(permMode, enforcedMode, false) {
+			return agentexec.SendRequest{}, modesUnsupported()
 		}
-		input["mode"] = proto.ModeDefault
-	} else if permMode != "" {
-		input["mode"] = permMode
-	} else if isAgy && !isAssistant {
-		if mode := AgySendMode(rowPermMode, savedAgyMode); mode != "" {
-			input["mode"] = mode
-		}
+		req.EnforceReadonly, req.Mode = !isAgy, enforcedMode
+	case permMode != "":
+		req.Mode = permMode
+	case isAgy && !isAssistant:
+		req.Mode = AgySendMode(rowPermMode, savedAgyMode)
 	}
-	return input, nil
+	return req, nil
 }
 
 // MarkConfirmedMissing attaches confirmed_missing=true to a not_found RPC error when locallyHeld is false.

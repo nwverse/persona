@@ -13,20 +13,6 @@ public actor CoreTasksClient {
         try await transport.request(["managers"]).decode(TaskManagerRoster.self)
     }
 
-    public func settings(for manager: TaskManagerID) async throws -> TaskKernelSettings {
-        try await transport.request(["assistant"], manager: manager).decode(TaskKernelSettings.self)
-    }
-
-    public func setExperiment(enabled: Bool, for manager: TaskManagerID) async throws -> TaskKernelSettings {
-        let body = try JSONEncoder().encode(["tasks_kernel": enabled])
-        let settings = try await transport.request(["assistant"], method: "PUT", manager: manager, body: body)
-            .decode(TaskKernelSettings.self)
-        guard settings.experiment == (enabled ? .enabled : .disabled) else {
-            throw TaskRequestError.invalidResponse
-        }
-        return settings
-    }
-
     public func list(
         scope: TaskScope,
         filter: CoreTaskFilter = .all,
@@ -110,7 +96,7 @@ public actor CoreTasksClient {
     public func create(_ input: CoreTaskCreate, for manager: TaskManagerID, operationID: String) async throws
         -> CoreTaskWritten {
         try await write(for: manager) {
-            let body = try JSONEncoder().encode(input)
+            let body = try JSON.plainEncoder.encode(input)
             let reply = try await transport.request(
                 ["tasks"], method: "POST", manager: manager, headers: ["X-Persona-Op-Id": operationID], body: body
             ).decode(WriteReply.self)
@@ -135,7 +121,7 @@ public actor CoreTasksClient {
     /// Makes the task wait for `input` (#26743, `POST /tasks/{id}/gates`): the blocker as the hub recorded it.
     public func addGate(_ input: CoreTaskGateInput, to address: TaskAddress) async throws -> CoreTaskDetail.Gate {
         try await write(for: address.manager) {
-            let body = try JSONEncoder().encode(input)
+            let body = try JSON.plainEncoder.encode(input)
             return try await transport.request(path(address) + ["gates"], method: "POST", manager: address.manager, body: body)
                 .decode(GateReply.self).gate
         }
@@ -173,7 +159,7 @@ public actor CoreTasksClient {
     ) async throws -> CoreTaskWritten {
         try await write(for: address.manager) {
             if let expected { try await validate(expected, for: address) }
-            let body = try input.map { try JSONEncoder().encode($0) }
+            let body = try input.map { try JSON.plainEncoder.encode($0) }
             let reply = try await transport.request(
                 path(address) + suffix, method: method, manager: address.manager, body: body
             ).decode(WriteReply.self)

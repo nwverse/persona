@@ -1301,6 +1301,26 @@
       ]
     }
   },
+  "meeting-times": {
+    "en": {
+      "name": "Meeting Times",
+      "description": "Find shared time across cities, check a proposed start and prepare a private calendar file. Uses only the schedules you provide.",
+      "tags": [
+        "Meetings",
+        "Time zones",
+        "Planning"
+      ]
+    },
+    "ja": {
+      "name": "時差を考慮した日程調整",
+      "description": "指定した予定から都市間で共通の空き時間を探し、候補を確認して非公開のカレンダーファイルを作成します。",
+      "tags": [
+        "会議",
+        "タイムゾーン",
+        "日程調整"
+      ]
+    }
+  },
   "memos": {
     "en": {
       "name": "Memos Notes",
@@ -3005,6 +3025,26 @@
       ]
     }
   },
+  "hindsight-memory": {
+    "en": {
+      "name": "Hindsight Memory",
+      "description": "Connect explicitly authorized project memory to a self-managed Hindsight service with isolated recall and experimental memory lifecycle operations. Disabled by default; credentials are managed by Persona.",
+      "tags": [
+        "Hindsight",
+        "Memory",
+        "Self-hosted"
+      ]
+    },
+    "ja": {
+      "name": "Hindsight メモリ",
+      "description": "明示的に許可されたプロジェクトの記憶を自主管理の Hindsight サービスに接続し、分離された検索と実験的なライフサイクル操作を利用できます。既定では無効で、認証情報は Persona が管理します。",
+      "tags": [
+        "Hindsight",
+        "メモリ",
+        "セルフホスト"
+      ]
+    }
+  },
   "recording": {
     "en": {
       "name": "Meeting recording",
@@ -3046,6 +3086,112 @@
         "競合レーダー",
         "PR",
         "セルフホスト"
+      ]
+    }
+  },
+  "direction-workspace": {
+    "en": {
+      "name": "Direction workspace",
+      "description": "Keep a brief, decisions and selected files for each direction. Review suggestions and choose what to share.",
+      "tags": [
+        "Planning",
+        "Decisions",
+        "Handoffs"
+      ]
+    },
+    "ja": {
+      "name": "方針ワークスペース",
+      "description": "方針ごとに概要、決定事項、選んだファイルを整理します。提案を確認し、共有する内容を選べます。",
+      "tags": [
+        "計画",
+        "決定事項",
+        "引き継ぎ"
+      ]
+    }
+  },
+  "model-vitals": {
+    "en": {
+      "name": "Model Vitals",
+      "description": "Compare local model speed (TTFT and estimated step TPS), reasoning behavior (reasoning tokens vs visible thinking proxy), and tool usage across Codex, Claude Code, and Antigravity runtimes on your selected computers. Read-only derived numeric telemetry; no prompts or transcripts leave your computer.",
+      "tags": [
+        "Telemetry",
+        "Speed",
+        "Reasoning",
+        "Tools",
+        "Models"
+      ]
+    },
+    "ja": {
+      "name": "モデルバイタル",
+      "description": "選択したコンピューター上の Codex、Claude Code、Antigravity を横断し、モデル別の応答速度（TTFT・ステップ全体からの推定 TPS）、推論挙動（推論トークンと可視推論プロキシ）、ツール利用と並列重複率を比較します。派生数値のみを集計し、プロンプトや会話本文は送信しません。",
+      "tags": [
+        "テレメトリ",
+        "速度",
+        "推論",
+        "ツール",
+        "モデル"
+      ]
+    }
+  },
+  "hub-backup": {
+    "en": {
+      "name": "Hub Backup",
+      "description": "Run scheduled and on-demand Persona Hub backups directly inside the extension (verified PostgreSQL dumps, hardlinked ~/.persona snapshots, optional off-site SSH rsync, retention pruning) with live status, redacted logs, and Inbox alerts; also supports external mode for persona_backup.py and systemd units.",
+      "tags": [
+        "Backup",
+        "Operations",
+        "Alerts"
+      ]
+    },
+    "ja": {
+      "name": "Hub バックアップ",
+      "description": "拡張機能内で Persona Hub の定期・手動バックアップ（PostgreSQL 検証付きダンプ、~/.persona ハードリンクスナップショット、任意の SSH オフサイト同期、世代管理）を直接実行し、マスク済みログや異常時の受信トレイ通知を提供します。persona_backup.py や systemd と連携する外部モードにも対応します。",
+      "tags": [
+        "バックアップ",
+        "運用",
+        "アラート"
+      ]
+    }
+  },
+  "project-hub": {
+    "en": {
+      "name": "Project Hub",
+      "description": "Coordinate multi-session projects on a causal evolution topology board with a sandbox-safe leader drawer, two-tier causal/inferred edges, time-budgeted Feishu/Lark minutes sync, and controlled KB write-back.",
+      "tags": [
+        "Project Management",
+        "Topology",
+        "Workspace",
+        "Automation"
+      ]
+    },
+    "ja": {
+      "name": "プロジェクトワークベンチ",
+      "description": "サンドボックス安全なリーダー会話ドロワー、全体の因果トポロジー可視化、因果/推論の二層エッジ、Feishu/Lark 議事録の時間予算付き同期、制御された KB 書き戻しを備えたプロジェクト推進ワークベンチです。",
+      "tags": [
+        "プロジェクト管理",
+        "因果トポロジー",
+        "ワークスペース",
+        "自動化"
+      ]
+    }
+  },
+  "doubao-asr": {
+    "en": {
+      "name": "Doubao ASR",
+      "description": "Transcribe meetings, dictation and audio files through the non-official private speech endpoint used by the Doubao IME Android client. Audio is sent to Doubao servers; the built-in fixed client identifier is not an account or device secret. No official stability is promised; for personal learning and local use only.",
+      "tags": [
+        "Speech",
+        "Transcription",
+        "Doubao"
+      ]
+    },
+    "ja": {
+      "name": "Doubao ASR",
+      "description": "Doubao IME Android クライアントが使う非公式のプライベート音声エンドポイントで、会議・音声入力・音声ファイルを文字起こしします。音声は Doubao サーバーへ送信されます。内蔵の固定クライアント ID はアカウントや端末の秘密情報ではありません。公式の安定性保証はなく、個人の学習・ローカル利用のみを目的とします。",
+      "tags": [
+        "音声",
+        "文字起こし",
+        "Doubao"
       ]
     }
   }

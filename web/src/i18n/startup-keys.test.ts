@@ -77,6 +77,18 @@ describe("startupMatcher", () => {
     expect(startupMatcher([])("common.ok")).toBe(false);
   });
 
+  it("keeps retry available at startup and loads deferred controls' words with their readers", () => {
+    const configured = startupMatcher(startup);
+    expect(configured("chat-chatview.retry")).toBe(true);
+    for (const key of [
+      "lib-palette.switch_machine", "lib-palette.machine_keywords",
+      "app.split_drop_bottom", "app.split_drop_right", "assistant-assistantchat.fresh_section_notice", "composer.busy",
+      "chat-chatview.items_auto_retrying", "chat-chatview.items_load_failed", "chat-chatview.items_load_hint",
+      "chat-chatview.items_load_hint_compose", "chat-chatview.items_load_timeout", "chat-chatview.items_load_unavailable",
+      "chat-chatview.items_retrying", "chat-chatview.server_slow_retrying", "chat-chatview.sign_in_expired_action",
+    ]) expect(configured(key), key).toBe(false);
+  });
+
   it("ships all Tone labels with Appearance in every locale", () => {
     const configured = startupMatcher(startup);
     for (const key of ["tone", "tone_hint", "tone_light", "tone_dark", "tone_light_label", "tone_dark_label", "tone_in_use", "tone_option", "tone_default", "tone_graphite", "tone_dimmed", "tone_warm", "tone_midnight", "tone_oled", "tone_forest", "tone_lavender", "tone_paper", "nav_rail_side", "nav_rail_side_hint", "nav_rail_side_right", "nav_rail_side_left"] as const) {
@@ -216,12 +228,11 @@ describe("startupMatcher", () => {
       "chat-attachedphotos": attachedPhotoMessages,
       sidepanel: sidepanelMessages,
     };
-    // Prefix entries deliberately retain conversation_tasks_empty, agents_progress and agent_failed too.
+    // Prefix entries deliberately retain conversation_tasks_empty too.
     const eager: Record<string, Set<string>> = {
       "lib-engines": new Set(),
-      "lib-workflows": new Set([
-        "untitled", "running_in_background", "line_name", "line_more", "agent", "agents_progress", "agent_failed",
-      ]),
+      // A workflow agent's words load with the strip and the run detail, which load after the first screen (#44953).
+      "lib-workflows": new Set(["untitled", "running_in_background", "line_name", "line_more"]),
       // the photo blocks draw from a chunk of their own (views/chat/LazyPhotos.tsx), which waits for the rest of the
       // catalog like every lazy import, so their words load with it (#23435)
       "chat-attachedphotos": new Set(),

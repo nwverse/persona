@@ -1,8 +1,8 @@
 // Local display preferences for the Web sidebar (#27527, #44362):
 // 1. Per-row metadata visibility on Persona chats & pinned direction rows (todo tag, direction badge,
 //    machine badge, fork/origin icon, timestamp, and secondary status/count hints). Machine badge starts hidden.
-// 2. Per-entry visibility for primary navigation and More pages (built-in pages start hidden by default until explicitly
-//    enabled; installed extension nav_page entries start shown until hidden), chosen in Settings › Appearance
+// 2. Per-entry visibility for primary navigation and More pages (all built-in and extension sidebar pages start hidden
+//    by default until explicitly enabled), chosen in Settings › Appearance
 //    (views/settings-v2/AppearancePagesCard.tsx). Settings stays reachable through AssistantSwitcherMenu, ⌘,/⌘K, and the
 //    mobile tab bar even when the sidebar Settings row is hidden. Hiding only removes the sidebar/More entry while
 //    keeping direct routes and ⌘K quick search reachable.
@@ -21,7 +21,7 @@ export type SidebarRowDisplayKey = keyof SidebarRowDisplayPrefs;
 
 export type SidebarRowDisplayPrefs = {
   todoTag: boolean;
-  /** Direction indicator icon (`data-direction-indicator`), enabled by default on Web (#40229). */
+  /** Direction indicator icon (`data-direction-indicator`), hidden by default (#44011, #44826). */
   directionBadge: boolean;
   /** Execution-machine / host name capsule (`data-execution-machine`), hidden by default on Web (#40229). */
   machineBadge: boolean;
@@ -35,14 +35,23 @@ export type SidebarRowDisplayPrefs = {
 
 export const DEFAULT_ROW_DISPLAY: SidebarRowDisplayPrefs = Object.freeze({
   todoTag: true,
-  directionBadge: true,
+  directionBadge: false,
   machineBadge: false,
-  originMark: true,
+  originMark: false,
   timestamp: true,
   secondaryHints: true,
 });
 
 const ROW_KEYS = Object.keys(DEFAULT_ROW_DISPLAY) as SidebarRowDisplayKey[];
+
+/** Nothing held back by this browser: what a surface passes when the hub alone decides. */
+export const UNMASKED_ROW_DISPLAY: SidebarRowDisplayPrefs = Object.freeze({
+  todoTag: true, directionBadge: true, machineBadge: true, originMark: true, timestamp: true, secondaryHints: true,
+});
+
+/** How many details that show by default this browser hides. */
+export const maskedRowDetailCount = (prefs: SidebarRowDisplayPrefs): number =>
+  ROW_KEYS.filter((key) => DEFAULT_ROW_DISPLAY[key] && !prefs[key]).length;
 
 /** Navigation keys locked in the sidebar / More list. Empty since #44362: Settings stays reachable via AssistantSwitcherMenu, ⌘,/⌘K, and PhoneTabBar. */
 export const PROTECTED_NAV_PAGES: ReadonlySet<string> = new Set([]);
@@ -308,10 +317,14 @@ function saveLocalEnabledNavPages(keys: Iterable<string>) {
 export function setLocalEnabledNavPage(key: string, enabled: boolean) {
   if (!key) return;
   const cur = getLocalEnabledNavPages();
-  if (cur.has(key) === enabled) return;
+  const clearLegacyHealth = key === "p:health/home" && !enabled && cur.has("health");
+  if (cur.has(key) === enabled && !clearLegacyHealth) return;
   const next = new Set(cur);
   if (enabled) next.add(key);
-  else next.delete(key);
+  else {
+    next.delete(key);
+    if (clearLegacyHealth) next.delete("health");
+  }
   saveLocalEnabledNavPages(next);
 }
 

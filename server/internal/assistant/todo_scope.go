@@ -13,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
+	"github.com/nwverse/persona/server/internal/assistant/sidebar"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
@@ -73,8 +75,8 @@ func evidenceOf(t *Todo) *todoEvidence {
 		e.conversations = append(e.conversations, t.Supervision.Supervisor)
 	}
 	if t.Brief != nil {
-		e.conversations = append(e.conversations, briefConversationsOf(t.Brief.briefRecord, t.Brief.Log)...)
-		e.conversations = append(e.conversations, t.Brief.history.Conversations...)
+		e.conversations = append(e.conversations, briefs.ConversationsOf(t.Brief.BriefRecord, t.Brief.Log)...)
+		e.conversations = append(e.conversations, t.Brief.HistoryConversations()...)
 	}
 	return e
 }
@@ -286,12 +288,12 @@ func (s *Service) todoVerdictsWithCopies(ctx context.Context, ids []string, gone
 // todoEvidenceNow is the evidence of the to-dos to decide: ids, and to each its steps and the to-dos on its brief (kin), until
 // none is new. nil is one not kept.
 func (s *Service) todoEvidenceNow(ids []string, gone, copied map[string]Todo) (ev map[string]*todoEvidence, kin func(id string, each func(string))) {
-	briefs := s.briefLinksWith(gone)
+	links := s.briefLinksWith(gone)
 	var steps map[string][]string // by the to-do they are steps of
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
 	steps = fleetinventory.Steps(s.todos.todos, gone, func(t *Todo) string { return t.PartOf }, func(t Todo) string { return t.PartOf })
-	return records.Evidence(ids, s.todos.todos, gone, copied, steps, briefs.Of, briefs.On, briefs.Convs, evidenceOf, mergeEvidence,
+	return records.Evidence(ids, s.todos.todos, gone, copied, steps, links.Of(), links.On(), links.Convs(), evidenceOf, mergeEvidence,
 		func(e *todoEvidence, refs []string) { e.conversations = append(e.conversations, refs...) })
 }
 
@@ -333,7 +335,11 @@ func (h toldHost) ShownSpaces(ctx context.Context) (map[string]bool, bool) {
 }
 
 func (h toldHost) Cards(machine string) []string {
-	return fleetinventory.CardTodos(h.s.fleet.cardsOn(machine), h.s.sessionRuns)
+	var cards []proto.Interaction
+	for _, v := range h.s.fleet.cards.ViewsOn(machine) {
+		cards = append(cards, v.Ix())
+	}
+	return fleetinventory.CardTodos(cards, h.s.sessionRuns)
 }
 
 func (h toldHost) Retell(machine string) {
@@ -586,7 +592,7 @@ func (s *Service) leaderReportVerdict(r assistantwire.LeaderReportEvent) todoVer
 		}
 	}
 	if r.Leader != "" {
-		if d := s.directionOf(r.Leader); d != nil && d.Outside != nil {
+		if d := s.directions().Of(r.Leader); d != nil && d.Outside != nil {
 			if d.Outside.MachineID != "" && d.Outside.SessionID != "" {
 				sids := map[string]bool{d.Outside.SessionID: true}
 				list, err := s.todoRunSessions(ctx, d.Outside.MachineID, sids)
@@ -643,22 +649,15 @@ func (s *Service) todoTakeRefused(ctx context.Context, mid string, c proto.Sessi
 // manager's own fleet answers a computer that left from what it last listed, so its connection is read, never only
 // the read's error.
 func (s *Service) takeComputer(ctx context.Context, mid string, getErr error) string {
-	switch {
-	case errors.Is(getErr, ErrNoDevice):
-		return standingComputerRemoved
-	case getErr != nil:
-		return standingComputerOffline
-	case s.fleetOn():
+	if getErr != nil {
+		return sidebar.ReadFailureStanding(getErr, ErrNoDevice)
+	}
+	if s.fleetOn() {
 		return s.computerState(mid).state
 	}
 	ctx, cancel := context.WithTimeout(ctx, agentStartListTimeout)
 	defer cancel()
-	for _, d := range s.devices(ctx) {
-		if d.ID == mid && !d.Online && !d.Reachable {
-			return standingComputerOffline
-		}
-	}
-	return ""
+	return sidebar.InventoryStanding(s.deviceWithErr(ctx, mid))
 }
 
 // spaceTakeRefused says whether an extension's token may not link space mid/space to to-do id: the space is another

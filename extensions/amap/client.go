@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -92,6 +91,12 @@ type client struct {
 	queueMost time.Duration // the longest a request waits for its turn
 	retryWait time.Duration // before the one retry of a per-second refusal
 	logf      func(string, ...any)
+	// askFn is a deterministic test seam; production uses ask.
+	askFn func(context.Context, string, url.Values, string) ([]byte, error)
+
+	owner  *app
+	gen    uint64
+	locale string
 
 	slotMu sync.Mutex
 	next   time.Time // when the next request may start
@@ -168,18 +173,33 @@ func fingerprint(key string) string {
 
 func (c *client) month() string { return c.now().In(beijing).Format("2006-01") }
 
+func (c *client) current() bool {
+	if c.owner == nil {
+		return true
+	}
+	c.owner.mu.RLock()
+	defer c.owner.mu.RUnlock()
+	return c.owner.client == c && c.owner.gen == c.gen
+}
+
 // load reads usage.json; a missing or unreadable file, another month or another key is a fresh start.
 func (c *client) load() {
 	c.usage = usage{Month: c.month(), Key: fingerprint(c.key), Counts: map[group]int{}}
 	if c.file == "" {
 		return
 	}
-	b, err := os.ReadFile(c.file)
+	b, err := readRegularFile(c.file, usageFileMax)
 	if err != nil {
+		if c.logf != nil {
+			c.logf("amap: usage not read: %v", err)
+		}
+		return
+	}
+	if len(b) == 0 {
 		return
 	}
 	var u usage
-	if json.Unmarshal(b, &u) != nil || u.Key != c.usage.Key {
+	if err := decodeJSONObject(b, usageFileMax, &u, false); err != nil || u.Key != c.usage.Key {
 		return
 	}
 	if u.Month == c.usage.Month && u.Counts != nil {
@@ -196,21 +216,39 @@ func (c *client) load() {
 	}
 }
 
+func (c *client) log(format string, args ...any) {
+	if c.logf != nil {
+		c.logf(format, args...)
+	}
+}
+
 // save writes usage.json (0600, replaced whole); a failure is logged and the counts stay in memory.
 func (c *client) save() {
-	if c.file == "" {
+	if c.file == "" || !c.current() {
+		return
+	}
+	saveMu := &c.saveMu
+	if c.owner != nil {
+		saveMu = &c.owner.usageSaveMu
+	}
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	if !c.current() {
 		return
 	}
 	c.mu.Lock()
 	b, err := json.Marshal(c.usage)
 	c.mu.Unlock()
-	if err != nil {
+	if err != nil || len(b) > usageFileMax {
 		return
 	}
-	c.saveMu.Lock()
-	defer c.saveMu.Unlock()
+	dir := filepath.Dir(c.file)
+	if err := ensureSafeDataDir(dir, true); err != nil {
+		c.log("amap: usage directory unsafe: %v", err)
+		return
+	}
 	if err := pluginkit.WriteFileAtomic(c.file, b, 0o600); err != nil {
-		c.logf("amap: usage not saved: %v", err)
+		c.log("amap: usage not saved: %v", err)
 	}
 }
 
@@ -399,9 +437,18 @@ func isImageBytes(body []byte) bool {
 // fetch asks AMap, retrying a per-second refusal once.
 func (c *client) fetch(ctx context.Context, g group, path string, q url.Values, binary bool) ([]byte, error) {
 	for attempt := 0; ; attempt++ {
-		body, err := c.ask(ctx, path, q, c.key)
+		ask := c.ask
+		if c.askFn != nil {
+			ask = c.askFn
+		}
+		body, err := ask(ctx, path, q, c.key)
 		if err != nil {
 			return nil, err
+		}
+		if !c.current() {
+			// The request belonged to an older init generation. Do not count,
+			// block, cache through a later write, or persist its usage.
+			return body, nil
 		}
 		c.count(g)
 		if binary {
@@ -421,6 +468,9 @@ func (c *client) fetch(ctx context.Context, g group, path string, q url.Values, 
 			}
 			return body, nil
 		}
+		if !c.current() {
+			return nil, e
+		}
 		switch e.kind() {
 		case kindBusy:
 			if attempt == 0 {
@@ -433,18 +483,18 @@ func (c *client) fetch(ctx context.Context, g group, path string, q url.Values, 
 		case kindDaily:
 			until := nextMidnight(c.now())
 			c.block(g, until, e.info)
-			c.logf("amap: %s allowance used up (%s), paused until %s", g, e.code, until.Format(time.RFC3339))
+			c.log("amap: %s allowance used up (%s), paused until %s", g, e.code, until.Format(time.RFC3339))
 			return nil, c.quotaError(g, until, e.info)
 		case kindPlan:
 			until := nextMonth(c.now())
 			c.block(g, until, e.info)
-			c.logf("amap: %s plan used up (%s), paused until %s", g, e.code, until.Format(time.RFC3339))
+			c.log("amap: %s plan used up (%s), paused until %s", g, e.code, until.Format(time.RFC3339))
 			return nil, c.quotaError(g, until, e.info)
 		case kindKey:
 			c.mu.Lock()
 			c.keyErr = e
 			c.mu.Unlock()
-			c.logf("amap: the key was refused (%s)", e.code)
+			c.log("amap: the key was refused (%s)", e.code)
 		}
 		return nil, e
 	}
@@ -466,6 +516,9 @@ func (c *client) ask(ctx context.Context, path string, q url.Values, key string)
 	}
 	req.Header.Set("User-Agent", "persona-amap/"+about.Version)
 	resp, err := c.http.Do(req)
+	if resp != nil && resp.Body != nil && err != nil {
+		_ = resp.Body.Close()
+	}
 	if err != nil {
 		return nil, c.netError(ctx, err, key)
 	}
@@ -483,23 +536,27 @@ func (c *client) ask(ctx context.Context, path string, q url.Values, key string)
 	return body, nil
 }
 
-// netError words a failed request without its URL (which holds the key).
+// netError words a failed request without its URL or credentials.
 func (c *client) netError(ctx context.Context, err error, key string) error {
-	if ctx.Err() != nil {
+	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
 	var ue *url.Error
-	if errors.As(err, &ue) {
-		if ue.Timeout() {
-			return errSlow
-		}
-		err = ue.Err
+	if errors.As(err, &ue) && ue.Timeout() {
+		return errSlow
 	}
-	msg := err.Error()
-	if key != "" {
-		msg = strings.ReplaceAll(msg, key, "***")
+	scan := err.Error()
+	if ue != nil {
+		scan = ue.Error()
 	}
-	c.logf("amap: request failed: %s", clip(msg, 200))
+	if c.logf != nil {
+		c.logf("amap: request failed: %s", clip(redactSecrets(scan, key), 200))
+	}
+	inner := err
+	if ue != nil && ue.Err != nil {
+		inner = ue.Err
+	}
+	msg := redactSecrets(inner.Error(), key)
 	return fmt.Errorf("连不上高德（%s），稍后再试", clip(msg, 120))
 }
 

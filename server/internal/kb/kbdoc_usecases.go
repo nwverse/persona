@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -208,6 +209,9 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 			if storedDigest != digest {
 				return kbdoc.CommitReceipt{}, kbdocConflict("idempotency_key", "idempotency key was already used with a different commit")
 			}
+			if exists && kbdocToken(existing) == stored.Revision {
+				return stored, st.publishPrivateSummary(KindRecording, rid)
+			}
 			return stored, nil
 		}
 	}
@@ -348,7 +352,7 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 		} else {
 			numberKBDocCommit(core, existing, haveSegments && core == existing)
 		}
-		if err := st.commitRecording(core, segs); err != nil {
+		if err := st.saveRecording(core, segs); err != nil {
 			return kbdoc.CommitReceipt{}, mapKBDocCommitError(err)
 		}
 	}
@@ -533,6 +537,12 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 		// still have to be purged rather than lingering until periodic cleanup.
 		st.SearchIndexPurge()
 	}
+	if slices.Contains(bookParts, PartPhotos) {
+		// As UpdateBook does. The commit stands, and what is left goes with the next change of the photos.
+		if err := st.dropDeletedPhotos(rid); err != nil {
+			k.e.logf("recording %s: deleted photos: %v", rid, err)
+		}
+	}
 	if len(bookParts) > 0 {
 		k.e.meetingChanged(rid, bookParts)
 	}
@@ -543,7 +553,7 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 		k.e.meetingChanged(rid, []string{PartSpeakers})
 		st.notify(KindRecording, rid, "summary")
 	}
-	return receipt, nil
+	return receipt, st.publishPrivateSummary(KindRecording, rid)
 }
 
 // writeRecapText writes recap.md, the words of a recap that search finds, from recap.json's content; none for one

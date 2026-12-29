@@ -22,6 +22,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -38,6 +39,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/telemetry"
+	"github.com/nwverse/persona/server/internal/wireids"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 )
 
@@ -502,8 +504,12 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		return "", boundaryErr
 	}
 	var memDir string
-	if !noOwnerData {
-		if origin != originInbox && !(oneMemory(cwd) && n.assistantLark(ctx).AutoMemoryOff) {
+	var writer bool
+	if !noOwnerData && origin != originInbox {
+		cfg := n.assistantLark(ctx)
+		shared := oneMemory(cwd)
+		writer = shared && cfg.PrimaryMemoryWriter
+		if !shared || !cfg.AutoMemoryOff {
 			memDir = n.memoryForUse(cwd)
 		}
 	}
@@ -517,46 +523,41 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	}
 	environment, releaseCache, bindCache, restartCache := n.agyCacheWarmEnvironment(h, id, launcher, agyChannel, environment, noOwnerData || origin == originInbox, execMeta)
 	defer releaseCache()
-	turn := map[string]any{"assistant": true}
+	turn := agentexec.SendRequest{Assistant: true}
 	if newRO {
 		if isAgy {
-			if err := n.applyAgySessionParams(ctx, h, "", launcher, turn, true, false); err != nil {
+			if err := n.applyAgySession(ctx, h, "", launcher, &turn, true, false); err != nil {
 				return "", err
 			}
-			if sb, ok := turn["readonly_sandbox"].([]string); !ok || len(sb) == 0 {
+			if len(turn.ReadonlySandbox) == 0 {
 				return "", readonlyStartUnsupported()
 			}
 		} else {
-			turn["enforce_readonly"] = true
+			turn.EnforceReadonly = true
 		}
 	}
-	nodekit.ApplyRuntimeRouterParams(turn, router)
-	if restartCache {
-		turn["restart_worker"] = true
+	if router {
+		turn.Profile, turn.BuiltinTools = string(assistantwire.SessionProfileRouter), []string{}
 	}
+	turn.RestartWorker = restartCache
 	if main && isAgy {
-		writeboundary.ApplyRuntimeProfile(turn, writeProfile, h.supportsWriteProfiles())
+		turn.Writes = agentexec.NewWriteBoundary(writeProfile.ForRuntime(h.supportsWriteProfiles()))
 	}
 	standing := !noOwnerData && origin != originInbox && h.standingMemory()
 	tellOpening := !noOwnerData && origin != originInbox && h.openingRecord()
-	nodeassistant.ApplyRuntimeOpening(tellOpening, turn, opening, cwd)
-	firstMemory := runtimeextras.ApplyRuntimeMemory(turn, memDir, standing)
-	if environment != nil {
-		turn["env"] = environment
+	turn.Opening = nodeassistant.RuntimeOpening(tellOpening, opening, cwd)
+	var firstMemory string
+	if writer && standing {
+		memDir = runtimeextras.MemoryUnderHome(n.home, memDir)
 	}
-	if err := runtimeextras.ApplyAgyAssistantChannelFromContext(ctx, turn, isAgy, startedNew, noOwnerData, st.Launcher != launcher, agyChannel); err != nil {
+	turn.MemoryDir, turn.MemoryRules, firstMemory = runtimeextras.RuntimeMemory(memDir, standing, writer)
+	turn.Env = environment
+	var channelErr error
+	if turn.Channel, turn.NativeChannel, channelErr = runtimeextras.AgyAssistantChannel(ctx, isAgy, startedNew, noOwnerData, st.Launcher != launcher, agyChannel); channelErr != nil {
 		releaseEnv()
-		return "", err
+		return "", channelErr
 	}
-	if pickedModel != "" {
-		turn["model"] = pickedModel
-	}
-	if pickedEffort != "" {
-		turn["effort"] = pickedEffort
-	}
-	if orch != nil {
-		turn["orchestrator"] = orch
-	}
+	turn.Model, turn.Effort, turn.Orchestrator = pickedModel, pickedEffort, orch
 	var inboxPolicy *inboxRuntimePolicy
 	if origin == originInbox && !noOwnerData {
 		p := n.inboxRuntimePolicy(cwd)
@@ -570,7 +571,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			startParams["session_id"] = newIDFrom(ctx)
 		}
 		runtimeextras.CopyStartMemory(startParams, turn)
-		nodeassistant.ApplyRuntimeOpening(tellOpening, startParams, opening, cwd)
+		if turn.Opening != nil {
+			startParams["opening"] = turn.Opening
+		}
 		if main && isAgy {
 			writeboundary.ApplyRuntimeProfile(startParams, writeProfile, h.supportsWriteProfiles())
 		}
@@ -579,11 +582,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			if !isAgy && effectiveROLauncher != "" {
 				startParams["launcher"] = effectiveROLauncher
 			}
-			for _, k := range []string{"enforce_readonly", "readonly_sandbox"} {
-				if v, ok := turn[k]; ok {
-					startParams[k] = v
-				}
-			}
+			runtimeextras.PutTurnLimits(startParams, agentexec.SendRequest{EnforceReadonly: turn.EnforceReadonly, ReadonlySandbox: turn.ReadonlySandbox})
 		}
 		var pendingOrigin *pendingOriginStart
 		if (origin == originInbox || useGuestPolicy) && n.state != nil {
@@ -614,17 +613,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		startAutoDegraded := false
 		var onROAccepted func(*proto.Session)
 		if newRO && n.state != nil {
-			acceptedSandbox := isAgy && turn["readonly_sandbox"] != nil
 			onROAccepted = func(accepted *proto.Session) {
-				if accepted == nil || accepted.SessionID == "" {
-					return
-				}
-				now := time.Now().UTC()
-				n.state.updateOrCreate(accepted.SessionID, sessionState{
-					RuntimeAssistant: true, IsMain: main, Launcher: effectiveROLauncher, Cwd: cwd, Origin: origin, OriginKnown: originKnown, StartedAt: now}, func(st *sessionState) bool {
-					return runtimeextras.ApplyROAssistantAccept(&st.DispatchReadonly, &st.EnforceReadonlyRuntime, &st.EnforceReadonlyOSSandbox, &st.RuntimeAssistant, &st.IsMain, &st.Launcher, &st.Cwd, &st.Origin, &st.OriginKnown, &st.StartedAt,
-						h.id(), acceptedSandbox, main, effectiveROLauncher, cwd, origin, originKnown, now)
-				})
+				n.state.acceptReadonlyAssistant(accepted.SessionID, acceptedStart{launcher: effectiveROLauncher, cwd: cwd,
+					dispatch: true, runtime: h.id(), sandbox: isAgy && turn.ReadonlySandbox != nil}, main, origin, originKnown)
 			}
 		}
 		s, routerIsolated, err := n.runtimeStartWithAck(ctx, h, startParams, before, effectiveROLauncher, roGen, roCapGen, onROAccepted)
@@ -746,7 +737,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			}
 		}
 		if !noOwnerData && nextOpening != nil {
-			st.Opening = nodeassistant.MergeOpening(st.Opening, nextOpening)
+			st.Opening = record.MergeOpening(st.Opening, nextOpening)
 		}
 	}
 	if remote {
@@ -762,34 +753,34 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	deferOriginPersist := !startedNew && originChanged
 	if deferOriginPersist {
 		if mode != "" {
-			turn["mode"] = mode
+			turn.Mode = mode
 		} else if origin != originInbox {
 			if m := n.assistantModeOf(id); m != "" {
-				turn["mode"] = m
+				turn.Mode = m
 			}
 		}
 	} else {
 		n.noteModes(id, mode, pickedEffort)
 		if m := n.assistantModeOf(id); m != "" {
-			turn["mode"] = m
+			turn.Mode = m
 		}
 	}
 	if roEnforce || newRO {
-		turn["mode"] = proto.ModeDefault
+		turn.Mode = proto.ModeDefault
 	}
 	if roEnforce {
 		if isAgy {
-			if err := n.applyAgySessionParams(ctx, h, id, cmp.Or(roState.Launcher, launcher), turn, true, false); err != nil {
+			if err := n.applyAgySession(ctx, h, id, cmp.Or(roState.Launcher, launcher), &turn, true, false); err != nil {
 				return "", err
 			}
 		} else {
-			turn["enforce_readonly"] = true
+			turn.EnforceReadonly = true
 		}
 	}
 	if newRO {
 		st.DispatchReadonly, st.EnforceReadonlyRuntime = true, h.id()
 		if isAgy {
-			st.EnforceReadonlyOSSandbox = turn["readonly_sandbox"] != nil
+			st.EnforceReadonlyOSSandbox = turn.ReadonlySandbox != nil
 		}
 		roEnforce, roState = true, st
 	}
@@ -903,7 +894,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	live, commit := "", func() {}
 	if !command {
 		if !public {
-			live, commit = n.turnContext(id, n.assistantContextForCwd(id, cwd, text))
+			live, commit = n.turnContext(id, n.assistantContextForCwd(id, cwd, text, clientMsgIDFrom(ctx)))
 		}
 		// Runtimes with caps.supervision_policy receive fixed instructions out of band; other runtimes
 		// receive their frozen fixed instructions (or legacy remainder) via turn context.
@@ -914,7 +905,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 		if !noOwnerData && st.AwaitingFirstMessage {
 			memoryTools := h.remoteAgent() && origin != originInbox && n.guestOf(id) == nil && !visitor && cwd != "" && identity.IsAssistantDir(filepath.Clean(cwd))
-			if inst := n.runtimeInstructionsWithTools(cwd, firstMemory, memoryTools); inst != "" {
+			if inst := nodeassistant.RuntimeInstructionsWithTools(w123GateDeps{n}, cwd, firstMemory, memoryTools, writer && (!standing || memDir == "")); inst != "" {
 				live = strings.TrimSpace(inst + "\n" + live)
 			}
 		}
@@ -927,29 +918,22 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			live = skillBlock
 		}
 	}
-	params := map[string]any{"session_id": id, "text": text}
-	if len(images) > 0 {
-		params["images"] = images
-	}
 	// Forward explicit client_msg_id and independent relay once_id without mixing them (#5225, #33163).
-	runtimeextras.ApplyRuntimeSendIDs(ctx, params, clientMsgIDFrom(ctx))
-	for k, v := range turn {
-		params[k] = v
-	}
-	if live != "" && !noOwnerData {
-		params["context"] = live
+	wireText := n.attachOriginalImageNotes(text, images)
+	turn.Delivery = agentexec.Delivery{ClientMsgID: wireids.ClientMsgID(clientMsgIDFrom(ctx)), Text: wireText, Images: images}
+	turn.OnceID = runtimeextras.OnceIDFrom(ctx)
+	if !noOwnerData {
+		turn.Context = live
 	}
 	if supportsPolicy && !noOwnerData {
-		params["supervision_instructions"] = system
+		turn.Supervision = &system
 	}
-	if wake, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a && wake {
-		params["a2a_wake_on_send"] = true
-	}
+	turn.WakeOnSend, _ = ctx.Value(a2aIdleKey{}).(bool)
 	var resumePendingOrigin *pendingOriginStart
 	if origin == originInbox && !noOwnerData {
-		params["origin"] = originInbox
+		turn.Origin = new(originInbox)
 		if inboxPolicy != nil {
-			params["inbox_policy"] = *inboxPolicy
+			turn.InboxPolicy = inboxPolicy.ForRuntime()
 		}
 		// Always issue a fresh one-time origin_token on inbox session.send (including right after session.start)
 		// so that if the worker crashed and respawned before session.send, the companion can synchronously
@@ -958,7 +942,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		if !startedNew && originChanged {
 			resumePendingOrigin = n.runtimes.beginOriginStartTransition(h, resumeToken, originInbox, launcher, cwd, id)
 			defer n.runtimes.abortOriginStart(resumePendingOrigin)
-			params["restart_worker"] = true
+			turn.RestartWorker = true
 		} else {
 			resumePendingOrigin = n.runtimes.beginOriginStart(h, resumeToken, originInbox, launcher, cwd, id)
 			defer func() {
@@ -967,11 +951,10 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 				}
 			}()
 		}
-		params["origin_token"] = resumeToken
+		turn.OriginToken = resumeToken
 	} else if originChanged && !noOwnerData {
 		n.runtimes.revokeOriginStartsForSession(h, id)
-		params["origin"] = ""
-		params["restart_worker"] = true
+		turn.Origin, turn.RestartWorker = new(""), true
 	}
 	var resumePendingGuest *pendingGuestStart
 	if useGuestPolicy {
@@ -981,7 +964,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		if isGuest {
 			resumeRoomID = st.GuestRoomID
 		}
-		resumePendingGuest = n.beginRuntimeGuestPolicy(h, params, guestKind, guestTools, launcher, cwd, resumeRoomID, id, false)
+		resumePendingGuest, turn.Guest = n.beginGuestIsolation(h, guestKind, guestTools, launcher, cwd, resumeRoomID, id)
 		defer func() {
 			if resumePendingGuest != nil {
 				n.runtimes.abortGuestStart(resumePendingGuest)
@@ -1000,23 +983,27 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		if err != nil {
 			return "", err
 		}
-		if native {
-			params["steer"] = true
-		}
+		turn.Steer = native
 		if native && beforeSend != nil && beforeSend.Status == proto.StatusWorking {
 			wrappedNote := "<persona-context>\n" + strings.TrimSpace(prompts.RenderInterject(prompts.Interject{Background: false})) + "\n</persona-context>"
-			if existing, _ := params["context"].(string); existing != "" {
-				params["context"] = strings.TrimSpace(existing + "\n\n" + wrappedNote)
-			} else {
-				params["context"] = wrappedNote
+			if turn.Context != "" {
+				wrappedNote = strings.TrimSpace(turn.Context + "\n\n" + wrappedNote)
 			}
+			turn.Context = wrappedNote
 		}
 	}
-	cctx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
-	defer cancel()
-	var said json.RawMessage
+	var said agentexec.SendAnswer
+	send := func() error {
+		cctx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
+		defer cancel()
+		return telemetry.NodeSendOf(ctx).Runtime(func() (map[string]float64, error) {
+			var err error
+			said, err = h.sender().Send(cctx, agentexec.SessionBinding(id), turn)
+			return said.Timing, err
+		})
+	}
 	sentAt := time.Now()
-	requestedSendMode, _ := params["mode"].(string)
+	requestedSendMode := turn.Mode
 	sendAutoDegraded := false
 	checkAssistantSendRO := func(sendMode string) error {
 		if id == "" {
@@ -1056,13 +1043,13 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		restoreTools = h.toolLists.Drop(id) // the runtime loads the session again (runtimeOpening): its MCP servers list the current tools
 	}
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.send", id)
-	err := telemetry.NodeSendOf(ctx).Runtime(&said, func() error { return h.peer.Call(cctx, "session.send", params, &said) })
+	err := send()
 	if err != nil && openingPending && canDefer && rpcCode(err) == assistantwire.CodeConversationBusy &&
 		sessionexec.ConfirmedNotDelivered(runtimeextras.NormalizeAgyPreExecError(isAgy, err, cmp.Or(launcher, agyAgent))) {
 		deferOpening()
 		restoreTools()
-		params["supervision_instructions"] = nodeassistant.JoinOpeningSystemLayer(effFixed, policy, style, customPrompt, st.Opening.SkillList())
-		nodeassistant.ApplyRuntimeOpening(tellOpening, params, st.Opening, cwd)
+		turn.Supervision = new(nodeassistant.JoinOpeningSystemLayer(effFixed, policy, style, customPrompt, st.Opening.SkillList()))
+		turn.Opening = cmp.Or(nodeassistant.RuntimeOpening(tellOpening, st.Opening, cwd), turn.Opening)
 		if cerr := checkAssistantSendRO(requestedSendMode); cerr != nil {
 			finishAgy(cerr, false)
 			if !command {
@@ -1070,11 +1057,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			}
 			return "", cerr
 		}
-		rctx, rcancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
-		err = telemetry.NodeSendOf(ctx).Runtime(&said, func() error { return h.peer.Call(rctx, "session.send", params, &said) })
-		rcancel()
+		err = send()
 	}
-	if err != nil && origin != originInbox && !noOwnerData && !router && h.agent() == agyAgent && params["mode"] == "auto" && runtimeextras.IsAgyAutoModeUnavailableErr(err) {
+	if err != nil && origin != originInbox && !noOwnerData && !router && h.agent() == agyAgent && turn.Mode == "auto" && runtimeextras.IsAgyAutoModeUnavailableErr(err) {
 		if cerr := checkAssistantSendRO(proto.ModeBypass); cerr != nil {
 			finishAgy(cerr, false)
 			if !command {
@@ -1083,24 +1068,22 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			return "", cerr
 		}
 		mode = proto.ModeBypass
-		params["mode"] = mode
+		turn.Mode = mode
 		sendAutoDegraded = true
 		if !deferOriginPersist {
 			n.noteModes(id, mode, pickedEffort)
 			n.persistModes(id, mode, pickedEffort, modeExplicit)
 			n.setAutoDegraded(id, true)
 		}
-		rctx, rcancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
-		err = telemetry.NodeSendOf(ctx).Runtime(&said, func() error { return h.peer.Call(rctx, "session.send", params, &said) })
-		rcancel()
+		err = send()
 	} else if err == nil && router {
-		if rErr := nodekit.CheckRouterSendResponse(true, said); rErr != nil {
+		if rErr := nodekit.CheckRouterSendResponse(said.PermissionMode, said.RouterIsolated); rErr != nil {
 			finishAgy(rErr, false)
 			n.closeUnattestedRuntimeSession(ctx, h, id)
 			return "", rErr
 		}
 	} else if err == nil && useGuestPolicy {
-		if pm := nodekit.ResponsePermissionMode(said); pm != "" && pm != proto.ModeDefault {
+		if pm := said.PermissionMode; pm != "" && pm != proto.ModeDefault {
 			escErr := errors.New("guest runtime session escalated permission mode")
 			finishAgy(escErr, false)
 			if resumePendingGuest != nil {
@@ -1114,7 +1097,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			return "", escErr
 		}
 	} else if err == nil && origin != originInbox && !noOwnerData && !router && h.agent() == agyAgent && requestedSendMode == "auto" && !n.enforceRuntimeDispatchReadonly(h, n.readonlySessionIDs(h, id)...) {
-		if nodekit.ResponsePermissionMode(said) == proto.ModeBypass {
+		if said.PermissionMode == proto.ModeBypass {
 			mode = proto.ModeBypass
 			sendAutoDegraded = true
 			if !deferOriginPersist {
@@ -1125,21 +1108,21 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 	}
 	finishAgy(err, false)
-	if err == nil && !rotates && runtimeAnswerFlag(said, "context_reset") {
+	if err == nil && !rotates && said.ContextReset {
 		// The runtime started a new session although the node expected none (its record of the policy differed): the
 		// next input carries everything again, so nothing the model needs stays lost.
 		n.logf("assistant %s: the runtime reported a new session the node did not expect: the next message carries the full context", short(id))
 		n.contextCompacted(id)
 	}
-	if sent, _ := params["mode"].(string); err == nil && !isGuest && sent != "" && !n.enforceRuntimeDispatchReadonly(h, n.readonlySessionIDs(h, id)...) {
-		n.setRuntimeModeAck(id, h, runtimeSettledMode(said, sent)) // the mode the runtime took this turn in (#25843)
+	if sent := turn.Mode; err == nil && !isGuest && sent != "" && !n.enforceRuntimeDispatchReadonly(h, n.readonlySessionIDs(h, id)...) {
+		n.setRuntimeModeAck(id, h, cmp.Or(said.PermissionMode, sent)) // the mode the runtime took this turn in (#25843)
 	}
 	if resumePendingOrigin != nil && (startedNew || !originChanged) {
-		n.runtimes.releaseOriginStartRecForCall(resumePendingOrigin, err == nil && runtimeAnswerFlag(said, "queued"), err)
+		n.runtimes.releaseOriginStartRecForCall(resumePendingOrigin, err == nil && said.Queued(), err)
 		resumePendingOrigin = nil
 	}
 	if resumePendingGuest != nil {
-		n.runtimes.releaseGuestStartRecForCall(resumePendingGuest, err == nil && runtimeAnswerFlag(said, "queued"), err)
+		n.runtimes.releaseGuestStartRecForCall(resumePendingGuest, err == nil && said.Queued(), err)
 		resumePendingGuest = nil
 	}
 	if err == nil && origin == originInbox && !startedNew && originChanged && resumePendingOrigin != nil {
@@ -1199,15 +1182,15 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if h.agent() == agyAgent {
 		n.clearAgyStopped(id, sentAt)
 	}
-	queued := runtimeAnswerFlag(said, "queued")
-	if main && isAgy && !queued && params["steer"] != true {
+	queued := said.Queued()
+	if main && isAgy && !queued && !turn.Steer {
 		writeboundary.StoreConfinement(&h.writeSandboxed, id, writeProfile.ConfinementKey())
 	}
 	if queued {
 		if !command {
 			n.ttft.disarmOwned(ttftKey, h.serial, ttftGen, sentAt)
 		}
-		sessionexec.MarkQueued(ctx, runtimeAnswerFlag(said, "queued_durable"))
+		sessionexec.MarkQueued(ctx, said.QueuedDurable)
 	}
 	if !compactCommand && !queued && (st.AwaitingFirstMessage || beforeSend != nil) {
 		n.noteRuntimeWorking(h, id, beforeSend)
@@ -1218,7 +1201,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		n.state.update(id, func(cur *sessionState) bool {
 			nodekit.ApplyRuntimePostSendState(supportsPolicy, router, roleKnown, policy, style, customPrompt, role, &cur.SupervisionInstructions, &cur.StyleInstructions, &cur.SystemPrompt, &cur.SupervisionRole, &cur.SessionProfile)
 			if openingChanged && cur.Guest == nil && !cur.Visitor {
-				cur.Opening = nodeassistant.MergeOpening(cur.Opening, nextOpening)
+				cur.Opening = record.MergeOpening(cur.Opening, nextOpening)
 			}
 			return true
 		})
@@ -1295,6 +1278,20 @@ func (n *Node) assistantInterruptRuntime(ctx context.Context, id string, sourceR
 	return err
 }
 
+// sender is h's own driver, for a message.
+func (h *runtimeConn) sender() agentexec.Sender {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.driverHello.Driver()
+}
+
+// closer is h's own driver, for a close.
+func (h *runtimeConn) closer() agentexec.Closer {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.driverHello.Driver()
+}
+
 // interruptRuntimeTurn stops just the turn, through h's own driver. Only an explicit Stop revokes startup authorizations.
 func (n *Node) interruptRuntimeTurn(ctx context.Context, h *runtimeConn, id string, interactive bool, sourceReason ...string) (agentexec.InterruptOutcome, error) {
 	if h != nil && h.quarantined() {
@@ -1332,7 +1329,7 @@ func (n *Node) closeUnattestedRuntimeSession(ctx context.Context, h *runtimeConn
 		n.logf("runtime %s session.close (session=%s, source=startup_rollback, reason=unattested_session)", h.id(), id)
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		err = h.peer.Call(cctx, "session.close", runtimeextras.RuntimeCloseParams(id, false, false, false, nil, "", "", nil, "startup_rollback", "unattested_session"), nil)
+		_, err = h.closer().Close(cctx, agentexec.SessionBinding(id), agentexec.CloseRequest{Source: "startup_rollback", Reason: "unattested_session"})
 	}
 	if n.runtimes != nil {
 		n.runtimes.clearAttestedWorker(h, id)
@@ -1413,7 +1410,7 @@ func (n *Node) runtimeStartWithAck(ctx context.Context, h *runtimeConn, params m
 	return s, isolated, nil
 }
 func (n *Node) runtimeInstructionsWithTools(cwd, memDir string, memoryTools bool) string {
-	return nodeassistant.RuntimeInstructionsWithTools(w123GateDeps{n}, cwd, memDir, memoryTools)
+	return nodeassistant.RuntimeInstructionsWithTools(w123GateDeps{n}, cwd, memDir, memoryTools, oneMemory(cwd) && n.primaryMemoryWriter(context.Background()))
 }
 
 // assistantRuntimeSkillsForSend refreshes skills only while this process still has the prepare's connector state.

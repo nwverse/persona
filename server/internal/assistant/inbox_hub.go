@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -139,8 +141,8 @@ func (s *Service) inboxtranslate() *inboxtranslate.Component {
 		ModelJSON: s.inboxModelJSON,
 		Models:    s.models,
 		MailGeneration: func(folder string) uint32 {
-			s.inbox.mu.Lock()
-			defer s.inbox.mu.Unlock()
+			s.inbox.Hold()
+			defer s.inbox.Release()
 			return s.inbox.mailBaselines[folder+"#e"]
 		},
 		StoredMailTranslation: s.storedMailTranslation,
@@ -155,9 +157,9 @@ func (s *Service) storedMailTranslation(ctx context.Context, ref assistantwire.I
 		return inboxtranslate.MailTranslation{}, false
 	}
 	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, it := range b.items {
+	b.Hold()
+	defer b.Release()
+	for _, it := range b.Held().Items() {
 		m := it.Mail
 		if t := it.Translations[target]; m != nil && m.FolderKey() == assistantwire.MailFolderKey(ref.AccountID, ref.Mailbox) && len(m.UIDs) > 0 &&
 			m.UIDs[len(m.UIDs)-1] == ref.UID && t != nil && t.Of == it.Last && t.Text != "" && (fingerprint == "" || t.ModelFingerprint == fingerprint) {
@@ -179,7 +181,8 @@ var (
 func (s *Service) connectorReply(ctx context.Context, source string, r connector.InboxReply, sendID string) (bool, error) {
 	var sent assistantwire.InboxSent
 	params := map[string]any{"source": source, "reply": r, "send_id": sendID, "draft": inboxDraftSent(ctx)}
-	if source == "larkcli" {
+	// Old reply records carry the source and native chat in the thread.
+	if strings.HasPrefix(r.Thread, source+":") && messageTarget(r.Thread) != "" {
 		identity, err := s.outboundIdentity(ctx)
 		if err != nil {
 			return false, err
@@ -242,7 +245,7 @@ func (s *Service) connectorReply(ctx context.Context, source string, r connector
 		}
 		already, err = s.auditedMessage(ctx, source, messageTarget(r.Thread), r.Text, sendID, approval, send)
 		if errors.Is(err, errOutboundAuditUnrecorded) {
-			return false, unrecordedSuggestionReply()
+			return false, record.ErrReplyUnrecorded()
 		}
 	} else {
 		already, _, err = send()
@@ -281,17 +284,13 @@ func (s *Service) sendFromCard(ctx context.Context, cardID, itemID string, send 
 		return InboxItem{}, false, err
 	}
 	if sent {
-		it, _ = b.snapshotItemListed(itemID)
+		it, _ = b.SnapshotItemListed(itemID)
 		return it, true, nil
 	}
 	// A card put in before its item was filed ("Done", "Ignore", read elsewhere, archived) is not a way to reply to it:
 	// the reply would go out unasked and the item's mark would become "Replied". Moved back to the inbox, it sends.
-	b.mu.Lock()
-	ib := b.items[itemID]
-	filed := ib != nil && !ib.Open()
-	b.mu.Unlock()
-	if filed {
-		return InboxItem{}, false, errInboxItemDone
+	if b.Filed(itemID) {
+		return InboxItem{}, false, record.ErrItemDone
 	}
 	it, err = send()
 	return it, false, err

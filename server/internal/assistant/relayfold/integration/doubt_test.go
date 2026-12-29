@@ -3,6 +3,7 @@ package integration_test
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -12,12 +13,16 @@ import (
 
 // approval leaves the result of an approval the owner gave, final and not yet handed to conversation side, as a manager
 // saves it before it delivers anything.
-func (r *rig) approval(mark string) {
+func (r *rig) approval(mark string) { r.approvalOf(mark, nil) }
+
+func (r *rig) approvalOf(mark string, more map[string]any) {
 	at := r.clock.Now().UTC().Add(-time.Minute)
-	r.seed("assistant.approval_clarifications", []map[string]any{{
+	entry := map[string]any{
 		"id": "ix_1", "machine_id": "server", "session_id": "side", "created_at": at.Add(-time.Minute), "kind": "permission", "summary": "Terminal",
 		"status": "approved", "result": "The owner approved it. " + mark, "finalized": true, "updated_at": at,
-	}})
+	}
+	maps.Copy(entry, more)
+	r.seed("assistant.approval_clarifications", []map[string]any{entry})
 }
 
 func (r *rig) journal() (left int) {
@@ -84,6 +89,21 @@ func TestQueuedAnswerLost(t *testing.T) {
 					r.node.restart()
 				}
 				r.start()
+				if tc.unread {
+					// Even after receipt expiry, an unreadable transcript cannot authorize a retry.
+					for range 40 {
+						r.pass(time.Minute)
+					}
+					if q := r.queued("side"); len(q) != 1 || r.node.arrived("side", "MSG-A") != 1 {
+						t.Fatalf("expected one pending delivery while unreadable, queue %v", q)
+					}
+					r.node.set(func() { r.node.unread = false })
+					r.recover("side", 5*time.Minute)
+					if len(r.queued("side")) != 0 || r.node.arrived("side", "MSG-A") != 1 {
+						t.Fatal("restored transcript did not settle the original send exactly once")
+					}
+					return
+				}
 				took := r.recover("side", 40*time.Minute)
 				report(t, r, "MSG-A", took)
 			})
@@ -138,9 +158,8 @@ func TestUnsavedApprovalIsLost(t *testing.T) {
 	r.judge("approval result/1 queued, not sent", once, r.node.arrived("side", mark), "stopped as soon as the journal let go of it")
 }
 
-// An approval result goes straight into an idle conversation, and the manager stopped before it heard. Nothing was
-// queued, so only the approval journal knows of it. The conversation works on it when the next manager looks; turn is
-// how long that takes.
+// An approval result for an idle conversation goes in at once, and the manager stopped before it heard. The saved queue
+// knows of the try. The conversation works on it when the next manager looks; turn is how long that takes.
 func TestDirectApprovalAnswerLost(t *testing.T) {
 	needsRunner(t)
 	for _, tc := range []struct {
@@ -162,7 +181,7 @@ func TestDirectApprovalAnswerLost(t *testing.T) {
 				r.cutOnce()
 				r.p.run()
 				r.waitFor("the manager to stop during the send", r.p.dead.Load)
-				if r.node.arrived("side", "MSG-B") != 1 || r.journal() != 1 || len(r.queued("side")) != 0 {
+				if r.node.arrived("side", "MSG-B") != 1 || len(r.queued("side")) != 1 {
 					t.Fatalf("after the stop: arrived %d, journal %d, queued %d", r.node.arrived("side", "MSG-B"), r.journal(), len(r.queued("side")))
 				}
 				if tc.reboot {

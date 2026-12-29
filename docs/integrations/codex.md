@@ -174,6 +174,22 @@ not screen reading or typing into the terminal. Panes it cannot join retain the 
   - Approvals (commands, file changes, permissions, MCP tools) and Plan-mode `request_user_input` are app-server requests, converted to the same cards as the assistant's
     (with `agent: "codex"`, Codex's reason, and "Always Approve" = this session: `acceptForSession` / permission `scope: session`). Answers return through the protocol.
     If a reason accompanies a denial, return `decline`, then inject the reason as a message into this turn (`turn/steer`, like the assistant's `tellModel`).
+    Without an answer from Codex the words go into the turn once more. The owner's are sent as a message only when they are known not to be there: Codex says that the turn is over, or lists it as ended without them. A turn that was stopped gets none.
+    What a rule of the session or a supervisor says never is, for each refusal would be one more turn; it is shown as Persona's line, not as the owner's words (`assistant/refused_by_persona`).
+    To Codex those words are a user message like any other, so they go with an id of their own (`clientUserMessageId`, `persona-refused:…`), which Codex keeps
+    in the rollout (`client_id`) and lists (`clientId`): 0.153.4, 0.177.4 and 0.180.0 all do, and the terminal gives each typed message one too. The id says whose the line is, never its
+    wording: the parser makes a system notice of it (`transcript.RefusedNotice`), so nothing takes it for the owner's words or for the input or the end of a turn, and the same words with another id
+    stay the owner's. The Assistant's own Codex sends them the same way. An older version's line has no id: it is Persona's only when it is nothing but the head of `assistant/refused` and what a read-only session or a
+    task's boundary refuses with, on one line for the boundary, and stands within a turn (`prompts.SaidByPersona`). So a message from an app that joins a running turn, and is such a line copied whole, is taken for Persona's too:
+    Codex gets it, and the conversation shows the grey line in its place. A rule's words that an older version queued opened a turn of their own; those stay the owner's.
+  - An answer that cannot get to Codex is not dropped in silence. Codex lists the choices of its own dialog (`availableDecisions`: accept, the
+    execpolicy amendment, cancel). It takes `decline` although that is not listed: the command does not run and the turn goes on, where
+    `cancel` would interrupt it. So a plain refusal of a command or file change goes out as `decline`, the assistant's too, since it grants nothing.
+    The answer to a command or file change is kept for up to an hour, until `serverRequest/resolved`: Codex sends an open request again
+    with the same id and params on `thread/resume`, also to a new connection, and is told then. A permission that somebody else gave, or an
+    answer that Codex does not offer, brings the card back once, which says so. Codex waits without an end, so these cards do for 24 hours;
+    a plan's keeps its 30 minutes, and one with secret fields the hub's own limit.
+    Whatever leaves an open request without an answer is one line in the node's log (`left unanswered`), without the command. The end of the connection is not: the next one is asked again.
   - Async questions (`request_user_input_async`) are messages, not requests. Recognize them from rollout as before ("Questions and approvals"); send the answer envelope as an app-server message (`turn/start` / `turn/steer`).
   - Phone messages use `turn/start` when idle or `turn/steer` with the current turn while working (for a turn already running before connection, read it once with `thread/read`).
     No terminal typing: computer input drafts stay untouched, neither swallowed nor mixed into the message.
@@ -187,7 +203,7 @@ not screen reading or typing into the terminal. Panes it cannot join retain the 
     from the reply to `turn/start` on (#4865, `docs/protocol/agent-states.md`, "Codex").
   - Thinking effort can be changed on the phone (permission mode cannot); see "Thinking effort" below.
   - Computer answers first: `serverRequest/resolved` removes the card (`interaction.dismiss`); a later phone answer does nothing. Phone answers first: the app-server settles the request.
-    Simultaneous answers: app-server accepts only the first, and runs the command only once. Observers never auto-answer (`codex_remote_asks.go`).
+    Simultaneous answers: app-server accepts only the first, and runs the command only once. Observers never answer on their own (`codex_remote_asks_shim.go`); they repeat an answer only to the same question.
   - On a shared pane, the root TUI can display a child's approval, and it can keep drawing it after the app-server has settled it.
     The node identifies app-server approval overlays in screen-card reads, and the hub withdraws their screen copies.
     Independent terminal dialogs such as folder trust and Hooks Review still use their existing screen-card behavior.
@@ -600,7 +616,18 @@ The entry point is the same as Claude's (machine, directory, launcher); subseque
   followed by the last screen lines of that tab (falling back to the visible screen when the bottom rows are blank). If the launcher cannot run (command not found), fail as soon as a `personad codex-start:` line appears, without waiting the full timeout. codex-start's notes that it goes on after (the agent sandbox not wrapping the start) say `personad codex-start (note):` instead, so the Codex after them is not taken for a failure.
   If the terminal still reports Codex running, the error carries `agent_start_stalled`: the hub neither counts it as a broken launcher nor retries or reroutes the task automatically.
   **Not signed in**: Codex shows its sign-in screen in place of its input box when it has no login on that computer, and no wait gets past it. A start that sees that screen (with or without a first message) fails at the next look, presses no key on it, and answers `codex_not_logged_in` with the screen's last lines (`codexSignInScreen`, `codexNotLoggedIn`). The screen is known by a "Sign in with …" choice under the cursor ("Sign in with ChatGPT", "Sign in with Device Code"), not by its numbers or the other choices ("Provide your own API key" in older versions, "Sign in another way" in newer ones), and never while the input box is drawn. The hub words it in the user's language, naming the computer and the fix (run `codex login` in a terminal there), and launcher health records it as `auth` from its code, never as a stalled start (`docs/server/launcher-health.md`). The new tab is closed as below; if closing fails, the error keeps `codex_not_logged_in` and adds the cleanup's words.
-  **Hooks need review** (#44082): a fresh local Codex can also pause on its native "Hooks need review" prompt before the composer appears. Both startup waiters (`waitCodexBox` for prepared and no-message starts, and `waitCodexThread` for unprepared starts) check `screen.CodexHooksReview` (requiring the full heading and all three choices, never a generic footer alone) before answering any startup dialog, fail promptly with `agent_start_stalled` and a localized reason (`node-codex-start.hooks_review`), press no key, withhold any queued prompt, and run the normal failed-start tab and prepared-thread cleanup.
+  **Hooks need review** (#44082, #48770). When a fresh local Agent stops at the complete review before its first turn,
+  the node keeps the original start pending for up to ten minutes. The owner can review in the original terminal,
+  continue without trusting (those hooks will not run), or cancel the start. Trust stays in the terminal.
+  Only the owner's explicit continue choice can send Escape, once, after checking the original process,
+  terminal and complete dialog again. A footer alone cannot trigger a review or authorize a key.
+  A prepared thread waits for an empty, ready composer and a check that nobody has taken a turn.
+  An ordinary launch already gave Codex the message as an argument. The node waits for that message in its
+  new rollout and never types it again. An empty start returns a waiting row once ready.
+  A keyed task keeps its start receipt through the wait and reconnects to the same question.
+  Cancellation and expiry use the failed-start cleanup while the pane is still ours and delivery is known absent.
+  A replacement or possible delivery stops recovery without closing another session or replaying the message.
+  A start without an owner connection retains the localized `agent_start_stalled` refusal.
   Only after this wait returns a failure (including cancellation), the node closes the new pane to stop a Codex still waiting on a screen from later executing its queued prompt without a linked task.
   If that pane explicitly identifies a fresh thread, or its unique Codex writer holds the fresh rollout, cleanup also asks Codex to archive that thread natively after the pane closes (#11145). This removes an already-published orphan from the Agent list while retaining its transcript. A directory, title or matching first line never authorizes archive; adopted panes remain untouched. Native archive failure is retained with the failed-pane cleanup for retry.
   This uses the terminal's existing close operation instead of keeping a background start waiting indefinitely for a thread. The last screen lines remain in the error.
@@ -767,7 +794,7 @@ A partial inventory or an unreadable rollout keeps the same question pending and
 Once the user submits, the hub stores the selection before sending. The node reports each native answer or
 withdrawal by thread, call, occurrence and question index, including answers delivered together or after the
 delivery timeout. The hub reconciles those reports without resending an uncertain submission. A submitted
-question leaves the owner's actionable count immediately. A Codex hook trust review remains in its original terminal.
+question leaves the owner's actionable count immediately. For an already running Agent, a hook trust review remains in its original terminal.
 
 When the owner interrupts a turn to deliver an already queued selection, the hub records that authorization
 with the original selection. A native `turn_aborted` can precede the actual answer. The hub keeps waiting for
@@ -803,6 +830,31 @@ Codex has no terminal hook that can answer on its behalf ("Research" below), so 
   the call is rejected (error output), and the model immediately retries. The rejected call has no item. Creating cards from `function_call` used to leave an unanswerable card forever (observed 2026-11-02).
 - Cards disappear when answered on the computer (reply envelope, or any other user message: 0.153 has no question panel, so users type answers directly), the turn is interrupted (`turn_aborted`), or the Agent exits.
   Do not restore async questions older than 12 hours (node restart rereads rollout).
+- **When the session is over** (#44834): the node lists native questions only for Codex terminals that run, so after the Agent exits
+  its listing just leaves the question out, as a partial inventory does. The manager ends the card itself, withdrawn with no answer kept,
+  on positive evidence only: the archive ledger holds the session archived since the question was asked (by the owner, or by a finished
+  task's cleanup), or the node's latest listing leaves the question out and its session list shows the session as ended. Each of these
+  alone keeps the card: a listing that leaves the question out, an unreadable rollout, a session missing from the session list, an
+  offline node. A question an archived session asks after the archive is new activity and stays too. "Since the question was asked"
+  is measured on the manager's own clock: the archive must be no older than the moment a listing first brought the card, so a node
+  whose clock runs behind cannot make a later question look older than the archive. A card the store already holds is compared by
+  the time the node stamped on the question: one restored after a manager restart, and one whose listing reaches the restarted
+  manager before its stored cards do.
+  The first save of a new card and this end take turns (`fleetstate.Turn`): a listing saves the cards it brought in its turn, and
+  a pass that ends cards waits for its own and only then reads the ledger and the node's list, since a session can be restored
+  while it waits. Saving a card reopens a stored row that was cancelled with no answer (the rule for a card its node lists again
+  after a restart), so an end between the save's check that the card is still pending and its write would be undone in the
+  store. A pass that waited through the saves is done before the cards are shown, and a card it ended is not shown.
+  An answer whose delivery attempt is at the node is left to that attempt: a confirmed answer settles the card by its receipt, any other
+  result ends the card once the attempt is back. A queued answer that was not sent is dropped. When the end cannot be saved the card
+  stays, and the manager tries again on the next listing, session list, archive change, delivery attempt or periodic pass (30 s); while
+  such a card can still be answered and its session is listed, the archive ledger's own rule restores the session, as for any card.
+  The ended occurrence stays ended: listing it again, reconnecting the node, restarting the manager, restoring the archive or resuming
+  the session does not bring the card back. The question can still be answered in Codex, and a later question is a new card.
+  After a manager restart the stored cards of archived sessions end the first time the manager looks at them, within 30 s and also
+  while their computer is offline; the card of a session that exited without being archived ends once its node sends a listing again. Code: `assistant/codexq/departed.go`, `assistant/fleet_ix_codex.go`
+  (`endDepartedCodexQuestions`), `assistant/archiveread/projection.go` (`ArchivedAt`). Tests: `assistant/codexq/departed_test.go`,
+  `assistant/codexq/codexqtest/session_over.go` (fixed cases and generated state sequences, run by `assistant/fleet_ix_codex_delivery_test.go`).
 - A normal turn completion leaves an async question available for a later reply. It withdraws any remaining blocking
   rollout question from that turn. Persona can skip a native async question with a timestamp from the source.
   The manager records the skip for the machine, session, call and timestamp, even if a later scan changes the

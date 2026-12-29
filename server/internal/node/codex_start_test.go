@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
@@ -169,8 +169,8 @@ func TestCodexStartInAReusedPaneIsNoOlderSession(t *testing.T) {
 	const older = "5b0e9a52-6f3c-4d21-9a7e-2c8b1d4f6e30" // ran in a tab w1:p2 before herdr's restart
 	n.state.put(older, sessionState{Launcher: "claude", Cwd: mkdir(t, filepath.Join(n.home, "elsewhere")), Pane: "w1:p2"})
 	n.mu.Lock()
-	n.panes.AddManualWait(panes.NewWait(codexWaitID(), "w1:p2", cwd, time.Now(), true, "")) // a Codex waited there too
-	n.panes.Bind(n.paneGrantsLocked(), "w1:p2", older)                                      // as the hub's stored bindings come back (fetchState)
+	seedManualWait(n, "w1:p2")                   // a Codex waited there too
+	n.panes.Bind(n.paneGrants(), "w1:p2", older) // as the hub's stored bindings come back (fetchState)
 	n.mu.Unlock()
 	typed := make(chan struct{}, 1)
 	f.after(func(c herdrCall) {
@@ -358,8 +358,8 @@ func TestCodexBypassArgsShapes(t *testing.T) {
 		{[]string{"codex", "--model", "--yolo"}, []string{"codex", "--model", "--yolo", bypass}},
 	} {
 		args := slices.Clone(c.args)
-		if got := codexBypassArgs(args); !slices.Equal(got, c.want) || !slices.Equal(args, c.args) {
-			t.Errorf("codexBypassArgs(%q) = %q (argv now %q), want %q", c.args, got, args, c.want)
+		if got := codexstart.BypassArgs(args, codexstart.ValueFlags); !slices.Equal(got, c.want) || !slices.Equal(args, c.args) {
+			t.Errorf("codexstart.BypassArgs(%q, codexstart.ValueFlags) = %q (argv now %q), want %q", c.args, got, args, c.want)
 		}
 	}
 }
@@ -409,14 +409,10 @@ func TestCodexStartBypassLauncherArguments(t *testing.T) {
 			mustNoErr(t, err)
 			n.bin = filepath.Join(dir, "personad")
 			writeFile(t, n.bin, "#!/bin/sh\nNODE_TEST_LAUNCH=1 exec "+shellQuote(self)+" \"$@\"\n")
-			if err := os.Chmod(n.bin, 0o755); err != nil {
-				t.Fatal(err)
-			}
+			mustNoErr(t, os.Chmod(n.bin, 0o755))
 			program := filepath.Join(dir, "codex")
 			writeFile(t, program, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$OUT\"\nprintf '%s' \"${PERSONA_CODEX_BYPASS_PERMISSIONS-unset}\" > \"$OUT_ENV\"\n")
-			if err := os.Chmod(program, 0o755); err != nil {
-				t.Fatal(err)
-			}
+			mustNoErr(t, os.Chmod(program, 0o755))
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv("OUT", filepath.Join(dir, "args"))
 			t.Setenv("OUT_ENV", filepath.Join(dir, "env"))
@@ -446,6 +442,9 @@ func TestCodexStartBypassLauncherArguments(t *testing.T) {
 			got, err := os.ReadFile(os.Getenv("OUT"))
 			mustNoErr(t, err)
 			want := append(slices.Clone(tc.want), "--", "Inspect the project")
+			if !tc.alias && slices.Contains(tc.managed, "--") {
+				want = append(slices.Clone(tc.want), "Inspect the project")
+			}
 			if string(got) != strings.Join(want, "\n")+"\n" {
 				t.Errorf("executed args %q, want %q", strings.Split(strings.TrimSuffix(string(got), "\n"), "\n"), want)
 			}

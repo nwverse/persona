@@ -19,6 +19,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
@@ -27,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth/sessionprofile"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/processpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/startops"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
@@ -89,7 +92,7 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: assistantsettings.VisualAnswersDensityMode(settings.VisualAnswersDensity),
 		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentcall().Prompt(ctx),
 		CollaborationRoles: settings.collaborationRolesOn(), SOTAToolSurface: s.sotaToolSurfaceOn(ctx), WriteBoundary: !s.commandGate.Features().Boundary().IsZero(),
-		PromptRuntimeSlim: settings.promptRuntimeSlimOn(), Direct: settings.directPromptOn(), AutoMemoryOff: hello.Assistant.AutoMemoryOff, CompactMode: compact.Mode, CompactCustom: compact.Custom}
+		PromptRuntimeSlim: settings.promptRuntimeSlimOn(), Direct: settings.directPromptOn(), AutoMemoryOff: hello.Assistant.AutoMemoryOff, PrimaryMemoryWriter: s.knowledge.MemoryRetainConfigured(), CompactMode: compact.Mode, CompactCustom: compact.Custom}
 	phoneTools := s.phoneTools(ctx)
 	phoneNames := make([]string, len(phoneTools))
 	for i, tool := range phoneTools {
@@ -402,9 +405,9 @@ func (s *Service) refreshInstructions(ctx context.Context) {
 	}
 	targets := map[string][]string{machine: spaces}
 	archived, known := s.archive().Machines()
-	for _, m := range s.strictFleetMachines() {
+	for _, m := range s.listFleetMachines(false) {
 		if open, _ := s.nodeSessionsWhere(m.ID, func(c *proto.Session) bool {
-			return sessionauth.OpenInAssistantDir(c, m.assistantCwd(), m.manager, archived)
+			return sessionauth.OpenInAssistantDir(c, m.AssistantCwd(), m.Manager, archived)
 		}); known && len(open) > 0 && !s.sameMachine(m.ID, machine) {
 			targets[m.ID] = []string{""}
 		}
@@ -712,7 +715,7 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 		s.models().KeepStartRoutePick(ctx, &sess, p.Runtime, p.Channel, p.Model, p.Effort)
 	}
 	if role, ok := s.supervisionPolicyOf().AcceptedStartRole(ctx.Value(supervisionStartup{}), params); ok && sess.SessionID != "" {
-		if err := s.recordAcceptedSupervisionRole(context.WithoutCancel(ctx), machine, sess.SessionID, role); err != nil {
+		if err := s.directions().RecordAcceptedRole(context.WithoutCancel(ctx), machine, sess.SessionID, role); err != nil {
 			s.logf("record accepted assistant supervision role: %v", err)
 		}
 	}
@@ -838,7 +841,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	}()
 	origin := convOrigin{MachineID: machine, Origin: firstNonEmpty(p.Origin, OriginUser), Ref: p.OriginRef, Ext: p.OpenedBy, Visitor: p.Visitor, DM: p.DMVisitor}
 	ownerStart := origin.Origin == OriginUser && origin.Ext == "" && p.GuestTools == nil && !origin.Visitor && origin.DM == ""
-	catalog := sessionauth.NewStartCatalog(p.Space, origin.Origin, ownerStart, outwardOrigin(&origin) || origin.DM != "")
+	catalog := sessionauth.NewStartCatalog(p.Space, origin.Origin, ownerStart, outwardOrigin(&origin) || origin.Visitor || origin.DM != "" || p.GuestTools != nil)
 	defer s.startingAssistants.Begin(s.canonical(machine), p.NewSessionID, catalog)()
 	defer s.startingAssistants.Profiles().BeginStart(s.canonical(machine), p.NewSessionID, spec)()
 	ctx = sessionprofile.WithStartSpec(ctx, spec)
@@ -964,7 +967,7 @@ func (s *Service) startUserWith(ctx context.Context, p StartParams, start func(c
 			space := runSpace(sess)
 			text, _ := titleMessageExcerpts(p.Text, 0)
 			native := s.agentNaming().NewCodexTitle(sess, text, len(p.Images) > 0, p.Public, func() bool { return s.cachedSpaceBlocked(space) })
-			s.insertTitle(context.Background(), sess.SessionID, &convTitle{MachineID: sess.MachineID, By: titlePending, Started: time.Now().UTC(), codex: native})
+			s.titles.InsertPending(sess.MachineID, sess.SessionID, time.Now(), native)
 		} else {
 			s.titleNew(sess.MachineID, sess.SessionID, time.Now())
 		}
@@ -1174,7 +1177,7 @@ func (s *Service) startRoutes() {
 		if apierr.ImagesOverLimit(w, proto.HubImageLimits.For(""), len(in.Images)) {
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 110*time.Second)
+		ctx, cancel := startops.ConversationContext(r.Context(), in.Task)
 		defer cancel()
 		if in.Purpose != "" {
 			if _, err := s.models().ResolveModel(ctx, in.Purpose); err != nil {
@@ -1225,7 +1228,7 @@ func (s *Service) startRoutes() {
 			return
 		}
 		store := startops.StoreOf(s.store())
-		s.startingAssistants.Receipts().ServeStart(ctx, store, w, r, p, 110*time.Second, func(execCtx context.Context, lang i18n.Lang, opID proto.StartOpID) startops.Outcome {
+		s.startingAssistants.Receipts().ServeStart(ctx, store, w, r, p, startops.DefaultExecTimeout, func(execCtx context.Context, lang i18n.Lang, opID proto.StartOpID) startops.Outcome {
 			launch := p
 			launch.Start.StartOpID = opID
 			execCtx, attempt := startops.Track(execCtx, store)
@@ -1330,8 +1333,7 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	}
 	delete(p.Params, assistantwire.DefaultPermissionModeParam)
 	delete(p.Params, assistantwire.PermissionModeExplicitParam)
-	delete(p.Params, "source") // app input cannot claim an automated author
-	delete(p.Params, "message_source")
+	conversationhistory.StripUntrustedParams(p.Params) // app input cannot claim an automated or verified origin
 	s.autonomyEngine().StripContentTaintParams(p.Params)
 	approvalTarget, _ := p.Params["approval_reply_to"].(string)
 	delete(p.Params, "approval_reply_to") // approval metadata is never model input, including on a failed send
@@ -1416,7 +1418,7 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 			s.endHeldChannelRuns(p.MachineID, p.SessionID)
 			s.ownerInterjects(p.SessionID, params)
 			if clarifyingCardOf(ctx) == "" && hasContent {
-				clarifyFlow.DetachPendingOnOwnerMessage(clarifyPortFor(s), p.MachineID, p.SessionID)
+				clarifyFlow.OwnerSpoke(resolvePortFor(s), p.MachineID, p.SessionID)
 			}
 		}
 	}
@@ -1578,7 +1580,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 		if main {
 			left = s.mainConversation().FirstMessage(ctx, p.SessionID, agent, text)
 		} else {
-			left = s.directions.handoffs.ConsumeForAgent(ctx, directionHandoffHost{s}, p.SessionID, agent, text)
+			left = s.directions().Handoffs().ConsumeForAgent(ctx, directionHandoffHost{s}, p.SessionID, agent, text)
 		}
 		own = own && left == text
 		text = left
@@ -1619,7 +1621,7 @@ func (s *Service) sendModel(ctx context.Context, machine, sid string, p map[stri
 		delete(p, "is_leader")
 	}
 	if role != "" {
-		p["idle_compaction"] = s.idleCompactionPolicy(ctx)
+		p["idle_compaction"] = s.settings(ctx).IdleCompact.MainPolicy()
 	}
 	s.putCacheKeepalive(ctx, machine, sid, p["is_main"] == true, p)
 	leader := s.supervisionRoleOf(ctx, sid).IsLeader()
@@ -1628,10 +1630,10 @@ func (s *Service) sendModel(ctx context.Context, machine, sid string, p map[stri
 		return err
 	}
 	putMainCompactWindow(ctx, s, cfg, machine, sid, p, leader || role != "")
-	if _, set := p["interject_background"]; !set && cfg.InterjectBackground != nil && *cfg.InterjectBackground {
+	if _, set := p["interject_background"]; !set && cfg.Process.On(processpolicy.InterjectKey) {
 		p["interject_background"] = true
 	}
-	assistantsettings.PutSessionProcessPolicies(cfg.ClaudeInteractive != nil && *cfg.ClaudeInteractive, assistantsettings.SubmitConfirmOn(cfg.TUISubmitConfirm), supervisor, p)
+	cfg.Process.PutSession(supervisor, p)
 	return nil
 }
 
@@ -1814,7 +1816,7 @@ func (s *Service) Rename(ctx context.Context, p RenameParams) (json.RawMessage, 
 	}
 	switch {
 	case directionTitle:
-		if err := s.setDirectionName(ctx, p.SessionID, title, directionByUser); err != nil {
+		if err := s.setDirectionName(ctx, p.SessionID, title, directionowner.ByUser); err != nil {
 			return nil, err
 		}
 	case strings.TrimSpace(title) == "":
@@ -1878,7 +1880,7 @@ func (s *Service) externalSessionScope(ctx context.Context, machine, sid string)
 		}
 		if sess.Cwd != "" {
 			m, known := s.fleetMachine(machine)
-			if !known || !m.isAssistant(sess) {
+			if !known || !fleetIsAssistant(m, sess) {
 				return false
 			}
 		}

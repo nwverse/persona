@@ -119,6 +119,32 @@ func TestTodoWindowColdRounds(t *testing.T) {
 	}
 }
 
+// A topology write reports a failed history read as such. Only a task that is really gone is not found.
+func TestTodoWindowTopologyReadFailure(t *testing.T) {
+	st := newWindowStore(t)
+	now := time.Now().UTC()
+	mustSeedSetting(t, st.CreateTodo(t.Context(), db.TodoRow{ID: "todo_open", Origin: "main0001", Title: "Current example", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}))
+	svc := newStopGateService(t, newStopGateHub(t), st, nil, nil)
+	for _, call := range [][2]string{
+		{"todo_open/split", `{"children":[{"title":"Verify","after":["ID"]}]}`},
+		{"todo_open/merge", `{"source_id":"ID"}`},
+		{"reorganize", `{"ids":["ID"],"part_of":""}`},
+		{"reorganize", `{"ids":["todo_open"],"part_of":"ID"}`},
+	} {
+		send := func(id string, want int) string {
+			return windowHTTP(t, svc, "full", http.MethodPost, "/api/v1/todos/"+call[0], strings.ReplaceAll(call[1], "ID", id), want)
+		}
+		if body := send("todo_unavailable", 500); !strings.Contains(body, "history unavailable") {
+			t.Fatalf("%s hid the failed read: %s", call[0], body)
+		}
+		missing := 404
+		if strings.Contains(call[1], `"after"`) || strings.Contains(call[1], `"part_of":"ID"`) {
+			missing = 400
+		}
+		send("todo_missing", missing)
+	}
+}
+
 func (s *windowStore) privateLink(t *testing.T, at time.Time, id string) {
 	t.Helper()
 	var got string
@@ -293,5 +319,25 @@ func TestTodoWindowClosedRequestPieceStaysCold(t *testing.T) {
 	windowHTTP(t, svc, "full", http.MethodGet, "/api/v1/tasks/todo_piece/rounds", "", 200)
 	if st.groups.Load() == 0 {
 		t.Fatal("the list left the request resident")
+	}
+}
+
+func TestTodoWindowClosedQuestionsStayColdOnList(t *testing.T) {
+	st := newWindowStore(t)
+	now := time.Now().UTC().Add(-time.Hour)
+	var asks []map[string]any
+	for _, id := range []string{"todo_ask_first", "todo_ask_second", "todo_ask_third"} {
+		st.closed(t, id)
+		asks = append(asks, map[string]any{"todo_id": id, "interaction_id": "question_" + id, "machine_id": "server", "session_id": "main0001", "questions": []string{"Review the result?"}, "asked_at": now})
+	}
+	mustSeedSetting(t, st.PutSetting(t.Context(), "assistant.ask_todos", asks))
+	svc := newStopGateService(t, newStopGateHub(t), st, nil, nil)
+	body := windowHTTP(t, svc, "full", http.MethodGet, "/api/v1/tasks?filter=active&include=owner_rows&limit=200&cards=waiting", "", 200)
+	if n := st.groups.Load(); n != 0 || strings.Contains(body, "Review the result?") {
+		t.Fatalf("active list promoted %d task groups or exposed a closed question", n)
+	}
+	detail := windowHTTP(t, svc, "full", http.MethodGet, "/api/v1/tasks/todo_ask_first/rounds", "", 200)
+	if !strings.Contains(detail, "Verified sample") || st.groups.Load() == 0 {
+		t.Fatal("explicit history did not load the closed review")
 	}
 }

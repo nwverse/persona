@@ -1,10 +1,11 @@
+import { navExtractIndexProse, safeSliceUtf16, boundNavAnswerText } from "./navigation-prose.js";
 import { isMemoryNote, memoryPrompt } from "../../runtime-sdk/lib/assistant-memory.js";
 import { AGY_RULE_MAX_BYTES } from "./policy.js";
 import { execFile } from "node:child_process";
 import { createQueuedInputs, queueNotice } from "./queued-inputs.js";
 import { agyProcesses, askSparingly, bootedAt, createDeadConversations, cutCommandText, cutTurnLeft, onOwnDisk } from "./dead-conversations.js";
 import { CONVERSATION_ID, createWorkProgress, CUT_TURN, exportProgress, FOREGROUND_LIMIT_MS, ownedTasks, parseStaleWorking, promptProbeMs, STALE_WORKING, unknownOutcomeText } from "./work-progress.js";
-import { atOrAfter, buildPromptBlocks, capturePendingInput, comparableInput, createPromptRetries, EMPTY_RESPONSE, exportedWork, observePromptTool, promptWork, PromptSession } from "./prompt-session.js";
+import { atOrAfter, buildPromptBlocks, capturePendingInput, comparableInput, createPromptRetries, EMPTY_RESPONSE, exportedWork, observePromptTool, promptWork, PromptSession, silentMeetingUpdate } from "./prompt-session.js";
 import { promptTextDigest, readPromptNotices, readPromptRetries, writePromptNotices, writePromptRetries } from "./prompt-notice.js";
 import {
   completionDue,
@@ -39,7 +40,7 @@ import {
   MAX_SHARED_ADMISSION_WAIT_MS,
   resolveSharedAcpMax,
 } from "./start-gate.js";
-import{createTurnLiveTracker,turnOutputTokensFromSteps,turnRetryFromSteps}from"./live-tps.js";import{createSessionStateStore}from"./session-state.js";import{createPendingModels,PENDING_MODEL}from"./pending-model.js";import{createSummaryStateStore,isAgentIntroducedHead,isOrcaWorkerHead,isScheduledHead,resolveEffectiveContextWindow}from"./summary-db.js";import{createFileVersions}from"./file-versions.js";import{fileMtimeMs,historyMs,scanBrainIds}from"./history.js";import{nonDaemonShell,backgroundNotice,backgroundRow,backgroundStart,extractBackground,isFailedPlannerStep,isServerRestartNotice,toolName}from"./background.js";import{daemonBinary,mcpServers,contextOpening,fileTagPattern}from"./compat.js";import{MCP_SERVER_NAMES,wirePackageName}from"../../runtime-sdk/lib/compat.js";import{createHash,randomBytes}from"node:crypto";import{closeSync,constants,existsSync,fstatSync,lstatSync,mkdirSync,openSync,readdirSync,readFileSync,readSync,realpathSync,rmSync,statSync,writeFileSync}from"node:fs";import{homedir}from"node:os";import{isAbsolute,basename,join,resolve}from"node:path";import"node:sqlite";import{setTimeout as delay}from"node:timers/promises";import{pathToFileURL}from"node:url";import{createRuntime,installCurrent,interactionId,isPagePrompt,page,RpcError,snippet,summaryOf,verifyPackage}from"../../runtime-sdk/index.js";import{isAssistantDir,stateDir}from"../../runtime-sdk/lib/identity.js";import{AgyAcpClient,isPidDead,sanitizeCancelToken,sweepOrphanLaunchDirs}from"./acp.js";import{createCompatProbe,incompatibleError}from"./probe.js";import{readMediaImage}from"./media.js";import{discoverModels,EFFORT_SUFFIX,findConfiguredModel,isOrchestratorModel,mapModels,SIGNIN_TIMEOUT}from"./models.js";import{acpErrorLog,acpModelId,isAuthenticationRequired,isInlineMediaBudgetError,isInterruptedErrorText,nativeErrorStep,streamedErrorInfo,streamedNotFound}from"./errors.js";import{clearMediaBudget,GUARD_PLUGIN}from"./media-guard.js";import{credentialStampReader}from"./sign-in.js";import { usageAccountFromQuota } from "./usage.js";
+import{createTurnLiveTracker,turnOutputTokensFromSteps,turnRetryFromSteps}from"./live-tps.js";import{createSessionStateStore}from"./session-state.js";import{createPendingModels,PENDING_MODEL}from"./pending-model.js";import{createSummaryStateStore,isAgentIntroducedHead,isOrcaWorkerHead,isScheduledHead,resolveEffectiveContextWindow}from"./summary-db.js";import{createFileVersions}from"./file-versions.js";import{fileMtimeMs,historyMs,scanBrainIds}from"./history.js";import{nonDaemonShell,backgroundNotice,backgroundRow,backgroundStart,extractBackground,isFailedPlannerStep,isServerRestartNotice,toolName}from"./background.js";import{daemonBinary,mcpServers,contextOpening}from"./compat.js";import{MCP_SERVER_NAMES,wirePackageName}from"../../runtime-sdk/lib/compat.js";import{createHash,randomBytes}from"node:crypto";import{closeSync,constants,existsSync,fstatSync,lstatSync,mkdirSync,openSync,readdirSync,readFileSync,readSync,realpathSync,rmSync,statSync,writeFileSync}from"node:fs";import{homedir}from"node:os";import{isAbsolute,basename,join,resolve}from"node:path";import"node:sqlite";import{setTimeout as delay}from"node:timers/promises";import{pathToFileURL}from"node:url";import{createRuntime,installCurrent,interactionId,isPagePrompt,page,RpcError,snippet,summaryOf,verifyPackage}from"../../runtime-sdk/index.js";import{isAssistantDir,stateDir}from"../../runtime-sdk/lib/identity.js";import{AgyAcpClient,isPidDead,sanitizeCancelToken,sweepOrphanLaunchDirs}from"./acp.js";import{createCompatProbe,incompatibleError}from"./probe.js";import{readMediaImage}from"./media.js";import{discoverModels,EFFORT_SUFFIX,findConfiguredModel,isOrchestratorModel,mapModels,SIGNIN_TIMEOUT}from"./models.js";import{acpErrorLog,acpModelId,isAuthenticationRequired,isInlineMediaBudgetError,isInterruptedErrorText,nativeErrorStep,streamedErrorInfo,streamedNotFound}from"./errors.js";import{clearMediaBudget,GUARD_PLUGIN}from"./media-guard.js";import{credentialStampReader}from"./sign-in.js";import { usageAccountFromQuota } from "./usage.js";
 import { createUsageWindows } from "./usage-windows.js";
 import{API_KEY_METHOD,discoverProviderModels,geminiKeyMode,redactLog}from"./provider.js";import{AgyAcpPool,isNativeOAuthChannel,NativeOAuthRecovery,NATIVE_UNSET,normalizeChannel}from"./pool.js";import{isPolicyDir,parsePolicyVersion,POLICY_DIR_NAME,policyDigest,policyDirOf,policyDirsOf,policyTemplateKey,readPolicy,readPolicyMeta,removePolicy,splitPolicyChunks,splitPolicyNotes,SUPERVISION_ERROR_CODE,sweepOrphanPolicies,syncPolicy}from"./policy.js";import{buildInboxAgyArgs,GUEST_POLICY_ERROR_CODE,INBOX_ORIGIN,INBOX_PERMISSION_MODES,INBOX_POLICY_ERROR_CODE,isGuestToolAllowed,isInboxKnowledgeReadAllowed,isInboxOwnStepsReadAllowed,isInboxPersonaMcpAllowed,isInboxPersonaMcpEnvelope,isInboxToolPermissionDenied,isIsolatedPersonaMcpSchemaReadAllowed,normalizeGuestPolicy,normalizeInboxPolicy,removeInboxSettings,SAFE_TOKEN_RE,writeGuestSettings,writeInboxSettings}from"./inbox-policy.js";import{HUGE_TRANSCRIPT_READ_BYTES,agyModeToPersona,applyHandoffIdentities,captureTranscriptCursor,cleanAssistantText,cleanUserText,clearCheckpointIndexes,clearExtOutputSizeCache,clearItemsStateCache,completedReply,repeatedStreamTimeout,stalledContextError,externalOutputMetaOf,finishTurnDuration,forkReplyPosition,forkStepIndex,getCachedTranscriptSteps,getCheckpointIndex,getTranscriptRawCheckpoints,hasCachedItems,hasCachedTranscript,hydrateExternalSizesAsync,hydrateExternalSizesSync,insertTurnDuration,isCompactCommand,isObservedWake,isUpdateStepsTool,itemWeight,itemsStateCacheStats,LABEL,LIVE_TOOL_USE_ID,MAX_TRANSCRIPT_CACHE_BYTES,abortErr,beginHighWork,clearPagingBrain,makeWorkCtrl,mapElicitationAnswer,mapElicitationRequest,mapPermissionToolCall,markImmutableSteps,hasExternalOutput,nativeWorking,normalizePriority,personaModeToAgy,pinPagingBrain,promoteWorkCtrl,lookupCachedItem,PREFIX,protectActiveTranscript,protectBrainDir,readCheckpointSliceAsync,readTranscript,readTranscriptAsync,readTranscriptDeltaAsync,readTranscriptDeltaSync,releaseColdTranscriptCaches,rememberObservedWake,RUNTIME,saveCheckpointIndex,isSilentFinishTailNoise,silentFinishDisposition,captureStepIds,STEP_IDENTITY,copyStepSymbols,handoffReceiptKey,rememberHandoffIdentities,stepIdentity,stepWeight,stepsMaxSeq,stepsPrefixMatchesIds,stepsToItems,stepsToItemsAsync,stepsWeightRange,transcriptState,transcriptStateEvidence,transcriptStateFromEvidence,transcriptVersion,touchTranscriptRevision,verifiedTranscriptVersion,workspacePathOf}from"./map.js";const UNKNOWN_MODEL=/\bunknown model\b|\bmodel_not_found\b/i,SIGNED_IN_AGAIN="the Antigravity CLI signed in again",SIGN_IN_ERROR="agy reported a sign-in error",SIGNED_OUT=/\b(?:signed out|logged out|not signed in|not logged in|(?:log|sign)[ -]?in required|please (?:sign|log)[ -]?in|invalid_grant|re-?authenticat\w*|refresh[ _-]?token\b.*\b(?:expired|revoked|invalid)|(?:expired|revoked|invalid) refresh[ _-]?token|revoked\b.*\b(?:log[ -]?in|credentials?))\b/i,AUTO_REFUSAL_NOTICE="agy \u62D2\u7EDD\u4E86 Auto \u6A21\u5F0F\uFF0C\u5DF2\u6539\u7531 Persona \u81EA\u52A8\u6279\u51C6\u6743\u9650\u8BF7\u6C42",AUTO_MODE_REFUSAL=/\bauto(?:\s+mode)?\b.*\b(?:not available|unavailable|unsupported|disabled|not rolled out|sandbox)\b|\b(?:invalid|unknown|unsupported)\s+mode(?:\s*id)?\b/i,AGY_NO_AUTO_MODES=["default","acceptEdits","plan","bypassPermissions"],MODE_NOTICE_STEP="PERSONA_MODE_NOTICE",HISTORY_EPOCH=".persona-history-epoch",STEERED_INPUTS=".persona-steered-inputs",SESSION_MODE=".persona-permission-mode",SESSION_MODEL=".persona-model",PERSONA_DRIVEN=".persona-driven",PERSONA_TITLE=".persona-title",VALID_MODES=new Set(["default","acceptEdits","plan","auto","bypassPermissions"]),RUNTIME_ID_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/,LAUNCHER_RE=/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/,PREFIX_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/,ASSISTANT_FOR_RE=/^[A-Za-z_][A-Za-z0-9_-]*$/,newToken=()=>randomBytes(4).toString("hex");function previewTitle(preview){const line=cleanUserText(preview).split(/\s*\n/)[0];if(/^Content of \S+:$/.test(line)||contextOpening(line))return"";const chars=[...line];return chars.length>60?chars.slice(0,60).join("").trimEnd()+"\u2026":chars.join("")}
 const AGY_FAILED_STEP_STATUSES = new Set(["ERROR", "CANCELLED", "CANCELED", "CORTEX_STEP_STATUS_ERROR", "CORTEX_STEP_STATUS_CANCELLED", "CORTEX_STEP_STATUS_CANCELED"]);
@@ -1023,7 +1024,20 @@ function ownerlessAtWork(rawId, native = readConversationStates().get(rawId)) {
   if (options.remoteAgent || !native || !nativeWorking(native) || staleWorkingAt.has(rawId) || readStaleWorking(rawId) || hasLiveWork(pid) || queuedTurns.has(pid) ||
       archived.has(rawId) || acpOf(rawId)?.isSessionLoaded(rawId)) return;
   const writtenAt = work.activityAt(rawId, parseValidMs(native.last_modified_time), conversationDir(rawId));
-  if (writtenAt > 0) return { id: rawId, steps: native.step_count ?? -1, waits: native.status === "CASCADE_RUN_STATUS_IDLE", writtenAt };
+  if (writtenAt > 0) return { id: rawId, steps: native.step_count ?? -1, waits: native.status === "CASCADE_RUN_STATUS_IDLE", writtenAt, terminal: hadTerminal(rawId) };
+}
+// Whether a terminal opened a conversation once, or one that it is a subagent of: its agy leaves presence/<id>.lock behind.
+// true where that cannot be told: only a conversation that is its own root is known to have nobody above it.
+function hadTerminal(rawId) {
+  const states = readConversationStates(), line = new Set([rawId]);
+  for (const id of line) {
+    const native = states.get(id), raw = native && summaryDb(id).lineage(id, native.last_modified_time);
+    const parents = [nativeRowParentId(id, native), raw?.parentId, knownSubagentParents.get(id)].filter(Boolean);
+    if (!raw?.rootId || raw.rootId !== id && !parents.length || line.size > 32) return true;
+    if ([agyDir, conversationDir(id)].some(dir => existsSync(join(dir, "presence", `${id}.lock`)))) return true;
+    for (const above of [...parents, raw.rootId]) line.add(above);
+  }
+  return false;
 }
 function settleDead({ id, waits, steps, writtenAt }) {
   log(`persona: agy ${id} died at work: step ${steps}, written ${new Date(writtenAt).toISOString()}`);
@@ -4069,76 +4083,6 @@ function navHighlightToolKind(toolName) {
   return "";
 }
 
-const NAV_CLIPPED_NOTE_RE = /\n?…（已截断(?:，点开看全文)?，共 \d+ 字节）/g;
-const NAV_INDEX_META_RE = /<ADDITIONAL_METADATA\b[^<>]*>[\s\S]*?(?:<\/ADDITIONAL_METADATA>|$)/gi;
-const NAV_INDEX_FEEDBACK_RE = /<persona-view-errors\b[^<>]*>[\s\S]*?(?:<\/persona-view-errors>|$)/gi;
-const NAV_INDEX_REMINDER_RE = /<system-reminder\b[^<>]*>[\s\S]*?(?:<\/system-reminder>|$)/gi;
-const NAV_INDEX_COMMENT_RE = /<!--[\s\S]*?(?:-->|$)/g;
-const NAV_INDEX_PHOTO_RE = /<attached_images>[\s\S]*?(?:<\/attached_images>|$)/gi;
-const NAV_INDEX_FILE_RE = new RegExp(`<${fileTagPattern}\\b[^<>]*(?:>|$)(?:\\s*<\\/${fileTagPattern}>)?`, "gi");
-const NAV_INDEX_INLINE_IMG_RE = /!\[(?:[^\]!\r\n]|!(?!\[))*\](?:\([^\r\n)]*(?:\)|$)|\[[^\]\r\n]*\])|<img\b[^<>]*(?:>|$)/gi;
-const NAV_INDEX_DATA_IMG_RE = /\bdata:image\/[^\s<>'")]+/gi;
-const NAV_REPLY_PLACEHOLDERS = new Set(["no response requested", "(no content)", "no content", "[no content]"]);
-
-function safeSliceUtf16(s, maxLen) {
-  if (typeof s !== "string" || s.length <= maxLen) return s;
-  let end = maxLen;
-  const code = s.charCodeAt(end - 1);
-  if (code >= 0xD800 && code <= 0xDBFF) end--;
-  return s.slice(0, end);
-}
-
-function navExtractIndexProse(raw) {
-  if (typeof raw !== "string" || !raw.trim()) return "";
-  let cleaned = raw;
-  if (cleaned.includes("…（已截断")) cleaned = cleaned.replace(NAV_CLIPPED_NOTE_RE, "");
-  if (cleaned.includes("<")) {
-    const low = cleaned.toLowerCase();
-    if (low.includes("<additional_metadata")) cleaned = cleaned.replace(NAV_INDEX_META_RE, "");
-    if (low.includes("<persona-view-errors")) cleaned = cleaned.replace(NAV_INDEX_FEEDBACK_RE, "");
-    if (low.includes("<system-reminder")) cleaned = cleaned.replace(NAV_INDEX_REMINDER_RE, "");
-    if (low.includes("<attached_images>")) cleaned = cleaned.replace(NAV_INDEX_PHOTO_RE, "");
-    if (low.includes("-file")) cleaned = cleaned.replace(NAV_INDEX_FILE_RE, "");
-    if (cleaned.includes("<!--")) cleaned = cleaned.replace(NAV_INDEX_COMMENT_RE, "");
-  }
-  const lines = cleaned.split(/\r?\n/);
-  const kept = [];
-  let fenceChar = "";
-  let fenceLen = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trimStart();
-    if (!fenceChar) {
-      const m = /^(`{3,}|~{3,})/.exec(trimmed);
-      if (m) {
-        fenceChar = m[1][0];
-        fenceLen = m[1].length;
-        continue;
-      }
-      kept.push(lines[i]);
-    } else {
-      const closeRe = fenceChar === "`" ? /^`+\s*$/ : /^~+\s*$/;
-      if (closeRe.test(trimmed) && trimmed.trimEnd().length >= fenceLen) {
-        fenceChar = "";
-        fenceLen = 0;
-      }
-    }
-  }
-  let joined = kept.join("\n");
-  if (joined.includes("![") || joined.includes("<")) joined = joined.replace(NAV_INDEX_INLINE_IMG_RE, " ");
-  if (joined.includes(":")) joined = joined.replace(NAV_INDEX_DATA_IMG_RE, " ");
-  const prose = joined.replace(/\s+/g, " ").trim();
-  if (!prose) return "";
-  let end = prose.length;
-  while (end > 0 && ".。!！ ".includes(prose[end - 1])) end--;
-  return end <= 24 && NAV_REPLY_PLACEHOLDERS.has(prose.slice(0, end).toLowerCase()) ? "" : prose;
-}
-
-function boundNavAnswerText(raw, prose, maxLen) {
-  if (raw.length <= maxLen) return raw;
-  const head = safeSliceUtf16(raw, maxLen);
-  return navExtractIndexProse(head) ? head : safeSliceUtf16(prose, maxLen);
-}
-
 function splitWindowItems(prefixItems, fullItems, fallbackCount) {
   if (!prefixItems.length) return fullItems;
   const lastBase = prefixItems[prefixItems.length - 1];
@@ -5078,6 +5022,12 @@ const appendPollStamps=new Map,appendPollStats={checks:0,skips:0};function appen
     }
     if(status==="unknown"){const reason=statesFailed?"read_failed":state.reason;unknown.set(reason,(unknown.get(reason)||0)+1),!statesFailed&&reason==="summary_not_idle"&&native?.status&&noteUnrecognizedSummaryStatus(native.status)}const given=sessionTitles.get(rawId)||native?.title||summary?.Title,prompted=!given&&previewTitle(summary?.Preview),title=given||prompted||(cwd?basename(cwd):displayName),modeInfo=sessionModes.get(rawId),foreground=activeTurns.get(pid)?.turn,failure=promptFailures.get(rawId);if(failure&&!foreground?.yielded&&failure.input!==listedInputKey){isSameFailedTurnInput(rawId,failure)?failure.input=listedInputKey:promptFailures.delete(rawId)}const usage=parsed.usage,activeModel=sessionModels.get(rawId),recordedWindow=!activeModel||!usage?.model||activeModel.toLowerCase()===usage.model.toLowerCase()?usage?.contextWindow:0,acp=acpOf(rawId)??pooledAcp(rawId),reportedWindow=acp?.loadedSessions.get(rawId)?.contextWindow||sessionWindows.get(rawId),effectiveMeta=options.remoteAgent===!0||recordedWindow>0||!(reportedWindow>0||effectiveContextTokens>0)?void 0:summaryDb(rawId).contextMeta(rawId),contextWindow=recordedWindow||resolveEffectiveContextWindow(reportedWindow,effectiveMeta,activeModel,usage?.model),parentRaw0=personaSessions.has(rawId)?"":nativeParentId(rawId,native,lineage),subagent=isNativeSubagent(rawId,native,meta,subHead,cwd,lineage),agentIntro=isAgentIntro(rawId,native,meta,subHead,cwd,lineage)||orcaWorker,parentRaw=subagent?parentRaw0:"",rootRaw=subagent&&lineage?.rootId&&lineage.rootId.toLowerCase()!==rawId.toLowerCase()&&lineage.rootId.toLowerCase()!==parentRaw.toLowerCase()?lineage.rootId:"";subagent&&assistants.delete(pid);const row={session_id:pid,starting:deferredStarts.has(rawId)||void 0,...personaSessions.has(rawId)?{started_by_persona:!0}:{},...nativeConversation(rawId,cwd)?{agy_native:!0}:{},
       agy_acp_active:hasLiveWork(pid)||!!(acp?.proc&&acp.isSessionLoaded(rawId)),title,...manualTitles.has(rawId)?{title_manual:!0,title_source:"manual"}:prompted?{title_source:"prompt"}:{},cwd:cwd||home,status,compaction:foreground?.compaction,updated_at:new Date(effectiveMtimeMs).toISOString(),rev:Math.max(1,parsed.toSeq),last_text:hasTranscript||hasSteps?parsed.lastText:snippet(summary?.Preview||""),model:activeModel||usage?.model||void 0,launcher:launcherName,agent_label:displayName,...parsed.plan?{plan:parsed.plan}:{},...sessionBackground(rawId,bg,native,status),...effectiveContextTokens>0?{context_tokens:effectiveContextTokens}:{},...contextWindow>0?{context_window:contextWindow}:{},...usage?.outputTokens>0?{output_tokens:usage.outputTokens}:{},...agentIntro?{agent_introduced:!0}:{},...orcaWorker||subagent?{is_subagent:!0,...parentRaw?{parent_session_id:toPersonaId(parentRaw)}:{},...rootRaw?{root_session_id:toPersonaId(rootRaw)}:{}}:{},...foreground?.yielded?failure?.fields:!running&&(parsed.turnError||promptFailures.get(rawId)?.fields)};cwd&&(row.space_id=cwd,row.space_name=basename(cwd));const effMode=effectiveModeOf(rawId),observedMode=modeInfo?.mode;effMode&&effMode!=="default"&&(row.permission_mode=effMode),observedMode&&(row.observed_mode=observedMode),modeInfo?.effort&&(row.effort=modeInfo.effort);const pendingModel=pendingModels.get(rawId);pendingModel&&(row.pending_model=pendingModel);const caps=sessionCapabilitiesOf(rawId,!subagent&&isAssistant(rawId,void 0,cwd));unsendable?(row.capabilities={...caps||{},read:!0,send:!1},row.read_only_reason="session_unreadable"):caps&&(row.capabilities=caps);!unsendable&&!subagent&&!isGuestSession(rawId)&&!isInboxSession(rawId)&&(row.capabilities={...row.capabilities,model_queue:!0});
+    // An old receipt cannot match a later claim, even in the same session.
+    const restartHash = personaSessions.get(rawId)?.restart_input_hash;
+    if (!options.remoteAgent && !running && !unsendable && row.capabilities &&
+        typeof restartHash === "string" && /^[a-f0-9]{64}$/.test(restartHash)) {
+      row.capabilities = { ...row.capabilities, restart_input_hash: restartHash };
+    }
     if (!options.remoteAgent && acp?.proc && acp.ready && !acp.recycling && acp.isSessionLoaded(rawId) &&
         !hasLiveWork(pid) && !queueHead(pid) && !nativeCuts.has(rawId) &&
         (status === "idle" || status === "done") && !permissionAsks.get(rawId)?.size && !pendingModels.waiting(rawId) &&
@@ -5860,6 +5810,7 @@ async function sendTurn(params, preserveLatest = false, policyFollowUpCount = 0)
     case "waiting": return queuedReceipt();
     case "uncertain": throw queueRejected(pid, "send", "pending_dispatch", unconfirmedQueue());
     case "confirmed": return {};
+    case "dismissed": throw new RpcError("conversation input dismissed", "input_dismissed", { delivered: "none" });
     case "withdrawn": throw new RpcError("request cancelled", "cancelled");
   }
   const onlyRunning = params.compaction_generation || params.require_idle || params.require_compaction_generation;
@@ -5890,7 +5841,10 @@ async function sendTurn(params, preserveLatest = false, policyFollowUpCount = 0)
       if (runner.setupPending) return runner.pendingSteers.push(entry), {};
     }
     const ready = release && !waiting && promiseForEntry(entry);
-    if (!ready) entry.input = acceptedInput(rawId, entry);
+    if (!ready) {
+      entry.input = acceptedInput(rawId, entry);
+      if (params.once_id) entry.input.waitingOnly = true;
+    }
     const autoDrain = !runner && waiting?.parkedBeforeWrite && !waiting.recovered && !hasLiveWork(pid) && !isNativeBusy(rawId);
     replaceQueue(pid, [...queue, entry]);
     if (autoDrain) {
@@ -6168,7 +6122,21 @@ turn.failed=!0,turn.signInReplaced=err?.signInReplaced===!0,turn.signInReplaced|
 };
 const finish = () => {try{    wasCancelled=turn.cancelled||cancelling.has(rawId);
     if (compactPrompted) invalidateMcpForTurn();
-    const finishNative=turn.exportedBaseMax!==void 0||turn.failed?nativeStateOf(rawId):void 0;if(clearTimeout(turn.thoughtTimer),turn.thoughtTimer=void 0,clearInterval(turn.pollTimer),wasCancelled=turn.cancelled||cancelling.has(rawId),(promptTurns.get(pid)===turn||activeTurns.get(pid)?.turn===turn)&&cancelling.delete(rawId),stopped&&!wasCancelled&&turn.ownerMarked&&nativeWorking(finishNative)){cutByStop.add(rawId)}else if(turn.failed||((wasCancelled||turn.gateStopped||nativeWorking(finishNative)&&finishNative.status!=="CASCADE_RUN_STATUS_IDLE")&&turn.exportedBaseMax!==void 0||turn.signInReplaced)){const crashedChild=turn.childPid||acp?.proc?.pid,isCrash=turn.failed&&(!acp?.proc||!acp.isSessionLoaded(rawId)||crashedChild>0&&pidDead(crashedChild));markStaleWorking(rawId,finishNative?.step_count,isCrash?{crashed:!0,childPid:crashedChild}:void 0)}else if(turn.ownerMarked&&!staleWorkingAt.has(rawId)){clearStaleWorking(rawId)}withdrawPermissionAsks(rawId,"the turn ended");const missingSteers=!stopped&&!archived.has(rawId)&&finishSteerInputs(rawId,pid,turn);const expectReply=!!turn.streamingText.trim(),rollbackEarly=earlyPrepared&&!prepared||entry.input&&!continuation&&!turn.written;rollbackEarly&&(turn.liveSteps.length=0,turn.clientMsgId&&sentMsgIds.get(`${rawId}:${turn.inputCount}`)?.clientMsgId===turn.clientMsgId&&(sentMsgIds.delete(`${rawId}:${turn.inputCount}`),bumpSentMsgVersion(rawId)));let awaitExport=!1;if(!rollbackEarly&&!stopped&&!archived.has(rawId)&&turn.exportedBaseMax!==void 0){
+    const finishNative=turn.exportedBaseMax!==void 0||turn.failed?nativeStateOf(rawId):void 0;if(clearTimeout(turn.thoughtTimer),turn.thoughtTimer=void 0,clearInterval(turn.pollTimer),wasCancelled=turn.cancelled||cancelling.has(rawId),(promptTurns.get(pid)===turn||activeTurns.get(pid)?.turn===turn)&&cancelling.delete(rawId),stopped&&!wasCancelled&&turn.ownerMarked&&nativeWorking(finishNative)){
+      cutByStop.add(rawId);
+      // Only an owned prompt still at work when this local companion stopped
+      // can attest a restart. Never infer it from an idle row or a dead PID.
+      if (!options.remoteAgent && turn.written && !turn.promptSettled && !turn.latestPromptEndedAt &&
+          (finishNative.status === "CASCADE_RUN_STATUS_RUNNING" || finishNative.status === "CASCADE_RUN_STATUS_BUSY") &&
+          !turn.pendingDetach && !turn.streamedError && !turn.emptyResponse &&
+          !turn.gateStopped && !turn.yielded && turn.clientMsgId?.startsWith("turn-resume:")) {
+        try {
+          persistPersonaSession(rawId, { restart_input_hash: promptTextDigest(turn.clientMsgId) });
+        } catch {
+          log("could not record interrupted continuation");
+        }
+      }
+    }else if(turn.failed||((wasCancelled||turn.gateStopped||nativeWorking(finishNative)&&finishNative.status!=="CASCADE_RUN_STATUS_IDLE")&&turn.exportedBaseMax!==void 0||turn.signInReplaced)){const crashedChild=turn.childPid||acp?.proc?.pid,isCrash=turn.failed&&(!acp?.proc||!acp.isSessionLoaded(rawId)||crashedChild>0&&pidDead(crashedChild));markStaleWorking(rawId,finishNative?.step_count,isCrash?{crashed:!0,childPid:crashedChild}:void 0)}else if(turn.ownerMarked&&!staleWorkingAt.has(rawId)){clearStaleWorking(rawId)}withdrawPermissionAsks(rawId,"the turn ended");const missingSteers=!stopped&&!archived.has(rawId)&&finishSteerInputs(rawId,pid,turn);const expectReply=!!turn.streamingText.trim(),rollbackEarly=earlyPrepared&&!prepared||entry.input&&!continuation&&!turn.written;rollbackEarly&&(turn.liveSteps.length=0,turn.clientMsgId&&sentMsgIds.get(`${rawId}:${turn.inputCount}`)?.clientMsgId===turn.clientMsgId&&(sentMsgIds.delete(`${rawId}:${turn.inputCount}`),bumpSentMsgVersion(rawId)));let awaitExport=!1;if(!rollbackEarly&&!stopped&&!archived.has(rawId)&&turn.exportedBaseMax!==void 0){
         const exported = exportedTranscriptOf(rawId);
         reconcileTurnInput(rawId, turn, exported);
         const cat=wasCancelled&&!expectReply&&!turn.pendingDetach&&!turn.cancelUnconfirmed&&cancelledAfterToolsWithoutReply(turn,exported.steps.filter((s,i)=>(s.step_index??i)>turn.exportedBaseMax)),ce=cat?cancelledAfterToolsTurnError():void 0;
@@ -6400,6 +6368,9 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
       }
     },
   });
+  // A returned prompt wins over a stale RUNNING summary, even when
+  // shutdown skips the usual end-of-turn bookkeeping below.
+  turn.promptSettled = !!(nativeResult || semantic);
   // Cut before the export had it: it may have been read, so it stays in the queue as unconfirmed, for the user.
   if (nativeResult?.stopReason === "cancelled" && turn.cutFor && !turn.discardPending) {
     await awaitExported(rawId, turn);
@@ -6420,6 +6391,9 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
   }
   if (recovery && !replaySent && (recoveryBlocked() || recoveryOptionsChanged(recovery.options))) throw recovery.error;
   let result = nativeResult;
+  if (isAttestedGuestAcp(acp) && guestPolicyFor(rawId, params.guest_policy)?.kind === "meeting") {
+    turn.silentMeetingUpdate = silentMeetingUpdate(params.text || "", turn.clientMsgId);
+  }
   const retry = pin || recovery || steered || continuation ? undefined : await retryPrompt(rawId, turn, {
     result, failure, cancelled: () => turn.yielded || cancelled(), allowAuthRetry: attempt === 0, closeError: () => acp.closeError,
     blocked: () => {

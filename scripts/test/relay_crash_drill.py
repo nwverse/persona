@@ -31,16 +31,18 @@ ASSISTANT = ROOT / "server/internal/assistant"
 # touched): what is out, the file, the text, what stands there instead, the drills that must notice, what they say.
 PROOFS = [
     ("the look in the transcript before a second try", "relay_once.go",
-     "func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {\n",
-     "func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {\n\tif to != \"\" {\n\t\treturn false, nil\n\t}\n",
+     "func scanRelay(s *Service, machine, to string, msg *relayMsg) (bool, error) {\n",
+     "func scanRelay(s *Service, machine, to string, msg *relayMsg) (bool, error) {\n\tif to != \"\" {\n\t\treturn false, nil\n\t}\n",
      "TestMatrix/(approval|message)/2b", "arrived 2 time(s), today it is 1"),
     ("the save of a try before it is sent", "relay_once.go",
      "\tq[0] = msg\n\terr := s.saveRelayLocked()\n", "\tq[0] = msg\n\terr := error(nil)\n",
      "TestMatrix/(approval|message)/2b", "arrived 2 time(s), today it is 1"),
-    ("the save of an approval result in the queue", "approvaldurable_wire.go",
-     "\tif err := s.saveRelayLocked(); err != nil {\n\t\t// The journal still owns this result.",
-     "\tif err := error(nil); err != nil {\n\t\t// The journal still owns this result.",
+    ("the save of an approval result in the queue", "conversation/relay/enqueue.go",
+     "\tif b.Save() != nil {\n\t\tb.SetQueue(queue)\n\t\treturn false, false\n", "\tif false {\n\t\tb.SetQueue(queue)\n\t\treturn false, false\n",
      "TestUnsavedApprovalIsLost", "arrived 0 time(s), today it is 1"),
+    ("the wording of a second send, which asks for no retry", "approvaldurable_wire.go",
+     "\t\tmsg.Text = approvaldurable.RepeatedResultText(id, msg.Text, msg.Continuation)\n", "",
+     "TestContinuationArrivesTwice", "arrived 2 time(s), today it is 1"),
 ]
 
 

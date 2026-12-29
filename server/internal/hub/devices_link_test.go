@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -517,29 +518,52 @@ func TestDeviceErrorsKeepWhatMayHaveBeenDone(t *testing.T) {
 	}
 }
 
-// A machine the manager shows as before its restart (warm) is online for the apps, but not connected: the hub's
-// self-update waits for its node to be back, and only then has the nodes updated.
+// A machine the manager shows as before its restart (warm) is online for the apps, and the manager reports it Connected
+// (#5356), but the hub's self-update waits until its node is really back: WarmUntil is zero then.
 func TestAWarmMachineIsNotConnectedYet(t *testing.T) {
 	h := newTestHub(t)
 	report := func(s devicewire.State) {
 		s.Machine.ID, s.Machine.Name, s.Machine.Kind = "box", "Box", "ssh"
 		h.applyDeviceStates(devicewire.States{Machines: []devicewire.State{s}})
 	}
-	report(devicewire.State{Machine: proto.Machine{Online: true}, WarmUntil: time.Now().Add(time.Minute)})
+	report(devicewire.State{Machine: proto.Machine{Online: true}, Connected: true, WarmUntil: time.Now().Add(time.Minute)})
+	connection := func() updateprogram.NodeConnection { n, _ := (hubActivity{h}).NodeConnection("box"); return n }
+	away, back := updateprogram.NewNodeConnection("box", kindSSH, false), updateprogram.NewNodeConnection("box", kindSSH, true)
 	m := h.machineByID("box")
 	if !m.snapshot().Online {
 		t.Fatal("the apps see a warm machine as before the restart")
 	}
-	if got := (hubActivity{h}).Offline([]string{"box"}); len(got) != 1 {
-		t.Fatalf("a warm machine counts as back: %v", got)
+	if got := connection(); got != away {
+		t.Fatalf("a warm machine must wait for the node: %v", got)
 	}
 	report(devicewire.State{Machine: proto.Machine{Online: true}, Connected: true, ConnectedAt: time.Now()})
-	if got := (hubActivity{h}).Offline([]string{"box"}); len(got) != 0 || !m.snapshot().Online {
+	if got := connection(); got != back || !m.snapshot().Online {
 		t.Fatalf("its node back: offline %v", got)
 	}
 	report(devicewire.State{Machine: proto.Machine{Online: false}})
-	if m.snapshot().Online || len((hubActivity{h}).Offline([]string{"box"})) != 1 {
+	if m.snapshot().Online || connection() != away {
 		t.Fatal("its node gone")
+	}
+}
+
+// A computer switching from SSH to Link counts for what its manager reports: the Hub's entry changes first.
+func TestUpdateReadsTheReportedConnectionKind(t *testing.T) {
+	h := newTestHub(t)
+	h.cfg.Machines = []MachineConfig{{ID: "box", Kind: kindLink}}
+	h.startDevices(t.Context())
+	check := func(kind string, on bool) {
+		t.Helper()
+		if got, ok := (hubActivity{h}).NodeConnection("box"); !ok || got != updateprogram.NewNodeConnection("box", kind, on) {
+			t.Fatalf("got %+v, %t, want %s connected %t", got, ok, kind, on)
+		}
+	}
+	check(kindLink, false)
+	for _, kind := range []string{kindSSH, kindLink} {
+		h.applyDeviceStates(devicewire.States{Machines: []devicewire.State{{Machine: proto.Machine{ID: "box", Kind: kind}, Connected: true}}})
+		check(kind, true)
+	}
+	if _, ok := (hubActivity{h}).NodeConnection("removed"); ok {
+		t.Fatal("waited for a computer that is no longer configured")
 	}
 }
 

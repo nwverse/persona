@@ -73,7 +73,7 @@ func (s *Service) hydrateTodoRolePipelines(ctx context.Context, list []listedTod
 	if !s.rolePipelineOn(ctx) {
 		return nil
 	}
-	_, err := s.todoFactsOf(ctx, list, s.location(ctx), s.todoViewNow())
+	_, err := s.todoFactsOf(ctx, list, s.location(ctx), s.viewBook.Now())
 	return err
 }
 
@@ -538,7 +538,7 @@ func (s *Service) readRolePipelineTask(ctx context.Context, id string, doc *assi
 	ids, _ := s.todoDetailNeighborhood(id, false)
 	unavailable := rolepipeline.TaskFacts{ReadFailed: true}
 	// The list tolerates an unavailable decision ledger by omitting asks. An action cannot.
-	if _, readable, _ := s.askCopyReadable(id); !ok || ids == nil || !readable {
+	if _, readable, _ := s.accept.Read(id); !ok || ids == nil || !readable {
 		return unavailable, nil
 	}
 	legacy := !rolepipeline.TaskRoute(ctx)
@@ -566,6 +566,7 @@ func (s *Service) rolePipelineRouteHost() rolepipeline.RouteHost {
 	h := rolepipeline.NewRouteHost()
 	h.HandleTodoAndTaskFn = s.handleTodoAndTask
 	h.HandleFn = s.handle
+	h.HandleTaskFn = s.handleTask
 	h.FullRoleFn = fullRole
 	h.EnabledFn = s.rolePipelineOn
 	h.LoadFn = s.loadRolePipeline
@@ -926,7 +927,7 @@ func (h personalHost) CheckRecovered(ctx context.Context, ss assistantwire.RoleP
 	if err != nil || confirmed == nil {
 		return err
 	}
-	if ss.Cwd != taskRunDir(*confirmed) || string(ss.MachineID) != confirmed.Machine {
+	if !rolepipeline.SameStagePath(ss.Cwd, taskRunDir(*confirmed)) || string(ss.MachineID) != confirmed.Machine {
 		return permconfirm.ErrExecutionPermissionChanged
 	}
 	sess, _ := h.s.nodeSession(string(ss.MachineID), string(ss.SessionID))

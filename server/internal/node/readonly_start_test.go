@@ -3,13 +3,17 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,22 +33,20 @@ func mustNoErr(t *testing.T, err error) {
 }
 
 // boundPanes is a pane book with just these bindings, pane → session.
-func boundPanes(saved map[string]string) (b panes.PaneBook) { b.RestoreMissing(saved); return b }
+func boundPanes(saved map[string]string) panes.PaneBook { return panes.SeededForTest(saved, nil, nil) }
 
 // boundTo is the session the node has bound to pane, "" for none.
 func boundTo(n *Node, pane string) string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.panes.Session(pane)
+	return n.panes.View().Session(pane)
 }
 
 func bindReadonlyReport(t *testing.T, n *Node, pane, session string) string {
 	n.mu.Lock()
-	n.panes.Bind(n.paneGrantsLocked(), pane, session)
+	n.panes.Bind(n.paneGrants(), pane, session)
 	n.mu.Unlock()
 	tok, err := n.issueReadonlyReports()
 	mustNoErr(t, err)
-	n.bindReadonlyReports(tok, pane, session)
+	n.panes.BindGrant(n.paneGrants(), tok, pane, session)
 	return tok
 }
 
@@ -144,7 +146,7 @@ func requireReadonlyReportGrant(t *testing.T, n *Node, token, session, mode stri
 		}
 		return
 	}
-	grant, ok := n.readonlyRegistry().Grant(token)
+	grant, ok := n.readonlyReports.Make().Grant(token)
 	if len(token) != 64 || !ok || grant.Session() != session || grant.Pane() == "" || grant.Ready() != nil {
 		t.Fatal("the terminal start did not receive a bound reporting grant")
 	}
@@ -181,7 +183,7 @@ func TestReadonlyReportingWorkerMCP(t *testing.T) {
 	n, hub := runtimeNode(t)
 	n.bin = os.Args[0]
 	const workerSession = "50000000-0000-4000-8000-000000000001"
-	n.agents = map[string]host.Agent{workerSession: {Agent: "codex", PaneID: "w1:p2"}}
+	seedLiveAgents(n, map[string]host.Agent{workerSession: {Agent: "codex", PaneID: "w1:p2"}})
 	token := bindReadonlyReport(t, n, "w1:p2", workerSession)
 	relayed := make(chan string, 4)
 	hub.mu.Lock()
@@ -264,14 +266,174 @@ func TestReadonlyReportingWorkerMCP(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(readonlyHome, "report-outbox")); !os.IsNotExist(err) {
 		t.Fatalf("worker needed a writable report outbox: %v", err)
 	}
-	n.mu.Lock()
-	n.panes.Relabel("w1:p2", "50000000-0000-4000-8000-000000000002") // as a scan does: the sweep ends the grant
-	n.agents = map[string]host.Agent{"50000000-0000-4000-8000-000000000002": {Agent: "codex", PaneID: "w1:p2"}}
-	n.mu.Unlock()
+	relabelPane(n, "w1:p2", "50000000-0000-4000-8000-000000000002") // as a scan does: the sweep ends the grant
+	seedLiveAgents(n, map[string]host.Agent{"50000000-0000-4000-8000-000000000002": {Agent: "codex", PaneID: "w1:p2"}})
 	_, err = n.issueReadonlyReports()
 	mustNoErr(t, err)
-	if n.readonlyReports.Has(token) {
+	if n.readonlyReports.Get().Has(token) {
 		t.Fatal("a pane reused by another identified Codex session kept its old reporting grant")
+	}
+}
+
+// sweepNode is a node with a grant for the session that an Orca pane's title names. row is that pane: its host names a
+// thread that has no rollout, which only resolving the row looks for in the second Codex home. look runs at each look
+// there.
+func sweepNode(t *testing.T, look func(*Node)) (n *Node, row host.Agent, token, home string) {
+	t.Helper()
+	n = remoteTestNode(t)
+	writeThread(t, n.home, remoteRaw, n.home, "hi")
+	writeFile(t, filepath.Join(n.home, ".codex", "session_index.jsonl"), `{"id":"`+remoteRaw+`","thread_name":"Named"}`+"\n")
+	root := t.TempDir()
+	writeThread(t, root, remoteOther, n.home, "hi")
+	home = canonicalCodexHome(filepath.Join(root, ".codex"), n.home)
+	n.configureCodex(proto.CodexConfig{Homes: []string{home}})
+	n.hosts = host.NewRegistry(newSetHost(host.Orca), newSetHost(host.Botmux))
+	glob := rolloutGlob
+	t.Cleanup(func() { rolloutGlob = glob })
+	rolloutGlob = func(pattern string) ([]string, error) {
+		if strings.HasPrefix(pattern, home) {
+			look(n)
+		}
+		return glob(pattern)
+	}
+	row = host.Agent{Agent: "codex", PaneID: orcaPane, Cwd: n.home, AgentStatus: proto.StatusIdle, Title: "Named | repo",
+		AgentSession: &host.AgentSession{Kind: "id", Value: "0a000000-0000-4000-8000-0000000000f1"}}
+	return n, row, bindReadonlyReport(t, n, orcaPane, remoteRaw), home
+}
+
+// A sweep resolves its Codex rows, which looks for files, before it takes n.mu. It still ends the grant of a pane that
+// runs another thread.
+func TestReadonlySweepResolvesBeforeTheNodeLock(t *testing.T) {
+	for name, sweep := range map[string]func(*Node, host.Agent){
+		"scan":          func(n *Node, row host.Agent) { n.setAgents([]host.Agent{row}) },
+		"hosts removed": func(n *Node, _ host.Agent) { n.detachHostViews([]string{host.Tern}) },
+		"botmux off":    func(n *Node, _ host.Agent) { n.useBotmux(false, false) },
+		"grant issued":  func(n *Node, _ host.Agent) { _, _ = n.issueReadonlyReports() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			looks, held, home := 0, 0, ""
+			var row host.Agent
+			n, row, token, home := sweepNode(t, func(n *Node) {
+				n.panes.View() // does not return when the panes' lock is held
+				if looks++; !n.mu.TryLock() {
+					held++
+					return
+				}
+				n.mu.Unlock()
+				if looks == 1 { // found there, the thread is looked for again each time its row is resolved
+					writeFile(t, strings.Replace(rolloutPath(home, remoteOther), remoteOther, row.SessionID(), 1), "")
+				}
+			})
+			if name != "scan" {
+				seedLiveAgents(n, map[string]host.Agent{remoteRaw: row})
+			}
+			sweep(n, row)
+			if looks == 0 || held != 0 || n.readonlyReports.Get().Has(token) {
+				t.Errorf("%d looks for the row's thread, %d of them under n.mu; granted still: %v", looks, held, n.readonlyReports.Get().Has(token))
+			}
+		})
+	}
+}
+
+// A grant is issued after a sweep, and with n.mu free while the node's binary is opened: the pipe in its place holds that
+// up until the test has n.mu.
+func TestReadonlyGrantIsIssuedOutsideTheNodeLock(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("only Linux opens the binary a grant is issued for")
+	}
+	n, _ := testNode(t)
+	left := bindReadonlyReport(t, n, herdrPane, sidA)
+	seedLiveAgents(n, map[string]host.Agent{sidB: {Agent: "codex", PaneID: "w1:p9"}})
+	n.bin = filepath.Join(t.TempDir(), "personad")
+	mustNoErr(t, exec.Command("mkfifo", n.bin).Run())
+	issued := make(chan error, 1)
+	go func() { defer close(issued); _, err := n.issueReadonlyReports(); issued <- err }()
+	open := sync.OnceValue(func() *os.File { f, _ := os.OpenFile(n.bin, os.O_RDWR, 0); return f })
+	t.Cleanup(func() {
+		f := open()
+		for range issued {
+		}
+		_ = f.Close()
+	})
+	waitFor(t, "the sweep before the grant", func() bool { return !n.readonlyReports.Get().Has(left) })
+	waitFor(t, "n.mu while the binary is not open", n.mu.TryLock)
+	open()
+	err := errors.New("issuing still waits for n.mu")
+	select {
+	case err = <-issued:
+	case <-time.After(10 * time.Second):
+	}
+	n.mu.Unlock()
+	mustNoErr(t, err)
+}
+
+// Only issuing makes a node's registry: a node that swept and never issued does not call another process's token stale.
+func TestReadonlySweepMakesNoRegistry(t *testing.T) {
+	n, _ := testNode(t)
+	req := sockRequest{Kind: "mcp.call", Name: "a2a_report", ReadonlyReportToken: strings.Repeat("ab", 32)}
+	for _, want := range []string{"invalid read-only report grant", readonlyreport.StaleRestartMessage()} {
+		n.setAgents(nil)
+		if got := n.readonlyReportRPC(t.Context(), req); !reflect.DeepEqual(got, readonlyreport.FailureResult(req.Kind, want)) {
+			t.Fatalf("answer %+v, want %q", got, want)
+		}
+		_, err := n.issueReadonlyReports()
+		mustNoErr(t, err)
+	}
+}
+
+// A waiting pane gets its thread while a scan resolves its rows. The scan lists the thread the pane is bound to now, a
+// row it has not resolved, and leaves the grant that moved with the pane.
+func TestReadonlyGrantOfAPaneBoundDuringAScanStays(t *testing.T) {
+	w := panes.NewWait("c0de0000-0000-4000-8000-0000000000f2", herdrPane, "/w", time.Now(), false, "")
+	thread := ""
+	n, row, _, home := sweepNode(t, func(n *Node) {
+		n.panes.Promote(n.paneGrants(), w, thread, time.Now())
+	})
+	thread = n.registerCodex(home, remoteOther, rolloutPath(home, remoteOther))
+	token, err := n.issueReadonlyReports()
+	mustNoErr(t, err)
+	n.panes.AddWait(n.paneGrants(), w, token)
+	n.setAgents([]host.Agent{row, {Agent: "codex", PaneID: herdrPane, Cwd: "/w", AgentStatus: proto.StatusIdle,
+		AgentSession: &host.AgentSession{Kind: "id", Value: remoteOther}}})
+	g, granted := n.readonlyReports.Get().Grant(token)
+	if a, _ := n.agent(thread); a.PaneID != herdrPane || boundTo(n, herdrPane) != thread || !granted || g.Session() != thread {
+		t.Fatalf("the scan lists %+v for %s, bound to %s; grant %+v, %v", a, thread, boundTo(n, herdrPane), g, granted)
+	}
+}
+
+// The scan that misses a session ends its grant, and the session's return to the pane does not bring it back. A host
+// that does not answer leaves the grants of its panes waiting; one that is no host any more does not.
+func TestReadonlyGrantsFollowTheHostsThatAnswer(t *testing.T) {
+	n, herdr, orca, _ := setNode(t)
+	codex := func(pane, id string) host.Agent {
+		return host.Agent{Agent: "codex", PaneID: pane, AgentStatus: proto.StatusIdle, AgentSession: &host.AgentSession{Kind: "id", Value: id}}
+	}
+	herdr.agents, orca.err = []host.Agent{codex(herdrPane, sidShared)}, errors.New("no answer")
+	scan := func() { t.Helper(); mustNoErr(t, n.refreshHosts(t.Context())) }
+	scan()
+	left, waits := bindReadonlyReport(t, n, herdrPane, sidShared), bindReadonlyReport(t, n, orcaPane, sidOnly)
+	if scan(); !n.readonlyReports.Get().Has(left) || !n.readonlyReports.Get().Has(waits) {
+		t.Fatal("a scan ended the grant of a session still there, or of a host that did not answer")
+	}
+	herdr.agents = nil
+	if scan(); n.readonlyReports.Get().Has(left) || !n.readonlyReports.Get().Has(waits) {
+		t.Fatal("the session that left kept its grant, or the host that did not answer lost one")
+	}
+	herdr.agents = []host.Agent{codex(herdrPane, sidShared)}
+	if scan(); n.readonlyReports.Get().Has(left) {
+		t.Fatal("the grant came back with its session")
+	}
+	n.hosts.Set(append(n.hosts.All(), newSetHost(host.Botmux))...)
+	seedHostAnswer(n, host.Botmux, 1, nil, nil)
+	off := bindReadonlyReport(t, n, "botmux:"+sidA, sidA)
+	if n.useBotmux(false, false); n.readonlyReports.Get().Has(off) || !n.readonlyReports.Get().Has(waits) {
+		t.Fatal("botmux off kept the grant of its pane, or ended one of a host that did not answer")
+	}
+	kept := true // as the switch ends the terminals, before the scan for its new list, which sweeps too
+	n.setTermStream(sidA, newTestStream(func() { kept = n.readonlyReports.Get().Has(waits) }, nil))
+	mustNoErr(t, n.useEngineChoice(t.Context(), proto.EngineChoice{Hosts: []string{}}))
+	if n.engLists.Wait(); kept {
+		t.Fatal("a switch of every host kept a grant of the old ones")
 	}
 }
 
@@ -447,9 +609,7 @@ func TestReadOnlyCodexLiveResumeWithoutLocalRollout(t *testing.T) {
 	shellLaunchers(t)
 	n, hh, oh := startNode(t)
 	cwd := t.TempDir()
-	n.mu.Lock()
-	n.agents[startThread] = host.Agent{Agent: "codex", Cwd: cwd, PaneID: "w1:p1", AgentStatus: proto.StatusIdle}
-	n.mu.Unlock()
+	seedLiveAgent(n, startThread, host.Agent{Agent: "codex", Cwd: cwd, PaneID: "w1:p1", AgentStatus: proto.StatusIdle})
 	if path := n.codexPath(startThread); path != "" {
 		t.Fatalf("fixture unexpectedly has a local rollout: %q", path)
 	}
