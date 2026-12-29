@@ -241,13 +241,13 @@ func (b *Book) NeedsYouCounts() (count, unread int, hasOpenHandoffs bool) {
 	return count, unread, hasOpenHandoffs
 }
 
-// ExistingIDs reports which of ids are currently in the live book.
+// ExistingIDs reports which of ids the book has, counting the items the running round started.
 func (b *Book) ExistingIDs(ids []string) map[string]bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	found := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		found[id] = b.items[id] != nil
+		found[id] = b.Has(id)
 	}
 	return found
 }
@@ -313,7 +313,7 @@ func (b *Book) DetailJSON(id string) ([]byte, bool) {
 	if it == nil {
 		return nil, false
 	}
-	c := *it
+	c := it.ExtensionSlotCopy()
 	c.LastAlias = ""
 	c.ExternalReview, c.ExternalReviewGen = nil, 0
 	c.Handoffs = inboxreconcile.DetailHandoffs(it.Handoffs)
