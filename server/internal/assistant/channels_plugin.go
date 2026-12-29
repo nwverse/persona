@@ -158,10 +158,8 @@ func (s *Service) channelReceiveHooks(ctx context.Context, binding *threadBindin
 		var err error
 		if delivery != nil {
 			err = s.applyChannelRouteCommand(ctx, binding, delivery, target)
-		} else if target.Kind == channel.TargetNew && binding.isThread() {
-			err = s.resetThreadBinding(binding)
 		} else {
-			err = s.setChannelTarget(ctx, *binding, target)
+			err = s.routeChannel(ctx, binding, target)
 		}
 		// The route op refreshes the root ref's generation in place; hand the refreshed value back so channelpace's
 		// snapshot matches the pointer HEAD's post-command currency check read.
@@ -645,6 +643,10 @@ func (p channelPorts) StopMatchingRun(_ context.Context, b channelpace.Binding, 
 	c.st.Runs = channelpace.RemoveMatchingRuns(c.st.Runs, id, session)
 	_ = p.s.saveChannelStateLocked()
 	return nil
+}
+func (p channelPorts) StartRun(b channelpace.Binding, r *channel.Run) {
+	ref := bindingFromChannelpace(b)
+	p.s.startChannelRunForBinding(r, &ref)
 }
 func (p channelPorts) ChannelsChanged() { p.s.channelsChanged() }
 func (p channelPorts) Typing(ctx context.Context, id string, on bool) {
