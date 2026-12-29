@@ -298,10 +298,12 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	out := result.entries
 	if personal {
 		if result.completed {
-			// Ordinary summaries and logs only stand in for an engine that failed.
+			// Other local text only stands in for an engine that failed.
 			rows = memoryapp.HighConfidenceLocalFacts(lookup, rows)
 		}
-		out = memoryapp.OrderMainFacts(out, memoryapp.SelectLocalFacts(lookup, rows, project))
+		rows = memoryapp.SelectLocalFacts(lookup, rows, project)
+		// This limits the lexical stand-in, never the engine.
+		out = memoryapp.OrderMainFacts(out, rows[:min(len(rows), memoryapp.FactCount)])
 	}
 	if ctx.Err() != nil {
 		noteInjectReason(ctx, injectTimeout)
@@ -396,9 +398,6 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 				entry = entry.WithVerifiedWorkerShare()
 			}
 			out = append(out, entry)
-			if len(out) == memoryapp.FactCandidates {
-				break
-			}
 		}
 	}
 	if ctx.Err() != nil {

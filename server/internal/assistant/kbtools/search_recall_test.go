@@ -979,12 +979,10 @@ func TestMainFactsUnresolvedReferenceSkipsRead(t *testing.T) {
 
 func TestMainFactsFollowupUsesOnlyBoundRecentTurns(t *testing.T) {
 	h := newHost(t)
-	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard overview"}}); err != nil {
+	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard irrigation schedule starts Thursday."}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.e.AppendProjectMemory("orchard", kb.ProjectMemoryRecord{Type: kb.ProjectMemoryDecision, ID: "choice", Question: "Orchard irrigation schedule?", Decision: "Did settle on Thursday", Verification: kb.ProjectMemoryAccepted}); err != nil {
-		t.Fatal(err)
-	}
+	// The resolved subject only reaches local lookup, which stands in for a failed engine.
 	const followup = "Did we settle on that one?"
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	var calls, reads int
@@ -993,7 +991,7 @@ func TestMainFactsFollowupUsesOnlyBoundRecentTurns(t *testing.T) {
 		if p.Query != followup {
 			t.Error("earlier user turn escaped to the provider")
 		}
-		return []wire.MemoryEntriesResult{{Tagged: true}}
+		return nil // unavailable
 	}))
 	var history []string
 	recent := RecentMainTurns(func(_ context.Context, machine, session string, limit int) ([]string, string) {

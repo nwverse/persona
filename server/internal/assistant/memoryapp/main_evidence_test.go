@@ -173,8 +173,8 @@ func TestOrderMainFactsKeepsEngineOrder(t *testing.T) {
 		want          string
 	}{
 		{engine, nil, "a b c"},
-		{engine, local, "a b rule c"},
-		{engine, []Entry{local[0], row("second", "Check the gauge.", false)}, "a b rule c second"},
+		{engine, local, "a b c rule"},
+		{engine, []Entry{local[0], row("second", "Check the gauge.", false)}, "a b c rule second"},
 		{engine[:1], local, "a rule copy"},
 		{nil, local, "rule copy"},
 		{nil, nil, ""},

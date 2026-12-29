@@ -39,7 +39,7 @@ func TestMainFactsTrustsTheEngine(t *testing.T) {
 	}
 	// None of these share a word with the question, and one is a credential.
 	got := read(enginePage("Turn the red lever.", "The shed access token is example.", "Rowan has the keys.", "It takes two people."))
-	want := []string{"Turn the red lever.", "Rowan has the keys.", "Thursday", "It takes two people."}
+	want := []string{"Turn the red lever.", "Rowan has the keys.", "It takes two people."}
 	at := -1
 	for _, text := range want {
 		next := strings.Index(got, text)
@@ -52,9 +52,16 @@ func TestMainFactsTrustsTheEngine(t *testing.T) {
 		t.Fatalf("credential delivered: %q", got)
 	}
 	for name, r := range map[string]memorySearchReader{"results": enginePage("Turn the red lever."), "empty": enginePage()} {
-		if got := read(r); strings.Contains(got, "blocked") || strings.Contains(got, "no result") || !strings.Contains(got, "Thursday") {
+		if got := read(r); strings.Contains(got, "blocked") || strings.Contains(got, "no result") || strings.Contains(got, "Thursday") {
 			t.Errorf("engine %s: %q", name, got)
 		}
+	}
+	var many []string
+	for i := range 20 {
+		many = append(many, "Row "+strings.Repeat("x", i+1)+".")
+	}
+	if got := strings.Split(read(enginePage(many...)), "|"); len(got) != len(many) {
+		t.Errorf("kept %d of %d engine results", len(got), len(many))
 	}
 	if got := read(factRead{{Err: errors.New("offline")}}); !strings.Contains(got, "blocked") {
 		t.Errorf("no local fallback while the engine is down: %q", got)
