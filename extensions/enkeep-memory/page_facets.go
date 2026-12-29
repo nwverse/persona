@@ -541,14 +541,13 @@ func evidenceSections(t tr, st *store.State, ev []entry.Evidence, sub, title str
 		if x.Reported {
 			meta += t.s(" · 转述（别人说起的）", " · reported (someone else speaking of them)")
 		}
-		action := (*wire.Action)(nil)
-		if target := evidenceOpenTarget(x.Ref); target != "" {
-			label := t.s("打开原会话", "Open session")
+		target := evidenceOpenTarget(x.Ref)
+		linkLabel := ""
+		if target != "" {
+			linkLabel = t.s("打开原会话", "Open session")
 			if strings.HasPrefix(target, "persona://task/") {
-				label = t.s("打开待办", "Open to-do")
+				linkLabel = t.s("打开待办", "Open to-do")
 			}
-			meta += " · " + label
-			action = &wire.Action{ID: "source:open", Open: target}
 		} else if x.Ref != "" {
 			meta += " · " + short(x.Ref, 100)
 		}
@@ -556,7 +555,12 @@ func evidenceSections(t tr, st *store.State, ev []entry.Evidence, sub, title str
 		if st != nil {
 			quote = st.QuoteOf(x)
 		}
-		items = append(items, row("「"+short(quote, 1900)+"」", short(meta, 1000), nil, action))
+		items = append(items, text("「"+short(quote, 1900)+"」"), secondary(short(meta, 1000)))
+		if linkLabel != "" {
+			b := button(linkLabel, "source:open", "")
+			b.Action.Open = target
+			items = append(items, b)
+		}
 	}
 	out := []wire.Section{{Title: title, Items: items}}
 	if w.Pages > 1 {

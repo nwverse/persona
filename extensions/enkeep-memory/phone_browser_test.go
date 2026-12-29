@@ -132,13 +132,11 @@ func TestPhoneEvidencePagerAndLinks(t *testing.T) {
 			t.Fatalf("evidence page %s fails view check: %v", off, err)
 		}
 		for _, it := range viewItems(v) {
-			if strings.HasPrefix(it.Title, "「") {
-				if it.Action != nil && it.Action.Open != "" {
-					seen[it.Action.Open] = true
-				}
-				if strings.Contains(it.Subtitle, "not your words") {
-					notes = true
-				}
+			if strings.Contains(it.Text, "not your words") {
+				notes = true
+			}
+			if it.Action != nil && it.Action.Open != "" {
+				seen[it.Action.Open] = true
 			}
 		}
 	}
