@@ -68,6 +68,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/recovery"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -221,8 +222,9 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 			return proto.TextResult(err.Error(), true)
 		}
 	}
-	// A model's call says which conversation asked (task_brief.go callerOrigin); the hub's own runTool calls do not.
-	ctx = kbtools.WithMemoryPersonal(withToolCaller(ctx, call.MachineID, call.SessionID), s.canReadPersonalMemory(ctx, call.MachineID, call.SessionID))
+	// A model's call says which conversation asked (task_brief.go callerOrigin), and its cards follow the message its turn
+	// answers; the hub's own runTool calls do neither.
+	ctx = kbtools.WithMemoryPersonal(s.schedule().WithTurnAnchor(withToolCaller(ctx, call.MachineID, call.SessionID), call.MachineID, call.SessionID), s.canReadPersonalMemory(ctx, call.MachineID, call.SessionID))
 	outward := s.outwardReader(ctx, call.MachineID, call.SessionID)
 	if outward {
 		ctx = requestrole.WithVisitor(withOutwardReader(ctx), s.visitor(ctx, call.MachineID, call.SessionID)) // and a visitor's, whose tree
@@ -906,7 +908,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				agentTodo = handoff.Target.TodoID
 			}
 			if err := s.linkExistingTaskInbox(sctx, self, source, id, agentTodo, []SessionRef{{MachineID: am.ID, SessionID: c.SessionID}}); err != nil {
-				if task != nil && task.made && errors.Is(err, errInboxTaskClaimed) {
+				if task != nil && task.made && errors.Is(err, inboxlink.ErrClaimed) {
 					// Delivery cannot be undone, but a refused claim must not leave a duplicate task.
 					if undoErr := s.removeTodo(sctx, task.todo.ID); undoErr != nil {
 						return "", fmt.Errorf("message delivered to the Agent, but its Inbox link was not saved: %w; newly created task %s remains because rollback failed: %v; do not resend the message", err, task.todo.ID, undoErr)
@@ -2062,13 +2064,13 @@ type questions struct {
 	cards    decisionbrief.Book
 }
 
-// OwnQuestionOut: a card the conversation raised through the manager's own tools (ask_user, a confirmation) is out.
-// The snapshot puts it among the fleet's cards a moment later; one listed there already reads busy all the same.
+// OwnQuestionOut includes blocking questions even before they reach the fleet.
 func (b *questions) OwnQuestionOut(machine, id string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, q := range b.m {
-		if q != nil && q.ix.SessionID == id && (q.ix.MachineID == "" || q.ix.MachineID == machine) {
+		if q != nil && q.ix.SessionID == id && (q.ix.MachineID == "" || q.ix.MachineID == machine) &&
+			(!q.later || !q.ix.AskedWithoutWaiting() || q.telling || q.releasing || q.withdrawn || q.answered) {
 			return true
 		}
 	}
@@ -2362,7 +2364,7 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 		if !r.Cancel {
 			s.ownerHeard(card.SessionID())
 		}
-		err := s.resolveAnswer(ctx, a.InteractionID, r, true, nil, nil)
+		err := s.resolveAnswerAt(ctx, a.InteractionID, r, true, nil, nil, nil)
 		return ActionResult{OK: err == nil}, err
 	}
 	s.questions.mu.Lock()
@@ -2470,7 +2472,7 @@ func (s *Service) noticePrivate(ctx context.Context, slug, lead string) bool {
 		return s.privateSupervisor(ctx, slug)
 	}
 	machine, id := s.directionMachineNow(ctx, lead), lead
-	if d := s.directionOf(lead); d != nil && d.Outside != nil { // no conversation: its outside session's, main with none
+	if d := s.directions().Of(lead); d != nil && d.Outside != nil { // no conversation: its outside session's, main with none
 		if machine, id = d.Outside.MachineID, d.Outside.SessionID; id == "" {
 			return false
 		}

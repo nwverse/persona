@@ -117,7 +117,6 @@ import {
 import { SidebarFullscreenButton, SidebarThemeButton } from "../../SidebarFullscreenButton";
 
 // Secondary derived sidebar helpers are lazy-loaded when the Labs flag is active.
-const SidebarSpacesLazy = lazy(() => import("../../SidebarSpaces").then((m) => ({ default: m.SidebarSpaces })));
 /** A lazy part of the sidebar drawn only once its chunk is in, never suspending (see HerdrNotices above). */
 function drawnWhenIn<P extends object>(Content: LazyPageComponent<P>, report: string) {
   return memo(function DrawnWhenIn(props: P) {
@@ -137,6 +136,7 @@ function drawnWhenIn<P extends object>(Content: LazyPageComponent<P>, report: st
   });
 }
 const HubNoticeLine = memo(HubNoticeLineContent);
+const SidebarSpacesLazy = drawnWhenIn(lazyPage(() => import("../../SidebarSpaces").then((m) => m.SidebarSpaces)), "sidebar_spaces");
 const SidebarUsage = drawnWhenIn(lazyPage(() => import("../../UsageBars").then((m) => m.SidebarUsage)), "sidebar_usage");
 
 const AllChatsPopover = lazyDialog(() => import("./AllChatsPopover").then((m) => m.AllChatsPopover));
@@ -262,10 +262,19 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     [displayedPinnedChats, assistantMachine],
   );
   const taskChats = useTaskChatFallback(allConversations, assistant?.main, background);
-  const { mainline, continuations, tasks } = useMemo(() => {
+  const sidebarRoot = useRef<HTMLElement>(null);
+  const chatsHeld = useSidebarEngaged(sidebarRoot);
+  const savedGroups = useMemo(() => conversationGroups(assistant), [assistant]);
+  const groupList = preview.groups ?? savedGroups;
+  const heldMoves = useRef<{ preview: typeof preview; ids: ReadonlySet<string> } | null>(null);
+  const visibleGroups = convPlacement.showTagGroups ? groupList : undefined;
+  const { mainline, continuations, tasks, movedIds } = useMemo(() => {
     const live = new Map(liveChats.filter((c) => c.assistant && sameManager(c.manager, manager)).map((c) => [c.session_id, c]));
     const current = (c: Session) => ({ ...c, ...live.get(c.session_id) });
     const leaderIds = new Set(leaders);
+    const movedIds = new Set<string>();
+    const previous = heldMoves.current;
+    const editedGroups = preview.groups && previous?.preview !== preview;
     const mainline: Session[] = [];
     const continuations: Session[] = [];
     const tasks: Session[] = [];
@@ -273,7 +282,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
       const leader = leaderIds.has(c.session_id);
       if (c.session_id === assistant?.main || (leader && !orthogonal)) continue;
       // A direction belongs in Mine regardless of how its conversation was created.
-      const tab = derivedChatTab(c, leader, background, taskChats);
+      const tab = derivedChatTab(c, leader, background, taskChats, visibleGroups, preview.tags);
       if (displayedPinIds.has(c.session_id)) {
         // Keep displayed pins in `mainline` so `useHeldPersonaChats` retains them in its hover-hold snapshot:
         // dragging a pinned chat into a tag group or Recent while the pointer stays inside the sidebar must
@@ -283,10 +292,23 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
       }
       if (tab === "continuations") continuations.push(current(c));
       else if (tab === "tasks") tasks.push(current(c));
-      else mainline.push(c);
+      else {
+        mainline.push(c);
+        // Only a local move from Tasks may bypass the hold. A pending group creation can outlive unrelated arrivals.
+        if (chatsHeld && !leader && c.origin?.trim() === "spawned" &&
+          (previous?.ids.has(c.session_id) || preview.tags.has(c.session_id) ||
+            (editedGroups && derivedChatTab(c, false, background, taskChats, savedGroups) === "tasks"))) {
+          movedIds.add(c.session_id);
+        }
+      }
     }
-    return { mainline, continuations: newestFirst(continuations), tasks: newestFirst(tasks) };
-  }, [allConversations, liveChats, manager, assistant?.main, background, taskChats, leaders, displayedPinIds, orthogonal]);
+    return { mainline, movedIds, continuations: newestFirst(continuations), tasks: newestFirst(tasks) };
+  }, [allConversations, liveChats, manager, assistant?.main, background, taskChats, leaders, displayedPinIds, orthogonal, visibleGroups, savedGroups, preview, chatsHeld]);
+  // Keep a moved row through preview cleanup, dropping it when it leaves Mine or the hold ends.
+  useLayoutEffect(() => {
+    heldMoves.current = chatsHeld ? { preview, ids: movedIds } : null;
+  }, [chatsHeld, preview, movedIds]);
+  const immediateIds = useMemo(() => movedIds.size ? new Set([...displayedPinIds, ...movedIds]) : displayedPinIds, [displayedPinIds, movedIds]);
   const conversationById = useMemo(
     () => new Map(allConversations.map((c) => [c.session_id, c])),
     [allConversations],
@@ -294,8 +316,6 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
   const conversationOf = useCallback((id: string) => conversationById.get(id), [conversationById]);
   const directionNames = useDirectionNames(leaders.map((id) => `${id}\u0000${conversationOf(id)?.title ?? ""}`).join("\u0001"));
   const baseCounts = useLeaderCounts();
-  const sidebarRoot = useRef<HTMLElement>(null);
-  const chatsHeld = useSidebarEngaged(sidebarRoot);
   const mutes = useStore((s) => s.mutes);
   const directionsOrder = useDirectionsOrder();
   const directionSessionsByMachine = useStore((s) => (directionsOrder === "recent" ? s.sessions : null));
@@ -427,8 +447,9 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     mutes,
     activeKey.startsWith("j:") ? activeKey.slice(2) : undefined,
     treeRunningIds,
-    displayedPinIds,
+    immediateIds,
     treeNeedsYouIds,
+    allConversations.length > 0,
   );
   const canArrangeRecent = !heldMainline.compare;
   const ownChats = recentConversations(
@@ -444,7 +465,6 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     taskChats,
   );
   // the conversation groups (#25940), as in Sidebar.tsx
-  const groupList = useMemo(() => preview.groups ?? conversationGroups(assistant), [assistant, preview]);
   const shownChats = withPendingTags(ownChats, preview.tags);
   const menuGroupChats = useMemo(
     () => (displayedPinnedChats.length > 0 ? [...displayedPinnedChats, ...shownChats] : shownChats),
@@ -454,6 +474,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     taskChats,
     showPinnedSection: convPlacement.showPinnedSection,
     derived: true,
+    showTagGroups: convPlacement.showTagGroups,
     displayedPins: displayedPinnedChats,
   });
   const { groups: pinnedTagGroups, ungrouped: ungroupedChats } = useMemo(
@@ -910,7 +931,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
         ) : (
           <SidebarPageList list={pageList} reg={reg} hover={hover} activeKey={activeKey} go={go} />
         )}
-        {footerPlacement.showSpaces && <Suspense fallback={null}><SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} onNavigate={onNavigate} variant={footerPlacement.spacesVariant} /></Suspense>}
+        {footerPlacement.showSpaces && <SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} onNavigate={onNavigate} variant={footerPlacement.spacesVariant} />}
         {narrow && sections
           .filter((g) => g.id && g.pages.length > 0)
           .map((g) => <PageGroup key={g.id} group={g} reg={reg} hover={hover} activeKey={activeKey} go={go} />)}

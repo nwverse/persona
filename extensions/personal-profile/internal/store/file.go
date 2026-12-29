@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ var (
 	ErrVersionConflict = errors.New("vault version conflict")
 	ErrVaultExists     = fmt.Errorf("%w: vault already exists", ErrVersionConflict)
 	ErrLocked          = errors.New("vault is locked")
+	ErrVaultTooLarge   = errors.New("vault exceeds maximum size")
 	ErrDirSync         = errors.New("vault replaced but directory sync failed; reload before retrying")
 	errReplaced        = ErrDirSync
 )
@@ -37,6 +39,16 @@ type ProbeInfo struct {
 	Version       uint64
 }
 
+const (
+	// maxVaultFileBytes caps the serialized size of any vault written by Save,
+	// passphrase rotation, or backup restore.
+	maxVaultFileBytes = 32 << 20
+	// maxLegacyVaultFileBytes bounds reads of pre-existing vault or backup files
+	// created before maxVaultFileBytes was enforced so owners can open, export,
+	// and trim oversized legacy vaults back below maxVaultFileBytes safely.
+	maxLegacyVaultFileBytes = 64 << 20
+)
+
 func regularFile(path string) (os.FileInfo, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -48,19 +60,45 @@ func regularFile(path string) (os.FileInfo, error) {
 	return info, nil
 }
 
+func openRegularVaultFile(path string) (*os.File, os.FileInfo, error) {
+	linfo, err := regularFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	finfo, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, nil, err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) || finfo.Size() > maxLegacyVaultFileBytes {
+		file.Close()
+		return nil, nil, ErrCorruptedVault
+	}
+	return file, finfo, nil
+}
+
 func readVaultFile(path string) ([]byte, error) {
-	if _, err := regularFile(path); err != nil {
+	file, _, err := openRegularVaultFile(path)
+	if err != nil {
 		return nil, err
 	}
-	return os.ReadFile(path)
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, maxLegacyVaultFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxLegacyVaultFileBytes {
+		return nil, ErrCorruptedVault
+	}
+	return raw, nil
 }
 
 func probeHeader(path string) (envelopeHeader, error) {
-	info, err := regularFile(path)
-	if err != nil {
-		return envelopeHeader{}, err
-	}
-	file, err := os.Open(path)
+	file, info, err := openRegularVaultFile(path)
 	if err != nil {
 		return envelopeHeader{}, err
 	}
@@ -184,6 +222,12 @@ func (store *Store) Load() ([]byte, uint64, bool, error) {
 func (store *Store) Save(expectedVersion uint64, payload []byte) (uint64, error) {
 	fileMu.Lock()
 	defer fileMu.Unlock()
+	if store.key.material == nil {
+		return 0, ErrLocked
+	}
+	if len(payload) > maxVaultFileBytes {
+		return 0, ErrVaultTooLarge
+	}
 	state, err := store.read()
 	if err != nil {
 		return 0, err
@@ -220,6 +264,16 @@ func writeAtomic(path string, raw []byte) error {
 }
 
 func writeAtomicWithSync(path string, raw []byte, syncDir func(*os.File) error) error {
+	return writeAtomicWithLimit(path, raw, syncDir, maxVaultFileBytes)
+}
+
+func writeAtomicWithLimit(path string, raw []byte, syncDir func(*os.File) error, maxBytes int) error {
+	if len(raw) > maxBytes {
+		return ErrVaultTooLarge
+	}
+	if syncDir == nil {
+		syncDir = (*os.File).Sync
+	}
 	dir, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err

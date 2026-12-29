@@ -633,22 +633,554 @@ func HasProtectedPathArgument(arg string) bool {
 	if decoded, err := url.PathUnescape(arg); err == nil {
 		arg = decoded
 	}
-	for _, value := range strings.FieldsFunc(arg, func(r rune) bool {
-		return unicode.IsSpace(r) || strings.ContainsRune("=,:@\"'{}[];|&?#", r)
-	}) {
-		if protectedArgumentPath(value) {
+	if protectedArgumentPath(arg) {
+		return true
+	}
+	for _, p := range fileURLPaths(arg) {
+		if protectedArgumentPath(p) {
 			return true
 		}
-		// Short options can carry an attached path, for example -f./file.
-		if len(value) > 2 && value[0] == '-' && value[1] != '-' && protectedArgumentPath(value[2:]) {
+	}
+	for _, value := range pathArgumentFields(arg) {
+		if protectedArgumentPath(value) || attachedShortOptionHasProtected(value) {
 			return true
 		}
 	}
 	return false
 }
 
+// pathArgumentFields splits one argv token on delimiters that commonly embed a
+// path inside an option value, URL or shell-quoted field.
+func pathArgumentFields(arg string) []string {
+	return strings.FieldsFunc(arg, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("=,:@\"'{}[];|&?#", r)
+	})
+}
+
+// fileURLPaths returns the local path of every file: URL embedded in arg. The
+// scheme is extracted before field splitting because ":" is itself a field
+// delimiter, so "file://localhost/etc/passwd" otherwise arrives as an
+// authority-relative "//localhost/etc/passwd" token that hides "/etc".
+func fileURLPaths(arg string) []string {
+	var paths []string
+	for off := 0; ; {
+		idx := indexASCIIFold(arg[off:], "file:")
+		if idx < 0 {
+			break
+		}
+		start := off + idx
+		end := len(arg)
+		for i := start + len("file:"); i < len(arg); i++ {
+			r := rune(arg[i])
+			if unicode.IsSpace(r) || strings.ContainsRune("\"'{}[];|&,?#", r) {
+				end = i
+				break
+			}
+		}
+		if u, err := url.Parse(arg[start:end]); err == nil && strings.EqualFold(u.Scheme, "file") {
+			p := u.Path
+			if p == "" {
+				p = u.Opaque
+			}
+			if p != "" {
+				paths = append(paths, p)
+			}
+		}
+		off = end
+	}
+	return paths
+}
+
+// indexASCIIFold returns the byte offset of an ASCII substring matched
+// case-insensitively, keeping offsets in the original UTF-8 string correct.
+func indexASCIIFold(s, sub string) int {
+	if len(sub) == 0 || len(s) < len(sub) {
+		return -1
+	}
+	for i := 0; i+len(sub) <= len(s); i++ {
+		matched := true
+		for j := 0; j < len(sub); j++ {
+			a := s[i+j]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if a != sub[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+// maxAttachedOptionSuffixes bounds how many attached-value suffixes one
+// short-option cluster may contribute to physical path resolution.
+const maxAttachedOptionSuffixes = 8
+
+var (
+	protectedPrefixBases = []string{
+		"/proc", "/sys", "/dev", "/etc", "/private/etc", "/run",
+		"/var/run", "/private/var/run", "/boot", "/root",
+	}
+	protectedSubstringPatterns = []string{
+		"/.config/op/", "/library/keychains/", "/.zsh_history/",
+		"/.bash_history/", "/.local/share/fish/fish_history/",
+	}
+	guardedDirPatterns = []string{".config/gh", ".config/gcloud"}
+	// attachedExactCredentialSegments mirrors the exact names in
+	// readonlyCredentialSegment plus the two names checked only by
+	// protectedArgumentPath. The suffix and substring rules are already covered
+	// by the token-level scan, because a tail ends at the same segment end.
+	attachedExactCredentialSegments = []string{
+		".env", "hub.json", "credentials.json", "auth.json", "secrets.json", "admin.cred",
+		".netrc", ".npmrc", ".pypirc", ".git-credentials", "hosts.yml",
+		".ssh", ".aws", ".gnupg", ".docker", ".kube", ".persona", compat.StateDir,
+		".claude", ".codex", ".claude.json", ".lark-cli", ".envrc",
+	}
+	attachedCredentialPrefixes = []string{"id_rsa", "id_ed25519", "id_ecdsa"}
+)
+
+func isShortOptionCluster(value string) bool {
+	return len(value) > 2 && value[0] == '-' && value[1] != '-'
+}
+
+// isShortOptionChar reports whether c can be an option letter in a cluster such
+// as "-vf". Path and value separators end the option run so the scanner does not
+// walk every slash inside an attached path.
+func isShortOptionChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+		c == '?' || c == '@' || c == '_' || c == '+'
+}
+
+// attachedOptionSuffixStarts returns bounded suffix offsets of a short-option
+// cluster that can carry an attached value, plus whether every option-position
+// suffix was included. The scan is linear in the cluster length and never
+// materializes every suffix of the value. A false complete result means the
+// cluster has more attached candidates than the bounded budget can check.
+func attachedOptionSuffixStarts(value string) (starts []int, complete bool) {
+	if !isShortOptionCluster(value) {
+		return nil, true
+	}
+	runEnd := 1
+	for runEnd < len(value) && isShortOptionChar(value[runEnd]) {
+		runEnd++
+	}
+	if runEnd == 1 {
+		// The first character after "-" is not an alphanumeric option letter, but
+		// a CLI may still treat it as one; keep the single suffix after it.
+		return []int{2}, true
+	}
+	starts = make([]int, 0, maxAttachedOptionSuffixes)
+	for i := 1; i < runEnd; i++ {
+		start := i + 1
+		if start >= len(value) {
+			continue
+		}
+		if len(starts) >= maxAttachedOptionSuffixes {
+			return starts, false
+		}
+		starts = append(starts, start)
+	}
+	return starts, true
+}
+
+// attachedShortOptionPathCandidates returns the bounded attached values of a
+// short-option cluster that may be filesystem paths. Each candidate is a
+// substring of value; no suffix is copied. When complete is false, callers must
+// fail closed rather than skip the remaining candidates.
+func attachedShortOptionPathCandidates(value string) (candidates []string, complete bool) {
+	starts, complete := attachedOptionSuffixStarts(value)
+	if len(starts) == 0 {
+		return nil, complete
+	}
+	out := make([]string, 0, len(starts))
+	for _, start := range starts {
+		out = append(out, value[start:])
+	}
+	return out, complete
+}
+
+// attachedShortOptionHasProtected scans a short-option cluster linearly for any
+// attached value that is a protected path or credential. It replaces quadratic
+// suffix expansion: every suffix start is a possible attached value, so an
+// occurrence of a protected shape at or after offset 2 is itself a protected
+// suffix, and credential tails of each slash-separated segment are checked once.
+func attachedShortOptionHasProtected(value string) bool {
+	if !isShortOptionCluster(value) {
+		return false
+	}
+	lower := identity.FoldName(normalizeReadonlySlash(value))
+	rest := lower[2:]
+	for _, base := range protectedPrefixBases {
+		if strings.Contains(rest, base+"/") {
+			return true
+		}
+		if len(lower)-len(base) >= 2 && strings.HasSuffix(lower, base) {
+			return true
+		}
+	}
+	for _, pattern := range protectedSubstringPatterns {
+		if strings.Contains(rest, pattern) {
+			return true
+		}
+	}
+	for _, pattern := range guardedDirPatterns {
+		for off := 0; off < len(rest); {
+			idx := strings.Index(rest[off:], pattern)
+			if idx < 0 {
+				break
+			}
+			end := off + idx + len(pattern)
+			if end == len(rest) || rest[end] == '/' {
+				return true
+			}
+			off = off + idx + 1
+		}
+	}
+	for start := 0; start < len(lower); {
+		end := strings.IndexByte(lower[start:], '/')
+		if end < 0 {
+			end = len(lower)
+		} else {
+			end += start
+		}
+		seg := lower[start:end]
+		minTail := 1
+		if start == 0 {
+			minTail = 2
+		}
+		if len(seg) > minTail {
+			tail := seg[minTail:]
+			for _, name := range attachedExactCredentialSegments {
+				if len(seg)-len(name) >= minTail && strings.HasSuffix(seg, name) {
+					return true
+				}
+			}
+			for _, prefix := range attachedCredentialPrefixes {
+				if strings.Contains(tail, prefix) {
+					return true
+				}
+			}
+			if strings.Contains(tail, ".env.") {
+				return true
+			}
+		}
+		if end >= len(lower) {
+			break
+		}
+		start = end + 1
+	}
+	return false
+}
+
+// hasURLScheme reports whether s begins with an ASCII URL scheme followed by
+// "://".
+func hasURLScheme(s string) bool {
+	_, ok := urlSchemeOf(s)
+	return ok
+}
+
+// urlSchemeOf returns the ASCII URL scheme of s when s begins with
+// scheme followed by "://".
+func urlSchemeOf(s string) (string, bool) {
+	i := strings.Index(s, "://")
+	if i <= 0 {
+		return "", false
+	}
+	for j := 0; j < i; j++ {
+		c := s[j]
+		if j == 0 {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+				return "", false
+			}
+			continue
+		}
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.') {
+			return "", false
+		}
+	}
+	return s[:i], true
+}
+
+// urlArgumentScheme returns the URL scheme of an argv word or of the value
+// after "=" in an option assignment.
+func urlArgumentScheme(arg string) (string, bool) {
+	if scheme, ok := urlSchemeOf(arg); ok {
+		return scheme, true
+	}
+	if eq := strings.IndexByte(arg, '='); eq >= 0 && eq+1 < len(arg) {
+		return urlSchemeOf(arg[eq+1:])
+	}
+	return "", false
+}
+
+// isURLArgument reports whether an argv word is a URL or an option assignment
+// whose value is a URL. Such words are not local filesystem paths.
+func isURLArgument(arg string) bool {
+	_, ok := urlArgumentScheme(arg)
+	return ok
+}
+
+// isNetworkURLArgument reports whether an argv word is a non-local network URL
+// (such as http, https or ssh) or an option assignment with such a URL value.
+// Local file URLs are excluded so their paths still go through normal physical
+// path and symlink checks.
+func isNetworkURLArgument(arg string) bool {
+	scheme, ok := urlArgumentScheme(arg)
+	return ok && !strings.EqualFold(scheme, "file")
+}
+
+// externalArgsTouchProtected resolves path operands of an externally classified
+// read-only command against the node filesystem. An external owner's allowed
+// verdict bypasses the built-in segment resolver, so without this screen a
+// relative ".." traversal or a workspace symlink to a protected target passes
+// lexical checks that cannot see cwd or links. Only node-local scopes resolve
+// paths; card/remote scopes keep their historical lexical behavior.
+func (policy scope) externalArgsTouchProtected(segment []string, cwd string) bool {
+	if !policy.local() || len(segment) == 0 {
+		return false
+	}
+	args := segment[1:]
+	if isEnvWrapperWord(segment[0]) {
+		for len(args) > 0 && isEnvAssignmentWord(args[0]) {
+			name, value, _ := strings.Cut(args[0], "=")
+			if !ReadonlyEnvName(name) && policy.externalArgTouchProtected(value, cwd) {
+				return true
+			}
+			args = args[1:]
+		}
+		if len(args) > 0 {
+			// The classifier has already verified the wrapped executable.
+			args = args[1:]
+		}
+	}
+	for _, arg := range args {
+		if policy.externalArgTouchProtected(arg, cwd) {
+			return true
+		}
+	}
+	return false
+}
+
+// externalArgTouchProtected screens one operand word of an externally classified
+// command. The intact word (and any value after "=") is resolved physically so a
+// path containing delimiters such as "@" (for example "node_modules/@scope/pkg/data")
+// is not reduced to harmless fragments. Delimiter-separated fragments and bounded
+// attached short-option values still cover embedded values. URL authority
+// fragments never reach local filesystem resolution and UNC candidates are
+// rejected before resolving them.
+func (policy scope) externalArgTouchProtected(raw, cwd string) bool {
+	arg := raw
+	if decoded, err := url.PathUnescape(arg); err == nil {
+		arg = decoded
+	}
+	if arg == "" {
+		return false
+	}
+	urlArg := isURLArgument(arg)
+	networkURLArg := isNetworkURLArgument(arg)
+	if !urlArg {
+		if policy.externalPathTouchProtected(arg, cwd) {
+			return true
+		}
+		if eq := strings.IndexByte(arg, '='); eq >= 0 && eq+1 < len(arg) {
+			value := arg[eq+1:]
+			if !isURLArgument(value) && policy.externalPathTouchProtected(value, cwd) {
+				return true
+			}
+		}
+	}
+	for _, p := range fileURLPaths(arg) {
+		if policy.externalPathTouchProtected(p, cwd) {
+			return true
+		}
+	}
+	for _, token := range pathArgumentFields(arg) {
+		if attachedShortOptionHasProtected(token) {
+			return true
+		}
+		if strings.HasPrefix(token, "//") {
+			if networkURLArg {
+				// Only the authority/path part of a confirmed non-local network URL
+				// (for example "//example.com/v1/items" from
+				// "https://example.com/v1/items") is not a local filesystem path.
+				if policy.externalLexicalTouchProtected(token) {
+					return true
+				}
+				continue
+			}
+			// Local file URLs and UNC/SMB candidates are not network URL
+			// authorities: they must be rejected before any filesystem call.
+			return true
+		}
+		if !(token == arg && !urlArg) && policy.externalPathTouchProtected(token, cwd) {
+			return true
+		}
+		attachedCandidates, complete := attachedShortOptionPathCandidates(token)
+		if !complete {
+			// More attached path candidates exist than the bounded budget can
+			// resolve; fail closed instead of skipping unexamined values.
+			return true
+		}
+		for _, attached := range attachedCandidates {
+			if attached == arg {
+				continue
+			}
+			// Attached values that start with "//" are not URL authority
+			// fragments: they go through the normal UNC rejection and physical
+			// path checks so a local double-slash symlink cannot bypass them.
+			if policy.externalPathTouchProtected(attached, cwd) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// externalLexicalTouchProtected applies only the lexical protected-path screens
+// to a candidate that must not be resolved on the local filesystem.
+func (policy scope) externalLexicalTouchProtected(candidate string) bool {
+	if candidate == "" || strings.ContainsRune(candidate, '\x00') || strings.ContainsRune(candidate, '\\') {
+		return true
+	}
+	candidate = normalizeReadonlySlash(candidate)
+	masked := policy.mask(candidate)
+	return protectedArgumentPath(masked) || protected(masked)
+}
+
+// ReadonlyEnvName identifies the locale and terminal settings allowed without a CLI rule.
+func ReadonlyEnvName(name string) bool {
+	switch name {
+	case "LANG", "TZ", "NO_COLOR", "TERM",
+		"LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_NUMERIC", "LC_MONETARY", "LC_TIME",
+		"LC_ADDRESS", "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_NAME", "LC_PAPER", "LC_TELEPHONE":
+		return true
+	}
+	return false
+}
+
+func isEnvWrapperWord(word string) bool {
+	base := word
+	if i := strings.LastIndexAny(word, `/\`); i >= 0 {
+		base = word[i+1:]
+	}
+	return base == "env" || base == "env.exe"
+}
+
+func isEnvAssignmentWord(word string) bool {
+	name, _, ok := strings.Cut(word, "=")
+	return ok && validEnvNameRaw(name)
+}
+
+func (policy scope) externalPathTouchProtected(candidate, cwd string) bool {
+	// Mirrors policy.resolve: empty/NUL/backslash operands are rejected.
+	if candidate == "" || strings.ContainsRune(candidate, '\x00') || strings.ContainsRune(candidate, '\\') {
+		return true
+	}
+	candidate = normalizeReadonlySlash(candidate)
+	// UNC paths (and URL authority fragments that reached this point) must never
+	// be passed to physicalPath: on Windows they trigger SMB probes.
+	if strings.HasPrefix(candidate, "//") {
+		return true
+	}
+	target := candidate
+	switch {
+	case target == "~" || strings.HasPrefix(target, "~/"):
+		if policy.home == "" {
+			return true
+		}
+		// Concatenate rather than filepath.Join: Join cleans ".." lexically
+		// before physicalPath, which would bypass a symlink component whose
+		// ".." is interpreted relative to the link destination.
+		if target == "~" {
+			target = policy.home
+		} else {
+			target = policy.home + string(filepath.Separator) + target[2:]
+		}
+	case strings.HasPrefix(target, "~"):
+		// ~user, ~+, ~- and other tilde forms cannot be proven to name a safe
+		// location, so they fail closed.
+		return true
+	case !filepath.IsAbs(target):
+		if cwd == "" {
+			return protectedArgumentPath(target)
+		}
+		// Bare names are concatenated too, so a workspace symlink without a
+		// slash (for example a link named "escape") is still followed.
+		target = cwd + string(filepath.Separator) + target
+	}
+	masked := policy.mask(target)
+	if protectedArgumentPath(masked) || protected(masked) {
+		return true
+	}
+	physical, ok := physicalPath(target)
+	if !ok {
+		// Dangling links, permission failures and ".." through a missing
+		// component cannot be proven safe; policy.resolve fails closed here.
+		return true
+	}
+	maskedPhysical := policy.mask(physical)
+	if protectedArgumentPath(maskedPhysical) || protected(maskedPhysical) {
+		return true
+	}
+	// Workspace/scratch/space boundaries guard resolved physical paths even when
+	// the leaf does not exist yet, so a missing file cannot be used to escape a
+	// strict workspace before it appears. Only a clearly non-path API token (an
+	// absolute token with no dotted segments whose first component does not exist)
+	// is exempt from the containment checks.
+	if !isMissingNonPathAPIToken(candidate) {
+		if policy.strictWorkspace && !within(physical, policy.root) {
+			return true
+		}
+		if policy.scratchState != "" && policy.inRootScope(target) && !within(physical, policy.root) {
+			return true
+		}
+		if sp := identity.SpaceAt(physical); sp != "" && sp != policy.space {
+			return true
+		}
+	}
+	for _, dir := range policy.state {
+		if within(physical, dir) && !(policy.managedStateFor(policy.root) == dir && within(physical, policy.root)) {
+			return true
+		}
+	}
+	return false
+}
+
+// isMissingNonPathAPIToken reports whether candidate is an absolute API-style
+// token such as "/me" rather than a filesystem path: it has no "." or ".."
+// segments, no dotted segment (such as a file extension), and its first
+// component does not exist on disk.
+func isMissingNonPathAPIToken(candidate string) bool {
+	norm := normalizeReadonlySlash(candidate)
+	if !strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "//") {
+		return false
+	}
+	for _, seg := range strings.Split(strings.TrimPrefix(norm, "/"), "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsRune(seg, '.') {
+			return false
+		}
+	}
+	first := norm
+	if i := strings.IndexByte(norm[1:], '/'); i >= 0 {
+		first = norm[:i+1]
+	}
+	if _, err := os.Lstat(first); !os.IsNotExist(err) {
+		return false
+	}
+	return true
+}
+
 func protectedArgumentPath(value string) bool {
 	value = normalizeReadonlySlash(value)
+	if strings.HasPrefix(value, "~") && value != "~" && !strings.HasPrefix(value, "~/") {
+		// Bare "~" and "~/..." have a known home expansion; "~user" and other
+		// tilde forms cannot be proven safe.
+		return true
+	}
 	if protected(value) {
 		return true
 	}

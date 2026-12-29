@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/settings/idlecompact"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -23,8 +24,8 @@ func TestAgyIdleCompactSettingsToolAndNodeConfig(t *testing.T) {
 	tool := settingsToolAs(ctx, s, "c1")
 	for _, c := range []struct{ key, want string }{
 		{"assistant.agy_idle_auto_compact", "true"},
-		{"assistant.agy_idle_auto_compact_minutes", "10"},
-		{"assistant.agy_idle_auto_compact_tokens", "200000"},
+		{"assistant.agy_idle_auto_compact_minutes", "30"},
+		{"assistant.agy_idle_auto_compact_tokens", "300000"},
 	} {
 		if got, isErr := tool(fmt.Sprintf(`{"action":"get","key":%q}`, c.key)); isErr || got != c.want {
 			t.Fatalf("%s default: got %q err=%v want %q", c.key, got, isErr, c.want)
@@ -69,7 +70,7 @@ func TestAgyIdleCompactSettingsToolAndNodeConfig(t *testing.T) {
 		return assistantwire.AgyIdleCompaction{}
 	}
 	want := assistantwire.AgyIdleCompaction{
-		Enabled: true, IdleMinutes: 10, ContextTokens: 200_000, AssistantIdleMinutes: 30, AssistantContextTokens: 300_000,
+		Enabled: true, IdleMinutes: 30, ContextTokens: 300_000, AssistantIdleMinutes: 30, AssistantContextTokens: 300_000,
 		MainCompactWindow: 400_000,
 	}
 	if got := connectedPolicy(); !reflect.DeepEqual(got, want) {
@@ -81,9 +82,37 @@ func TestAgyIdleCompactSettingsToolAndNodeConfig(t *testing.T) {
 		v.IdleCompact.SetInt(idlecompact.MinutesKey, minutes)
 		v.IdleCompact.SetInt(idlecompact.TokensKey, tokens)
 	})
-	want.AssistantOff, want.AssistantIdleMinutes, want.AssistantContextTokens = true, minutes, tokens
+	want = assistantwire.AgyIdleCompaction{
+		Enabled: false, IdleMinutes: minutes, ContextTokens: tokens,
+		AssistantOff: true, AssistantIdleMinutes: minutes, AssistantContextTokens: tokens,
+		MainCompactWindow: 400_000,
+	}
 	if got := connectedPolicy(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("configured agy_idle_compaction = %+v, want %+v", got, want)
+	}
+	// Legacy agy_idle_auto_compact* override stays supported when set explicitly,
+	// and is cleared when unified idle_auto_compact* is written again.
+	setSettings(t, s, func(v *Settings) {
+		v.IdleCompact.Turn(idlecompact.AgyOnKey, true)
+		v.IdleCompact.SetInt(idlecompact.AgyMinutesKey, 15)
+		v.IdleCompact.SetInt(idlecompact.AgyTokensKey, 250_000)
+	})
+	want.Enabled, want.IdleMinutes, want.ContextTokens = true, 15, 250_000
+	if got := connectedPolicy(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("legacy override agy_idle_compaction = %+v, want %+v", got, want)
+	}
+	setSettings(t, s, func(v *Settings) {
+		v.IdleCompact.Turn(idlecompact.OnKey, true)
+		v.IdleCompact.SetInt(idlecompact.MinutesKey, 50)
+		v.IdleCompact.SetInt(idlecompact.TokensKey, 500_000)
+	})
+	want = assistantwire.AgyIdleCompaction{
+		Enabled: true, IdleMinutes: 50, ContextTokens: 500_000,
+		AssistantOff: false, AssistantIdleMinutes: 50, AssistantContextTokens: 500_000,
+		MainCompactWindow: 400_000,
+	}
+	if got := connectedPolicy(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("re-unified agy_idle_compaction = %+v, want %+v", got, want)
 	}
 }
 
@@ -96,12 +125,9 @@ func TestAgyWarmCompactionConfigTracksActiveSessionAndSettings(t *testing.T) {
 	d.add("server", "Computer")
 	d.add("second", "Second computer")
 	s.devs = d
-	s.directions.mu.Lock()
-	s.directions.loaded = true
-	s.directions.m = map[string]*direction{
-		"direction-outside": {Outside: &directionOutside{MachineID: "server", SessionID: "outside-agent"}},
-	}
-	s.directions.mu.Unlock()
+	setDirections(t, s, map[string]*directionowner.Direction{
+		"direction-outside": {Outside: &directionowner.DirectionOutside{MachineID: "server", SessionID: "outside-agent"}},
+	})
 
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MainMachineID, v.MachineID = "main", "server", "server"

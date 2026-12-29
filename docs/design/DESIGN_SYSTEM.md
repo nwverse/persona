@@ -16,7 +16,7 @@ This table only points the way. Values and rules live in the sections it names, 
 | A button or a row of buttons | `.themedButton`, `StackingButtonRow`; over a scrolling page's foot `floatingPill` in a `floatingFooter` | 1.2 rule 3, 3.7, 3.12 |
 | A chip, a badge or a count | `Chip`, `FilterChip`, `CountBadge` | 3.8; principle 4 for what a number counts |
 | A card or another surface | `.surface` | 3.3 |
-| A page, a grouped page or a row | `.themedPage()`, `.themedGroupedPage()`, `.themedRow()`, `.sectionCards()`, `SettingsForm` | 3.3, 3.4 |
+| A page, a grouped page or a row | `.themedPage()`, `.themedGroupedPage()`, `.themedRow()`, `SettingsForm` | 3.3, 3.4 |
 | A sheet | system sheets with detents | 3.6 |
 | A watch-face complication | `WatchFaceTokens`, a snapshot the app writes | 3.13 |
 | An empty, loading or failed state | `EmptyStateView`, `Loadable` | 3.9, 3.10 |
@@ -92,7 +92,7 @@ miniatures update immediately, including with Reduce Motion.
 
 ## 1. Purpose, scope and sources of truth
 
-This is the project-level design specification. It describes what the code uses today. Apple (iOS first, then watchOS, macOS, visionOS) is the reference implementation. Web and Android are checked against it. Where the code and an older doc disagree, the code wins and the disagreement is listed in section 8.
+This is the project-level design specification. It describes what the code uses today. Apple (iOS first, then watchOS, macOS, visionOS) is the reference implementation. Mobile clients (iOS, Android and HarmonyOS) unify on iOS for interactions, layouts, opt-in experiments (such as Chats first) and visual feel, keeping only documented platform-mandated differences; Web, Android and HarmonyOS are checked against it. Where the code and an older doc disagree, the code wins and the disagreement is listed in section 8.
 
 Scope: tokens, components, interaction patterns, content, dark mode, Dynamic Type and the accessibility baseline. The desktop app reuses the web UI rather than creating another design system; its local setup follows OS defaults (`docs/desktop/desktop.md`). Out of scope: the retired native Mac layout and server-rendered copy beyond the voice rules in section 5. The compliance review against Apple's Human Interface Guidelines is in `docs/design/HIG_AUDIT.md`.
 
@@ -102,19 +102,20 @@ they do not introduce a new visual style.
 
 ### 1.1 Where each thing lives
 
-| Concern | Apple | Web | Android |
-| --- | --- | --- | --- |
-| Tokens | `apple/Shared/Design/Theme.swift`, `apple/Shared/Design/ColorSpec.swift`, `apple/Shared/Design/StyleSpec.swift`, `apple/Shared/Design/Palette.swift`, `apple/Shared/StatusPalette.swift` | `web/src/styles.css`, `web/src/ui/look.ts` | `android/core/designsystem/src/main/kotlin/persona/core/designsystem/Tokens.kt` (generated), hand-written siblings in the same folder |
-| Components | `apple/Persona/DesignSystem/` | `web/src/ui/atoms.tsx`, `web/src/ui/` | the same Android folder |
-| Cross-platform token source | none: `spec/tokens` records the Swift values, and `scripts/assets/test_gen_tokens.py` fails when they drift | none: `web/src/styles.css` is hand-written, and nothing reads the generated CSS | `Tokens.kt` is generated from `spec/tokens` (`spec/tokens/README.md`) by `scripts/assets/gen_tokens.py`; Android CI and the pre-commit hook fail when it is stale |
-| Written rules | `docs/apple/ios.md`, `docs/apple/icons.md`, `docs/apple/shell.md`, `docs/apple/sidebar.md` | `docs/web/web.md` | `docs/android/android-design.md` |
+| Concern | Apple | Web | Android | HarmonyOS |
+| --- | --- | --- | --- | --- |
+| Tokens | `apple/Shared/Design/Theme.swift`, `apple/Shared/Design/ColorSpec.swift`, `apple/Shared/Design/StyleSpec.swift`, `apple/Shared/Design/Palette.swift`, `apple/Shared/StatusPalette.swift` | `web/src/styles.css`, `web/src/ui/look.ts` | `android/core/designsystem/src/main/kotlin/persona/core/designsystem/Tokens.kt` (generated), hand-written siblings in the same folder | `harmony/entry/src/main/ets/design/Tokens.ets`, `Colors.ets`, `PhoneStyle.ets`, `Motion.ets`, `LookTheme.ets`, `entry/src/main/resources/` |
+| Components | `apple/Persona/DesignSystem/` | `web/src/ui/atoms.tsx`, `web/src/ui/` | the same Android folder | `harmony/entry/src/main/ets/design/Controls.ets`, `IconActions.ets`, `harmony/entry/src/main/ets/components/` |
+| Cross-platform token source | none: `spec/tokens` records the Swift values, and `scripts/assets/test_gen_tokens.py` fails when they drift | none: `web/src/styles.css` is hand-written, and nothing reads the generated CSS | `Tokens.kt` is generated from `spec/tokens` (`spec/tokens/README.md`) by `scripts/assets/gen_tokens.py`; Android CI and the pre-commit hook fail when it is stale | none: ArkUI tokens and resources track the iOS semantic roles and scale rules (`docs/harmony/harmony.md`) |
+| Written rules | `docs/apple/ios.md`, `docs/apple/icons.md`, `docs/apple/shell.md`, `docs/apple/sidebar.md` | `docs/web/web.md` | `docs/android/android-design.md` | `docs/harmony/harmony.md`, `harmony/CLAUDE.md` |
 
 Relationship to other docs:
 
 - `docs/design/AGENT_CHECKLIST.md` ("Design system (iOS)") is the short rule list that agents follow. This document is the longer reference behind it.
 - `docs/apple/ios.md` ("Design language") holds the Apple values. Where it differs from this document, this document reflects the code (see DS-01, DS-02, DS-03).
 - `docs/apple/icons.md` covers the icon vocabulary and sizing.
-- `docs/android/android-design.md` covers Android styles, glass levels and page-writing rules.
+- `docs/android/android-design.md` covers Android styles, glass levels and page-writing rules, aligned to iOS.
+- `docs/harmony/harmony.md` covers HarmonyOS native ArkUI structure, fold postures and verification, aligned to iOS.
 - `docs/web/web.md` covers web layout and conventions.
 - `docs/SUPER_RULES.md` holds the highest-priority rules, including the product audience foundation and the interaction rules cited in section 4. Changes there need administrator approval.
 - `docs/design/DECISIONS.md` is the history of these rules: what was decided, when, and what it replaced. It holds no rules; where it and this document differ, this document wins.
@@ -1054,7 +1055,6 @@ Web task acceptance uses one inset card per criterion: readable status, original
 | `.surface(in:)` | floating panels: composer, strips, toasts, notices | `apple/Persona/DesignSystem/Styling.swift:8` |
 | `.card()` | grouped-row card, padding default 14 | `apple/Persona/DesignSystem/Components.swift:429` |
 | `NoticeBanner` | persistent in-page notice, neutral, caution or danger, one action; optional `dismiss` puts the design system's close ✕ at the trailing end (accessibility label Hide, hit as a finger-sized square) for a notice the person may not be able to act on, and its owner decides how long the ✕ is remembered (#12319) | `apple/Persona/DesignSystem/Notice.swift:7` |
-| `.sectionCards()` | a list sectioned by state, one system inset grouped card per section (the To-dos list; iOS, hubs with `todo_view`, from #10465's switch-on); rows keep the system's cells | `apple/Persona/DesignSystem/SectionCards.swift` |
 | `AskCard` | one of a to-do's asks as a card (iOS, hubs with `todo_view`, from #10465's switch-on; 4.8, "To-dos"). **The home**, for the to-do's own ask (a decision, a start that failed): its title (left to line 2 on a list row, so it is drawn once), what it is about as paragraphs `Space.xs` apart (what each option leads to, "Ryokan Hanami: ¥58k a night · Kaede: ¥52k a night", then what happens when nobody answers), the other answers two side by side (`StackingButtonRow`, each a finger's height, its words at full size; a third and fourth on a row of their own, so every option is reachable), the recommended answer on its own line across the card ("Ryokan Hanami · Recommended", the one prominent button, saying the option alone where "· Recommended" would not fit, since line 2 already names the recommendation (`ViewThatFits` over `MeasuredOnce` candidates); Retry for a start that failed), then Later · Don't handle · Discuss… as words in the accent, each hit at least a finger's size (task cards P1 and P4; Discuss… only where the to-do's composer takes "Answer: …"). Only the hub's recommendation is marked: a decision without one draws every option alike, two to a row, and says "Persona decides …". An open decision's option takes two taps, the first arming it ("Confirm: …"). On an inset well (`Theme.Fill.well`, `Radius.card`), since it sits inside a row's card (the system's grouped cell in every style); the accent words on it hold the link floor in every style and color (`StyleSpecTests`). **The door**, for a run's ask on the to-do's page: "From ‹run› · ‹request›" in the needs-you ink (5.6's titles), then Review Plan › or Review ›, which opens the session it lives in (answering the run's own form in place waits for the page that composes it). Answered here it says so in its place (`AskChosenLine`); put off with Later it folds to "‹ask› · later today ⌄", a fold that opens it again. It answers through `AskCardModel` and `DecisionAnswers`, so a row, the tray and the to-do's page answer one way on one device | `apple/Persona/DesignSystem/AskCard.swift` |
 | `AskChosenLine` | "✓ You chose Ryokan Hanami · Undo" where an ask was: the check in `positive` and the words in the primary ink (green words fall under 4.5:1 on white, 6.3), Undo in the accent while the answer is held, hit at least a finger's size; "Answered elsewhere" and "Not sure your answer went through" in the secondary ink, with no check, when the round ended before the answer reached the hub or nobody can say it reached the Agent. One paragraph: one line while it fits, else the words wrap beside the check and Undo takes a line of its own under them (`ViewThatFits` over `MeasuredOnce`) | `apple/Persona/DesignSystem/AskCard.swift` |
 | `ScreenMobileDataCard` | the live screen's one question on mobile data (#6396): a `.surface` card under the bars, covering none of the picture, no wider than `Size.readable`: the network in its title (mobile data or a personal hotspot), one line, two choices with about how much data an hour each takes (prominent Clearer, plain Data Saver; side by side where they fit, stacked at large text, never wrapped) and ✕. A `NoticeBanner` has one action; this is a choice between two. The web's (#6558, `MobileDataCard`) has the same parts under the page's bar, no wider than 420 px, in the stats panel's surface; it stacks the choices where they don't fit side by side (measured, as `ViewThatFits`), and ⋯ holds the choice, since the web has no Settings row for it | `apple/Modules/ScreenShare/ScreenMobileDataCard.swift`, `web/src/modules/screen-share/VideoPicture.tsx` |
@@ -1726,7 +1726,26 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   supports taps, including moving a shortcut one place or returning it. Only Done commits. Cancel, an interruption or
   changing the owner discards the edit. Keep a full touch target for each shortcut even at the smallest width.
   `Theme.PhoneChats` owns the inset, tile and strip metrics, hold threshold and history travel. Reduce Transparency
-  uses an opaque page and Reduce Motion removes settling and reordering animations.
+  uses an opaque page and Reduce Motion removes settling and reordering animations. Across mobile clients (iOS, Android
+  and HarmonyOS), this trial unifies on the iOS reference implementation (`#42803`, `#43491`, tracked in
+  `spec/cross-client-tracking.yaml` as `mobile-chats-first`): Android and HarmonyOS follow the same opt-in device-only
+  trial semantics, history drawer behavior, four-shortcut More bar contract and reversible rollback, keeping only
+  documented platform-mandated differences.
+- **Chats first (Android compact-phone trial, #49077)**: mirrors the iPhone trial on Android compact phone widths
+  only (leaving tablets, unfolded foldables, and PICO Space Pro untouched). Initially off under **Settings › Labs ›
+  This device › Chats first** with a live token-backed light/dark/reduced-motion preview; stored in device-local
+  preferences (`AppStyleStore.phoneChats` + `PhoneChatResumeStore`) without overwriting `ShellPosition` or shared
+  sidebar navigation. Turning it off restores the previous tab and layout losslessly. On, the two-stroke history button
+  (`JPersonaButton(history = true)` / `PhoneChatsCircleTrigger`) and leading-edge swipe (`JPhoneHistoryOverlay`) reveal a full-screen history layer
+  (`PhoneChatsHistoryContent`: Main Chat, Pinned, existing custom conversation groups preserving order and colors,
+  Chats, search, and New Chat) over a stationary chat; pinned rows swipe only to Unpin (never Archive) and block
+  archiving while an optimistic unpin is in flight. A custom bottom shortcut strip (`PhoneChatsTabStrip` /
+  `PhoneChatsBottomBar`) frames up to four editable shortcuts between fixed `Chats` and `More` ends, keeps `Agents`
+  directly reachable in `More`, supports both long-press drag and tap-based transactional editing (`Done` commits,
+  `Cancel` / Back / backgrounding / assistant switch discards), keeps counts on owning destinations without a second
+  alert badge on `More`, exposes full TalkBack labels, and aligns the `More` search field (`PhoneChatsSearchField`)
+  with the chat composer resting height (`PhoneChatsTokens.restingFieldHeight`). While active, Settings home keeps
+  direct access to **Labs** and **About**.
 - **Phone tab bar (web, opt-in, #16761)**: Settings › Appearance › **Phone navigation** › **Tab bar** puts four
   places along the bottom of a narrow web page: the main chat, Agents, **External** (the chats Lark /agent and other
   extensions opened, `/history/external`) and Settings (`web/src/views/shell/navigation/PhoneTabBar.tsx`, `web/src/lib/phone-nav.ts`).

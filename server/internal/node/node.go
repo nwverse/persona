@@ -61,6 +61,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	previewlocal "github.com/nwverse/persona/server/internal/node/preview/local"
 	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/resident/update"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
@@ -209,7 +210,7 @@ type Node struct {
 
 	personaStartedSessionsOnly atomic.Bool
 	sessionListingPending      atomic.Bool
-	switching                  nodekit.SwitchAdmission
+	updateSvc                  update.Service // node.update.* owner; its admission is this connection's
 	listIncomplete             atomic.Bool
 	sessionConfigReady         chan struct{} // closed once this connection receives its initial session policy
 	assistantConfigReady       chan struct{} // closed by the first full node.configure
@@ -346,6 +347,7 @@ type Node struct {
 	fulls            map[string]*fullClient     // client id -> a full herdr client running for the web (fullclient.go)
 	focus            focusState                 // focus sync for the full views (focus.go)
 	suggests         map[string]*suggestState   // session id -> Claude's suggested next message (suggestion.go)
+	nextSuggestsOff  atomic.Bool                // next_suggestions explicitly turned off by manager node.configure (#49310)
 	boxDrafts        inputbox.DraftMemory       // pane -> the draft the box probe last found there (boxprobe.go)
 	checkpoints      checkpointTracker          // per-turn working-tree snapshots (checkpoint.go)
 	driving          map[string]bool            // session id -> Persona is working its TUI (a picker it opened is not "blocked")
@@ -409,8 +411,9 @@ type Node struct {
 	uncertainResumes resumeStarts
 	// freshForks: branches nothing has started yet, which a message may start (stopped.go); a stopped agent may not.
 	freshForks     map[string]bool
-	starts         startLog           // sessions starting in the background (starting.go)
-	ups            uploads            // files arriving from the phone (upload.go)
+	starts         startLog // sessions starting in the background (starting.go)
+	uploadsOnce    sync.Once
+	uploads        *filelocal.Uploads // files arriving from the phone (machineops/local)
 	fileOps        fileOperations     // copy / zip progress polled by the phone and web (fileoperation.go)
 	archiveStreams archiveStreamCache // bounded in-memory cursors for file.archive_entry (file_archive.go)
 	sysOnce        sync.Once          // system: read once (metrics.go)
@@ -658,6 +661,18 @@ func nodeRPC[P, R any](name methodName, fn func(*Node, context.Context, P) (R, e
 	})
 }
 
+// nodeRequest binds a handler that runs after the shared admission chain. The
+// handler decodes its own params with the legacy json.Unmarshal semantics.
+func nodeRequest(name string, fn func(*Node, context.Context, json.RawMessage) (any, error)) {
+	m := methodName(name)
+	m.mustAllow(false, fn != nil)
+	register(&nodeBindings, m, func(n *Node, methods *Methods) {
+		methods.bindRequest(name, func(ctx context.Context, raw json.RawMessage) (any, error) {
+			return fn(n, ctx, raw)
+		})
+	})
+}
+
 func (n *Node) methods() *Methods {
 	n.methodsOnce.Do(func() {
 		for _, bind := range nodeBindings {
@@ -755,6 +770,7 @@ func New(version string, args ...any) (*Node, error) {
 		}
 	}
 	n.sessionScope = scope
+	n.bindUpdateService()
 	n.codices.index.logf = n.logf
 	// The write boundary last recorded on this computer, until a fetch succeeds (write_boundary_seed.go): a main
 	// conversation started before the manager answers does not start without it.
@@ -1235,7 +1251,7 @@ func (n *Node) recoveryExecution(ctx context.Context, id string) (string, modelE
 
 func (n *Node) handle(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
 	if resident.NeedsSwitchAdmission(method) {
-		done, err := n.switching.Enter()
+		done, err := n.updateSvc.Enter()
 		if err != nil {
 			return nil, err
 		}
@@ -1324,7 +1340,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.localWorkspace().Execute(ctx, method, envelope.Workspace, params)
 	}
 	if strings.HasPrefix(method, "node.update.") {
-		return n.handleUpdate(ctx, method, params)
+		return n.updateSvc.Handle(ctx, method, params)
 	}
 	if method == "task.workspace.capabilities" {
 		return taskworkspace.Capabilities{
@@ -2030,6 +2046,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 	}
+	// Domain handlers registered through bindRequest own their method after the
+	// shared admission chain; they never fall through to the legacy switch.
+	if h, ok := n.methods().request(method); ok {
+		return h(ctx, params)
+	}
 	switch method {
 	case "session.attach":
 		return ok(n.attachCodex(ctx, p.SessionID))
@@ -2179,6 +2200,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// WorktreeBuildCache opts into reusing warm Cargo target/ build caches across Git worktrees (#26264);
 			// nil leaves the current setting unchanged.
 			WorktreeBuildCache *bool `json:"worktree_build_cache"`
+			// NextSuggestions controls native cache-reusing next-message predictions (Claude --prompt-suggestions,
+			// Codex thread/sample; #49310). nil leaves the current setting unchanged (on by default).
+			NextSuggestions *bool `json:"next_suggestions"`
 			// BotmuxOwnerUnionID: the BotMux Owner Union ID of Settings › Agents (modules/engines-extra/botmuxhost/owner.go), "" for none;
 			// nil (an older hub, a call that says nothing of it) leaves it as it is.
 			BotmuxOwnerUnionID *string `json:"botmux_owner_union_id"`
@@ -2256,7 +2280,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if c.ClaudeDirs != nil || ((c.HubFeatures == nil || c.MachineID != "") &&
 			c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil &&
 			c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil && c.CodexDirsBlocked == nil && !providersPresent &&
-			c.CursorHistory == nil && c.CursorACP == nil && c.CursorDefaultPermissionMode == nil && len(c.LegacyCursorAssistant) == 0) { // partial updates leave the directories
+			c.CursorHistory == nil && c.CursorACP == nil && c.CursorDefaultPermissionMode == nil && c.NextSuggestions == nil && len(c.LegacyCursorAssistant) == 0) { // partial updates leave the directories
 			n.setKnownClaudeDirsWithExplicit(c.ClaudeDirs, c.ClaudeConfigDirs)
 		}
 		if c.CodexDirsBlocked != nil {
@@ -2351,6 +2375,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if !*c.WorktreeBuildCache {
 				go n.localWorkspace().SweepWorktreeCaches(context.Background(), time.Now())
 			}
+		}
+		if c.NextSuggestions != nil {
+			n.setNextSuggestionsEnabled(*c.NextSuggestions)
 		}
 		if c.PersonaStartedSessionsOnly != nil || c.MachineID != "" {
 			on := c.PersonaStartedSessionsOnly != nil && *c.PersonaStartedSessionsOnly
@@ -2510,8 +2537,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		return n.launcherHTTP(ctx, p.Name, p.HTTP)
-	case "dirs.list":
-		return n.dirs(p.Path)
 	case "workspaces.list":
 		n.configured()
 		n.useBotmux(true, true)
@@ -3552,8 +3577,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		list, err := n.getClaudeSettings(i18n.Resolve(a.Locale))
 		return map[string]any{"settings": list}, err
-	case methodFileUploadBegin, methodFileUploadChunk, methodFileUploadEnd, methodFileUploadAbort:
-		return n.uploadCall(method, params)
 	case methodFileRename, methodFileMove, methodFileTrash, methodFileRestore:
 		return n.fileEditCall(method, params)
 	case methodFileMkdir, methodFileWrite, methodFileZip, methodFileCopy, methodFileChmod, methodFileOperation: // new folders, text files, zips, copies, permissions and their progress (filemake.go, filecopy.go)
@@ -3566,13 +3589,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		return n.readFileChunk(chunk)
-	case proto.MethodMachineFilesRoots, proto.MethodMachineFilesList, proto.MethodMachineFilesPreview,
-		proto.MethodMachineFilesTail, proto.MethodMachineFilesChunk,
-		proto.MethodMachineFilesWrite, proto.MethodMachineFilesCreate,
-		proto.MethodMachineFilesRename, proto.MethodMachineFilesDelete,
-		proto.MethodMachineFilesUploadBegin, proto.MethodMachineFilesUploadChunk,
-		proto.MethodMachineFilesUploadEnd, proto.MethodMachineFilesUploadAbort:
-		return n.handleMachineFiles(ctx, method, params)
 	case methodGitBlob:
 		var b proto.GitBlobRequest
 		if err := json.Unmarshal(params, &b); err != nil {

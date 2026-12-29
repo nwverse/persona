@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
@@ -120,7 +121,7 @@ func (h archiveHost) ClearCache(ctx context.Context, machine, id string) {
 func (h archiveHost) HandOver(ctx context.Context, id string) { h.s.handOverArchivedSide(ctx, id) }
 
 func (h archiveHost) Direction(ctx context.Context, id string) (outside, known bool) {
-	d, _, known := h.s.directionSnapshot(ctx, id)
+	d, _, known := h.s.directions().Snapshot(ctx, id)
 	return d.Outside != nil, known
 }
 
@@ -345,12 +346,13 @@ func (s *Service) saveRelayLocked() error {
 	return s.writeRelayLocked(context.WithoutCancel(s.runCtx()))
 }
 
-// saveRelayBestEffortLocked writes the relay queue and, when that fails in a way a later write can fix, retries it in
-func (s *Service) saveRelayBestEffortLocked() {
+// saveRelayBestEffortLocked schedules retries for recoverable errors and reports the first write to the caller.
+func (s *Service) saveRelayBestEffortLocked() (err error) {
 	bound := s.boundWriterLease()
-	if err := s.saveRelayLocked(); err != nil {
+	if err = s.saveRelayLocked(); err != nil {
 		s.scheduleRelayRetryLocked(bound, err)
 	}
+	return err
 }
 func (s *Service) scheduleRelayRetryLocked(bound *db.ManagerWriterLease, err error) {
 	b := &s.relays
@@ -850,6 +852,9 @@ func (s *Service) ordinaryAnswerTarget(ctx context.Context, machine, to string) 
 
 // sendRelay chooses the transport on every attempt, including answers queued by older managers.
 func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMsg) (superviseRoundReply, bool, error) {
+	if machine == "" && msg.Tool == superviseTool {
+		machine = s.directionMachineNow(ctx, to)
+	}
 	ctx, unfence := s.writerLease.Bind(ctx) // through the node call: it ends when the lease is no longer surely ours
 	defer unfence()
 	if err := context.Cause(ctx); errors.Is(err, db.ErrWriterLeaseLost) {
@@ -906,17 +911,21 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	}
 	s.availability().AvailInput(machine, to, relayKind(msg), time.Now())
 	var res superviseRoundReply
+	background := msg.Tool == superviseTool && s.isBackground(ctx, to)
+	var receipt *supervisequeue.Receipt
+	if background {
+		receipt = supervisequeue.Sending(to, msg.TriedAt)
+	}
 	if msg.holdsSupervisionTurn() && hold {
 		// Register only after admission, but before dispatch: a fast MCP call may precede assistant.send's answer.
 		res.holdLease, err = s.holdPushesForLease(ctx, to, supervisionHold{
-			Machine: machine, RelayID: onceID, Stalled: stallRefsOf(msg)})
-		res.holdAt = res.holdLease.at
+			Machine: machine, RelayID: onceID, Stalled: stallRefsOf(msg), receipt: receipt})
 		if err != nil {
 			return superviseRoundReply{}, false, beforeNodeWrite(DeviceAssistantSend, err)
 		}
 	}
 	// A supervision message rendered as a round starts from the first turn (supervise_round.go): what the text says
-	round := s.isBackground(ctx, to) && msg.Tool == superviseTool && !backgroundKeepsContext(s.settings(ctx)) && prompts.IsSuperviseRound(msg.Text)
+	round := background && !backgroundKeepsContext(s.settings(ctx)) && prompts.IsSuperviseRound(msg.Text)
 	if round {
 		params[superviseRoundParam] = true
 	}
@@ -946,7 +955,12 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if !msg.fromPerson() {
 		ctx = safetyrefusal.Automatic(ctx)
 	}
-	if err := s.call(ctx, machine, method, params, &res); err != nil {
+	err = s.call(ctx, machine, method, params, &res)
+	if background && res.SessionID != "" {
+		s.bindSupervisionReceiver(ctx, to, res.holdLease, res.SessionID, false)
+		s.registerBackgroundRoundFork(ctx, machine, res.SessionID, to)
+	}
+	if err != nil {
 		if supervisequeue.IsSteerTimeout(err) {
 			go missingReplyOf(s).WatchSteerTimeout(s.runCtx(), machine, to, steerIssuedAt)
 		}
@@ -960,9 +974,6 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 		return res, round, supervisequeue.RelaySendError(err, method == DeviceSessionSendOnce, !msg.DoubtedAt.IsZero())
 	}
 	s.relays.setup.Unreachable().Clear(to) // it took a message: cards go to it again (#38697)
-	if s.isBackground(ctx, to) && res.SessionID != "" && res.SessionID != to {
-		s.registerBackgroundRoundFork(ctx, machine, res.SessionID, to)
-	}
 	return res, round, nil
 }
 
@@ -1281,7 +1292,7 @@ func (s *Service) toolConversationsList(ctx context.Context, self string, args j
 		if c.Tags != nil && len(*c.Tags) > 0 {
 			fmt.Fprintf(&b, " · tags: %s", strings.Join(*c.Tags, ", "))
 		}
-		if p := s.directions.projects.Project(ctx, s.store(), c.SessionID); p != "" {
+		if p := s.convProjects.Project(ctx, s.store(), c.SessionID); p != "" {
 			fmt.Fprintf(&b, " · project: %s", p)
 		}
 		if !c.UpdatedAt.IsZero() {
@@ -1360,7 +1371,7 @@ func (s *Service) toolConversationRename(ctx context.Context, self string, args 
 		return "", errors.New("the main conversation is always shown as 主对话: it has no title to change")
 	}
 	if seat, _ := s.activeSupervisor(ctx, c.SessionID); seat.IsDirection() {
-		if d := s.directionOf(c.SessionID); d != nil && d.NameBy == directionByUser && !a.UserAsked {
+		if d := s.directions().Of(c.SessionID); d != nil && d.NameBy == directionowner.ByUser && !a.UserAsked {
 			return "", errors.New("the user named this direction themselves: rename it only when they ask you to, and then pass user_asked")
 		}
 		name := strings.TrimSpace(a.Name)

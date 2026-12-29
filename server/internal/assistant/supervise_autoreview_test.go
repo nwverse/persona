@@ -29,7 +29,10 @@ func supervisedReview(t *testing.T) (*Service, *fakeHub, Todo, *reviewNode) {
 	s, f, todo, n := autoReviewTask(t, nil)
 	reviewWorkerTurn(s, f, proto.StatusWorking, "")
 	reviewWorkerTurn(s, f, proto.StatusDone, "修好了，我的思路是先改 layout 再补测试，PR https://github.com/o/r/pull/901")
-	waitFor(t, "the reviewer", func() bool { return autoReviewOf(s, todo.ID).SessionID != "" })
+	waitFor(t, "the reviewer", func() bool {
+		a := autoReviewOf(s, todo.ID)
+		return a.SessionID != "" && s.isReviewer(a.MachineID, a.SessionID)
+	})
 	return s, f, todo, n
 }
 
@@ -1194,8 +1197,8 @@ func TestAutoReviewGovernancePR2(t *testing.T) {
 			t.Fatalf("expected budget_exceeded: state=%q review=%+v", v.State, v.AutoReview)
 		}
 		e := directionFilingEnv(t, nil)
-		if code, _ := doRoute(t, e.s, http.MethodPut, "/api/v1/assistant/directions/conv_lead_a/auto-review-policy", `{"auto_review_policy":"before_leader"}`, roleFull); code != http.StatusOK || e.s.directionOf("conv_lead_a").AutoReviewPolicy != assistantwire.AutoReviewPolicyBeforeLeader {
-			t.Fatalf("PUT policy failed: code=%d policy=%q", code, e.s.directionOf("conv_lead_a").AutoReviewPolicy)
+		if code, _ := doRoute(t, e.s, http.MethodPut, "/api/v1/assistant/directions/conv_lead_a/auto-review-policy", `{"auto_review_policy":"before_leader"}`, roleFull); code != http.StatusOK || e.s.directions().Of("conv_lead_a").AutoReviewPolicy != assistantwire.AutoReviewPolicyBeforeLeader {
+			t.Fatalf("PUT policy failed: code=%d policy=%q", code, e.s.directions().Of("conv_lead_a").AutoReviewPolicy)
 		}
 		if res := e.s.toolPersonaSettings(ctx, ToolCall{MachineID: "box", SessionID: "conv_lead_a"}, json.RawMessage(`{"action":"set","key":"direction.conv_lead_a.auto_review_policy","value":"off"}`)); !res.IsError {
 			t.Fatalf("direction lead must not set own auto_review_policy: %+v", res)

@@ -376,12 +376,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		var in struct {
 			ID string `json:"id"`
-			directionProgressInput
+			assistantwire.LeaderProgressInput
 		}
 		if err := json.Unmarshal(params, &in); err != nil {
 			return directionNodeReply(nil, directionInvalidf("arguments: %v", err)), true, nil
 		}
-		view, err := s.writeDirectionProgress(ctx, strings.TrimSpace(in.ID), in.directionProgressInput)
+		view, err := s.writeDirectionProgress(ctx, strings.TrimSpace(in.ID), in.LeaderProgressInput)
 		return directionNodeReply(view, err), true, nil
 	case assistantwire.MethodConversationQuietSend:
 		if !s.fleetOn() {
@@ -422,7 +422,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			}
 			e, ok := s.directionEntries(records)[k]
 			return e.Direction, ok && e.live(), nil
-		}, func(id string) string { d, _, _ := s.directionSnapshot(ctx, id); return d.Project }), true, nil
+		}, func(id string) string { d, _, _ := s.directions().Snapshot(ctx, id); return d.Project }), true, nil
 	}
 	if err := s.conversationParamsAvailable(ctx, machine, params); err != nil {
 		return nil, true, err
@@ -793,12 +793,16 @@ func (s *Service) fleetUpReset(ctx context.Context, resetSent bool) {
 // FleetEvent takes the hub's fleet.* events.
 func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMessage) bool {
 	switch name {
-	case assistantwire.EventFleetSessionsResync:
+	case assistantwire.EventFleetSessionsResync, assistantwire.EventFleetArchivedResync:
 		var p assistantwire.FleetSessionsResync
 		if json.Unmarshal(params, &p) == nil && p.MachineID != "" {
 			machine := string(p.MachineID)
 			s.fleet.sentMu.Lock()
-			s.fleet.sent.Forget(machine)
+			if name == assistantwire.EventFleetArchivedResync {
+				s.fleet.sent.ForgetArchived(machine)
+			} else {
+				s.fleet.sent.Forget(machine)
+			}
 			s.fleet.sentMu.Unlock()
 			s.publishSessions(machine)
 		}
