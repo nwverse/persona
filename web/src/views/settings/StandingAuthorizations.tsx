@@ -136,7 +136,9 @@ export function StandingAuthorizations({ manager, context, compact }: { manager:
       started === scopeEpochRef.current &&
       credentialOwner() === owner;
 
-    api<Registry>("/assistant/standing-authorizations", { headers: { [MANAGER_HEADER]: manager }, signal: controller.signal })
+    api<Registry>("/assistant/standing-authorizations", {
+      headers: { [MANAGER_HEADER]: manager }, signal: controller.signal, isAuthContextCurrent: current,
+    })
       .then(
         (registry) => {
           if (!current()) return;
@@ -173,7 +175,7 @@ export function StandingAuthorizations({ manager, context, compact }: { manager:
     setRevocation({ grant, status: "busy" });
     try {
       const result = await api<{ ok: boolean; revision: number }>(`/assistant/standing-authorizations/${enc(grant.id)}`, {
-        method: "DELETE", headers: { [MANAGER_HEADER]: targetManager },
+        method: "DELETE", headers: { [MANAGER_HEADER]: targetManager }, isAuthContextCurrent: current,
       });
       if (!result.ok) throw new Error("Revocation was not acknowledged");
       if (!current()) return;

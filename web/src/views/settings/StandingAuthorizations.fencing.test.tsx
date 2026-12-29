@@ -15,6 +15,7 @@ interface ApiCall {
   manager: string;
   owner: string;
   signal?: AbortSignal;
+  isAuthContextCurrent?: () => boolean;
   settled: boolean;
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
@@ -28,7 +29,15 @@ vi.mock("../../lib/api", async (orig) => {
   const actual = await orig<typeof import("../../lib/api")>();
   return {
     ...actual,
-    api: (path: string, options?: { method?: string; headers?: Record<string, string>; signal?: AbortSignal }) =>
+    api: (
+      path: string,
+      options?: {
+        method?: string;
+        headers?: Record<string, string>;
+        signal?: AbortSignal;
+        isAuthContextCurrent?: () => boolean;
+      },
+    ) =>
       new Promise((resolve, reject) => {
         const entry: ApiCall = {
           id: nextCallId++,
@@ -37,6 +46,7 @@ vi.mock("../../lib/api", async (orig) => {
           manager: options?.headers?.[MANAGER_HEADER] ?? "",
           owner: actual.credentialOwner(),
           signal: options?.signal,
+          isAuthContextCurrent: options?.isAuthContextCurrent,
           settled: false,
           resolve: (v) => {
             entry.settled = true;
@@ -168,6 +178,50 @@ describe("StandingAuthorizations fencing", () => {
     expect(calls.filter((c) => c.method === "DELETE" && c.manager === "mgr-b")).toHaveLength(1);
   });
 
+  it("passes isAuthContextCurrent on GET and DELETE and flips it false after manager switch or unmount", async () => {
+    await act(async () => setToken("standing-auth-fence"));
+    await act(async () => root.render(<StandingAuthorizations manager="mgr-a" />));
+    const getA1 = calls[0];
+    expect(typeof getA1.isAuthContextCurrent).toBe("function");
+    expect(getA1.isAuthContextCurrent!()).toBe(true);
+
+    await act(async () => getA1.resolve({ revision: 1, authorizations: [mkGrant("grant-a", "Manager A grant")] }));
+    await act(async () => buttonsByLabel(t("settings-standing.revoke"))[0].click());
+    await act(async () => buttonsByLabel(t("settings-standing.confirm_revoke"))[0].click());
+    const delA = calls[1];
+    expect(delA.method).toBe("DELETE");
+    expect(typeof delA.isAuthContextCurrent).toBe("function");
+    expect(delA.isAuthContextCurrent!()).toBe(true);
+
+    // Switch to mgr-b with the same credential: retired mgr-a GET/DELETE predicates must both flip false.
+    await act(async () => root.render(<StandingAuthorizations manager="mgr-b" />));
+    const getB = calls[2];
+    expect(getA1.isAuthContextCurrent!()).toBe(false);
+    expect(delA.isAuthContextCurrent!()).toBe(false);
+    expect(typeof getB.isAuthContextCurrent).toBe("function");
+    expect(getB.isAuthContextCurrent!()).toBe(true);
+
+    // Round-trip back to mgr-a: earlier mgr-a and mgr-b predicates remain false while the new GET is current.
+    await act(async () => root.render(<StandingAuthorizations manager="mgr-a" />));
+    const getA2 = calls[3];
+    expect(getA1.isAuthContextCurrent!()).toBe(false);
+    expect(delA.isAuthContextCurrent!()).toBe(false);
+    expect(getB.isAuthContextCurrent!()).toBe(false);
+    expect(getA2.isAuthContextCurrent!()).toBe(true);
+
+    await act(async () => getA2.resolve({ revision: 2, authorizations: [mkGrant("grant-a2", "Manager A grant 2")] }));
+    await act(async () => buttonsByLabel(t("settings-standing.revoke"))[0].click());
+    await act(async () => buttonsByLabel(t("settings-standing.confirm_revoke"))[0].click());
+    const delA2 = calls[4];
+    expect(delA2.isAuthContextCurrent!()).toBe(true);
+
+    // Unmount with DELETE in flight: both GET and DELETE predicates must immediately flip false.
+    await act(async () => root.unmount());
+    expect(getA2.isAuthContextCurrent!()).toBe(false);
+    expect(delA2.isAuthContextCurrent!()).toBe(false);
+    root = createRoot(host);
+  });
+
   it("bounded seeded interleaving property holds across owner/manager switches, refresh, double-clicks, and unmount", async () => {
     const seeds = [17, 41, 67, 97, 131];
     const managers = ["mgr-a", "mgr-b"] as const;
@@ -227,6 +281,10 @@ describe("StandingAuthorizations fencing", () => {
 
       const assertInvariants = () => {
         for (const req of tracked.values()) {
+          expect(typeof req.call.isAuthContextCurrent).toBe("function");
+          if (!mounted || req.viewEpoch !== viewEpoch) {
+            expect(req.call.isAuthContextCurrent?.()).toBe(false);
+          }
           if (req.call.method === "GET" && (!mounted || req.viewEpoch !== viewEpoch || req.call.id !== activeGetId)) {
             expect(req.call.signal?.aborted).toBe(true);
           }
