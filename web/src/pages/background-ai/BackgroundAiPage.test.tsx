@@ -546,6 +546,33 @@ describe("BackgroundAiPage transport", () => {
     }
   });
 
+  it("shows knowledge topic organization as always on without a toggle switch", async () => {
+    const reply = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (url) => {
+      const u = String(url);
+      if (u.endsWith("/api/v1/model-config")) return reply({ purposes: [], providers: [] });
+      if (u.endsWith("/api/v1/assistant")) return reply({ memory_dreaming: true, kb_topics: false });
+      return reply({});
+    }));
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(createElement(BackgroundAiPage)); });
+      await waitForCondition(() => container.textContent?.includes("Knowledge topic organization") ?? false);
+
+      expect(container.querySelector('button[role="switch"][aria-label="Knowledge topic organization switch"]')).toBeNull();
+      expect(container.querySelector('button[role="switch"][aria-label="Memory organization switch"]')?.getAttribute("aria-checked")).toBe("true");
+      const title = [...container.querySelectorAll("span")].find((el) => el.textContent === "Knowledge topic organization");
+      expect(title?.parentElement?.textContent).toContain("On");
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
   it("uses SettingsSelect for model and supervision mode, simplifies follow-default copy, and preserves no-revision title and reset", async () => {
     const reply = (body: unknown, status = 200) =>
       new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -646,33 +673,6 @@ describe("BackgroundAiPage transport", () => {
       expect(t("background-ai.model_follow_default")).toBe("デフォルトに従う");
       expect(settingsSelect(container, "受信トレイのトリアージと判断モデル")!.textContent).toBe("デフォルトに従う（Provider A · model-a1）");
       expect(settingsSelect(container, "監督とオーケストレーションモデル")!.textContent).toBe("デフォルトに従う（未設定）");
-    } finally {
-      await act(async () => root.unmount());
-      container.remove();
-    }
-  });
-
-  it("shows knowledge topic organization as always on without a toggle switch", async () => {
-    const reply = (body: unknown, status = 200) =>
-      new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (url) => {
-      const u = String(url);
-      if (u.endsWith("/api/v1/model-config")) return reply({ purposes: [], providers: [] });
-      if (u.endsWith("/api/v1/assistant")) return reply({ memory_dreaming: true, kb_topics: false });
-      return reply({});
-    }));
-
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    const root = createRoot(container);
-    try {
-      await act(async () => { root.render(createElement(BackgroundAiPage)); });
-      await waitForCondition(() => container.textContent?.includes("Knowledge topic organization") ?? false);
-
-      expect(container.querySelector('button[role="switch"][aria-label="Knowledge topic organization switch"]')).toBeNull();
-      expect(container.querySelector('button[role="switch"][aria-label="Memory organization switch"]')?.getAttribute("aria-checked")).toBe("true");
-      const title = [...container.querySelectorAll("span")].find((el) => el.textContent === "Knowledge topic organization");
-      expect(title?.parentElement?.textContent).toContain("On");
     } finally {
       await act(async () => root.unmount());
       container.remove();
