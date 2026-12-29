@@ -485,7 +485,7 @@ func TestBoolSettingsSet(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		def  bool
-	}{{"main_tasks_quiet", true}, {"promise_check", true}, {"approval_mirror_main", true}, {"approval_plain_explain", false}, {"start_requested_tasks", true}, {"interject_background", false}, {"agent_tasks", false}, {"task_lessons", false}, {"memory_dreaming", false}, {"close_ended_terminals", false}, {"main_background_folded", true}, {"fold_routine_relay_replies", false}, {"recent_task_chats", false}, {"inbox_signals", false}, {"main_supervises_own_tasks", true}, {"memory_entity_non_main", false}, {"memory_applicability", false}, {"memory_handoff_standing", false}} {
+	}{{"main_tasks_quiet", true}, {"promise_check", true}, {"approval_mirror_main", true}, {"approval_plain_explain", false}, {"start_requested_tasks", true}, {"interject_background", false}, {"agent_tasks", false}, {"task_lessons", true}, {"memory_dreaming", true}, {"close_ended_terminals", false}, {"main_background_folded", true}, {"fold_routine_relay_replies", false}, {"recent_task_chats", false}, {"inbox_signals", false}, {"main_supervises_own_tasks", true}, {"memory_entity_non_main", false}, {"memory_applicability", false}, {"memory_handoff_standing", false}} {
 		key := "assistant." + c.name
 		get := func() string { out, _ := tool(`{"action":"get","key":"` + key + `"}`); return out }
 		set := func(value string) (string, bool) {
@@ -545,6 +545,32 @@ func TestBoolSettingsSet(t *testing.T) {
 		go answer(true, card)
 		if out, _ := set("true"); !strings.HasPrefix(out, key+" is true") || get() != "true" || s.deliveryGate(ctx) != deliveryGateLive {
 			t.Fatalf("%s approved: %s (gate=%s)", key, out, s.deliveryGate(ctx))
+		}
+	}
+}
+
+// kb_topics is always on: GET always returns true (even if a legacy stored profile had false), PUT tolerates legacy
+// kb_topics payloads without 400, and assistant.kb_topics is no longer in the editable persona_settings catalog.
+func TestKBTopicsAlwaysOnAndLegacyPUTCompatible(t *testing.T) {
+	ctx := t.Context()
+	store := &memStore{}
+	mustDo(t, store.PutSetting(ctx, settingsKey, map[string]any{"kb_topics": false}))
+	s := newServiceOn(t, newFakeHub().withMachine(), store)
+	if !s.kbTopics(ctx) || !s.kbTopicsNow() {
+		t.Fatalf("kbTopics = %v, kbTopicsNow = %v, want always true", s.kbTopics(ctx), s.kbTopicsNow())
+	}
+	w, view := permissionSettingsRequest(t, s, http.MethodGet, "/api/v1/assistant", s.managerIdentity(), "full", "")
+	if w.Code != http.StatusOK || !view.KBTopics || !view.TaskLessons || !view.MemoryDreaming {
+		t.Fatalf("GET /api/v1/assistant = %d kb_topics=%v task_lessons=%v memory_dreaming=%v, want all true",
+			w.Code, view.KBTopics, view.TaskLessons, view.MemoryDreaming)
+	}
+	w, view = permissionSettingsRequest(t, s, http.MethodPut, "/api/v1/assistant", s.managerIdentity(), "full", `{"kb_topics":false}`)
+	if w.Code != http.StatusOK || !view.KBTopics {
+		t.Fatalf("legacy PUT kb_topics=false: code=%d kb_topics=%v, want 200 and true", w.Code, view.KBTopics)
+	}
+	for _, entry := range s.ownSettings(ctx) {
+		if entry.Key == "assistant.kb_topics" {
+			t.Fatal("assistant.kb_topics should not be registered in ownSettings")
 		}
 	}
 }
