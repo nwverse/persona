@@ -103,7 +103,7 @@ class SpatialResidentAssistantTest {
         var microphoneFree = true
         var overviewOpened = 0
         override fun hubGen() = 7L
-        override fun startVoice(context: Context) = microphoneFree.also { if (it) voice += "start" }
+        override fun startVoice(context: Context, handsFreeAutoStop: Boolean) = microphoneFree.also { if (it) voice += "start" }
         override fun stopVoiceAndSend() { voice += "stop" }
         override fun cancelVoice() { voice += "cancel" }
         override fun dispatchPrompt(text: String, hubGen: Long?) = prompts.add(text)

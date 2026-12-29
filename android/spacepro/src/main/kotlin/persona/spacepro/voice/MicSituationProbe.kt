@@ -12,11 +12,24 @@ import persona.spacepro.R
  * Persona its echo cancellation and never mutes the other side.
  */
 internal object MicSituationProbe {
-    fun concurrentCapture(context: Context): Boolean = runCatching {
+    /** [ownSessionId] is Persona's wake-word recorder, which may still be closing and is never someone else's use. */
+    fun concurrentCapture(context: Context, ownSessionId: Int? = null): Boolean = runCatching {
         val manager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             ?: return@runCatching false
-        concurrentCapture(manager.mode, manager.activeRecordingConfigurations.size)
+        val sessions = manager.activeRecordingConfigurations.map { it.clientAudioSessionId }
+        concurrentCapture(manager.mode, foreignRecordings(sessions, ownSessionId))
     }.getOrDefault(true)
+
+    fun foreignRecordings(sessions: List<Int>, ownSessionId: Int?): Int = sessions.count { it != ownSessionId }
+
+    /**
+     * The same count for wake listening itself. If the platform hides session ids, one recording must still be the wake
+     * recorder; counting it as foreign would make listening stop and restart itself forever.
+     */
+    fun foreignToWake(sessions: List<Int>, ownSessionId: Int?): Int = when (ownSessionId) {
+        null, in sessions -> foreignRecordings(sessions, ownSessionId)
+        else -> (sessions.size - 1).coerceAtLeast(0)
+    }
 
     /** Pure decision shared with JVM tests. */
     fun concurrentCapture(audioMode: Int, activeRecordings: Int): Boolean =

@@ -71,6 +71,8 @@ import persona.spacepro.tunnel.SshTunnelForm
 import persona.spacepro.ui.NativeSpatialWorkbenchDestinations
 import persona.spacepro.ui.PopupItem
 import persona.spacepro.voice.ResidentCuePlayer
+import persona.spacepro.voice.VoiceCues
+import persona.spacepro.voice.androidResidentWakeDevice
 
 /**
  * Facade state holder coordinating Persona's native PICO Space Pro multi-window cockpit.
@@ -545,7 +547,8 @@ class SpatialAppController(
 
     private inner class ResidentHost : SpatialResidentHost {
         override fun hubGen(): Long = synchronized(runtime.hubStorageLock) { runtime.lifecycleGen }
-        override fun startVoice(context: Context): Boolean = dictationCoordinator.tryStartVoiceListening(context)
+        override fun startVoice(context: Context, handsFreeAutoStop: Boolean): Boolean =
+            dictationCoordinator.tryStartVoiceListening(context, handsFreeAutoStop)
         override fun stopVoiceAndSend() = dictationCoordinator.stopVoiceListening(autoSend = true)
         override fun cancelVoice() = dictationCoordinator.cancelOrbVoiceListeningOnly()
         override fun dispatchPrompt(text: String, hubGen: Long?): Boolean = dispatchVoicePrompt(text, hubGen)
@@ -855,7 +858,10 @@ class SpatialAppController(
 
     // ---- Bootstrap & Cockpit Navigation ----
 
-    /** Gives the resident assistant the device. Nothing here opens the microphone or a window by itself. */
+    /**
+     * Gives the resident assistant the device. Nothing here opens the microphone or a window by itself: the wake word
+     * starts listening only once the headset is worn and the side anchor is visible.
+     */
     fun attachResidentAssistant(context: Context) {
         val app = context.applicationContext
         val cues = ResidentCuePlayer(scope, residentAssistant.bargeIn)
@@ -867,6 +873,13 @@ class SpatialAppController(
                 supportedTools = AndroidHeadsetLocalActionBackend.SUPPORTED_TOOLS,
                 prefs = SpatialResidentPrefsStore(app),
                 playCue = cues::play,
+                wake = androidResidentWakeDevice(
+                    context = app,
+                    scope = scope,
+                    bargeIn = residentAssistant.bargeIn,
+                    hub = { runtime.currentHubDictationConfig { true } },
+                    fallbackCue = { cues.play(VoiceCues.LOCAL_CONFIRM) },
+                ),
                 text = { id, args ->
                     SpatialLocale.wrapBaseContext(app, _state.value.selectedLanguageTag).getString(id, *args)
                 },

@@ -196,13 +196,3 @@ private const val MONO_CHANNELS: Short = 1
 private const val PCM_BYTES_PER_SECOND_PER_HZ = 2
 private const val PCM_BLOCK_ALIGN: Short = 2
 private const val PCM_BITS_PER_SAMPLE: Short = 16
-
-internal class HubWakeGreetingSource(
-    private val synthesizer: HubGreetingSynthesizer,
-) : WakeGreetingSource {
-    override fun findCached(text: String): File? = synthesizer.findCached(text)
-
-    override fun invalidate(file: File) = synthesizer.invalidate(file)
-
-    override fun prefetch(text: String) = synthesizer.prefetch(text)
-}

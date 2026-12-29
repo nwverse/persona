@@ -8,6 +8,46 @@ import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import java.util.concurrent.Executor
 
+/** The lifecycle the resident assistant drives; [WakeWordAudioLoop] is the one that really records. */
+internal interface WakeWordLoop {
+    /** The audio session being recorded now, so Persona does not mistake its own wake recorder for another app. */
+    val audioSessionId: Int?
+
+    /** Starts an explicit capture attempt. Returns false when paused, silenced or not allowed. */
+    fun start(): Boolean
+
+    /** Adds an active-capture lease and stops the wake recorder while it is held. */
+    fun pauseForActiveCapture()
+
+    /** Releases one active-capture lease and resumes only if this loop was listening before. */
+    fun resumeAfterActiveCapture()
+
+    /** Stops capture without closing the spotter. A later [start] is an explicit new attempt. */
+    fun stop()
+
+    /** Clears the sticky silence fuse and tries once more. */
+    fun retryAfterSilence(): Boolean
+
+    /** Stops the thread and releases both the recorder and the spotter. */
+    fun close()
+}
+
+/** One microphone recording. An interface so the capture loop itself runs in JVM tests. */
+internal interface WakeRecorder {
+    val audioSessionId: Int
+    val isRecording: Boolean
+
+    /** Really starts recording; false when the platform refused. [onSilenced] may run on a platform thread. */
+    fun start(onSilenced: () -> Unit): Boolean
+
+    /** Blocks for up to one buffer. Zero or a negative code once the recording was stopped. */
+    fun read(buffer: ShortArray): Int
+
+    fun stop()
+
+    fun release()
+}
+
 /**
  * Owns the 16 kHz mono PCM capture thread for wake-word detection.
  *
@@ -19,224 +59,214 @@ import java.util.concurrent.Executor
  * [onWakeDetected] runs on the capture thread. [onSilenced] and [onError] may run on the platform
  * recording-callback thread; integrations should post UI work to the main thread.
  */
-class WakeWordAudioLoop(
+internal class WakeWordAudioLoop(
     private val spotter: WakeWordSpotter,
     private val canListen: () -> Boolean,
     private val onWakeDetected: (WakeWordHit) -> Unit,
     private val onSilenced: () -> Unit,
     private val onError: (String) -> Unit,
     private val onListeningChanged: (Boolean) -> Unit = {},
-    private val callbackExecutor: Executor = Executor { command -> command.run() },
-) {
+    private val openRecorder: () -> WakeRecorder? = { AndroidWakeRecorder.open() },
+) : WakeWordLoop {
     private val lock = Any()
     private val stateMachine = WakeWordCaptureStateMachine()
 
     @Volatile
-    private var audioRecord: AudioRecord? = null
-    private var recordingCallback: RecordingCallback? = null
+    private var recorder: WakeRecorder? = null
     private var captureThread: Thread? = null
 
     val state: WakeWordCaptureState get() = stateMachine.state
     val isListening: Boolean get() = stateMachine.isListening
+    override val audioSessionId: Int? get() = recorder?.audioSessionId
 
-    /** Starts an explicit capture attempt. Returns false when paused, silenced or not allowed. */
-    fun start(): Boolean {
-        val shouldLaunch = synchronized(lock) {
+    override fun start(): Boolean {
+        synchronized(lock) {
             if (!stateMachine.start(canListen())) return false
-            captureThread?.isAlive != true
         }
-        if (shouldLaunch) launchCapture()
+        launchCapture()
         return true
     }
 
-    /** Adds an active-capture lease and stops the wake recorder while it is held. */
-    fun pauseForActiveCapture() {
+    override fun pauseForActiveCapture() {
         val shouldStop = synchronized(lock) { stateMachine.pauseForActiveCapture() }
         if (shouldStop) {
             spotter.reset()
-            stopCurrentRecorder()
+            recorder?.stop()
         }
     }
 
-    /** Releases one active-capture lease and resumes only if this loop was listening before. */
-    fun resumeAfterActiveCapture() {
-        val shouldLaunch = synchronized(lock) {
-            stateMachine.resumeAfterActiveCapture(canListen()) && captureThread?.isAlive != true
-        }
+    override fun resumeAfterActiveCapture() {
+        val shouldLaunch = synchronized(lock) { stateMachine.resumeAfterActiveCapture(canListen()) }
         if (shouldLaunch) launchCapture()
     }
 
-    /** Stops capture without closing the spotter. A later [start] is an explicit new attempt. */
-    fun stop() {
+    override fun stop() {
         synchronized(lock) { stateMachine.stop() }
         spotter.reset()
-        stopCurrentRecorder()
+        recorder?.stop()
     }
 
-    /** Clears the sticky silence fuse only after the user has acknowledged the explanation. */
-    fun retryAfterSilence(): Boolean {
-        val shouldLaunch = synchronized(lock) {
-            stateMachine.retryAfterSilence(canListen()) && captureThread?.isAlive != true
-        }
+    override fun retryAfterSilence(): Boolean {
+        val shouldLaunch = synchronized(lock) { stateMachine.retryAfterSilence(canListen()) }
         if (shouldLaunch) launchCapture()
         return shouldLaunch
     }
 
-    /** Stops the thread and releases both the recorder and the spotter. */
-    fun close() {
+    override fun close() {
         synchronized(lock) { stateMachine.close() }
-        stopCurrentRecorder()
+        recorder?.stop()
         spotter.close()
     }
 
+    /** At most one capture thread exists; one that is still finishing relaunches by itself when it is wanted again. */
     private fun launchCapture() {
-        val thread = Thread(::captureLoop, "persona-kws-audio")
         synchronized(lock) {
-            captureThread = thread
-            thread.start()
+            if (captureThread != null) return
+            captureThread = Thread(::captureLoop, "persona-kws-audio").also(Thread::start)
         }
     }
 
     private fun captureLoop() {
-        var record: AudioRecord? = null
-        var callback: RecordingCallback? = null
+        var current: WakeRecorder? = null
         var listeningAnnounced = false
-
         try {
             if (!stateMachine.isListening) return
-            record = createAudioRecord()
-            if (record == null) {
+            val opened = openRecorder()
+            if (opened == null) {
                 reportError("AudioRecord initialization failed")
                 return
             }
-            if (!stateMachine.isListening) return
-
-            val sessionId = record.audioSessionId
-            callback = RecordingCallback(record, sessionId)
-            audioRecord = record
-            recordingCallback = callback
-            val _ = runCatching {
-                record.registerAudioRecordingCallback(callbackExecutor, callback)
-            }
-
-            val initial = runCatching { record.activeRecordingConfiguration }.getOrNull()
-            if (initial != null &&
-                initial.clientAudioSessionId == sessionId &&
-                initial.isClientSilenced
-            ) {
-                onClientSilenced(record)
+            current = opened
+            recorder = opened
+            // A recorder that was created but not started delivers nothing, and reading it only returns errors.
+            if (!opened.start { onClientSilenced(opened) }) {
+                if (stateMachine.isListening) reportError("AudioRecord did not start recording")
                 return
             }
+            if (!stateMachine.isListening) return
 
             listeningAnnounced = true
             onListeningChanged(true)
             val buffer = ShortArray(READ_SAMPLES)
             while (stateMachine.isListening) {
                 if (!canListen()) {
-                    synchronized(lock) { stateMachine.onCanListenChanged(false) }
+                    val _ = synchronized(lock) { stateMachine.onCanListenChanged(false) }
                     break
                 }
 
-                val read = record.read(buffer, 0, buffer.size)
-                when {
-                    read > 0 -> {
-                        val hit = spotter.feedPcm16(buffer, read)
-                        if (hit != null && stateMachine.isListening) onWakeDetected(hit)
-                    }
-                    read == 0 -> Unit
-                    stateMachine.isListening &&
-                        record.recordingState == AudioRecord.RECORDSTATE_RECORDING -> {
-                        reportError("AudioRecord.read failed with code $read")
-                        return
-                    }
-                    else -> break
+                val read = opened.read(buffer)
+                if (read > 0) {
+                    val hit = spotter.feedPcm16(buffer, read)
+                    if (hit != null && stateMachine.isListening) onWakeDetected(hit)
+                } else if (!opened.isRecording) {
+                    // Stopped by a pause. A resume may already want a new recorder, which the end of this loop opens.
+                    break
+                } else if (read < 0) {
+                    if (stateMachine.isListening) reportError("AudioRecord.read failed with code $read")
+                    return
                 }
             }
         } catch (error: Throwable) {
-            if (stateMachine.isListening &&
-                (record == null || record.recordingState == AudioRecord.RECORDSTATE_RECORDING)
-            ) {
+            if (stateMachine.isListening) {
                 reportError("Wake capture failed: ${error.message ?: error.javaClass.simpleName}")
             }
         } finally {
-            callback?.let { callback ->
-                val _ = runCatching { record?.unregisterAudioRecordingCallback(callback) }
-            }
-            val _ = runCatching { record?.stop() }
-            val _ = runCatching { record?.release() }
-            synchronized(lock) {
-                if (audioRecord === record) audioRecord = null
-                if (recordingCallback === callback) recordingCallback = null
-                captureThread = null
-            }
+            current?.stop()
+            current?.release()
+            recorder = null
+            // Reported before another thread can start, so a late "stopped" never hides a newer "listening".
             if (listeningAnnounced) onListeningChanged(false)
-            // A quick stop/start or pause/resume can mark LISTENING before this old recorder
-            // exits. Only the old thread clears captureThread, so relaunch after cleanup instead
-            // of letting its read failure tear down the new attempt.
+            synchronized(lock) { captureThread = null }
+            // A quick stop/start or pause/resume can mark LISTENING before this old recorder exits.
             if (stateMachine.isListening) launchCapture()
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun createAudioRecord(): AudioRecord? {
-        val minBufferBytes = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE_HZ,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        )
-        if (minBufferBytes <= 0) return null
-
-        val format = AudioFormat.Builder()
-            .setSampleRate(SAMPLE_RATE_HZ)
-            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-            .build()
-        val bufferBytes = maxOf(minBufferBytes * 2, READ_SAMPLES * 2 * 2)
-        val record = runCatching {
-            AudioRecord.Builder()
-                .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
-                .setAudioFormat(format)
-                .setBufferSizeInBytes(bufferBytes)
-                .build()
-        }.getOrNull() ?: return null
-
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
-            return null
-        }
-        return record
-    }
-
-    private fun onClientSilenced(record: AudioRecord) {
-        if (!stateMachine.onClientSilenced()) return
-        val _ = runCatching { record.stop() }
+    private fun onClientSilenced(silenced: WakeRecorder) {
+        if (!synchronized(lock) { stateMachine.onClientSilenced() }) return
+        silenced.stop()
         onSilenced()
     }
 
     private fun reportError(message: String) {
-        if (stateMachine.onCaptureError()) onError(message)
-        stopCurrentRecorder()
-    }
-
-    private fun stopCurrentRecorder() {
-        val record = audioRecord ?: return
-        val _ = runCatching { record.stop() }
-    }
-
-    private inner class RecordingCallback(
-        private val record: AudioRecord,
-        private val sessionId: Int,
-    ) : AudioManager.AudioRecordingCallback() {
-        override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
-            val configuration = configs.firstOrNull {
-                it.clientAudioSessionId == sessionId
-            } ?: return
-            if (configuration.isClientSilenced) onClientSilenced(record)
-        }
+        if (synchronized(lock) { stateMachine.onCaptureError() }) onError(message)
     }
 
     private companion object {
-        const val SAMPLE_RATE_HZ = 16_000
         const val READ_SAMPLES = 1_600 // 100 ms of PCM-16 mono
+    }
+}
+
+/** The shared, non-exclusive recognition source; every call is safe after [release]. */
+private class AndroidWakeRecorder(
+    private val record: AudioRecord,
+    private val callbackExecutor: Executor = Executor { command -> command.run() },
+) : WakeRecorder {
+    private var callback: AudioManager.AudioRecordingCallback? = null
+
+    override val audioSessionId: Int = record.audioSessionId
+    override val isRecording: Boolean get() = record.recordingState == AudioRecord.RECORDSTATE_RECORDING
+
+    @SuppressLint("MissingPermission")
+    override fun start(onSilenced: () -> Unit): Boolean {
+        val silenceCallback = object : AudioManager.AudioRecordingCallback() {
+            override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
+                if (configs.any(::isOwnSilenced)) onSilenced()
+            }
+        }
+        callback = silenceCallback
+        val _ = runCatching { record.registerAudioRecordingCallback(callbackExecutor, silenceCallback) }
+        val _ = runCatching { record.startRecording() }
+        if (!isRecording) return false
+        if (runCatching { record.activeRecordingConfiguration }.getOrNull()?.let(::isOwnSilenced) == true) onSilenced()
+        return true
+    }
+
+    override fun read(buffer: ShortArray): Int = record.read(buffer, 0, buffer.size)
+
+    override fun stop() {
+        val _ = runCatching { record.stop() }
+    }
+
+    override fun release() {
+        callback?.let { registered ->
+            val _ = runCatching { record.unregisterAudioRecordingCallback(registered) }
+        }
+        val _ = runCatching { record.release() }
+    }
+
+    private fun isOwnSilenced(configuration: AudioRecordingConfiguration): Boolean =
+        configuration.clientAudioSessionId == audioSessionId && configuration.isClientSilenced
+
+    companion object {
+        private const val SAMPLE_RATE_HZ = 16_000
+        private const val BUFFER_BYTES = 1_600 * 2 * 2
+
+        @SuppressLint("MissingPermission")
+        fun open(): WakeRecorder? {
+            val minBufferBytes = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE_HZ,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            )
+            if (minBufferBytes <= 0) return null
+            val format = AudioFormat.Builder()
+                .setSampleRate(SAMPLE_RATE_HZ)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .build()
+            val record = runCatching {
+                AudioRecord.Builder()
+                    .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(maxOf(minBufferBytes * 2, BUFFER_BYTES))
+                    .build()
+            }.getOrNull() ?: return null
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                record.release()
+                return null
+            }
+            return AndroidWakeRecorder(record)
+        }
     }
 }

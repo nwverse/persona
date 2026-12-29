@@ -51,10 +51,15 @@ import persona.spacepro.voice.MicSituation
 import persona.spacepro.voice.OfficeActionLevel
 import persona.spacepro.voice.OfficeCommand
 import persona.spacepro.voice.OfficeState
+import persona.spacepro.voice.ResidentWakeDevice
 import persona.spacepro.voice.VoiceCueSpec
 import persona.spacepro.voice.VoiceCues
 import persona.spacepro.voice.WhisperOfficeModeController
 import persona.spacepro.voice.defaultMicSituation
+import persona.spacepro.voice.greeting.WakeGreetingPlayResult
+import persona.spacepro.voice.greeting.WakeVoiceConfig
+import persona.spacepro.voice.kws.WakePhraseCheck
+import persona.spacepro.voice.kws.WakePhraseProblem
 import persona.spacepro.voice.voiceErrorTextRes
 
 /** Everything the resident windows draw; kept out of [SpatialUiState] so a card never recomposes the cockpit. */
@@ -67,6 +72,16 @@ internal data class SpatialResidentState(
     val undoPending: Boolean = false,
     val anchorEnabled: Boolean = true,
     val tools: HeadsetToolSwitches = HeadsetToolSwitches(),
+    val wakeConfig: WakeVoiceConfig = WakeVoiceConfig(wakeWordEnabled = false),
+    /** The wake-word recorder is really running, not merely switched on. */
+    val wakeListening: Boolean = false,
+    /** The system muted the wake recorder. It stays off until the headset is put on again or the person retries. */
+    val wakeSilenced: Boolean = false,
+    val wakeBlock: WakeBlock? = null,
+    /** Why the phrase being typed in settings cannot be used, in the person's language. */
+    val wakePhraseError: String? = null,
+    /** The wake word was heard and the greeting is still playing; recording has not begun. */
+    val wakeGreeting: Boolean = false,
 )
 
 /** Opens and closes the resident window containers. */
@@ -82,7 +97,9 @@ internal interface SpatialResidentWindows {
 /** What the resident assistant needs from the rest of the app. */
 internal interface SpatialResidentHost {
     fun hubGen(): Long
-    fun startVoice(context: Context): Boolean
+
+    /** [handsFreeAutoStop]: nobody holds a button, so the recording ends and sends itself when the speech ends. */
+    fun startVoice(context: Context, handsFreeAutoStop: Boolean = false): Boolean
     fun stopVoiceAndSend()
     fun cancelVoice()
     fun dispatchPrompt(text: String, hubGen: Long?): Boolean
@@ -110,15 +127,17 @@ internal class SpatialResidentDevice(
     val supportedTools: Set<HeadsetPhoneTool>,
     val prefs: SpatialResidentPrefs,
     val playCue: (VoiceCueSpec) -> Unit = {},
+    val wake: ResidentWakeDevice? = null,
     val text: (id: Int, args: Array<out Any>) -> String,
 )
 
 /**
  * Joins the resident headset assistant: side anchor, pop-up cards, command bar, wear lifecycle, hub alert arbitration,
- * push-to-talk and the headset's own tools.
+ * push-to-talk, hands-free wake and the headset's own tools.
  *
  * One spoken sentence has exactly one destination, decided in [onVoiceUtterance]: the card in front of the user, then
  * an exact local command, then the hub. Approving an L2 card is never one of them; the hub enforces the same rule.
+ * A sentence spoken after the wake word takes the same path as a held one, including the undo window.
  *
  * Locking: [router] calls back while holding its own monitor, so nothing here may take another lock or call the hub from
  * inside a router callback; such work is launched on [scope] instead. [scope] must run one task at a time in order,
@@ -152,8 +171,16 @@ internal class SpatialResidentAssistantCoordinator(
     private val bar = SpatialCommandBarController()
     private val office = WhisperOfficeModeController(clock = clock, onSend = ::runOfficeCommand)
 
-    /** Interrupts a playing cue. There is no spoken playback yet, so cues are the only thing to interrupt. */
-    val bargeIn = BargeInController(clock = clock, onInterrupt = { cueStopper() })
+    private val wake = SpatialResidentWakeController(scope, publish = { change -> _state.update(change) }, onWake = ::onWakeWord)
+
+    /** Interrupts whatever Persona is playing: a cue or the wake greeting. */
+    val bargeIn = BargeInController(
+        clock = clock,
+        onInterrupt = {
+            cueStopper()
+            wake.stopGreeting()
+        },
+    )
 
     @Volatile
     var cueStopper: () -> Unit = {}
@@ -180,6 +207,19 @@ internal class SpatialResidentAssistantCoordinator(
     private var recognitionTimeout: Job? = null
     private var ticker: Job? = null
 
+    /** Makes "is this turn still wanted" and "start recording" one step; a hold may take over from another thread. */
+    private val wakeTurnLock = Any()
+
+    @Volatile
+    private var wakeTurn: WakeTurn? = null
+
+    /** One wake word heard, from the greeting to the end of the sentence after it. */
+    private class WakeTurn {
+        @Volatile
+        var capturing = false
+        var timeout: Job? = null
+    }
+
     private class HubAttachment(
         val connection: OkHttpHubConnection,
         val deviceId: String?,
@@ -203,10 +243,14 @@ internal class SpatialResidentAssistantCoordinator(
             )
         }
         SpatialHubService.listener = this
+        next.wake?.let(wake::attach)
         applyPresence()
         later {
             uiState.map { it.isHubOnline() }.distinctUntilChanged().collect { online ->
-                if (online) showResidentSurfaces()
+                if (online) {
+                    showResidentSurfaces()
+                    wake.prefetchGreeting()
+                }
             }
         }
         later {
@@ -218,7 +262,12 @@ internal class SpatialResidentAssistantCoordinator(
                     val _ = router.reconcile(uiState.value.pendingInteractions.mapTo(HashSet()) { it.id }, clock())
                 }
         }
-        later { uiState.map { it.voiceState }.distinctUntilChanged().collect(::onVoiceState) }
+        later {
+            uiState.map { it.voiceState to it.activeDictationSessionKey }.distinctUntilChanged().collect { (voice, _) ->
+                onVoiceState(voice)
+                refreshWake()
+            }
+        }
     }
 
     fun onForegroundChanged(isForeground: Boolean) {
@@ -227,6 +276,8 @@ internal class SpatialResidentAssistantCoordinator(
             applyPresence()
         }
         if (isForeground) showResidentSurfaces()
+        // The microphone permission may have changed while another window was in front.
+        wake.recheck()
     }
 
     private fun showResidentSurfaces() {
@@ -252,6 +303,7 @@ internal class SpatialResidentAssistantCoordinator(
         } else {
             windows.closeAnchor(current.context)
         }
+        refreshWake()
     }
 
     /**
@@ -269,6 +321,7 @@ internal class SpatialResidentAssistantCoordinator(
 
     private fun applyPresence() {
         val _ = router.setAnchorVisible(canShowCards() && lastWearReport?.state != OFF_HEAD, clock())
+        refreshWake()
         later(::sendWearing)
     }
 
@@ -348,6 +401,7 @@ internal class SpatialResidentAssistantCoordinator(
 
     override fun onWearingHeartbeat(report: WearingStateReport) {
         lastWearReport = report
+        refreshWake()
         later(::sendWearing)
     }
 
@@ -470,23 +524,27 @@ internal class SpatialResidentAssistantCoordinator(
 
     // ---- Push to talk and the command bar ----
 
-    fun micSituation(context: Context): MicSituation = defaultMicSituation(context).copy(
+    fun micSituation(context: Context): MicSituation = defaultMicSituation(context, wake.audioSessionId).copy(
         offHead = lastWearReport?.state == OFF_HEAD,
         meetingActive = office.isGestureOnly(),
     )
 
     fun onHoldStart(context: Context) {
+        val _ = endWakeTurn()
         val _ = bargeIn.onGestureInterrupt()
         router.noteUserAction(clock())
         if (!office.beginHold()) {
             if (office.isGestureOnly()) showNotice(R.string.spacepro_voice_error_meeting)
             return
         }
+        // Before the recording starts, so the wake recorder has already let go of the microphone.
+        refreshWake()
         heldHubGen = host.hubGen()
         updateBar { begin(clock()) }
         if (!host.startVoice(context)) {
             val _ = office.cancelHold()
             showNotice(R.string.spacepro_resident_mic_busy)
+            refreshWake()
         }
     }
 
@@ -504,6 +562,7 @@ internal class SpatialResidentAssistantCoordinator(
             if (office.cancelHold()) {
                 host.cancelVoice()
                 showNotice(R.string.spacepro_resident_not_heard)
+                refreshWake()
             }
         }
     }
@@ -512,6 +571,7 @@ internal class SpatialResidentAssistantCoordinator(
         if (!office.cancelHold()) return
         host.cancelVoice()
         updateBar { dismiss() }
+        refreshWake()
     }
 
     fun undoPendingCommand() {
@@ -521,6 +581,8 @@ internal class SpatialResidentAssistantCoordinator(
     }
 
     fun expandCommandBar(context: Context) {
+        // Nobody holds a button after a wake word, so without the bar nothing would show that recording goes on.
+        val _ = endWakeTurn()
         dismissCommandBar()
         host.openPendingWork(context, null)
     }
@@ -532,12 +594,17 @@ internal class SpatialResidentAssistantCoordinator(
     }
 
     private fun onVoiceState(voice: VoiceOrbState) {
+        val turn = wakeTurn
+        // During the greeting nothing is being recorded yet; a state seen now belongs to an earlier recording.
+        if (turn != null && !turn.capturing) return
         when (office.currentState()) {
             is OfficeState.Holding, OfficeState.Recognizing -> Unit
             else -> return
         }
         if (voice.status == VoiceCaptureStatus.Error || voice.status == VoiceCaptureStatus.PermissionRequired) {
             recognitionTimeout?.cancel()
+            wakeTurn = null
+            turn?.timeout?.cancel()
             val _ = office.cancelHold()
             // Otherwise granting the permission would open the microphone long after the hold ended.
             if (voice.status == VoiceCaptureStatus.PermissionRequired) host.cancelVoice()
@@ -546,6 +613,154 @@ internal class SpatialResidentAssistantCoordinator(
             return
         }
         updateBar { updateTranscript(voice.activeTranscript) }
+        if (turn != null) followWakeCapture(turn)
+    }
+
+    // ---- Hands-free wake ----
+
+    /** Unattended listening needs a headset known to be worn, and a visible anchor that shows Persona is there. */
+    private fun wakePresent(): Boolean =
+        lastWearReport?.state == ON_HEAD && anchorVisible == true && _state.value.anchorEnabled && !office.isGestureOnly()
+
+    private fun isCapturing(): Boolean {
+        val ui = uiState.value
+        return office.isCapturing() || ui.voiceState.isListening || ui.activeDictationSessionKey != null ||
+            ui.voiceState.status == VoiceCaptureStatus.Processing
+    }
+
+    private fun WhisperOfficeModeController.isCapturing(): Boolean =
+        currentState().let { it is OfficeState.Holding || it == OfficeState.Recognizing }
+
+    /** Reports who uses the microphone now. Safe to call at any time and from any thread. */
+    private fun refreshWake() {
+        val present = wakePresent()
+        if ((!present || !wake.config.wakeWordEnabled) && endWakeTurn()) updateBar { dismiss() }
+        wake.update(present, isCapturing())
+    }
+
+    /** The wake recorder has already stopped. Greets, then records one sentence. */
+    private fun onWakeWord() {
+        val turn = synchronized(wakeTurnLock) {
+            if (!wakePresent() || isCapturing() || !office.beginHold()) null else WakeTurn().also { wakeTurn = it }
+        }
+        wake.hitHandled(wakePresent(), isCapturing())
+        if (turn == null) return
+        router.noteUserAction(clock())
+        heldHubGen = host.hubGen()
+        _state.update { it.copy(wakeGreeting = true) }
+        updateBar { begin(clock()) }
+        wake.greet { result ->
+            later {
+                // The cue is still sounding when it is reported; recording it would count as the start of speech.
+                if (result == WakeGreetingPlayResult.FALLBACK_CUE) delay(CUE_SETTLE_MS)
+                startWakeCapture(turn)
+            }
+        }
+    }
+
+    private fun startWakeCapture(turn: WakeTurn) {
+        val context = device?.context ?: return
+        val started = synchronized(wakeTurnLock) {
+            if (wakeTurn !== turn || turn.capturing) return
+            turn.capturing = true
+            host.startVoice(context, handsFreeAutoStop = true)
+        }
+        _state.update { it.copy(wakeGreeting = false) }
+        if (!started) {
+            finishWakeTurn(turn, R.string.spacepro_resident_mic_busy, cancelVoice = false)
+            return
+        }
+        turn.timeout = scope.launch {
+            delay(WAKE_CAPTURE_TIMEOUT_MS)
+            finishWakeTurn(turn, R.string.spacepro_resident_wake_not_heard)
+        }
+        // A recording that was refused at once has already reported it.
+        onVoiceState(uiState.value.voiceState)
+        refreshWake()
+    }
+
+    /** Nobody releases a button here, so the end of the sentence is read from the voice engine. */
+    private fun followWakeCapture(turn: WakeTurn) {
+        val ui = uiState.value
+        val voice = ui.voiceState
+        when {
+            // Dictation in a conversation took the microphone; that recording is not this turn's to stop.
+            ui.activeDictationSessionKey != null -> if (endWakeTurn(turn, cancelVoice = false)) updateBar { dismiss() }
+            voice.isListening -> Unit
+            voice.status == VoiceCaptureStatus.Processing -> {
+                val _ = office.releaseHold()
+            }
+            else -> {
+                val _ = office.releaseHold()
+                // The recognizer can finish on its own before the silence is noticed; its text then still waits here.
+                if (voice.activeTranscript.isNotBlank()) host.stopVoiceAndSend()
+                later {
+                    // The engine reports idle just before it hands over the sentence.
+                    delay(WAKE_SETTLE_MS)
+                    finishWakeTurn(turn, R.string.spacepro_resident_wake_not_heard)
+                }
+            }
+        }
+    }
+
+    private fun finishWakeTurn(turn: WakeTurn, notice: Int, cancelVoice: Boolean = true) {
+        if (!endWakeTurn(turn, cancelVoice)) return
+        showNotice(notice)
+        refreshWake()
+    }
+
+    /** Ends the wake turn without a word. False when there was none, or [only] is no longer the current one. */
+    private fun endWakeTurn(only: WakeTurn? = null, cancelVoice: Boolean = true): Boolean {
+        val turn = synchronized(wakeTurnLock) {
+            val current = wakeTurn ?: return false
+            if (only != null && current !== only) return false
+            wakeTurn = null
+            val _ = office.cancelHold()
+            if (current.capturing && cancelVoice) host.cancelVoice()
+            current
+        }
+        turn.timeout?.cancel()
+        _state.update { it.copy(wakeGreeting = false) }
+        if (!turn.capturing) wake.stopGreeting()
+        return true
+    }
+
+    fun setWakeWordEnabled(enabled: Boolean) {
+        wake.setEnabled(enabled)
+        refreshWake()
+    }
+
+    fun setWakeGreetingEnabled(enabled: Boolean) = wake.setGreetingEnabled(enabled)
+
+    /** Tells the settings page what is wrong with [phrase] while it is typed; null clears the message. */
+    fun checkWakePhrase(phrase: String?) = showWakePhraseCheck(phrase?.let(wake::check))
+
+    /** Returns false, and keeps the old phrase, when [phrase] cannot be used. */
+    fun saveWakePhrase(phrase: String): Boolean {
+        val checked = wake.savePhrase(phrase)
+        showWakePhraseCheck(checked)
+        return checked is WakePhraseCheck.Accepted
+    }
+
+    fun saveWakeGreeting(text: String): Boolean = wake.saveGreeting(text)
+
+    fun previewWakeGreeting(text: String) = wake.previewGreeting(text)
+
+    fun retryWakeListening() = wake.retry()
+
+    private fun showWakePhraseCheck(checked: WakePhraseCheck?) {
+        val error = (checked as? WakePhraseCheck.Rejected)?.let { rejected ->
+            when (rejected.problem) {
+                WakePhraseProblem.Empty -> string(R.string.spacepro_resident_wake_phrase_empty)
+                WakePhraseProblem.TooShort -> string(R.string.spacepro_resident_wake_phrase_short)
+                WakePhraseProblem.UnknownCharacter ->
+                    string(R.string.spacepro_resident_wake_phrase_unknown_character, rejected.detail)
+                WakePhraseProblem.UnknownReading ->
+                    string(R.string.spacepro_resident_wake_phrase_unknown_reading, rejected.detail)
+                WakePhraseProblem.Invalid -> string(R.string.spacepro_resident_wake_phrase_invalid)
+            }
+        }
+        _state.update { it.copy(wakePhraseError = error) }
     }
 
     /**
@@ -556,6 +771,21 @@ internal class SpatialResidentAssistantCoordinator(
         val sentence = text.trim()
         if (sentence.isEmpty()) return false
         recognitionTimeout?.cancel()
+        synchronized(wakeTurnLock) {
+            wakeTurn?.takeIf { it.capturing }?.let { turn ->
+                wakeTurn = null
+                turn.timeout?.cancel()
+                val _ = office.releaseHold()
+            }
+        }
+        return try {
+            routeUtterance(sentence, hubGen)
+        } finally {
+            refreshWake()
+        }
+    }
+
+    private fun routeUtterance(sentence: String, hubGen: Long?): Boolean {
         val held = office.currentState() == OfficeState.Recognizing
         if (answerCardByVoice(sentence)) {
             if (held) {
@@ -749,10 +979,16 @@ internal class SpatialResidentAssistantCoordinator(
     private companion object {
         const val TAG = "PersonaResident"
         const val OFF_HEAD = "off_head"
+        const val ON_HEAD = "on_head"
         const val TAP_MAX_MS = 300L
 
         /** The engine waits 1.8 s for the last words after release; past this the sentence is not coming. */
         const val RECOGNITION_TIMEOUT_MS = 3_000L
+
+        /** Longer than the engine's own 20 s cap plus its wait for the last words; only a stuck engine reaches it. */
+        const val WAKE_CAPTURE_TIMEOUT_MS = 25_000L
+        const val WAKE_SETTLE_MS = 400L
+        const val CUE_SETTLE_MS = 200L
         const val RECONCILE_DELAY_MS = 1_500L
         const val ANSWER_CONFIRM_MS = 6_000L
         const val ACTIVE_TICK_MS = 250L

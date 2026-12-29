@@ -215,6 +215,7 @@ internal fun CommandBarWindow(controller: SpatialAppController) {
             SpatialCommandBarPhase.Hidden, SpatialCommandBarPhase.Result -> ""
             SpatialCommandBarPhase.Sending -> stringResource(R.string.spacepro_resident_recognizing)
             SpatialCommandBarPhase.Listening -> when {
+                state.wakeGreeting -> stringResource(R.string.spacepro_resident_wake_heard)
                 !voice.audibleFrameReceived -> stringResource(R.string.spacepro_resident_waiting_for_mic)
                 voice.micShared -> stringResource(R.string.spacepro_resident_listening_shared)
                 else -> stringResource(R.string.spacepro_resident_listening)

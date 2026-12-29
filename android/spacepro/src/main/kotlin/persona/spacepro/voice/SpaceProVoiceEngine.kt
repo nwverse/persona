@@ -1465,8 +1465,8 @@ internal fun micCaptureCandidates(plan: MicPlan): List<MicPlan> = when (plan.sou
     MicAudioSource.VOICE_COMMUNICATION -> listOf(plan, plan.copy(source = MicAudioSource.VOICE_RECOGNITION))
 }
 
-internal fun defaultMicSituation(context: Context): MicSituation =
-    MicSituation(otherVoipCapture = MicSituationProbe.concurrentCapture(context))
+internal fun defaultMicSituation(context: Context, ownSessionId: Int? = null): MicSituation =
+    MicSituation(otherVoipCapture = MicSituationProbe.concurrentCapture(context, ownSessionId))
 
 private fun blockedVoiceState(reason: MicBlockReason?): VoiceOrbState = VoiceOrbState(
     status = VoiceCaptureStatus.Error,

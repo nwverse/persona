@@ -67,14 +67,14 @@ class WakeGreetingPlayer internal constructor(
     private val cachedEngineFactory: () -> CachedGreetingEngine,
     private val offlineEngineFactory: () -> OfflineGreetingEngine,
 ) {
-    constructor(
+    internal constructor(
         context: Context,
         scope: CoroutineScope,
-        synthesizer: HubGreetingSynthesizer,
+        source: WakeGreetingSource,
         bargeIn: BargeInController,
         fallbackCue: () -> Unit,
     ) : this(
-        source = HubWakeGreetingSource(synthesizer),
+        source = source,
         scope = scope,
         bargeIn = ControllerWakeGreetingBargeIn(bargeIn),
         fallbackCue = fallbackCue,
@@ -112,7 +112,7 @@ class WakeGreetingPlayer internal constructor(
     }
 
     /** Preview uses the same bounded path and also prefetches a missing Hub clip for next time. */
-    fun previewGreeting(text: String) = playGreeting(text) { }
+    fun previewGreeting(text: String, onFinished: (WakeGreetingPlayResult) -> Unit = {}) = playGreeting(text, onFinished)
 
     fun stop() {
         val session = synchronized(lock) {

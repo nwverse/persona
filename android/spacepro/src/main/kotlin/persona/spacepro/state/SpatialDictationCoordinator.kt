@@ -802,7 +802,7 @@ internal class SpatialDictationCoordinator(
     }
 
     /** Whether this call now owns the microphone session; false when inline dictation or a newer start holds it. */
-    fun tryStartVoiceListening(context: Context): Boolean {
+    fun tryStartVoiceListening(context: Context, handsFreeAutoStop: Boolean = false): Boolean {
         val hubGen = currentHubGen()
         var priorCutoff = 0L
         var mintedToken = 0L
@@ -859,6 +859,7 @@ internal class SpatialDictationCoordinator(
             captureToken = token,
             permissionRequestId = permReqId,
             isStillValid = tokenStillValid,
+            handsFreeAutoStop = handsFreeAutoStop,
         )
         if (!tokenStillValid()) {
             voiceEngine.cancelIfToken(token, clearFinalTranscript = true)
