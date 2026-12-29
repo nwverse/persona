@@ -44,13 +44,24 @@ type EvidenceBackfillCLIReport struct {
 	Updated       int                           `json:"updated,omitempty"`
 	StoreCache    *store.ProvenanceCacheReport  `json:"store_cache,omitempty"`
 	LedgerCache   *ledger.ProvenanceCacheReport `json:"ledger_cache,omitempty"`
+	Timing        *EvidenceBackfillTiming       `json:"timing_ms,omitempty"`
+}
+
+type EvidenceBackfillTiming struct {
+	StageCopyMS    int64 `json:"stage_copy_ms,omitempty"`
+	PlanMS         int64 `json:"plan_ms,omitempty"`
+	ApplySaveMS    int64 `json:"apply_save_ms,omitempty"`
+	ReopenVerifyMS int64 `json:"reopen_verify_ms,omitempty"`
+	ManifestMS     int64 `json:"manifest_ms,omitempty"`
+	SwapMS         int64 `json:"swap_ms,omitempty"`
+	TotalMS        int64 `json:"total_ms,omitempty"`
 }
 
 func evidenceBackfillCmd(args []string) error {
 	fs := flag.NewFlagSet("evidence-backfill", flag.ContinueOnError)
 	stateDir := fs.String("state", "", "state directory holding state.json")
 	inputPath := fs.String("input", "", "JSONL rows keyed by entry_id, qr, ref, day and n")
-	backupRoot := fs.String("backup-root", "", "backup directory (default: sibling of state)")
+	backupRoot := fs.String("backup-root", "", "backup directory (default: extensions/backups/enkeep-memory-evidence-<timestamp>)")
 	restorePath := fs.String("restore", "", "restore the exact state/ subdirectory from this backup root")
 	apply := fs.Bool("apply", false, "write state (default is dry-run); with -restore, replace the live directory")
 	asJSON := fs.Bool("json", false, "emit content-free JSON")
@@ -100,43 +111,13 @@ func RunEvidenceBackfillCLI(opts EvidenceBackfillCLIOptions) (EvidenceBackfillCL
 	}
 	rep.InputSHA256, rep.InputRows = inputSHA, len(rows)
 
-	var lockFile *os.File
 	if !opts.DryRun {
-		lockFile, err = acquireServeExclusiveLock(opts.StateDir)
-		if err != nil {
-			return rep, err
-		}
-		defer releaseServeLock(lockFile)
+		return runEvidenceBackfillStaged(opts, raw, rows, rep)
 	}
 
-	var stStore *store.Store
-	var st *store.State
-	if opts.DryRun {
-		st, err = store.LoadHotReadOnlyForEvidenceBackfill(filepath.Join(opts.StateDir, "state.json"))
-		if err != nil {
-			return rep, fmt.Errorf("open read-only state: %w", err)
-		}
-	} else {
-		if stStore, err = store.OpenWithOptions(opts.StateDir, store.OpenOptions{LazyLedgers: true}); err != nil {
-			return rep, fmt.Errorf("open state: %w", err)
-		}
-		defer stStore.Close()
-		stStore.NoEvents = true
-		stStore.SetColdKeep(tierColdKeep(opts.StateDir))
-		if pending, _ := stStore.LiveDelta().PendingUpTo(); len(pending) > 0 {
-			return rep, fmt.Errorf("live delta has %d pending event(s); drain before backfill", len(pending))
-		}
-		if err := stStore.EnsureColdFor(); err != nil {
-			return rep, fmt.Errorf("load cold tier: %w", err)
-		}
-		st = stStore.S
-	}
-
-	var ls *ledger.State
-	if _, statErr := os.Stat(filepath.Join(opts.StateDir, ledger.File)); statErr == nil {
-		if ls, err = ledger.LoadState(opts.StateDir); err != nil {
-			return rep, fmt.Errorf("load ledger: %w", err)
-		}
+	st, err := store.LoadHotReadOnlyForEvidenceBackfill(filepath.Join(opts.StateDir, "state.json"))
+	if err != nil {
+		return rep, fmt.Errorf("open read-only state: %w", err)
 	}
 
 	plan, err := store.PlanEvidenceBackfill(st, rows)
@@ -147,7 +128,96 @@ func RunEvidenceBackfillCLI(opts EvidenceBackfillCLIOptions) (EvidenceBackfillCL
 	rep.S1Evidence, rep.S1Covered = plan.S1Evidence, plan.S1Covered
 	rep.AlreadyTarget = plan.AllTarget && !plan.AllExpected
 	rep.Changed = len(plan.Changes)
-	if opts.DryRun {
+	if opts.JSON {
+		return rep, json.NewEncoder(opts.Out).Encode(rep)
+	}
+	writeEvidenceBackfillSummary(opts.Out, rep)
+	return rep, nil
+}
+
+func runEvidenceBackfillStaged(opts EvidenceBackfillCLIOptions, raw []byte, rows []store.EvidenceBackfillRow, rep EvidenceBackfillCLIReport) (EvidenceBackfillCLIReport, error) {
+	started := time.Now()
+	timing := &EvidenceBackfillTiming{}
+	rep.Timing = timing
+	defer func() { timing.TotalMS = time.Since(started).Milliseconds() }()
+	lockFile, err := acquireServeExclusiveLock(opts.StateDir)
+	if err != nil {
+		return rep, err
+	}
+	defer releaseServeLock(lockFile)
+
+	backupRoot := opts.BackupRoot
+	if backupRoot == "" {
+		backupRoot = defaultEvidenceBackupRoot(opts.StateDir)
+	}
+	if err := ensureOutsideState(opts.StateDir, backupRoot); err != nil {
+		return rep, err
+	}
+	backupState := filepath.Join(backupRoot, "state")
+	_, backupStatErr := os.Stat(backupRoot)
+	backupRootExisted := backupStatErr == nil
+	if err := os.MkdirAll(backupRoot, 0o700); err != nil {
+		return rep, fmt.Errorf("create backup root: %w", err)
+	}
+
+	staging := uniquePath(filepath.Join(backupRoot, "stage-"+time.Now().UTC().Format("20060102T150405Z")))
+	keepStaging := false
+	defer func() {
+		if !keepStaging {
+			_ = os.RemoveAll(staging)
+		}
+	}()
+	copyStarted := time.Now()
+	if err := copyDirectory(opts.StateDir, staging); err != nil {
+		return rep, fmt.Errorf("stage whole-directory copy: %w", err)
+	}
+	timing.StageCopyMS = time.Since(copyStarted).Milliseconds()
+
+	stStore, err := store.OpenWithOptions(staging, store.OpenOptions{LazyLedgers: true})
+	if err != nil {
+		return rep, fmt.Errorf("open staged state: %w", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = stStore.Close()
+		}
+	}()
+	stStore.NoEvents = true
+	stStore.SetColdKeep(tierColdKeep(staging))
+	if pending, _ := stStore.LiveDelta().PendingUpTo(); len(pending) > 0 {
+		return rep, fmt.Errorf("live delta has %d pending event(s); drain before backfill", len(pending))
+	}
+	if err := stStore.EnsureColdFor(); err != nil {
+		return rep, fmt.Errorf("load cold tier: %w", err)
+	}
+	st := stStore.S
+
+	var ls *ledger.State
+	if _, statErr := os.Stat(filepath.Join(staging, ledger.File)); statErr == nil {
+		if ls, err = ledger.LoadState(staging); err != nil {
+			return rep, fmt.Errorf("load ledger: %w", err)
+		}
+	}
+	planStarted := time.Now()
+	plan, err := store.PlanEvidenceBackfill(st, rows)
+	if err != nil {
+		return rep, err
+	}
+	timing.PlanMS = time.Since(planStarted).Milliseconds()
+	rep.Matched, rep.Owner, rep.Unverified, rep.NonOwner = plan.MatchedEvidence, plan.OwnerEvidence, plan.Unverified, plan.NonOwner
+	rep.S1Evidence, rep.S1Covered = plan.S1Evidence, plan.S1Covered
+	rep.AlreadyTarget = plan.AllTarget && !plan.AllExpected
+	rep.Changed = len(plan.Changes)
+	if len(plan.Changes) == 0 {
+		closed = true
+		if err := stStore.Close(); err != nil {
+			return rep, fmt.Errorf("close staged state: %w", err)
+		}
+		if !backupRootExisted {
+			_ = os.Remove(backupRoot)
+		}
+		timing.TotalMS = time.Since(started).Milliseconds()
 		if opts.JSON {
 			return rep, json.NewEncoder(opts.Out).Encode(rep)
 		}
@@ -155,32 +225,16 @@ func RunEvidenceBackfillCLI(opts EvidenceBackfillCLIOptions) (EvidenceBackfillCL
 		return rep, nil
 	}
 
-	backupRoot := opts.BackupRoot
-	if backupRoot == "" {
-		backupRoot = uniquePath(opts.StateDir + ".evidence-backfill-" + time.Now().UTC().Format("20060102T150405Z"))
-	}
-	if err := ensureOutsideState(opts.StateDir, backupRoot); err != nil {
+	if _, err := os.Stat(backupState); err == nil {
+		return rep, fmt.Errorf("backup state already exists: %s", backupState)
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return rep, err
 	}
-	if err := os.MkdirAll(backupRoot, 0o700); err != nil {
-		return rep, fmt.Errorf("create backup root: %w", err)
-	}
-	backupState := filepath.Join(backupRoot, "state")
-	if err := copyDirectory(opts.StateDir, backupState); err != nil {
-		return rep, fmt.Errorf("whole-directory backup: %w", err)
-	}
-	if err := writeTreeSHA256(backupState, filepath.Join(backupRoot, "files.sha256")); err != nil {
-		return rep, fmt.Errorf("hash backup: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(backupRoot, "input.jsonl"), raw, 0o600); err != nil {
-		return rep, fmt.Errorf("preserve input: %w", err)
-	}
-	manifestPath := filepath.Join(backupRoot, "pre-write.jsonl")
-	if err := writeChangesManifest(manifestPath, plan.Changes); err != nil {
+	if err := probeStateDirectoryRename(opts.StateDir, backupRoot); err != nil {
 		return rep, err
 	}
-	rep.BackupRoot, rep.ManifestPath = backupRoot, manifestPath
 
+	applyStarted := time.Now()
 	updated, err := store.ApplyEvidenceBackfill(stStore, plan)
 	if err != nil {
 		return rep, err
@@ -196,17 +250,67 @@ func RunEvidenceBackfillCLI(opts EvidenceBackfillCLIOptions) (EvidenceBackfillCL
 	// Event suppression must not disable Save's normal cold retier and member-summary rebuild.
 	stStore.NoEvents = false
 	if err := stStore.Save(); err != nil {
-		return rep, fmt.Errorf("save state (backup at %s): %w", backupRoot, err)
+		return rep, fmt.Errorf("save staged state: %w", err)
 	}
 	if ls != nil {
-		if err := ledger.SaveState(opts.StateDir, ls); err != nil {
-			return rep, fmt.Errorf("save ledger (state saved; backup at %s): %w", backupRoot, err)
+		if err := saveLedgerForEvidenceBackfill(staging, ls); err != nil {
+			return rep, fmt.Errorf("save staged ledger: %w", err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(backupRoot, "apply-complete.json"),
-		[]byte(fmt.Sprintf(`{"completed_at":%q}`+"\n", time.Now().UTC().Format(time.RFC3339Nano))), 0o600); err != nil {
-		return rep, fmt.Errorf("write apply receipt: %w", err)
+	timing.ApplySaveMS = time.Since(applyStarted).Milliseconds()
+	if err := stStore.Close(); err != nil {
+		return rep, fmt.Errorf("close staged state: %w", err)
 	}
+	closed = true
+
+	reopenStarted := time.Now()
+	reopened, err := store.OpenWithOptions(staging, store.OpenOptions{LazyLedgers: true})
+	if err != nil {
+		return rep, fmt.Errorf("reopen staged state: %w", err)
+	}
+	if err := reopened.EnsureColdFor(); err != nil {
+		_ = reopened.Close()
+		return rep, fmt.Errorf("reopen staged cold tier: %w", err)
+	}
+	if err := reopened.Close(); err != nil {
+		return rep, fmt.Errorf("close reopened state: %w", err)
+	}
+	if ls != nil {
+		if _, err := ledger.LoadState(staging); err != nil {
+			return rep, fmt.Errorf("reopen staged ledger: %w", err)
+		}
+	}
+	timing.ReopenVerifyMS = time.Since(reopenStarted).Milliseconds()
+
+	manifestStarted := time.Now()
+	if err := os.WriteFile(filepath.Join(backupRoot, "input.jsonl"), raw, 0o600); err != nil {
+		return rep, fmt.Errorf("preserve input: %w", err)
+	}
+	manifestPath := filepath.Join(backupRoot, "pre-write.jsonl")
+	if err := writeChangesManifest(manifestPath, plan.Changes); err != nil {
+		return rep, err
+	}
+	if err := writeTreeSHA256(opts.StateDir, filepath.Join(backupRoot, "files.sha256")); err != nil {
+		return rep, fmt.Errorf("hash original state: %w", err)
+	}
+	if err := writeTreeSHA256(staging, filepath.Join(backupRoot, "applied-files.sha256")); err != nil {
+		return rep, fmt.Errorf("hash applied state: %w", err)
+	}
+	timing.ManifestMS = time.Since(manifestStarted).Milliseconds()
+	rep.BackupRoot, rep.ManifestPath = backupRoot, manifestPath
+
+	stagingLock, err := acquireServeExclusiveLock(staging)
+	if err != nil {
+		return rep, err
+	}
+	defer releaseServeLock(stagingLock)
+	swapStarted := time.Now()
+	if err := swapStateDirectories(opts.StateDir, staging, backupState); err != nil {
+		return rep, err
+	}
+	timing.SwapMS = time.Since(swapStarted).Milliseconds()
+	keepStaging = true
+	timing.TotalMS = time.Since(started).Milliseconds()
 	if opts.JSON {
 		return rep, json.NewEncoder(opts.Out).Encode(rep)
 	}
@@ -251,6 +355,21 @@ func writeChangesManifest(path string, changes []store.EvidenceChange) error {
 		}
 	}
 	return f.Close()
+}
+
+func defaultEvidenceBackupRoot(stateDir string) string {
+	abs, err := filepath.Abs(stateDir)
+	if err != nil {
+		abs = filepath.Clean(stateDir)
+	}
+	dataDir := filepath.Dir(abs)
+	extensionsDir := filepath.Dir(dataDir)
+	backupsDir := filepath.Join(dataDir, filepath.Base(abs)+".backups")
+	if filepath.Base(dataDir) == "data" && filepath.Base(extensionsDir) == "extensions" {
+		backupsDir = filepath.Join(extensionsDir, "backups")
+	}
+	stamp := time.Now().UTC().Format("20060102T150405Z")
+	return uniquePath(filepath.Join(backupsDir, "enkeep-memory-evidence-"+stamp))
 }
 
 func uniquePath(path string) string {
@@ -334,6 +453,9 @@ func writeTreeSHA256(root, manifest string) error {
 		if err != nil {
 			return err
 		}
+		if filepath.ToSlash(rel) == serveLockFile {
+			return nil
+		}
 		sum, err := evidenceFileSHA256(path)
 		if err != nil {
 			return err
@@ -353,20 +475,59 @@ func verifyTreeSHA256(root, manifest string) error {
 	if err != nil {
 		return err
 	}
+	expected := map[string]string{}
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
 		if line == "" {
 			continue
 		}
 		sum, rel, ok := strings.Cut(line, "  ")
-		if !ok {
-			return errors.New("invalid backup hash manifest")
+		if !ok || sum == "" || rel == "" {
+			return errors.New("invalid hash manifest")
 		}
-		got, err := evidenceFileSHA256(filepath.Join(root, filepath.FromSlash(rel)))
+		rel = filepath.FromSlash(rel)
+		if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("unsafe path in hash manifest: %s", rel)
+		}
+		if _, duplicate := expected[rel]; duplicate {
+			return fmt.Errorf("duplicate path in hash manifest: %s", rel)
+		}
+		expected[rel] = sum
+	}
+	seen := map[string]bool{}
+	err = filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if info.IsDir() || !info.Mode().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
 		}
-		if got != sum {
-			return fmt.Errorf("backup checksum mismatch: %s", rel)
+		if rel == serveLockFile {
+			return nil
+		}
+		want, listed := expected[rel]
+		if !listed {
+			return fmt.Errorf("unlisted file in state: %s", rel)
+		}
+		seen[rel] = true
+		got, err := evidenceFileSHA256(path)
+		if err != nil {
+			return err
+		}
+		if got != want {
+			return fmt.Errorf("checksum mismatch: %s", rel)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for rel := range expected {
+		if !seen[rel] {
+			return fmt.Errorf("missing file from state: %s", rel)
 		}
 	}
 	return nil
@@ -385,71 +546,89 @@ func evidenceFileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func rejectWritesAfterApply(stateDir, backupRoot string) error {
-	raw, err := os.ReadFile(filepath.Join(backupRoot, "apply-complete.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil // backups created before receipts remain usable in the same stopped pass
-	}
+var copyDirectoryForEvidenceRestore = copyDirectory
+var saveLedgerForEvidenceBackfill = ledger.SaveState
+var renameStateDirectories = os.Rename
+
+func probeStateDirectoryRename(stateDir, backupRoot string) error {
+	probe, err := os.MkdirTemp(filepath.Dir(stateDir), ".backfill-rename-probe-")
 	if err != nil {
-		return err
+		return fmt.Errorf("state parent is not writable for directory swap: %w", err)
 	}
-	var receipt struct{ CompletedAt time.Time `json:"completed_at"` }
-	if err := json.Unmarshal(raw, &receipt); err != nil {
-		return fmt.Errorf("invalid apply receipt: %w", err)
+	target := filepath.Join(backupRoot, ".rename-probe")
+	if err := os.Rename(probe, target); err != nil {
+		_ = os.RemoveAll(probe)
+		return fmt.Errorf("state directory and backup root do not support same-filesystem rename: %w", err)
 	}
-	cutoff := receipt.CompletedAt.Add(2 * time.Second)
-	return filepath.WalkDir(stateDir, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() {
-			return walkErr
-		}
-		if info, err := d.Info(); err == nil && info.ModTime().After(cutoff) {
-			return fmt.Errorf("state has writes after backfill apply; refusing restore: %s", path)
-		}
-		return nil
-	})
+	if err := os.Remove(target); err != nil {
+		return fmt.Errorf("remove rename probe: %w", err)
+	}
+	return nil
 }
 
-var copyDirectoryForEvidenceRestore = copyDirectory
+func swapStateDirectories(stateDir, incoming, preserved string) error {
+	if err := renameStateDirectories(stateDir, preserved); err != nil {
+		return fmt.Errorf("move current state aside: %w", err)
+	}
+	if err := renameStateDirectories(incoming, stateDir); err != nil {
+		if rollbackErr := renameStateDirectories(preserved, stateDir); rollbackErr != nil {
+			return fmt.Errorf("directory swap: %w (rollback also failed: %v; preserved at %s)", err, rollbackErr, preserved)
+		}
+		return fmt.Errorf("directory swap failed; original state restored: %w", err)
+	}
+	return nil
+}
 
 func restoreEvidenceBackup(stateDir, backupRoot string, dryRun bool) error {
+	if err := ensureOutsideState(stateDir, backupRoot); err != nil {
+		return err
+	}
 	backupState := filepath.Join(backupRoot, "state")
 	if _, err := os.Stat(filepath.Join(backupState, "state.json")); err != nil {
 		return fmt.Errorf("invalid backup state: %w", err)
 	}
-	if err := verifyTreeSHA256(backupState, filepath.Join(backupRoot, "files.sha256")); err != nil {
+	backupManifest := filepath.Join(backupRoot, "files.sha256")
+	if err := verifyTreeSHA256(backupState, backupManifest); err != nil {
 		return fmt.Errorf("verify backup: %w", err)
 	}
 	if dryRun {
 		return nil
 	}
-	if err := rejectWritesAfterApply(stateDir, backupRoot); err != nil {
+	appliedManifest := filepath.Join(backupRoot, "applied-files.sha256")
+	if _, err := os.Stat(appliedManifest); err != nil {
+		return fmt.Errorf("applied-files manifest is required before restore: %w", err)
+	}
+	lock, err := acquireServeExclusiveLock(stateDir)
+	if err != nil {
 		return err
 	}
-	staging := uniquePath(stateDir + ".restore-stage-" + time.Now().UTC().Format("20060102T150405Z"))
+	defer releaseServeLock(lock)
+	if err := verifyTreeSHA256(stateDir, appliedManifest); err != nil {
+		return fmt.Errorf("refusing restore: live state differs from applied content: %w", err)
+	}
+	if err := probeStateDirectoryRename(stateDir, backupRoot); err != nil {
+		return err
+	}
+
+	staging := uniquePath(filepath.Join(backupRoot, "restore-stage-"+time.Now().UTC().Format("20060102T150405Z")))
 	if err := copyDirectoryForEvidenceRestore(backupState, staging); err != nil {
 		_ = os.RemoveAll(staging)
 		return fmt.Errorf("stage backup copy: %w", err)
 	}
-	if err := verifyTreeSHA256(staging, filepath.Join(backupRoot, "files.sha256")); err != nil {
+	if err := verifyTreeSHA256(staging, backupManifest); err != nil {
 		_ = os.RemoveAll(staging)
 		return fmt.Errorf("verify staged backup: %w", err)
 	}
-	lock, err := acquireServeExclusiveLock(stateDir)
+	stagingLock, err := acquireServeExclusiveLock(staging)
 	if err != nil {
 		_ = os.RemoveAll(staging)
 		return err
 	}
-	defer releaseServeLock(lock)
-	preserved := uniquePath(stateDir + ".before-restore-" + time.Now().UTC().Format("20060102T150405Z"))
-	if err := os.Rename(stateDir, preserved); err != nil {
+	defer releaseServeLock(stagingLock)
+	preserved := uniquePath(filepath.Join(backupRoot, "before-restore-"+time.Now().UTC().Format("20060102T150405Z")))
+	if err := swapStateDirectories(stateDir, staging, preserved); err != nil {
 		_ = os.RemoveAll(staging)
-		return fmt.Errorf("move current state aside: %w", err)
-	}
-	if err := os.Rename(staging, stateDir); err != nil {
-		if rollbackErr := os.Rename(preserved, stateDir); rollbackErr != nil {
-			return fmt.Errorf("restore rename: %w (rollback also failed: %v; preserved at %s)", err, rollbackErr, preserved)
-		}
-		return fmt.Errorf("restore rename failed; original state restored: %w", err)
+		return err
 	}
 	return nil
 }

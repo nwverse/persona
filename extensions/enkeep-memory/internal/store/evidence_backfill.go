@@ -290,9 +290,6 @@ func PlanEvidenceBackfill(st *State, rows []EvidenceBackfillRow) (*EvidenceBackf
 	if !plan.AllExpected && !plan.AllTarget {
 		return nil, fmt.Errorf("evidence-backfill rejected: mixed old/target state or drift; first: %s", strings.Join(mismatches, "; "))
 	}
-	if plan.AllTarget && !plan.AllExpected {
-		plan.Changes = nil
-	}
 	sort.Slice(plan.Changes, func(i, j int) bool {
 		a, b := plan.Changes[i], plan.Changes[j]
 		if a.EntryID != b.EntryID {

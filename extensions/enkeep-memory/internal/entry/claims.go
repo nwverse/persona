@@ -188,6 +188,7 @@ func RefreshClaimOwnerProofs(c *Claims, evs []Evidence) bool {
 	changed := false
 	for gi := range c.G {
 		g := &c.G[gi]
+		groupChanged := false
 		for i := range g.P {
 			p := &g.P[i]
 			if !strings.EqualFold(strings.TrimSpace(p.RK), "agents") {
@@ -222,10 +223,62 @@ func RefreshClaimOwnerProofs(c *Claims, evs []Evidence) bool {
 			if p.Ow != next {
 				p.Ow = next
 				changed = true
+				groupChanged = true
 			}
+		}
+		if groupChanged {
+			normalizeRefreshedClaimCoords(g)
 		}
 	}
 	return changed
+}
+
+// normalizeRefreshedClaimCoords restores coordinate ordering after Ow changes,
+// merges coordinates that became identical, and remaps unit day sets.
+func normalizeRefreshedClaimCoords(g *ClaimGroup) {
+	if len(g.P) == 0 {
+		return
+	}
+	old := g.P
+	order := make([]int, len(old))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		return claimCoordSortKey(old[order[i]]) < claimCoordSortKey(old[order[j]])
+	})
+	remap := make([]int, len(old))
+	next := make([]ClaimCoord, 0, len(old))
+	for _, oi := range order {
+		key := claimCoordSortKey(old[oi])
+		if len(next) > 0 && claimCoordSortKey(next[len(next)-1]) == key {
+			remap[oi] = len(next) - 1
+			continue
+		}
+		remap[oi] = len(next)
+		next = append(next, old[oi])
+	}
+	g.P = next
+	for ui := range g.U {
+		u := &g.U[ui]
+		days := make(map[int]claimDays, len(u.X))
+		for _, x := range u.X {
+			if x.I < 0 || x.I >= len(remap) {
+				continue
+			}
+			ni := remap[x.I]
+			days[ni] = days[ni].union(mustClaimDays(x.D))
+		}
+		idx := make([]int, 0, len(days))
+		for i := range days {
+			idx = append(idx, i)
+		}
+		sort.Ints(idx)
+		u.X = make([]ClaimUnitCoord, 0, len(idx))
+		for _, i := range idx {
+			u.X = append(u.X, ClaimUnitCoord{I: i, D: days[i].encode()})
+		}
+	}
 }
 
 // ClaimCoord is one evidence coordinate in a group; coordinates are sorted by claimCoordSortKey.

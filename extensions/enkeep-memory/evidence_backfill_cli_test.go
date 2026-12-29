@@ -2,10 +2,17 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
 func TestEvidenceBackupWholeDirectoryRestoreAndIntegrity(t *testing.T) {
@@ -32,12 +39,35 @@ func TestEvidenceBackupWholeDirectoryRestoreAndIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Mutate the live directory, then restore in one step.
+	// Restore requires an applied-content manifest.
+	if err := restoreEvidenceBackup(stateDir, backupRoot, false); err == nil {
+		t.Fatal("restore succeeded without an applied-files manifest")
+	}
+	if err := writeTreeSHA256(stateDir, filepath.Join(backupRoot, "applied-files.sha256")); err != nil {
+		t.Fatal(err)
+	}
+
+	// An extra unlisted file alone is a post-apply write and must be rejected.
+	extraOnly := filepath.Join(stateDir, "extra-only-file")
+	if err := os.WriteFile(extraOnly, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreEvidenceBackup(stateDir, backupRoot, false); err == nil {
+		t.Fatal("restore accepted an extra unlisted file after apply")
+	}
+	if err := os.Remove(extraOnly); err != nil {
+		t.Fatal(err)
+	}
+
+	// Content changes after apply are rejected even when timestamps are arbitrary.
 	if err := os.WriteFile(filepath.Join(stateDir, "state.json"), []byte(`{"version":5,"changed":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(stateDir, "extra-file"), []byte("new"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if err := restoreEvidenceBackup(stateDir, backupRoot, false); err == nil {
+		t.Fatal("restore accepted content that changed after apply")
 	}
 	if err := writeTreeSHA256(stateDir, filepath.Join(backupRoot, "applied-files.sha256")); err != nil {
 		t.Fatal(err)
@@ -82,6 +112,9 @@ func TestEvidenceRestoreCopyFailureLeavesLiveStateUntouched(t *testing.T) {
 	if err := writeTreeSHA256(backupState, filepath.Join(backupRoot, "files.sha256")); err != nil {
 		t.Fatal(err)
 	}
+	if err := writeTreeSHA256(stateDir, filepath.Join(backupRoot, "applied-files.sha256")); err != nil {
+		t.Fatal(err)
+	}
 
 	oldCopy := copyDirectoryForEvidenceRestore
 	copyDirectoryForEvidenceRestore = func(_, _ string) error { return errors.New("staged copy failed") }
@@ -103,4 +136,244 @@ func TestEvidenceBackupPathMustStayOutsideState(t *testing.T) {
 	if err := ensureOutsideState(state, state+".backup"); err != nil {
 		t.Fatalf("sibling backup rejected: %v", err)
 	}
+}
+
+func TestDefaultEvidenceBackupRootLivesInExtensionsBackups(t *testing.T) {
+	stateDir := filepath.Join(string(filepath.Separator), "volume1", "docker", "jarvis", "data", "extensions", "data", "enkeep-memory")
+	got := defaultEvidenceBackupRoot(stateDir)
+	wantParent := filepath.Join(string(filepath.Separator), "volume1", "docker", "jarvis", "data", "extensions", "backups")
+	if filepath.Dir(got) != wantParent {
+		t.Fatalf("default backup root = %s, want parent %s", got, wantParent)
+	}
+	if strings.HasPrefix(got, filepath.Dir(stateDir)+string(filepath.Separator)) {
+		t.Fatalf("backup root %s sits beside live state under data", got)
+	}
+}
+
+type stagedBackfillFixture struct {
+	parent     string
+	stateDir   string
+	backupRoot string
+	inputPath  string
+	before     map[string]string
+}
+
+func newStagedBackfillFixture(t *testing.T) *stagedBackfillFixture {
+	t.Helper()
+	t.Setenv("ENKEEP_COLD_TIER", "on")
+	parent := t.TempDir()
+	stateDir := filepath.Join(parent, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	day := "2026-08-01"
+	ref := "agents/host-a/session-synthetic"
+	oldAttr := store.EvidenceAttribution{
+		Speaker: norm.Me, Who: entry.WhoSelf, Role: "user",
+		Authority: string(entry.AuthDirectSelfStatement), SessionClass: string(entry.SessionDirectHuman),
+	}
+	evAgent := entry.Evidence{
+		Source: entry.SrcAgent, Ref: ref, Day: day, N: 1, QuoteRef: "qr-agent-synthetic",
+		Speaker: oldAttr.Speaker, Who: oldAttr.Who, Role: oldAttr.Role,
+		Authority: entry.SpeakerAuthority(oldAttr.Authority), SessionClass: entry.SessionClass(oldAttr.SessionClass),
+	}
+	evChat := entry.Evidence{
+		Source: entry.SrcChat, Ref: "chats/synthetic", Day: day, N: 2, QuoteRef: "qr-chat-synthetic",
+		Speaker: oldAttr.Speaker, Who: oldAttr.Who, Role: oldAttr.Role,
+		Authority: entry.SpeakerAuthority(oldAttr.Authority), SessionClass: entry.SessionClass(oldAttr.SessionClass),
+	}
+	st, err := store.OpenWithOptions(stateDir, store.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.PutNewEntry(&entry.Entry{
+		ID: "e-cold-synthetic", Facet: entry.Interaction, Grain: entry.Action,
+		Text: "synthetic dormant action for cold backfill", Status: entry.Dormant,
+		Origin: entry.Behavior, Domain: entry.Work, Count: 1,
+		First: day, Last: day, ActiveDays: []string{day}, Kinds: []string{entry.SrcAgent, entry.SrcChat},
+		Evidence: []entry.Evidence{evAgent, evChat},
+		Claims: &entry.Claims{V: entry.ClaimsVersion, G: []entry.ClaimGroup{{
+			ID: "g-synthetic",
+			P:  []entry.ClaimCoord{{S: entry.SrcAgent, RK: "agents", T: ref}},
+			U:  []entry.ClaimUnit{{R: ref, X: []entry.ClaimUnitCoord{{I: 0, D: day + ":0"}}}},
+		}}},
+	})
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Retier("2026-12-29"); err != nil {
+		t.Fatal(err)
+	}
+	if !st.HasColdTier() {
+		t.Fatal("fixture did not create a cold tier")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.SaveState(stateDir, ledger.NewState()); err != nil {
+		t.Fatal(err)
+	}
+
+	rows := []store.EvidenceBackfillRow{
+		{
+			EntryID: "e-cold-synthetic", QuoteRef: evAgent.QuoteRef, Source: evAgent.Source,
+			Ref: evAgent.Ref, Day: day, N: evAgent.N, Verdict: store.EvidenceUnverified,
+			Reason: "synthetic_test", Expect: &oldAttr,
+		},
+		{
+			EntryID: "e-cold-synthetic", QuoteRef: evChat.QuoteRef, Source: evChat.Source,
+			Ref: evChat.Ref, Day: day, N: evChat.N, Verdict: store.EvidenceUnverified,
+			Reason: "synthetic_test", Expect: &oldAttr,
+		},
+	}
+	var input []byte
+	// The real operation receives both former batches as one combined input.
+	for _, row := range rows {
+		encoded, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input = append(input, encoded...)
+		input = append(input, '\n')
+	}
+	inputPath := filepath.Join(parent, "combined-input.jsonl")
+	if err := os.WriteFile(inputPath, input, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return &stagedBackfillFixture{
+		parent: parent, stateDir: stateDir, backupRoot: filepath.Join(parent, "backup"),
+		inputPath: inputPath, before: snapshotStateTree(t, stateDir),
+	}
+}
+
+func snapshotStateTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if info.IsDir() || !info.Mode().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if filepath.ToSlash(rel) == serveLockFile {
+			return nil
+		}
+		sum, err := evidenceFileSHA256(path)
+		if err != nil {
+			return err
+		}
+		out[filepath.ToSlash(rel)] = sum
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func assertStateTreeUnchanged(t *testing.T, root string, want map[string]string) {
+	t.Helper()
+	got := snapshotStateTree(t, root)
+	if len(got) != len(want) {
+		t.Fatalf("state file count changed: got %d want %d", len(got), len(want))
+	}
+	for rel, sum := range want {
+		if got[rel] != sum {
+			t.Fatalf("state file changed: %s", rel)
+		}
+	}
+}
+
+func (f *stagedBackfillFixture) run(t *testing.T) {
+	t.Helper()
+	_, err := RunEvidenceBackfillCLI(EvidenceBackfillCLIOptions{
+		StateDir: f.stateDir, InputPath: f.inputPath, BackupRoot: f.backupRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEvidenceBackfillStagedColdApplyAndExactRestore(t *testing.T) {
+	f := newStagedBackfillFixture(t)
+	f.run(t)
+
+	st, err := store.OpenWithOptions(f.stateDir, store.OpenOptions{LazyLedgers: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnsureColdFor(); err != nil {
+		t.Fatal(err)
+	}
+	e := st.S.Entries["e-cold-synthetic"]
+	if e == nil || e.Claims == nil || len(e.Claims.G) != 1 || len(e.Claims.G[0].P) != 1 {
+		_ = st.Close()
+		t.Fatalf("cold entry claims missing after apply: %+v", e)
+	}
+	if got := e.Claims.G[0].P[0].Ow; got != -1 {
+		_ = st.Close()
+		t.Fatalf("cold legacy coordinate Ow=%d, want -1", got)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	applied := snapshotStateTree(t, f.stateDir)
+	rep, err := RunEvidenceBackfillCLI(EvidenceBackfillCLIOptions{
+		StateDir: f.stateDir, InputPath: f.inputPath, BackupRoot: f.backupRoot,
+	})
+	if err != nil {
+		t.Fatalf("already-target rerun: %v", err)
+	}
+	if rep.Changed != 0 || !rep.AlreadyTarget {
+		t.Fatalf("already-target rerun report: %+v", rep)
+	}
+	assertStateTreeUnchanged(t, f.stateDir, applied)
+
+	if err := restoreEvidenceBackup(f.stateDir, f.backupRoot, false); err != nil {
+		t.Fatal(err)
+	}
+	assertStateTreeUnchanged(t, f.stateDir, f.before)
+}
+
+func TestEvidenceBackfillStagedLedgerFailureLeavesOriginalUntouched(t *testing.T) {
+	f := newStagedBackfillFixture(t)
+	oldSave := saveLedgerForEvidenceBackfill
+	saveLedgerForEvidenceBackfill = func(_ string, _ *ledger.State) error {
+		return errors.New("injected ledger save failure")
+	}
+	t.Cleanup(func() { saveLedgerForEvidenceBackfill = oldSave })
+
+	if _, err := RunEvidenceBackfillCLI(EvidenceBackfillCLIOptions{
+		StateDir: f.stateDir, InputPath: f.inputPath, BackupRoot: f.backupRoot,
+	}); err == nil {
+		t.Fatal("apply succeeded despite ledger failure")
+	}
+	assertStateTreeUnchanged(t, f.stateDir, f.before)
+}
+
+func TestEvidenceBackfillStagedSwapFailureLeavesOriginalUntouched(t *testing.T) {
+	f := newStagedBackfillFixture(t)
+	oldRename := renameStateDirectories
+	calls := 0
+	renameStateDirectories = func(oldpath, newpath string) error {
+		calls++
+		if calls == 2 {
+			return errors.New("injected incoming rename failure")
+		}
+		return os.Rename(oldpath, newpath)
+	}
+	t.Cleanup(func() { renameStateDirectories = oldRename })
+
+	if _, err := RunEvidenceBackfillCLI(EvidenceBackfillCLIOptions{
+		StateDir: f.stateDir, InputPath: f.inputPath, BackupRoot: f.backupRoot,
+	}); err == nil {
+		t.Fatal("apply succeeded despite swap failure")
+	}
+	assertStateTreeUnchanged(t, f.stateDir, f.before)
 }
