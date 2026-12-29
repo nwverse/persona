@@ -35,6 +35,7 @@ var hubSessionTables = map[string]string{"nodeActions": "nodeAction"}
 // session.fork, session.clear, session.modes (a launcher switch's pick), panes.agent or a message with apply_switch
 // (which carries the switch out) without asking fails here, as does a table no function is said to send.
 func TestHubAsksTheManagerBeforeAnyNewSession(t *testing.T) {
+	t.Parallel()
 	funcs := parsePackageFuncs(t, filepath.Join("..", "hub"))
 	sends, tables := hubSessionSends(t, filepath.Join("..", "hub"))
 	if t.Logf("sent by %v; tables %v", sends, tables); len(sends) == 0 {
@@ -74,6 +75,7 @@ var waitingRowSenders = map[string][]string{
 
 // TestAWaitingRowsFirstMessageIsAnOwnersStart: see waitingRowSenders.
 func TestAWaitingRowsFirstMessageIsAnOwnersStart(t *testing.T) {
+	t.Parallel()
 	for _, name := range slices.Sorted(maps.Keys(waitingRowSenders)) {
 		dir, fn, _ := strings.Cut(name, ".")
 		f, ok := parsePackageFuncs(t, filepath.Join("..", dir))[fn]
@@ -142,7 +144,10 @@ func TestOnlyAWaitingRowsMessageIsAFirstMessage(t *testing.T) {
 // tables naming one.
 func hubSessionSends(t *testing.T, dir string) (sends, tables []string) {
 	t.Helper()
-	consts := wireConstantsOnce(t)
+	consts, err := wireConstantsOnce()
+	if err != nil {
+		t.Fatal(err)
+	}
 	makes := func(e ast.Expr) bool {
 		switch x := e.(type) {
 		case *ast.BasicLit:
@@ -195,24 +200,20 @@ func hubSessionSends(t *testing.T, dir string) (sends, tables []string) {
 }
 
 // wireConstantsOnce is wireConstants, read once.
-var wireConstantsOnce = func() func(*testing.T) map[string]string {
-	var once sync.Once
-	var consts map[string]string
-	return func(t *testing.T) map[string]string {
-		once.Do(func() { consts = wireConstants(t) })
-		return consts
-	}
-}()
+var wireConstantsOnce = sync.OnceValues(wireConstants)
 
 // wireConstants are the string constants of the packages naming the node's methods, by name, as quoted literals.
-func wireConstants(t *testing.T) map[string]string {
-	t.Helper()
+func wireConstants() (map[string]string, error) {
 	out := map[string]string{}
 	for _, pkg := range []string{"nodeproto", "devicewire", "proto", "assistantwire"} {
-		for _, path := range nonTestGoFiles(t, filepath.Join("..", pkg)) {
+		paths, err := nonTestGoFilesIn(filepath.Join("..", pkg))
+		if err != nil {
+			return nil, err
+		}
+		for _, path := range paths {
 			file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
 			if err != nil {
-				t.Fatal(err)
+				return nil, err
 			}
 			for _, d := range file.Decls {
 				if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.CONST {
@@ -230,17 +231,22 @@ func wireConstants(t *testing.T) map[string]string {
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // nonTestGoFiles are dir's Go files, tests left out.
 func nonTestGoFiles(t *testing.T, dir string) []string {
 	t.Helper()
-	paths, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	paths, err := nonTestGoFilesIn(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return slices.DeleteFunc(paths, func(p string) bool { return strings.HasSuffix(p, "_test.go") })
+	return paths
+}
+
+func nonTestGoFilesIn(dir string) ([]string, error) {
+	paths, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	return slices.DeleteFunc(paths, func(p string) bool { return strings.HasSuffix(p, "_test.go") }), err
 }
 
 // nodeIDMints are the node's functions that make an id (newUUID, or a Codex thread its app-server starts:
@@ -249,7 +255,7 @@ func nonTestGoFiles(t *testing.T, dir string) []string {
 // made anywhere else fails until it is listed; one listed that makes none any more fails too.
 var nodeIDMints = map[string]string{
 	// A session's id.
-	"Node.startOnce": "a terminal agent's session started under the node's id when none is given: session.start and session.start.work " +
+	"claudeStart.Start": "a terminal agent's session started under the node's id when none is given: session.start and session.start.work " +
 		"(the hub asks agents.start_params; the manager's own: KeepStart), panes.agent (the hub: carry), a side chat's start (session.fork: " +
 		"carry); start.continue starts again under the id its failed start listed",
 	"Node.startAsyncIn":   "a background start's session when none is given: session.start with async (agents.start_params; KeepStart)",
@@ -267,7 +273,7 @@ var nodeIDMints = map[string]string{
 	"Node.startEngine": "the other engine's session a switch to it starts: the message carrying out a switch that waits (session.send " +
 		"with apply_switch: the hub's carrying, an owner's start under way until it is refused or for ownerStartingFor; the manager's " +
 		"agent_switch sends switch_now, which the node refuses for the other engine). The session it makes names the one it came from " +
-		"(EngineHistory, which VisitorOf walks), the pick is asked of first (session.modes: forks), and a switch listed as waiting, under " +
+		"(EngineHistory, which requestrole.CameFrom reads), the pick is asked of first (session.modes: forks), and a switch listed as waiting, under " +
 		"way or looked for late (watchLateCodex) on that computer, before a visitor's start or at its answer, is a start under way (Carries)",
 	"Node.assistantSend": "a new assistant conversation's session when the manager gave no id: assistant.send of a new conversation " +
 		"(KeepStart), which assistant.channel_start and assistant.segment.prepare run (a segment: Starting)",
@@ -283,13 +289,13 @@ var nodeIDMints = map[string]string{
 	"Node.ensureCodexRemote":       "a remote Codex connection's generation",
 	"Node.prepareClaudeTakeover":   "a takeover's token (the takeover resumes the session's own id)",
 	"Node.runtimeAsk":              "a runtime's question's key",
-	"Node.saveImages":              "an image file's name",
 	"Node.sendCodexDesktop":        "a message's client id",
 	"Node.sourceClaudeSettingsFor": "a settings file's name",
 	"RuntimeHost.runOrcaBridge":    "an Orca bridge connection's instance",
 	"assistantProc.writeInput":     "a written message's id",
 	"channelStartBook.call":        "a channel start's lease",
 	"codexConn.queueInput":         "a queued message's client id",
+	"Node.sendCodexInput":          "a queued message's client id",
 	"scriptInteractionID":          "an interaction's id",
 	"standby.keep":                 "a spooled hook entry's id",
 	"var processIdentity":          "this node process's instance",
@@ -297,6 +303,7 @@ var nodeIDMints = map[string]string{
 
 // TestEveryIDTheNodeMakesIsListed: see nodeIDMints.
 func TestEveryIDTheNodeMakesIsListed(t *testing.T) {
+	t.Parallel()
 	found := nodeIDMakers(t, filepath.Join("..", "node"))
 	for _, name := range found {
 		if nodeIDMints[name] == "" {
@@ -390,6 +397,7 @@ var switchClocks = []struct{ dir, fn, wait, adds string }{
 // session.send): the hub's wait covers them as long as the node takes the message up within it, and a node lists the
 // switch as picked meanwhile however long. A clock added to those functions, or changed, fails here until named.
 func TestAnOwnersSwitchIsUnderWayWhileItsSessionMayCome(t *testing.T) {
+	t.Parallel()
 	found := append(freshClocks(t, "hub", "send.go", func(fn string) bool { return fn == "sendMessageOnce" }),
 		freshClocks(t, "node", "engine_switch.go", func(string) bool { return true })...)
 	var named []string

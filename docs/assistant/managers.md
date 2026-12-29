@@ -479,19 +479,25 @@ The release's `manager_from_generation` declaration opts matching standalone dat
 Use the Manager migration registry and write range described in [Hub updates](../operations/hub-update.md#stopped-database-backup-and-recovery).
 Package follow uses the verified private image even when the installed launcher belongs to the Hub. The Hub
 confirms its own update before independent Managers follow the package. While the Manager is still serving,
-it checks the PostgreSQL tools, restore permissions, backup space, and logical subscriptions. A failed online
-check or a failure after stopping writers and before commit keeps the package eligible and defers another
-attempt for the same executable's SHA-256 for 20 seconds.
+it checks the PostgreSQL tools, restore permissions, backup space, and logical subscriptions. If a check fails
+while the Manager is serving, it waits 20 seconds before retrying and keeps the count of failures after shutdown.
+If the update fails after writers stop but before commit, the previous program resumes. For the same executable
+SHA-256, the wait grows from 20 seconds to 2 minutes, 12 minutes, 72 minutes, then 6 hours for each further
+failure. The count survives restarts and starts over for a different digest. The log gives the next retry time.
+Both kinds of failure leave the package eligible for a later attempt.
 The external Manager's supervisor waits for its previous worker to exit and records that its database writers
 stopped. The formal Darwin guardian also checks the prerequisites before it
 unloads the original launchd job and waits for that same durable acknowledgement before installing the candidate.
 An older launcher that cannot acknowledge a stop needs an ordinary update first.
 
-The launcher (the supervisor or the guardian) waits up to 10 minutes for a controlled candidate to become ready, as the
-Hub does. The candidate gives its own backup and migration 4 minutes 30 seconds. The candidate's limit is shorter because the
-launcher that times it can come from an earlier release that waits only 5 minutes. A longer limit could let that launcher
-give up on a candidate that has already passed its commit boundary. Raise the limit only in a release that no 5-minute
-launcher can start.
+The standalone launcher tells each worker how long it will wait for a controlled candidate to become ready
+through `PERSONA_MANAGER_LAUNCHER_WAIT`. The candidate caps that wait at 10 minutes and reserves 30 seconds
+for startup, leaving up to 9 minutes 30 seconds for backup and migration. Older candidates still use
+4 minutes 30 seconds. A new candidate uses the same limit if the wait is missing or invalid.
+This keeps a launcher that waits only 5 minutes from giving up after the candidate crosses the commit boundary.
+
+On macOS the launchd guardian installs a copy of its own executable and waits up to 10 minutes for that copy
+to become ready. The candidate therefore allows 9 minutes 30 seconds without needing the environment variable.
 
 The candidate takes a stopped backup and runs the declared migration in one transaction with its generation
 receipt. Before `may_commit`, the local supervisor can claim rollback and restore the previous program. At or
@@ -709,7 +715,7 @@ There is no gate on the bus by method: every manager may call every method and p
 The other ways a manager reaches the apps and the hub follow the same rule (#5923); what names a session without its machine goes by where the session is (the computers listing it, the manager whose conversation it is: `ownsRef`):
 
 - `ws.broadcast` carries only a manager's own types: the ones the managers send (`managerMessageTypes`: the assistant's feed, views, plans, schedule, todos…, its extensions' manager's inbox, mail accounts, extension events…) and the ones its own running extensions declare for `api.broadcast` (their `events`, in its extensions' report, marked `events_declared`); a manager from before that (its report without `events_declared`, or the old report the hub kept from before a restart) may send any type but the hub's, since its extensions' types are not known; never one of the hub's own (`interaction`, `interaction_resolved`, `machines`, `sessions`, `items`, `error`, `fleet`, `look`, `personas`, `hub_update`… `hubMessageTypes`). `TestBroadcastTypes` reads both from the code (`go/ast`). Every object in the message, at any depth, that has a `machine_id`, `session_id` or `conversation` must name the caller's (strings or null). The hub reads the message with exact keys, as the apps do: a key twice in one object, or a key that differs from `type`, `machine_id`, `session_id` or `conversation` only by case, drops it, and the apps get the message as the hub read it (marshalled again), not the manager's bytes, with top-level `manager` set to the sender's id when it is not the assistant the hub starts (a `manager` the message carried is replaced, or taken out of the assistant's: "Clients" below), and without a top-level `event_seq` of its own: only the hub's event log numbers a message, and an `extension_operation`, which the log does not keep, goes without one. Anything else is dropped.
-- `notify.request`: a card's push (`input`) only for a pending card the caller reported, and the hub pushes its own copy of the card, not what the request says of it; any other push (`assistant`, `done`, `reply`, `decide`) only about a computer and session of its own, or none. An extension's push (`hub.push_localized`, `hub.push_background`) likewise names only its own computer and session, and only a pending card of its own (an `interaction_id` nobody has pending is refused too). The rest is refused `no_device`. What goes skips the devices that turned the caller's pushes off ("Clients" below, Push switches).
+- `notify.request`: a card's push (`input`) only for a pending card the caller reported, and the hub pushes its own copy of the card, not what the request says of it; a push in a card's place (`for_card`) only for such a card too; any other push (`assistant`, `done`, `reply`, `decide`) only about a computer and session of its own, or none. An extension's push (`hub.push_localized`, `hub.push_background`) likewise names only its own computer and session, and only a pending card of its own (an `interaction_id` nobody has pending is refused too). The rest is refused `no_device`. What goes skips the devices that turned the caller's pushes off ("Clients" below, Push switches).
 - `app.call` naming a `machine_id` only on a computer of the caller's; the settings it reads or changes through its extensions (`settings.list`, `persona_settings`) are the caller's, not the default manager's.
 - `devices.request` keys are each manager's own: one manager's `devices.request_end` never ends another's request. A card is checked again once kept, so one reported while its computer moved does not stay.
 

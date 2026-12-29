@@ -5,23 +5,26 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { registerModule, resetModulesForTest } from "../../core/module-host";
+import { connectModuleHub, registerModule, resetModulesForTest } from "../../core/module-host";
 import { forgetModuleSwitches } from "../../core/module-switch";
 import { t } from "../../i18n";
 import { allTypes } from "../../lib/configuration/fixtures/shared";
 import type { ConfigurationUpdate } from "../../lib/configuration/contract";
-import { TERMINAL_LOCAL_OUTPUT_KEY, terminalLocalOutputEnabled } from "../../lib/labs";
+import { TERMINAL_LOCAL_OUTPUT_KEY, terminalLocalOutputEnabled } from "../../lib/terminal-output-preference";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
-import { resetRoster } from "../../lib/managers";
+import { currentRoster, managerOf, onRoster, resetRoster, setRoster } from "../../lib/managers";
 import { MODEL_ROLES_FEATURE } from "../../lib/model-profiles";
 import { COLLABORATION_ROLES_SETTINGS_ANCHOR } from "../../lib/settings-href";
-import { getState, reset as resetStore } from "../../lib/store";
+import { connect, getState, reset as resetStore, subscribe } from "../../lib/store";
+import { optInModuleFeatures, optInModules } from "../../test/opt-in-modules";
 import * as placementsClient from "../../lib/ui-placements-client";
 import { uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope } from "../../lib/ui-placements-wire";
 import { ONLINE_MEETINGS, ONLINE_MEETINGS_REGION } from "../meetings/online-meetings-placements";
 import { MEETING_AUTO_JOIN, MEETING_AUTO_JOIN_REGION } from "./integrations/meeting-auto-join-placements";
 import { SEARCH_INDEX, searchSettings } from "./search";
 import { LabsDialog, LabsSettings, type LabsModule } from "./Labs";
+import { readCompactionDraft, resetCompactionDraftsForTest, writeCompactionDraft } from "../../lib/settings/compaction-drafts";
+import { compactionSingleEditorLab } from "../../lib/settings/compaction-single-editor-lab";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -44,6 +47,8 @@ afterEach(() => {
   resetManagerChoice();
   resetModulesForTest();
   forgetModuleSwitches();
+  resetCompactionDraftsForTest();
+  sessionStorage.clear();
   localStorage.clear();
 });
 
@@ -83,12 +88,12 @@ describe("Settings › Labs", () => {
       ["rpg_role_icons", "assistant-visual-answers", "assistant-readable-work-rows", "graph-narrow"],
       ["focused_directions", "sidebar-keep-place", "code-projects", "side-workspace", "task_detail_tabs", "verify-drawer"],
       ["assistant-timeline-highlights", "assistant-switch-reference-handoff", "assistant-main-context-menu", "session-insights", "selection-menu", "selection-autofocus", "direction-outline"],
-      ["kb-topic-tree"],
-      ["assistant-collaboration-workspace", "assistant-covered-by-task", "review-report"],
-      ["assistant-agents-highlights", "terminal-local-output"],
-      ["meeting-auto-join", "online-meetings", "health-main-chat", "assistant-health-strength-atlas"],
+      ["project-workspace", "kb-topic-tree"],
+      ["assistant-collaboration-workspace", "assistant-covered-by-task", "review-report", "compaction-single-editor"],
+      ["assistant-agents-highlights", "terminal-local-output", "workflow-phase-bars"],
+      ["meeting-auto-join", "online-meetings", "health-main-chat"],
     ]);
-    expect(host.querySelectorAll("[data-configuration]")).toHaveLength(27);
+    expect(host.querySelectorAll("[data-configuration]")).toHaveLength(29);
     expect(host.querySelectorAll("[data-configuration] h2")).toHaveLength(0);
     expect([...host.querySelectorAll("[data-configuration] h3")].map((heading) => heading.textContent)).toEqual([
       t("settings-labs.visual_answers_group"),
@@ -104,15 +109,20 @@ describe("Settings › Labs", () => {
     // #36568 removed the terminal renderer and to-do detail cards, two more;
     // #40162 graduated staged_new_agent and removed its Labs card, one more;
     // #41320 graduated sidebar_derived_nav and removed its Labs card, one more;
-    // #41609 retired health_workspace and health_dashboard after built-in Web Health retirement, two more.
-    expect(disclosures).toHaveLength(31);
+    // #41609 retired health_workspace and health_dashboard after built-in Web Health retirement, two more;
+    // #30401 added workflow-phase-bars, one more;
+    // single auto-compaction editor trial added compaction-single-editor, one more;
+    // #47663 graduated health_strength_atlas and removed its Labs card, one fewer.
+    expect(disclosures).toHaveLength(33);
     expect(host.querySelector('[data-settings-group="staged-new-agent-lab"]')).toBeNull();
     expect(host.querySelector('[data-configuration="staged-new-agent"]')).toBeNull();
     expect(host.querySelector('[data-configuration="sidebar-derived-nav"]')).toBeNull();
+    expect(host.querySelector('[data-configuration="assistant-health-strength-atlas"]')).toBeNull();
     expect(host.querySelector('[data-settings-group="health-workspace-lab"]')).toBeNull();
     expect(host.querySelector('[data-settings-group="health-dashboard-lab"]')).toBeNull();
     expect(SEARCH_INDEX.some((group) => group.anchor === "staged-new-agent-lab")).toBe(false);
     expect(SEARCH_INDEX.some((group) => group.anchor === "configuration-sidebar-derived-nav-derived_nav")).toBe(false);
+    expect(SEARCH_INDEX.some((group) => group.anchor === "configuration-assistant-health-strength-atlas-health_strength_atlas")).toBe(false);
     expect(SEARCH_INDEX.some((group) => group.anchor === "health-workspace-lab")).toBe(false);
     expect(SEARCH_INDEX.some((group) => group.anchor === "health-dashboard-lab")).toBe(false);
     expect(disclosures.every((item) => item.querySelector('button[aria-expanded="false"]'))).toBe(true);
@@ -166,7 +176,7 @@ describe("Settings › Labs", () => {
   });
 
   it("switches the default assistant's ongoing Health conversation on and off", async () => {
-    registerModule({ id: "health", title: () => "Health", description: () => "Health", load: async () => ({}) });
+    optInModules("health");
     setRosterDefault("assistant");
     let health_main_chat: boolean | null = null;
     const writes: unknown[] = [];
@@ -194,8 +204,77 @@ describe("Settings › Labs", () => {
     ]);
   });
 
+  it("shows the ongoing Health switch as unavailable while the assistant has Health off", async () => {
+    setRosterDefault("assistant");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ manager: "assistant", health_main_chat: null }));
+    await render();
+    const lab = host.querySelector('[data-settings-group="health-main-chat-lab"]')!;
+    expect(lab.textContent).toContain(t("settings-labs.health_workspace_requires_health"));
+    expect(lab.querySelector<HTMLButtonElement>('[role="switch"]')!.disabled).toBe(true);
+  });
+
+  it("follows the assistant's Health extension while Labs is open, from the roster alone", async () => {
+    // as App.tsx connects it: the roster's flags come before the hello's
+    connectModuleHub(getState, subscribe, {
+      read: (id = "assistant") => managerOf(currentRoster(), id)?.module_features,
+      subscribe: onRoster,
+    });
+    const roster = (...ids: string[]) => setRoster({
+      default: "assistant",
+      managers: [{ id: "assistant", name: "Personal", online: true, module_features: optInModuleFeatures(...ids) }],
+    });
+    Object.assign(getState(), { conn: "online", features: optInModuleFeatures() });
+    roster();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ manager: "assistant", health_main_chat: null }));
+    await render();
+    const disabled = () => host.querySelector<HTMLButtonElement>('[data-settings-group="health-main-chat-lab"] [role="switch"]')!.disabled;
+    expect(disabled()).toBe(true);
+    act(() => roster("health"));
+    await settle();
+    expect(disabled()).toBe(false);
+    act(() => roster());
+    await settle();
+    expect(disabled()).toBe(true);
+  });
+
+  it("follows the hello on a server whose roster carries no module flags", async () => {
+    class Socket {
+      static OPEN = 1;
+      static last: Socket;
+      readyState = 1;
+      onmessage?: (event: { data: string }) => void;
+      constructor() { Socket.last = this; }
+      send() {}
+      close() { this.readyState = 3; }
+    }
+    vi.stubGlobal("WebSocket", Socket);
+    try {
+      localStorage.setItem("persona.token", "test-token");
+      connectModuleHub(getState, subscribe);
+      setRosterDefault("assistant");
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => String(input).includes("/managers")
+        ? Response.json({ error: "not found" }, { status: 404 })
+        : Response.json({ manager: "assistant", health_main_chat: null }));
+      connect();
+      const hello = async (...ids: string[]) => {
+        act(() => Socket.last.onmessage?.({ data: JSON.stringify({ type: "hello", features: optInModuleFeatures(...ids) }) }));
+        await settle();
+      };
+      await hello();
+      await render();
+      const disabled = () => host.querySelector<HTMLButtonElement>('[data-settings-group="health-main-chat-lab"] [role="switch"]')!.disabled;
+      expect(disabled()).toBe(true);
+      await hello("health");
+      expect(disabled()).toBe(false);
+      await hello();
+      expect(disabled()).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("shows the ongoing Health switch as unavailable on an older assistant", async () => {
-    registerModule({ id: "health", title: () => "Health", description: () => "Health", load: async () => ({}) });
+    optInModules("health");
     setRosterDefault("assistant");
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ manager: "assistant" }));
     await render();
@@ -645,42 +724,18 @@ describe("Settings › Labs", () => {
     }
   });
 
-  it("keeps the strength trial off until the default assistant accepts an explicit change", async () => {
-    let enabled = false;
-    const writes: unknown[] = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+  it("omits the graduated health_strength_atlas card from Labs even when the server returns the legacy field", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.endsWith("/api/v1/managers")) return Response.json({ ...EXAMPLE_ROSTER, default: "example" });
       if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
-      const manager = new Headers(init?.headers).get(MANAGER_HEADER);
-      if (manager !== "example") return Response.json({ manager });
-      if (init?.method === "PUT") {
-        const body = JSON.parse(String(init.body));
-        writes.push(body);
-        enabled = body.health_strength_atlas;
-      }
-      return Response.json({ manager, health_strength_atlas: enabled });
+      return Response.json({ manager: "example", health_strength_atlas: true });
     });
     setRosterDefault("example");
     chooseManager("assistant");
     await render();
-    const row = host.querySelector<HTMLElement>('[data-configuration-field="health_strength_atlas"]')!;
-    await click(detailsButton(row));
-    expect([...row.querySelectorAll("dd")].map((detail) => detail.textContent)).toEqual([
-      t("settings-labs.health_strength_atlas_scope"),
-      t("settings-labs.health_strength_atlas_activation"),
-      t("settings-labs.health_strength_atlas_rollback"),
-    ]);
-    const toggle = row.querySelector<HTMLButtonElement>('[role="switch"]')!;
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
-    await click(toggle);
-    expect(toggle.getAttribute("aria-checked")).toBe("true");
-    await click(toggle);
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
-    expect(writes).toEqual([
-      { health_strength_atlas: true, expected_health_strength_atlas: false },
-      { health_strength_atlas: false, expected_health_strength_atlas: true },
-    ]);
+    expect(host.querySelector('[data-configuration="assistant-health-strength-atlas"]')).toBeNull();
+    expect(host.querySelector('[data-configuration-field="health_strength_atlas"]')).toBeNull();
   });
 
   it("previews focused directions and keeps the switch local on an older manager", async () => {
@@ -875,6 +930,55 @@ describe("Settings › Labs", () => {
     await settle();
     expect(toggle().disabled).toBe(true);
     expect(lab.textContent).toContain(t("settings-labs.online_meetings_unsupported"));
+  });
+
+  it("toggles the single auto-compaction editor trial without dropping unsaved drafts, isolates by assistant, and routes continue/discard", async () => {
+    setRosterDefault("assistant");
+    const puts: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (init?.method === "PUT") puts.push(String(input));
+      return Response.json({ manager: "assistant" });
+    });
+    const onNavigate = vi.fn();
+
+    // A draft belonging to another assistant must not surface under "assistant".
+    writeCompactionDraft("example", { main_compact_window: "250000" }, "models");
+    act(() => root.render(<LabsSettings onNavigate={onNavigate} />));
+    await settle();
+    const lab = () => host.querySelector<HTMLElement>('[data-settings-group="compaction-single-editor-lab"]')!;
+    expect(lab().querySelector("[data-compaction-draft-notice]")).toBeNull();
+
+    writeCompactionDraft("assistant", { main_compact_window: "250000" }, "models");
+    await settle();
+    const toggle = () => lab().querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    expect(compactionSingleEditorLab()).toBe(false);
+    expect(lab().querySelector("[data-compaction-draft-notice]")).not.toBeNull();
+
+    // Continue editing while trial OFF routes back to the draft's origin ("models").
+    await click(lab().querySelector<HTMLButtonElement>("[data-compaction-draft-continue]")!);
+    expect(onNavigate).toHaveBeenLastCalledWith("models", { anchor: "auto-compaction" });
+
+    // Toggling trial ON preserves the draft without issuing any PUT and routes Continue editing to Automation.
+    await click(toggle());
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+    expect(compactionSingleEditorLab()).toBe(true);
+    expect(readCompactionDraft("assistant")?.draft).toEqual({ main_compact_window: "250000" });
+    await click(lab().querySelector<HTMLButtonElement>("[data-compaction-draft-continue]")!);
+    expect(onNavigate).toHaveBeenLastCalledWith("automation", { anchor: "auto-compaction" });
+
+    // Toggling trial OFF also preserves the draft.
+    await click(toggle());
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    expect(compactionSingleEditorLab()).toBe(false);
+    expect(readCompactionDraft("assistant")?.draft).toEqual({ main_compact_window: "250000" });
+    expect(puts).toEqual([]);
+
+    // Explicit Discard clears only the active assistant's draft and keeps the other assistant's draft intact.
+    await click(lab().querySelector<HTMLButtonElement>("[data-compaction-draft-discard]")!);
+    expect(readCompactionDraft("assistant")).toBeNull();
+    expect(readCompactionDraft("example")?.draft).toEqual({ main_compact_window: "250000" });
+    expect(lab().querySelector("[data-compaction-draft-notice]")).toBeNull();
   });
 });
 

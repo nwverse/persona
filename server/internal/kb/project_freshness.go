@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"slices"
 	"strings"
@@ -93,13 +95,13 @@ func (rec projectFieldRecord) withTimelineRange(span projectTimelineRange) proje
 	return rec
 }
 
-func (rec projectFieldRecord) timelineRangeIn(reader io.ReaderAt, size int64) (projectTimelineRange, bool) {
+func (rec projectFieldRecord) timelineRangeIn(reader io.ReaderAt, size int64, known ...projectTimelineRange) (projectTimelineRange, bool) {
 	span := rec.timelineRange()
-	if hash, ok := timelineHash(reader, span.From, span.Through, size); ok && hash == span.Hash {
+	if hash, ok := timelineHash(reader, span.From, span.Through, size, known...); ok && hash == span.Hash {
 		return span, true
 	}
 	if previous := rec.BeforeRezone; previous != nil {
-		if hash, ok := timelineHash(reader, previous.From, previous.Through, size); ok && hash == previous.Hash {
+		if hash, ok := timelineHash(reader, previous.From, previous.Through, size, known...); ok && hash == previous.Hash {
 			return *previous, true
 		}
 	}
@@ -132,26 +134,44 @@ type projectTimeline struct {
 
 func (s *Store) projectTimeline(p *Project, inspect bool) projectTimeline {
 	out := projectTimeline{ok: true, hash: evidenceHash(nil), valid: map[string]bool{}, newer: map[string]int{}}
-	stream, err := s.openProjectLogStream(p.Slug)
+	if !validProjectSlug(p.Slug) {
+		out.ok = false
+		return out
+	}
+	shards, err := s.projectLogShardPaths(p.Slug)
 	if err != nil {
 		out.ok = false
 		return out
 	}
-	defer stream.Close()
-	size := stream.Size()
-	if size == 0 {
+	activeFile, activeInfo, activeErr := openRegularFileStrict(s.path(KindProject, p.Slug, "log.md"))
+	if activeErr != nil && !errors.Is(activeErr, fs.ErrNotExist) {
+		out.ok = false
 		return out
 	}
-	floor := size
+	var activeSize int64
+	var digests timelineDigests
+	if activeFile != nil {
+		defer activeFile.Close()
+		activeSize = activeInfo.Size()
+		s.meta.get(activeFile.Name(), stampOf(activeInfo), &digests)
+	}
+
+	floor := activeSize
 	cutoffs := map[string]int64{}
+	needFullCount := false
 	if inspect {
+		var reader io.ReaderAt = bytes.NewReader(nil)
+		if activeFile != nil {
+			reader = activeFile
+		}
 		for _, field := range []string{"summary", "one_line"} {
 			rec := p.FieldCoverage[field]
 			if rec.Cutoff == nil {
 				floor = 0
+				needFullCount = true
 				continue
 			}
-			if span, ok := rec.timelineRangeIn(stream, size); ok {
+			if span, ok := rec.timelineRangeIn(reader, activeSize, digests.window, digests.prefix); ok {
 				out.valid[field] = true
 				floor = min(floor, span.Through)
 				cutoffs[field] = span.Through
@@ -159,43 +179,128 @@ func (s *Store) projectTimeline(p *Project, inspect bool) projectTimeline {
 			}
 		}
 	}
-	// linesBack includes an empty segment after the final newline. end is
-	// the exclusive byte position including the line's newline, if present.
-	pos, newline := size, int64(0)
-	err = linesBack(stream, size, logChunk, func(line []byte) bool {
-		end := pos + newline
-		pos -= int64(len(line))
-		if bytes.HasPrefix(line, []byte("- ")) {
-			if out.end == 0 {
-				out.end = end
-			}
-			out.count++
-			for field, through := range cutoffs {
-				if end > through {
-					out.newer[field]++
+
+	if activeFile != nil && activeSize > 0 {
+		// linesBack includes an empty segment after the final newline. end is
+		// the exclusive byte position in log.md including the line's newline, if present.
+		pos, newline := activeSize, int64(0)
+		err = linesBack(activeFile, activeSize, logChunk, func(line []byte) bool {
+			end := pos + newline
+			pos -= int64(len(line))
+			if bytes.HasPrefix(line, []byte("- ")) {
+				if out.end == 0 {
+					out.end = end
+				}
+				out.count++
+				for field, through := range cutoffs {
+					if end > through {
+						out.newer[field]++
+					}
+				}
+				if len(out.lines) < projectLogWindow {
+					out.lines = append(out.lines, withoutReplayLogMarker(string(line)))
+					out.from = pos
 				}
 			}
-			if len(out.lines) < projectLogWindow {
-				out.lines = append(out.lines, withoutReplayLogMarker(string(line)))
-				out.from = pos
+			pos--
+			newline = 1
+			return out.count <= projectLogWindow || end > floor
+		})
+		if err != nil {
+			out.ok = false
+			return out
+		}
+		if !digests.covers(out.from, out.end, inspect) {
+			digests, out.ok = hashTimelineWindow(activeFile, out.from, out.end, activeSize, inspect)
+			if after, err := activeFile.Stat(); out.ok && err == nil && stampOf(after) == stampOf(activeInfo) {
+				s.meta.put(activeFile.Name(), stampOf(activeInfo), &digests)
 			}
 		}
-		pos--
-		newline = 1
-		return out.count <= projectLogWindow || end > floor
-	})
-	slices.Reverse(out.lines)
-	out.hash, out.ok = timelineHash(stream, out.from, out.end, size)
-	out.ok = out.ok && err == nil
-	if inspect && out.ok && out.end > 0 {
-		out.prefixHash, out.ok = timelineHash(stream, 0, out.end, size)
+		out.hash = digests.window.Hash
+		if inspect && out.end > 0 {
+			out.prefixHash = digests.prefix.Hash
+		}
 	}
+
+	if out.ok && (len(out.lines) < projectLogWindow || out.count <= projectLogWindow || needFullCount) {
+		for i := len(shards) - 1; i >= 0 && (len(out.lines) < projectLogWindow || out.count <= projectLogWindow || needFullCount); i-- {
+			f, info, err := openRegularFileStrict(shards[i])
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				out.ok = false
+				break
+			}
+			size := info.Size()
+			if size > 0 {
+				err = linesBack(f, size, logChunk, func(line []byte) bool {
+					if bytes.HasPrefix(line, []byte("- ")) {
+						out.count++
+						if len(out.lines) < projectLogWindow {
+							out.lines = append(out.lines, withoutReplayLogMarker(string(line)))
+						}
+					}
+					return len(out.lines) < projectLogWindow || out.count <= projectLogWindow || needFullCount
+				})
+				if err != nil {
+					_ = f.Close()
+					out.ok = false
+					break
+				}
+			}
+			_ = f.Close()
+		}
+	}
+	slices.Reverse(out.lines)
 	return out
 }
 
-func timelineHash(f io.ReaderAt, from, end, size int64) (string, bool) {
+// timelineDigests belongs to one open file version. A tail-only read cannot satisfy a later prefix request.
+type timelineDigests struct {
+	window, prefix projectTimelineRange
+}
+
+func (d timelineDigests) covers(from, end int64, inspect bool) bool {
+	return d.window.Hash != "" && d.window.From == from && d.window.Through == end &&
+		(!inspect || d.prefix.Hash != "")
+}
+
+// hashTimelineWindow streams the prefix once, feeding the overlapping tail to both digests.
+func hashTimelineWindow(f io.ReaderAt, from, end, size int64, inspect bool) (timelineDigests, bool) {
+	var d timelineDigests
+	if !inspect || from == 0 {
+		sum, ok := timelineHash(f, from, end, size)
+		d.window = projectTimelineRange{from, end, sum}
+		if from == 0 {
+			d.prefix = d.window
+		}
+		return d, ok
+	}
+	if from < 0 || end < from || end > size {
+		return d, false
+	}
+	prefix, window := sha256.New(), sha256.New()
+	reader := io.NewSectionReader(f, 0, end)
+	if _, err := io.CopyN(prefix, reader, from); err != nil {
+		return d, false
+	}
+	if _, err := io.CopyN(io.MultiWriter(prefix, window), reader, end-from); err != nil {
+		return d, false
+	}
+	d.window = projectTimelineRange{from, end, hex.EncodeToString(window.Sum(nil))}
+	d.prefix = projectTimelineRange{0, end, hex.EncodeToString(prefix.Sum(nil))}
+	return d, true
+}
+
+func timelineHash(f io.ReaderAt, from, end, size int64, known ...projectTimelineRange) (string, bool) {
 	if from < 0 || end < from || end > size {
 		return "", false
+	}
+	for _, span := range known {
+		if span.From == from && span.Through == end && span.Hash != "" {
+			return span.Hash, true
+		}
 	}
 	digest := sha256.New()
 	copied, err := io.Copy(digest, io.NewSectionReader(f, from, end-from))
@@ -373,9 +478,13 @@ func (e *Engine) projectFreshnessContext(ctx context.Context, p *Project, summar
 	if basis := known.FieldCoverage["one_line"].SummaryHash; basis != "" && basis != evidenceHash([]byte(summary)) {
 		known.OneLineNeedsReview = true
 	}
-	timeline := e.Store.projectTimeline(&known, true)
-	in, pending := e.projectEvidenceContext(ctx, p, timeline)
-	current := append(in.cutoff.Sources, pending...) // the input is local to this projection
+	suppressSummaryReview := !p.referenceOnly() && p.summaryOff()
+	timeline := e.Store.projectTimeline(&known, !suppressSummaryReview)
+	var current []kbwire.ProjectEvidenceRef
+	if !suppressSummaryReview {
+		in, pending := e.projectEvidenceContext(ctx, p, timeline)
+		current = append(in.cutoff.Sources, pending...) // the input is local to this projection
+	}
 	result := &kbwire.ProjectFreshness{
 		TimelineEnd: timeline.end, TimelineHash: timeline.prefixHash,
 		Evidence: current, Fields: map[string]kbwire.ProjectFieldFreshness{},
@@ -386,11 +495,15 @@ func (e *Engine) projectFreshnessContext(ctx context.Context, p *Project, summar
 			value = p.OneLine
 		}
 		rec := known.FieldCoverage[field]
-		view := kbwire.ProjectFieldFreshness{Writer: rec.Writer, Source: rec.Source, Cutoff: rec.Cutoff, ReviewBy: "persona"}
+		cutoff := rec.Cutoff
+		if suppressSummaryReview {
+			cutoff = nil
+		}
+		view := kbwire.ProjectFieldFreshness{Writer: rec.Writer, Source: rec.Source, Cutoff: cutoff, ReviewBy: "persona"}
 		if holder := heldBy(&p.Tagging, field); holder != "" {
 			view.LockReason, view.ReviewBy = "field_locked", holder
 		}
-		if value == "" && view.LockReason == "" && len(current) == 0 && timeline.end == 0 && timeline.ok && !p.Dirty && !p.referenceOnly() {
+		if value == "" && view.LockReason == "" && len(current) == 0 && timeline.end == 0 && timeline.count == 0 && timeline.ok && !p.Dirty && !p.referenceOnly() {
 			continue
 		}
 		view.UncoveredEvidenceCount, view.NeedsReview, view.ReviewReason = projectReview(field, &known, rec, timeline, current)
@@ -406,6 +519,9 @@ func (e *Engine) projectFreshnessContext(ctx context.Context, p *Project, summar
 func projectReview(field string, p *Project, rec projectFieldRecord, timeline projectTimeline, current []kbwire.ProjectEvidenceRef) (*int, bool, string) {
 	if p.referenceOnly() {
 		return nil, false, referenceOnly
+	}
+	if p.summaryOff() {
+		return nil, false, "summary_off"
 	}
 	if !timeline.ok {
 		return nil, true, "coverage_unknown"
@@ -461,7 +577,7 @@ func (e *Engine) projectEntry(p *Project, catalog func() map[string]kbwire.Proje
 func projectListEntry(p *Project, sources []kbwire.ProjectSource, freshness *kbwire.ProjectFreshness) Entry {
 	en := Entry{Kind: KindProject, ID: p.Slug, Name: p.Name, OneLine: p.OneLine, Importance: p.Importance,
 		Relevance: p.Relevance, Tags: p.Tags, Updated: p.Updated, Extra: p.Kind + " · " + p.Status,
-		ProjectMode: p.Mode, Sources: sources,
+		ProjectMode: p.Mode, ProjectStatus: kbwire.ProjectStatus(p.Status), Sources: sources,
 		Freshness: freshness}
 	sens, cat := SensitivityOfTagging(p.Tagging)
 	applyEntrySensitivity(&en, sens, cat)
@@ -494,6 +610,7 @@ func (e *Engine) projectDetail(d *Detail) (*Project, error) {
 	}
 	p.Slug = d.ID
 	d.ProjectMode = p.Mode
+	d.SummaryPolicy = p.SummaryPolicy
 	d.Freshness, d.Log = e.projectFreshness(&p, d.Summary)
 	d.Log = d.Log[max(0, len(d.Log)-30):]
 	return &p, nil

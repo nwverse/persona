@@ -312,3 +312,81 @@ test('a newer agent sharing a forked Claude session before the older owner does 
   await until('the conversation resolves to the line root', () => rows().some((r) => r.session_id === A), 1000)
   assert.equal(rows().find((r) => r.transcript === B)?.session_id, A)
 })
+
+test('lineage.rootOf expires missed cache on backward clock jumps and rejects traversal/malformed session IDs', (t) => {
+  const claudeHome = tempDir(t, 'ppfork-clock-id-')
+  const claudeDir = join(claudeHome, '.claude')
+  const cwd = tempDir(t, 'ppfork-clock-work-')
+  const otherCwd = tempDir(t, 'ppfork-clock-other-')
+  const created = Date.parse('2026-11-01T00:00:00.000Z')
+  const started = iso(created + 1000)
+
+  // Put an escaped transcript one directory above projectKey(cwd) under projects/
+  mkdirSync(join(claudeDir, 'projects'), { recursive: true })
+  const escaped = join(claudeDir, 'projects', 'escaped.jsonl')
+  writeFileSync(escaped, JSON.stringify({
+    type: 'user',
+    timestamp: started,
+    sessionId: 'escaped',
+    forkedFrom: { sessionId: A, messageUuid: randomUUID() },
+  }) + '\n')
+
+  let clock = 500_000
+  const lineage = createLineage({ home: claudeHome, env: {}, now: () => clock })
+
+  // Traversal or non-UUID session IDs must never escape the project folder.
+  assert.equal(lineage.rootOf('../escaped', { cwd, createdAt: iso(created) }), undefined)
+  assert.equal(lineage.rootOf('', { cwd, createdAt: iso(created) }), undefined)
+
+  // First miss records clock=500_000.
+  assert.equal(lineage.rootOf(B, { cwd, createdAt: iso(created) }), undefined)
+  // Write the forked transcript in a different project folder so finding it requires the full folder scan.
+  transcript(claudeDir, otherCwd, A, { started })
+  transcript(claudeDir, otherCwd, B, { from: A, started })
+  // Still within cooldown (510_000 - 500_000 < 60_000): skip full scan.
+  clock = 510_000
+  assert.equal(lineage.rootOf(B, { cwd, createdAt: iso(created) }), undefined)
+  // Backward wall-clock jump must expire the missed cooldown instead of pinning it indefinitely.
+  clock = 100_000
+  assert.equal(lineage.rootOf(B, { cwd, createdAt: iso(created) }), A)
+})
+
+test('readHead and lineage.rootOf do not poison caches when a forked transcript only has preamble lines written so far', (t) => {
+  const claudeHome = tempDir(t, 'ppfork-partial-preamble-')
+  const claudeDir = join(claudeHome, '.claude')
+  const cwd = tempDir(t, 'ppfork-partial-work-')
+  const created = Date.now() - 2 * DAY
+  const started = iso(created + 1000)
+  transcript(claudeDir, cwd, A, { started })
+  const folder = join(claudeDir, 'projects', projectKey(cwd))
+  const path = join(folder, `${B}.jsonl`)
+
+  const preamble1 = JSON.stringify({ type: 'mode', mode: 'normal', sessionId: B })
+  const preamble2 = JSON.stringify({ type: 'file-history-snapshot', messageId: randomUUID(), snapshot: { trackedFileBackups: {} }, isSnapshotUpdate: false })
+  const userLine = JSON.stringify({
+    parentUuid: null,
+    type: 'user',
+    message: { role: 'user', content: 'Continue after rewind' },
+    uuid: randomUUID(),
+    timestamp: started,
+    sessionId: B,
+    forkedFrom: { sessionId: A, messageUuid: randomUUID() },
+  })
+
+  const lineage = createLineage({ home: claudeHome, env: {} })
+
+  // 1. Only preamble line 1 written so far: must return undefined without poisoning heads/plain caches.
+  writeFileSync(path, `${preamble1}\n`)
+  assert.equal(readHead(path, B), undefined)
+  assert.equal(lineage.rootOf(B, { cwd, createdAt: iso(created) }), undefined)
+
+  // 2. Preamble lines 1-2 plus an incomplete (mid-write) user line: still must not poison caches.
+  writeFileSync(path, `${preamble1}\n${preamble2}\n${userLine.slice(0, 40)}`)
+  assert.equal(readHead(path, B), undefined)
+  assert.equal(lineage.rootOf(B, { cwd, createdAt: iso(created) }), undefined)
+
+  // 3. Once the forked user record is flushed, lineage.rootOf resolves the line root cleanly.
+  writeFileSync(path, `${preamble1}\n${preamble2}\n${userLine}\n`)
+  assert.deepEqual(readHead(path, B), { parent: A, startedAt: Date.parse(started) })
+  assert.equal(lineage.rootOf(B, { cwd, createdAt: iso(created) }), A)
+})

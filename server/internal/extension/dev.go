@@ -75,7 +75,14 @@ func (r *Registry) AddDevContext(ctx context.Context, dir string, config json.Ra
 		r.mu.Unlock()
 		return nil, errOfKind(ErrIdentity, "已经有一个叫 %s 的扩展（%s）：开发时换一个 id，或先停用、卸载它", m.ID, cur.Record.Source)
 	}
-	if err := r.conflicts(m); err != nil {
+	err = r.conflicts(m)
+	if err == nil {
+		err = exclusiveConflict(r.extensions, m)
+	}
+	if err == nil {
+		err = checkRepositoryHostClash(m, config, repositoryHostsOf(r.extensions))
+	}
+	if err != nil {
 		r.mu.Unlock()
 		return nil, err
 	}
@@ -160,6 +167,7 @@ func (r *Registry) RemoveDev(id string) error {
 	}
 	delete(r.extensions, id)
 	delete(r.devSecrets, id)
+	delete(r.refSchemes, id)
 	r.mu.Unlock()
 	unlock()
 	mutation.changed(Change{ID: id, Kind: "removed", Old: p})

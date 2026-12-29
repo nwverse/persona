@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // PersonaTabToken is the pane token marking a Persona-opened tab.
@@ -36,7 +38,7 @@ type backfillState struct {
 	TaskInstructionFile    string
 	TaskInstructions       string
 	TaskInstructionChannel string
-	MCPPolicy              *MCPPolicy
+	MCPPolicy              *recordwire.MCPPolicy
 	StartedAt              time.Time
 }
 
@@ -101,6 +103,11 @@ func BackfillMode(kind, appMode string, explicit, readonly, modeValid bool, clau
 		return claudeMode(appMode, explicit, readonly, modeValid)
 	case "cursor":
 		return appMode
+	case "codex":
+		if appMode == proto.ModePlan {
+			return appMode
+		}
+		return ""
 	}
 	return AgyBackfillMode(kind, appMode)
 }
@@ -224,7 +231,7 @@ func Backfill(d BackfillDeps, agents []host.Agent, h ResumeReporter, isCursorID 
 			Mode:     backfillModeDeps(d, kind, st.AppMode, st.AppModeExplicit, st.DispatchReadonly, d.ValidModes(st.AppMode, "") == nil),
 			PlanThen: BackfillPlanThen(kind, st.PlanThen, st.DispatchReadonly), DispatchReadonly: st.DispatchReadonly, Visitor: st.Visitor,
 			ID: id, AgyConversation: agy, TaskInstructions: CodexKeptTaskInstructions(st.TaskInstructionChannel, st.TaskInstructions),
-			TaskInstructionFile: st.TaskInstructionFile, Cwd: st.Cwd, MCPPolicy: CloneMCPPolicy(st.MCPPolicy),
+			TaskInstructionFile: st.TaskInstructionFile, Cwd: st.Cwd, MCPPolicy: recordwire.CloneMCPPolicy(st.MCPPolicy),
 		} // claimed: once
 		work = append(work, backfillTodo{pane: a.PaneID, id: id, st: st, kind: kind, agy: agy})
 	}
@@ -303,11 +310,11 @@ func Backfill(d BackfillDeps, agents []host.Agent, h ResumeReporter, isCursorID 
 					Model: d.ClaudeModelArg(w.st.Launcher, w.st.Model), Effort: w.st.ModelEffort, Plugins: d.ClaudeLoadsPlugins(ctx) && !w.st.Visitor,
 					ID: w.id, Mode: backfillModeDeps(d, w.kind, w.st.AppMode, w.st.AppModeExplicit, w.st.DispatchReadonly, d.ValidModes(w.st.AppMode, "") == nil),
 					PlanThen: BackfillPlanThen(w.kind, w.st.PlanThen, w.st.DispatchReadonly), DispatchReadonly: w.st.DispatchReadonly, Visitor: w.st.Visitor,
-					Cwd: w.st.Cwd, MCPPolicy: CloneMCPPolicy(w.st.MCPPolicy),
+					Cwd: w.st.Cwd, MCPPolicy: recordwire.CloneMCPPolicy(w.st.MCPPolicy),
 				}
 				if spec.Visitor {
 					spec.Mode, spec.PlanThen, spec.AdditionalDirs = "default", "", nil
-					spec.MCPPolicy = &MCPPolicy{Mode: "persona_only"}
+					spec.MCPPolicy = &recordwire.MCPPolicy{Mode: "persona_only"}
 					if vs, vErr := d.VisitorClaudeSettings(w.id, w.st.Cwd, w.st.ConfigDir, spec.Settings, spec.Hooks == ""); vErr != nil {
 						refuse("visitor settings could not be prepared for "+w.id, vErr)
 						continue
@@ -333,8 +340,10 @@ func Backfill(d BackfillDeps, agents []host.Agent, h ResumeReporter, isCursorID 
 			} else {
 				spec = Launch{
 					Agent: w.kind, Launcher: w.st.Launcher, Model: w.st.Model, Effort: w.st.ModelEffort,
-					Mode: backfillModeDeps(d, w.kind, w.st.AppMode, w.st.AppModeExplicit, w.st.DispatchReadonly, d.ValidModes(w.st.AppMode, "") == nil),
-					ID:   w.id, AgyConversation: w.agy,
+					Mode:             backfillModeDeps(d, w.kind, w.st.AppMode, w.st.AppModeExplicit, w.st.DispatchReadonly, d.ValidModes(w.st.AppMode, "") == nil),
+					DispatchReadonly: w.st.DispatchReadonly,
+					Visitor:          w.st.Visitor,
+					ID:               w.id, AgyConversation: w.agy,
 					TaskInstructions: CodexKeptTaskInstructions(w.st.TaskInstructionChannel, w.st.TaskInstructions),
 				}
 			}

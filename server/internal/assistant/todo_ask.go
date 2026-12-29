@@ -11,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardreport"
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/orphans"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/todo/boardview"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -41,6 +43,7 @@ import (
 // takes besides an option. A decision from before #3804 has none of them.
 type todoAsk struct {
 	assistantwire.TodoDecisionAsk
+	SourceCheck assistantwire.DecisionCheck `json:"-"`
 	// Questions retains an expired ask_user card's original form, including multiple questions/selections.
 	Questions []proto.Question `json:"questions,omitempty"`
 	// AskConversation is the session whose ask_user card expired into this todo (#1617): the ask record's
@@ -78,9 +81,9 @@ type listedTodo struct {
 	Prerequisites          []assistantwire.PlanTaskPrerequisite `json:"prerequisites,omitempty"`
 	ActiveBlockers         []assistantwire.TodoActiveBlocker    `json:"active_blockers,omitempty"`
 	Ask                    *todoAsk                             `json:"ask,omitempty"`
-	DecisionReview         *decisionReview                      `json:"decision_review,omitempty"`
+	DecisionReview         *projection.DecisionReview           `json:"decision_review,omitempty"`
 	DecisionLater          *assistantwire.TodoDecisionLater     `json:"decision_later,omitempty"`
-	Orphaned               *TodoOrphan                          `json:"orphaned,omitempty"`
+	Orphaned               *orphans.Observation                 `json:"orphaned,omitempty"`
 	View                   *assistantwire.TodoSummary           `json:"view,omitempty"`
 	Wait                   *assistantwire.TodoWait              `json:"wait,omitempty"`
 	RepoGate               *assistantwire.RepoGate              `json:"repo_gate,omitempty"`
@@ -135,7 +138,7 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 		Verdict: clip(oneLine(verdictText(l, &w.ask, w.delivery)), decisionSummaryMaxRunes),
 		AskedAt: w.ask.AskedAt,
 	}}
-	if answerBlocked(&w.ask) { // recorded, refused before anything was typed: open until answered again (#25490)
+	if w.ask.Blocked() { // recorded, refused before anything was typed: open until answered again (#25490)
 		a.Delivery, a.Chosen = "blocked", w.ask.Chosen
 	}
 	var agents []TodoAgent
@@ -149,7 +152,7 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 		a.Link = askEvidenceLink(w.ask.Link, web, w.todo)
 		a.Links = cardreport.AskEvidenceLinks(w.ask.Links, web, w.todo)
 	}
-	if decideAsk(&w.ask) {
+	if w.ask.IsDecision() {
 		a.Recommend = w.ask.Recommend
 		if w.ask.OutsideID == "" {
 			if task, ok := s.todoNow(w.todo); ok {
@@ -175,7 +178,7 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 			a.Question = strings.TrimPrefix(a.Question+"\n\n"+a.FollowUpPreview, "\n\n")
 		}
 		if w.ask.VisualEvidence.HasAny() {
-			a.VisualEvidence = w.ask.VisualEvidence.ToTodoView()
+			a.VisualEvidence = visualEvidenceView(w.ask.VisualEvidence)
 			if task, ok := s.todoNow(w.todo); a.VisualEvidence != nil && ok && !s.askPolicyBlocked(ctx, task, &w.ask) {
 				for i := range a.VisualEvidence.Screenshots {
 					shot := &a.VisualEvidence.Screenshots[i]
@@ -207,8 +210,8 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 		if suggestion := s.askSuggestion(ctx, w.todo, &w.ask, l); suggestion != nil {
 			a.Suggestion = boardview.DecisionSuggestion(*suggestion)
 		}
-		takes := !findingDropCard(w.ask.Reason, w.ask.Options) && !grantsByPress(w.ask.Options, w.ask.Recommend) && w.ask.Reversible && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents)
-		a.Deadline, a.Default = askround.DecisionDeadline(w.ask.Deadline, w.ask.DueAt, takes, w.ask.WhyOwner != "", answerBlocked(&w.ask))
+		takes := !w.ask.IsFindingDrop() && !grantsByPress(w.ask.Options, w.ask.Recommend) && w.ask.Reversible && a.Recommend != "" && !manualTerminalRecommendation(&w.ask, agents)
+		a.Deadline, a.Default = askround.DecisionDeadline(w.ask.Deadline, w.ask.DueAt, takes, w.ask.WhyOwner != "", w.ask.Blocked())
 	}
 	a.Risk = askRisk(&w.ask, agents)
 	return a
@@ -218,28 +221,25 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 // triggers a composite follow-up send, or attaches visual evidence requiring visual inspection.
 // CannotUndo uses the raw deadline, including after the list stops showing it. The list's ask carries it and the view's decision reads it from there (todo/projection), so whatever answers a
 // decision, a row or a push about it, can keep this one rule.
-func askRisk(a *acceptAsk, agents []TodoAgent) string {
-	if findingDropCard(a.Reason, a.Options) || a.manualTerminalRecommendation(agents) || a.OutsideID != "" && !a.Reversible || directionwake.CannotUndo(a.Deadline, a.Reversible, neverDefault(a.WhyOwner)) || hasOptionFollowUps(a) || a.VisualEvidence.HasAny() {
+func askRisk(a *acceptance.Ask, agents []TodoAgent) string {
+	if a.IsFindingDrop() || manualTerminalRecommendation(a, agents) || a.OutsideID != "" && !a.Reversible || directionwake.CannotUndo(a.Deadline, a.Reversible, acceptance.NeverDefault(a.WhyOwner)) || hasOptionFollowUps(a) || a.VisualEvidence.HasAny() {
 		return assistantwire.OwnerAskRiskOpen
 	}
 	return assistantwire.OwnerAskRiskSafe
 }
 
 // briefingHolds is each decision held for a briefing at the current Can wait SLA and when the hold ends (zero when
-// aging is disabled), read once under s.accept.mu: take it before s.todos.mu, never under it (#39237).
+// aging is disabled), read once from the book: call it before taking s.todos.mu, never under it (#39237).
 func (s *Service) briefingHolds() func(string) (bool, time.Time) {
 	cfg, _ := s.cachedSettingsRead()
-	s.accept.mu.Lock()
-	defer s.accept.mu.Unlock()
-	return projection.BriefingHolds(s.loadAcceptLocked(context.Background()), s.accept.asks,
-		func(a *acceptAsk) (time.Time, bool) { return a.AskedAt, heldForBriefing(a) }, cfg.todosV2CanWaitSLAHours(), time.Now)
+	return projection.BriefingHolds(s.accept.HeldSince(), cfg.todosV2CanWaitSLAHours(), time.Now)
 }
 
 // askChanged: a to-do's ask came up, was taken or ended: the apps read the to-dos again ({"type":"todos"}) and the board
 // follows.
 func (s *Service) askChanged(ctx context.Context) {
 	s.todos.workCache.Invalidate()
-	s.trevision.changed()
+	s.revision.Changed()
 	s.todosPushSoon() // with the rest of the write that changed it
 	s.boardChanged()
 	s.directionTreeSoon()
@@ -261,15 +261,15 @@ func (s *Service) pushDecisionErr(ctx context.Context, id string) (bool, error) 
 // pushDecisionAbout sends the current decision, or an overdue reminder for the exact round asked at overdueRound.
 // A direct to-do edit can end the decision after the sweep claimed its deadline.
 func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound time.Time) (bool, error) {
-	a, ok := s.askCopy(id)
+	a, ok := s.accept.Ask(id)
 	t, found := s.todoNow(id)
-	if !ok || !found || t.DoneAt != nil || !decideAsk(&a) || a.Recommend == "" || !a.AcceptedAt.IsZero() ||
+	if !ok || !found || t.DoneAt != nil || !a.IsDecision() || a.Recommend == "" || !a.AcceptedAt.IsZero() ||
 		a.OutsideID == "" && t.Origin == "" || !a.RecheckAt.IsZero() || ownerDecisionReturned(t.Supervision) {
 		return false, nil
 	}
 	reason := assistantwire.TodoPushDecide
 	if !overdueRound.IsZero() {
-		if !a.AskedAt.Equal(overdueRound) || a.DueAt.IsZero() || a.AgentReply != nil || acceptAskEnded(&a, t) || acceptAskStale(&a, t) {
+		if !a.AskedAt.Equal(overdueRound) || a.DueAt.IsZero() || a.AgentReply != nil || a.Ended(taskFacts(t), "") || a.Stale(taskFacts(t)) {
 			return false, nil
 		}
 		reason = assistantwire.TodoPushDecideOverdue
@@ -279,7 +279,7 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 	if a.OutsideID != "" && sessionID == "" {
 		sessionID = s.settings(ctx).Main // a standalone decision opens the main chat's Needs you
 	}
-	if s.muted(here, sessionID) || s.selfPolicy(ctx, sessionID).Redact {
+	if s.muted(here, sessionID) || s.selfPolicy(ctx, sessionID).Redacts() {
 		return false, nil
 	}
 	l := s.lang(ctx)
@@ -306,7 +306,7 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 			n.Body += "\n" + cardreport.FormatDecisionPushLink(l, lk)
 		}
 	}
-	if d := a.deadlineText(l, s.location(ctx), time.Now(), t.Agents); d != "" && a.AgentReply == nil {
+	if d := askDeadlineText(&a, l, s.location(ctx), time.Now(), t.Agents); d != "" && a.AgentReply == nil {
 		n.Body += "\n" + d
 	}
 	// Self-contained (#3804): where it came from and stands, what each option leads to, what waiting costs.
@@ -317,7 +317,7 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 	// there is news, and a tap opens it, with no answer to give from there (exitPolicy; a track that redacts is not
 	// pushed, above). The recommended label stays in the payload for the app, which the lock screen does not show.
 	space, _ := s.selfSpace(ctx, sessionID)
-	if s.exitPolicy(ctx, n.Title+"\n"+n.Body+"\n"+strings.Join(n.Todo.Options, "\n"), sessionID, space).Redact {
+	if s.exitPolicy(ctx, n.Title+"\n"+n.Body+"\n"+strings.Join(n.Todo.Options, "\n"), sessionID, space).Redacts() {
 		n.Title, n.Body = s.redactedNotice(ctx, l, space)
 		n.Todo.Options, n.Todo.Lockscreen, n.Todo.Link = nil, assistantwire.OwnerAskLockscreenOpenOnly, ""
 	}
@@ -325,7 +325,7 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 	notifyCtx := withCardLedger(ctx, cardSource, n.SessionID)
 	res, err := s.hub.NotifyRequest(notifyCtx, NotifyRequest{Notification: n})
 	if err != nil {
-		if s.accept.unsent.Due(id, err, time.Now()) { // the sweep tries again every minute
+		if s.accept.PushFailed(id, err) { // the sweep tries again every minute
 			s.logf("task %s: decision push: %v", id, err)
 		}
 		return false, err

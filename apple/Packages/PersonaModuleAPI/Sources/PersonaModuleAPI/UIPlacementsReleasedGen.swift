@@ -52,6 +52,8 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/conversation.rename", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.terminal", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.knowledge", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/conversation.find", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/conversation.context-details", visibility: .more),
                 ]
             ),
             "ios:regular": UIPlacementReleasedRegion(
@@ -65,6 +67,8 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/conversation.rename", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.terminal", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.knowledge", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/conversation.find", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/conversation.context-details", visibility: .more),
                 ]
             ),
             "macos:regular": UIPlacementReleasedRegion(
@@ -231,7 +235,7 @@ public enum UIPlacementsReleasedGen {
                 entries: [
                     UIPlacementReleasedEntry(id: "core/files.preview-reload", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/files.edit", visibility: .more),
-                    UIPlacementReleasedEntry(id: "core/files.archive-entry-download", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/files.archive-entry-download", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/files.view-mode", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/files.preview-port", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/files.archive-filter", visibility: .pinned),
@@ -244,7 +248,7 @@ public enum UIPlacementsReleasedGen {
                 entries: [
                     UIPlacementReleasedEntry(id: "core/files.preview-reload", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/files.edit", visibility: .more),
-                    UIPlacementReleasedEntry(id: "core/files.archive-entry-download", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/files.archive-entry-download", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/files.view-mode", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/files.preview-port", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/files.archive-filter", visibility: .pinned),
@@ -277,6 +281,36 @@ public enum UIPlacementsReleasedGen {
                 ]
             ),
         ],
+        "core/navigation.sidebar-conversation-menu": [
+            "ios:compact": UIPlacementReleasedRegion(
+                regionId: "core/navigation.sidebar-conversation-menu",
+                scope: "ios:compact",
+                countRule: .overflow,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/navigation.conversation-mark-read", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/navigation.conversation-compact", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/navigation.conversation-clear", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/navigation.conversation-new-main", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/navigation.conversation-rename", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/navigation.conversation-archive", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/navigation.conversation-delete", visibility: .more),
+                ]
+            ),
+            "ios:regular": UIPlacementReleasedRegion(
+                regionId: "core/navigation.sidebar-conversation-menu",
+                scope: "ios:regular",
+                countRule: .overflow,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/navigation.conversation-mark-read", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/navigation.conversation-compact", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/navigation.conversation-clear", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/navigation.conversation-new-main", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/navigation.conversation-rename", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/navigation.conversation-archive", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/navigation.conversation-delete", visibility: .more),
+                ]
+            ),
+        ],
         "core/navigation.mobile-tab-bar": [
             "ios:compact": UIPlacementReleasedRegion(
                 regionId: "core/navigation.mobile-tab-bar",
@@ -298,7 +332,7 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/inbox.folders", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/inbox.search", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/inbox.history", visibility: .pinned),
-                    UIPlacementReleasedEntry(id: "core/inbox.selection-actions", visibility: .pinned),
+                    UIPlacementReleasedEntry(id: "core/inbox.selection-actions", visibility: .more),
                 ]
             ),
             "ios:regular": UIPlacementReleasedRegion(
@@ -361,8 +395,8 @@ public enum UIPlacementsReleasedGen {
                 scope: "macos:regular",
                 countRule: .overflow,
                 entries: [
-                    UIPlacementReleasedEntry(id: "core/agents.directory-search", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/agents.directory-filters", visibility: .pinned),
+                    UIPlacementReleasedEntry(id: "core/agents.directory-search", visibility: .pinned),
                 ]
             ),
         ],
@@ -373,9 +407,9 @@ public enum UIPlacementsReleasedGen {
                 countRule: .overflow,
                 entries: [
                     UIPlacementReleasedEntry(id: "core/agents.row-attach", visibility: .more),
-                    UIPlacementReleasedEntry(id: "core/agents.row-seen", visibility: .more),
-                    UIPlacementReleasedEntry(id: "core/agents.row-rename", visibility: .more),
-                    UIPlacementReleasedEntry(id: "core/agents.row-pin", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/agents.row-seen", visibility: .pinned),
+                    UIPlacementReleasedEntry(id: "core/agents.row-rename", visibility: .pinned),
+                    UIPlacementReleasedEntry(id: "core/agents.row-pin", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/agents.row-mute", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/agents.row-link-todo", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/agents.row-unlink-todo", visibility: .more),
@@ -383,7 +417,7 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/agents.row-hand-off", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/agents.row-copy-folder", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/agents.row-copy-resume", visibility: .more),
-                    UIPlacementReleasedEntry(id: "core/agents.row-close", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/agents.row-close", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/agents.row-delete", visibility: .more),
                 ]
             ),
@@ -393,9 +427,9 @@ public enum UIPlacementsReleasedGen {
                 countRule: .overflow,
                 entries: [
                     UIPlacementReleasedEntry(id: "core/agents.row-attach", visibility: .more),
-                    UIPlacementReleasedEntry(id: "core/agents.row-seen", visibility: .more),
-                    UIPlacementReleasedEntry(id: "core/agents.row-rename", visibility: .more),
-                    UIPlacementReleasedEntry(id: "core/agents.row-pin", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/agents.row-seen", visibility: .pinned),
+                    UIPlacementReleasedEntry(id: "core/agents.row-rename", visibility: .pinned),
+                    UIPlacementReleasedEntry(id: "core/agents.row-pin", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/agents.row-mute", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/agents.row-link-todo", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/agents.row-unlink-todo", visibility: .more),
@@ -403,7 +437,7 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/agents.row-hand-off", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/agents.row-copy-folder", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/agents.row-copy-resume", visibility: .more),
-                    UIPlacementReleasedEntry(id: "core/agents.row-close", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/agents.row-close", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/agents.row-delete", visibility: .more),
                 ]
             ),
@@ -588,6 +622,7 @@ public enum UIPlacementsReleasedGen {
                 entries: [
                     UIPlacementReleasedEntry(id: "core/tasks.board-find", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/tasks.open-detail", visibility: .pinned),
+                    UIPlacementReleasedEntry(id: "core/tasks.create", visibility: .pinned),
                 ]
             ),
             "ios:regular": UIPlacementReleasedRegion(
@@ -597,6 +632,29 @@ public enum UIPlacementsReleasedGen {
                 entries: [
                     UIPlacementReleasedEntry(id: "core/tasks.board-find", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/tasks.open-detail", visibility: .pinned),
+                    UIPlacementReleasedEntry(id: "core/tasks.create", visibility: .pinned),
+                ]
+            ),
+        ],
+        "core/tasks.list-toolbar": [
+            "ios:compact": UIPlacementReleasedRegion(
+                regionId: "core/tasks.list-toolbar",
+                scope: "ios:compact",
+                countRule: .overflow,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/tasks.list-complete", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/tasks.list-delete", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/tasks.list-open", visibility: .more),
+                ]
+            ),
+            "ios:regular": UIPlacementReleasedRegion(
+                regionId: "core/tasks.list-toolbar",
+                scope: "ios:regular",
+                countRule: .overflow,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/tasks.list-complete", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/tasks.list-delete", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/tasks.list-open", visibility: .more),
                 ]
             ),
         ],
@@ -609,6 +667,11 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/tasks.quiet", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.handoff", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/tasks.delete", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/tasks.edit", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/tasks.mark-seen", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/tasks.add-gate", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/tasks.rename", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/tasks.link-agent", visibility: .more),
                 ]
             ),
             "ios:regular": UIPlacementReleasedRegion(
@@ -619,6 +682,29 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/tasks.quiet", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.handoff", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/tasks.delete", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/tasks.edit", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/tasks.mark-seen", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/tasks.add-gate", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/tasks.rename", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/tasks.link-agent", visibility: .more),
+                ]
+            ),
+        ],
+        "core/settings.assistant-migration": [
+            "ios:compact": UIPlacementReleasedRegion(
+                regionId: "core/settings.assistant-migration",
+                scope: "ios:compact",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/assistant-migration", visibility: .hidden),
+                ]
+            ),
+            "ios:regular": UIPlacementReleasedRegion(
+                regionId: "core/settings.assistant-migration",
+                scope: "ios:regular",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/assistant-migration", visibility: .hidden),
                 ]
             ),
         ],

@@ -1,5 +1,12 @@
 # Lessons: web UI and interactions
 
+## A single edit and a replaced layout have different undo lifetimes (#45093)
+
+The second edit advances the protected undo revision. Keep the last displaced Web choices in the owner's row so
+reloading or editing from another browser cannot lose them. Test both widths after two edits and two swaps.
+An older server can return a protected undo without retaining the displaced layout, so confirm recovery from
+the negotiated template read for the saved revision before displaying the message.
+
 ## A browser download can be declined silently (#42118)
 
 - In Share as Image the same click on a download link returned normally both when the browser wrote a PNG and when it
@@ -386,9 +393,9 @@ New files need the named text tokens, not hard-coded pixel sizes with a zero fon
 
 A source import walk is not enough: Rollup can retain a different set of exports. Check the built cold application
 chunks (not the generated catalog chunks) with the same key-literal scan as `startupGaps`, and keep every dynamic prefix
-they name. Startup entries are prefixes, so `sidepanel.back` also keeps `background`, and `lib-workflows.agent` keeps
-`agents_progress` and `agent_failed`. Pin the exact eager set in a test, then let the production build prove no cold
-chunk needs a deferred key.
+they name. Startup entries are prefixes, so `sidepanel.back` also keeps `background`; leaving out `lib-workflows.agent`
+also left out `agents_progress` and `agent_failed` (#44953). Pin the exact eager set in a test, then let the production
+build prove no cold chunk needs a deferred key.
 
 ## Compact path data can read as an IP address to the privacy scan (#31830)
 
@@ -1664,6 +1671,12 @@ model read it (`model_input: "read"`, `modelInput` in `web/src/lib/outbox-receip
 from sinking is its place. It stands before the messages sent after it, told by this tab's own times or by the receipts'
 `created_at`, one clock at the hub, and it no longer counts as on its way.
 
+The other way round, the same words in the chat are no answer to a send (#41269). Three places matched by words, each with
+its own book, and dropped a message whose send was refused or lost because somebody had typed "Continue" at the computer
+just before. Two fixes that each covered the case a review had named opened others. What worked was a table first: every
+answer × receipt × what the chat holds × when it was sent, run on the old code (1,488 cells, 40 seconds), then one rule read
+off the table, then the same cells again to see that none that was right went wrong.
+
 An item marked `queued` is that copy: the owner's message, absorbed by the running turn. What still waits is
 `Session.queued`. Skipping `queued` items left the bubble under its own message for good. And the two ends of a reload:
 
@@ -1988,6 +2001,15 @@ Hub scope and public owner from the authenticated socket hello, before page-even
 assistant. Keep the credential fence in that placement dispatch so other hello handlers can still refresh for the
 current sign-in. Test with a different assistant selected and let a retired read finish after switching credentials.
 
+## The hello's features are a snapshot (#42743)
+
+After a hub restart a page can reconnect before the assistant does. Its hello then lacks every capability that depends on
+a connected manager, and the layout page stayed read-only for hours on a healthy hub. Do not treat a missing feature as
+final: `features_changed` replaces the list on the same connection. It repeats every feature, so compare what a reader
+depends on before resetting anything: the same placements must not end an edit or be read again. When the owner leaves,
+keep the layout on screen and only lock it, or each assistant restart would flash the bundled layout. In a test, push the
+hello first and the capability second. A fixture whose first hello already has the feature cannot show this.
+
 ## Cache the main page without trusting old identity (#5025)
 
 - The saved device-token id can outlive the credential it described: pasting a device token and falling back to an old hub do not replace that id. Bind cache identity to a credential fingerprint as well as the device id, and include the proxy prefix in hub identity. Clear cached pages on sign-out/account change and fence asynchronous writes across logout followed by the same login.
@@ -2152,6 +2174,10 @@ first page. A list 300 rows deep became 50, the scroller clamped its offset, and
 every time they reached the bottom. Recover by reading a fresh view as deep as the reader has scrolled plus one page,
 keeping the old rows on screen until it arrives (web `SessionList.reread`, #4431; iOS `SessionListModel.rebaseline`); any
 recovery that publishes fewer rows than are on screen moves the reader.
+
+The same applies to the open Tasks list after another client changes a task (#44279). The shared list refresh is a
+signal to revalidate the current query, not its answer: its scope, filter and cursors can differ. A page's validator
+only covers that page. Follow the fresh cursor chain to the loaded depth before replacing multiple pages together.
 
 ## Running an assistant's HTML card (2026-11-12, #4215)
 
@@ -2685,3 +2711,55 @@ history from IndexedDB, or a reader without the hub has nothing to scroll throug
   the group and click its `data-row` action; selecting the first button only opens the group and never calls the bridge.
 - Give each synthetic desktop run an empty Persona home as well as a fresh Electron profile. An installed local
   Link service must not control the absent-Link assertion or be probed by the smoke driver.
+
+## The layout workbench: notices take no space, single edits undo through the adoption (#42754)
+
+- A notice in the document flow above a canvas moves it, and in fullscreen its `ResizeObserver` turns the lost height into
+  another zoom. Workbench notices live in one fixed place in the toolbar row (`WorkbenchNotices.tsx`). Add new ones there.
+  `useStageScale` ignores a height change that comes without a window resize.
+- The first edit of a recommended control also adopts it. Clearing the edited setting leaves the control adopted, so only
+  `undo_grouped_adoption` at the revision that edit returned restores it. Once another write voids that marker, say so.
+- A protected undo marker does not say whether one edit or a bulk adoption made it, and native clients show both. The
+  page hides only the markers its own single edits made, which the call site declares with `singleEdit`. The layout can
+  be reread before the PATCH answers, so a new marker is not judged while a single edit is in flight.
+- Never disable every control for the length of a save. `usePlacementSaveQueue` sends edits one at a time, moves each
+  adoption to the revision the previous save returned, and marks only the control being saved.
+- An undo's "before" is the layout the edit was made on: with every edit already sent, even if it is not reread yet, and
+  without the edit's own preview. Public edits take it from `editBase`, never from `displaySnapshot`, which also shows an
+  indent still being adjusted. Private edits have no preview, so theirs comes from the save queue (`unread`).
+
+## Layout templates: whose defaults, and what an untouched area draws (#44011)
+
+- The released defaults in `ui-placements-released.gen.ts` are the Standard template. An older hub releases others and says
+  so in `resolved`. Read its answer before this build's constants, also in the layout workbench and while an edit is still
+  unanswered, when `resolved` is dropped and `released` stands in for it.
+- A projector that returns fixed values while nobody has accepted anything (`if (!resolved.live) return fallback`) must draw
+  what the hub declares. Otherwise the first change in that area, or a template that changes one entry, moves its neighbours
+  too. `ui-placements-untouched.test.ts` compares both answers for every area the templates touch.
+- A setting kept in this browser only counts while the layout is read-only. Do not let its default mask what the hub shows.
+- While Web shows a built-in template, nothing counts as the person's change. A custom arrangement counts from Standard.
+- Recommendation updates (`/plan`) are off while Web is edited on a hub with templates: they would offer to hide entries the
+  templates keep, or to turn Compact back into Standard. Native layouts and older hubs still get them.
+- The settings page keeps a `transform`, so a `position: fixed` dialog rendered inside it is centred on the whole page, off
+  screen, although every DOM assertion passes. Mount it through the portal host in `InterfaceLayoutPage.tsx` and look at it.
+- Tests of a feature that starts hidden place it themselves with `web/src/test/placed-entries.ts`, so a later change of the
+  defaults does not break them.
+
+## Keeping list state during a hub restart (#45541)
+
+A session delta can return 409 when its revision belongs to the previous index epoch. A task read can also return
+409 while the manager reconnects. Status logs alone cannot identify the response code. Drop stale cursors, retain
+the rows and retry with bounded backoff. Keep first reads pending until success or a recoverable failure.
+
+An early successful probe can precede the real page by many seconds. Check the same shell and all three reads
+over a stable interval before reloading. Load recovery with the reader so an expired asset cannot disable it.
+Measure visible conversation content and list rows separately from the sidebar.
+
+- Readiness probes go through `api()`. The hub takes the bearer token, not a cookie, so a bare `fetch` was answered 401
+  on every tick and the reload never came. Every mocked test passed, because no mock looked at the header.
+- 503 `assistant_offline` is not the 409 of a restart. It means the manager is not connected, so show the error and close
+  creation at once. Keep the held rows and the bounded retry, since a restart can pass through it for a moment.
+- 409 `tasks_contracts_unavailable` has two meanings. A restart gives it for seconds; an older manager, or one with the
+  setting off, gives it for good. Only time tells them apart, so the readiness gate accepts it after five steady minutes
+  with every other read answering, and starts the wait again when the answer changes.
+- When a bounded retry ends in an alert, clear the alert on every later success, not only on a manual refresh.

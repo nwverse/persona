@@ -5,7 +5,9 @@ import SwiftUI
 
 struct ConversationLayoutSettingsPage: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.horizontalSizeClass) private var widthClass
     @State private var showRecommendationSheet = false
+    @State private var showTimelineSheet = false
     @State private var undoNotice: String?
     @StoredValue("layoutRecommendation.ignored.ios:compact") private var ignoredIPhone = ""
     @StoredValue("layoutRecommendation.ignored.ios:regular") private var ignoredIPad = ""
@@ -16,13 +18,13 @@ struct ConversationLayoutSettingsPage: View {
         let editor = reader?.editor(in: ConversationHeaderPlacement.region.id)
         SettingsForm {
             Section {
-                if let reader, let editor {
-                    let plan = reader.recommendationUpdatePlan
-                    if editor.status == .ready, plan.available, !plan.changes.isEmpty,
-                       ignoredDigest(scope: scope) != plan.recommendationDigest {
-                        recommendationUpdateRow(plan: plan)
+                if let reader, let editor, reader.planSupported, let plan = reader.recommendationPlan,
+                   editor.status == .ready, plan.hasAnyChanges,
+                   reader.recommendationDigest.isEmpty || ignoredDigest(scope: scope) != reader.recommendationDigest {
+                    recommendationUpdateRow(plan: plan)
+                    if !reader.recommendationDigest.isEmpty {
                         Button {
-                            dismiss(plan.recommendationDigest, scope: scope)
+                            dismiss(reader.recommendationDigest, scope: scope)
                         } label: {
                             Text("Ignore This Version").lineLimit(1)
                         }
@@ -38,6 +40,14 @@ struct ConversationLayoutSettingsPage: View {
                     LayoutPlacementStatus(editor: editor, id: "layout-recommendation-status")
                     Button("Try Again") { reader.retry() }
                         .accessibilityIdentifier("layout-recommendation-retry")
+                } else if let reader, let editor, editor.status == .ready,
+                          reader.planSupported, reader.recommendationPlanStatus == .failed {
+                    Text("Couldn't load recommended layout updates.")
+                        .font(Theme.Font.label)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("layout-recommendation-plan-failed")
+                    Button("Try Again") { retry(reader) }
+                        .accessibilityIdentifier("layout-recommendation-plan-retry")
                 }
                 if let undoNotice {
                     Text(verbatim: undoNotice)
@@ -50,6 +60,18 @@ struct ConversationLayoutSettingsPage: View {
                     LabeledContent("Hub", value: model.groupName(hub.group))
                 }
                 LayoutScopeNote()
+                if UIDevice.current.userInterfaceIdiom == .phone && widthClass == .regular {
+                    Label {
+                        Text("Unfolded wide display active: multi-column views and expanded composer adapt automatically while compact layout controls apply when folded.")
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        ThemedIcon(Theme.Icon.info)
+                            .foregroundStyle(Theme.accent)
+                    }
+                    .accessibilityIdentifier("layout-duo-scope-note")
+                }
             }
             Section("Conversation [Interface Layout]") {
                 group(.header)
@@ -60,6 +82,11 @@ struct ConversationLayoutSettingsPage: View {
                     Text("Message Blocks & Order")
                 }
                 .accessibilityIdentifier("conversation-layout-message-blocks")
+                if reader?.timelineEditor.available == true {
+                    TimelineLayoutEntryRow {
+                        showTimelineSheet = true
+                    }
+                }
                 group(.composer)
                 NavigationLink {
                     SavedPromptLayoutSettings()
@@ -68,14 +95,24 @@ struct ConversationLayoutSettingsPage: View {
                 }
                 .accessibilityIdentifier("conversation-layout-saved-prompts")
             }
+            if let reader {
+                Section("Account Menu [Interface Layout]") {
+                    LayoutPlacementRow(
+                        title: String(localized: "Manage Accounts [Interface Layout]"),
+                        id: AgyAccountsPlacement.manageAccounts.id,
+                        reader: reader,
+                        defaultVisibility: .pinned,
+                        region: AgyAccountsPlacement.region.id,
+                        showsDeviceChoice: false,
+                        fixedPosition: false,
+                        showsNativeDefault: true,
+                        nativePosition: .pinned,
+                        isCurrent: { model.hub?.uiPlacementEditor === reader }
+                    )
+                }
+            }
             Section {
                 if scope == .iPhone { group(.phoneTabs) }
-                NavigationLink {
-                    SecondaryLayoutRegionView(region: .sidebarConversations)
-                } label: {
-                    Text("Conversation Rows")
-                }
-                .accessibilityIdentifier("interface-layout-sidebar-conversations")
                 #if canImport(PersonaNavigationSchedules)
                 NavigationLink {
                     SidebarPagesSettingsView()
@@ -99,6 +136,17 @@ struct ConversationLayoutSettingsPage: View {
                 Text("Sidebar pages sync across all devices on this hub.")
                 #endif
             }
+            if let reader {
+                let region = SecondaryPlacementRegion.assistantMigration
+                Section {
+                    ForEach(region.rows, id: \.id) { row in
+                        LayoutPlacementRow(title: String(localized: row.title), id: row.id, reader: reader,
+                                           defaultVisibility: row.defaultVisibility(on: scope), region: region.id,
+                                           showsDeviceChoice: true, fixedPosition: true,
+                                           isCurrent: { model.hub?.uiPlacementEditor === reader })
+                    }
+                } header: { Text(region.title) } footer: { LayoutScopeNote() }
+            }
             Section("Other Pages") {
                 ForEach(SecondaryLayoutPage.allCases) { page in
                     NavigationLink {
@@ -116,6 +164,11 @@ struct ConversationLayoutSettingsPage: View {
         .sheet(isPresented: $showRecommendationSheet) {
             if let reader = model.hub?.uiPlacementEditor {
                 LayoutRecommendationSheet(reader: reader)
+            }
+        }
+        .sheet(isPresented: $showTimelineSheet) {
+            if let reader = model.hub?.uiPlacementEditor {
+                TimelineLayoutSettingsSheet(reader: reader)
             }
         }
         .onChange(of: reader?.protectedUndo) { _, undo in
@@ -136,7 +189,11 @@ struct ConversationLayoutSettingsPage: View {
         showRecommendationSheet = true
     }
 
-    private func recommendationUpdateRow(plan: UIPlacementRecommendationPlan) -> some View {
+    private func retry(_ reader: UIPlacementReader) {
+        reader.retryRecommendationPlan()
+    }
+
+    private func recommendationUpdateRow(plan: UIPlacementPlan) -> some View {
         let summary = summaryText(plan)
         return Button {
             expand()
@@ -169,11 +226,12 @@ struct ConversationLayoutSettingsPage: View {
         .accessibilityIdentifier("layout-recommendation-update")
     }
 
-    private func summaryText(_ plan: UIPlacementRecommendationPlan) -> String {
-        var parts = [String(localized: "\(plan.changes.count) changes"),
+    private func summaryText(_ plan: UIPlacementPlan) -> String {
+        var parts = [String(localized: "\(plan.totalChangeCount) changes"),
                      String(localized: "Ready to apply: \(plan.safeCount)")]
-        if plan.overrideCount > 0 {
-            parts.append(String(localized: "Custom settings kept: \(plan.overrideCount)"))
+        let customCount = plan.overrideCount + plan.dormantCount
+        if customCount > 0 {
+            parts.append(String(localized: "Custom settings kept: \(customCount)"))
         }
         return parts.joined(separator: " · ")
     }
@@ -271,13 +329,16 @@ private enum PublicLayoutGroup: String {
         let title: LocalizedStringResource
         let defaultVisibility: UIPlacementVisibility
         var fixedPosition = false
+        var nativePosition: UIPlacementVisibility? = nil
     }
 
     func actions(on scope: AppleUIPlacementScope) -> [Action] {
         switch self {
         case .header:
             ConversationHeaderPlacement.actions(on: scope).map {
-                Action(id: $0.id, title: $0.title, defaultVisibility: $0.defaultVisibility(on: scope))
+                Action(id: $0.id, title: $0.title,
+                       defaultVisibility: $0.defaultVisibility(on: scope),
+                       nativePosition: $0.fixedPosition)
             }
         case .messages:
             MessageFooterPlacement.allCases.map {
@@ -296,21 +357,30 @@ private enum PublicLayoutGroup: String {
 
 private struct PublicLayoutSettings: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.duoRegularWindow) private var duoRegularWindow
     let group: PublicLayoutGroup
 
     var body: some View {
         let reader = model.hub?.uiPlacementEditor
         let editor = reader?.editor(in: group.region)
+        let regularOnlyIDs = Set(ConversationHeaderPlacement.regularWidthOnlyIDs.map(\.rawValue))
         SettingsForm {
             LayoutPlacementStatus(editor: editor, id: "conversation-layout-status")
             if group == .composer, let reader {
                 ComposerModelSettings(reader: reader)
             }
             Section("Visibility [Interface Layout]") {
-                ForEach(group.actions(on: HubLink.placementScope)) { action in
+                ForEach(group.actions(on: HubLink.placementScope).filter { action in
+                    ApplePlacementWindowGate.shows(
+                        id: action.id.rawValue, regularOnlyIDs: regularOnlyIDs,
+                        localHorizontalSizeClassRegular: horizontalSizeClass == .regular,
+                        duoRegularWindow: duoRegularWindow)
+                }) { action in
                     LayoutPlacementRow(title: String(localized: action.title), id: action.id, reader: reader,
-                                       defaultVisibility: action.defaultVisibility, region: group.region,
+                                       defaultVisibility: action.nativePosition ?? action.defaultVisibility, region: group.region,
                                        showsDeviceChoice: group != .header, fixedPosition: action.fixedPosition,
+                                       nativePosition: action.nativePosition,
                                        isCurrent: { model.hub?.uiPlacementEditor === reader })
                 }
             }
@@ -497,12 +567,43 @@ struct LayoutPlacementRow: View {
     var showsDeviceChoice = false
     var fixedPosition = false
     var showsNativeDefault = false
+    /// When set, the picker offers only `hidden` and this shipped position (menu-only entries,
+    /// or a pinned-only toolbar action).
+    var nativePosition: UIPlacementVisibility? = nil
     var unavailableReason: String? = nil
     var isCurrent: () -> Bool = { true }
 
+    static func displayVisibility(
+        nativePosition: UIPlacementVisibility?,
+        hasOverride: Bool,
+        showsDeviceChoice: Bool,
+        editorVisibility: UIPlacementVisibility?,
+        defaultVisibility: UIPlacementVisibility
+    ) -> UIPlacementVisibility {
+        if let nativePosition, !hasOverride { return nativePosition }
+        if showsDeviceChoice && !hasOverride { return defaultVisibility }
+        return editorVisibility ?? defaultVisibility
+    }
+
+    private func allows(_ visibility: UIPlacementVisibility) -> Bool {
+        if let nativePosition {
+            return visibility == .hidden || visibility == nativePosition
+        }
+        if fixedPosition {
+            let retained: UIPlacementVisibility = defaultVisibility == .more ? .more : .pinned
+            return visibility == .hidden || visibility == retained
+        }
+        return true
+    }
+
     var body: some View {
         let editor = reader?.editor(for: id, in: region)
-        let value = showsDeviceChoice && editor?.hasOverride != true ? defaultVisibility : editor?.visibility ?? defaultVisibility
+        let value = LayoutPlacementRow.displayVisibility(
+            nativePosition: nativePosition,
+            hasOverride: editor?.hasOverride ?? false,
+            showsDeviceChoice: showsDeviceChoice,
+            editorVisibility: editor?.visibility,
+            defaultVisibility: defaultVisibility)
         let native = showsNativeDefault && editor?.hasOverride != true
         let current = native ? Text("Default") : state(value)
         let rowDisabled = unavailableReason != nil
@@ -510,7 +611,7 @@ struct LayoutPlacementRow: View {
             || (editor?.visibilities.isEmpty == true && editor?.hasOverride != true)
         let menu = Menu {
             ForEach(editor?.visibilities ?? [], id: \.self) { visibility in
-                if !fixedPosition || visibility == .hidden || visibility == (defaultVisibility == .more ? .more : .pinned) {
+                if allows(visibility) {
                     Button {
                         edit(.setVisibility(visibility))
                     } label: {
@@ -609,6 +710,7 @@ struct LayoutPlacementStatus: View {
             switch editor?.feedback {
             case .conflict: String(localized: "The layout changed. Review the latest setting and try again.")
             case .saveFailed: String(localized: "Your change could not be confirmed. Try again.")
+            case .tooLarge: String(localized: "Too many layout changes to save at once. Select fewer changes and try again.")
             case nil: nil
             }
         }
@@ -625,6 +727,8 @@ extension ConversationHeaderPlacement {
         case .knowledge: "Knowledge"
         case .rename: "Rename Agent"
         case .terminal: "Terminal Shortcut"
+        case .find: "Find in Chat"
+        case .contextDetails: "Context Details [Context Inspector]"
         }
     }
 }

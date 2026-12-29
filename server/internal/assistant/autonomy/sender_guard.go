@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"path"
-	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/larkfamily"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,13 +18,25 @@ import (
 // to an enabled bot SenderOption; personal ("user") identity sends and unavailable/unselected/ambiguous
 // bot sends always fail closed to an owner approval card.
 func MessageSendSenderAllowsAutonomous(identity string, options []proto.SenderOption, defaultSender proto.SenderKey) bool {
-	if id := strings.TrimSpace(identity); id != "" && !strings.EqualFold(id, string(proto.OutboundIdentityBot)) {
-		return false
-	}
-	return senderOptionsAllowAutonomous(options, defaultSender, true) == ""
+	return MessageSendSenderAllowsAutonomousWithUser(identity, options, defaultSender, false)
 }
 
-func senderOptionsAllowAutonomous(options []proto.SenderOption, defaultSender proto.SenderKey, requireOptions bool) string {
+// MessageSendSenderAllowsAutonomousWithUser mirrors MessageSendSenderAllowsAutonomous and, when
+// allowUserSender is true (the owner explicitly turned assistant.outbound_user_confirm off), also
+// admits a configured "user" identity or a unique enabled personal ("user") SenderOption while
+// preserving fail-closed checks on unknown identities, missing/disabled/duplicate options, and bot_invite.
+func MessageSendSenderAllowsAutonomousWithUser(identity string, options []proto.SenderOption, defaultSender proto.SenderKey, allowUserSender bool) bool {
+	id := strings.TrimSpace(identity)
+	switch {
+	case id == "", strings.EqualFold(id, string(proto.OutboundIdentityBot)):
+	case allowUserSender && strings.EqualFold(id, string(proto.OutboundIdentityUser)):
+	default:
+		return false
+	}
+	return senderOptionsAllowAutonomous(options, defaultSender, true, allowUserSender) == ""
+}
+
+func senderOptionsAllowAutonomous(options []proto.SenderOption, defaultSender proto.SenderKey, requireOptions, allowUserSender bool) string {
 	if len(options) == 0 {
 		if requireOptions {
 			return "outbound_sender_unverified"
@@ -54,15 +64,18 @@ func senderOptionsAllowAutonomous(options []proto.SenderOption, defaultSender pr
 	if proto.IsBotInviteSenderKey(matched.Key) {
 		return "outbound_bot_invite_owner_approval_required"
 	}
-	if matched.Identity != proto.OutboundIdentityBot {
-		return "outbound_user_identity_owner_approval_required"
+	if matched.Identity == proto.OutboundIdentityBot {
+		return ""
 	}
-	return ""
+	if allowUserSender && matched.Identity == proto.OutboundIdentityUser {
+		return ""
+	}
+	return "outbound_user_identity_owner_approval_required"
 }
 
-func denyOutboundSender(ix proto.Interaction) string {
+func denyOutboundSender(ix proto.Interaction, allowUserSender bool) string {
 	requireOptions := strings.ToLower(canonicalInnerTool(ix.ToolName)) == "message_send"
-	return senderOptionsAllowAutonomous(ix.SenderOptions, ix.DefaultSender, requireOptions)
+	return senderOptionsAllowAutonomous(ix.SenderOptions, ix.DefaultSender, requireOptions, allowUserSender && requireOptions)
 }
 
 // isPreExecutionPersonaMessageSendPrompt reports whether ix is a non-Claude runtime's
@@ -205,33 +218,37 @@ func isGatedCommandUserMessageSend(ix proto.Interaction) bool {
 // previewMentionCap is how many mentions the node lists in one preview (larkgate.LarkPreviewMaxMentions).
 const previewMentionCap = 20
 
-// everyoneTagRe matches a raw mention tag of everyone in the text, whatever name the tag shows.
-var everyoneTagRe = lazyre.New(`(?i)<at\b[^>]*\ball\b`)
-
 // isPreviewedUserMessageSend reports whether a command-gate card is exactly one send or reply as the owner whose text
 // the card shows in full. The node fills in MessagePreview only for a command that is one gated call with fixed text and
 // nothing else around it (larkgate.LarkPreviewVerdictEligible), so a script, a second call, a comment, a mail or any
 // other outward write has none. The call also names its chat or the message it answers; a reply may name only the
 // message, and then TargetID is empty. A cut-off text and a mention of everyone are left to the owner.
 func isPreviewedUserMessageSend(ix proto.Interaction) bool {
-	if ix.GatedCommand == nil || ix.MessagePreview == nil || !ix.OutwardWrite ||
+	if ix.GatedCommand == nil || ix.MessagePreview == nil || !ix.OutwardWrite || ix.RequiresReview ||
 		ix.GatedCommand.Risk != proto.GatedCommandWrite || ix.GatedCommand.Script || len(ix.GatedCommand.References) != 1 {
 		return false
 	}
 	p := ix.MessagePreview
-	return !p.Truncated && strings.TrimSpace(p.Body) != "" && !mentionsEveryone(p)
+	return !p.Truncated && strings.TrimSpace(p.Body) != "" && !mentionsEveryone(p) && previewBodyMatchesEditable(ix)
 }
 
-// mentionsEveryone reads the labels the node gives a mention of everyone, "(all)" added when it carries another name.
-// A full list may hide one, and so may a label cut short: older nodes cut "(all)" off a long name.
+// previewBodyMatchesEditable enforces body/editable consistency when both are present.
+func previewBodyMatchesEditable(ix proto.Interaction) bool {
+	editable := strings.TrimSpace(ix.EditableText)
+	body := strings.TrimSpace(ix.MessagePreview.Body)
+	if editable == "" || body == "" {
+		return true
+	}
+	norm := func(s string) string {
+		s = strings.ReplaceAll(s, "\r\n", "\n")
+		s = strings.ReplaceAll(s, "\r", "\n")
+		return strings.TrimSpace(s)
+	}
+	return norm(ix.EditableText) == norm(ix.MessagePreview.Body)
+}
+
+// mentionsEveryone reads the labels the node gives a mention of everyone, delegating to the single
+// proto implementation so connector cards and node command cards cannot drift.
 func mentionsEveryone(p *proto.ApprovalMessagePreview) bool {
-	return len(p.Mentions) >= previewMentionCap || everyoneTagRe.MatchString(p.Body) ||
-		slices.ContainsFunc(p.Mentions, func(label string) bool {
-			label = strings.ToLower(strings.TrimLeft(strings.TrimSpace(label), "@"))
-			switch label {
-			case "all", "everyone", "所有人", "全体成员", "全員": // i18n-ignore: the node's labels (larkgate.IsAllMentionLabel)
-				return true
-			}
-			return strings.HasSuffix(label, "(all)") || strings.HasSuffix(label, "…")
-		})
+	return proto.MessagePreviewMentionsEveryone(p)
 }

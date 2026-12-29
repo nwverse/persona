@@ -1063,7 +1063,7 @@ func nativeChannelUnexposedOnOnlineMachine(rec LauncherHealth, dev assistantwire
 	if rec.ChannelKind != proto.ChannelNative || (!dev.Online && !dev.Reachable) {
 		return false
 	}
-	if !hasZ || (len(z.Launchers) == 0 && z.Sync.SyncedAt == nil) {
+	if !hasZ || z.Partial || (len(z.Launchers) == 0 && z.Sync.SyncedAt == nil) {
 		return false
 	}
 	rt, ok := proto.NativeChannelRuntime(rec.Channel)
@@ -1594,6 +1594,7 @@ func (c *Component) LauncherHealthRoutes() {
 }
 
 func (c *Component) HealthyLauncherAlternatives(ctx context.Context, machine, exclude string) []string {
+	hidden := c.HiddenLaunchers(ctx)
 	b := &c.health
 	b.Mu.Lock()
 	c.HealthLoadLocked(ctx)
@@ -1603,7 +1604,7 @@ func (c *Component) HealthyLauncherAlternatives(ctx context.Context, machine, ex
 		if r == nil || r.Machine != machine || r.Launcher == "" || seen[r.Launcher] {
 			continue
 		}
-		if r.State == HealthOK && !r.Unusable() {
+		if r.State == HealthOK && !r.Unusable() && !slices.Contains(hidden, r.Launcher) {
 			seen[r.Launcher] = true
 			names = append(names, r.Launcher)
 		}

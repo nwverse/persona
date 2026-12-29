@@ -332,11 +332,10 @@ extension TaskDetailSheet {
                    select: { picked = $0 }, menu: menu, showsLinkedTodo: showsLinkedTodo,
                    openInAgents: { key in
                        // The sheet (or the pushed page) goes, and the Agents page opens on the agent.
-                       store.detailTask = nil
-                       store.detailAgent = nil
+                       TaskNavigationRouter.shared.clearDetail()
                        AppModel.shared.open(key)
                    },
-                   expand: pushed ? nil : { store.expand($0) })
+                   expand: pushed ? nil : { TaskNavigationRouter.shared.expand($0) })
     }
 
     /// The agent's own page (the Agents page's chat), its header the sheet's. Pushed, it is the detail column's page
@@ -370,14 +369,33 @@ private struct AgentMarkLine: View {
 /// All: the conversation's tasks by where they are — waiting for the user, going on, done, stopped.
 struct TaskBoardSheet: View {
     var conversation: String
+    /// The conversation's session key, so multi-manager hubs scope tasks and agents to the viewed conversation's
+    /// manager rather than the global switcher pick.
+    var key: SessionKey? = nil
+    /// The manager this conversation was opened for before its session is listed (`ChatView.itemManager`).
+    var itemManager: String? = nil
     @State private var removing: TodoItem?
     @Environment(\.dismiss) private var dismiss
     private var store: TasksStore { .shared }
 
+    @MainActor static func boardContent(
+        conversation: String,
+        key: SessionKey? = nil,
+        itemManager: String? = nil,
+        store: TasksStore = .shared,
+        model: AppModel = .shared
+    ) -> (rows: [(todo: TodoItem, state: TaskState)], agents: [DockAgent]) {
+        let shown = model.assistantShown(for: key, itemManager: itemManager)
+        let rows = store.tasks(of: conversation, shown: shown).map { (todo: $0, state: store.state($0)) }
+        let agents = store.agents(of: conversation, shown: shown, model: model)
+        return (rows, agents)
+    }
+
     var body: some View {
         NavigationStack {
-            let rows = store.tasks(of: conversation).map { (todo: $0, state: store.state($0)) }
-            let agents = store.agents(of: conversation)
+            let board = Self.boardContent(conversation: conversation, key: key, itemManager: itemManager, store: store)
+            let rows = board.rows
+            let agents = board.agents
             List {
                 if rows.isEmpty && agents.isEmpty {
                     EmptyStateView(symbol: Theme.Icon.todo, title: String(localized: "No tasks yet"), message: String(localized: "Tell Persona what needs doing in a chat, and it'll turn it into a task."))
@@ -409,13 +427,12 @@ struct TaskBoardSheet: View {
                 ForEach(rows, id: \.todo.id) { row in
                     if let ask = row.todo.openAsk {
                         TodoAskRow(todo: row.todo, ask: ask, group: AppModel.shared.hub?.group ?? "", open: {
-                            store.openAfterBoard = row.todo.id
-                            store.showBoard = false
-                        }, openedChat: { store.showBoard = false })
+                            TaskNavigationRouter.shared.deferTaskAfterBoard(row.todo.id)
+                        }, openedChat: { TaskNavigationRouter.shared.closeBoard() })
                     } else {
                         Button {
-                            store.openAfterBoard = row.todo.id // opened once the board is down (one sheet at a time)
-                            store.showBoard = false
+                            TaskNavigationRouter.shared.openAfterBoard = row.todo.id // opened once the board is down (one sheet at a time)
+                            TaskNavigationRouter.shared.showBoard = false
                         } label: {
                             HStack(spacing: Theme.Space.m) {
                                 TaskMark(state: row.state).scaledFrame(width: Theme.Size.markM)
@@ -450,8 +467,8 @@ struct TaskBoardSheet: View {
 
     private func agentRow(_ agent: DockAgent) -> some View {
         Button {
-            store.openAgentAfterBoard = agent.key // opened once the board is down (one sheet at a time)
-            store.showBoard = false
+            TaskNavigationRouter.shared.openAgentAfterBoard = agent.key // opened once the board is down (one sheet at a time)
+            TaskNavigationRouter.shared.showBoard = false
         } label: {
             HStack(spacing: Theme.Space.m) {
                 StatusDot(state: agent.state, size: Theme.Size.dotL).scaledFrame(width: Theme.Size.markM)

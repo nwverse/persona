@@ -426,6 +426,56 @@ test('Topics goes through the real repository PATCH to the announced public owne
   assert.equal(requests.length, 3);
 });
 
+test('features_changed replaces the features and unlocks the layout without a reconnect', async () => {
+  const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
+  const { model } = fixture();
+  model.profile.hubId = 'example-hub';
+  model.connected = false;
+  model.features = [];
+  let hydrated = 0, greeted = 0;
+  model.hydrateSessionListAfterHello = async () => { hydrated++; };
+  model.flushNotification = async () => {};
+  model.drainAutoSendOfflineQueue = async () => {};
+  const owner = { kind: 'hub_public', hub_scope: 'example-hub', manager_id: 'layout-carrier' };
+  const requests = [];
+  model.repository = new HubRepository({ managerId: 'personal' }, model.local, () => {}, 'personal', {
+    hello() { greeted++; },
+    async request(path, method) {
+      requests.push([method, path]);
+      return JSON.stringify({ layout: { owner, revision: 'first', baseline: [], overrides: [] }, recommendation: { digest: 'example', baseline: [] } });
+    },
+  });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const changed = async (...features) => {
+    model.event(JSON.stringify({ type: 'features_changed', features, ui_placements_owner: owner }));
+    await settle();
+  };
+  assert.ok(model.helloFeaturesList().includes('features_changed'));
+  await changed('ui_placements_v1');
+  assert.deepEqual(model.features, [], 'nothing before this connection said hello');
+
+  model.event(JSON.stringify({ type: 'hello', hub_id: owner.hub_scope, features: ['example'], ui_placements_owner: owner }));
+  await settle();
+  assert.equal(model.publicPlacementEditorStatus, 'offline');
+  assert.deepEqual(requests, []);
+
+  await changed('ui_placements_v1', 'terminal_panes');
+  assert.deepEqual(model.features, ['ui_placements_v1', 'terminal_panes']);
+  assert.equal(model.publicPlacementEditorStatus, 'ready');
+  const shown = model.publicPlacementRead;
+  await changed('ui_placements_v1');
+  assert.equal(requests.length, 1);
+
+  await changed();
+  assert.deepEqual(model.features, []);
+  assert.equal(model.publicPlacementEditorStatus, 'offline');
+  assert.equal(model.publicPlacementRead, shown);
+  await changed('ui_placements_v1');
+  assert.equal(model.publicPlacementEditorStatus, 'ready');
+  assert.equal(requests.length, 2);
+  assert.deepEqual([hydrated, greeted], [1, 1], 'the socket stayed up: nothing else a hello starts runs again');
+});
+
 test('model style uses the same negotiated public path for GET, set and restore and stops writing on downgrade', async () => {
   const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
   const { model } = fixture();
@@ -1116,7 +1166,9 @@ test('composer state reads reuse the current roster row and decoded metadata, an
   let decodes = 0, rosterSearches = 0;
   for (const row of [writable, laptop]) {
     const read = row.data.bind(row);
+    const readZeroCopy = row.readData.bind(row);
     row.data = () => { decodes++; return read(); };
+    row.readData = () => { decodes++; return readZeroCopy(); };
   }
   for (const roster of [model.sessions, model.machines]) {
     for (const method of ['find', 'findIndex']) {
@@ -1644,19 +1696,19 @@ test('a late acknowledged send cannot clear a newly selected conversation draft'
 test('an acknowledged approval cannot reopen after a follow-up read fails',async()=>{
   const {model}=fixture(), request=decision(model); let count=0;
   model.repository.resolve=async()=>{count++;return {};}; model.loadChat=async()=>{throw new Error('read failed');};
-  await model.answer('approve',{},request); await model.answer('approve',{},request);
+  await model.answer('approve',{},request,undefined,true); await model.answer('approve',{},request,undefined,true);
   assert.equal(count,1); assert.equal(request.status,'resolved'); assert.equal(model.operationState,'done');
 });
 test('an accepted pending approval stays disabled until a receipt is known',async()=>{
   const {model}=fixture(), request=decision(model); let count=0;
   model.repository.resolve=async()=>{count++;throw new HttpFailure(202,true,true);};
-  await model.answer('approve',{},request); await model.answer('approve',{},request);
+  await model.answer('approve',{},request,undefined,true); await model.answer('approve',{},request,undefined,true);
   assert.equal(count,1); assert.equal(request.status,'pending'); assert.equal(model.operationState,'pending');
 });
 test('a stale form cannot submit values to a replacement request',async()=>{
   const {model}=fixture(), previous=decision(model); decision(model,'request-two'); let count=0;
   model.repository.resolve=async()=>{count++;return {};};
-  await model.answer('approve',{secret:'synthetic'},previous);
+  await model.answer('approve',{secret:'synthetic'},previous,undefined,true);
   assert.equal(count,0); assert.equal(model.error,'request_updated'); assert.equal(model.decision.status,'open');
 });
 test('a late approval or interrupt failure cannot overwrite another conversation state',async()=>{
@@ -1664,7 +1716,7 @@ test('a late approval or interrupt failure cannot overwrite another conversation
     const {model}=fixture(), request=decision(model), wait=deferred();
     if (action === 'stop') model.selected.state = 'working';
     model.repository.resolve=()=>wait.promise; model.repository.stop=()=>wait.promise;
-    const result=action==='answer'?model.answer('approve',{},request):model.stop();
+    const result=action==='answer'?model.answer('approve',{},request,undefined,true):model.stop();
     model.selected=new ResourceRow('chat-two','Other','session'); model.error=''; model.operationState='';
     wait.reject(new HttpFailure(503,true)); await result;
     assert.equal(model.error,''); assert.equal(model.operationState,'');
@@ -1691,7 +1743,7 @@ test('forgetting the active Hub clears content and retires writes before removin
 test('an approval submits an open immutable request snapshot while its visible form stays pending',async()=>{
  const {model}=fixture(),request=decision(model),wait=deferred();let sent;
  model.repository.resolve=async captured=>{sent=captured;assert.equal(request.status,'pending');assert.equal(captured.status,'open');await wait.promise;return {};};
- const approving=model.answer('approve',{},request);assert.notEqual(sent,request);assert.equal(sent.raw,request.raw);wait.resolve();await approving;assert.equal(request.status,'resolved');
+ const approving=model.answer('approve',{},request,undefined,true);assert.notEqual(sent,request);assert.equal(sent.raw,request.raw);wait.resolve();await approving;assert.equal(request.status,'resolved');
 });
 test('background closes its captured transport even if saving the draft fails',async()=>{
  const {model}=fixture();let closed=0;model.repository.close=()=>closed++;model.persistDraft=async()=>{throw new Error('storage failed');};
@@ -2034,7 +2086,7 @@ test('cancelled credential admission restores the earlier token without selectin
 test('demo answer and stop acknowledgements refresh the selected roster and retain its draft',async()=>{
  const model=createClient();model.useDemo();const review=model.sessions.find(row=>row.id==='demo-agent-review');assert.ok(review);await model.select(review);
  assert.equal(model.decision?.id,'demo-plan-review');model.draft='Keep this draft';model.sourceContext='Keep this source';
- model.loadChat=async()=>{throw new Error('follow-up read failed');};await model.answer('approve',{},model.decision);
+ model.loadChat=async()=>{throw new Error('follow-up read failed');};await model.answer('approve',{},model.decision,undefined,true);
  assert.equal(model.operationState,'done');assert.equal(model.decision.status,'resolved');assert.equal(model.sessions.find(row=>row.id===review.id).state,'working');
  assert.equal(model.selected.state,'working');assert.equal(model.draft,'Keep this draft');assert.equal(model.sourceContext,'Keep this source');
  await model.stop();assert.equal(model.sessions.find(row=>row.id===review.id).state,'idle');assert.equal(model.selected.state,'idle');
@@ -2669,12 +2721,13 @@ test('the sidebar move button saves unavailable page slots within the navigation
     const pages = { order, shown: ['agents'], hidden: ['health'], more: false, assign: { [foreign]: 'u:1' },
       groups: [{ id: 'u:1', title: 'Work' }], future_page_field: { compact: false } };
     const model = createClient();
-    model.profile = new HubProfile('test-hub'); model.connected = true; model.features = ['navigation_sidebar_visibility_v1'];
+    model.profile = new HubProfile('test-hub'); model.connected = true;
+    model.features = ['navigation_sidebar_visibility_v1', 'navigation_sidebar_visibility_v2'];
     const writes = [];
     model.repository = new HubRepository({ hubId: model.profile.id, managerId: 'assistant' }, model.local, () => {}, 'assistant', {
       async request(path, method, body) { writes.push([path, method, JSON.parse(body)]); return body; }
     });
-    model.applyNavigationConfig({ pages, sidebar_omitted: ['agents'], start: 'kb' });
+    model.applyNavigationConfig({ pages, sidebar_omitted: ['agents'], sidebar_enabled: [...defaults], start: 'kb' });
     const editor = Object.assign(new SidebarLayoutSettings(), { model });
     const save = t.mock.method(model, 'saveNavigationPatch'); // call through and await the button handler's fire-and-forget save
     assert.deepEqual(editor.rows.pages.slice(0, 2), ['home', 'projects']);
@@ -2689,6 +2742,158 @@ test('the sidebar move button saves unavailable page slots within the navigation
     assert.deepEqual(writes, [['/api/v1/navigation', 'PUT', { pages: { ...pages, order: expected } }]]);
     assert.deepEqual(model.sidebarPagesConfig().order, expected);
     assert.deepEqual(model.sidebarOmitted(), ['agents']);
+    assert.deepEqual(model.sidebarEnabled(), [...defaults]);
+  });
+
+  await t.test('toggle and reset visibility for built-in pages (including settings) and extension pages', async () => {
+    const model = createClient();
+    model.profile = new HubProfile('test-hub'); model.connected = true;
+    model.features = ['navigation_sidebar_visibility_v1', 'navigation_sidebar_visibility_v2'];
+    const writes = [];
+    let currentEnabled = [];
+    let currentOmitted = ['p:notes/index'];
+    model.repository = new HubRepository({ hubId: model.profile.id, managerId: 'assistant' }, model.local, () => {}, 'assistant', {
+      async request(path, method, body) {
+        const parsed = JSON.parse(body);
+        writes.push([path, method, parsed]);
+        if (method === 'PATCH') {
+          if (parsed.op === 'enable_page') currentEnabled = [...new Set([...currentEnabled, parsed.page])];
+          else if (parsed.op === 'disable_page') currentEnabled = currentEnabled.filter(k => k !== parsed.page);
+          else if (parsed.op === 'omit_page') currentOmitted = [...new Set([...currentOmitted, parsed.page])];
+          else if (parsed.op === 'restore_page') currentOmitted = currentOmitted.filter(k => k !== parsed.page);
+          return JSON.stringify({ sidebar_enabled: currentEnabled, sidebar_omitted: currentOmitted });
+        }
+        currentEnabled = parsed.sidebar_enabled ?? currentEnabled;
+        currentOmitted = parsed.sidebar_omitted ?? currentOmitted;
+        return JSON.stringify({ sidebar_enabled: currentEnabled, sidebar_omitted: currentOmitted });
+      }
+    });
+    model.applyNavigationConfig({ pages: { order: [], shown: [], hidden: [] }, sidebar_omitted: ['p:notes/index'], sidebar_enabled: [] });
+    const editor = Object.assign(new SidebarLayoutSettings(), { model });
+    assert.deepEqual(editor.rows.pages, []);
+    assert.ok(editor.rows.omitted.includes('settings'));
+    assert.ok(editor.rows.omitted.includes('p:notes/index'));
+
+    // Toggle settings on via v2 enable_page PATCH
+    editor.toggleVisibility('settings', true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(model.sidebarEnabled(), ['settings']);
+    assert.deepEqual(editor.rows.pages, ['settings']);
+
+    // Toggle extension page on via v2 enable_page PATCH + clear omission via restore_page PATCH
+    editor.toggleVisibility('p:notes/index', true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(model.sidebarEnabled(), ['settings', 'p:notes/index']);
+    assert.deepEqual(model.sidebarOmitted(), []);
+
+    // Toggle extension page off via v2 disable_page PATCH
+    editor.toggleVisibility('p:notes/index', false);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(model.sidebarEnabled(), ['settings']);
+
+    // Reset visibility writes PUT { sidebar_enabled: [], sidebar_omitted: [] }
+    editor.restore();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(model.sidebarEnabled(), []);
+    assert.deepEqual(model.sidebarOmitted(), []);
+    assert.deepEqual(editor.rows.pages, []);
+    assert.deepEqual(writes, [
+      ['/api/v1/navigation', 'PATCH', { op: 'enable_page', page: 'settings' }],
+      ['/api/v1/navigation', 'PATCH', { op: 'enable_page', page: 'p:notes/index' }],
+      ['/api/v1/navigation', 'PATCH', { op: 'restore_page', page: 'p:notes/index' }],
+      ['/api/v1/navigation', 'PATCH', { op: 'disable_page', page: 'p:notes/index' }],
+      ['/api/v1/navigation', 'PUT', { sidebar_enabled: [], sidebar_omitted: [] }]
+    ]);
+  });
+
+  await t.test('legacy hubs without v2 keep built-in pages visible and editable via v1; review-center is selectable when allowed; restoring legacy pages.hidden clears hidden placement', async () => {
+    // 1. Legacy v1-only hub: built-in pages stay shown unless omitted, and toggling works via v1 PATCH.
+    const legacyModel = createClient();
+    legacyModel.profile = new HubProfile('legacy-hub'); legacyModel.connected = true;
+    legacyModel.features = ['navigation_sidebar_visibility_v1'];
+    const legacyWrites = [];
+    let legacyOmitted = ['inbox'];
+    legacyModel.repository = new HubRepository({ hubId: legacyModel.profile.id, managerId: 'assistant' }, legacyModel.local, () => {}, 'assistant', {
+      async request(path, method, body) {
+        const parsed = JSON.parse(body);
+        legacyWrites.push([path, method, parsed]);
+        if (method === 'PATCH') {
+          if (parsed.op === 'omit_page') legacyOmitted = [...new Set([...legacyOmitted, parsed.page])];
+          if (parsed.op === 'restore_page') legacyOmitted = legacyOmitted.filter(k => k !== parsed.page);
+          return JSON.stringify({ sidebar_omitted: legacyOmitted });
+        }
+        return body;
+      }
+    });
+    legacyModel.applyNavigationConfig({ pages: { order: [], shown: [], hidden: [] }, sidebar_omitted: ['inbox'] });
+    const legacyEditor = Object.assign(new SidebarLayoutSettings(), { model: legacyModel });
+    assert.ok(legacyEditor.rows.pages.includes('home'));
+    assert.ok(!legacyEditor.rows.pages.includes('inbox'));
+    assert.deepEqual(legacyEditor.rows.omitted, ['inbox']);
+    assert.equal(legacyEditor.canToggleVisibility('inbox'), true);
+    legacyEditor.toggleVisibility('inbox', true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(legacyModel.sidebarOmitted(), []);
+    assert.ok(legacyEditor.rows.pages.includes('inbox'));
+    // Legacy v1 hubs also keep extension pages visible unless omitted and toggle via omit_page/restore_page.
+    assert.deepEqual(legacyModel.arrangedSidebarSpaces(['overview', 'p:markets/watchlist']), ['overview', 'p:markets/watchlist']);
+    legacyEditor.toggleVisibility('p:markets/watchlist', false);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(legacyModel.sidebarOmitted(), ['p:markets/watchlist']);
+    assert.deepEqual(legacyModel.arrangedSidebarSpaces(['overview', 'p:markets/watchlist']), ['overview']);
+    assert.deepEqual(legacyWrites, [
+      ['/api/v1/navigation', 'PATCH', { op: 'restore_page', page: 'inbox' }],
+      ['/api/v1/navigation', 'PATCH', { op: 'omit_page', page: 'p:markets/watchlist' }]
+    ]);
+
+    // 2. v2 hub with external-review allowed + legacy pages.hidden entry:
+    //    - review-center appears in the opt-in catalog and can be enabled.
+    //    - restoring a page present in pages.hidden clears pages.hidden so it becomes shown.
+    const v2Model = createClient();
+    v2Model.profile = new HubProfile('v2-hub'); v2Model.connected = true;
+    v2Model.features = ['modules', 'module.external-review', 'navigation_sidebar_visibility_v1', 'navigation_sidebar_visibility_v2'];
+    const v2Writes = [];
+    let v2Enabled = ['health'];
+    let v2Pages = { order: ['health', 'home'], shown: [], hidden: ['health'] };
+    v2Model.repository = new HubRepository({ hubId: v2Model.profile.id, managerId: 'assistant' }, v2Model.local, () => {}, 'assistant', {
+      async request(path, method, body) {
+        const parsed = JSON.parse(body);
+        v2Writes.push([path, method, parsed]);
+        if (method === 'PATCH' && parsed.op === 'enable_page') {
+          v2Enabled = [...new Set([...v2Enabled, parsed.page])];
+          return JSON.stringify({ sidebar_enabled: v2Enabled });
+        }
+        if (method === 'PUT' && parsed.pages) {
+          v2Pages = parsed.pages;
+          return JSON.stringify({ pages: v2Pages });
+        }
+        return body;
+      }
+    });
+    v2Model.applyNavigationConfig({ pages: v2Pages, sidebar_enabled: v2Enabled, sidebar_omitted: [] });
+    const v2Editor = Object.assign(new SidebarLayoutSettings(), { model: v2Model });
+    assert.equal(sidebarPageTitle('review-center'), 'review_center_title');
+    assert.ok(v2Editor.rows.omitted.includes('review-center'));
+    assert.ok(v2Editor.rows.omitted.includes('health'));
+    assert.ok(!v2Editor.rows.pages.includes('health'));
+
+    // Restore already-enabled but legacy-hidden 'health' -> clears pages.hidden and moves 'health' to shown pages.
+    v2Editor.toggleVisibility('health', true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(v2Model.sidebarPagesConfig().hidden, []);
+    assert.ok(v2Editor.rows.pages.includes('health'));
+    assert.ok(v2Model.arrangedSidebarSpaces(['health']).includes('health'));
+
+    // Enable 'review-center' from the editor catalog.
+    v2Editor.toggleVisibility('review-center', true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(v2Model.sidebarEnabled().includes('review-center'));
+    assert.ok(v2Editor.rows.pages.includes('review-center'));
+    assert.ok(v2Model.arrangedSidebarSpaces(['review_center']).includes('review_center'));
+    assert.deepEqual(v2Writes, [
+      ['/api/v1/navigation', 'PUT', { pages: { order: ['health', 'home'], shown: [], hidden: [] } }],
+      ['/api/v1/navigation', 'PATCH', { op: 'enable_page', page: 'review-center' }]
+    ]);
   });
 });
 

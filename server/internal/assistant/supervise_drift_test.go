@@ -18,6 +18,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -112,11 +114,9 @@ func newDriftTestLeaderServiceOn(t *testing.T, st Store, now time.Time) (*Servic
 	todo.Notes = "Evaluate latency, memory footprint, and operational cost across two candidate backends without modifying production configs."
 	todo.CreatedAt = now.Add(-50 * time.Minute)
 	todo.StageKind = "general"
-	s.tbriefs.mu.Lock()
-	if tb := s.tbriefs.briefs[s.tbriefs.links[todo.ID].Brief]; tb != nil {
-		tb.rec.WorkMode = assistantwire.WorkModeResearch
-	}
-	s.tbriefs.mu.Unlock()
+	briefstest.ReplaceRecord(t, &s.tbriefs, s, todo.ID, func(rec *briefs.BriefRecord) {
+		rec.WorkMode = assistantwire.WorkModeResearch
+	})
 	todo.Supervision.Supervisor = "lead1"
 	todo.Supervision.SupervisorSource = "plan"
 	todo.Supervision.DoneWhen = []string{"Benchmark table covering p95 latency and RAM", "Clear recommendation with trade-offs"}
@@ -137,12 +137,9 @@ func TestDriftCheckContinueIsSilentAndReadOnlyOverHTTP(t *testing.T) {
 	s, f, todo := newDriftTestLeaderService(t, now)
 	// This comparison is research. The shared repair fixture otherwise
 	// retains an execution brief that takes precedence over the general stage.
-	b := &s.tbriefs
-	b.mu.Lock()
-	if brief := b.briefs[b.links[todo.ID].Brief]; brief != nil {
-		brief.rec.WorkMode = assistantwire.WorkModeResearch
-	}
-	b.mu.Unlock()
+	briefstest.ReplaceRecord(t, &s.tbriefs, s, todo.ID, func(rec *briefs.BriefRecord) {
+		rec.WorkMode = assistantwire.WorkModeResearch
+	})
 	ctx := t.Context()
 
 	var (
@@ -448,7 +445,7 @@ func TestDriftCheckPrivacyIsolationComplete(t *testing.T) {
 		ctx := t.Context()
 
 		pol := s.trackPolicy(ctx, "qa-isolated")
-		failSupervisionIf(t, pol.Redact || pol.ConfirmOutbound || !pol.HideFromExtensions, "unexpected test fixture policy for qa-isolated: %+v", pol)
+		failSupervisionIf(t, pol.Redacts() || pol.ConfirmsOutbound() || !pol.HidesFromExtensions(), "unexpected test fixture policy for qa-isolated: %+v", pol)
 		todo.Agents = []TodoAgent{{
 			MachineID: "server", SessionID: "worker-ext-hidden",
 			Cwd: "/Users/owner/.jarvis/tracks/qa-isolated/work",
@@ -881,7 +878,7 @@ func TestDriftCheckCodeStageExpectNowAndParkedReviewExclusion(t *testing.T) {
 				Supervisor: "lead1", State: reviewPending, Round: 0,
 			},
 		}
-		brief := &TaskBrief{WorkModeNow: assistantwire.WorkModeExecute}
+		brief := &briefs.TaskBrief{WorkModeNow: assistantwire.WorkModeExecute}
 		failSupervisionIf(t, isNonCodeOrNoDiffPhase(execTodo, brief), "WorkModeExecute without PR must not be misclassified as non_code_phase")
 		if ok, reason := shouldTriggerDriftCheck(execTodo, brief, superviseSignal{Todo: execTodo.ID, Kind: sigReview}, now); ok {
 			t.Fatalf("35m WorkModeExecute task should not trigger before 45m, got reason=%q", reason)
@@ -895,7 +892,7 @@ func TestDriftCheckCodeStageExpectNowAndParkedReviewExclusion(t *testing.T) {
 				Supervisor: "lead1", State: reviewPending, Round: 0, ExpectMinutes: 20,
 			},
 		}
-		brief := &TaskBrief{ExpectNow: 60}
+		brief := &briefs.TaskBrief{ExpectNow: 60}
 		if ok, reason := shouldTriggerDriftCheck(todo, brief, superviseSignal{Todo: todo.ID, Kind: sigReview}, now); ok {
 			t.Fatalf("50m task with brief.ExpectNow=60 should not trigger yet, got reason=%q", reason)
 		}
@@ -1275,7 +1272,7 @@ func TestDriftCheckStaleQueuedClearingAndClearSitesAndInFlightRace(t *testing.T)
 		failSupervisionIf(t, rec.action != "converge" || rec.checks != 1, "stale in-flight check corrupted fresh record: %+v", rec)
 	})
 
-	t.Run("lifecycle sites clear driftChecks (deleteTodoChecked, editTodo close/reopen, reopenFailedTodo, afterReviewClose, user_check)", func(t *testing.T) {
+	t.Run("lifecycle sites clear driftChecks (deleteTodo, editTodo close/reopen, reopenFailedTodo, afterReviewClose, user_check)", func(t *testing.T) {
 		now := time.Now().UTC()
 		seedRecord := func(s *Service, id string) {
 			s.driftChecks.mu.Lock()
@@ -1292,13 +1289,13 @@ func TestDriftCheckStaleQueuedClearingAndClearSitesAndInFlightRace(t *testing.T)
 			return ok
 		}
 
-		// 1. deleteTodoChecked
+		// 1. deleteTodo
 		s, _, todo := newDriftTestLeaderService(t, now)
 		seedRecord(s, todo.ID)
-		if err := s.deleteTodoChecked(t.Context(), todo.ID, nil); err != nil {
-			t.Fatalf("deleteTodoChecked: %v", err)
+		if err := s.deleteTodo(t.Context(), todo.ID); err != nil {
+			t.Fatalf("deleteTodo: %v", err)
 		}
-		failSupervisionIf(t, hasRecord(s, todo.ID), "deleteTodoChecked did not clear driftChecks")
+		failSupervisionIf(t, hasRecord(s, todo.ID), "deleteTodo did not clear driftChecks")
 
 		// 2. editTodo close & reopen branches
 		s2, _, todo2 := newDriftTestLeaderService(t, now)

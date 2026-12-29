@@ -55,6 +55,8 @@ interface FakeWindow extends EventEmitter {
     readonly sent: Array<{ channel: string; payload: unknown }>;
     send(channel: string, payload: unknown): void;
   };
+  overlayIcons: Array<{ image: unknown; description: string }>;
+  setOverlayIcon(image: unknown, description?: string): void;
   destroyed: boolean;
   isDestroyed(): boolean;
 }
@@ -90,6 +92,10 @@ function createFakeWindow(url: string): FakeWindow {
   });
   const win = Object.assign(new EventEmitter(), {
     webContents: webContents as FakeWindow["webContents"],
+    overlayIcons: [] as FakeWindow["overlayIcons"],
+    setOverlayIcon(image: unknown, description = "") {
+      this.overlayIcons.push({ image, description });
+    },
     destroyed: false,
     isDestroyed() { return win.destroyed; },
   });
@@ -436,11 +442,17 @@ test("IPC authorization rejects null or detached senderFrame without throwing", 
   const { state, installDesktopIPC, DesktopNotifications } = await loadIPCWithStubs(t);
   const hubUrl = "https://hub.example/";
   const win = createFakeWindow(hubUrl);
-  const cleanup = installDesktopIPC(win as unknown as BrowserWindow, makeDeps(hubUrl, new DesktopNotifications(() => {})));
+  const badges = { "https://other.example": 3 };
+  const cleanup = installDesktopIPC(win as unknown as BrowserWindow, {
+    ...makeDeps(hubUrl, new DesktopNotifications(() => {})),
+    hubBadges: () => badges,
+  });
+  assert.deepEqual(sendSync(state, win, "desktop:hub-badges"), badges);
 
   // Both senderFrame and mainFrame can be null when an IPC races with frame destruction/navigation.
   win.webContents.mainFrame = null;
   assert.deepEqual(sendSync(state, win, "desktop:presence"), { active: false, notifies: false });
+  assert.deepEqual(sendSync(state, win, "desktop:hub-badges"), {});
   assert.equal(sendSync(state, win, "desktop:notify", { title: "Alert", body: "b", tag: "t", route: "/s/1" }), false);
   assert.deepEqual(await invoke(state, win, "desktop:dictation-start", { lang: "en-US" }), { ok: false, error: "unavailable" });
   assert.deepEqual(await invoke(state, win, "desktop:island-get"), { supported: false, enabled: false });
@@ -448,6 +460,7 @@ test("IPC authorization rejects null or detached senderFrame without throwing", 
   // A detached main frame must not be authorized even if its last URL was on the hub origin.
   win.webContents.mainFrame = { url: hubUrl, detached: true };
   assert.deepEqual(sendSync(state, win, "desktop:presence"), { active: false, notifies: false });
+  assert.deepEqual(sendSync(state, win, "desktop:hub-badges"), {});
   assert.equal(sendSync(state, win, "desktop:notify", { title: "Alert", body: "b", tag: "t", route: "/s/1" }), false);
   assert.deepEqual(await invoke(state, win, "desktop:dictation-start", { lang: "en-US" }), { ok: false, error: "unavailable" });
   assert.equal(state.children.length, 0);
@@ -576,11 +589,18 @@ test("foreground gating preserves authorized background Hub traffic and follows 
   assert.deepEqual(live, [{ call: true }]);
   sendSync(state, win, "desktop:badge", 4);
   assert.deepEqual(state.app.badgeCounts, [], "background Hub view must not overwrite foreground Dock badge");
+  if (process.platform === "win32") {
+    assert.equal(win.overlayIcons.length, 0, "background Hub view must not update the Windows overlay icon");
+  }
   assert.equal(sendSync(state, win, "desktop:notify", { title: "Alert", tag: "background", route: "/s/one" }), true);
   assert.equal(state.children.length, 0);
   foreground = true;
   sendSync(state, win, "desktop:badge", 2);
   assert.deepEqual(state.app.badgeCounts, [2]);
+  if (process.platform === "win32") {
+    assert.equal(win.overlayIcons.length, 1);
+    assert.equal(win.overlayIcons[0]?.description ?? "", "Needs you: 2");
+  }
   sendSync(state, win, "desktop:open-local-settings");
   assert.equal(settings, 1);
   assert.equal(sendSync(state, win, "desktop:dictation-supported"), true);
@@ -588,7 +608,7 @@ test("foreground gating preserves authorized background Hub traffic and follows 
   cleanup();
 });
 
-test("desktop-background cancels dictation and meeting transcription without clearing live, rings, routes or htmlSandbox", async t => {
+test("desktop-background cancels dictation and preserves meeting transcription without clearing live, rings, routes or htmlSandbox", async t => {
   const { state, installDesktopIPC, DesktopNotifications } = await loadIPCWithStubs(t);
   const hubUrl = "https://hub.example/";
   const win = createFakeWindow(hubUrl);
@@ -597,9 +617,11 @@ test("desktop-background cancels dictation and meeting transcription without cle
   const openedRoutes: string[] = [];
   const routes = new PageRoutes(route => openedRoutes.push(route));
   let sandboxClosed = 0;
+  let foreground = true;
   const cleanup = installDesktopIPC(win as unknown as BrowserWindow, {
     ...makeDeps(hubUrl, new DesktopNotifications(() => {}), live, rings),
     routes,
+    foreground: () => foreground,
     htmlSandbox: {
       status: () => ({ mode: "electron-webrequest", verified: true, frameMarker: "m", partition: "persona-assistant-html" }),
       openDetached: async () => ({ ok: true }),
@@ -617,9 +639,20 @@ test("desktop-background cancels dictation and meeting transcription without cle
   sendSync(state, win, "desktop:live", { call: { name: "Persona", muted: false } });
   sendSync(state, win, "desktop:ring", { id: "r1", title: "Call", body: "x", answer: "A", decline: "D" });
 
+  foreground = false;
   win.emit("desktop-background");
   assert.equal(dictationChild!.killed, true, "desktop-background must cancel active dictation");
-  assert.equal(meetingChild!.killed, true, "desktop-background must cancel active meeting transcription");
+  assert.equal(meetingChild!.killed, false);
+  assert.deepEqual(await invoke(state, win, "desktop:meeting-transcribe-start"), { ok: false, error: "unavailable" });
+  const commands: string[] = [];
+  meetingChild!.stdin.on("data", chunk => commands.push(String(chunk).trim()));
+  sendSync(state, win, "desktop:meeting-transcribe-pause", true);
+  sendSync(state, win, "desktop:meeting-transcribe-pause", false);
+  sendSync(state, win, "desktop:meeting-transcribe-stop");
+  sendSync(state, win, "desktop:meeting-transcribe-cancel");
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(commands.slice(-4), ["pause", "resume", "stop", "cancel"]);
+  assert.equal(meetingChild!.killed, true);
   assert.deepEqual(live, [{ call: { name: "Persona", muted: false } }], "desktop-background must not clear live state");
   assert.deepEqual(rings, [{ id: "r1", title: "Call", body: "x", answer: "A", decline: "D" }], "desktop-background must not clear rings in ipc.ts");
   assert.equal(sandboxClosed, 0, "desktop-background must not close detached HTML sandboxes");
@@ -658,4 +691,198 @@ test("concurrent Hub views keep all bridge channels isolated through cleanup", a
   assert.deepEqual(sendSync(state, second, "desktop:presence"), { active: true, notifies: true });
   assert.deepEqual(await handler({ sender: first.webContents, senderFrame: first.webContents.mainFrame }), { ok: false, error: "unavailable" });
   cleanupSecond();
+});
+
+test("throwing Notification.close() does not leak map entries, remaining notifications, or IPC handlers on teardown", async t => {
+  const { state, installDesktopIPC, DesktopNotifications } = await loadIPCWithStubs(t);
+  const hubUrl = "https://hub.example/";
+  const hub = parseHubAddress(hubUrl);
+  const win = createFakeWindow(hubUrl);
+  const notifications = new DesktopNotifications(() => {});
+  const cleanup = installDesktopIPC(win as unknown as BrowserWindow, makeDeps(hubUrl, notifications));
+
+  assert.equal(notifications.show({ title: "First", body: "a", tag: "t1", route: "/s/1" }, hub), true);
+  assert.equal(notifications.show({ title: "Second", body: "b", tag: "t2", route: "/s/2" }, hub), true);
+  assert.equal(state.notifications.length, 2);
+
+  // Replacing a tag whose old notification throws on close() must still succeed.
+  state.notifications[0]!.close = () => { throw new Error("native close failed"); };
+  assert.equal(notifications.show({ title: "First replaced", body: "a2", tag: "t1", route: "/s/1" }, hub), true);
+  assert.equal(state.notifications.length, 3);
+
+  // Make the replacement t1 throw on close() during IPC teardown; t2 must still close and all IPC listeners/handlers must unregister.
+  state.notifications[2]!.close = () => { throw new Error("teardown close failed"); };
+  assert.doesNotThrow(() => cleanup());
+  assert.equal(state.notifications[1]!.closed, true, "remaining notification must still be closed");
+  assert.equal(win.webContents.ipc.listeners.size, 0, "IPC listeners must be removed even when Notification.close() throws");
+  assert.equal(win.webContents.ipc.handlers.size, 0, "IPC handlers must be removed even when Notification.close() throws");
+
+  // Calling closeAll() again must not retry the already-deleted throwing entry.
+  let retried = 0;
+  state.notifications[2]!.close = () => { retried++; };
+  notifications.closeAll();
+  assert.equal(retried, 0, "throwing entry must have been removed from the map");
+
+  // If show() throws and the cleanup close() also throws, show() must still return false and clear the entry.
+  const origShow = FakeNotification.prototype.show;
+  const origClose = FakeNotification.prototype.close;
+  FakeNotification.prototype.show = () => { throw new Error("show failed"); };
+  FakeNotification.prototype.close = () => { throw new Error("cleanup close failed"); };
+  try {
+    assert.equal(notifications.show({ title: "Broken", body: "x", tag: "t3", route: "/s/3" }, hub), false);
+  } finally {
+    FakeNotification.prototype.show = origShow;
+    FakeNotification.prototype.close = origClose;
+  }
+  const broken = state.notifications.at(-1)!;
+  let brokenClosed = 0;
+  broken.close = () => { brokenClosed++; };
+  notifications.closeAll();
+  assert.equal(brokenClosed, 0, "failed show() entry must not remain tracked");
+});
+
+test("destroyed BrowserWindow and webContents.ipc do not abort cleanup before removing app listeners and closing notifications", async t => {
+  const { state, installDesktopIPC, DesktopNotifications } = await loadIPCWithStubs(t);
+  const hubUrl = "https://hub.example/";
+  const win = createFakeWindow(hubUrl);
+  const baseWinRemove = win.removeListener.bind(win);
+  win.removeListener = ((eventName: string | symbol, listener: (...args: unknown[]) => void) => {
+    if (win.destroyed) throw new TypeError("Object has been destroyed");
+    return baseWinRemove(eventName, listener);
+  }) as typeof win.removeListener;
+
+  const live: unknown[] = [];
+  const rings: unknown[] = [];
+  let sandboxClosed = 0;
+  const notifications = new DesktopNotifications(() => {});
+  const cleanup = installDesktopIPC(win as unknown as BrowserWindow, {
+    ...makeDeps(hubUrl, notifications, live, rings),
+    htmlSandbox: {
+      status: () => ({ mode: "electron-webrequest", verified: true, frameMarker: "m", partition: "persona-assistant-html" }),
+      openDetached: async () => ({ ok: true }),
+      updateDetached: async () => ({ ok: true }),
+      closeDetached: async () => {},
+      closeAll: () => { sandboxClosed++; },
+    },
+  });
+
+  assert.equal(sendSync(state, win, "desktop:notify", { title: "Alert", body: "body", tag: "t1", route: "/s/1" }), true);
+  assert.deepEqual(await invoke(state, win, "desktop:dictation-start", { lang: "en-US" }), { ok: true });
+  assert.deepEqual(await invoke(state, win, "desktop:meeting-transcribe-start", { lang: "en-US" }), { ok: true });
+  assert.equal(state.app.listenerCount("before-quit"), 1);
+
+  const notif = state.notifications[0]!;
+  const [dictationChild, meetingChild] = state.children;
+
+  // Simulate Electron tearing down both BrowserWindow and its WebContents IPC before cleanup runs (e.g., from "closed").
+  win.destroyed = true;
+  win.webContents.destroyed = true;
+  const origIpcRemoveListener = win.webContents.ipc.removeListener;
+  const origIpcRemoveHandler = win.webContents.ipc.removeHandler;
+  let firstListenerThrew = false;
+  let firstHandlerThrew = false;
+  win.webContents.ipc.removeListener = (channel, fn) => {
+    if (!firstListenerThrew) {
+      firstListenerThrew = true;
+      throw new TypeError("Object has been destroyed");
+    }
+    origIpcRemoveListener(channel, fn);
+  };
+  win.webContents.ipc.removeHandler = (channel) => {
+    if (!firstHandlerThrew) {
+      firstHandlerThrew = true;
+      throw new TypeError("Object has been destroyed");
+    }
+    origIpcRemoveHandler(channel);
+  };
+
+  assert.doesNotThrow(() => cleanup());
+  assert.equal(dictationChild!.killed, true, "dictation helper must be killed on destroyed-window cleanup");
+  assert.equal(meetingChild!.killed, true, "meeting helper must be killed on destroyed-window cleanup");
+  assert.equal(state.app.listenerCount("before-quit"), 0, "before-quit listener must be removed even when BrowserWindow is already destroyed");
+  assert.equal(notif.closed, true, "notifications must still be closed when BrowserWindow is already destroyed");
+  assert.equal(live.at(-1), "cleared");
+  assert.equal(rings.at(-1), "stop all");
+  assert.equal(sandboxClosed, 1);
+  assert.equal(win.webContents.ipc.listeners.size, 1, "remaining IPC listeners must still be removed after one throws");
+  assert.equal(win.webContents.ipc.handlers.size, 1, "remaining IPC handlers must still be removed after one throws");
+});
+
+test("did-start-navigation honors WebContentsDidStartNavigationEventParams without legacy positional arguments", async t => {
+  const { state, installDesktopIPC, DesktopNotifications } = await loadIPCWithStubs(t);
+  const hubUrl = "https://hub.example/";
+  const win = createFakeWindow(hubUrl);
+  const live: unknown[] = [];
+  const rings: unknown[] = [];
+  let sandboxClosed = 0;
+  const cleanup = installDesktopIPC(win as unknown as BrowserWindow, {
+    ...makeDeps(hubUrl, new DesktopNotifications(() => {}), live, rings),
+    htmlSandbox: {
+      status: () => ({ mode: "electron-webrequest", verified: true, frameMarker: "m", partition: "persona-assistant-html" }),
+      openDetached: async () => ({ ok: true }),
+      updateDetached: async () => ({ ok: true }),
+      closeDetached: async () => {},
+      closeAll: () => { sandboxClosed++; },
+    },
+  });
+  t.after(cleanup);
+
+  assert.deepEqual(await invoke(state, win, "desktop:dictation-start", { lang: "en-US" }), { ok: true });
+  assert.deepEqual(await invoke(state, win, "desktop:meeting-transcribe-start", { lang: "en-US" }), { ok: true });
+  const [dictationChild, meetingChild] = state.children;
+
+  // Same-document and subframe navigations must NOT clear active page state.
+  win.webContents.emit("did-start-navigation", { url: hubUrl, isMainFrame: true, isSameDocument: true });
+  win.webContents.emit("did-start-navigation", { url: "https://other.example/", isMainFrame: false, isSameDocument: false });
+  assert.equal(dictationChild!.killed, false);
+  assert.equal(meetingChild!.killed, false);
+  assert.equal(live.length, 0);
+  assert.equal(rings.length, 0);
+  assert.equal(sandboxClosed, 0);
+
+  // Cross-document main-frame navigation with modern Electron details object only must clean everything up.
+  win.webContents.emit("did-start-navigation", { url: hubUrl, isMainFrame: true, isSameDocument: false });
+  assert.equal(dictationChild!.killed, true, "modern did-start-navigation details must cancel dictation");
+  assert.equal(meetingChild!.killed, true, "modern did-start-navigation details must cancel meeting transcription");
+  assert.equal(live.at(-1), "cleared");
+  assert.equal(rings.at(-1), "stop all");
+  assert.equal(sandboxClosed, 1);
+});
+
+test("throwing senderFrame accessors and throwing webContents.send fail closed during IPC and helper events", async t => {
+  const { state, installDesktopIPC, DesktopNotifications } = await loadIPCWithStubs(t);
+  const hubUrl = "https://hub.example/";
+  const win = createFakeWindow(hubUrl);
+  const cleanup = installDesktopIPC(win as unknown as BrowserWindow, makeDeps(hubUrl, new DesktopNotifications(() => {})));
+  t.after(cleanup);
+
+  // Event whose senderFrame getter throws (frame destroyed mid-dispatch in Electron).
+  const throwingFrameEvent: { sender: FakeWindow["webContents"]; returnValue?: unknown } = { sender: win.webContents };
+  Object.defineProperty(throwingFrameEvent, "senderFrame", {
+    get() { throw new TypeError("Render frame was disposed before WebFrameMain could be accessed"); },
+  });
+  for (const fn of win.webContents.ipc.listeners.get("desktop:presence") ?? []) fn(throwingFrameEvent);
+  assert.deepEqual(throwingFrameEvent.returnValue, { active: false, notifies: false });
+  assert.deepEqual(
+    await win.webContents.ipc.handlers.get("desktop:dictation-start")!(throwingFrameEvent, { lang: "en-US" }),
+    { ok: false, error: "unavailable" },
+  );
+
+  // Event whose senderFrame.detached getter throws.
+  const dyingFrame = {} as FakeFrame;
+  Object.defineProperty(dyingFrame, "detached", { get() { throw new TypeError("Object has been destroyed"); } });
+  const dyingEvent: { sender: FakeWindow["webContents"]; senderFrame: FakeFrame; returnValue?: unknown } = {
+    sender: win.webContents,
+    senderFrame: dyingFrame,
+  };
+  for (const fn of win.webContents.ipc.listeners.get("desktop:notify") ?? []) fn(dyingEvent, { title: "A", body: "b", tag: "t", route: "/s/1" });
+  assert.equal(dyingEvent.returnValue, false);
+
+  // Helper stdout event arriving while webContents.send throws (teardown race) must not throw out of readline.
+  assert.deepEqual(await invoke(state, win, "desktop:dictation-start", { lang: "en-US" }), { ok: true });
+  const child = state.children[0]!;
+  win.webContents.send = () => { throw new TypeError("Object has been destroyed"); };
+  assert.doesNotThrow(() => {
+    child.stdout.write(JSON.stringify({ type: "ready" }) + "\n");
+  });
 });

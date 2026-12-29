@@ -73,7 +73,7 @@ or the manager restarts and retries). A previous interrupted send (hub stopped o
   iOS / Mac keep the list and show the error only while the list is empty. A source that fails inside a round that ran is not this: that round answers `200` and names
   the source in `triage.sources[].read_error`.
 - Readable store, but an item's row cannot be written during a collection round: what the round changed in that item (new items, new messages or mail, a mail's text, items filed as
-  over, read elsewhere, settled, muted or superseded) is undone to what the row holds, and nothing is announced for it (`inbox_rollback.go`, #91), unless something else moved the item
+  over, read elsewhere, settled, muted or superseded) is undone to what the row holds, and nothing is announced for it (`inbox/ledger/rollback.go`, #91), unless something else moved the item
   meanwhile (that move's own save writes the row). It comes back with the next round, because the sources hand in the same things again: connectors answer `inbox.collect` from their
   memory, mail rounds read each account's newest page, settling connectors are asked every round. Triage, admission and translation undo their failed rows the same way.
 - Immediately after restart, before a round lists sources, the manager still knows plugin-provided connectors (`extensions` in `inbox.config`). Their items still have no fallback and must wait for the model;
@@ -384,7 +384,11 @@ a summary up to 40 characters, and a short reason:
   explicit line stating the owner themselves is the one named, counts as an @mention; other sources write no markers at all,
   so their absence there defaults to FYI rather than assuming a personal mention (#9124). A reply that directly answers the
   owner, quotes them or names them is addressed to them; merely continuing the same topic or thread the owner took part in
-  earlier is not, and defaults to FYI on its own. Grouping's input names the other side of a direct chat in
+  earlier is not, and defaults to FYI on its own. In a group message that does not @ the owner, "you" and "please confirm"
+  mean whoever the message names, @s or replies to: unless that is the owner, it is someone else's matter and never Needs you
+  for its wording alone. Triage and grouping are given the owner's names for this: `assistant.owner` plus `owner_aliases` (up
+  to 8; anything shaped like a contact handle is left out). With neither set, the prompt says the name is not configured and
+  must not be guessed, rather than calling the owner "you". Grouping's input names the other side of a direct chat in
   the connector's kind words (`group_input.md`: a person, a bot or an app), so a bot's "在问你" isn't read as a person asking.
   The user's own rules are unchanged and still come last and win.
   For a `larkcli` human DM, the triage input also names the newest message's preview separately from the conversation.
@@ -979,6 +983,8 @@ bound to that item (`handling` on the item; chat source `inbox`, `origin_ref` = 
 `inbox_handle.go` (chat notifications), `inbox_suggest.go` (suggestion tool), `inbox_suggestion_api.go` (confirmation API). Actions visible to others **produce suggestions only**; code executes them verbatim after your confirmation. With the switch off, the manager stops automatic promotion, new handling chats, and chat notifications; chain recording continues.
 
 - **Change the switch in Web Settings › Assistant profile › Inbox handling.** Each assistant keeps its own `inbox.agent.enabled` override in its settings database. With no override, it uses the value from `manager.json`. The full-access `GET /api/v1/settings/inbox-twin` reports `enabled`, `source` (`config` or `database`), `writable` and `restart_required: false`. `PUT` on the same path accepts `{"enabled": true}` or `{"enabled": false}` and returns the saved state. The Hub relays these requests to the extension manager. Without a settings database, the file value is read-only. The `persona_settings` tool uses the same key and asks for approval before saving.
+- **Choose a computer in Settings › Automation › AI twin.** The same endpoint returns `machine`. Omit it on `PUT` to leave it unchanged, send an empty string to follow the assistant default, or send a computer ID owned by this manager. `persona_settings` changes `inbox.agent.machine` only after phone approval. Changes apply to new starts without a restart. The connection test uses the selected computer or the assistant default.
+- **When the computer is physically offline**, a new run can immediately use the first online computer in `assistant.machine_fallbacks` with a compatible, healthy launcher. Without one, normal retry timing applies. Recent chats are reused only on the resolved computer; the handling event records its ID. This does not migrate running chats.
 - **Turning the twin off releases unfinished work**: the extension manager notifies the assistant as soon as the setting is saved, so it refreshes its settings and returns open `looking` / `agent` items, queued or running, to Needs you with `handling.state = failed` and the localized reason "The AI twin is off". Queued messages and start retries are discarded, so later messages can be triaged normally. The release is saved and announced through the normal item-change path. The handling pass also releases unfinished work, including after a restart or failed release write.
 - **Re-enabling resumes only work interrupted by the off transition**: that release persists an internal `agent.interrupted_by_disable` marker, which is not exposed on listed items. The next enabled handling pass lets the marked item through the existing escalation, delivery and start paths once, then clears the marker; repeated passes and a manager reload do not duplicate the turn. Nothing runs while the switch remains off. A genuine processing failure clears or leaves the marker false and stays failed rather than being retried automatically.
 - Existing completed suggestions remain available. Rejecting, adding instructions, or confirming a handback while the twin is off returns the item to Needs you immediately with the same reason, without waking or starting its handling chat. Confirmed replies already `waiting` on the other side retain that state. Explicitly handed-off conversations keep their separate workflow. Turning off the twin does not terminate processes already running on a computer.
@@ -1587,7 +1593,7 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
 
 - **What an item offers is the manager's** (#19151): every listed item carries `can_reply` and `can_draft`, its suggestion
   `actions`, and the item's page `handoff` (presets and eligible destinations). The rules are `server/internal/assistant/inboxoffer` (a
-  domain core) with its adapter `inboxofferadapt`, called from `assistant/inbox.go` (item offers and reply routes) and `assistant/inbox_handoff.go` (handoff offers); the wire shapes are
+  domain core) with its adapter `inboxofferadapt`, called from `assistant/inbox/record` (item offers and reply routes) and `assistant/inbox_handoff.go` (handoff offers); the wire shapes are
   `schema/wire/inbox-offers.schema.json` and the shared cases `spec/fixtures/inbox-offers`. Fields are in
   `docs/protocol/protocol.md` ("Item offers"). A suggestion's actions end with `later` (#24104), which puts the card
   aside where a conversation shows it, on that device only, except on a reply whose target conversation changed.

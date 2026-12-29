@@ -2,10 +2,11 @@ import { needsAnswer } from "./format";
 import { backgroundSupervisorTitle } from "./background-supervisor";
 import { backgroundWork, taskBackgroundWork, type BackgroundWork } from "./background-work";
 import { cardDismissed, cardFiled, cardSent, hasDeferredPlanTasks, startFailure, startInFlight, type FeedItem, type TaskPlan } from "./feed";
-import { cardBucket, taskCardSlots, taskInConversation, type TaskCardMetadata } from "./task-cards";
+import { cardBucket, taskCardSlots, taskInConversation, todoBelongsToOtherDirection, type TaskCardMetadata } from "./task-cards";
 import { decisionDismissed, linkedParkInteraction, reviewState, withoutParkInteraction } from "./supervision";
+import { rolePipelineDockOwnsCount, rolePipelineNeedsOwner } from "./role-pipeline-attention";
 import { isFinishedCleared } from "./finished-cleared";
-import { finishedAt, hasActiveAgentWork, hubNeedsYou, hubNeedsYouSection, JUST_DONE_MS, openByView, ownerDeliveryApproval, ownerRequestElsewhere, quietOwnerRequestSupervisor, supersededFailedStarts, triage } from "./todo-triage";
+import { finishedAt, hasActiveAgentWork, hubNeedsYou, hubNeedsYouSection, JUST_DONE_MS, openByView, ownerDeliveryApproval, ownerRequestElsewhere, quietOwnerRequestSupervisor, recheckDecision, supersededFailedStarts, triage } from "./todo-triage";
 import { activeDecisionLater, activeSubtaskStatus, awaitsReview, dockAgents, heldForBriefing, heldForSupervisor, isCancelled, isClosedForHistory, isSupersededFailedStart, makeSessionLookup, openAsk, todoRank, todoStatus, withInteractionLookup, type SessionLookup, type Todo, type TodoStatus } from "./todos";
 import { byTime } from "./times";
 import { homeSessionKey, requestHome, sessionKey as pairKey, sessionRowKey } from "./child-sessions";
@@ -23,7 +24,7 @@ import type { Interaction, Session } from "./types";
  * however long it has waited. A task is one row whatever its agents: they are not listed on their own. In the main
  * conversation an Agent that belongs to no task (opened by hand) is a row of its own.
  */
-type NeedsYouTask = { kind: "task"; key: string; todo: Todo; status: TodoStatus; asks: Interaction[]; countsOpen: boolean; steps?: NeedsYouTask[]; decisionDeferred?: boolean; approvalElsewhere?: boolean };
+type NeedsYouTask = { kind: "task"; key: string; todo: Todo; status: TodoStatus; asks: Interaction[]; /** The pending cards when every one is `delegating` (a supervisor holds it, or the assistant looks at the question first): shown, never counted as asks. */ held?: Interaction[]; countsOpen: boolean; steps?: NeedsYouTask[]; decisionDeferred?: boolean; approvalElsewhere?: boolean };
 
 type RankedTask = { item: NeedsYouTask; rank: number; at: string };
 
@@ -106,6 +107,9 @@ export interface AssistantEntriesInput {
   restored?: ReadonlyMap<string, number>;
   /** Finished rows the user took off Finished with its ×, by id: when that completion finished (ms, lib/finished-cleared). */
   clearedFinished?: ReadonlyMap<string, number>;
+  /** When true on the main conversation, omit tasks attributed to other directions from non-Needs-you trays
+   *  (verify, running, shelved, parked, review, finished) while preserving escalated owner requests in Needs you. */
+  excludeDirectionTasks?: boolean;
 }
 
 /** Task states that wait on the user: an agent asks, or its turn broke off on an error (a failed start is below). */
@@ -116,7 +120,7 @@ export function hasOwnWait(item: NeedsYouTask): boolean {
   if (item.asks.length) return true;
   if (item.approvalElsewhere) return false;
   if (ownerDeliveryApproval(item.todo)) return true;
-  return !heldForBriefing(item.todo) && (taskAwaitsDecision(item.todo) || WAITS_ON_YOU.has(item.status) ||
+  return !heldForBriefing(item.todo) && !recheckDecision(item.todo) && (taskAwaitsDecision(item.todo) || WAITS_ON_YOU.has(item.status) ||
     (!item.steps && item.todo.view?.reason === "owner_decides"));
 }
 
@@ -405,6 +409,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
   const lookup = withInteractionLookup(liveLookup, interactions);
   const conversationMachine = input.conversationMachine ?? sessions.find((session) => session.session_id === conversation)?.machine_id;
   const isMain = !!main && main === conversation;
+  const excludeDirections = isMain && Boolean(input.excludeDirectionTasks);
   const byTodo = new Map(todos.map((todo) => [todo.id, todo]));
   // failed starts whose work is covered by a related active or finished to-do: closed, as the To-dos page has them (#3713, #21809)
   const superseded = supersededFailedStarts(todos, now);
@@ -459,7 +464,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     const approvalElsewhere = formerFold(todo) || (!mainReviewOnly && ownerRequestElsewhere(todo, conversation, isMain));
     const deliveryApproval = !approvalElsewhere && ownerDeliveryApproval(todo);
     const briefingHeld = heldForBriefing(todo);
-    const asks = approvalElsewhere || briefingHeld ? routedAsks.filter(directUserInteraction) : routedAsks;
+    const asks = approvalElsewhere || briefingHeld || recheckDecision(todo) ? routedAsks.filter(directUserInteraction) : routedAsks;
     if (briefingHeld && !asks.length && !deliveryApproval && !runsLive(todo, status, lookup)) {
       for (const agent of active) folded.add(pairKey(agent.machine_id, agent.session_id));
       if (linked) folded.add(pairKey(linked.machine_id, linked.session_id));
@@ -506,15 +511,23 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     // The hub's view decides when there is one, so this tray, the To-dos badge and the hub's needs_you agree.
     const hub = !briefingHeld && hubNeedsYou(quietOwnerAskHere ? { ...todo, quiet: false } : todo, (id) => carried.has(todo.id) && openOf(id));
     const item: NeedsYouTask = { kind: "task", key, todo, status, asks, countsOpen,
+      ...(held && !asks.length && { held: routed }),
       ...(approvalElsewhere && { approvalElsewhere: true }),
       ...(ownerActionDeferred && { decisionDeferred: true }) };
     // Only the review decision is hidden; a live Agent question still has its home.
     // A user_check round follows the same Later/Dismiss rules as a decision. Its parent may still carry live
     // confirmation steps, so hiding the verification must not hide those independently actionable steps.
     const later = Boolean(activeDecisionLater(todo) || input.deferred?.[decisionLaterKey(todo)]);
-    const hiddenDecision = !deliveryApproval && status !== "needs_you" && (decision || userCheck) &&
-      (decisionDismissed(todo) || later);
+    const hiddenDecision = !deliveryApproval && (recheckDecision(todo) ||
+      (status !== "needs_you" && (decision || userCheck) && (decisionDismissed(todo) || later)));
+    // A cardless role_pipeline owner action is one owner request on its scope surface (U8-CONSERVATION): it stays
+    // listed and counted once here, never twice when a live card already represents the task, and a dock-owned
+    // pipeline (no scope home) is counted on the dock instead (U8-PIPELINE-ONCE).
+    const pipelineOwner = !approvalElsewhere && !briefingHeld && !todo.quiet && !isClosedForHistory(todo) &&
+      !ownerActionDeferred && !isSuperseded && rolePipelineNeedsOwner(todo) &&
+      !rolePipelineDockOwnsCount(todo, asks.some(directUserInteraction));
     const parentSteps = !approvalElsewhere && carried.get(todo.id);
+    const excludeDirection = excludeDirections && todoBelongsToOtherDirection(todo, main!);
     if (parentSteps) {
       // The hub can project an owner decision before the detailed ask reaches the client.
       if (asks.length || (!hiddenDecision && (waits || decision || deliveryApproval || userCheck ||
@@ -523,14 +536,19 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
       }
     } else if (asks.length && !isClosedForHistory(todo)) {
       asking.push(item);
-      if (approvalElsewhere) {
+      if (approvalElsewhere && !excludeDirection) {
         const liveStatus = entryStatus(todo, liveLookup, plans);
         if (runsLive(todo, liveStatus, liveLookup)) {
           open.push({ item: { kind: "task", key, card, todo, status: liveStatus, activity: taskBackgroundWork(todo, liveLookup), countsOpen }, rank: todoRank(todo, liveStatus), at: card.at });
         }
       }
-    } else if (!approvalElsewhere && (deliveryApproval || (hub ?? (waits || decision)))) {
-      if (!hiddenDecision) deciding.push({ item, rank: todoRank(todo, status), at: card.at });
+    } else if (!approvalElsewhere && (deliveryApproval || pipelineOwner || (hub ?? (waits || decision)))) {
+      if (!hiddenDecision || (recheckDecision(todo) && stepRows.has(todo.id))) {
+        deciding.push({ item, rank: todoRank(todo, status), at: card.at });
+      }
+    } else if (excludeDirection) {
+      // Display-only filter: omit tasks owned by resident directions from Main's non-Needs-you trays while keeping
+      // their active Agents folded below so they never surface as standalone dock Agents.
     }
     // Completed tasks awaiting optional owner verification (`user_check`) sit in their own calm To verify entry rather
     // than inflating urgent red Needs you or disappearing into In progress.

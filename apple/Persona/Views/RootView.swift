@@ -68,7 +68,7 @@ struct RootView: View {
     private var usesSidebar: Bool {
         #if os(iOS)
         // Nothing picked: Merged where wide, the shell at compact width (#4206).
-        NavigationLayout.offered
+        NavigationLayout.offered && !(usesShell && model.usesPhoneChats)
             && NavigationLayout.effective(picked: navigation, regular: !((heldWidthClass ?? widthClass) == .compact || flipped)) == .sidebar
         #else
         false
@@ -135,11 +135,7 @@ struct RootView: View {
 
     // Keep the shell choice in a computed child view. Body has a direct, small witness, avoiding the opaque conditional
     // tree's View.Body resolution in the iOS 27 TestFlight crash after applying the template.
-    @ViewBuilder private var content: some View {
-        #if DEBUG || PERF_SIGNPOST
-        let _ = PerfTrace.body("RootView")
-        #endif
-        let extensionSource = ExtensionSlots.source(model)
+    private var rootPages: some View {
         Group {
             if let ref = model.pairingEngineMachine {
                 PairingEngineView(ref: ref)
@@ -150,7 +146,7 @@ struct RootView: View {
                 #if os(visionOS)
                 RootTabs().visionShell()
                 #elseif os(iOS)
-                if NativeTemplateStore.shared.enabled {
+                if NativeTemplateStore.shared.enabled && !(usesShell && model.usesPhoneChats) {
                     AgentConsoleRoot()
                         .id("agent-console")
                         .background { ToastWindowHook() }
@@ -168,31 +164,24 @@ struct RootView: View {
         .background { InnerWidthProbe() } // below the held width class, across the branches
         #endif
         .environment(starterPicks)
-        .task(id: model.checklistPending && model.hubFeatures.contains(AssistantReadiness.feature)) {
-            if model.checklistPending { await model.refreshReadiness() }
-        }
-        // The plugins' main-navigation entries and cards, for Settings' badge (docs/extensions/extensions.md「UI slots」).
-        .task(id: extensionSource) {
-            await ExtensionSlots.shared.reload(for: extensionSource)
-        }
-        // Keep the default Manager's Health home probe warm even while a secondary Manager is selected in the sidebar.
-        .task(id: HealthExtensionHomeProbe.scope(for: model)) {
-            await HealthExtensionHomeProbe.shared.probe(scope: HealthExtensionHomeProbe.scope(for: model))
-        }
-        .onChange(of: ExtensionSlots.shared.pages) { _, _ in
-            HealthExtensionHomeProbe.shared.syncFromSharedSlots(scope: HealthExtensionHomeProbe.scope(for: model))
-        }
-        // Read the Inbox catalog independently, even while another extension is slow to list.
-        .task(id: extensionSource) {
-            await InboxItemSlots.shared.reload(for: extensionSource)
-        }
-        // The assistant's domain spaces, for the sidebar's Spaces section (#13500): read on every hello, cleared for
-        // another hub.
-        .task(id: "\(model.hub?.group ?? "")|\(model.hubHellos)") { await SpaceStore.shared.load(hub: model.hub?.group) }
+        // The plugins' main-navigation entries and cards, for Settings' badge (docs/extensions/extensions.md「UI slots」),
+        // and the Health probe's sync with that catalog: owned by a child view so a badge push only re-renders it, not
+        // the whole RootView (#41753).
+        .background { ExtensionSlotsSyncDriver() }
+        // Reconnect / readiness / Health probe / Inbox slots / Spaces / Messages tab sync: owned by a child view so
+        // reconnects (`hubHellos`), feature pushes, and catalog changes do not redraw the entire root tree (#48751).
+        .background { RootReconnectSyncDriver() }
+        // Top-level confirmations, send-refusal alerts, and Save-to-Files resumption: isolated in a child view so modal
+        // and download-state changes do not invalidate `RootView` (#48751).
+        .background { RootModalPresentationDriver() }
         .extensionThemes()
         .extensionSystemPresentation()
         // A new style, Theme Color or persona rebuilds the whole tree (tokens are static); the open tab and chat are remembered.
         .id(model.look)
+    }
+
+    private var rootWithNavigation: some View {
+        rootPages
         #if os(iOS)
         // The Agents page's New Session, presented here, above the shell / tabs swap: a fold or an unfold while it is open
         // builds the page again, and the sheet went with it, what was typed in it too (#2836). It still goes when something
@@ -221,6 +210,10 @@ struct RootView: View {
         .onChange(of: widthClass, initial: true) { _, now in if !isAway { activeWidthClass = now } }
         .onChange(of: isAway) { _, nowAway in if !nowAway { activeWidthClass = widthClass } }
         #endif
+    }
+
+    private var rootWithTreeProbes: some View {
+        rootWithNavigation
         #if DEBUG
         .task {
             let at = UserDefaults.standard.double(forKey: "swapTreeAt")
@@ -251,31 +244,33 @@ struct RootView: View {
         // LookBlink drives UIWindowScene overrides, so it only exists on iOS and visionOS.
         .task { await LookBlink.run() }
         #endif
+    }
+
+    private var styledRoot: some View {
+        let readingTypeSize = model.textSize.applied(to: systemTypeSize)
+        return rootWithTreeProbes
         .tint(Theme.accent)
         .fontDesign(model.style.fontDesign)
         // The interface stops at xxxLarge; reading content takes the chosen size on to AX5 (`readingContent()`).
-        .dynamicTypeSize(Theme.interfaceTypeSize(model.textSize.applied(to: systemTypeSize)))
-        .environment(\.shellBaseTypeSize, Theme.interfaceTypeSize(model.textSize.applied(to: systemTypeSize)))
-        .environment(\.readingTypeSize, model.textSize.applied(to: systemTypeSize))
+        .dynamicTypeSize(Theme.interfaceTypeSize(readingTypeSize))
+        .environment(\.shellBaseTypeSize, Theme.interfaceTypeSize(readingTypeSize))
+        .environment(\.readingTypeSize, readingTypeSize)
         .buiTheme(.persona())
         // No scroll bars anywhere (2026-10-31, the user: they look bad); the environment reaches every ScrollView,
         // List and sheet below. UIKit scroll views (MonoTextView, the terminal, web views) turn theirs off themselves.
         .scrollIndicators(.hidden)
-        .markdownInlineImageProvider(MathInlineImages()).markdownImageProvider(WebMarkdownImages()) // inline formulas in every Markdown (MathMarkdown)
+        .mathInlineImages(typeSize: readingTypeSize).markdownImageProvider(WebMarkdownImages()) // inline formulas in every Markdown (MathMarkdown)
         // On iOS the shell and the tabs show the toasts in a window of their own (`ToastWindow`), over their covers and
         // sheets too: drawn here, the tabs' Saved to Photos was under the image viewer and the share card (#1492). Where
         // there is no such window they are drawn here: a pairing link that failed on the welcome page said nothing (#4273).
         .overlay(alignment: .top) { if overlayToasts { ToastOverlay().padding(.top, toastClearance) } }
-        #if os(iOS)
-        // Save to Files downloads the app was killed in the middle of go on as it starts, and offer Save to Files here
-        // when each is whole, whatever page is in front (#37542).
-        .task { await SavedDownloads.shared.resume(model) }
-        .fileMover(isPresented: Binding(get: { SavedDownloads.shared.saving != nil }, set: { if !$0 { SavedDownloads.shared.saved() } }),
-                   file: SavedDownloads.shared.saving) { _ in SavedDownloads.shared.saved() }
-        #endif
         // Persistent Demo Mode strip (#25136, Guideline 2.1(a)): labels the bundled sample data on every screen and
         // offers one-tap exit back to the pairing page. Demo Mode is only reachable from the unpaired WelcomeView.
         .modifier(DemoStripAbove(shown: model.isDemo))
+    }
+
+    private var rootWithWindowUpdates: some View {
+        styledRoot
         // Settings › Appearance › Light & Dark on this scene's window (and any other open one) as it first shows.
         .onAppear {
             model.colorScheme.apply()
@@ -298,16 +293,16 @@ struct RootView: View {
         #if DEBUG || PERF_SIGNPOST
         .task { MainThreadWatchdog.shared.start() }
         #endif
+    }
+
+    @ViewBuilder private var content: some View {
+        #if DEBUG || PERF_SIGNPOST
+        let _ = PerfTrace.body("RootView")
+        #endif
+        rootWithWindowUpdates
         #if DEBUG
         .overlay(alignment: .bottomTrailing) { PerfCountProbe() }
-        // UI tests see the small window (VNC in picture in picture, #1343), which is the system's.
-        .overlay(alignment: .topLeading) {
-            if model.liveScreen?.smallWindow != nil {
-                Color.clear.frame(width: Theme.Size.hairline, height: Theme.Size.hairline)
-                    .accessibilityElement().accessibilityLabel("VNC 小窗开着").accessibilityIdentifier("vnc-pip-on") // i18n-ignore
-            }
-        }
-        .screenProbe("connection", ConnectionShown(shown: "\(model.connection.shown)", network: model.connection.networkUp))
+        .overlay(alignment: .topLeading) { RootDebugStateOverlay() }
         #if os(iOS)
         // Hub transcription's store (#3862 phase 5): the mode, the socket, the hub's lines and the fallback, for UI tests;
         // a view of its own, so its changes redraw only it.
@@ -319,24 +314,9 @@ struct RootView: View {
         .botmuxSample()
         .modifier(ModuleDebugSamples())
         #endif
-        .alert("Claude Wants to Act on Your iPhone", isPresented: Binding(
-            get: { model.pendingConfirmation != nil },
-            // Gone without an answer: Deny for the one this alert showed. Its own button may have answered it already,
-            // and the next one may be on screen by the time this comes: that one is not touched (#4456).
-            set: { [shown = model.pendingConfirmation?.id] in if !$0, let shown { model.phoneConfirmations.answer(shown, false) } }
-        ), presenting: model.pendingConfirmation) { c in
-            Button("Allow [Notification Actions ce7ef2]") { model.phoneConfirmations.answer(c.id, true) }
-            Button("Deny", role: .cancel) { model.phoneConfirmations.answer(c.id, false) }
-        } message: { c in
-            Text(c.summary)
-        }
-        .sendRefusalAlert(model)
         // Add Computer / Confirm Computer from anywhere (the readiness card's add_computer / confirm_computer, the Agents list).
         .addComputerPresentation()
         .loadsChannels() // the names under a message that came in from a channel (「来自 微信」)
-        .onChange(of: MessagesPreference.shared.shows) { _, enabled in
-            if !enabled, model.selectedTab == .messages { model.selectedTab = .assistant }
-        }
     }
 }
 
@@ -397,6 +377,8 @@ struct RootView: View {
         ChatsView()
             .environment(\.unifiedSidebar, unified)
             .environment(\.splitSideBars, barEdge != nil) // the columns' top margin there (#4853)
+            .environment(\.splitSideBarEdge, barEdge)
+            .modifier(SideColumnScope(own: barEdge != nil))
             .readsVerticalBarEdge($barEdge)
             .modifier(PadRoutes(router: pad))
     }
@@ -410,6 +392,23 @@ struct RootView: View {
     private(set) var request: (page: ShellPage, serial: Int)?
     /// Taken once by the Assistant stack beside the shared sidebar.
     var sidebarDirectionAgent: SessionKey?
+    /// One-shot request from regular-width sidebar direction tree to open a to-do directly in the main canvas (no sheet).
+    struct DirectionTodoRequest: Equatable {
+        var todoID: String
+        var directionID: String?
+        var serial: Int
+    }
+    /// One-shot request from regular-width sidebar direction tree `[💬]` shortcut to open a to-do's single Agent chat
+    /// directly in the main canvas while preserving its backing to-do return link.
+    struct DirectionTaskAgentRequest: Equatable {
+        var key: SessionKey
+        var todoID: String
+        var todoTitle: String
+        var directionID: String?
+        var serial: Int
+    }
+    private(set) var directionTodoRequest: DirectionTodoRequest?
+    private(set) var directionTaskAgentRequest: DirectionTaskAgentRequest?
     /// The tab in front, for Settings to go back to.
     @ObservationIgnored private var front = AppTab.assistant
     /// The Sidebar layout (#6332): no tabs, one page beside the sidebar. A route to Persona goes back to the conversation
@@ -425,6 +424,18 @@ struct RootView: View {
 
     func show(_ page: ShellPage) {
         request = (page, (request?.serial ?? 0) + 1)
+    }
+
+    func openDirectionTodo(_ todoID: String, directionID: String? = nil) {
+        directionTodoRequest = DirectionTodoRequest(todoID: todoID, directionID: directionID,
+                                                    serial: (directionTodoRequest?.serial ?? 0) + 1)
+    }
+
+    func openDirectionTaskAgent(_ key: SessionKey, todoID: String, todoTitle: String, directionID: String? = nil) {
+        directionTaskAgentRequest = DirectionTaskAgentRequest(
+            key: key, todoID: todoID, todoTitle: todoTitle, directionID: directionID,
+            serial: (directionTaskAgentRequest?.serial ?? 0) + 1
+        )
     }
 
     func attach(to model: AppModel) {
@@ -450,7 +461,9 @@ struct RootView: View {
             front = .assistant
             setTab(.assistant, in: model)
         case .settings:
-            model.shellSettings = true
+            // Defer one MainActor turn so cold-launch `.sheet`/`.fullScreenCover` never drops during initial
+            // `NavigationSplitView` mount on iPad / unfolded Duo.
+            Task { @MainActor in model.shellSettings = true }
             setTab(front, in: model)
         case .assistant where unified:
             front = t
@@ -526,8 +539,9 @@ private struct PadRoutes: ViewModifier {
                                  presentation.update(isPresented: false, isPhone: phone, isRegularWidth: width == .regular)
                                  model.consumePendingLinkSheet()
                              }) {
+                // Keep natural regular size class on unfolded iPhone Duo so Settings uses SplitNavigation master-detail
+                // in landscape and overlay sidebar + detail in portrait (matching Web & iPad).
                 settings
-                    .environment(\.horizontalSizeClass, .compact)
                     .accessibilityAction(.escape) { model.shellSettings = false } // VoiceOver's scrub, as on a sheet
             }
             .onChange(of: model.shellSettings, initial: true) { _, presented in
@@ -993,3 +1007,119 @@ private struct DemoStripAbove: ViewModifier {
         }
     }
 }
+
+/// Owns the shared extension catalog reload and the Health default-Manager probe's sync with that catalog.
+///
+/// These observations used to be modifiers on `RootView` itself, so every plugin badge push mutated
+/// `ExtensionSlots.pages` and re-evaluated the whole root tree. Keeping them in this always-mounted child confines the
+/// observation (and its redraw) to this view (#41753).
+struct ExtensionSlotsSyncDriver: View {
+    @Environment(AppModel.self) private var model
+    var slots: ExtensionSlots = .shared
+    var probe: HealthExtensionHomeProbe = .shared
+
+    var body: some View {
+        let source = ExtensionSlots.source(model)
+        let scope = HealthExtensionHomeProbe.scope(for: model)
+        // A real zero-size shape (not `EmptyView`) guarantees the `.task` / `.onChange` lifecycle mounts in every
+        // container and iOS version; it is hidden from accessibility and never intercepts touches.
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task(id: source) {
+                await slots.reload(for: source)
+            }
+            .onChange(of: slots.loadedCatalog) { _, _ in
+                probe.syncFromSharedSlots(scope: scope)
+            }
+    }
+}
+
+/// Owns top-level hub reconnect, readiness, Health default-Manager probe, Inbox slot catalog, Spaces reload, and
+/// Messages-tab visibility observations so reconnects (`hubHellos`) and catalog updates do not redraw `RootView` (#48751).
+private struct RootReconnectSyncDriver: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let extensionSource = ExtensionSlots.source(model)
+        let healthScope = HealthExtensionHomeProbe.scope(for: model)
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task(id: model.checklistPending && model.hubFeatures.contains(AssistantReadiness.feature)) {
+                if model.checklistPending { await model.refreshReadiness() }
+            }
+            // Keep the default Manager's Health home probe warm even while a secondary Manager is selected in the sidebar.
+            .task(id: healthScope) {
+                await HealthExtensionHomeProbe.shared.probe(scope: healthScope)
+            }
+            // Read the Inbox catalog independently, even while another extension is slow to list.
+            .task(id: extensionSource) {
+                await InboxItemSlots.shared.reload(for: extensionSource)
+            }
+            // The assistant's domain spaces, for the sidebar's Spaces section (#13500): read on every hello, cleared for
+            // another hub.
+            .task(id: "\(model.hub?.group ?? "")|\(model.hubHellos)") {
+                await SpaceStore.shared.load(hub: model.hub?.group)
+            }
+            .onChange(of: MessagesPreference.shared.shows) { _, enabled in
+                if !enabled, model.selectedTab == .messages { model.selectedTab = .assistant }
+            }
+    }
+}
+
+/// Owns top-level alerts (`pendingConfirmation`, `sendRefusal`) and iOS Save-to-Files resumption (`SavedDownloads`)
+/// so modal/download state transitions never invalidate `RootView` (#48751).
+private struct RootModalPresentationDriver: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            #if os(iOS)
+            // Save to Files downloads the app was killed in the middle of go on as it starts, and offer Save to Files
+            // here when each is whole, whatever page is in front (#37542).
+            .task { await SavedDownloads.shared.resume(model) }
+            .fileMover(
+                isPresented: Binding(get: { SavedDownloads.shared.saving != nil }, set: { if !$0 { SavedDownloads.shared.saved() } }),
+                file: SavedDownloads.shared.saving
+            ) { _ in SavedDownloads.shared.saved() }
+            #endif
+            .alert("Claude Wants to Act on Your iPhone", isPresented: Binding(
+                get: { model.pendingConfirmation != nil },
+                // Gone without an answer: Deny for the one this alert showed. Its own button may have answered it
+                // already, and the next one may be on screen by the time this comes: that one is not touched (#4456).
+                set: { [shown = model.pendingConfirmation?.id] in if !$0, let shown { model.phoneConfirmations.answer(shown, false) } }
+            ), presenting: model.pendingConfirmation) { c in
+                Button("Allow [Notification Actions ce7ef2]") { model.phoneConfirmations.answer(c.id, true) }
+                Button("Deny", role: .cancel) { model.phoneConfirmations.answer(c.id, false) }
+            } message: { c in
+                Text(c.summary)
+            }
+            .sendRefusalAlert(model)
+    }
+}
+
+#if DEBUG
+/// Isolates DEBUG-only connection probe and VNC PiP accessibility marker observations from `RootView` (#48751).
+private struct RootDebugStateOverlay: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Group {
+            // UI tests see the small window (VNC in picture in picture, #1343), which is the system's.
+            if model.liveScreen?.smallWindow != nil {
+                Color.clear.frame(width: Theme.Size.hairline, height: Theme.Size.hairline)
+                    .accessibilityElement().accessibilityLabel("VNC 小窗开着").accessibilityIdentifier("vnc-pip-on") // i18n-ignore
+            } else {
+                Color.clear.frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
+        .screenProbe("connection", ConnectionShown(shown: "\(model.connection.shown)", network: model.connection.networkUp))
+    }
+}
+#endif

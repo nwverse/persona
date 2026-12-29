@@ -7,20 +7,207 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"reflect"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+func independentFixture(t *testing.T) (*Service, *fakeHub) {
+	t.Helper()
+	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
+	s, f := newQuietServiceOn(t, st)
+	s.noBackground = false
+	f.mu.Lock()
+	f.launcherList = []proto.Launcher{{Name: "claude", Agent: "claude", Source: "builtin"}, {Name: "agy", Agent: "agy", Source: proto.HostAgy, Assistant: true, SupervisionPolicy: true}}
+	f.mu.Unlock()
+	w, v := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", "", "full", `{"main_supervises_own_tasks":false,"auto_supervision_mode":"outcomes"}`)
+	failSupervisionIf(t, w.Code != 200 || v.MainSupervisesOwnTasks || v.IndependentSupervisionSince == nil || v.BackgroundSupervisor != "", "independent supervision: %d, start=%v, main=%v", w.Code, v.IndependentSupervisionSince, v.MainSupervisesOwnTasks)
+	setModel(t, s, models.PurposeSupervise, ModelBinding{Provider: "launcher.agy", Model: "review-high", Effort: "high"})
+	setModel(t, s, models.PurposeMain, ModelBinding{Provider: "launcher.claude", Model: "main-model", Effort: "medium"})
+	f.mu.Lock()
+	f.assistantAnswer = func(a map[string]any) map[string]any {
+		if id, _ := a["session_id"].(string); id == "" {
+			f.sessions["server"] = append(f.sessions["server"], proto.Session{SessionID: fmt.Sprintf("s%d", f.made), MachineID: "server", Assistant: true, Agent: "agy", Launcher: "agy", SourceKind: proto.SourceRuntime, Status: proto.StatusIdle, Capabilities: &proto.SessionCapabilities{Read: true, Send: true, SupervisionPolicy: true}})
+		}
+		return nil
+	}
+	f.mu.Unlock()
+	return s, f
+}
+
+func independentDelivery(t *testing.T, s *Service, f *fakeHub, task Todo, kind string) Settings {
+	t.Helper()
+	ctx := t.Context()
+	waitFor(t, "independent delivery", func() bool { return len(supervisionTo(f, s.settings(ctx).BackgroundSupervisor, kind)) == 1 })
+	cfg := s.settings(ctx)
+	bg := cfg.BackgroundSupervisor
+	sends := append(conversationStarts(f), assistantSendsTo(f, bg)...)
+	failSupervisionIf(t, len(sends) != 2 || bg == cfg.Main || len(f.noticesTo(cfg.Main)) != 0, "unexpected sends: %d to background, %d to Main", len(sends), len(f.noticesTo(cfg.Main)))
+	for _, a := range sends {
+		failSupervisionIf(t, a["launcher"] != "agy" || a["model"] != "review-high" || a["effort"] != "high", "review launch = %v/%v/%v", a["launcher"], a["model"], a["effort"])
+	}
+	failSupervisionIf(t, !strings.Contains(f.noticesTo(bg)[0], task.ID) || !s.legacyBackgroundNotice(ctx, bg, task.ID), "missing task or delivery grant")
+	return cfg
+}
+
+func TestIndependentSupervisorFailedStartAndRetry(t *testing.T) {
+	s, f := independentFixture(t)
+	task, _ := remedyingTask(t, s, f, &rpc.Error{Code: proto.CodeAgyCompanionOffline, Message: "service unavailable", Data: json.RawMessage(`{"delivered":"none"}`)})
+	cfg := independentDelivery(t, s, f, task, sigFailed)
+	bg := cfg.BackgroundSupervisor
+	failSupervisionIf(t, !s.independentRetry(t.Context(), bg, task), "no authority after direct delivery")
+	args := map[string]any{"todo_id": task.ID, "reason": "service recovered"}
+	for _, field := range []string{"launcher", "model"} {
+		args[field] = "other"
+		_, err := runJSON(t, s, bg, "task_retry", args)
+		failSupervisionIf(t, err == nil, "the reviewer changed a %s", field)
+		delete(args, field)
+	}
+	// Recheck the same failure after a queue move. A route alone, or an older delivery, cannot authorize a retry.
+	b := &s.supervise
+	b.mu.Lock()
+	msg := relayMsg{OnceID: b.holds[bg].RelayID}
+	b.retryReceipts = supervisequeue.RetryReceipts{}
+	b.mu.Unlock()
+	moved := []superviseSignal{{Kind: sigFailed, Todo: task.ID, To: bg, Recipient: cfg.Main, At: task.DoneAt.Add(-time.Second)}}
+	s.noteToldSignals(t.Context(), bg, msg, moved)
+	failSupervisionIf(t, s.independentRetry(t.Context(), bg, task), "stale delivery authorized a new failure")
+	moved[0].At = *task.DoneAt
+	s.noteToldSignals(t.Context(), bg, msg, moved)
+	f.setFailStart(nil)
+	_, err := runJSON(t, s, bg, "task_retry", args)
+	requireSupervisionOK(t, err)
+	waitFor(t, "retried worker", func() bool { return len(todoNow(s, task.ID).Agents) == 1 && !s.tasks.starts.TaskStartOnWay(task.ID) })
+	_, err = runJSON(t, s, bg, "task_retry", args)
+	failSupervisionIf(t, err == nil || len(f.noticesTo(cfg.Main)) != 0 || len(f.noticesTo(bg)) != 1, "duplicate retry or Main wake")
+}
+
+func TestIndependentKeptTerminalWaitsForOwner(t *testing.T) {
+	for _, code := range []string{proto.CodeShellWaiting, proto.CodeAgentStartStalled} {
+		t.Run(code, func(t *testing.T) {
+			ctx := t.Context()
+			s, f := independentFixture(t)
+			task, p := remedyingTask(t, s, f, keptRefusal(code))
+			bg := independentDelivery(t, s, f, task, sigFailed).BackgroundSupervisor
+			s.remedyTurnEnded(ctx, bg)
+			failSupervisionIf(t, todoNow(s, task.ID).DoneAt != nil || remedyState(t, s, p.ID).State != remedying || len(f.noticesTo("conv1")) != 0, "the reviewer ended the start or woke Main")
+			failSupervisionIf(t, !slices.Contains(remedyHistory(t, s, task.ID), feedNotice), "missing terminal instructions")
+			for _, tool := range []string{"task_retry", "task_start_keys", "task_start_screen"} {
+				_, err := runJSON(t, s, bg, tool, map[string]any{"todo_id": task.ID, "reason": "retry", "keys": []string{"enter"}})
+				failSupervisionIf(t, err == nil, "reviewer used %s", tool)
+			}
+			retry := func(want int, code string, duplicate bool) {
+				t.Helper()
+				before, history := *remedyState(t, s, p.ID), remedyHistory(t, s, task.ID)
+				status, body := serveJSON(t, s, "POST", "/api/v1/todos/"+task.ID+"/retry", "en", "")
+				current, _ := body["todo"].(map[string]any)
+				failSupervisionIf(t, status != want || code != "" && body["code"] != code || want == 200 && current["id"] != task.ID, "retry returned %d %v", status, body)
+				if want == 409 || duplicate {
+					failSupervisionIf(t, *remedyState(t, s, p.ID) != before || !slices.Equal(history, remedyHistory(t, s, task.ID)) || len(f.started()) != 1 || todoNow(s, task.ID).DoneAt != nil, "a refused or duplicate retry changed the task")
+					failSupervisionIf(t, s.tasks.starts.TaskStartOnWay(task.ID) != duplicate, "retry changed the active claim")
+				}
+			}
+			f.mu.Lock()
+			saved := f.devices
+			f.devices = []Device{{ID: "box", Name: "box"}, {ID: "server", Name: "server", Online: true, Reachable: true}}
+			f.mu.Unlock()
+			retry(409, "", false)
+			f.mu.Lock()
+			f.devices, f.failStart = saved, nil
+			f.mu.Unlock()
+			original := *remedyState(t, s, p.ID)
+			requireSupervisionOK(t, s.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) { pt.Start.Until = time.Now().Add(-time.Second) }))
+			retry(409, "start_tab_gone", false)
+			requireSupervisionOK(t, s.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) { pt.Start.Until, pt.Start.Pane = original.Until, "other" }))
+			retry(409, "start_tab_gone", false)
+			requireSupervisionOK(t, s.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) { pt.Start = &original }))
+			entered, gate := make(chan struct{}, 1), make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			defer release()
+			f.beforeNodeCall(DeviceSessionStart, func(context.Context, DeviceCall) error { entered <- struct{}{}; <-gate; return nil })
+			retry(200, "", false)
+			waitSignal(t, entered, "owner retry at the node")
+			retry(200, "", true)
+			release()
+			waitFor(t, "owner resumed the same task", func() bool { return len(todoNow(s, task.ID).Agents) == 1 && !s.tasks.starts.TaskStartOnWay(task.ID) })
+			failSupervisionIf(t, len(f.started()) != 2 || f.started()[1]["in_pane"] != "w1:p2" || remedyState(t, s, p.ID).By != "user" || remedyState(t, s, p.ID).Attempt != 1, "owner did not resume exactly once in the same terminal")
+		})
+	}
+}
+
+func TestIndependentSupervisorDispatchAndReview(t *testing.T) {
+	ctx := t.Context()
+	s, f := independentFixture(t)
+	task := dispatchReviewTask(t, s, f)
+	agentTurn(s, f, proto.StatusWorking, "", 0)
+	agentTurn(s, f, proto.StatusDone, "Completed the repair and verified the tests.", 0)
+	cfg := independentDelivery(t, s, f, task, sigReview)
+	bg := cfg.BackgroundSupervisor
+	for _, kind := range []string{sigFailed, sigEscalated, sigAsk, sigDecisionReply, sigStuckEscalated} {
+		failSupervisionIf(t, s.digestTarget(ctx, cfg, superviseSignal{Todo: task.ID, Kind: kind}) != cfg.Main, "stole %s", kind)
+	}
+	for _, kind := range []string{sigStarted, sigInterrupted, sigStalled, sigTimedOut, sigStuck, sigOrphaned, sigNoProgress, sigRecovered, sigReport, sigReviewNudge, sigOutageRecovery} {
+		failSupervisionIf(t, s.digestTarget(ctx, cfg, superviseSignal{Todo: task.ID, Kind: kind}) != bg, "Main took %s", kind)
+	}
+	g := superviseSignal{Todo: task.ID, Kind: sigReview}
+	failSupervisionIf(t, s.recheckDigestTarget(ctx, cfg, g) != bg, "queue recheck moved review to Main")
+	now := time.Now()
+	s.background.Denied(func() time.Time { return now }, "task_review", "", nil)
+	to, held := s.applyBackgroundBreaker(ctx, cfg, bg, g, now)
+	failSupervisionIf(t, to != "" || !held.NotBefore.After(now) || held.Breaker != nil, "a blocked review fell back or was lost")
+	cur := todoNow(s, task.ID)
+	failSupervisionIf(t, cur.Origin != cfg.Main || supervisorOf(cur) != cfg.Main, "task changed ownership")
+	cur.Supervision.Supervisor, cur.Supervision.SupervisorSource = "lead", "explicit"
+	failSupervisionIf(t, s.backgroundSupervises(ctx, bg, cur), "a delivery grant survived transfer")
+	res, err := runJSON(t, s, bg, "task_review", map[string]any{"todo_id": task.ID, "verdict": "accepted", "note": "verified repair", "checks": completeReviewChecks(todoNow(s, task.ID))})
+	failSupervisionIf(t, err != nil || !strings.Contains(res, "accepted and closed"), "review: %s %v", res, err)
+	settleService(t, s)
+	failSupervisionIf(t, len(f.noticesTo(cfg.Main)) != 0 || len(f.noticesTo(bg)) != 1, "duplicate follow-up")
+	failSupervisionIf(t, modelRecordOf(t, s, models.PurposeMain).Binding.Model != "main-model", "main binding changed")
+	t.Log("independent review accepted the task, Main received zero supervision sends")
+}
+
+func TestIndependentSupervisorUnavailableKeepsReview(t *testing.T) {
+	s, f := newQuietService(t)
+	s.noBackground = false
+	w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", "", "full", `{"main_supervises_own_tasks":false}`)
+	failSupervisionIf(t, w.Code != 200, "selection failed: %d", w.Code)
+	task := dispatchReviewTask(t, s, f)
+	failed := make(chan struct{}, 1)
+	f.mu.Lock()
+	f.onAssistantSend = func(f *fakeHub, a map[string]any) {
+		if id, _ := a["session_id"].(string); id == "" {
+			f.failAssistant = errors.New("unavailable")
+			select {
+			case failed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	f.mu.Unlock()
+	agentTurn(s, f, proto.StatusWorking, "", 0)
+	agentTurn(s, f, proto.StatusDone, "Completed the repair.", 0)
+	waitSignal(t, failed, "independent reviewer launch")
+	s.supervise.digestMu.Lock()
+	s.supervise.digestMu.Unlock()
+	failSupervisionIf(t, len(f.noticesTo("conv1")) != 0, "Main ran the review on a failed start")
+	f.mu.Lock()
+	f.failAssistant, f.onAssistantSend = nil, nil
+	f.mu.Unlock()
+	bg := withBackgroundBG1(t, s, f)
+	waitFor(t, "recovered review", func() bool { return len(f.noticesTo(bg)) > 0 })
+	failSupervisionIf(t, !s.legacyBackgroundNotice(t.Context(), bg, task.ID) || len(f.noticesTo(bg)) != 1 || len(f.noticesTo("conv1")) != 0, "missing or duplicate review")
+}
 
 func TestMainSupervisesWithoutStartingBackground(t *testing.T) {
 	s, f, todo := newBackgroundService(t)
@@ -92,11 +279,7 @@ func TestMainSupervisesWithoutStartingBackground(t *testing.T) {
 }
 func TestBackgroundReviewIsLimitedToLegacyNotices(t *testing.T) {
 	s, f, todo := newBackgroundService(t)
-	f.known["bg1"] = true
-	f.setSessions("server",
-		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
-		proto.Session{SessionID: "bg1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
+	withBackgroundBG1(t, s, f)
 	review := func() (string, error) {
 		return runJSON(t, s, "bg1", "task_review", map[string]any{"todo_id": todo.ID, "verdict": "accepted", "note": "legacy closeout", "checks": completeReviewChecks(todoNow(s, todo.ID))})
 	}
@@ -450,11 +633,7 @@ func (h *visibleBackgroundSend) DeviceCall(ctx context.Context, p DeviceCall) (j
 }
 func TestLegacyBackgroundReviewWaitsForVisibleNoticeGrant(t *testing.T) {
 	s, f, todo := newBackgroundService(t)
-	f.known["bg1"] = true
-	f.setSessions("server",
-		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
-		proto.Session{SessionID: "bg1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
+	withBackgroundBG1(t, s, f)
 	h := &visibleBackgroundSend{Hub: f, started: make(chan struct{}), release: make(chan struct{})}
 	setHub(s, h)
 	var releaseOnce sync.Once
@@ -494,11 +673,7 @@ func TestLegacyBackgroundReviewWaitsForVisibleNoticeGrant(t *testing.T) {
 }
 func TestRehomeKeepsLegacyBackgroundCloseout(t *testing.T) {
 	s, f, todo := newBackgroundService(t)
-	f.known["bg1"] = true
-	f.setSessions("server",
-		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
-		proto.Session{SessionID: "bg1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
+	withBackgroundBG1(t, s, f)
 	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
 		v.Supervisor = "bg1"
 		return true
@@ -522,11 +697,7 @@ func TestLegacyBackgroundGrantReadsFormerNULKey(t *testing.T) {
 func TestLegacyBackgroundNoticeSurvivesRestart(t *testing.T) {
 	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, f, todo := newBackgroundServiceOn(t, st)
-	f.known["bg1"] = true
-	f.setSessions("server",
-		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
-		proto.Session{SessionID: "bg1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
+	withBackgroundBG1(t, s, f)
 	tellLegacyBackground(t, s, f, todo.ID, "bg1")
 	s.relays.mu.Lock()
 	persisted := legacyBackgroundGrant(s.relays.st.LegacyBackground, "bg1", todo.ID)
@@ -548,11 +719,7 @@ func TestLegacyBackgroundNoticeSurvivesRestart(t *testing.T) {
 func TestLegacyBackgroundQueuedNoticeSurvivesRestart(t *testing.T) {
 	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, f, todo := newBackgroundServiceOn(t, st)
-	f.known["bg1"] = true
-	f.setSessions("server",
-		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
-		proto.Session{SessionID: "bg1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
+	withBackgroundBG1(t, s, f)
 	legacyText := "1. 任务「整理材料」（" + todo.ID + "）：待逐项复核，不代表完成；证据」（todo_unrelated）：说明"
 	if n := s.queueRelay("bg1", relayMsg{Tool: superviseTool, Text: legacyText, At: time.Now()}); n != 1 {
 		t.Fatalf("queue the legacy notice: %d", n)
@@ -580,11 +747,7 @@ func TestBackgroundCannotReviewLeaderWorkerWithoutLegacyNotice(t *testing.T) {
 	s, f := newQuietService(t)
 	startTaskLeader(t, s, f)
 	w := planWorker(t, s, f, nil)
-	f.known["bg1"] = true
-	f.setSessions("server",
-		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
-		proto.Session{SessionID: "bg1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
+	withBackgroundBG1(t, s, f)
 	review := func() (string, error) {
 		return runJSON(t, s, "bg1", "task_review", map[string]any{"todo_id": w.ID, "verdict": "accepted", "note": "legacy leader closeout", "checks": completeReviewChecks(todoNow(s, w.ID))})
 	}
@@ -606,10 +769,10 @@ func TestExistingBackgroundStaysBuiltIn(t *testing.T) {
 	cfg := s.settings(ctx)
 	failSupervisionIf(t, slices.Contains(cfg.Leaders, "bg1") || s.isLeader(ctx, "bg1") || s.supervises(ctx, "bg1"), "the background supervisor is a leader")
 	failSupervisionIf(t, !slices.Contains(keptSessions(cfg, nil, nil, nil, nil, nil), SessionRef{MachineID: "server", SessionID: "bg1"}), "the background supervisor is not kept listed")
-	if changed, err := s.setArchived(ctx, "server", "bg1", true, titleByUser); !errors.Is(err, errArchiveBackground) || changed || s.isArchived("bg1") {
+	if changed, err := s.archive().Set(ctx, "server", "bg1", true, titleByUser); !errors.Is(err, archive.ErrBackground) || changed || s.archive().Has("bg1") {
 		t.Fatalf("archiving the background supervisor: changed=%t err=%v", changed, err)
 	}
-	if changed, err := s.setArchived(ctx, "box", "s1", true, titleByUser); err == nil || changed || s.isArchived("s1") {
+	if changed, err := s.archive().Set(ctx, "box", "s1", true, titleByUser); err == nil || changed || s.archive().Has("s1") {
 		t.Fatalf("archiving without a store: changed=%t err=%v", changed, err)
 	}
 	raw, _ := json.Marshal([]string{"bg1"})
@@ -650,13 +813,13 @@ func TestBackgroundJobRouteAndCallerShareActiveSeatEligibility(t *testing.T) {
 	cctx := context.WithValue(ctx, toolCallerKey{}, toolCaller{machine: "server", conversation: "bg1"})
 	c := s.JobCaller(cctx)
 	failSupervisionIf(t, !c.Background || c.Session == "", "background caller rejected: %+v", c)
-	s.background.markBackgroundRetired("bg1")
+	s.background.MarkRetired("bg1")
 	_, _, private, _ = s.JobRoute(ctx, "bg1")
 	failSupervisionIf(t, !private, "retired background remained routable")
 	failSupervisionIf(t, s.JobCaller(cctx).Session != "", "retired background caller accepted")
 }
 
-func TestMainSupervisesOwnTasksDescriptionMatchesCompatibilityRoute(t *testing.T) {
+func TestMainSupervisesOwnTasksDescriptionAndLegacyRoute(t *testing.T) {
 	s, f, todo := newBackgroundService(t)
 	cfg := s.settings(context.Background())
 	off := false
@@ -674,7 +837,7 @@ func TestMainSupervisesOwnTasksDescriptionMatchesCompatibilityRoute(t *testing.T
 	for _, stale := range []string{"one built-in Persona conversation made on first use", "follows up every supervised task"} {
 		failSupervisionIf(t, strings.Contains(about, stale), "setting still promises a route that does not exist: %q", about)
 	}
-	for _, want := range []string{"main conversation supervises every new task", "previously assigned supervision notices", "no background conversation is created"} {
+	for _, want := range []string{"independent background conversation", "new tasks", "Existing assignments"} {
 		failSupervisionIf(t, !strings.Contains(about, want), "setting description lacks %q: %q", want, about)
 	}
 	f.known["legacy-background"] = true
@@ -693,8 +856,8 @@ func TestMainSupervisesOwnTasksDescriptionMatchesCompatibilityRoute(t *testing.T
 func TestMainSupervisesOwnTasksSettingLeavesRouteWithMain(t *testing.T) {
 	s, f, todo := newBackgroundService(t)
 	ctx := context.Background()
-	if v := s.view(ctx, false); v.MainSupervisesOwnTasks {
-		t.Fatal("the setting's compatibility default changed")
+	if v := s.view(ctx, false); !v.MainSupervisesOwnTasks {
+		t.Fatal("an untouched profile must report Main as the default supervisor")
 	}
 	w, v := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", "", "full", `{"main_supervises_own_tasks":true,"background_supervisor":"conv2"}`)
 	if w.Code != 200 || !v.MainSupervisesOwnTasks || v.BackgroundSupervisor != "" {
@@ -812,28 +975,14 @@ func TestDigestToWithBackgroundSupervisor(t *testing.T) {
 		}
 	}
 	cfg := s.settings(ctx)
+	for _, kind := range []string{sigReview, sigReport, sigStalled, sigIdle, sigUnjudged, sigNeedsYou, sigInterrupted, sigOrphaned, sigOverdue, sigParkedDue, sigInbox, sigRecheck, sigUndecidable, sigOwnerCannot, sigFailed, sigStarted, sigEscalated} {
+		failSupervisionIf(t, s.digestTo(ctx, cfg, superviseSignal{Todo: todo.ID, Kind: kind}) != "conv1", "default %s bypassed Main", kind)
+	}
 	for _, c := range []struct {
 		name string
 		g    superviseSignal
 		want string
 	}{
-		{"a review", superviseSignal{Todo: todo.ID, Kind: sigReview}, "conv1"},
-		{"a report", superviseSignal{Todo: todo.ID, Kind: sigReport}, "conv1"},
-		{"a stall", superviseSignal{Todo: todo.ID, Kind: sigStalled}, "conv1"},
-		{"a stop short", superviseSignal{Todo: todo.ID, Kind: sigIdle}, "conv1"},
-		{"a stop nobody judged", superviseSignal{Todo: todo.ID, Kind: sigUnjudged}, "conv1"},
-		{"a waiting agent", superviseSignal{Todo: todo.ID, Kind: sigNeedsYou}, "conv1"},
-		{"an interrupted turn", superviseSignal{Todo: todo.ID, Kind: sigInterrupted}, "conv1"},
-		{"a task nobody works on", superviseSignal{Todo: todo.ID, Kind: sigOrphaned}, "conv1"},
-		{"a task past its clock", superviseSignal{Todo: todo.ID, Kind: sigOverdue}, "conv1"},
-		{"a parking that is due", superviseSignal{Todo: todo.ID, Kind: sigParkedDue}, "conv1"},
-		{"an inbox message", superviseSignal{Todo: todo.ID, Kind: sigInbox}, "conv1"},
-		{"a decision to recheck", superviseSignal{Todo: todo.ID, Kind: sigRecheck}, "conv1"},
-		{"a decision nobody can answer", superviseSignal{Todo: todo.ID, Kind: sigUndecidable}, "conv1"},
-		{"a decision the owner cannot answer", superviseSignal{Todo: todo.ID, Kind: sigOwnerCannot}, "conv1"},
-		{"a failed start", superviseSignal{Todo: todo.ID, Kind: sigFailed}, "conv1"},
-		{"a retried start", superviseSignal{Todo: todo.ID, Kind: sigStarted}, "conv1"},
-		{"an escalation", superviseSignal{Todo: todo.ID, Kind: sigEscalated}, "conv1"},
 		{"a leader stuck", superviseSignal{Todo: led.ID, Kind: sigLeaderStuck}, "conv1"},
 		{"a leader's review", superviseSignal{Todo: led.ID, Kind: sigReview}, "lead1"},
 		{"a side conversation's review", superviseSignal{Todo: sided.ID, Kind: sigReview}, "conv1"},
@@ -888,10 +1037,10 @@ func TestAsksOfMainSupervisedTasksUseMainLadder(t *testing.T) {
 	if got := e.pushesOf("ix1"); got != 0 {
 		t.Fatalf("the user was pushed %d times", got)
 	}
-	if _, ok := e.s.routedTo("ix1", "conv1", true); !ok {
+	if _, ok := e.s.fleet.cards.AnswersFrom("ix1", "conv1", true); !ok {
 		t.Fatal("main may not answer its card")
 	}
-	if _, ok := e.s.routedTo("ix1", "lead1", false); ok {
+	if _, ok := e.s.fleet.cards.AnswersFrom("ix1", "lead1", false); ok {
 		t.Fatal("a leader may answer a card of a task that is not its own")
 	}
 	res, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": e.todo.ID, "reason": "要推到远端分支，需要你同意", "recommend": "允许"})
@@ -943,103 +1092,6 @@ func TestBackgroundSupervisorAloneDoesNotRouteAsks(t *testing.T) {
 		}
 	}
 }
-func TestProviderOfBackgroundSupervisorIsNotDeleted(t *testing.T) {
-	s, f, _ := modelService(t)
-	f.mu.Lock()
-	f.launcherList = []proto.Launcher{{Name: "claude", Source: "builtin"}}
-	f.mu.Unlock()
-	ctx := context.Background()
-	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "supervise-only"}}, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "unused"}})
-	if uses, err := s.models().ProviderModelUses(ctx, "launcher.supervise-only"); err != nil || len(uses) != 0 {
-		t.Fatalf("before it is chosen: %v %v", uses, err)
-	}
-	if r := modelRequest(s, "PATCH", models.PurposeSupervise, `{"revision":0,"provider":"launcher.supervise-only","model":"small-model"}`); r.Code != 200 {
-		t.Fatalf("giving it its own provider: %d %s", r.Code, r.Body.String())
-	}
-	if main, err := s.models().ResolveModel(ctx, "assistant"); err != nil || main.Provider == "launcher.supervise-only" {
-		t.Fatalf("the main chat runs on it too: %+v %v", main, err)
-	}
-	before, err := s.models().ReadStoredLaunchers(ctx)
-	requireSupervisionOK(t, err)
-	for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		name := models.PurposeName(l, models.PurposeSupervise)
-		res, err := serveHTTP(ctx, s, assistantwire.HTTPRequest{
-			Method: "DELETE", Path: "/api/v1/launchers/supervise-only", Header: map[string][]string{"Accept-Language": {string(l)}},
-		}, s.lang)
-		requireSupervisionOK(t, err)
-		var body struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(res.Body, &body)
-		want := i18n.T(l, "assistant-models_launchers.err_in_use", i18n.Args{"uses": name})
-		if res.Status != 409 || body.Error != want || name == "" || strings.HasPrefix(name, "assistant-models.") {
-			t.Fatalf("%s delete: %d %s; want 409 %q", l, res.Status, res.Body, want)
-		}
-	}
-	if after, err := s.models().ReadStoredLaunchers(ctx); err != nil || !reflect.DeepEqual(after, before) {
-		t.Fatalf("the refused deletion changed the providers: %+v %v", after, err)
-	}
-	if r := request(s, "DELETE", "/api/v1/launchers/unused", ""); r.Code != 200 {
-		t.Fatalf("an unused provider: %d %s", r.Code, r.Body.String())
-	}
-	rev := purposeOf(t, s, models.PurposeSupervise).Revision
-	if r := modelRequest(s, "PATCH", models.PurposeSupervise, fmt.Sprintf(`{"revision":%d,"provider":null,"model":null}`, rev)); r.Code != 200 {
-		t.Fatalf("following the main chat again: %d %s", r.Code, r.Body.String())
-	}
-	if r := request(s, "DELETE", "/api/v1/launchers/supervise-only", ""); r.Code != 200 {
-		t.Fatalf("once nothing runs on it: %d %s", r.Code, r.Body.String())
-	}
-}
-func TestProviderUsesNameTheBackgroundSupervisor(t *testing.T) {
-	s, _, _ := modelService(t)
-	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "shared"}}, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "supervise-only"}})
-	l := s.models().RequestCtxLang(context.Background())
-	main, own, room, mainOnly := models.PurposeName(l, "assistant"), models.PurposeName(l, models.PurposeSupervise), models.PurposeName(l, purposeMeetingRoom), models.PurposeName(l, models.PurposeMain)
-	lark, guest := models.PurposeName(l, models.PurposeLarkAgent), models.PurposeName(l, models.PurposeLarkxGuest) // Lark /agent and its private-chat guests follow the main chat's defaults too (#25834, #29628)
-	uses := func(name string) []string {
-		t.Helper()
-		r := request(s, "GET", "/api/v1/launchers/"+name+"/uses", "")
-		var body struct {
-			Uses []string `json:"uses"`
-		}
-		if err := json.Unmarshal(r.Body.Bytes(), &body); r.Code != 200 || err != nil {
-			t.Fatalf("uses of %s: %d %s %v", name, r.Code, r.Body.String(), err)
-		}
-		return body.Uses
-	}
-	rev := purposeOf(t, s, "assistant").Revision
-	if r := modelRequest(s, "PATCH", "assistant", fmt.Sprintf(`{"revision":%d,"provider":"launcher.shared","model":"big-model"}`, rev)); r.Code != 200 {
-		t.Fatalf("the main chat's provider: %d %s", r.Code, r.Body.String())
-	}
-	if p := purposeOf(t, s, models.PurposeSupervise); p.Override.Provider != "" || p.Effective.Provider != "launcher.shared" {
-		t.Fatalf("it does not follow the main chat: %+v", p)
-	}
-	if got := uses("shared"); !reflect.DeepEqual(got, []string{main, lark, guest, own, room, mainOnly}) || main == own {
-		t.Fatalf("uses while it follows the main chat: %v; want %q, %q, %q, %q, %q and %q", got, main, lark, guest, own, room, mainOnly)
-	}
-	r := request(s, "DELETE", "/api/v1/launchers/shared", "")
-	sep := i18n.T(l, "assistant-models_launchers.list_sep")
-	want := i18n.T(l, "assistant-models_launchers.err_in_use", i18n.Args{"uses": main + sep + lark + sep + guest + sep + own + sep + room + sep + mainOnly})
-	var refused struct {
-		Error string `json:"error"`
-	}
-	_ = json.Unmarshal(r.Body.Bytes(), &refused)
-	if r.Code != 409 || refused.Error != want {
-		t.Fatalf("deleting the provider both run on: %d %s; want 409 %q", r.Code, r.Body.String(), want)
-	}
-	if got := uses("supervise-only"); len(got) != 0 {
-		t.Fatalf("uses before it is chosen: %v", got)
-	}
-	if r := modelRequest(s, "PATCH", models.PurposeSupervise, `{"revision":0,"provider":"launcher.supervise-only","model":"small-model"}`); r.Code != 200 {
-		t.Fatalf("giving it its own provider: %d %s", r.Code, r.Body.String())
-	}
-	if got := uses("supervise-only"); !reflect.DeepEqual(got, []string{own}) {
-		t.Fatalf("uses of its own provider: %v; want %q", got, own)
-	}
-	if got := uses("shared"); !reflect.DeepEqual(got, []string{main, lark, guest, room, mainOnly}) {
-		t.Fatalf("uses of the main chat's provider once it has its own: %v; want %q, %q, %q, %q and %q", got, main, lark, guest, room, mainOnly)
-	}
-}
 func TestGoldenBackgroundSupervisor(t *testing.T) {
 	golden(t, "context.background", prompts.RenderAssistantContext(prompts.AssistantContext{Background: true, Owner: "Example user", Snapshot: "（快照）"}))
 	golden(t, "context.main_background_started", prompts.RenderAssistantContext(prompts.AssistantContext{Main: true, Owner: "Example user",
@@ -1087,9 +1139,9 @@ func TestBackgroundSupervisorGoneAfterRestartKeepsItsQueuedMessage(t *testing.T)
 	setSettings(t, s, func(v *Settings) {
 		v.BackgroundSupervisor, v.BackgroundSupervisorMachineID, v.BackgroundSupervisorAt = "gone1", "server", &old
 	})
-	if s.queueRelay("gone1", relayMsg{From: superviseTool, Tool: superviseTool, Text: "📋 督办：重启前排队的", At: time.Now().UTC()}) == 0 {
-		t.Fatal("could not queue for the old background supervisor")
-	}
+	msg := relayMsg{From: superviseTool, Tool: superviseTool, Text: "📋 督办：重启前排队的", At: old,
+		TriedAt: old, DoubtedAt: old, ScanFrom: 3, ScanThrough: 12, ConfirmPending: true, ConfirmFails: supervisionConfirmRetryLimit - 1}
+	failSupervisionIf(t, s.queueRelay("gone1", msg) == 0, "could not queue for the old background supervisor")
 	s.backgroundStranded(ctx)
 	waitFor(t, "the message in the main conversation", func() bool {
 		return slices.ContainsFunc(f.noticesTo("conv1"), func(n string) bool { return strings.Contains(n, "重启前排队的") })

@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,11 @@ import (
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// shiftTab is the press that moves a Claude Code to its next permission mode, as herdr is sent it.
+func shiftTab(pane string) string {
+	return call("pane.send_text", map[string]any{"pane_id": pane, "text": "\x1b[Z"})
+}
 
 func TestPlanThenCardApprovalUsesRecordedMode(t *testing.T) {
 	for _, tc := range []struct {
@@ -98,7 +104,6 @@ func TestPlanThenOfAndFlags(t *testing.T) {
 
 func TestDispatchReadonlyPreToolExecutionGuard(t *testing.T) {
 	n := codexTestNode(t)
-	n.state.put("ro-1", sessionState{Launcher: "claude", Cwd: "/work/repo", DispatchReadonly: true})
 	for _, tc := range []struct {
 		tool, cmd string
 		ro, want  bool
@@ -106,16 +111,16 @@ func TestDispatchReadonlyPreToolExecutionGuard(t *testing.T) {
 		{"Bash", "echo x > /work/repo/out.txt", true, true}, {"Bash", "git status", true, false},
 		{"Write", "", true, true}, {"ExitPlanMode", "", true, true}, {"Bash", "echo x > /work/repo/out.txt", false, false},
 	} {
-		n.state.update("ro-1", func(v *sessionState) bool { v.DispatchReadonly = tc.ro; return true })
+		n.state.delete("ro-1") // a record stays read-only while it lasts
+		n.state.put("ro-1", sessionState{Launcher: "claude", Cwd: "/work/repo", DispatchReadonly: tc.ro})
 		raw, _ := json.Marshal(map[string]any{"command": tc.cmd})
 		if dec, blocked := n.dispatchReadonlyDecision(context.Background(), sockRequest{}, hookInput{HookEventName: "PreToolUse", SessionID: "ro-1", ToolName: tc.tool, Cwd: "/work/repo", ToolInput: raw}); blocked != tc.want || (blocked && dec == nil) {
 			t.Fatalf("%+v blocked=%v dec=%v", tc, blocked, dec)
 		}
 	}
 	var cleared sessionState
-	keepClearMetadata(context.WithValue(context.Background(), sessionClearKey{}, &sessionClearLaunch{previous: sessionState{DispatchReadonly: true}}), &cleared)
-	if !cleared.DispatchReadonly {
-		t.Fatal("keepClearMetadata dropped DispatchReadonly")
+	if cleared.inheritCleared(&sessionClearLaunch{previous: sessionState{DispatchReadonly: true}}); !cleared.DispatchReadonly {
+		t.Fatal("Clear Context dropped DispatchReadonly")
 	}
 }
 
@@ -136,7 +141,7 @@ func TestPlanThenAfterTerminalMovesToTheRecordedMode(t *testing.T) {
 	f.reset()
 	n.planAfterTerminal(sidA, nil)
 	waitWithin(t, 3*time.Second, "the recorded mode", func() bool { mode, _ := n.modesOf(sidA); return mode == "acceptEdits" })
-	if got := strings.Join(f.trace(), "\n"); !strings.Contains(got, sendKeys("w1:p1", "shift+tab")) {
+	if !slices.Contains(f.trace(), shiftTab("w1:p1")) {
 		t.Fatalf("no key pressed: %v", f.trace())
 	}
 }
@@ -155,10 +160,8 @@ func TestPlanThenAfterTerminalLeavesAlone(t *testing.T) {
 	timer := time.NewTimer(planThenWatch + 200*time.Millisecond)
 	defer timer.Stop()
 	<-timer.C
-	for _, c := range f.trace() {
-		if strings.Contains(c, "shift+tab") {
-			t.Fatalf("a key was pressed: %v", f.trace())
-		}
+	if got := f.trace("pane.send_keys", "pane.send_text"); len(got) != 0 {
+		t.Fatalf("a key was pressed: %v", got)
 	}
 }
 
@@ -174,10 +177,8 @@ func TestPlanThenWatchStopsWhenTheCardAnswers(t *testing.T) {
 	timer := time.NewTimer(planThenWatch + 100*time.Millisecond)
 	defer timer.Stop()
 	<-timer.C
-	for _, c := range f.trace() {
-		if strings.Contains(c, "shift+tab") {
-			t.Fatalf("a key was pressed after the card answered: %v", f.trace())
-		}
+	if got := f.trace("pane.send_keys", "pane.send_text"); len(got) != 0 {
+		t.Fatalf("a key was pressed after the card answered: %v", got)
 	}
 }
 

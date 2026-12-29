@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 // Regression tests for waiting-count alignment across Overview, Main Chat, To-dos badge, visible direction rows,
 // and the sidebar "Persona chats" section header using synthetic direction fixtures.
+import { showFullSidebar } from "../test/placed-entries";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
@@ -19,6 +20,8 @@ import { conversationID } from "../lib/ids-wire";
 import { loadPages } from "../lib/lazy-page";
 import { defaultManager, resetManagerChoice } from "../lib/manager-choice";
 import { writeSidebarConversationTreeEnabled } from "../lib/sidebar-conversation-tree";
+import { resetLocalEnabledNavPages, restoreLocalEnabledNavPages } from "../lib/sidebar-display";
+import { resetSidebarPrefs, setPageShown } from "../lib/sidebar-pages";
 import { setRecentCount } from "../lib/sidebar-recent";
 import { cardWithdrawn, connect, dropSession, endInteraction, flushPushes, getState, refresh, refreshAssistant, refreshTodos, reset, subscribe, upsertSession, useStore } from "../lib/store";
 import { taskID, taskManagerID } from "../lib/task-core-wire";
@@ -74,6 +77,7 @@ const flush = async () => {
 };
 
 beforeEach(async () => {
+  showFullSidebar();
   localStorage.clear();
   FakeSocket.last = undefined;
   vi.stubGlobal("WebSocket", FakeSocket);
@@ -1785,17 +1789,26 @@ describe("sidebar waiting counts and cross-surface agreement", () => {
 
     act(() => root.render(<SidebarRail route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
+    // 4 anonymous tree tasks + 3 open plans outside visible homes (pMain, folded pVisibleRecent, truncated pTruncatedRecent) => main badge count 7.
     const railMain = [...host.querySelectorAll("[data-sidebar-rail] a")]
-      .find((link) => link.getAttribute("aria-label") === t("sidebar.main_waiting_badge_title", { count: 4 }));
+      .find((link) => link.getAttribute("aria-label") === t("sidebar.main_waiting_badge_title", { count: 7 }));
     expect(railMain).toBeDefined();
     expect(railMain?.querySelector('[data-state="working"][data-shape="arc"]')).not.toBeNull();
 
     act(() => { writeSidebarConversationTreeEnabled(false); });
     expect(railMain?.querySelector('[data-state="working"][data-shape="arc"]')).toBeNull();
-    expect(railMain?.getAttribute("aria-label")).not.toBe(t("sidebar.main_waiting_badge_title", { count: 4 }));
+    expect(railMain?.getAttribute("aria-label")).toBe(t("sidebar.main_waiting_badge_title", { count: 3 }));
+    expect(railMain?.getAttribute("aria-label")).not.toBe(t("sidebar.main_waiting_badge_title", { count: 7 }));
   });
 
   it("keeps Overview, Main Chat, To-dos, visible directions, and section header aligned at 1 when 4 internal read-only permission cards are supervisor-held", async () => {
+    restoreLocalEnabledNavPages(["home", "todos"]);
+    setPageShown("home", true);
+    setPageShown("todos", true);
+    onTestFinished(() => {
+      resetLocalEnabledNavPages();
+      resetSidebarPrefs();
+    });
     const conversations: Session[] = [
       conv("main", "Persona", "2026-11-25T10:09:00Z"),
       conv("dir-alpha", "Alpha Direction", "2026-11-25T10:08:00Z"),

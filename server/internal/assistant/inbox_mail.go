@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/mailwire"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -25,7 +27,7 @@ import (
 // new items too: they are triaged on it) and of items collected before their text was read.
 func (s *Service) collectMail(ctx context.Context, read *assistantwire.InboxMailRead) []*InboxItem {
 	b := &s.inbox
-	b.readSource("mail", "邮箱")
+	b.ReadSource("mail", "邮箱")
 	var changed []*InboxItem
 	for _, a := range read.Accounts {
 		now := time.Now()
@@ -35,15 +37,15 @@ func (s *Service) collectMail(ctx context.Context, read *assistantwire.InboxMail
 		for f := range a.Mailboxes() {
 			readBoxes[assistantwire.MailFolderKey(a.ID, f.Name)] = true
 		}
-		b.mu.Lock()
+		b.Hold()
 		var unread []*InboxItem
-		b.each(func(it *InboxItem) {
-			if it.Mail != nil && it.Mail.AccountID == a.ID && readBoxes[it.Mail.folderKey()] &&
-				it.open() && !it.Read && it.BodyOf != it.Last {
+		b.Each(func(it *InboxItem) {
+			if it.Mail != nil && it.Mail.AccountID == a.ID && readBoxes[it.Mail.FolderKey()] &&
+				it.Open() && !it.Read && it.BodyOf != it.Last {
 				unread = append(unread, it)
 			}
 		})
-		b.mu.Unlock()
+		b.Release()
 		for _, it := range unread {
 			if s.readMailBody(ctx, a, it) {
 				changed = append(changed, it)
@@ -58,13 +60,13 @@ func (s *Service) collectMail(ctx context.Context, read *assistantwire.InboxMail
 // but CSS in their first bytes). The hub reads it peeking: the mail stays unread.
 func (s *Service) readMailBody(ctx context.Context, a assistantwire.InboxMailAccount, it *InboxItem) bool {
 	b := &s.inbox
-	b.mu.Lock()
+	b.Hold()
 	if it.Mail == nil || len(it.Mail.UIDs) == 0 {
-		b.mu.Unlock()
+		b.Release()
 		return false
 	}
 	uid, mailbox, last := it.Mail.UIDs[len(it.Mail.UIDs)-1], it.Mail.Mailbox, it.Last
-	b.mu.Unlock()
+	b.Release()
 	m, err := s.inboxMailBody(ctx, assistantwire.InboxMailRef{AccountID: a.ID, UID: uid, Mailbox: mailbox})
 	if err != nil {
 		s.logf("inbox: read mail %s/%d: %v", a.Email, uid, err)
@@ -73,10 +75,10 @@ func (s *Service) readMailBody(ctx context.Context, a assistantwire.InboxMailAcc
 	text := strings.TrimSpace(inboxview.MailPreviewText(m.Text))
 	body := clip(text, 3000)
 	truncated := body != text
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	defer b.settleRound()
-	b.roundWrite(it)
+	b.Hold()
+	defer b.Release()
+	defer b.SettleRound()
+	b.RoundWrite(it)
 	it.BodyOf = last
 	if text == "" {
 		// Nothing replaces the context: it stays the mailbox's snippet, and whether that is the whole mail is not known.
@@ -87,7 +89,7 @@ func (s *Service) readMailBody(ctx context.Context, a assistantwire.InboxMailAcc
 	it.Preview = clip(oneLine(text), 200)
 	context := fmt.Sprintf("邮箱 %s 收到的未读邮件（共 %d 封，下面是最新一封）：\n发件人：%s <%s>\n收件人：%s\n抄送：%s\n时间：%s\n主题：%s\n\n%s",
 		a.Email, len(it.Mail.UIDs), m.From.Name, m.From.Email, inboxview.MailAddresses(m.To), inboxview.MailAddresses(m.Cc), m.Date, m.Subject, body)
-	b.replaceContextKeepingMergedMembers(it, context)
+	b.ReplaceContextKeepingMergedMembers(it, context)
 	return true
 }
 
@@ -95,11 +97,11 @@ func (s *Service) readMailBody(ctx context.Context, a assistantwire.InboxMailAcc
 // window, under b.mu: read, and done unless it needs the user. An FYI conclusion is still waiting for Got it: the
 // source is read, but the card is never filed before that explicit confirmation (#5471).
 func (b *inboxBook) mailReadElsewhere(it *InboxItem, now time.Time) {
-	b.roundWrite(it)
+	b.RoundWrite(it)
 	it.Read = true
-	g := currentSuggestion(it)
-	if it.canFileOnRead() && (g == nil || g.Kind != SuggestConclusion) {
-		b.file(it, now, "read")
+	g := record.CurrentSuggestion(it)
+	if it.CanFileOnRead() && (g == nil || g.Kind != SuggestConclusion) {
+		b.File(it, now, "read")
 	}
 }
 
@@ -107,7 +109,7 @@ func (b *inboxBook) mailReadElsewhere(it *InboxItem, now time.Time) {
 // replied from a mail client) and no unread mail of the thread came after that one, whatever its tier, under b.mu. An
 // item its processing conversation handles or that has a suggestion is left to that. Reports whether it filed the item.
 func (b *inboxBook) mailAnswered(it *InboxItem, list, unseen []assistantwire.InboxMailSummary, now time.Time) bool {
-	if it.Mail == nil || !it.open() || it.handled() || currentSuggestion(it) != nil {
+	if it.Mail == nil || !it.Open() || it.Handled() || record.CurrentSuggestion(it) != nil {
 		return false
 	}
 	var answered uint32
@@ -120,10 +122,10 @@ func (b *inboxBook) mailAnswered(it *InboxItem, list, unseen []assistantwire.Inb
 	if answered == 0 || it.SettledOf == evidence || slices.ContainsFunc(unseen, func(m assistantwire.InboxMailSummary) bool { return m.UID > answered }) {
 		return false // nothing answered, reopened by hand after being filed on this answer, or newer mail came since
 	}
-	b.roundWrite(it)
+	b.RoundWrite(it)
 	b.noteSelfReplied(it, now)
 	it.Read = true
-	it.done(now, "replied")
+	it.Done(now, "replied")
 	it.SettledOf = evidence
 	return true
 }
@@ -158,13 +160,13 @@ func mailThreads(msgs []assistantwire.InboxMailSummary, stay map[uint32]bool) it
 // applyMail turns one account's latest pages into items: unseen messages grouped by folder and thread, and mail that
 // was already read when the inbox first saw it as items read and done (mailReadOnArrival).
 func (b *inboxBook) applyMail(a assistantwire.InboxMailAccount, msgs []assistantwire.InboxMailSummary, now time.Time) []*InboxItem {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	defer b.settleRound()
+	b.Hold()
+	defer b.Release()
+	defer b.SettleRound()
 	byFolder := map[string][]*InboxItem{}
-	b.each(func(it *InboxItem) {
+	b.Each(func(it *InboxItem) {
 		if it.Mail != nil && it.Mail.AccountID == a.ID {
-			key := it.Mail.folderKey()
+			key := it.Mail.FolderKey()
 			byFolder[key] = append(byFolder[key], it)
 		}
 	})
@@ -181,9 +183,9 @@ func (b *inboxBook) applyMail(a assistantwire.InboxMailAccount, msgs []assistant
 func (b *inboxBook) applyMailFolder(a assistantwire.InboxMailAccount, f assistantwire.InboxMailFolder, key string, items []*InboxItem, now time.Time) []*InboxItem {
 	baseline, since, generation := b.mailBaseline(key, f)
 	source := InboxMail{AccountID: a.ID, Mailbox: f.Name, Generation: generation}
-	index := &threadIndex{by: map[string][]*InboxItem{}, key: func(it *InboxItem) (string, bool) {
+	index := ledger.NewThreads(func(it *InboxItem) (string, bool) {
 		return it.Mail.Thread, it.Mail.Generation == generation
-	}}
+	}, nil)
 	var changed []*InboxItem
 	previous := make(map[string]bool)
 	for _, it := range items {
@@ -192,14 +194,14 @@ func (b *inboxBook) applyMailFolder(a assistantwire.InboxMailAccount, f assistan
 		}
 		if it.Mail.Generation < generation && len(it.Mail.UIDs) != 0 {
 			// Old UIDs can now target unrelated mail. Preserve the history and invalidate the targets.
-			b.roundWrite(it)
+			b.RoundWrite(it)
 			it.Mail.UIDs = []uint32{}
-			if it.open() {
+			if it.Open() {
 				b.mailReadElsewhere(it, now)
 			}
 			changed = append(changed, it)
 		}
-		index.file(it)
+		index.File(it)
 	}
 	msgs := inboxreconcile.WithoutMailReplays(f.Messages, previous)
 	superseded, stay := b.supersedeSubjectless(index, msgs, now)
@@ -216,7 +218,7 @@ func (b *inboxBook) applyMailFolder(a assistantwire.InboxMailAccount, f assistan
 				seen = append(seen, m)
 			}
 		}
-		open, done := index.openFor(t)
+		open, done := index.OpenFor(t)
 		if open == nil && done != nil {
 			last, _ := strconv.ParseUint(done.Last, 10, 32)
 			older := func(m assistantwire.InboxMailSummary) bool { return uint64(m.UID) <= last }
@@ -226,11 +228,9 @@ func (b *inboxBook) applyMailFolder(a assistantwire.InboxMailAccount, f assistan
 		// Mail the thread's other items hold (a done one still unread on the server, an older one moved back) is
 		// theirs: it does not come into the open one too, counted twice (#3796).
 		held := map[uint32]bool{}
-		for _, it := range index.by[t] {
-			if k, ok := index.key(it); ok && k == t && it != open {
-				for _, uid := range it.Mail.UIDs {
-					held[uid] = true
-				}
+		for _, it := range index.Others(t, open) {
+			for _, uid := range it.Mail.UIDs {
+				held[uid] = true
 			}
 		}
 		if len(held) > 0 {
@@ -259,17 +259,17 @@ func (b *inboxBook) applyMailFolder(a assistantwire.InboxMailAccount, f assistan
 		var prev inboxSeen
 		if it != nil {
 			prev = seenOf(it)
-			b.roundWrite(it)
+			b.RoundWrite(it)
 		}
 		if it == nil {
-			it = source.item(t, unseen[0].UID)
+			it = source.Item(t, unseen[0].UID)
 			it.StartedAt, _ = time.Parse(time.RFC3339, unseen[0].Date)
-			b.roundNew(it)
-			index.note(it)
+			b.RoundNew(it)
+			index.Note(it)
 		}
 		fillMail(it, a, unseen)
 		it.Read = false
-		b.replaceContextKeepingMergedMembers(it, mailContext(a, unseen, false))
+		b.ReplaceContextKeepingMergedMembers(it, mailContext(a, unseen, false))
 		b.noteReceived(it, prev, inboxview.MailMessages(unseen, prev.uids, chainMessageText))
 		if open == nil {
 			b.add("mail", it)
@@ -277,33 +277,6 @@ func (b *inboxBook) applyMailFolder(a assistantwire.InboxMailAccount, f assistan
 		changed = append(changed, it)
 	}
 	return changed
-}
-
-func (m *InboxMail) folderKey() string { return assistantwire.MailFolderKey(m.AccountID, m.Mailbox) }
-
-func (m InboxMail) item(thread string, first uint32) *InboxItem {
-	scope := m.folderKey()
-	if m.Generation != 0 {
-		scope += fmt.Sprintf(":e:%d", m.Generation)
-	}
-	m.Thread = thread
-	return &InboxItem{ID: fmt.Sprintf("mail:%s:%s:%d", scope, thread, first), Source: "mail", Kind: KindMail,
-		Account: m.AccountID, Mail: &m}
-}
-
-// followMerged replaces the preview only for a strictly newer member.
-func (it *InboxItem) sourcePreview() string {
-	return inboxview.SourcePreview(it.Preview, it.sourcePreviewFromMail)
-}
-
-func (it *InboxItem) sourcePreviewFromMail() bool {
-	for i := range it.Chain {
-		e := &it.Chain[i]
-		if e.Kind == ChainReceived && !e.At.IsZero() && e.At.Equal(it.UpdatedAt) {
-			return it.receivedMail(e)
-		}
-	}
-	return it.Mail != nil || it.Source == "mail"
 }
 
 // fillMail sets what a mail item shows and holds from its mails (oldest first, at least one).
@@ -334,19 +307,19 @@ func fillMail(it *InboxItem, a assistantwire.InboxMailAccount, msgs []assistantw
 // mail is never missing from the inbox, but it is no push, no unread and nothing in "Needs you". No model is asked
 // about it: it has its rule tier, as filed. Under b.mu.
 func (b *inboxBook) mailReadOnArrival(a assistantwire.InboxMailAccount, source InboxMail, t string, seen []assistantwire.InboxMailSummary,
-	index *threadIndex, now time.Time) *InboxItem {
-	it := source.item(t, seen[0].UID)
+	index *ledger.Threads, now time.Time) *InboxItem {
+	it := source.Item(t, seen[0].UID)
 	it.StartedAt, _ = time.Parse(time.RFC3339, seen[0].Date)
 	b.add("mail", it)
-	b.roundNew(it)
-	index.note(it)
+	b.RoundNew(it)
+	index.Note(it)
 	fillMail(it, a, seen)
 	it.Read = true
 	it.Context = mailContext(a, seen, true)
 	it.Tier, it.Reason = b.ruleTier(it), b.byRules()
 	it.TriagedAt, it.TriageRev = it.Last, inboxTriageRev
 	b.noteReceived(it, inboxSeen{}, inboxview.MailMessages(seen, nil, chainMessageText))
-	b.file(it, now, "read")
+	b.File(it, now, "read")
 	return it
 }
 
@@ -393,8 +366,8 @@ func (s *Service) loadMailBaselines(ctx context.Context) bool {
 		return false
 	}
 	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.Hold()
+	defer b.Release()
 	if kept == nil {
 		kept = map[string]uint32{}
 	}
@@ -407,23 +380,23 @@ func (s *Service) loadMailBaselines(ctx context.Context) bool {
 // next round (until then a restart sets it again, a little later).
 func (s *Service) saveMailBaselines(ctx context.Context) {
 	b := &s.inbox
-	b.mu.Lock()
+	b.Hold()
 	if !b.mailBaselinesDirty {
-		b.mu.Unlock()
+		b.Release()
 		return
 	}
 	b.mailBaselinesDirty = false
 	kept := maps.Clone(b.mailBaselines)
-	b.mu.Unlock()
+	b.Release()
 	st := s.store()
 	if st == nil {
 		return
 	}
 	if err := st.PutSetting(ctx, inboxMailBaselinesKey, kept); err != nil {
 		s.logf("inbox: mail baselines: %v", err)
-		b.mu.Lock()
+		b.Hold()
 		b.mailBaselinesDirty = true
-		b.mu.Unlock()
+		b.Release()
 	}
 }
 
@@ -443,8 +416,8 @@ var subjectlessThread = mailThread("")
 //     left alone.
 //
 // An item the owner moved back (Move back) is filed as superseded again the same way.
-func (b *inboxBook) supersedeSubjectless(index *threadIndex, msgs []assistantwire.InboxMailSummary, now time.Time) ([]*InboxItem, map[uint32]bool) {
-	open, _ := index.openFor(subjectlessThread)
+func (b *inboxBook) supersedeSubjectless(index *ledger.Threads, msgs []assistantwire.InboxMailSummary, now time.Time) ([]*InboxItem, map[uint32]bool) {
+	open, _ := index.OpenFor(subjectlessThread)
 	if open == nil {
 		return nil, nil
 	}
@@ -462,14 +435,14 @@ func (b *inboxBook) supersedeSubjectless(index *threadIndex, msgs []assistantwir
 		// keeps only that (the round lists its thread's mail, without these); one the owner has to act on, or with a
 		// draft, is left as it is.
 		var filed []*InboxItem
-		for _, it := range b.items {
-			if it == open || !it.open() || it.Mail == nil || it.Mail.folderKey() != open.Mail.folderKey() || it.Mail.Generation != open.Mail.Generation || it.Mail.Thread == subjectlessThread ||
+		for _, it := range b.Held().Items() {
+			if it == open || !it.Open() || it.Mail == nil || it.Mail.FolderKey() != open.Mail.FolderKey() || it.Mail.Generation != open.Mail.Generation || it.Mail.Thread == subjectlessThread ||
 				it.Tier == TierAction || it.Agent != nil || len(it.Mail.UIDs) == 0 ||
 				slices.ContainsFunc(it.Mail.UIDs, func(uid uint32) bool { return !stay[uid] }) {
 				continue
 			}
-			b.roundWrite(it)
-			it.done(now, "superseded")
+			b.RoundWrite(it)
+			it.Done(now, "superseded")
 			filed = append(filed, it)
 		}
 		return filed, stay
@@ -491,13 +464,13 @@ func (b *inboxBook) supersedeSubjectless(index *threadIndex, msgs []assistantwir
 	}
 	switch {
 	case moved > 0 && remain == 0:
-		b.roundWrite(open)
-		open.done(now, "superseded")
+		b.RoundWrite(open)
+		open.Done(now, "superseded")
 	case onPage > 0 && seen == onPage && !open.Read:
-		b.roundWrite(open)
+		b.RoundWrite(open)
 		open.Read = true
 		if open.Tier != "" {
-			open.done(now, "read")
+			open.Done(now, "read")
 		}
 	default:
 		return nil, nil // nothing on the page, or mail without a sender that the round keeps in it
@@ -592,14 +565,14 @@ func (s *Service) settleMailOffPage(ctx context.Context, a assistantwire.InboxMa
 		}
 		state[box] = m
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	defer b.settleRound()
+	b.Hold()
+	defer b.Release()
+	defer b.SettleRound()
 	for _, ask := range asks {
 		m, ok := state[ask.mailbox]
 		it := ask.it
 		// Asked about as it was: one that changed meanwhile (done by hand, new mail) is the next round's.
-		if !ok || b.items[it.ID] != it || !it.open() || it.Read || it.Last != ask.last || !slices.Equal(it.Mail.UIDs, ask.uids) {
+		if !ok || b.Held().Items()[it.ID] != it || !it.Open() || it.Read || it.Last != ask.last || !slices.Equal(it.Mail.UIDs, ask.uids) {
 			continue
 		}
 		if slices.ContainsFunc(ask.uids, func(uid uint32) bool { seen, there := m[uid]; return there && !seen }) {
@@ -615,9 +588,9 @@ func (s *Service) settleMailOffPage(ctx context.Context, a assistantwire.InboxMa
 // b.mu: those past the window are read elsewhere at once (changed), the others are what to ask the hub about, the
 // longest unasked first, as many as fit in one ask.
 func (b *inboxBook) mailOffPage(a assistantwire.InboxMailAccount, now time.Time) ([]*InboxItem, []mailOffPageAsk) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	defer b.settleRound()
+	b.Hold()
+	defer b.Release()
+	defer b.SettleRound()
 	type page struct {
 		threads map[string]bool
 		uids    map[uint32]bool
@@ -632,17 +605,17 @@ func (b *inboxBook) mailOffPage(a assistantwire.InboxMailAccount, now time.Time)
 		pages[assistantwire.MailFolderKey(a.ID, f.Name)] = p
 	}
 	for id := range b.mailAsked { // asked about before, and settled since
-		if it := b.items[id]; it == nil || !it.open() || it.Read {
+		if it := b.Held().Items()[id]; it == nil || !it.Open() || it.Read {
 			delete(b.mailAsked, id)
 		}
 	}
 	var changed []*InboxItem
 	var asks []mailOffPageAsk
-	for _, it := range b.items {
-		if it.Mail == nil || it.Mail.AccountID != a.ID || !it.open() || it.Read || len(it.Mail.UIDs) == 0 {
+	for _, it := range b.Held().Items() {
+		if it.Mail == nil || it.Mail.AccountID != a.ID || !it.Open() || it.Read || len(it.Mail.UIDs) == 0 {
 			continue
 		}
-		p, ok := pages[it.Mail.folderKey()]
+		p, ok := pages[it.Mail.FolderKey()]
 		if !ok || p.threads[it.Mail.Thread] || slices.ContainsFunc(it.Mail.UIDs, func(uid uint32) bool { return p.uids[uid] }) {
 			continue // skip unreadable folders and mail already settled on its own page
 		}

@@ -5,6 +5,7 @@ package usage
 
 import (
 	"cmp"
+	"math"
 	"slices"
 	"time"
 
@@ -20,19 +21,43 @@ type Tokens struct {
 	Requests   int   `json:"req"`
 }
 
-// Total is every token, cache reads included.
-func (t Tokens) Total() int64 { return t.Input + t.CacheWrite + t.CacheRead + t.Output }
-
-// add counts one bucket.
-func (t *Tokens) add(b store.Bucket) {
-	t.Input += b.Input
-	t.CacheWrite += b.CacheWrite
-	t.CacheRead += b.CacheRead
-	t.Output += b.Output
-	t.Requests += b.Requests
+// satAddInt64 adds two signed 64-bit counts, clamping at the range instead of wrapping.
+func satAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
 }
 
-// Share is one name's sums: a model, a machine or a launcher.
+// satAddInt adds two signed counts, clamping at the int range instead of wrapping.
+func satAddInt(a, b int) int {
+	if b > 0 && a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	if b < 0 && a < math.MinInt-b {
+		return math.MinInt
+	}
+	return a + b
+}
+
+// Total is every token, cache reads included, clamped at the int64 range instead of wrapping.
+func (t Tokens) Total() int64 {
+	return satAddInt64(satAddInt64(satAddInt64(t.Input, t.CacheWrite), t.CacheRead), t.Output)
+}
+
+// add counts one bucket, clamping at the integer range instead of wrapping.
+func (t *Tokens) add(b store.Bucket) {
+	t.Input = satAddInt64(t.Input, b.Input)
+	t.CacheWrite = satAddInt64(t.CacheWrite, b.CacheWrite)
+	t.CacheRead = satAddInt64(t.CacheRead, b.CacheRead)
+	t.Output = satAddInt64(t.Output, b.Output)
+	t.Requests = satAddInt(t.Requests, b.Requests)
+}
+
+// Share is one ranked group's sums. Days use the calendar date as the name.
 type Share struct {
 	Name string `json:"name"`
 	Tokens
@@ -42,6 +67,7 @@ type Share struct {
 type DayTotal struct {
 	Date string `json:"date"`
 	Tokens
+	recorded bool // distinguishes matching zero counts from a gap in the trend
 }
 
 // Filter keeps the buckets a view shows. An empty field keeps all of that kind.
@@ -59,6 +85,7 @@ func (f Filter) keeps(machine string, b store.Bucket) bool {
 // Range is one span of days ending today, with the same span before it for the comparison.
 type Range struct {
 	Days                int        // how many days, today included
+	RecordedDays        int        // distinct dates with at least one matching bucket
 	Total               Tokens     // the span's sums
 	Before              Tokens     // the span before it, for the change
 	Trend               []DayTotal // one entry per day of the span, oldest first, days with nothing included
@@ -66,9 +93,15 @@ type Range struct {
 	Machines, Launchers []Share
 }
 
+// The page uses empty strings for all names. Assistant filters can also
+// select a terminal session explicitly. Both run before any aggregation.
+type bucketFilter interface {
+	keeps(machine string, b store.Bucket) bool
+}
+
 // Summarize counts usage for the span ending today and the equally long span before it.
 // loc determines the current calendar day. f selects the buckets included in the totals, trend and rankings.
-func Summarize(st *store.State, today time.Time, days int, loc *time.Location, f Filter) Range {
+func Summarize(st *store.State, today time.Time, days int, loc *time.Location, f bucketFilter) Range {
 	if days < 1 {
 		days = 1
 	}
@@ -91,6 +124,10 @@ func Summarize(st *store.State, today time.Time, days int, loc *time.Location, f
 				continue
 			}
 			if i >= 0 {
+				if !r.Trend[i].recorded {
+					r.Trend[i].recorded = true
+					r.RecordedDays++
+				}
 				r.Total.add(b)
 				r.Trend[i].add(b)
 				add(models, b.Model, b)
@@ -103,6 +140,18 @@ func Summarize(st *store.State, today time.Time, days int, loc *time.Location, f
 	}
 	r.Models, r.Machines, r.Launchers = ranked(models), ranked(machines), ranked(launchers)
 	return r
+}
+
+// DayShares returns only dates with matching buckets, in calendar order.
+// Ranking the copy leaves the complete chart series in place.
+func (r Range) DayShares() []Share {
+	rows := make([]Share, 0, r.RecordedDays)
+	for _, day := range r.Trend {
+		if day.recorded {
+			rows = append(rows, Share{Name: day.Date, Tokens: day.Tokens})
+		}
+	}
+	return rows
 }
 
 // add counts b under name.
@@ -121,10 +170,22 @@ func ranked(m map[string]*Tokens) []Share {
 	for name, t := range m {
 		out = append(out, Share{Name: name, Tokens: *t})
 	}
-	slices.SortFunc(out, func(a, b Share) int {
-		return cmp.Or(cmp.Compare(b.Total(), a.Total()), cmp.Compare(a.Name, b.Name))
-	})
+	RankShares(out, "tokens")
 	return out
+}
+
+// RankShares orders a complete breakdown by a validated metric, then by name.
+// Group totals use the same measures as comparisons, without taking a delta.
+func RankShares(shares []Share, metric string) {
+	value := func(s Share) int64 {
+		if metric == "tokens" {
+			return s.Total()
+		}
+		return counts(s.Tokens).metric(metric)
+	}
+	slices.SortFunc(shares, func(a, b Share) int {
+		return cmp.Or(cmp.Compare(value(b), value(a)), cmp.Compare(a.Name, b.Name))
+	})
 }
 
 // dateOf is the calendar day of t in loc, at midnight UTC so day arithmetic needs no zone.

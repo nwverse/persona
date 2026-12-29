@@ -1,5 +1,40 @@
 # larkx changelog
 
+## 0.14.2 - 2026-12-29
+
+- Offer the signed-in account for ordinary Lark CLI Inbox replies when Feishu confirms the exact conversation. The sender hint explains that the reply posts as a new message. Threads and unverified destinations stay unavailable.
+
+## 0.14.1 - 2026-12-29
+
+- Mark whom each group message in an inbox item's context mentions, right after its sender: the signed-in user, everyone, or other people by name. The marks for the user and for everyone are the ones the hub's tier criteria already read. Before, a topic or opted-in group listed every mention on one neutral line, so a request to somebody else could be sorted as needing you.
+- Add the same marks to a group's main chat, where a message that mentions you carried none. Direct chats and a bot chat's main view are unchanged.
+- Tell the user from other people by account id, not by display name, so somebody with the same name is not taken for the user.
+- Keep a name in these lines, a sender's or a mentioned person's, from breaking the line or posing as a mark: colons and line breaks become spaces, full-width brackets become plain ones, and an `@` that would spell a mark is dropped. The names themselves are unchanged everywhere else.
+- Do not mark the user when Feishu flags a message as one that mentions you but its own mentions name everyone and not you. Such a message carries only the mark for everyone.
+
+## 0.14.0 - 2026-12-29
+
+- Add opt-in Owner Perspective guidance (`perspective_enabled`, default `false`) to `larkx` advanced settings so owners can model Decision-before-Style replies across four layers (`Persona`, `Perspective`, `Relationship`, `Style`) with zero behavior change when disabled.
+- Add `perspective_mode` (`draft_confirm` default / `direct`), `perspective_profile_file` (bounded safe relative Markdown file loader under the extension data directory with traversal, symlink, permission, and secret-file rejection, capped at 8,000 characters), `perspective_inline_notes` (bounded inline notes up to 4,000 characters), and `perspective_use_memory_hints` (default `true` when enabled, coordinating cleanly with available `enkeep-memory` and `outbound-style` capabilities without cross-extension imports).
+- Inject the Owner Perspective advisory block strictly after immutable security, context, and trusted-requester notices on `/agent` turns while preserving guest-DM wire airlock invariants, `guest_dm_review` / confirmation gates, and configured AI disclosure suffixes.
+- Add `en`, `zh-Hans`, and `ja` localization entries, `assistant/perspective-guide.md`, and `README.md` documentation for the 4-layer Perspective format, history distillation, blind testing, and draft-edit calibration.
+
+## 0.13.3 - 2026-12-29
+
+- Treat the `"0"` root sentinel as no root when routing live topic-group messages, so topic-group roots still query `is_thread_chat` and keep their topic scope; clean `rootId`, `parentId` and `threadId` sentinels in decoded messages.
+- Recognize JSON control frames by `Frame.payloadType` (`"json"`) as well as `payloadEncoding`, skipping them without an ACK or a bad-frame warning.
+- Propagate heartbeat failures and `AuthExpired` from the WebSocket heartbeat task, cancel both receive and heartbeat tasks on every exit path, and add a deterministic seeded state-machine model test for the long-connection lifecycle.
+
+## 0.13.2 - 2026-12-28
+
+- Declare `image` and `file` in `local_file_args` so a sandboxed hub relays one approved host file into the extension data directory; the card still shows the original host path. Requires the hub build that supports `local_file_args`.
+
+## 0.13.1 - 2026-12-28
+
+- Decode long-connection WebSocket frames reliably: decompress gzip payloads (including unlabeled gzip magic headers), deflate/zlib payloads, skip JSON control frames without acknowledging them, pass identity/pb frames through, reject unknown encodings, and bound decompressed size against compression bombs.
+- Dispatch push commands beyond cmd=6: pull compacted sid packets (cmd=6000) via `PullPacketsBySidsRequest`, hydrate batch-copied messages (cmd=134) via `PullMessagesByIdsRequest` with per-message chat/channel decoding, deduplicate ids, and deliver by position while keeping one bad frame from stopping the connection.
+- Replace silent frame drops with rate-limited, metadata-only stderr warnings (stage, exception class, counts; never frame bytes, message text, user/chat ids, or links), and cancel the heartbeat cleanly on stop or session expiry.
+
 ## 0.13.0 - 2026-12-26
 
 - Support the exact single-character wildcard `sender_id: "*"` in `agent_trusted_rules` so any non-owner human sender can invoke the full `/agent` assistant with explicit mention + prefix guardrails (e.g. `@owner /agent <task>`).

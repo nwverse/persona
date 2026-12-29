@@ -301,6 +301,212 @@ test('StarterCallCoordinator manages opening, 20s still_opening, 120s limit, han
   assert.equal(d5.snapshot().errorCode, 'dialing_failed');
 });
 
+test('StarterCallCoordinator fences busy startDial, empty open targets, late settlements, reset gate release, and cross-page hides', () => {
+  // 1. Busy startDial while an attempt is active must not clobber state or leak the start gate
+  const f1 = makeFakeTimerHost();
+  const gate1 = new AssistantStartGate();
+  const d1 = new StarterCallCoordinator(f1.host);
+  const a1 = d1.startDial('hub1', 'Persona', true, 'starter:main', '', false, gate1);
+  assert.ok(a1 > 0);
+  assert.equal(d1.startDial('hub1', 'Persona', false, 'starter:side', 'Other Call', false, gate1), 0);
+  assert.equal(d1.startDial('hub1', 'Persona', false, 'starter:side', '', true, gate1), 0);
+  assert.equal(d1.snapshot().phase, 'opening');
+  assert.equal(d1.snapshot().attemptId, a1);
+  assert.equal(gate1.isLocked('hub1'), true);
+  assert.equal(d1.markConversationOpened(a1, 'mac-1', 'conv-1', gate1), true);
+  assert.equal(gate1.isLocked('hub1'), false);
+  // Busy startDial while binding must also leave the pending bind intact
+  assert.equal(d1.startDial('hub1', 'Persona', false, 'starter:side', '', true, gate1), 0);
+  assert.equal(d1.snapshot().phase, 'binding');
+  assert.ok(d1.takePendingBind('mac-1', 'conv-1'));
+  assert.equal(d1.snapshot().phase, 'live');
+  assert.equal(f1.pendingCount(), 0);
+
+  // 2. Empty machineId or sessionId during active open fails instead of wedging in opening/still_opening
+  const f2 = makeFakeTimerHost();
+  const gate2 = new AssistantStartGate();
+  const d2 = new StarterCallCoordinator(f2.host);
+  const a2 = d2.startDial('hub2', 'Persona', true, 'starter:main', '', false, gate2);
+  assert.equal(d2.markConversationOpened(a2, '   ', 'conv-2', gate2), false);
+  assert.equal(d2.snapshot().phase, 'failed');
+  assert.equal(d2.snapshot().errorCode, 'dialing_failed');
+  assert.equal(gate2.isLocked('hub2'), false);
+  assert.equal(d2.isHoldingComposer('hub2'), false);
+  assert.equal(f2.pendingCount(), 0);
+  // A follow-up dial must succeed immediately
+  const a2Next = d2.startDial('hub2', 'Persona', true, 'starter:main', '', false, gate2);
+  assert.ok(a2Next > a2);
+  d2.reset();
+  assert.equal(gate2.isLocked('hub2'), false);
+  assert.equal(f2.pendingCount(), 0);
+
+  // 3. Late markConversationOpened / markOpenFailed after timeout or binding/live must not corrupt state
+  const f3 = makeFakeTimerHost();
+  const gate3 = new AssistantStartGate();
+  const d3 = new StarterCallCoordinator(f3.host);
+  const a3 = d3.startDial('hub3', 'Persona', true, 'starter:main', '', false, gate3);
+  f3.advance(STARTER_CALL_OPEN_LIMIT_MS);
+  assert.equal(d3.snapshot().phase, 'timed_out');
+  assert.equal(d3.snapshot().errorCode, 'starter_open_timeout');
+  let lateNotifications = 0;
+  d3.setChangeListener(() => { lateNotifications++; });
+  assert.equal(d3.markConversationOpened(a3, 'mac-3', 'conv-late', gate3), false);
+  assert.equal(d3.snapshot().phase, 'timed_out');
+  assert.equal(d3.snapshot().errorCode, 'starter_open_timeout');
+  d3.markOpenFailed(a3, 'failed', gate3);
+  assert.equal(d3.snapshot().phase, 'timed_out');
+  assert.equal(d3.snapshot().errorCode, 'starter_open_timeout');
+  assert.equal(lateNotifications, 0);
+
+  // Duplicate markConversationOpened while binding or live must not wipe pendingBind or target ids
+  const f4 = makeFakeTimerHost();
+  const gate4 = new AssistantStartGate();
+  const d4 = new StarterCallCoordinator(f4.host);
+  const a4 = d4.startDial('hub4', 'Persona', false, 'starter:side', '', false, gate4);
+  assert.equal(d4.markConversationOpened(a4, 'mac-4', 'conv-4', gate4), true);
+  assert.equal(d4.markConversationOpened(a4, 'mac-4', 'conv-4', gate4), false);
+  assert.equal(d4.snapshot().phase, 'binding');
+  assert.equal(d4.snapshot().machineId, 'mac-4');
+  assert.equal(d4.snapshot().sessionId, 'conv-4');
+  const taken4 = d4.takePendingBind('mac-4', 'conv-4');
+  assert.ok(taken4);
+  assert.equal(d4.markConversationOpened(a4, 'mac-4', 'conv-4', gate4), false);
+  assert.equal(d4.snapshot().phase, 'live');
+  assert.equal(d4.snapshot().machineId, 'mac-4');
+  assert.equal(d4.snapshot().sessionId, 'conv-4');
+
+  // 4. Non-background hide for a different pageKey must not cancel the active starter dial
+  const f5 = makeFakeTimerHost();
+  const gate5 = new AssistantStartGate();
+  const d5 = new StarterCallCoordinator(f5.host);
+  const a5 = d5.startDial('hub5', 'Persona', true, 'starter:main', '', false, gate5);
+  d5.onStarterVisibilityChanged(false, 'starter:other', false);
+  f5.advance(STARTER_CALL_LEAVE_GRACE_MS * 2);
+  assert.equal(d5.snapshot().phase, 'opening');
+  assert.equal(d5.isWanted(a5), true);
+  // Backgrounding still cancels regardless of pageKey
+  d5.onStarterVisibilityChanged(false, 'starter:other', true);
+  assert.equal(d5.snapshot().phase, 'hanging_up');
+  d5.reset();
+  assert.equal(gate5.isLocked('hub5'), false);
+  assert.equal(f5.pendingCount(), 0);
+});
+
+test('StarterCallCoordinator bounded seeded state-machine model preserves gate, timer, and phase invariants', () => {
+  const activeGatePhases = new Set(['opening', 'still_opening', 'hanging_up']);
+  const terminalPhases = new Set(['idle', 'timed_out', 'failed', 'cancelled', 'refused_busy']);
+
+  for (let seed = 1; seed <= 40; seed++) {
+    let state = seed >>> 0;
+    const nextInt = (max) => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state % max;
+    };
+
+    const fake = makeFakeTimerHost();
+    const gates = [new AssistantStartGate(), new AssistantStartGate()];
+    const scopes = ['hubA', 'hubB'];
+    const pages = ['starter:main', 'starter:side'];
+    const dialer = new StarterCallCoordinator(fake.host);
+    const issuedAttempts = [];
+    let heldGateIdx = -1;
+    let heldScope = '';
+
+    for (let step = 0; step < 25; step++) {
+      const prev = dialer.snapshot();
+      const op = nextInt(10);
+      if (op === 0) {
+        const gIdx = nextInt(2);
+        const sc = scopes[nextInt(2)];
+        const pg = pages[nextInt(2)];
+        const busyVoice = nextInt(4) === 0 ? 'Other' : '';
+        const busyUrgent = nextInt(5) === 0;
+        const id = dialer.startDial(sc, 'Persona', pg === 'starter:main', pg, busyVoice, busyUrgent, gates[gIdx]);
+        if (id > 0) {
+          issuedAttempts.push({ id, gIdx, sc });
+          heldGateIdx = gIdx;
+          heldScope = sc;
+        } else if (activeGatePhases.has(prev.phase) || prev.phase === 'binding') {
+          assert.equal(dialer.snapshot().phase, prev.phase);
+          assert.equal(dialer.snapshot().attemptId, prev.attemptId);
+        }
+      } else if (op === 1) {
+        const target = issuedAttempts.length ? issuedAttempts[nextInt(issuedAttempts.length)] : { id: 999, gIdx: 0, sc: 'hubA' };
+        const mac = nextInt(5) === 0 ? '  ' : 'mac-1';
+        const ses = nextInt(5) === 0 ? '' : 'conv-' + target.id;
+        const opened = dialer.markConversationOpened(target.id, mac, ses, gates[target.gIdx]);
+        if (opened) {
+          assert.equal(dialer.snapshot().phase, 'binding');
+          assert.equal(dialer.snapshot().machineId, 'mac-1');
+          assert.equal(dialer.snapshot().sessionId, ses);
+        } else if (target.id === prev.attemptId && (prev.phase === 'opening' || prev.phase === 'still_opening')) {
+          assert.equal(dialer.snapshot().phase, 'failed');
+          assert.equal(dialer.snapshot().errorCode, 'dialing_failed');
+        } else if (target.id === prev.attemptId && terminalPhases.has(prev.phase)) {
+          assert.deepEqual(dialer.snapshot(), prev);
+        }
+      } else if (op === 2) {
+        const target = issuedAttempts.length ? issuedAttempts[nextInt(issuedAttempts.length)] : { id: 999, gIdx: 0, sc: 'hubA' };
+        dialer.markOpenFailed(target.id, 'net_err', gates[target.gIdx]);
+        if (target.id === prev.attemptId && terminalPhases.has(prev.phase)) {
+          assert.deepEqual(dialer.snapshot(), prev);
+        }
+      } else if (op === 3) {
+        const passGate = nextInt(2) === 0 ? gates[Math.max(0, heldGateIdx)] : undefined;
+        dialer.hangUp(passGate);
+      } else if (op === 4) {
+        const taken = dialer.takePendingBind('mac-1', prev.sessionId || 'conv-1');
+        if (taken) {
+          assert.equal(dialer.snapshot().phase, 'live');
+        }
+      } else if (op === 5) {
+        dialer.markLiveEnded(nextInt(2) === 0 ? prev.attemptId : undefined);
+      } else if (op === 6) {
+        const vis = nextInt(2) === 0;
+        const pg = nextInt(3) === 0 ? '' : pages[nextInt(2)];
+        const bg = !vis && nextInt(4) === 0;
+        dialer.onStarterVisibilityChanged(vis, pg, bg);
+      } else if (op === 7) {
+        const deltas = [500, STARTER_CALL_LEAVE_GRACE_MS, STARTER_CALL_STILL_OPENING_MS, STARTER_CALL_TAKE_MS, STARTER_CALL_OPEN_LIMIT_MS];
+        fake.advance(deltas[nextInt(deltas.length)]);
+      } else if (op === 8) {
+        dialer.reset(nextInt(2) === 0 ? undefined : gates[nextInt(2)]);
+      } else {
+        // Verify another typed start can acquire gate whenever coordinator does not hold it
+        if (!activeGatePhases.has(prev.phase)) {
+          for (const g of gates) {
+            for (const sc of scopes) {
+              assert.equal(g.isLocked(sc), false);
+            }
+          }
+        }
+      }
+
+      // Global invariants after every step
+      const cur = dialer.snapshot();
+      if (activeGatePhases.has(cur.phase)) {
+        assert.ok(heldGateIdx >= 0);
+        assert.equal(gates[heldGateIdx].isLocked(heldScope), true, `seed=${seed} step=${step} phase=${cur.phase}`);
+      } else {
+        for (const g of gates) {
+          for (const sc of scopes) {
+            assert.equal(g.isLocked(sc), false, `seed=${seed} step=${step} phase=${cur.phase} leaked gate`);
+          }
+        }
+      }
+      if (terminalPhases.has(cur.phase) || cur.phase === 'live' || cur.phase === 'hanging_up') {
+        assert.equal(fake.pendingCount(), 0, `seed=${seed} step=${step} phase=${cur.phase} leaked timers`);
+      }
+    }
+
+    dialer.reset();
+    for (const g of gates) {
+      for (const sc of scopes) assert.equal(g.isLocked(sc), false);
+    }
+    assert.equal(fake.pendingCount(), 0);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 2. Realtime Duplex Outbound Calls, Fallback & 3-Tier Approvals (#33495)
 // ---------------------------------------------------------------------------
@@ -694,6 +900,137 @@ test('Wave 52 obeys Harmony wiring, ArkTS strictness, governance patterns, and 4
     const other = JSON.parse(readFileSync(new URL(f, baseDirUrl), 'utf8'));
     for (const s of other.string || []) {
       assert.equal(keySets.get('base').has(s.name), false, `key collision with ${f}: ${s.name}`);
+    }
+  }
+});
+
+test('UrgentCallStateMachine ignores duplicate answer(), blocks pre-answer resolution, and makes end() idempotent/NaN-safe', () => {
+  const sm = new UrgentCallStateMachine();
+  const info = parseUrgentCallInfo({
+    id: 'call_lifecycle', title: 'Approve deploy', body: '', why: 'rule', happening: '',
+    machine_id: 'm1', conversation_id: 'c1', interaction_id: 'ix_life',
+    state: 'ringing', attempt: 1, created_at: '2026-12-27T08:00:00Z'
+  });
+
+  // 1. Pre-ringing (idle): answer() and turns/decisions must no-op.
+  sm.answer(500);
+  assert.equal(sm.phase, 'idle');
+  assert.equal(sm.answeredAtMs, 0);
+  sm.attachCard({ id: 'ix_life', kind: 'permission', answerableHere: true, question: '', options: [], summary: 'Run deploy' });
+  assert.equal(sm.handleOwnerTurn('approve').kind, 'noop');
+  assert.equal(sm.offerDecision({ kind: 'allow', value: '' }, true).kind, 'noop');
+  assert.equal(sm.phase, 'idle');
+  assert.equal(sm.lines.length, 0);
+
+  // 2. While ringing (pre-answer): speaking/listening/decision/turn must not leave ringing or resolve card.
+  sm.startRinging(info);
+  sm.attachCard({ id: 'ix_life', kind: 'permission', answerableHere: true, question: '', options: [], summary: 'Run deploy' });
+  sm.beginSpeaking('Should not start before answer');
+  sm.finishSpeaking();
+  sm.beginListening();
+  assert.equal(sm.phase, 'ringing');
+  assert.equal(sm.lines.length, 0);
+  assert.equal(sm.offerDecision({ kind: 'allow', value: '' }, true).kind, 'noop');
+  assert.equal(sm.handleOwnerTurn('approve').kind, 'noop');
+  assert.equal(sm.phase, 'ringing');
+  assert.equal(sm.pending, undefined);
+  assert.ok(sm.card);
+
+  // 3. After answer(1000), entering confirming and receiving a duplicate answer(9000) must preserve answeredAtMs and confirming phase.
+  sm.answer(1000);
+  assert.equal(sm.phase, 'connecting');
+  assert.equal(sm.answeredAtMs, 1000);
+  assert.equal(sm.offerDecision({ kind: 'allow', value: '' }, true).kind, 'confirm_needed');
+  assert.equal(sm.phase, 'confirming');
+  sm.answer(9000);
+  assert.equal(sm.phase, 'confirming', 'duplicate answer() must not reset confirming phase back to connecting');
+  assert.equal(sm.answeredAtMs, 1000, 'duplicate answer() must not overwrite answeredAtMs');
+
+  // 4. First end() latches elapsed seconds; duplicate end() with later timestamp preserves exact duration.
+  const firstEnd = sm.end(26000, 'You');
+  assert.equal(firstEnd['seconds'], 25);
+  const secondEnd = sm.end(99000, 'You');
+  assert.equal(secondEnd['seconds'], 25, 'repeated end() must remain idempotent');
+
+  // 5. Non-finite end timestamp must never produce NaN seconds.
+  sm.startRinging(info);
+  sm.answer(2000);
+  const nanEnd = sm.end(Number.NaN, 'You');
+  assert.equal(nanEnd['seconds'], 0);
+  assert.equal(Number.isFinite(Number(nanEnd['seconds'])), true);
+});
+
+test('UrgentCallStateMachine bounded seeded state-machine preserves phase, answer, confirmation, and idempotent end invariants', () => {
+  const nextRand = (s) => {
+    s.v = (s.v * 1664525 + 1013904223) >>> 0;
+    return s.v / 0x100000000;
+  };
+  const info = parseUrgentCallInfo({
+    id: 'call_seed', title: 'Seeded check', body: '', why: 'rule', happening: '',
+    machine_id: 'm1', conversation_id: 'c1', interaction_id: 'ix_seed',
+    state: 'ringing', attempt: 1, created_at: '2026-12-27T08:00:00Z'
+  });
+  const card = {
+    id: 'ix_seed', kind: 'permission', answerableHere: true,
+    question: '', options: [], summary: 'Run deploy'
+  };
+
+  for (let seed = 0; seed < 40; seed++) {
+    const rng = { v: seed + 1 };
+    const sm = new UrgentCallStateMachine();
+    let expectedAnsweredAt = 0;
+    let firstEndSeconds = null;
+    let now = 1000;
+
+    for (let step = 0; step < 25; step++) {
+      now += 1000;
+      const op = Math.floor(nextRand(rng) * 9);
+      const prevPhase = sm.phase;
+
+      if (op === 0) {
+        sm.startRinging(info);
+        expectedAnsweredAt = 0;
+        firstEndSeconds = null;
+      } else if (op === 1) {
+        sm.attachCard(nextRand(rng) < 0.7 ? card : undefined);
+      } else if (op === 2) {
+        const ts = nextRand(rng) < 0.1 ? Number.NaN : now;
+        sm.answer(ts);
+        if (prevPhase === 'ringing') {
+          expectedAnsweredAt = Number.isFinite(ts) && ts > 0 ? ts : 0;
+        }
+      } else if (op === 3) {
+        sm.beginSpeaking('Hello');
+      } else if (op === 4) {
+        sm.finishSpeaking();
+      } else if (op === 5) {
+        sm.beginListening();
+      } else if (op === 6) {
+        const res = sm.offerDecision({ kind: 'allow', value: '' }, true);
+        if (prevPhase === 'idle' || prevPhase === 'ringing' || prevPhase === 'ended') {
+          assert.equal(res.kind, 'noop', `seed=${seed} step=${step}: offerDecision must noop in ${prevPhase}`);
+        }
+      } else if (op === 7) {
+        const res = sm.handleOwnerTurn(nextRand(rng) < 0.5 ? 'approve' : 'confirm');
+        if (prevPhase === 'idle' || prevPhase === 'ringing' || prevPhase === 'ended') {
+          assert.equal(res.kind, 'noop', `seed=${seed} step=${step}: handleOwnerTurn must noop in ${prevPhase}`);
+        }
+      } else {
+        const ts = nextRand(rng) < 0.15 ? Number.NaN : now;
+        const body = sm.end(ts, 'You');
+        const secs = Number(body['seconds']);
+        assert.equal(Number.isFinite(secs) && secs >= 0, true, `seed=${seed} step=${step}: non-finite end seconds`);
+        if (firstEndSeconds === null) firstEndSeconds = secs;
+        else assert.equal(secs, firstEndSeconds, `seed=${seed} step=${step}: end() seconds drifted`);
+      }
+
+      assert.equal(sm.answeredAtMs, expectedAnsweredAt, `seed=${seed} step=${step}: answeredAtMs drifted`);
+      if (sm.phase === 'confirming') {
+        assert.ok(sm.pending, `seed=${seed} step=${step}: confirming phase without pending decision`);
+      }
+      if (sm.phase === 'idle' || sm.phase === 'ringing' || sm.phase === 'ended') {
+        assert.equal(sm.pending, undefined, `seed=${seed} step=${step}: pending decision leaked in ${sm.phase}`);
+      }
     }
   }
 });

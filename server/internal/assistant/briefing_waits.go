@@ -90,10 +90,7 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 	}
 	showStale := staleTodoEnabled(cfg) && err == nil
 	lists := machineSessions{}
-	reachable := map[string]bool{}
-	for _, d := range s.devices(ctx) {
-		reachable[d.ID] = d.Reachable
-	}
+	reachable := s.machineReachability(ctx)
 	orphanCache := taskapp.NewOrphanSessionCache()
 	for _, t := range todos {
 		if isAskTodo(t.ID) { // Questions have their own rows, including legacy ones with an origin.
@@ -224,30 +221,31 @@ func (s *Service) briefTaskWait(ctx context.Context, t Todo, agents []proto.Sess
 		}
 	}
 	if len(t.Agents) > 0 {
-		if oa, known := s.orphanAgents(ctx, t, now, reachable, orphanCache); known {
+		oa, known := s.orphanAgents(ctx, t, now, reachable, orphanCache)
+		if !known && len(agents) == 0 {
+			base.Kind, base.WaitingOn, base.Since = "status_unknown", "technical", now
+			return base, true
+		}
+		if known {
 			if o, orphan := taskOrphan(t, oa, now); orphan {
 				since := now
-				if old, ok := s.orphanOf(t.ID); ok && !old.Since.IsZero() {
-					since = old.Since
-				} else {
-					s.orphans.mu.Lock()
-					if at := s.orphans.seen[t.ID]; !at.IsZero() {
-						since = at
-					}
-					s.orphans.mu.Unlock()
+				if old, ok := s.orphans.Snapshot(t.ID); ok && !old.Since().IsZero() {
+					since = old.Since()
+				} else if at := s.orphans.SeenAt(t.ID); !at.IsZero() {
+					since = at
 				}
 				// On first discovery a closed session already has a last activity time.
-				if o.Reason != orphanOffline && since.Equal(now) && !moved.IsZero() && moved.Before(since) {
+				if o.Reason() != orphanOffline && since.Equal(now) && !moved.IsZero() && moved.Before(since) {
 					since = moved
 				}
-				if o.Reason != orphanOffline || now.Sub(since) >= waits.OrphanAfter() {
-					base.Kind, base.WaitingOn, base.Since, base.Reason = "orphaned", "technical", since, o.Reason
+				if o.Reason() != orphanOffline || now.Sub(since) >= waits.OrphanAfter() {
+					base.Kind, base.WaitingOn, base.Since, base.Reason = "orphaned", "technical", since, o.Reason()
 					return base, true
 				}
 			}
 		}
 	}
-	if brief, ok := s.briefOfTodo(t.ID); ok && s.briefTip(brief.ID) == t.ID && !brief.DueAt.IsZero() && !now.Before(brief.DueAt) {
+	if brief, ok := s.tbriefs.OfTodo(s, t.ID); ok && s.briefTip(brief.ID) == t.ID && !brief.DueAt.IsZero() && !now.Before(brief.DueAt) {
 		base.Kind, base.WaitingOn, base.Since = "overdue", "supervisor", brief.DueAt
 		return base, true
 	}

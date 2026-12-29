@@ -6,7 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
+
+const actionWriteTimeout = 30 * time.Second
+
+func detachedWriteContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), actionWriteTimeout)
+}
 
 type createArgs struct {
 	Title      string `json:"title"`
@@ -152,7 +162,8 @@ func (a *app) describe(name string, raw json.RawMessage) (map[string]any, error)
 		if err != nil {
 			return nil, err
 		}
-		msg := fmt.Sprintf("将在清单 %s 创建任务：%s", listID, body["title"].(string))
+		titleSummary := clipText(sanitizeSingleLine(body["title"].(string)), 160)
+		msg := fmt.Sprintf("将在清单 %s 创建任务：%s", listID, titleSummary)
 		if due := strings.TrimSpace(in.Due); due != "" {
 			msg += fmt.Sprintf("（截止 %s）", due)
 		}
@@ -231,9 +242,27 @@ func (a *app) describe(name string, raw json.RawMessage) (map[string]any, error)
 }
 
 func (a *app) doAction(ctx context.Context, requestID, name string, raw json.RawMessage) (map[string]any, error) {
-	defList := a.defaultListID()
+	a.mu.RLock()
+	cli := a.client
+	receipts := a.receipts
+	hub := a.hub
+	defList := a.defaultTaskList
+	a.mu.RUnlock()
+	if defList == "" {
+		defList = "@default"
+	}
+	if receipts == nil {
+		receipts = newWriteStore("")
+	}
+
 	var key string
 	var fn func() (string, error)
+	onCommitted := func() {
+		a.recordFor(cli, nil)
+		if hub != nil {
+			_ = hub.Invalidate(pageUI)
+		}
+	}
 
 	switch name {
 	case "gtasks_create":
@@ -253,16 +282,19 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 		})
 		key = string(keyBytes)
 		fn = func() (string, error) {
-			item, cerr := a.client.createTask(ctx, listID, body, in.Parent, "")
+			writeCtx, cancel := detachedWriteContext(ctx)
+			defer cancel()
+			item, cerr := cli.createTask(writeCtx, listID, body, in.Parent, "")
 			if cerr != nil {
-				a.record(cerr)
+				a.recordFor(cli, cerr)
 				return "", cerr
 			}
 			if item.ID == "" {
 				return "", errors.New("Google Tasks returned no task ID")
 			}
 			a.noteLocallyCreatedTask(item)
-			return fmt.Sprintf("Created Google Task %s: %s", item.ID, item.Title), nil
+			onCommitted()
+			return fmt.Sprintf("Created Google Task %s: %s", item.ID, sanitizeSingleLine(item.Title)), nil
 		}
 	case "gtasks_update":
 		var in updateArgs
@@ -294,26 +326,28 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 		})
 		key = string(keyBytes)
 		fn = func() (string, error) {
+			writeCtx, cancel := detachedWriteContext(ctx)
+			defer cancel()
 			var item task
 			patched := false
 			if len(patch) > 0 {
 				var perr error
-				item, perr = a.client.patchTask(ctx, listID, in.TaskID, patch)
+				item, perr = cli.patchTask(writeCtx, listID, in.TaskID, patch)
 				if perr != nil {
-					a.record(perr)
+					a.recordFor(cli, perr)
 					return "", perr
 				}
 				patched = true
 			}
 			if hasMove {
-				moved, merr := a.client.moveTask(ctx, listID, in.TaskID, parent, prev, dest)
+				moved, merr := cli.moveTask(writeCtx, listID, in.TaskID, parent, prev, dest)
 				if merr != nil {
-					a.record(merr)
+					a.recordFor(cli, merr)
 					if patched {
 						if item.ID != "" && item.Status != "completed" {
 							a.noteLocallyCreatedTask(item)
 						}
-						return "", fmt.Errorf("partial update: patched Google Task %s (%s), but move failed: %w", item.ID, item.Title, merr)
+						return "", fmt.Errorf("partial update: patched Google Task %s (%s), but move failed: %w", item.ID, sanitizeSingleLine(item.Title), merr)
 					}
 					return "", merr
 				}
@@ -322,7 +356,8 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 			if item.ID != "" && item.Status != "completed" {
 				a.noteLocallyCreatedTask(item)
 			}
-			return fmt.Sprintf("Updated Google Task %s: %s", item.ID, item.Title), nil
+			onCommitted()
+			return fmt.Sprintf("Updated Google Task %s: %s", item.ID, sanitizeSingleLine(item.Title)), nil
 		}
 	case "gtasks_complete":
 		var in completeArgs
@@ -351,22 +386,26 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 		})
 		key = string(keyBytes)
 		fn = func() (string, error) {
+			writeCtx, cancel := detachedWriteContext(ctx)
+			defer cancel()
 			patch := map[string]any{"status": "completed"}
 			if !done {
 				patch = map[string]any{"status": "needsAction", "completed": nil}
 			}
-			item, perr := a.client.patchTask(ctx, listID, in.TaskID, patch)
+			item, perr := cli.patchTask(writeCtx, listID, in.TaskID, patch)
 			if perr != nil {
-				a.record(perr)
+				a.recordFor(cli, perr)
 				return "", perr
 			}
 			if done {
-				return fmt.Sprintf("Completed Google Task %s: %s", item.ID, item.Title), nil
+				onCommitted()
+				return fmt.Sprintf("Completed Google Task %s: %s", item.ID, sanitizeSingleLine(item.Title)), nil
 			}
 			if item.ID != "" && item.Status != "completed" {
 				a.noteLocallyCreatedTask(item)
 			}
-			return fmt.Sprintf("Reopened Google Task %s: %s", item.ID, item.Title), nil
+			onCommitted()
+			return fmt.Sprintf("Reopened Google Task %s: %s", item.ID, sanitizeSingleLine(item.Title)), nil
 		}
 	case "gtasks_delete":
 		var in deleteArgs
@@ -386,23 +425,39 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 		keyBytes, _ := json.Marshal(map[string]any{"action": name, "list": listID, "id": in.TaskID})
 		key = string(keyBytes)
 		fn = func() (string, error) {
-			if derr := a.client.deleteTask(ctx, listID, in.TaskID); derr != nil {
-				a.record(derr)
+			writeCtx, cancel := detachedWriteContext(ctx)
+			defer cancel()
+			if derr := cli.deleteTask(writeCtx, listID, in.TaskID); derr != nil {
+				a.recordFor(cli, derr)
 				return "", derr
 			}
+			onCommitted()
 			return fmt.Sprintf("Deleted Google Task %s from list %s", in.TaskID, listID), nil
 		}
 	default:
 		return nil, fmt.Errorf("unknown action %q", name)
 	}
 
-	text, err := a.receipts.commit(requestID, key, fn)
-	if err != nil {
-		return nil, err
-	}
-	a.record(nil)
-	if a.hub != nil {
-		_ = a.hub.Invalidate(pageUI)
+	// Preflight configuration check before reserving a pending receipt on disk, while still
+	// allowing offline idempotent replays of already-recorded receipts.
+	var (
+		text string
+		err  error
+	)
+	if cli == nil || !cli.configured() {
+		var ok bool
+		text, ok, err = receipts.lookupRecorded(requestID, key)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, errNotConfigured
+		}
+	} else {
+		text, _, err = receipts.commitContext(ctx, requestID, key, fn)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return map[string]any{"text": text}, nil
 }

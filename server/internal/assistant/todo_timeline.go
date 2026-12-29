@@ -141,7 +141,11 @@ func (s *Service) conversationSpace(ctx context.Context, id string) (string, boo
 // its computer lists it (runSpace). Every link counts: one hidden space hides the ref however another reads (#35958);
 // the slice is always non-empty, and [0] is the deterministic representative for single-space consumers.
 func (s *Service) leaderSpaces(ctx context.Context, machine, sid string) ([]string, bool) {
-	cwd, kept := s.sessionRuns(map[string]bool{sid: true}).LeaderDirs(machine, sid)
+	runs, err := s.sessionRunsOf(ctx, map[string]bool{sid: true})
+	if err != nil {
+		return []string{""}, false
+	}
+	cwd, kept := runs.LeaderDirs(machine, sid)
 	return spacework.LeaderSpaces(cwd, kept, func() (string, bool, error) {
 		list, err := s.todoRunSessions(ctx, machine, map[string]bool{sid: true})
 		if err != nil {
@@ -154,16 +158,17 @@ func (s *Service) leaderSpaces(ctx context.Context, machine, sid string) ([]stri
 
 // sessionRuns are the runs the to-dos keep of sessions, released, dismissed and done ones too.
 func (s *Service) sessionRuns(sessions map[string]bool) (runs spacework.Runs) {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for id, t := range s.todos.todos {
-		for _, a := range t.Agents {
-			if sessions[a.SessionID] {
-				runs.Add(a.SessionID, id, a.MachineID, a.Cwd)
-			}
-		}
-	}
+	runs, _ = s.sessionRunsOf(s.runCtx(), sessions)
 	return runs
+}
+
+func (s *Service) sessionRunsOf(ctx context.Context, sessions map[string]bool) (spacework.Runs, error) {
+	b := &s.todos
+	return b.window.SessionRuns(ctx, sessions, &b.mu, &b.todos, func(t *Todo, add func(string, string, string)) {
+		for _, a := range t.Agents {
+			add(a.SessionID, a.MachineID, a.Cwd)
+		}
+	})
 }
 
 // todoItemDetail is what GET /api/v1/todos/{id} answers beside to-do t's row raw, whose active runs' sessions are
@@ -243,7 +248,7 @@ func (s *Service) todoFeed(ctx context.Context, id string, ext bool) ([]timeline
 	}
 	out := make([]timelinewire.FeedItem, 0, len(items))
 	for _, it := range items {
-		if readTaskNotice(it).Kind != feedNotice {
+		if it.Kind != feedNotice && !feedwindow.IsCodexRouteFeed(it.ID, it.Kind, it.Ref, it.Body) {
 			out = append(out, timelinewire.FeedItem{ID: it.ID, At: it.At, Kind: it.Kind, Body: it.Body})
 		}
 	}
@@ -277,7 +282,7 @@ func (s *Service) todoMachineNames(ctx context.Context, feed []timelinewire.Feed
 	}
 	names := map[string]string{}
 	if s.fleetOn() {
-		for _, m := range s.strictFleetMachines() {
+		for _, m := range s.listFleetMachines(false) {
 			names[m.ID] = m.Name
 		}
 		return names

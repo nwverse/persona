@@ -17,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyplan"
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
@@ -115,9 +114,10 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		_ = n.refreshHosts(ctx)
 	}
 	n.mu.Lock()
-	agents := make(map[string]host.Agent, len(n.agents))
+	v := n.panes.View()
+	agents := make(map[string]host.Agent, v.AgentCount())
 	curTraexLive := map[string]bool{}
-	for id, agent := range n.agents {
+	for id, agent := range v.Agents() {
 		agents[id] = agent
 		if agent.Agent == traexAgent {
 			curTraexLive[id] = true
@@ -130,7 +130,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		}
 	}
 	n.traexLive = curTraexLive
-	onList := n.onAgentsList // replaced whole with n.agents (setAgentsAt), never changed in place
+	onList := v.OnAgentsListSnapshot() // replaced whole on every scan commit, never changed in place
 	n.mu.Unlock()
 	n.missingTranscripts.keepOnly(func(id string) bool { _, live := agents[id]; return live })
 
@@ -153,7 +153,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			if conversation := n.agyConversation(id, agent.PaneID); conversation != "" {
 				agyConversations[id] = conversation
 				if !agyStopped(agent.AgentStatus) {
-					agyRuntimeIDs[id] = agyAgent + "-" + conversation
+					agyRuntimeIDs[id] = cmp.Or(n.agyPrefixForRoot(n.agyRootKnownFor(conversation)), agyAgent+"-") + conversation
 				}
 			}
 		}
@@ -213,9 +213,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if a.Agent == "codex" && isCodexWaitID(id) { // opened with no first message: no thread, no transcript yet (codex_waiting.go)
 			n.placeIn(&s, a)
 			codexWaitRow(&s, a)
-			if w := n.codexWaitByID(id); w != nil {
-				s.UpdatedAt = w.began.UTC()
-				if w.manual && s.HerdrTabName() != "" {
+			if w := n.panes.View().WaitByID(id); w != nil {
+				s.UpdatedAt = w.Began().UTC()
+				if w.Manual() && s.HerdrTabName() != "" {
 					s.Title = s.HerdrTabName()
 				}
 			}
@@ -637,7 +637,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	} else {
 		out = n.runtimes.appendSessions(out)
 	}
-	out = out[:from+len(n.boundQuietAgyAssistantsIn(out[from:], now, pass))] // filtered in place (agyassistants_bound.go)
+	out = out[:from+len(n.boundQuietAgyAssistantsIn(out[from:], now, pass))] // filtered in place (agy_desktop_pids.go)
 	if pass != nil {
 		pass.runtimes = n.runtimes.codexThreads() // conversations that are Codex threads here: listed once (runtimecodex.go)
 	}
@@ -681,7 +681,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			s.AutoDegraded = false
 		}
 		// A conversation in a Claude transcript here (runtimetranscript.go): what it says, and its own row goes. Under
-		// an id of its own, the ids it went by go too, named on the row for the manager's archive (runtimealiases.go).
+		// an id of its own, the ids it went by go too, named on the row for the manager's archive (runtimeunlisted.go).
 		if t := n.mergeRuntimeTranscript(s); t != "" {
 			seen[t] = true
 			if t != s.SessionID {
@@ -700,17 +700,25 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		} else if isAgyDesktopRow(*s) {
 			n.enrichAgyDesktopSession(s, out[from:])
 		} else if s.Agent == agyAgent {
+			h := n.runtimes.ownerOf(s.SessionID)
+			localAgy := localAgyCompactionRuntime(h)
+			if localAgy {
+				n.rememberAgyRoot(h.agyDataDir())
+			}
 			if !s.IsSubagent {
 				n.refreshAgyCompactions(s.SessionID, isAssistant, pass)
 			}
 			n.resolveAgyContextWindowIn(s, pass)
-			if s.SourceInstanceID == agyRuntimeID {
+			if !st.RemoteAgent && (s.SourceInstanceID == agyRuntimeID || localAgy) {
 				agy.NewBackgroundTasks(s.Background, s.BackgroundEnded()).Apply(s)
-				if conversation, ok := strings.CutPrefix(s.SessionID, agyAgent+"-"); ok {
+				conversation, ok := "", false
+				if localAgy {
+					conversation, _, ok = n.agyRuntimeConversation(h, s.SessionID)
+				} else {
+					conversation, ok = agy.CompactionConversationID(s.SessionID, validID)
+				}
+				if ok {
 					n.agyRuntimeTaskLogs(s, conversation, pass)
-					// The companion streams a reply; its landed steps are still what the row shows as activity (#26900).
-					// The switch suppresses only this transcript-derived step overlay, never activity supplied by the
-					// companion itself. With no step to show, that companion activity stays as it was.
 					if u, readable := n.agyTranscriptMetaForList(conversation, pass); readable {
 						if u.Turn().Activity() != "" && !n.live.agyOff.Load() {
 							n.applyAgyActivity(s, u.Turn())
@@ -742,9 +750,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 		}
 	}
-	port := bgw9bPort{n: n, pass: pass}
-	flow, procs := claude.NewBgFlow(port), port.LiveClaudes()
-	for _, s := range flow.SessionsIn(procs, out, seen, livePanes, outsidePaneGrace, paneClaudeForget) { // claudes outside Persona's panes (claudebg.go)
+	for _, s := range n.claudeSessions(n.liveClaudesIn(pass), out, seen, livePanes, pass) { // claudes outside Persona's panes (claudebg.go)
 		out = append(out, s)
 		seen[s.SessionID] = true
 	}
@@ -871,8 +877,8 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	clear(out[j:])
 	if j == 0 {
-		// No row kept is nil, as the list always was: sessions.changed and sessions.list say null, not [], and the manager
-		// takes [] from a sessions.list as a list emptied (devices.go), null as none given.
+		// No row kept is nil, as the list always was: sessions.changed says null, not []. The manager takes both as a
+		// complete empty list (devicewire.SessionsListReply).
 		n.foregroundStall.observe(nil, now, nil)
 		return nil
 	}
@@ -1088,38 +1094,6 @@ func (n *Node) applySubagentState(s *proto.Session, parentSID, parentMID, origin
 		s.A2ATaskID(),
 		cmp.Or(s.SubagentOrigin(), origin),
 	)
-}
-
-func (n *Node) recordStartSubagent(s *proto.Session, parentSID, parentMID, origin string) {
-	if s == nil || s.SessionID == "" {
-		return
-	}
-	if n.state != nil {
-		found := false
-		n.state.update(s.SessionID, func(st *sessionState) bool {
-			found = true
-			if st.IsSubagent && st.ParentSessionID == parentSID && st.ParentMachineID == parentMID && st.SubagentOrigin == origin {
-				return false
-			}
-			st.IsSubagent = true
-			st.ParentSessionID = parentSID
-			st.ParentMachineID = parentMID
-			st.SubagentOrigin = origin
-			return true
-		})
-		if !found {
-			n.state.put(s.SessionID, sessionState{
-				Launcher:        s.Launcher,
-				Cwd:             s.Cwd,
-				StartedAt:       time.Now().UTC(),
-				IsSubagent:      true,
-				ParentSessionID: parentSID,
-				ParentMachineID: parentMID,
-				SubagentOrigin:  origin,
-			})
-		}
-	}
-	n.applySubagentState(s, parentSID, parentMID, origin)
 }
 
 func snippet(s string) string {
@@ -1456,7 +1430,7 @@ func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 
 func (n *Node) agyRuntimeSubagentStopped(s *proto.Session, conversation string) bool {
 	h := n.runtimes.ownerOf(s.SessionID)
-	localAgy := h != nil && !h.isDaemon() && !h.remoteAgent() && h.id() == agyRuntimeID
+	localAgy := localAgyCompactionRuntime(h)
 	var active, known, lockFreeOrMissing bool
 	if localAgy && !agyStopped(s.Status) && !s.Starting && !isAgyDesktopRow(*s) {
 		h.mu.Lock()

@@ -91,11 +91,13 @@ func SupportsConfirmedMode(machineEngine string, launch assistantwire.ResolvedLa
 	host := cmp.Or(launch.Host, machineEngine)
 	isExternal := externalLauncher(launch, fit)
 	listed := fit.PermissionModes.Has(mode)
-	// A pi runtime advertises its own modes. Neither a shell wrapper nor a runtime host alone
-	// proves that the launcher passes them. Generic auto can degrade to Allow all.
-	if fit.Agent == "pi" {
+	// A pi or kiro runtime advertises its own modes. Neither a shell wrapper nor a runtime host alone
+	// proves that the launcher passes them. Generic auto can degrade to Allow all, and non-assistant
+	// Kiro sessions do not implement acceptEdits.
+	if advertisedRuntimeModesAgent(fit.Agent) {
 		return listed && !isExternal && models.RuntimeSource(fit.Source) &&
-			mode != "auto" && (!fit.AutoAccept || mode == proto.ModeBypass)
+			mode != "auto" && (fit.Agent != "kiro" || mode != "acceptEdits") &&
+			(!fit.AutoAccept || mode == proto.ModeBypass)
 	}
 	// A wrapper (#38042), or a runtime engine's provider, takes only what its own list proves.
 	if (isExternal || proto.RuntimeEngine(host)) && fit.PermissionModes != 0 && !listed {
@@ -117,9 +119,16 @@ func SupportsConfirmedMode(machineEngine string, launch assistantwire.ResolvedLa
 	return !fit.AutoAccept && (agy || orca || terminal && fit.Agent == "claude")
 }
 
-// A listed pi plan mode can enforce readonly without providing a writable ExitPlanMode phase.
+// advertisedRuntimeModesAgent reports whether an agent's runtime proves its supported
+// permission modes through its advertised permission_modes list rather than a terminal pane
+// or runtime-host assumption.
+func advertisedRuntimeModesAgent(agent string) bool {
+	return agent == "pi" || agent == "kiro"
+}
+
+// A listed pi or kiro plan mode can enforce readonly without providing a writable ExitPlanMode phase.
 func supportsPlanStart(engine string, r assistantwire.ResolvedLaunchWire, fit models.StartAgent) bool {
-	if fit.Agent == "pi" {
+	if advertisedRuntimeModesAgent(fit.Agent) {
 		return r.Capability == "readonly" && SupportsConfirmedMode(engine, r, fit, proto.ModePlan)
 	}
 	return fit.StartMode(proto.ModePlan) != ""
@@ -353,8 +362,8 @@ func ValidateTaskPermissionStart(p *assistantwire.TaskPermissionPreview, readonl
 		return nil
 	}
 	if readonly || r.Capability == "readonly" || r.LegacyMode != permission ||
-		!SupportsConfirmedMode(machineEngine, r, fit, permission) && !(ownerConfirmed(*p) && fit.Agent != "pi" && fit.StartMode(permission) != "") ||
-		(ownerConfirmed(*p) || fit.Agent == "pi") && overWorkspaceCeiling(permission, capability, r) {
+		!SupportsConfirmedMode(machineEngine, r, fit, permission) && !(ownerConfirmed(*p) && !advertisedRuntimeModesAgent(fit.Agent) && fit.StartMode(permission) != "") ||
+		(ownerConfirmed(*p) || advertisedRuntimeModesAgent(fit.Agent)) && overWorkspaceCeiling(permission, capability, r) {
 		return ErrExecutionPermissionChanged
 	}
 	return nil
@@ -488,12 +497,24 @@ func EvaluateResolvedPermission(
 }
 
 // RefuseUnstartable is task_plan's refusal, when the plan is submitted, of a task whose resolved target can never be
-// confirmed in the mode it would run: its preview's reason is unsupported, which the owner's Start card could only
-// show as a pending item that nobody can start or clear. accepted (acceptedModes) is what the target does take, named
-// with the capability that asks for each so the calling model can correct the task; nothing is downgraded for it.
-// capability is the one the task named, placed that the card chose its computer, outcome what became of the plan
-// (OutcomeNotSaved and the others). An unverified target is not refused: the owner may still confirm it on the card.
+// confirmed in the mode it would run: its preview's reason is unsupported, or launch resolution failed on an explicit
+// online computer (unverified with cause launch_failed), which the owner's Start card could only show as a pending item
+// that nobody can start or clear. accepted (acceptedModes) is what the target does take, named with the capability that
+// asks for each so the calling model can correct the task; nothing is downgraded for it. capability is the one the task
+// named, placed that the card chose its computer, outcome what became of the plan (OutcomeNotSaved and the others).
+// Other unverified targets (unproven wrapper, offline computer, unresolved auto-placement/pool) are not refused: the
+// owner may still confirm or wait for them on the card.
 func RefuseUnstartable(p assistantwire.TaskPermissionPreview, accepted []string, capability string, placed bool, outcome string) error {
+	if p.Reason == "unverified" && p.UnverifiedCause == assistantwire.PlanUnverifiedCauseLaunchFailed && !placed {
+		target := cmp.Or(p.Machine, "the selected machine")
+		if p.Launcher != "" {
+			target = fmt.Sprintf("%s on %s", p.Launcher, target)
+		}
+		if detail := strings.TrimRight(strings.TrimSpace(p.UnverifiedDetail), "."); detail != "" {
+			return unstartable{fmt.Errorf("%s could not resolve its launch configuration (%s), %s; fix the machine, runtime, launcher or model and resubmit", target, detail, outcome)}
+		}
+		return unstartable{fmt.Errorf("%s could not resolve its launch configuration, %s; fix the machine, runtime, launcher or model and resubmit", target, outcome)}
+	}
 	if p.Reason != "unsupported" {
 		return nil
 	}
@@ -740,9 +761,9 @@ func samePreviewSlice(a, b []assistantwire.TaskPermissionPreview) bool {
 		if ownerConfirms(pa, pb) {
 			pa.Source = pb.Source // the owner's confirmation marks the row it confirms, nothing else differs
 		}
-		// owner_confirmable and unverified_cause are the server's own notes on the row, derived from the rest of it: a
-		// client from before a note drops it when it sends the preview back, and ownerConfirms reads the fresh row only.
-		pa.OwnerConfirmable, pb.OwnerConfirmable, pa.UnverifiedCause, pb.UnverifiedCause = false, false, "", ""
+		// owner_confirmable, unverified_cause and unverified_detail are the server's own notes on the row, derived from
+		// the rest of it: a client from before a note drops it when it sends the preview back, and ownerConfirms reads the fresh row only.
+		pa.OwnerConfirmable, pb.OwnerConfirmable, pa.UnverifiedCause, pb.UnverifiedCause, pa.UnverifiedDetail, pb.UnverifiedDetail = false, false, "", "", "", ""
 		if len(pa.AllowedModes) == 0 && len(pb.AllowedModes) == 0 {
 			pa.AllowedModes, pb.AllowedModes = nil, nil
 		}

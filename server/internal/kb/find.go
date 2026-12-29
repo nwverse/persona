@@ -3,6 +3,7 @@ package kb
 import (
 	"context"
 	"encoding/json"
+	"golang.org/x/text/unicode/norm"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -12,7 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/text/unicode/norm"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
 // Searching for the app (docs/assistant/knowledge.md "Search"): results are entries, not lines. Every line containing all the
@@ -171,6 +173,17 @@ func kbSearchAllowed(rel string) bool {
 	return false
 }
 
+// SearchPathMatches accepts only canonical archive references for a filtered
+// semantic result. Provider-local opaque paths cannot widen a kind or message
+// filter.
+func SearchPathMatches(ref, kind string, messages bool) bool {
+	if ref == "" || strings.Contains(ref, `\`) || filepath.IsAbs(ref) || filepath.ToSlash(filepath.Clean(ref)) != ref || !kbSearchAllowed(ref) {
+		return false
+	}
+	return (kind == "" || strings.HasPrefix(ref, kind+"/")) &&
+		(messages || !strings.HasPrefix(ref, "chats/") || !strings.Contains(ref, "/messages/"))
+}
+
 // entryOf maps a path relative to the data dir to the entry it belongs to: chats/<id>/…, docs/<id>.json.
 func entryOf(rel string) (kind, id string, ok bool) {
 	kind, rest, found := strings.Cut(filepath.ToSlash(rel), "/")
@@ -276,11 +289,20 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 // FindContextOutcome is FindContext with the observed stop outcome and cause for the default ranked HTTP search and
 // its slow-search log. Unlike the tiered tool path, its hit count is the number of displayable result entries.
 func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int) (out []Result, reason, cause string) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			out, reason, cause = nil, kbwire.SearchStopIncomplete, kbwire.SearchCauseUnknown
+		}
+	}()
+	defer func() {
+		out = slices.DeleteFunc(out, func(r Result) bool { return e.ArchiveHidden(r.Entry.Kind, r.Entry.ID) })
+	}()
 	runStats := newSearchRunStats()
 	ctx = contextWithSearchStats(ctx, runStats)
-	release, err := e.beginSearch(ctx)
+	ctx, release, err := e.beginSearchContext(ctx)
 	if err != nil {
-		reason, cause = classifySearchAdmission(err)
+		reason, cause = classifySearchAdmission(ctx, err)
 		e.logSlowSearch(runStats, 0, 0, reason, cause)
 		return nil, reason, cause
 	}
@@ -307,22 +329,18 @@ func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int
 		return nil, "", ""
 	}
 	recording := e.Store.recordingSearchSourceContext(ctx)
+	recording.shared = &e.find
 	ws := words(query)
-	// A file whose text folds to itself (nearly every one) has lines that do too, so they are matched as written
-	// instead of folded one by one: lowercasing works rune by rune, and NFC neither composes nor reorders across a
-	// line break or a space (no canonical decomposition holds one), so trimming a line does not change how it folds.
-	// The two spaces NFC does change (U+2000, U+2001) cannot be in such a file: they would have changed its fold.
-	matchFolded := func(t string) bool { return hasAll(t, ws) }
+	// Lowercase and NFC do not compose across line breaks. Each line
+	// can reuse the file's ASCII change mask and still show its original text.
 	// read is what one file gives: its first lines that match and how many do.
 	read := func(c *findText, rel string) (found []Found, count int) {
-		if !hasAll(c.lower, ws) {
+		if !c.matchesWords(c.raw, ws, false) {
 			return nil, 0
 		}
-		m := match
-		if c.same {
-			m = matchFolded
-		}
-		return fileFound(c.raw, rel, m)
+		return fileFound(c.raw, rel, func(line string) bool {
+			return c.matchesWords(line, ws, false)
+		})
 	}
 	// Every file is looked at, in parallel: one stat each, which is all most of them cost. The search index
 	// (search_index.go) rules out the files that cannot hold every word, as long as they are as it read them; the
@@ -369,7 +387,7 @@ func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int
 		path := f.fullPath(e.Store.Dir)
 		if recordingViewFile(f.rel) {
 			readStart := time.Now()
-			c, st, ok := e.searchTextObserved(path, gen, recording, runStats)
+			c, st, ok := e.searchTextAtRel(path, f.rel, gen, recording, runStats)
 			runStats.readDone(readStart, ok)
 			stats[i], state[i] = st, findDone
 			if ok {
@@ -416,9 +434,9 @@ func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int
 		}
 		return known
 	})
-	if after := e.find.knownOverBudget.Load(); after > overBefore && after == 1 {
-		e.logf("find: known entry snapshot (%d entries) exceeded %d-byte cap; skipping retention (override via %s)",
-			len(known), e.find.knownLimit(), findKnownCacheEnvBytes)
+	if after := e.find.knownOverBudget.Load(); after > overBefore && e.find.logKnownRejection(time.Now()) {
+		e.logf("find: known snapshot rejected entries=%d limit_bytes=%d",
+			len(known), e.find.knownLimit())
 	}
 	if stopped() {
 		return nil, "", "" // do not prune or publish a partial read/entry view after cancellation
@@ -604,7 +622,7 @@ func (e *Engine) filesContext(ctx context.Context) *dirWalk {
 // child's relative path and kind, and the lists are gathered into scratch slices, copied only when something changed.
 func (e *Engine) walkLocked() *dirWalk {
 	c := &e.find
-	c.walkGen++
+	c.beginWalkLocked()
 	changed := false
 	files, days := c.scratch[0][:0], c.scratch[1][:0]
 	var walk func(dir, rel string)
@@ -626,6 +644,8 @@ func (e *Engine) walkLocked() *dirWalk {
 		}
 	}
 	walk(e.Store.Dir, "")
+	clear(files[len(files):cap(files)])
+	clear(days[len(days):cap(days)])
 	c.scratch = [2][]*dirEnt{files, days}
 	if c.pruneDirsLocked(c.walkGen) {
 		changed = true

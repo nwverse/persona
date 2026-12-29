@@ -45,7 +45,7 @@ registerHooks({
       if ([
         '../core/BackgroundActivity', '../core/ChatForwardWire', '../core/ChatSendFeedback',
         '../core/DictationLanguage', '../core/HubDictationWire', '../core/UnreadQuietRules', '../core/Markdown', '../core/PhoneInterfaceStyle',
-        './Wire', './ClientBootstrap', './AgentAttention', './SessionArchive', './SessionRelations', './AssistantView', './DemoRepository', './NavigationContext',
+        './Wire', './ClientBootstrap', './ClientConnectionObserver', './AgentAttention', './SessionArchive', './SessionRelations', './AssistantView', './DemoRepository', './NavigationContext',
         './ChatDraftStore', './HubRepository', './MutationStore', './TaskRouteCompat', './Compatibility',
         './InteractionDecision', '../core/RequestSource', '../core/ClientLocale', '../core/WorkPresentation', '../core/Domain', '../core/HubModules',
         '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent',
@@ -88,9 +88,9 @@ registerHooks({
             CapsuleType: { CAPSULE_TYPE_TEXT: 1, CAPSULE_TYPE_TIMER: 2, CAPSULE_TYPE_PROGRESS: 3 },
             LifeCycleMode: { STOP_BY_APP: 0, AUTO_STOP_WHEN_APP_TERMINATE: 1 },
             async isLiveViewEnabled() { return s.systemEnabled; },
-            async startLiveView() { s.started++; },
-            async updateLiveView() {},
-            async stopLiveView() { s.stopped++; }
+            async startLiveView() { s.started++; return { resultCode: 0 }; },
+            async updateLiveView() { return { resultCode: 0 }; },
+            async stopLiveView() { s.stopped++; return { resultCode: 0 }; }
           };
         `
       };
@@ -149,6 +149,7 @@ registerHooks({
         shortCircuit: true,
         source: `
           export class HttpFailure extends Error { constructor(status=500, code="", resultUnknown=false, resultPending=false){ super(code); this.status=status; this.code=code; this.resultUnknown=resultUnknown; this.resultPending=resultPending; } }
+          export function getCachedVersionCode() { return 1000000; }
           export class HubTransport { close(){} }
           export class EndpointConfig {}
           export class CredentialVault {}
@@ -272,6 +273,50 @@ test('the live screen follows module.screen-share, and an older hub without modu
   client.sessionStore.directoryOwnerFor = () => other;
   assert.equal(client.screenShareAllowedFor(client.machines[0]), false);
   assert.equal(client.screenShareModuleAllowed(), true);
+});
+
+test('the live screen follows the default assistant\'s running modules when only the roster changes', async () => {
+  const on = ['modules', 'module.mail', SCREEN_SHARE_MODULE_FEATURE], off = ['modules', 'module.mail'];
+  const setup = hello => {
+    const client = createClient();
+    client.demo = false; client.connected = true; client.ready = true;
+    client.profile.id = 'sample-hub'; client.profile.manager = 'shown';
+    client.features = hello; client.rememberedHubModules = extractPublishedModules(hello);
+    let fail = false, rows = [];
+    client.repository = { transport: { hello() {}, close() {} }, close() {}, async list(_path, _key, kind, _all, onRoster) {
+      if (fail) throw new Error('offline');
+      onRoster?.({ default: 'main' });
+      return rows.map(row => ResourceRow.from(row, kind));
+    } };
+    return { client, async roster(main, shown = on) {
+      rows = [{ id: 'main', default: true, ...main }, { id: 'shown', online: true, module_features: shown }];
+      await client.refreshManagerRoster();
+      return client.screenShareModuleAllowed();
+    }, async failedRead() { fail = true; await client.refreshManagerRoster(); fail = false; return client.screenShareModuleAllowed(); } };
+  };
+  const running = module_features => ({ online: true, module_features });
+
+  // The hello says on for the whole connection. The hub fills it from the default assistant, so the roster is read
+  // for that one too, never for the assistant shown.
+  const a = setup(on);
+  assert.equal(await a.roster(running(on), off), true);
+  assert.equal(await a.roster(running(off), on), false, 'switched off without a new hello');
+  assert.equal(a.client.mailModuleAllowed(), true);
+  assert.equal(await a.failedRead(), false, 'a failed read keeps the last answer');
+  assert.equal(await a.roster({ online: false }), false, 'a restart does not bring it back for a moment');
+  assert.equal(await a.roster(running(on)), true, 'switched on again without a new hello');
+
+  // Connected while it was off, then switched on: the old hello must not end a screen while the assistant restarts.
+  const b = setup(off);
+  assert.equal(await b.roster(running(on)), true);
+  assert.equal(await b.failedRead(), true);
+  assert.equal(await b.roster({ online: false }), true, 'offline is not switched off');
+
+  // An older hub lists no module_features: the hello decides, as before.
+  for (const [hello, want] of [[on, true], [off, false], [['ws_notify'], true]]) {
+    assert.equal(await setup(hello).roster({ online: true }, undefined), want);
+    assert.equal(await setup(hello).roster({ online: false }, undefined), want);
+  }
 });
 
 test('HubModules constants and module flag checks align with iOS HubModules.allows', () => {

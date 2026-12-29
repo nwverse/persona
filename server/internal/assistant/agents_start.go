@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -58,6 +59,7 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 	}
 	params := p.Params
 	delete(params, "external")
+	conversationhistory.StripUntrustedParams(params)
 	resume, _ := params["resume_session_id"].(string)
 	if err := larkxdm.EndorseAgentResume(params, resume, func(id string) string { return s.visitorOfNonGuest(ctx, p.MachineID, id) }); err != nil {
 		return nil, err
@@ -163,6 +165,7 @@ func (s *Service) AgentResumeParams(ctx context.Context, p AgentResumeParams) (m
 		params = map[string]any{}
 	}
 	delete(params, "external")
+	conversationhistory.StripUntrustedParams(params)
 	if launcher, _ := params["launcher"].(string); proto.IsExternalLauncher(launcher) {
 		return nil, badRequest(i18n.Err("external-adapter.purpose_unsupported"), s.models().RequestCtxLang(ctx))
 	}
@@ -319,7 +322,7 @@ func (s *Service) autonameTabs(ctx context.Context, dryRun, all bool) []TabRenam
 		}
 		ws := taken[t.machine+"/"+t.c.SpaceID]
 		delete(ws, t.c.SlotName) // its own old name is free again
-		r.To = uniqueName(names[i], ws)
+		r.To = agentnaming.UniqueName(names[i], ws)
 		ws[r.To] = true
 		if !dryRun && r.To != r.From {
 			cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -331,16 +334,4 @@ func (s *Service) autonameTabs(ctx context.Context, dryRun, all bool) []TabRenam
 		out = append(out, r)
 	}
 	return out
-}
-
-// uniqueName is name, or name-2, name-3… when taken.
-func uniqueName(name string, taken map[string]bool) string {
-	if !taken[name] {
-		return name
-	}
-	for i := 2; ; i++ {
-		if n := fmt.Sprintf("%s-%d", name, i); !taken[n] {
-			return n
-		}
-	}
 }

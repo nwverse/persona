@@ -7,14 +7,16 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, Component, type ErrorInfo, type ReactNode } from "react";
 import { rolePipelineInConversation, rolePipelineVisibleInDock } from "./role-pipeline-open";
 import { assistantEntries, conversationHandedOutIds, entryStatus, isRunningItemActive } from "../../lib/assistant-entries";
-import { withTrayFinished, withTrayRunning } from "../../lib/conversation-tray";
+import { finishedLookups, withTrayFinished, withTrayRunning } from "../../lib/conversation-tray";
 import { tellHubOfKeptRestores } from "../../lib/todo-restore";
 import type { TaskCardMetadata } from "../../lib/task-cards";
 import { directUserInteraction, directUserWaiting, projectDirectWaiting, takeDirectWaitingRequest } from "../../lib/direct-waiting";
 import { useRestoredTodos } from "../../lib/todo-restore";
+import { runtimeSessions } from "../../lib/runtime-list";
 import { parkedTaskRoots } from "../../lib/parked-task-roots";
 import { useClearedFinished } from "../../lib/finished-cleared";
 import { reviewReportLab, subscribeReviewReportLab } from "../../lib/labs";
+import { useUILab } from "../../lib/ui-lab-preferences";
 import {
   answeredItems,
   cardFiled,
@@ -46,7 +48,7 @@ import { conversationCards, useCards } from "../../lib/assistant-view-store";
 import { onSummaryTrayRequest, openedSummary, requestSummaryTray, summaryCard, summaryCount, summaryIsNew } from "../../lib/summary-card";
 import { pinnedInk } from "../extensions/pinned-look";
 import type { AssistantView } from "../../lib/extension-wire";
-import { getState, taskSessionLookup, useStore, type State } from "../../lib/store";
+import { assistantSessionRows, getState, taskSessionLookup, useStore, type State } from "../../lib/store";
 import type { AgentState, Interaction, Item, Machine, Session } from "../../lib/types";
 import { Button, Collapse, cx, Loading } from "../../ui/atoms";
 import { StatusMark } from "../../ui/StatusMark";
@@ -89,8 +91,6 @@ const PlanHandoffs = lazyPage(() => import("./HandoffGroup").then((m) => m.PlanH
 const LoadedTodayCard = lazyPage(() => import("./TodayCard").then((m) => m.TodayCardView));
 import { hasDeferredPlanTasks, type TaskWorkspace } from "../../lib/feed";
 import {} from "../chat/Ultracode";
-export const ParkedTasks = lazyPage(() => import("./ParkedTaskRow").then((m) => m.ParkedTaskRows));
-export const FinishedTasks = lazyPage(() => import("./ParkedTaskRow").then((m) => m.FinishedTaskRows));
 import {} from "../../lib/times";
 import { useStoreRows } from "../../lib/store-rows";
 import { decisionKey, type DecisionCard } from "../../lib/decision-pager";
@@ -701,7 +701,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   const metadata = useFeed((s) => s.taskCards[conversation] ?? EMPTY_CARDS);
   const deferred = useFeed((s) => s.later);
   const todos = useStore((s) => s.todos);
-  const sessionRows = useStoreRows<Session>((s) => s.features.includes("sessions_list") ? s.sessionSummaries : Object.values(s.sessions).flat());
+  const sessionRows = useStoreRows(assistantSessionRows);
   const interactions = useStore((s) => s.interactions);
   const answered = useStore((s) => s.answered);
   const main = useStore((s) => s.assistant?.main);
@@ -720,24 +720,38 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   // restores this browser kept before the hub did go to the hub once, so its tray reads them too (#25810 D4)
   const todosLoaded = todos.length > 0;
   useEffect(() => { if (todosLoaded) tellHubOfKeptRestores(); }, [todosLoaded]);
+  const excludeDirectionTasks = useUILab("main_tray_exclude_directions", manager);
   const own = useMemo(
-    () => assistantEntries({ conversation, main, backgroundSupervisor, manager, todos, sessions: answeredSessions(sessionRows, interactions, answered), interactions, plans, feed, cards: metadata, deferred, lookup, restored, clearedFinished, now: Date.now() }),
+    () => assistantEntries({ conversation, main, backgroundSupervisor, manager, todos, sessions: answeredSessions(sessionRows, interactions, answered), interactions, plans, feed, cards: metadata, deferred, lookup, restored, clearedFinished, excludeDirectionTasks, now: Date.now() }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- tick: re-read the clock once a minute
-    [conversation, main, backgroundSupervisor, manager, todos, sessionRows, interactions, answered, plans, feed, metadata, deferred, lookup, restored, clearedFinished, tick],
+    [conversation, main, backgroundSupervisor, manager, todos, sessionRows, interactions, answered, plans, feed, metadata, deferred, lookup, restored, clearedFinished, excludeDirectionTasks, tick],
   );
   const { entries, running: runningCount, finished: finishedCount, unknown: unknownFinished } = useMemo(() => {
     const ran = withTrayRunning(own, hubTray);
     return { ...ran, ...withTrayFinished(ran.entries, hubTray) };
   }, [own, hubTray]);
-  // a Finished row the hub lists whose to-do the bounded list lacks (closed today, made long ago) reads its own row
-  // once (lib/todo-lookup.ts, #32793), loaded off the first screen as the hand-off cards' reads are
-  const missingFinished = useMemo(() => {
+  const listReady = useStore((s) => s.todosLoaded);
+  const todosRecovering = useStore((s) => s.todosRecovering);
+  const sessionsRecovering = useSyncExternalStore(
+    runtimeSessions.subscribe,
+    () => runtimeSessions.getSnapshot().recovering,
+    () => false,
+  );
+  const recovering = todosRecovering || sessionsRecovering;
+  const finishedOpen = !plain && tray === "finished" && trayAllowed("finished");
+  const pendingFinished = useMemo(() => {
     const known = new Set(todos.map((todo) => todo.id));
-    return unknownFinished.filter((id) => !known.has(id)).join(" ");
-  }, [unknownFinished, todos]);
+    return unknownFinished.some((id) => !clearedFinished.has(id) && !known.has(id));
+  }, [unknownFinished, todos, clearedFinished]);
+  const missingFinished = useMemo(() => finishedLookups(hubTray, unknownFinished, todos, listReady, finishedOpen).join(" "),
+    [hubTray, unknownFinished, todos, listReady, finishedOpen]);
   useEffect(() => {
     if (!missingFinished) return;
-    void import("../../lib/todo-lookup").then(({ lookUpTodo }) => { for (const id of missingFinished.split(" ")) lookUpTodo(id); }, () => {});
+    let cancelled = false;
+    void import("../../lib/todo-lookup").then(({ lookUpTodo }) => {
+      if (!cancelled) for (const id of missingFinished.split(" ")) lookUpTodo(id);
+    }, () => {});
+    return () => { cancelled = true; };
   }, [missingFinished]);
   const directWaiting = main === conversation;
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
@@ -852,7 +866,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   if (entries.verify.length > 0 || tray === "verify") eligible.add("verify");
   if (entries.parked.length > 0 || tray === "parked") eligible.add("parked");
   if (entries.review.length > 0 || tray === "review") eligible.add("review");
-  if (entries.finished.length > 0 || tray === "finished") eligible.add("finished");
+  if (entries.finished.length > 0 || pendingFinished || tray === "finished") eligible.add("finished");
   if (directWaiting && (wrapUp.length > 0 || tray === "wrapup")) eligible.add("wrapup");
   if (summary || tray === "summary") eligible.add("summary");
   const entryKeys: AssistantTray[] = !plain && trayPlacements.showBar
@@ -984,6 +998,11 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
       )}
       {trayPanel}
       {pipelinePanel}
+      {recovering && (
+        <p role="status" data-testid="assistant-tray-recovering" className="px-1 text-submeta leading-tight text-ink-3">
+          {t("app.reconnecting")}
+        </p>
+      )}
       {/* The entries are the dock's old "All" / task capsules (DOCK_CAPSULE), content-wide at the leading edge; the
           open tray is the selected capsule. The scroller pads by a capsule's touch area beyond it (6 px, #24551) and
           takes it back, as the dock's did for the focus ring, so a large font scrolls sideways instead of clipping

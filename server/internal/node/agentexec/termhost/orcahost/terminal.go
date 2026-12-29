@@ -147,6 +147,37 @@ func (h *Host) PinBox(ctx context.Context, pane host.PaneRef) (PinnedBox, error)
 	return orcaBox{c: h.c, t: t.Target()}, nil
 }
 
+// PinStartDialog fences a startup decision to the terminal we created and
+// the foreground process in it. Unlike PinBox this expects a dialog. Never
+// follow a replacement terminal, even when it has the same pane key.
+func (h *Host) PinStartDialog(ctx context.Context, pane host.PaneRef, agent, resume string) (PinnedBox, int, error) {
+	made, ok := h.Created(pane.ID)
+	if !ok || made.Handle == "" || made.IncarnationID == "" {
+		return nil, 0, ErrBoxUnfenced
+	}
+	t, err := h.Terminal(ctx, pane.ID, true)
+	if err != nil {
+		return nil, 0, err
+	}
+	if t.Handle != made.Handle || t.IncarnationID != made.IncarnationID || !t.Writable || !t.IsLocal() {
+		return nil, 0, ErrBoxUnfenced
+	}
+	procs, err := h.local.Processes(0)
+	if err != nil {
+		return nil, 0, err
+	}
+	ps := h.procsIn(procs, pane.ID)
+	if len(ps) == 0 || ps[0].agent != agent {
+		return nil, 0, errNotInFront
+	}
+	if resume != "" {
+		if session := h.updateSession(ps); session == nil || session.Value != resume {
+			return nil, 0, ErrBoxUnfenced
+		}
+	}
+	return orcaBox{c: h.c, t: made.Target()}, ps[0].pid, nil
+}
+
 // orcaBox is one Orca terminal pinned for the box probe.
 type orcaBox struct {
 	c *orcart.Client
@@ -340,12 +371,58 @@ func (h *Host) RenameSpace(ctx context.Context, space, name string) error {
 	if err != nil {
 		return RuntimeError(err)
 	}
-	for _, tree := range trees {
-		if tree.WorktreeID == space && (tree.HostID == "" || tree.HostID == "local") {
-			return RuntimeError(h.c.RenameWorktree(ctx, space, name))
-		}
+	tree, err := uniqueLocalWorkspace(ctx, trees, space)
+	if err != nil {
+		return err
 	}
-	return fmt.Errorf("orca: the selected worktree is no longer available")
+	if standaloneFolder(space) {
+		return h.renameFolder(ctx, tree, name)
+	}
+	selector, err := mutationSelector(ctx, tree)
+	if err != nil {
+		return err
+	}
+	return RuntimeError(h.c.RenameWorktree(ctx, selector, name))
+}
+
+// Standalone folders have their own names. Only the unique folder id can target this
+// update. A workspace of a folder project still uses worktree.set with its worktree id.
+func (h *Host) renameFolder(ctx context.Context, tree Worktree, name string) error {
+	id := localFolderID(tree)
+	if id == "" {
+		return composerError(ctx, "identity_unavailable")
+	}
+	status, err := h.c.Probe(ctx)
+	if err != nil {
+		return RuntimeError(err)
+	}
+	if !status.Has("folder-workspace.unique-id-mutation.v1") {
+		return composerError(ctx, "update_folder_rename")
+	}
+	var params struct {
+		FolderWorkspaceID string `json:"folderWorkspaceId"`
+		RequireUniqueID   bool   `json:"requireUniqueId"`
+		Updates           struct {
+			Name string `json:"name"`
+		} `json:"updates"`
+	}
+	params.FolderWorkspaceID, params.RequireUniqueID, params.Updates.Name = id, true, name
+	var reply struct {
+		Folder struct {
+			sidebarRow
+			Name string `json:"name"`
+		} `json:"folderWorkspace"`
+	}
+	if err := h.c.Call(ctx, orcart.CallTimeout, "folderWorkspace.update", params, &reply); err != nil {
+		if orcaNoMethod(err) {
+			return composerError(ctx, "update_folder_rename")
+		}
+		return RuntimeError(err)
+	}
+	if !reply.Folder.local() || reply.Folder.ID != id || reply.Folder.Name != name {
+		return composerError(ctx, "identity_unavailable")
+	}
+	return nil
 }
 
 func (h *Host) RenameSlot(ctx context.Context, slot, name string) error {

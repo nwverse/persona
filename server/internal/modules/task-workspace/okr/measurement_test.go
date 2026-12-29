@@ -16,8 +16,8 @@ func sampleMeasurementDefinition() okrwire.MeasurementDefinition {
 		Version:         "plugin-migration-v1",
 		ExpectedCadence: 24 * time.Hour,
 		DeclaredReadScope: []string{
-			"schema/module-classification.txt",
-			"server/internal/archguard/testdata/builtin_standard.txt",
+			"inputs/module-classification.json",
+			"inputs/builtin-standard.txt",
 		},
 		Script: okrwire.MeasurementScript{
 			Interpreter:    "/bin/sh",
@@ -189,3 +189,5 @@ func TestRapidMeasurementManifestRoundTripAndSensitivity(t *testing.T) {
 		}
 	})
 }
+
+func floatPtr(v float64) *float64 { return &v }

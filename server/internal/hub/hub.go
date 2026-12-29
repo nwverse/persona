@@ -25,7 +25,9 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps/phonefallback"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hubedge"
@@ -239,11 +241,11 @@ type Hub struct {
 
 	apiMux *http.ServeMux // the API's routes: the one a request goes to decides what an extension's token may do
 
-	mesh        meshState        // the other hubs of the mesh group (mesh.go)
-	tunnel      linkTunnelState  // raw-TLS Persona Link tunnels over the mesh (peer_tunnel.go)
-	peerFed     *federation.Peer // converged peer dial/link/pair/tunnel/auth core (hub/federation)
-	peerFedOnce sync.Once        // guards one-time federation component construction
-	fleet       fleet            // guards machines and byID (machines.go)
+	mesh        meshState              // the other hubs of the mesh group (mesh.go)
+	tunnel      federation.TunnelState // raw-TLS Persona Link tunnels over the mesh (peer_tunnel.go)
+	peerFed     *federation.Peer       // converged peer dial/link/pair/tunnel/auth core (hub/federation)
+	peerFedOnce sync.Once              // guards one-time federation component construction
+	fleet       fleet                  // guards machines and byID (machines.go)
 	// historyReads are the history rows an extension's or scoped token was given lately, which it may read though
 	// the live list does not have them (sessions_history.go).
 	historyReads sessioncache.HistoryReads
@@ -382,12 +384,12 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.upd = newUpdater(h)
 	h.upd.controlledBoot = controlled
 	h.upd.requestCutoverStop = requestStop
-	h.upd.confirmed.Store(!updating) // an update under way is confirmed by this process (its watchdog waits for that)
-	h.upd.logSource()
+	h.upd.SetConfirmed(!updating) // an update under way is confirmed by this process (its watchdog waits for that)
+	h.upd.LogSource()
 	var replayCutover func()
 	if controlled != nil {
 		var err error
-		replayCutover, err = h.upd.executeControlled(stop, *controlled)
+		replayCutover, err = h.upd.ExecuteControlled(stop, *controlled)
 		if err != nil {
 			return err
 		}
@@ -408,7 +410,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 			if !h.stopping.Load() {
 				stopped = errors.Join(stopped, errors.New("controlled switch requires a planned Hub shutdown"))
 			}
-			runErr = errors.Join(runErr, h.upd.finishControlledShutdown(*p, errors.Join(runErr, stopped)))
+			runErr = errors.Join(runErr, h.upd.FinishControlledShutdown(*p, errors.Join(runErr, stopped)))
 		}
 	}()
 	h.store = database
@@ -451,6 +453,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	}
 	h.push = newPusher(cfg.dir, h.store, h.logf)
 	h.push.quiesce = &h.quiesce
+	h.push.cardWrites = pushapp.NewCardWriter(database, h.push.writeGate(), h.logf)
 	h.push.revoked = h.isDeviceRevoked
 	h.push.web = newWebPusher(h.store, h.logf) // browsers' subscriptions and the VAPID key, in the hub's settings (#7459)
 	h.push.web.quiesce = &h.quiesce
@@ -537,6 +540,9 @@ func (h *Hub) closeDatabaseAfterWorkers(cancel context.CancelFunc, closeDatabase
 		}
 		return h.push.mirrorSent(ctx)
 	})
+	if h.push != nil && h.push.cardWrites != nil {
+		_ = h.shutdown.step(h, "card delivery attempts", h.push.cardWrites.Close)
+	}
 	closed := h.shutdown.step(h, "close database", closeDatabase)
 	return errors.Join(hello, nodes, handover, push, closed)
 }
@@ -558,7 +564,7 @@ func (h *Hub) broadcastMachines() {
 	h.machineEventsMu.Lock()
 	h.broadcast(proto.NewMachinesEvent(h.machineList()))
 	h.machineEventsMu.Unlock()
-	h.meshTouch() // a member's record says which of its computers the center can reach through it
+	h.peerComponent().MeshTouch() // a member's record says which of its computers the center can reach through it
 	h.assistantUpdated()
 }
 
@@ -679,30 +685,14 @@ func (h *Hub) writePhoneTools(registration db.PhoneToolRegistration) {
 	}
 	registration.UpdatedAt = time.Now()
 	h.phoneTools[registration.DeviceID] = registration
-	dropReplacedPhoneToolsLocked(h.phoneTools, registration)
-}
-
-// dropReplacedPhoneToolsLocked forgets the registrations a device's newer one replaces: the same credential under
-// another device id. A reinstall keeps the credential (the keychain) but starts a new push id (UserDefaults), so the
-// old id's tools stayed listed for the model and drew its wakes, though no app offered them any more: a phone_* call
-// then answered that the iPhone was not connected while it was (ReplacePhoneTools deletes the same rows). The caller
-// holds h.mu.
-func dropReplacedPhoneToolsLocked(registrations map[string]db.PhoneToolRegistration, newer db.PhoneToolRegistration) {
-	if newer.CredentialID == "" {
-		return
-	}
-	for id, r := range registrations {
-		if id != newer.DeviceID && r.CredentialID == newer.CredentialID {
-			delete(registrations, id)
-		}
-	}
+	taskcaps.DropReplacedRegistrations(h.phoneTools, registration)
 }
 
 // phoneToolList is the phones' tools, one of each name (the longest description wins): what the manager lists
 // first for every conversation and agent (app.call phone, fleet_link.go).
 func (h *Hub) phoneToolList() []proto.Tool {
 	hints := h.phoneDeviceHints()
-	healthOff := h.healthModuleDisabled()
+	access := h.defaultModuleState()
 	h.mu.Lock()
 	ids := make([]string, 0, len(h.phoneTools))
 	for id := range h.phoneTools {
@@ -715,8 +705,10 @@ func (h *Hub) phoneToolList() []proto.Tool {
 		reg := h.phoneTools[id]
 		isIPad := h.isRegIPadLocked(reg, hints)
 		for _, tool := range reg.Tools {
-			if (isIPad || healthOff) && isPhoneHealthTool(tool.Name) {
-				continue
+			if policy, declared := taskcaps.PhoneToolPolicyFor(tool.Name); declared {
+				if isIPad && policy.SkipIPad() || !access.Allowed(policy) {
+					continue
+				}
 			}
 			if i, ok := byName[tool.Name]; ok {
 				if len([]rune(tool.Description)) > len([]rune(tools[i].Description)) ||
@@ -781,15 +773,15 @@ func (h *Hub) activeIOSFallbackCreds(ctx context.Context, hints phoneDeviceHints
 		if !c.phone || c.device == "" {
 			continue
 		}
-		offersHealth := false
+		offersIPhoneOnly := false
 		for tool := range c.phoneToolNames {
-			if isPhoneHealthTool(tool) {
-				offersHealth = true
+			if taskcaps.PhoneToolSkipsIPad(tool) {
+				offersIPhoneOnly = true
 				break
 			}
 		}
 		connected = append(connected, phonefallback.NewDeviceRecord(
-			c.device, "", false, false, h.clientOSLocked(c, hints), h.isClientIPadLocked(c, hints), offersHealth,
+			c.device, "", false, false, h.clientOSLocked(c, hints), h.isClientIPadLocked(c, hints), offersIPhoneOnly,
 		))
 	}
 	h.mu.Unlock()
@@ -802,8 +794,8 @@ func (h *Hub) callPhoneWithWaitAutonomous(ctx context.Context, name string, args
 }
 
 func (h *Hub) callPhoneWithWaitAutonomousV2(ctx context.Context, name string, args json.RawMessage, report func(proto.MCPWaitKind), autonomous bool) assistantwire.PhoneCallResponse {
-	if isPhoneHealthTool(name) && h.healthModuleDisabled() {
-		return phonefallback.DisabledResponse("Health plugin is disabled; enable Health in Settings › Integrations to use phone health tools.")
+	if policy, declared := taskcaps.PhoneToolPolicyFor(name); declared && !h.defaultModuleState().Allowed(policy) {
+		return phonefallback.DisabledResponse(policy.DisabledReply())
 	}
 	if result, handled := h.phoneWriteTool(ctx, name, args); handled {
 		return phonefallback.Response(result, nil)
@@ -839,10 +831,8 @@ func (h *Hub) callPhoneWithWaitAutonomousV2(ctx context.Context, name string, ar
 			return phonefallback.Response(h.enqueuePhoneWrite(ctx, name, args), nil)
 		case phoneOnScreenTools[name]:
 			if c == nil {
-				if isPhoneHealthTool(name) {
-					if ipadName, onlyIPad := h.onlyIPadConnectedForHealth(); onlyIPad {
-						return phonefallback.NoIOSDeviceResponse(prompts.RenderPhoneHealthNoIOSDevice(prompts.PhoneHealthNoIOSDevice{Device: ipadName, Tool: name}))
-					}
+				if answer, none := h.phoneIPadOnlyAnswer(name); none {
+					return answer
 				}
 				return phonefallback.Response(proto.TextResult(phoneNotOnScreen, true), nil)
 			}
@@ -866,10 +856,8 @@ func (h *Hub) callPhoneWithWaitAutonomousV2(ctx context.Context, name string, ar
 			if device, connected := h.connectedPhoneWithout(name); connected {
 				return phonefallback.NotOfferedResponse(prompts.RenderPhoneToolNotOffered(prompts.PhoneToolNotOffered{Device: device, Tool: name}))
 			}
-			if isPhoneHealthTool(name) {
-				if ipadName, onlyIPad := h.onlyIPadConnectedForHealth(); onlyIPad {
-					return phonefallback.NoIOSDeviceResponse(prompts.RenderPhoneHealthNoIOSDevice(prompts.PhoneHealthNoIOSDevice{Device: ipadName, Tool: name}))
-				}
+			if answer, none := h.phoneIPadOnlyAnswer(name); none {
+				return answer
 			}
 		}
 		creds, auth := h.activeIOSFallbackCreds(ctx, hints)
@@ -904,7 +892,7 @@ func (h *Hub) callPhoneWithWaitAutonomousV2(ctx context.Context, name string, ar
 	}
 	select {
 	case r := <-ch:
-		r = compat.AnnotateHealthSnapshot(name, r)
+		r = compat.AnnotatePhoneToolResult(name, r)
 		if !r.IsError && (name == "phone_calendar_create_event" || name == "phone_reminders_create") {
 			h.mu.Lock()
 			r.SourceDeviceName = c.name
@@ -947,14 +935,14 @@ const (
 )
 
 // connectedPhoneWithout is the connected phone a call would pick were it not for the tool (real devices before
-// simulators, skipping iPadOS and preferring iOS for Health/workout tools, then the one active last): its name ("" when
+// simulators, skipping iPadOS and preferring iOS for the tools that do, then the one active last): its name ("" when
 // it gave none), and whether it is connected without tool.
 func (h *Hub) connectedPhoneWithout(tool string) (string, bool) {
 	hints := h.phoneDeviceHints()
-	health := isPhoneHealthTool(tool)
+	skipIPad := taskcaps.PhoneToolSkipsIPad(tool)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	c := h.phoneClientMatchingLocked("", "", hints, health, health)
+	c := h.phoneClientMatchingLocked("", "", hints, skipIPad, skipIPad)
 	if c == nil || c.phoneToolNames[tool] {
 		return "", false
 	}
@@ -990,7 +978,7 @@ func (h *Hub) requestPhoneWake(name string) bool {
 		return false
 	}
 	hints := h.phoneDeviceHints()
-	health := isPhoneHealthTool(name)
+	skipIPad := taskcaps.PhoneToolSkipsIPad(name)
 	h.mu.Lock()
 	primary, offers := h.primaryPhoneLocked(name, hints)
 	connected := h.connectedPhoneIDsLocked()
@@ -999,8 +987,8 @@ func (h *Hub) requestPhoneWake(name string) bool {
 		if r.Platform != "" && r.Platform != "ios" {
 			continue
 		}
-		if health && h.isRegIPadLocked(r, hints) {
-			continue // never wake an iPadOS device for Health/workout tools
+		if skipIPad && h.isRegIPadLocked(r, hints) {
+			continue // never wake an iPad for a tool that skips them
 		}
 		if connected[r.DeviceID] || (r.CredentialID != "" && connected[r.CredentialID]) {
 			continue // already connected without the tool: a wake changes nothing, and the call would wait 20 s for it
@@ -1016,7 +1004,7 @@ func (h *Hub) requestPhoneWake(name string) bool {
 		}
 	}
 	sort.Slice(candidates, func(i, j int) bool {
-		if health {
+		if skipIPad {
 			iosI, iosJ := h.isRegIOSPhoneLocked(candidates[i], hints), h.isRegIOSPhoneLocked(candidates[j], hints)
 			if iosI != iosJ {
 				return iosI

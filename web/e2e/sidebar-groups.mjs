@@ -1,5 +1,5 @@
 // The sidebar's groups (#9071) in a real browser against the mock hub, in Simplified Chinese: extensions' nav_pages name
-// 工作台 / 资产 / 家里 and their pages come in under those headings; Settings › General › Sidebar pages makes 生活 (first
+// 工作台 / 资产 / 家里 and their pages come in under those headings; Settings › Appearance › Sidebar pages makes 生活 (first
 // named "Life", then renamed), moves built-in and extension pages between groups (the user's choice over the
 // manifest's), moves Pages to the end, and removes a group with Undo, no page lost; a second browser (another device)
 // draws the same arrangement from the hub. `--old-hub`: a hub without the route keeps the arrangement in the browser.
@@ -38,6 +38,12 @@ async function device({ width, height, theme = "light" }) {
   await context.addInitScript((theme) => {
     localStorage.setItem("persona.theme", theme);
     localStorage.setItem("persona.language", "zh-Hans");
+    // The mock hub lacks navigation_sidebar_visibility_v2; built-in pages are hidden by default (#44362), so opt the
+    // catalog's built-in pages in locally before the run assigns them groups and placement.
+    localStorage.setItem(
+      "persona.sidebar-enabled-pages",
+      JSON.stringify(["settings", "home", "inbox", "messages", "starred", "workspace-board", "todos", "review-center", "tasks", "routines", "kb", "machines", "published"]),
+    );
   }, theme);
   await context.route("**/*", (route) => (new URL(route.request().url()).origin === new URL(root).origin ? route.continue() : route.abort()));
   const p = await context.newPage();
@@ -53,16 +59,24 @@ const navigation = (p, method, body) =>
     return r.status === 200 ? r.json() : { status: r.status };
   }, [method, body]);
 
-/** The wide sidebar's (or the drawer's) groups as drawn: heading, then the pages' names under it. */
-const sidebarGroups = (p) =>
-  p.evaluate(() =>
-    [...document.querySelectorAll("[data-sidebar-column] [data-sidebar-group-heading]")]
-      .map((h) => [h.textContent.trim(), [...(h.parentElement?.querySelectorAll("a") ?? [])].map((a) => a.textContent.trim().replace(/[\d/]+$/, ""))])
-      .filter((_, i, all) => i < all.findIndex(([title]) => title.startsWith("Persona"))),
-  );
+/** The wide sidebar's page list as drawn: the top pages under "", then each group's title and its pages' names; More is
+ *  opened first. A row's text goes on with its count, so a name ends at the first digit. */
+async function sidebarGroups(p) {
+  await p.locator("[data-page-list] a").first().waitFor({ timeout: 20_000 });
+  const more = p.locator('[data-page-group="more"] > button[aria-expanded="false"]');
+  if (await more.count()) await more.first().click();
+  return p.evaluate(() => {
+    const name = (a) => a.textContent.trim().replace(/\d.*$/s, "");
+    const list = document.querySelector("[data-page-list]");
+    return [
+      ["", [...list.querySelectorAll("a")].filter((a) => !a.closest("[data-page-group]")).map(name)],
+      ...[...list.querySelectorAll("[data-page-group]")].map((g) => [g.querySelector("button[aria-expanded]").textContent.trim(), [...g.querySelectorAll("a")].map(name)]),
+    ];
+  });
+}
 
-async function editor(p, width) {
-  await p.goto(root + (width < 640 ? "/settings?tab=general" : "/settings"));
+async function editor(p) {
+  await p.goto(`${root}/settings?tab=appearance`);
   const group = p.locator('[data-settings-group="sidebar-pages"]');
   await group.waitFor({ timeout: 20_000 });
   return group;
@@ -80,11 +94,11 @@ try {
   if (oldHub) {
     const { context, p } = await device({ width: 1440, height: 900 });
     check("the hub has no navigation route", (await navigation(p, "GET")).status === 404);
-    const group = await editor(p, 1440);
+    const group = await editor(p);
     await newGroup(p, group, "生活");
     await moveTo(group, "routines", "生活");
     check("the arrangement stays in this browser", JSON.parse(await p.evaluate(() => localStorage.getItem("sidebar.pages"))).assign?.routines?.startsWith("u:"));
-    check("the setting says so", (await group.textContent()).includes("只存在这个浏览器里"));
+    check("the setting says so", (await group.textContent()).includes("仅保存在当前浏览器"));
     await p.goto(`${root}/`);
     await p.waitForLoadState("networkidle");
     const drawn = await sidebarGroups(p);
@@ -93,56 +107,62 @@ try {
   } else {
     const laptop = await device({ width: 1440, height: 900 });
     const { p } = laptop;
-    await navigation(p, "PUT", { pages: { order: [], shown: [], hidden: [] } });
+    await navigation(p, "PUT", { pages: { order: [], shown: [], hidden: [] }, sidebar_enabled: [], sidebar_omitted: [] });
+    await p.reload();
+    await p.waitForLoadState("networkidle");
+    check("fresh default sidebar hides all built-in and extension pages", (await p.locator("[data-page-list] a").count()) === 0);
+    await navigation(p, "PUT", { sidebar_enabled: ["p:example-today/today"] });
     await p.reload();
     await p.waitForLoadState("networkidle");
     let drawn = await sidebarGroups(p);
-    check("an extension's nav_page comes in under the group it names", drawn.some(([t, pages]) => t === "工作台" && pages.includes("Today")), drawn);
+    check("an opted-in extension's nav_page comes in under the group it names", drawn.some(([t, pages]) => t === "工作台" && pages.includes("Today")), drawn);
 
-    const group = await editor(p, 1440);
-    // the extensions' pages past the first three wait under More: put them in the list
+    const group = await editor(p);
+    // the extensions' pages past the first three wait under More: put them in the sidebar list
     // (pages switched on by hand count toward the three, so every extension page is switched on, the ones in the list too)
     for (let pass = 0; pass < 2; pass++) {
-      for (const on of await group.locator('li[data-page^="p:"] [role="switch"]').all()) {
-        if ((await on.getAttribute("aria-checked")) !== "true") await on.click();
+      const sidebarRadio = group.locator('li[data-page^="p:"] [role="radio"][data-placement-option="sidebar"]');
+      for (const radio of await sidebarRadio.all()) {
+        if ((await radio.getAttribute("aria-checked")) !== "true") await radio.click();
       }
     }
     await newGroup(p, group, "Life");
-    await group.getByRole("button", { name: "重命名Life" }).click();
+    await group.getByRole("button", { name: "重命名「Life」" }).click();
     await group.getByLabel("分组名称").fill("生活");
     await group.getByRole("button", { name: "保存" }).click();
     for (const [page, to] of [["home", "工作台"], ["inbox", "工作台"], ["todos", "工作台"], ["routines", "生活"], ["p:example-console/calendar", "生活"], ["kb", "资产"], ["machines", "家里"]]) {
       await moveTo(group, page, to);
     }
     // Today first in 工作台
-    const up = group.locator('li[data-page="p:example-today/today"]').getByRole("button", { name: "把「Today」上移" });
+    const up = group.locator('li[data-page="p:example-today/today"]').getByRole("button", { name: "上移「Today」" });
     while (await up.isEnabled()) await up.click();
     // 生活 right after 工作台, and Pages to the end
-    for (let i = 0; i < 2; i++) await group.locator(`[data-page-group^="u:"]`).first().getByRole("button", { name: "把「生活」上移" }).click();
-    for (let i = 0; i < 4; i++) await group.locator('[data-page-group=""]').getByRole("button", { name: "把「页面」下移" }).click();
+    for (let i = 0; i < 2; i++) await group.locator(`[data-page-group^="u:"]`).first().getByRole("button", { name: "上移「生活」" }).click();
+    for (let i = 0; i < 4; i++) await group.locator('[data-page-group=""]').getByRole("button", { name: "下移「页面」" }).click();
     // a group made and removed: its page goes back, and Undo brings the group back
     await newGroup(p, group, "临时");
-    await moveTo(group, "terminal", "临时");
-    await group.getByRole("button", { name: "移除临时" }).click();
+    await moveTo(group, "workspace-board", "临时");
+    await group.getByRole("button", { name: "移除「临时」" }).click();
     await p.getByRole("button", { name: "撤销" }).waitFor();
     const afterRemove = await p.evaluate(() => JSON.parse(localStorage.getItem("sidebar.pages")));
     check("removing a group gives its page back", !Object.values(afterRemove.assign ?? {}).some((g) => afterRemove.groups.every((x) => x.id !== g)) && !afterRemove.groups.some((g) => g.title === "临时"));
     await p.getByRole("button", { name: "撤销" }).click();
     await p.waitForFunction(() => JSON.parse(localStorage.getItem("sidebar.pages")).groups.some((g) => g.title === "临时"));
     check("Undo brings the removed group back", true);
-    await group.getByRole("button", { name: "移除临时" }).click();
+    await group.getByRole("button", { name: "移除「临时」" }).click();
     await p.waitForFunction(() => !JSON.parse(localStorage.getItem("sidebar.pages")).groups.some((g) => g.title === "临时"));
 
     await p.goto(`${root}/`);
     await p.waitForLoadState("networkidle");
     drawn = await sidebarGroups(p);
-    check("the groups in the user's order: 工作台, 生活, 资产, 家里, then Pages", JSON.stringify(drawn.map(([t]) => t)) === JSON.stringify(["工作台", "生活", "资产", "家里", "页面"]), drawn);
+    // Pages has no heading: it is the list's top wherever it stands among the groups, and More comes last
+    check("the groups in the user's order: 工作台, 生活, 资产, 家里, between the top pages and More", JSON.stringify(drawn.map(([t]) => t)) === JSON.stringify(["", "工作台", "生活", "资产", "家里", "更多"]), drawn);
     const under = Object.fromEntries(drawn);
     check("built-in and extension pages mixed in the groups, Today first", under["工作台"]?.[0] === "Today" && under["工作台"]?.includes("总览") && under["工作台"]?.includes("Today") && under["生活"]?.includes("定时任务"), under);
     check("the user's choice over the manifest's: Calendar in 生活", under["生活"]?.includes("Calendar") && !under["工作台"]?.includes("Calendar"), under);
     check("no page lost", ["总览", "收件箱", "定时任务", "Today", "Lark", "Calendar", "Assets", "Home devices", "设置"].every((n) => drawn.some(([, pages]) => pages.includes(n))), drawn);
     const hub = await navigation(p, "GET");
-    check("the hub keeps the arrangement", hub.pages?.groups?.some((g) => g.title === "生活"), hub.pages);
+    check("the hub keeps the arrangement", hub.pages?.groups?.some((g) => g.title === "生活") && hub.pages.groups.at(-1)?.id === "", hub.pages);
 
     // another device draws it from its hello
     const phone = await device({ width: 1440, height: 900 });
@@ -158,11 +178,12 @@ try {
         if (width < 640) {
           await d.p.getByRole("button", { name: /侧边栏/ }).first().click();
           await d.p.waitForTimeout(500); // the drawer slides in
-          const groups = await sidebarGroups(d.p);
-          check(`${theme} ${width}: the drawer has the groups below its grid`, groups.some(([t]) => t === "工作台"), groups.map(([t]) => t));
+          // the drawer keeps its grid of icons and draws each group as a section below it
+          const groups = await d.p.evaluate(() => [...document.querySelectorAll("[data-sidebar-column] [data-sidebar-group-heading]")].map((h) => h.textContent.trim()));
+          check(`${theme} ${width}: the drawer has the groups below its grid`, groups.includes("工作台") && groups.includes("生活"), groups);
         }
         await d.p.screenshot({ path: join(shots, `sidebar-${theme}-${width}.png`) });
-        const s = await editor(d.p, width);
+        const s = await editor(d.p);
         await s.evaluate((e) => e.scrollIntoView({ block: "start" }));
         await d.p.screenshot({ path: join(shots, `editor-${theme}-${width}.png`) });
         await d.context.close();

@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { app, BaseWindow, BrowserWindow, ipcMain, dialog, nativeTheme, Notification, powerMonitor, shell, Tray } from "electron";
+import { app, BaseWindow, BrowserWindow, ipcMain, dialog, nativeTheme, Notification, powerMonitor, powerSaveBlocker, shell, Tray, webContents } from "electron";
 import { buildViewportProbeScript, waitForTargetInViewport } from "./e2e-viewport.mjs";
 
 /**
@@ -24,7 +24,8 @@ import { buildViewportProbeScript, waitForTargetInViewport } from "./e2e-viewpor
  */
 const output = process.env.PERSONA_DESKTOP_E2E ? resolve(process.env.PERSONA_DESKTOP_E2E) : "";
 const scenario = process.env.PERSONA_DESKTOP_E2E_SCENARIO ?? "";
-const hubURL = process.env.PERSONA_HUB_URL ?? "";
+const hubURL = process.env.PERSONA_DESKTOP_E2E_HUB_URL ?? "";
+const restart = process.env.PERSONA_DESKTOP_E2E_RESTART === "1";
 const otherHubURL = process.env.PERSONA_DESKTOP_E2E_OTHER_HUB_URL ?? "";
 const mock = process.env.PERSONA_DESKTOP_E2E_MOCK ?? "";
 const otherMock = process.env.PERSONA_DESKTOP_E2E_OTHER_MOCK ?? "";
@@ -38,12 +39,18 @@ const coldLink = scenario === "root" && card?.session_id
 const local = value => /^http:\/\/127\.0\.0\.1:\d+\//.test(value);
 const otherHub = otherHubURL ? new URL(otherHubURL) : undefined;
 const headless = process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
-if (app.isPackaged || !output || !process.argv.includes("--desktop-e2e") || !["root", "subpath", "hub-change", "hub-prefix-parent"].includes(scenario) || !local(hubURL) || !local(`${mock}/`) || !token || ((scenario === "hub-change" || scenario === "hub-prefix-parent") && (!otherHub || !otherToken || !local(`${otherMock}/`)))) {
+if (app.isPackaged || !output || !process.argv.includes("--desktop-e2e") || !["root", "subpath", "hub-change", "hub-prefix-parent", "multi-hub"].includes(scenario) || !local(hubURL) || !local(`${mock}/`) || !token || (["hub-change", "hub-prefix-parent", "multi-hub"].includes(scenario) && (!otherHub || !otherToken || !local(`${otherMock}/`)))) {
   console.error("desktop e2e: refused (development-only; needs --desktop-e2e, an output directory and a local synthetic hub)");
   process.exit(2);
 }
 
 const hub = new URL(hubURL);
+const startupHub = restart ? otherHub : hub;
+if (!startupHub || (restart && (scenario !== "multi-hub" || process.env.PERSONA_HUB_URL !== undefined))) {
+  throw new Error("The restart smoke must use the existing desktop profile without a Hub override");
+}
+// A disposable smoke profile does not register Persona as a protocol handler on this computer.
+app.setAsDefaultProtocolClient = () => true;
 const prefix = hub.pathname.replace(/\/$/, ""); // "" at the root; unchanged for the whole scenario
 const DEVICE = "Persona desktop";
 const shown = []; // notifications that reached Notification.show()
@@ -93,12 +100,18 @@ function allWindows() {
   }
   return windows;
 }
+const focusedContents = [];
+const hubSwitchRequests = [];
 app.on("web-contents-created", (_event, contents) => {
+  contents.on("focus", () => focusedContents.push(contents.id));
   const ipc = contents.ipc;
   const handle = ipc.handle.bind(ipc);
   ipc.handle = (channel, handler) => handle(channel, async (...args) => {
     const result = await handler(...args);
-    if (channel === "desktop:switch-hub") hubSwitchResults.push(result);
+    if (channel === "desktop:switch-hub") {
+      hubSwitchRequests.push({ url: safeURL(args[1]), managerId: args[2]?.managerId });
+      hubSwitchResults.push(result);
+    }
     return result;
   });
   const on = ipc.on.bind(ipc);
@@ -117,6 +130,17 @@ app.on("web-contents-created", (_event, contents) => {
 });
 const notifyRequests = []; // what the renderer asked for over the production IPC
 const badges = []; // every count the renderer sent
+const shellBadges = new Map();
+let latestShellBadge;
+const setBadgeCount = app.setBadgeCount.bind(app);
+app.setBadgeCount = count => {
+  latestShellBadge = count;
+  shellBadges.set(shellBadges.size, count);
+  return setBadgeCount(count);
+};
+let liveBlocker;
+const startBlocking = powerSaveBlocker.start.bind(powerSaveBlocker);
+powerSaveBlocker.start = kind => { liveBlocker = startBlocking(kind); return liveBlocker; };
 const hubSwitchResults = [];
 const productionHandle = ipcMain.handle.bind(ipcMain);
 ipcMain.handle = (channel, handler) => productionHandle(channel, async (...args) => {
@@ -414,7 +438,8 @@ async function rootScenario() {
     const before = { badge: lastBadge(), notify: notifyRequests.length, shown: shown.length };
     const bump = await hubGet("/mock/bump?what=screen", activeMock);
     const route = `${prefix}/s/${bump.key}`;
-    const request = await until("notification request", () => notifyRequests.slice(before.notify).find(n => n.route === route));
+    const request = await until("notification request", () =>
+      notifyRequests.slice(before.notify).find(n => n.route === `${route}?view=chat`));
     if (!request.title || !request.tag.includes(bump.key)) throw new Error(`unexpected request ${JSON.stringify(request)}`);
     target = await until("Notification.show", () => shown.slice(before.shown).find(n => n.title === request.title));
     await until("badge after the new item", async () => lastBadge() === before.badge + 1 && lastBadge() === await webCount());
@@ -445,23 +470,6 @@ async function revealDesktopOptions() {
 async function hubChangeScenario() {
   await signIn();
   const originalSession = win.webContents.session;
-  await step("calls and meeting recordings can cancel a bridge switch without closing the window", async () => {
-    const show = dialog.showMessageBoxSync;
-    const prompts = [];
-    dialog.showMessageBoxSync = options => { prompts.push(options); return 1; };
-    try {
-      for (const live of [{ call: { name: "Smoke call", muted: false } }, { recording: { name: "Smoke meeting", paused: false } }]) {
-        await page(`window.personaDesktop.setLive(${JSON.stringify({ ...live, offers: { call: false, meeting: false } })}); true`);
-        const cancelled = await page(`window.personaDesktop.switchHub(${JSON.stringify(otherHub.href)})`);
-        if (cancelled.ok || !cancelled.cancelled || win.isDestroyed()) throw new Error("a cancelled live switch changed the hub window");
-      }
-      if (prompts.length !== 2 || prompts.some(prompt => prompt.defaultId !== 1 || prompt.cancelId !== 1 || !prompt.detail)) throw new Error("live switch confirmation did not default to Cancel");
-      return { callCancelled: true, recordingCancelled: true, windowPreserved: true, prompts: prompts.map(({ message, detail, buttons }) => ({ message, detail, buttons })) };
-    } finally {
-      await page("window.personaDesktop.setLive({offers: {call: false, meeting: false}}); true");
-      dialog.showMessageBoxSync = show;
-    }
-  });
   await step("changing the hub replaces its window, session and IPC authorization together", async () => {
     if (!otherHub || !otherToken) throw new Error("the second synthetic hub is missing");
     // The island on (#7669), with the first hub's agents in it: none of them may stay once that hub's window is gone.
@@ -512,6 +520,10 @@ async function hubChangeScenario() {
     if (!presence.active) throw new Error(`the second hub's presence was not authorized under forced support, zero idle and unlocked inputs: ${JSON.stringify({presence, permission, loginItemState, windowState})}`);
     app.emit("second-instance", {}, [`persona://pair?url=${encodeURIComponent(otherHub.href)}&token=${encodeURIComponent(otherToken)}`]);
     await until("second hub signed in", signedIn);
+    await until("Local Options replaces the recent Hub list on disk", async () => {
+      const state = JSON.parse(await readFile(statePath(), "utf8"));
+      return JSON.stringify(state.recentHubs) === JSON.stringify([hubKey(otherHub)]);
+    });
     const secondHubRows = await until("the second hub's agents in the island", islandRows);
     await page("window.personaDesktop.setIslandEnabled(false)");
     if (!win.webContents.session.storagePath) throw new Error("the replacement window has no persisted origin-isolated session");
@@ -542,15 +554,41 @@ async function hubChangeScenario() {
       await page("window.__hubViewMarker = document.createElement('span'); window.__hubViewMarker.id = 'hub-view-retained'; document.body.append(window.__hubViewMarker); sessionStorage.setItem('hub-view-retained', String(performance.timeOrigin)); true");
     };
     await mark();
-    for (const [target, mockAddress, expectedSession] of [
+    const liveHub = win;
+    const prompts = [];
+    const showDialog = dialog.showMessageBoxSync;
+    await page(`(() => {
+      window.__smokeLiveActions = [];
+      window.personaDesktop.onLiveAction(action => window.__smokeLiveActions.push(action));
+      window.personaDesktop.setLive({ call: { name: "Smoke call" }, recording: { name: "Smoke meeting" }, offers: {} });
+      return true;
+    })()`);
+    const staleHubURL = "https://stale-handoff.example";
+    const addedHubURL = "https://added-handoff.example";
+    let handoffVerified = false;
+    for (const [stepIndex, [target, mockAddress, expectedSession]] of [
       [hub, mock, originalSession], [otherHub, otherMock, secondSession], [hub, mock, originalSession],
-    ]) {
+    ].entries()) {
       const retired = win;
       const completed = hubSwitchResults.length;
       const started = Date.now();
-      const initial = `${target.href}?token=discard#hubs=[]&token=discard&other=discard`;
-      await page(`void window.personaDesktop.switchHub(${JSON.stringify(initial)}).catch(() => {}); true`);
-      await until("the switch transaction committed", () => hubSwitchResults.length > completed, 45_000);
+      const handoffPayload = stepIndex === 2
+        ? [
+            { url: addedHubURL, name: "Third Handoff Hub", added: 2000 },
+            { removed: staleHubURL, at: 3000 },
+          ]
+        : [
+            { url: hub.href, name: "First Hub" },
+            { url: otherHub.href, name: "Second Hub", label: "Work" },
+          ];
+      const initial = `${target.href}?token=discard#${new URLSearchParams({ hubs: JSON.stringify(handoffPayload) })}&token=discard&other=discard`;
+      dialog.showMessageBoxSync = options => { prompts.push(options.message); return 1; };
+      try {
+        await page(`void window.personaDesktop.switchHub(${JSON.stringify(initial)}).catch(() => {}); true`);
+        await until("the switch transaction committed", () => hubSwitchResults.length > completed, 45_000);
+      } finally {
+        dialog.showMessageBoxSync = showDialog;
+      }
       if (!hubSwitchResults.at(-1)?.ok) throw new Error(`switchHub failed: ${JSON.stringify(hubSwitchResults.at(-1))}`);
       win = await until("a foreground Hub view", () => allWindows().find(candidate =>
         candidate !== retired && !candidate.isDestroyed() && candidate.isVisible() &&
@@ -565,15 +603,174 @@ async function hubChangeScenario() {
         const retained = await page("document.getElementById('hub-view-retained') === window.__hubViewMarker && sessionStorage.getItem('hub-view-retained') === String(performance.timeOrigin)");
         if (!retained || loads.get(win.webContents) !== 0) throw new Error("cached Hub DOM/session state reloaded");
         if (elapsedMs >= 1000) throw new Error(`cached switch exceeded one second: ${elapsedMs}`);
-      } else { identities.set(target.href, win.webContents); await mark(); }
+        if (stepIndex === 2) {
+          await until("cached Hub localStorage reflects #hubs= handoff without reload", async () => {
+            const raw = await page("localStorage.getItem('persona.hubs')");
+            const list = JSON.parse(raw || "[]");
+            return list.some(h => h.url === addedHubURL && h.name === "Third Handoff Hub") && !list.some(h => h.url === staleHubURL);
+          });
+          const storageEvents = await page("window.__hubsHandoffEvents || []");
+          if (!storageEvents.includes("persona.hubs")) throw new Error(`cached Hub did not receive storage event: ${JSON.stringify(storageEvents)}`);
+          // Verify the live switcher menu immediately reflects the added/removed hubs with zero reload.
+          await page("document.querySelector('[data-assistant-switcher]')?.click(); true");
+          await until("live hub menu shows handed-off hub and hides removed hub", () => page(
+            `(() => { const menu = document.querySelector('[role="menu"]'); return !!menu && menu.innerText.includes('Third Handoff Hub') && !menu.innerText.includes('Stale Handoff Hub'); })()`,
+          ));
+          await page("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); true");
+          if (loads.get(win.webContents) !== 0) throw new Error("cached Hub reloaded while applying #hubs= handoff");
+          handoffVerified = true;
+        }
+      } else {
+        identities.set(target.href, win.webContents);
+        await mark();
+        if (stepIndex === 0) {
+          await page(`(() => {
+            window.__hubsHandoffEvents = [];
+            window.addEventListener('storage', e => window.__hubsHandoffEvents.push(e.key));
+            localStorage.setItem('persona.hubs', JSON.stringify([
+              { url: location.origin, name: 'First Hub', added: 1000 },
+              { url: ${JSON.stringify(staleHubURL)}, name: 'Stale Handoff Hub', added: 1000 },
+            ]));
+            window.dispatchEvent(new StorageEvent('storage', { key: 'persona.hubs' }));
+            return true;
+          })()`);
+        }
+      }
       const remaining = allWindows().filter(candidate => !candidate.isDestroyed() &&
         [originalSession, secondSession].includes(candidate.webContents.session));
       if (remaining.length !== 2) throw new Error(`switchHub retained ${remaining.length} Hub views instead of two`);
       if (external.length !== handed) throw new Error("switchHub opened the system browser");
       switches.push({ target: target === hub ? "first" : "second", elapsedMs, signedIn: true, sessionRestored: true, previousViewAlive: true, reloads: loads.get(win.webContents) });
     }
+    if (!handoffVerified) throw new Error("cached #hubs= handoff verification did not run");
     if (originalSession === secondSession || originalSession.storagePath === secondSession.storagePath) throw new Error("Hub login partitions overlap");
-    return { switches, externalCalls: external.length - handed, sanitized: true, isolatedPartitions: true };
+    if (prompts.length) throw new Error(`live switch opened a dialog: ${prompts.join(", ")}`);
+    await until("background call and recording remain in the island", () =>
+      island?.live.call?.name === "[Work] Smoke call" && island.live.recording?.name === "[Work] Smoke meeting");
+    island.onLive("mute");
+    island.onLive("pause-recording");
+    const backgroundLiveActions = await until("live controls reach the background Hub without hang-up or stop", async () => {
+      const actions = await liveHub.webContents.executeJavaScript("window.__smokeLiveActions");
+      return JSON.stringify(actions) === '["mute","pause-recording"]' && actions;
+    });
+    if (liveBlocker === undefined || !powerSaveBlocker.isStarted(liveBlocker)) throw new Error("the background call and recording lost their power blocker");
+    let quitPrompt;
+    dialog.showMessageBoxSync = options => { quitPrompt = options; return 1; };
+    try {
+      app.quit();
+      await until("quit confirmation while the background Hub is live", () => quitPrompt?.type === "warning" && quitPrompt.cancelId === 1);
+    } finally {
+      dialog.showMessageBoxSync = showDialog;
+    }
+    if (liveHub.isDestroyed() || win.isDestroyed()) throw new Error("cancelling quit closed a Hub");
+    await liveHub.webContents.executeJavaScript("window.personaDesktop.setLive({offers: {}}); true");
+    await until("the power blocker is released when no Hub is live", () => !powerSaveBlocker.isStarted(liveBlocker));
+    return { switches, externalCalls: external.length - handed, sanitized: true, isolatedPartitions: true, cachedHubsHandoff: true, switchPrompts: prompts.length, quitCancelled: true, powerBlockerReleased: true, backgroundLiveActions };
+  });
+  await step("retained Hubs share badges and island counts, and background clicks open the owning Hub", async () => {
+    const first = win;
+    const second = allWindows().find(candidate => candidate !== first && candidate.webContents.getURL().startsWith(otherHub.href));
+    if (!second) throw new Error("the background Hub is unavailable");
+    const firstRoute = `${new URL("inbox", hub).pathname}?source=desktop-smoke`;
+    const secondRoute = `${new URL("inbox", otherHub).pathname}?source=desktop-smoke`;
+    const sendState = (window, route, title, count) => window.webContents.executeJavaScript(`(() => {
+      window.personaDesktop.setHubRoster({ phase: "online", hasRoster: true, assistants: [], totalBadge: ${count} });
+      window.personaDesktop.setBadge(${count});
+      window.personaDesktop.setIslandState({ needsYou: ${count}, working: 1, unread: 2,
+        rows: [{ title: ${JSON.stringify(title)}, state: "needs_you", route: ${JSON.stringify(route)} }] });
+      window.__smokeOpened = [];
+      window.personaDesktop.onOpenNotification(route => window.__smokeOpened.push(route));
+      return true;
+    })()`);
+    await sendState(first, firstRoute, "First item", 17);
+    await sendState(second, secondRoute, "Second item", 23);
+    const firstKey = hub.href.replace(/\/+$/, "");
+    const secondKey = otherHub.href.replace(/\/+$/, "");
+    const readBadges = () => first.webContents.executeJavaScript("window.personaDesktop.hubBadges()");
+    await until("retained Hub badge snapshot", async () => {
+      const badges = await readBadges();
+      return badges[firstKey] === 17 && badges[secondKey] === 23;
+    });
+    await first.webContents.executeJavaScript("window.__hubBadgeEvents = []; window.personaDesktop.onHubBadgesChange(value => window.__hubBadgeEvents.push(value)); true");
+    await second.webContents.executeJavaScript("window.personaDesktop.setHubRoster({ phase: \"online\", hasRoster: true, assistants: [], totalBadge: 0 }); window.personaDesktop.setBadge(0); true");
+    await until("background Hub badge clears in the live subscription", async () => {
+      const state = await first.webContents.executeJavaScript("window.__hubBadgeEvents.at(-1)");
+      return state && Object.keys(state).length === 1 && state[firstKey] === 17 && !(secondKey in state);
+    });
+    await second.webContents.executeJavaScript("window.personaDesktop.setHubRoster({ phase: \"online\", hasRoster: true, assistants: [], totalBadge: 23 }); window.personaDesktop.setBadge(23); true");
+    await until("background Hub badge returns", async () => {
+      const last = await first.webContents.executeJavaScript("window.__hubBadgeEvents.at(-1)");
+      return last?.[secondKey] === 23 && (await readBadges())[secondKey] === 23;
+    });
+    const eventCount = await first.webContents.executeJavaScript("window.__hubBadgeEvents.length");
+    if (eventCount !== 2) throw new Error(`expected two distinct badge events, got ${eventCount}`);
+    await until("combined badge and island state", () => latestShellBadge === 40 &&
+      island?.state.needsYou === 40 && island.state.working === 2 && island.state.unread === 4 &&
+      island.state.rows.map(row => row.title).join("|") === "[First Hub] First item|[Work] Second item");
+    const loads = new Map([[first, 0], [second, 0]]);
+    for (const window of loads.keys()) window.webContents.on("did-finish-load", () => loads.set(window, loads.get(window) + 1));
+    const click = async (window, route, activate) => {
+      const start = Date.now();
+      activate();
+      await until("click opens the original route in the owning Hub", async () => window.isVisible() &&
+        await window.webContents.executeJavaScript(`(() => {
+          const route = ${JSON.stringify(route)};
+          return window.__smokeOpened?.includes(route) && location.pathname + location.search === route;
+        })()`));
+      const elapsed = Date.now() - start;
+      if (elapsed >= 1000 || loads.get(window) !== 0) throw new Error(`click took ${elapsed} ms with ${loads.get(window)} reloads`);
+      return elapsed;
+    };
+    const request = { title: "Background item", body: "Smoke test", tag: "background-item", route: secondRoute };
+    if (!await second.webContents.executeJavaScript(`window.personaDesktop.notify(${JSON.stringify(request)})`)) throw new Error("background notification was refused");
+    const notification = shown.findLast(item => item.title === "[Work] Background item");
+    if (!notification) throw new Error("background notification has no Hub prefix");
+    const notificationMs = await click(second, secondRoute, () => notification.notification.emit("click"));
+    const row = island.state.rows.find(row => row.title === "[First Hub] First item");
+    if (!row || (firstRoute === secondRoute && row.route === firstRoute)) throw new Error("the island did not disambiguate its Hub routes");
+    // The island window is Mac-only. Invoke the same production callback on every runner.
+    const islandMs = await click(first, firstRoute, () => island.openRoute(row.route));
+
+    await first.webContents.executeJavaScript('window.personaDesktop.setLive({call: {name: "Smoke call"}, offers: {}}); true');
+    await second.webContents.executeJavaScript('window.personaDesktop.setLive({recording: {name: "Smoke recording"}, offers: {}}); true');
+    await until("separate Hubs own the call and recording", () =>
+      island.live.call?.name === "[First Hub] Smoke call" && island.live.recording?.name === "[Work] Smoke recording");
+    island.onLive("open", "recording");
+    await until("recording row opens the recording Hub", () => second.isVisible());
+    island.onLive("open", "call");
+    await until("call row returns to the calling Hub", () => first.isVisible());
+    for (const window of [first, second]) {
+      await window.webContents.executeJavaScript("window.personaDesktop.setLive({offers: {}}); true");
+    }
+
+    const ringRequest = { id: "smoke-ring", title: "Incoming", body: "Smoke test", answer: "Answer", decline: "Decline" };
+    const ringFromSecond = () => second.webContents.executeJavaScript(`(() => {
+      window.__smokeRingActions = [];
+      window.__stopSmokeRingListener?.();
+      window.__stopSmokeRingListener = window.personaDesktop.onRingAction((id, action) => window.__smokeRingActions.push([id, action]));
+      window.personaDesktop.ring(${JSON.stringify(ringRequest)});
+      return true;
+    })()`);
+    await ringFromSecond();
+    const firstRing = await until("background ring appears with its Hub label", () => island.live.ring?.title === "[Work] Incoming" && island.live.ring);
+    if (!shown.some(item => item.title === "[Work] Incoming")) throw new Error("the native ring notification is missing its Hub label");
+    island.onLive("decline", firstRing.id);
+    await until("decline reaches the background Hub without switching", async () => first.isVisible() &&
+      JSON.stringify(await second.webContents.executeJavaScript("window.__smokeRingActions")) === '[["smoke-ring","decline"]]');
+    await ringFromSecond();
+    const secondRing = await until("second background ring", () => island.live.ring);
+    island.onLive("answer", secondRing.id);
+    await until("answer reaches its Hub and switches foreground", async () => second.isVisible() &&
+      JSON.stringify(await second.webContents.executeJavaScript("window.__smokeRingActions")) === '[["smoke-ring","answer"]]');
+    win = second;
+    activeMock = otherMock;
+    await first.webContents.executeJavaScript("window.personaDesktop.setHubRoster({ phase: \"online\", hasRoster: true, assistants: [], totalBadge: 17 }); window.personaDesktop.setBadge(17); true");
+    await second.webContents.executeJavaScript("window.personaDesktop.setHubRoster({ phase: \"online\", hasRoster: true, assistants: [], totalBadge: 23 }); window.personaDesktop.setBadge(23); true");
+    await until("both badge counts are set before navigating", () => latestShellBadge === 40);
+    const badgeStart = shellBadges.size;
+    await first.webContents.loadURL(new URL("inbox", hub).href);
+    await until("navigation clears only the retired page's badge", () => [...shellBadges.values()].slice(badgeStart).includes(23));
+    return { bridgeBadges: true, liveRowOwners: true, combinedBadge: 40, afterNavigation: 23, notificationMs, islandMs, routeCollision: firstRoute === secondRoute, clickReloads: 0, backgroundRing: ["decline", "answer"] };
   });
   await step("a failed bridge load restores the previous signed-in hub without saving the failed connection", async () => {
     const statePath = join(app.getPath("userData"), "desktop-state.json");
@@ -584,6 +781,8 @@ async function hubChangeScenario() {
     let failed = false;
     const completed = hubSwitchResults.length;
     const retired = win;
+    const previousSession = retired.webContents.session;
+    const previousURL = retired.webContents.getURL();
     const failNewContents = (_event, contents) => {
       const load = contents.loadURL.bind(contents);
       contents.loadURL = (url, ...args) => {
@@ -598,17 +797,222 @@ async function hubChangeScenario() {
       await until("failed switch rollback completed", () => hubSwitchResults.length > completed, 45_000);
       await until("restored hub stays signed in", signedIn);
       const result = hubSwitchResults.at(-1);
-      if (result?.ok || !result?.error || errors.length !== 1) throw new Error("the failed switch did not explain its rollback");
+      if (!failed || result?.ok || !result?.error || errors.length !== 1) throw new Error("the failed switch did not explain its rollback");
       const nextState = JSON.parse(await readFile(statePath, "utf8"));
       for (const key of ["hub", "hubRoute", "hubRoutes"]) {
         if (JSON.stringify(previousState[key]) !== JSON.stringify(nextState[key])) throw new Error(`rollback changed saved ${key}`);
       }
-      if (win !== retired || win.webContents.session !== originalSession || retired.isDestroyed()) throw new Error("rollback disturbed the foreground page or its session");
+      if (retired.isDestroyed() || !retired.isVisible() || retired.webContents.session !== previousSession ||
+          retired.webContents.getURL() !== previousURL || allWindows().some(window => safeURL(window.webContents.getURL()) === failURL)) {
+        throw new Error("rollback disturbed the foreground page, its session or the retained view pool");
+      }
       return { failedLoad: failed, signedIn: true, savedConnectionUnchanged: true, errorShown: true };
     } finally {
       app.removeListener("web-contents-created", failNewContents);
       dialog.showMessageBoxSync = show;
     }
+  });
+}
+
+const hubKey = url => url.href.replace(/\/+$/, "");
+const rosterSnapshot = window => window.webContents.executeJavaScript("window.personaDesktop.hubRosters()");
+const hubAName = "Home Hub";
+const hubBName = "Work Hub";
+const statePath = () => join(app.getPath("userData"), "desktop-state.json");
+const hubAContents = () => webContents.getAllWebContents().find(contents => contents.getURL().startsWith(hub.href));
+
+const remoteAssistantRows = `(() => {
+  const menu = document.querySelector('[role="menu"]');
+  const section = [...(menu?.querySelectorAll('[data-hub-phase]') ?? [])]
+    .find(dot => dot.parentElement.innerText === ${JSON.stringify(hubAName)})?.parentElement;
+  const rows = [];
+  for (let row = section?.nextElementSibling; row?.matches('button:has([data-assistant-avatar])'); row = row.nextElementSibling) {
+    rows.push(row);
+  }
+  return rows;
+})()`;
+
+async function clickRemoteAssistant(managerId) {
+  const clicked = await page(`(() => {
+    const row = ${remoteAssistantRows}.find(item => item.querySelector('[data-assistant-avatar]').dataset.assistantAvatar === ${JSON.stringify(managerId)});
+    row?.click();
+    return Boolean(row);
+  })()`);
+  if (!clicked) throw new Error("the remote assistant row could not be clicked");
+}
+
+async function openGroupedMenu(roster, target, inboxCount) {
+  const snapshot = await until("both Hub rosters available in the active page", async () => {
+    const rosters = await rosterSnapshot(win);
+    return rosters.length === 2 && rosters.every(item => item.phase === "online" && item.hasRoster) && rosters;
+  });
+  const a = snapshot.find(item => item.url === hub.href);
+  const b = snapshot.find(item => item.url === otherHub.href);
+  if (!a || !b || a.label !== hubAName || b.label !== hubBName) throw new Error("the saved Hub labels were not applied");
+  const count = a.assistants.find(item => item.id === target)?.badge;
+  if (count < inboxCount || !count) throw new Error("the synthetic non-default assistant's Inbox count is missing");
+  const expectedTotal = a.totalBadge + b.totalBadge;
+  const background = hubAContents();
+  // The old renderer badge is narrower. A later update must leave the roster count in the system badge.
+  await background.executeJavaScript("window.personaDesktop.setBadge(0); true");
+  await until("runtime roster counts reach the system badge and the active viewer", async () => {
+    const badges = await page("window.personaDesktop.hubBadges()");
+    return latestShellBadge === expectedTotal && badges[hubKey(hub)] === a.totalBadge;
+  });
+  await until("active Hub subtitle and remote waiting dot", () => page(`(() => {
+    const head = document.querySelector('[data-assistant-switcher]');
+    const status = document.getElementById(head?.getAttribute('aria-describedby'));
+    const waiting = head?.querySelector('[data-avatar-waiting]');
+    const hubName = status?.lastElementChild;
+    return status?.getBoundingClientRect().height > 1 && hubName?.innerText.includes(${JSON.stringify(hubBName)}) &&
+      hubName.scrollWidth <= hubName.clientWidth + 1 &&
+      waiting?.getBoundingClientRect().width > 0 && waiting.classList.contains('bg-status-needs');
+  })()`));
+  await page("document.querySelector('[data-assistant-switcher]').click(); true");
+  const menu = await until("grouped menu includes every Hub A assistant, state dots and the needs-you badge", () => page(`(() => {
+    const menu = document.querySelector('[role="menu"]');
+    if (!menu) return false;
+    const sections = [...menu.querySelectorAll('[data-hub-phase]')];
+    const headings = sections.map(dot => ({ name: dot.parentElement.innerText, phase: dot.dataset.hubPhase,
+      dotWidth: dot.getBoundingClientRect().width, textTransform: getComputedStyle(dot.parentElement).textTransform }));
+    if (headings.length !== 2 || headings[0].name !== ${JSON.stringify(hubBName)} || headings[1].name !== ${JSON.stringify(hubAName)} ||
+        headings.some(group => group.phase !== 'online' || group.dotWidth <= 0 || group.textTransform === 'uppercase')) return false;
+    const rows = ${remoteAssistantRows};
+    const assistants = rows.map(row => row.querySelector('[data-assistant-avatar]').dataset.assistantAvatar);
+    const target = rows.find(row => row.querySelector('[data-assistant-avatar]').dataset.assistantAvatar === ${JSON.stringify(target)});
+    const badge = Number(target?.querySelector('[data-menu-badge]')?.innerText);
+    const defaultFace = rows.find(row => row.querySelector('[data-assistant-avatar]').dataset.assistantAvatar === ${JSON.stringify(roster.default)})
+      ?.querySelector('[data-assistant-avatar] svg');
+    const expected = ${JSON.stringify(roster.managers.map(manager => manager.id))};
+    return assistants.length === expected.length && expected.every(id => assistants.includes(id)) &&
+      badge === ${count} && !!defaultFace && { headings, assistants, badge };
+  })()`));
+  return { ...menu, remoteTotal: a.totalBadge, foregroundTotal: b.totalBadge, shellTotal: expectedTotal, inboxCount, remoteWaitingDot: true };
+}
+
+async function multiHubScenario() {
+  const roster = JSON.parse(process.env.PERSONA_DESKTOP_E2E_ROSTER ?? "null");
+  const target = roster?.managers.find(manager => manager.id !== roster.default && manager.inbox_needs_you > 0);
+  if (!target) throw new Error("The synthetic Hub needs a non-default assistant with Inbox items");
+  const expectedRecent = [hubKey(otherHub), hubKey(hub)];
+  if (restart) {
+    await step("restarting from saved state prewarms the second Hub without foregrounding it", async () => {
+      const saved = JSON.parse(await readFile(statePath(), "utf8"));
+      if (JSON.stringify(saved.recentHubs) !== JSON.stringify(expectedRecent)) throw new Error("the persisted MRU changed on restart");
+      await until("foreground Hub B stays signed in after restarting", async () => win.isVisible() && signedIn());
+      const background = await until("Hub A prewarmed in a retained view", () => {
+        const contents = hubAContents();
+        return contents && !contents.isLoading() && contents;
+      });
+      const prewarmState = {
+        backgroundVisible: allWindows().some(candidate => candidate.webContents === background && candidate.isVisible()),
+        backgroundFocusEvent: focusedContents.includes(background.id),
+        backgroundWebFocus: background.isFocused(),
+        backgroundDocumentFocus: await background.executeJavaScript("document.hasFocus()"),
+        foregroundVisible: win.isVisible(),
+        foregroundWebFocus: win.webContents.isFocused(),
+        switches: hubSwitchRequests.length,
+        setupWindows: localSettings.length,
+      };
+      if (prewarmState.backgroundVisible || prewarmState.backgroundFocusEvent || prewarmState.backgroundWebFocus ||
+          prewarmState.backgroundDocumentFocus || !prewarmState.foregroundVisible || prewarmState.switches || prewarmState.setupWindows) {
+        throw new Error(`prewarming changed foreground ownership: ${JSON.stringify(prewarmState)}`);
+      }
+      const menu = await openGroupedMenu(roster, target.id, target.inbox_needs_you);
+      return { ...menu, recentHubs: saved.recentHubs, hubOverride: false, active: hubBName, prewarmed: hubAName,
+        ...prewarmState };
+    });
+    await step("capture the restarted grouped menu in light and dark", async () => {
+      for (const theme of ["light", "dark"]) {
+        nativeTheme.themeSource = theme;
+        await until(`${theme} theme applied with the menu open`, () => page(`document.documentElement.classList.contains('dark') === ${theme === "dark"} && !!document.querySelector('[role="menu"]')`));
+        await shot(`multi-hub-${theme}`);
+      }
+      return { captures: shots.map(({ name, width, height }) => ({ name, width, height })) };
+    });
+    await step("selecting a prewarmed Hub attaches its original renderer without reloading", async () => {
+      const background = hubAContents();
+      const originalDocument = await background.executeJavaScript("performance.timeOrigin");
+      const foreground = win;
+      await clickRemoteAssistant(roster.default);
+      win = await until("prewarmed view attached and showing the chosen assistant", async () => {
+        const view = allWindows().find(candidate => candidate.webContents === background && candidate.isVisible());
+        return view && await background.executeJavaScript(`document.querySelector('[data-assistant-switcher]')?.dataset.assistantSwitcher === ${JSON.stringify(roster.default)}`) && view;
+      });
+      if (await background.executeJavaScript("performance.timeOrigin") !== originalDocument) throw new Error("activating a prewarmed Hub reloaded its renderer");
+      await page(`void window.personaDesktop.switchHub(${JSON.stringify(otherHub.href)}); true`);
+      await until("original foreground Hub visible again", () => foreground.isVisible() && !win.isVisible());
+      win = foreground;
+      return { attached: true, selected: roster.default, reloads: 0 };
+    });
+    await step("removing a saved Hub retires its cached view and recent address", async () => {
+      const background = hubAContents();
+      await page(`window.personaDesktop.syncKnownHubs([{ removed: ${JSON.stringify(hubKey(hub))}, at: Date.now() }]); true`);
+      await until("removed Hub view, label and address gone", async () => {
+        const saved = JSON.parse(await readFile(statePath(), "utf8"));
+        return background.isDestroyed() && win.isVisible() && (await rosterSnapshot(win)).length === 1 &&
+          !saved.recentHubs.includes(hubKey(hub)) && !(hubKey(hub) in saved.hubLabels);
+      });
+      return { removed: hubAName, foreground: hubBName };
+    });
+    return;
+  }
+
+  await signIn();
+  const first = win;
+  const hubs = [{ url: hubKey(hub), label: hubAName }, { url: hubKey(otherHub), label: hubBName }];
+  const selectHubB = `${otherHub.href}#${new URLSearchParams({ hubs: JSON.stringify(hubs) })}`;
+  const switchToB = async () => {
+    const from = win;
+    const completed = hubSwitchResults.length;
+    await page(`void window.personaDesktop.switchHub(${JSON.stringify(selectHubB)}); true`);
+    await until("the switch to Hub B succeeds", () => hubSwitchResults.length > completed && hubSwitchResults.at(-1)?.ok);
+    win = await until("Hub B becomes foreground", () => allWindows().find(candidate =>
+      candidate !== from && candidate.isVisible() && candidate.webContents.getURL().startsWith(otherHub.href)));
+  };
+  await step("pairing two isolated Hub sessions and handing off the Hub directory", async () => {
+    await page(`(() => {
+      localStorage.setItem('persona.hubs', ${JSON.stringify(JSON.stringify(hubs))});
+      window.dispatchEvent(new StorageEvent('storage', { key: 'persona.hubs' }));
+      return true;
+    })()`);
+    await switchToB();
+    await until("Hub B consumes the directory before pairing", () => page(`JSON.parse(localStorage.getItem('persona.hubs') || '[]').length === 2`));
+    app.emit("second-instance", {}, [`persona://pair?url=${encodeURIComponent(otherHub.href)}&token=${encodeURIComponent(otherToken)}`]);
+    await until("Hub B paired", signedIn);
+    if (first.webContents.session.storagePath === win.webContents.session.storagePath) throw new Error("the Hub partitions overlap");
+    return { signedInHubs: 2, isolatedSessions: true };
+  });
+  await step("grouped assistant rows and the system badge include remote Inbox attention", () =>
+    openGroupedMenu(roster, target.id, target.inbox_needs_you));
+  await step("one click selects the non-default assistant on the retained Hub", async () => {
+    const second = win;
+    const timeOrigin = await first.webContents.executeJavaScript("performance.timeOrigin");
+    const completed = hubSwitchRequests.length;
+    await clickRemoteAssistant(target.id);
+    await until("one atomic switch and the selected assistant in Hub A", async () =>
+      first.isVisible() && !second.isVisible() && hubSwitchResults.length === completed + 1 &&
+      first.webContents.executeJavaScript(`document.querySelector('[data-assistant-switcher]')?.dataset.assistantSwitcher === ${JSON.stringify(target.id)}`));
+    const request = hubSwitchRequests.at(-1);
+    if (!hubSwitchResults.at(-1)?.ok || request.url !== hub.href || request.managerId !== target.id ||
+        await first.webContents.executeJavaScript("performance.timeOrigin") !== timeOrigin) {
+      throw new Error("the assistant row did not make one switchHub request with managerId and zero reloads");
+    }
+    win = first;
+    return { ...request, reloads: 0, selected: target.id, requests: 1 };
+  });
+  await step("save Hub B as foreground and persist both recent Hubs for the next process", async () => {
+    await switchToB();
+    const state = await until("recent Hub directory on disk", async () => {
+      const value = JSON.parse(await readFile(statePath(), "utf8"));
+      return value.hub === otherHub.href && JSON.stringify(value.recentHubs) === JSON.stringify(expectedRecent) &&
+        value.hubLabels[hubKey(hub)] === hubAName && value.hubLabels[hubKey(otherHub)] === hubBName && value;
+    });
+    for (const window of [first, win]) {
+      window.webContents.session.flushStorageData();
+      await window.webContents.session.cookies.flushStore();
+    }
+    return { recentHubs: state.recentHubs, hubLabels: state.hubLabels, foreground: hubBName };
   });
 }
 
@@ -647,12 +1051,13 @@ async function main(created) {
   await mkdir(output, { recursive: true });
   win = await created;
   win.webContents.on("console-message", event => { if (event.level === "error") consoleErrors.push(String(event.message).slice(0, 300)); });
-  await until("first load", () => !win.webContents.isLoading() && win.webContents.getURL().startsWith(hub.href), 45_000);
+  await until("first load", () => !win.webContents.isLoading() && win.webContents.getURL().startsWith(startupHub.href), 45_000);
   // installDesktopIPC clears its channels when it installs; these observers are added after it, beside the real handlers.
   // A headless Linux display gives every window 1x1; a real desktop keeps the size the shell restored.
   if (win.getBounds().width < 600) win.setBounds({ x: 0, y: 0, width: 1280, height: 840 });
   if (scenario === "root") await rootScenario();
   else if (scenario === "subpath") await subpathScenario();
+  else if (scenario === "multi-hub") await multiHubScenario();
   else await hubChangeScenario();
 }
 
@@ -675,21 +1080,29 @@ async function finish(error) {
   };
   try {
     if (!ok && win && !win.isDestroyed()) {
-      result.failedAt = { url: win.webContents.getURL().split("?")[0], text: String(await text().catch(() => "")).slice(0, 1500) };
+      result.failedAt = { url: safeURL(win.webContents.getURL()), text: String(await text().catch(() => "")).slice(0, 1500) };
+      if (scenario === "multi-hub") {
+        result.failedAt.switcher = await page(`(() => {
+          const head = document.querySelector('[data-assistant-switcher]');
+          return { text: head?.innerText, waitingDot: !!head?.querySelector('[data-avatar-waiting]'),
+            savedHubs: JSON.parse(localStorage.getItem('persona.hubs') || '[]').length };
+        })()`).catch(() => undefined);
+      }
       const image = await win.webContents.capturePage().catch(() => undefined);
       if (image && image.getSize().width > 1) await writeFile(join(output, "failure.png"), image.toPNG());
     }
     await writeFile(join(output, "result.json"), `${JSON.stringify(result, null, 2)}\n`, "utf8");
   } catch (writeError) { console.error(writeError); }
   console.log(`desktop e2e ${scenario}: ${ok ? "PASS" : "FAIL"}${error ? ` (${result.error})` : consoleErrors.length ? ` (renderer errors: ${consoleErrors.join(" | ")})` : ""}`);
-  app.exit(ok ? 0 : 1);
+  if (ok && scenario === "multi-hub" && !restart) app.quit();
+  else app.exit(ok ? 0 : 1);
 }
 // The production entry loads before the app can become ready: it registers the island's scheme as it is evaluated, which
 // Electron takes only before ready. The same module instance main.js imports: the island it makes is the one seen here.
 const { NotchIsland } = await import(pathToFileURL(join(import.meta.dirname, "..", "dist", "island.js")).href);
 const setIslandState = NotchIsland.prototype.setState;
 NotchIsland.prototype.setState = function setState(...args) { island = this; return setIslandState.apply(this, args); };
-const created = until("the first Hub view attached to its BaseWindow", () => allWindows().find(w => w.webContents.getURL().startsWith(hub.href)), 45_000);
+const created = until("the first Hub view attached to its BaseWindow", () => allWindows().find(w => w.webContents.getURL().startsWith(startupHub.href)), 45_000);
 await import(pathToFileURL(join(import.meta.dirname, "..", "dist", "main.js")).href);
 if (coldLink) app.emit("open-url", { preventDefault() {} }, coldLink);
 main(created).then(() => finish(), error => finish(error));

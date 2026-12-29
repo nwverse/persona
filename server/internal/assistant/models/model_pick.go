@@ -305,8 +305,17 @@ func (c *Component) CommitOriginalModelPick(ctx context.Context, sid string, cha
 	b.mu.Unlock()
 	old, had := cur[sid]
 	machine := PickMachine(ctx)
-	if had && machine != "" && !c.sameMachine(sid, machine, old.MachineID) {
+	if had && !c.pickMachineMatches(ctx, sid, machine, old.MachineID) {
+		if UnscopedReset(ctx) {
+			b.Write.Unlock()
+			return db.ErrConversationEpoch
+		}
 		old, had = ModelPick{}, false
+	}
+	// Carry the reset target through to the version write and pin cleanup,
+	// even when the pick predates machine IDs or only a pin remains.
+	if _, reset := ctx.Value(resetMachineKey{}).(string); reset && machine != "" {
+		old.MachineID = machine
 	}
 	p, changed := change(old, had)
 	if !changed {
@@ -514,7 +523,10 @@ func (s *Component) applyRelayDefault(ctx context.Context, machine, sid string, 
 	target, ok := strings.CutPrefix(b.Provider, "launcher.")
 	compatible := ok && target != "" && !proto.IsExternalLauncher(target) && !proto.IsExternalLauncher(c.Launcher)
 	if c.SourceKind == proto.SourceRuntime {
-		compatible = compatible && c.Launcher == target && (b.Model != "" || b.Effort != "")
+		if !dedicated && b.Model == "" && b.Effort == "" {
+			return nil // Ordinary relays have no runtime override to apply.
+		}
+		compatible = compatible && c.Launcher == target
 	} else if compatible {
 		err = s.OtherKindPick(ctx, machine, sid, target)
 		compatible = err == nil && !s.defaultLeaves(ctx, machine, c.Launcher, target)
@@ -944,7 +956,7 @@ func (c *Component) explicitLauncherRefusal(ctx context.Context, machine, name s
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	picker, known, err := c.PickerLaunchersKnown(cctx, machine, "")
+	picker, known, err := c.PickerLaunchersKnown(WithUnhidden(cctx, name), machine, "")
 	if err != nil || !known {
 		return nil
 	}
@@ -1771,8 +1783,35 @@ func (c *Component) DropConversationPin(ctx context.Context, id string, dropped 
 	c.pickDroppedUnpin(ctx, id, dropped, had)
 }
 
+// Keep the original request separate from the machine resolved by routing.
+type resetMachineKey struct{}
+
+// A reset can also clear a legacy entry or one saved before a machine
+// merge. Without a logical root, sameMachine only compares the raw IDs.
+func (c *Component) pickMachineMatches(ctx context.Context, sid, machine, stored string) bool {
+	if machine == "" || c.sameMachine(sid, machine, stored) {
+		return true
+	}
+	if _, reset := ctx.Value(resetMachineKey{}).(string); !reset {
+		return false
+	}
+	if stored == "" {
+		return true
+	}
+	id := c.host.Canonical(machine)
+	return id != "" && id == c.host.Canonical(stored)
+}
+
+// UnscopedReset distinguishes a reset that relied on routing from edits that
+// explicitly name a machine, including automatic switches and follow-defaults.
+func UnscopedReset(ctx context.Context) bool {
+	machine, reset := ctx.Value(resetMachineKey{}).(string)
+	return reset && machine == ""
+}
+
 // ResetConversationPick uses logicalUpdatePick for active segments and releases any pin on the old pick.
 func (c *Component) ResetConversationPick(ctx context.Context, id string) error {
+	ctx = context.WithValue(ctx, resetMachineKey{}, PickMachine(ctx))
 	var dropped ModelPick
 	var had bool
 	if err := c.UpdateModelPick(ctx, id, func(p ModelPick, has bool) (*ModelPick, bool) {

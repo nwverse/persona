@@ -9,7 +9,7 @@ package node
 // set; the rest is refused with the node and extension tools that keep the secret out of the model's context. What a
 // script does once it runs, the sessions the user starts themselves (their global hooks only report, globalhooks.go),
 // and any other program that starts `op` are not covered; docs/extensions/secret-providers.md says so. The owner can
-// turn the guard off per machine (op_guard.go, #25340), and then this lets every call through (opBashVerdictOn). The
+// turn the guard off per machine (setOpGuard, #25340), and then this lets every call through (opBashVerdictOn). The
 // marker it reads is a file of the same user, so like the rest of this gate it stops an Agent's ordinary calls, not one
 // that sets out to disarm it.
 
@@ -34,12 +34,6 @@ var opGateOS = runtime.GOOS
 // opServiceAccountEnv is 1Password's service-account token: it authorizes without the desktop app, so a command that
 // carries it never opens a prompt. Persona does not use one, but an owner who does is not blocked.
 const opServiceAccountEnv = "OP_SERVICE_ACCOUNT_TOKEN"
-
-// opWrappers/opShellControls/opWrapperValues are the shared shell-wrapper classification in the neutral shellcmd
-// leaf; the Cua Driver gate (computer-use nodecua) follows the identical wrapper chains.
-var opWrappers = shellcmd.WrapperPrograms
-
-var opShellControls = shellcmd.ShellControlWords
 
 // stripLineContinuations removes POSIX backslash-newline line continuations so split tokens like `o\\\np`
 // are reassembled before fallback word matching.
@@ -201,8 +195,6 @@ func shellCommandString(words []string) (string, bool) {
 	}
 	return "", false
 }
-
-var opWrapperValues = shellcmd.WrapperValueOptions
 
 // opCallText looks like an op command somewhere in a command that shellcmd cannot follow: only then is it refused
 // without being read.
@@ -368,7 +360,7 @@ func opCallsAST(cmd string, serviceAccount bool, depth int) (calls []opCall, ok 
 
 func opAnalyzeCallWords(words []string, serviceAccount bool, depth int) (calls []opCall, shellReadsStdin bool, segmentServiceAccount bool, ok bool) {
 	segmentServiceAccount = serviceAccount
-	for len(words) > 0 && opShellControls[words[0]] {
+	for len(words) > 0 && shellcmd.ShellControlWords[words[0]] {
 		words = words[1:]
 	}
 	commandLookup := false
@@ -401,7 +393,7 @@ func opAnalyzeCallWords(words []string, serviceAccount bool, depth int) (calls [
 			}
 			words = words[1:]
 		}
-		if len(words) == 0 || !opWrappers[filepath.Base(words[0])] {
+		if len(words) == 0 || !shellcmd.WrapperPrograms[filepath.Base(words[0])] {
 			break
 		}
 		name := filepath.Base(words[0])
@@ -474,7 +466,7 @@ func opAnalyzeCallWords(words []string, serviceAccount bool, depth int) (calls [
 					continue
 				}
 				if strings.HasPrefix(w, "--") {
-					if !strings.Contains(w, "=") && opWrapperValues[name][w] && len(words) > 0 {
+					if !strings.Contains(w, "=") && shellcmd.WrapperValueOptions[name][w] && len(words) > 0 {
 						words = words[1:]
 					}
 					continue
@@ -524,7 +516,7 @@ func opAnalyzeCallWords(words []string, serviceAccount bool, depth int) (calls [
 			if strings.Contains(w, "=") {
 				continue // --option=value
 			}
-			if opWrapperValues[name][w] && len(words) > 0 {
+			if shellcmd.WrapperValueOptions[name][w] && len(words) > 0 {
 				words = words[1:]
 			}
 		}
@@ -598,7 +590,7 @@ func opBashVerdict(cmd string) string {
 }
 
 // opBashVerdictOn is opBashVerdict for the node whose directory is nodeDir: nothing is refused while the owner has the
-// guard off on that machine (op_guard.go secgate.OpGuardAllowed, #25340).
+// guard off on that machine (secgate.OpGuardAllowed, #25340).
 func opBashVerdictOn(nodeDir, cmd string) string {
 	if secgate.OpGuardAllowed(nodeDir) {
 		return ""
@@ -616,4 +608,52 @@ func opAllowed(args []string) bool {
 		return true
 	}
 	return false
+}
+
+// setOpGuard is node.configure op_guard: whether sessions started from now on get the 1Password CLI guard. The choice is a
+// marker on disk (secgate/op_guard.go): environment builders only know the node's directory, and a running shim reads it.
+func (n *Node) setOpGuard(on bool) {
+	if err := secgate.SetOpGuardAllowed(n.dir, !on); err != nil {
+		n.logf("op guard: keep the owner's choice (on=%t): %v", on, err)
+	}
+}
+
+// prependPathList puts dir first in a colon/ListSeparator-delimited PATH without duplicating an existing entry.
+func prependPathList(pathVal, dir string) string {
+	if dir == "" {
+		return pathVal
+	}
+	sep := string(os.PathListSeparator)
+	cleanDir := filepath.Clean(dir)
+	var parts []string
+	parts = append(parts, dir)
+	for _, p := range strings.Split(pathVal, sep) {
+		if p == "" {
+			continue
+		}
+		if filepath.Clean(p) == cleanDir {
+			continue
+		}
+		parts = append(parts, p)
+	}
+	return strings.Join(parts, sep)
+}
+
+// withOpGuardEnv returns env with the 1Password CLI guard variables set and the shim directory prepended to PATH.
+func withOpGuardEnv(env []string, nodeDir string) []string {
+	if !secgate.OpGuardActive(nodeDir) {
+		return env
+	}
+	_ = secgate.EnsureOpGuard(nodeDir)
+	curPath := envValue(env, "PATH")
+	if curPath == "" {
+		curPath = os.Getenv("PATH")
+	}
+	out := withoutEnv(env, []string{secgate.OpBiometricUnlockEnv, secgate.OpConfigDirEnv, "PATH"})
+	out = append(out,
+		secgate.OpBiometricUnlockEnv+"=false",
+		secgate.OpConfigDirEnv+"="+secgate.OpGuardConfigDir(nodeDir),
+		"PATH="+prependPathList(curPath, secgate.OpGuardBinDir(nodeDir)),
+	)
+	return out
 }

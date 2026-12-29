@@ -409,7 +409,7 @@ export function SidebarPagesEditor({
                   const canDrag = !isOmitted;
                   const rowChoices = [
                     ...navGroupOptions,
-                    ...(isOmitted || (sidebarVisibilitySupported && !isProtected)
+                    ...(isOmitted || !isProtected
                       ? [{ id: OMITTED_DESTINATION, label: t("settings-ui-layout.nav_dest_omit") }]
                       : []),
                   ];

@@ -330,6 +330,7 @@ internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, 
     val traySendingState = remember(key) { mutableStateOf(false) }
     val trayPlanState = remember(key) { mutableStateOf<persona.core.contracts.TaskPlan?>(null) }
     val traySendIds = remember(chrome.inboxScope, chrome.inboxTrays) { mutableMapOf<AssistantInboxDraft, String>() }
+    val pendingTraySendState = remember(key) { mutableStateOf<persona.core.domain.tasks.TrayDraft?>(null) }
     val trayDraftSource = remember(chrome.inboxTrays, chrome.inboxScope) {
         chrome.inboxScope?.let { chrome.inboxTrays?.drafts(it) } ?: kotlinx.coroutines.flow.flowOf(emptyList())
     }
@@ -413,7 +414,8 @@ internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, 
         }
     }
     return ChatPageTrays(assistantTrays, trayApprovingState, traySendingState, trayPlanState, traySendIds,
-        inboxDraftsState, foldsBackground, supervisingConversation, backgroundFoldRequest, timelinePolicy)
+        inboxDraftsState, foldsBackground, supervisingConversation, backgroundFoldRequest, timelinePolicy,
+        pendingTraySendState)
 }
 
 /** What [rememberChatPageTrays] hands back to ChatPage: plain values, and the state objects ChatPage reads and writes. */
@@ -429,6 +431,8 @@ internal class ChatPageTrays(
     val backgroundFoldRequest: persona.core.contracts.api.BackgroundFoldRequest =
         persona.core.contracts.api.BackgroundFoldRequest.Legacy(foldsBackground),
     val timelinePolicy: persona.core.domain.tasks.TimelineReadPolicy? = null,
+    /** Draft awaiting the full-body SendAsYouDialog before any tray send leaves the device (U1-V2). */
+    val pendingTraySend: MutableState<persona.core.domain.tasks.TrayDraft?> = mutableStateOf(null),
 )
 
 /** ChatPage's lines: the projection as presented, with task cards, subagents and model changes (moved as is). */
@@ -496,7 +500,7 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
     val replyModelProjection = remember(assistantPresentation, search.selected, resolvedJumpItem, feed, tasks, taskPlans, taskTodos,
         taskCardProjection, renderStyle, inlineRecords, nestedSubagents, viewedStrips, modelChanges, places, snapshot.hasOlder,
         earliest, openWork, collaborationRoles, session?.requestedModel, session?.modelPick, session?.agent, session?.launcher,
-        session?.model, session?.modelFallback, snapshot.loading, snapshot.error, plainMainChat) {
+        session?.model, session?.modelFallback, session?.reportedModels, snapshot.loading, snapshot.error, plainMainChat) {
         val base = searchVisibleLines(assistantPresentation.foreground, search.selected?.itemId ?: resolvedJumpItem)
             .let {
                 when {
@@ -524,6 +528,7 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
             activeModelFallback = session?.modelFallback,
             stale = snapshot.loading || snapshot.error != null,
             collaborationRoles = collaborationRoles,
+            reportedModels = session?.reportedModels,
         )
     }
     val baseLines = replyModelProjection.lines

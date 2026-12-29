@@ -277,7 +277,7 @@ func (d *DB) TaskPlansWithOpenWriteScopes(ctx context.Context) ([]TaskPlanRow, e
 			SELECT 1 FROM jsonb_array_elements(
 				CASE WHEN jsonb_typeof(p.tasks) = 'array' THEN p.tasks ELSE '[]'::jsonb END
 			) task
-			JOIN todos t ON t.id = task->>'todo_id'
+			JOIN `+todosTable+` t ON t.id = task->>'todo_id'
 			WHERE t.done_at IS NULL AND jsonb_typeof(task->'write_scope') = 'object'
 		)`)
 	if err != nil {
@@ -517,7 +517,7 @@ func (d *DB) compareTaskQueue(ctx context.Context, id string, index int, todoID 
 	return claimed && err == nil, err
 }
 
-const unstartedQueueTodo = `SELECT 1 FROM todos WHERE id = $1 AND plan_id = $2 AND origin <> ''
+const unstartedQueueTodo = `SELECT 1 FROM ` + todosTable + ` WHERE id = $1 AND plan_id = $2 AND origin <> ''
 	AND done_at IS NULL AND done_by <> 'cancelled' AND start_error = ''
 	AND (someday_until IS NULL OR someday_until <= now())
 	AND (reopened_at IS NULL OR reopened_at <= $3)`
@@ -692,6 +692,13 @@ func (d *DB) TodayFeed(ctx context.Context, conversations []string, date string)
 	return &out[0], nil
 }
 
+// UpdateTodayFeed replaces a daily snapshot in place. An intervening change or deletion wins.
+func (d *DB) UpdateTodayFeed(ctx context.Context, id string, before, after json.RawMessage, at time.Time) (bool, error) {
+	tag, err := d.pool.Exec(ctx, `UPDATE assistant_feed SET body = $3, updated_at = $4
+		WHERE id = $1 AND kind = 'today' AND body = $2::jsonb AND body <> $3::jsonb`, id, []byte(before), []byte(after), at)
+	return tag.RowsAffected() == 1, err
+}
+
 // markFeedSentSQL is MarkFeedSent's update. Its WHERE matches the partial index assistant_feed_unsent
 // (migrations/0392): keep the two in step, or every reply scans the whole feed again.
 const markFeedSentSQL = `UPDATE assistant_feed SET body = body || $4::jsonb,
@@ -703,6 +710,25 @@ const markFeedSentSQL = `UPDATE assistant_feed SET body = body || $4::jsonb,
 // sent_at yet (the column follows the body), and returns them as they are now.
 func (d *DB) MarkFeedSent(ctx context.Context, kind, ref string, at time.Time, patch json.RawMessage) ([]FeedRow, error) {
 	rows, err := d.pool.Query(ctx, markFeedSentSQL, kind, ref, at, []byte(patch))
+	if err != nil {
+		return nil, err
+	}
+	return scanFeed(rows)
+}
+
+// unsentFeedByRefsSQL is UnsentFeedByRefs's query. Its WHERE matches the partial index assistant_feed_unsent
+// (migrations/0392), so filing and reopen broadcasts never scan the whole feed.
+const unsentFeedByRefsSQL = `SELECT ` + feedColumns + ` FROM assistant_feed
+	WHERE kind = $1 AND ref = ANY($2) AND NOT body ? 'sent_at'
+	ORDER BY at ASC, id ASC`
+
+// UnsentFeedByRefs returns the items of kind about any of refs that have no sent_at yet, oldest first,
+// through assistant_feed_unsent.
+func (d *DB) UnsentFeedByRefs(ctx context.Context, kind string, refs []string) ([]FeedRow, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	rows, err := d.pool.Query(ctx, unsentFeedByRefsSQL, kind, refs)
 	if err != nil {
 		return nil, err
 	}

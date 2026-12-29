@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/usagemeter"
@@ -43,7 +44,9 @@ func TestUsageReplayShardBoundaries(t *testing.T) {
 	}{
 		{name: "nonzero empty session fails closed", old: usageCredit{total: replayTokens(10), parts: []devicewire.UsageAllocation{replayPart(a, 10)}, shards: map[string]devicewire.UsageTokens{"s": replayTokens(10)}}, total: 12, shards: map[string]proto.UsageCounts{"s": counts(10), "": counts(2)}, want: []devicewire.UsageAllocation{replayPart(a, 10), locked}},
 		{name: "missing parts backfill and mixed unknown lock", old: usageCredit{total: replayTokens(10)}, total: 10, shards: map[string]proto.UsageCounts{"s": counts(6), "missing": counts(4)}, want: []devicewire.UsageAllocation{mixedUnknown, mixedA}},
+		{name: "missing parts backfill ignores zero-token shards", old: usageCredit{total: replayTokens(10)}, total: 10, shards: map[string]proto.UsageCounts{"missing": counts(10), "idle": {}, "": {}}, want: []devicewire.UsageAllocation{replayPart(unknown, 10)}},
 		{name: "single session late filing", old: usageCredit{total: replayTokens(10), parts: []devicewire.UsageAllocation{replayPart(unknown, 10)}, shards: map[string]devicewire.UsageTokens{"s": replayTokens(10)}}, total: 12, shards: map[string]proto.UsageCounts{"s": counts(12)}, want: []devicewire.UsageAllocation{replayPart(a, 12)}},
+		{name: "single session late filing ignores zero-token shards", old: usageCredit{total: replayTokens(10), parts: []devicewire.UsageAllocation{replayPart(unknown, 10)}, shards: map[string]devicewire.UsageTokens{"s": replayTokens(10)}}, total: 12, shards: map[string]proto.UsageCounts{"s": counts(12), "idle": {}, "": {}}, want: []devicewire.UsageAllocation{replayPart(a, 12)}},
 		{name: "legacy fallback retains manual", old: usageCredit{total: replayTokens(10), parts: []devicewire.UsageAllocation{replayPart(manual, 10)}}, total: 12, incoming: []devicewire.UsageAllocation{replayPart(a, 12)}, want: []devicewire.UsageAllocation{replayPart(manual, 10), replayPart(a, 2)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -157,17 +160,16 @@ func TestPersonaStartedSessionsIndexed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
+	t.Run("settings", func(t *testing.T) {
+		dbtest.CheckStartedSessionSettings(t, tx, personaStartedSessionsRecentSQL, personaStartedSessionsAllSQL, personaStartedSessionRows)
+	})
 	// Populate realistic retained history so the planner distinguishes a bounded
 	// timestamp index from scanning every primary-key row on one machine.
 	if _, err := tx.Exec(ctx, `INSERT INTO node_sessions(machine_id,session_id,started_at,updated_at,launcher,cwd)
 	 SELECT 'box','history-' || n,now()-interval '1 year',now()-interval '1 year','default','/repo'
-	 FROM generate_series(1,20000) n`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `ANALYZE node_sessions`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan=off`); err != nil {
+	 FROM generate_series(1,20000) n;
+	 ANALYZE node_sessions;
+	 SET LOCAL enable_seqscan=off`); err != nil {
 		t.Fatal(err)
 	}
 	for _, q := range []struct{ name, sql, types, args string }{

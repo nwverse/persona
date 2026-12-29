@@ -616,18 +616,29 @@ nonisolated enum SessionModes {
         /// The workflow mark after the effort (#1307): ultracode on, or a Codex thread at "ultra".
         var mark: Ultracode.Mark? = nil
         var effortChange: EffortChange? = nil
+        /// Optional shorter display-only model name shown only when the full name would truncate on a narrow composer
+        /// (#42572). Nil when no shorter candidate exists (e.g. "Opus 5.5", "Thinking", "Reading"). Never flows into
+        /// `spoken`, picker menus, or wire requests.
+        var compactModel: String? = nil
         /// For VoiceOver and the UI tests: "Opus 5.5 High", "Opus 5.5 High, ultracode on".
         var spoken: String {
             let words = effort.map { "\(model) \($0)" } ?? model
             return [words, mark?.spoken, effortChange?.spoken].compactMap { $0 }
                 .joined(separator: String(localized: ", ", comment: "List separator"))
         }
+
+        /// Shorter display-only candidate when distinct from `model` and genuinely shorter; nil otherwise.
+        static func compactCandidate(for model: String) -> String? {
+            let short = ModelNames.compactDisplayName(model)
+            guard !short.isEmpty, short != model, short.count < model.count else { return nil }
+            return short
+        }
     }
 
     /// "Opus 5.5" + "High"; the model alone; "Thinking" + "High" with no model known; nil with neither.
     static func composerTitle(model: String?, effort: String?) -> ComposerTitle? {
         switch (model, effort) {
-        case let (m?, e): ComposerTitle(model: m, effort: e)
+        case let (m?, e): ComposerTitle(model: m, effort: e, compactModel: ComposerTitle.compactCandidate(for: m))
         case let (nil, e?): ComposerTitle(model: String(localized: "Thinking [Message Views 8cf010]", comment: "Composer button title when no model is known: thinking effort follows"), effort: e)
         case (nil, nil): nil
         }
@@ -1462,6 +1473,17 @@ struct ModeChip: View {
     /// to VoiceOver (`SessionModeBar.effortSpoken`).
     var mark: Ultracode.Mark? = nil
     var effortChange: SessionModes.EffortChange? = nil
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.islandColorScheme) private var islandColorScheme
+
+    private var effectiveColorScheme: ColorScheme { islandColorScheme ?? colorScheme }
+
+    private var foregroundInk: Color {
+        if known {
+            return tint == .secondary ? ComposerModelLabel.resolvedPrimaryInk(for: effectiveColorScheme) : tint
+        }
+        return ComposerModelLabel.resolvedSecondaryInk(for: effectiveColorScheme)
+    }
 
     var body: some View {
         HStack(spacing: Theme.Space.xs) {
@@ -1471,17 +1493,20 @@ struct ModeChip: View {
                 UltracodeMark(font: Theme.Font.labelStrong, spoken: nil).transition(.opacity)
             }
             if let effortChange {
-                ThemedIcon(effortChange.symbol).foregroundStyle(.secondary).accessibilityHidden(true)
+                ThemedIcon(effortChange.symbol)
+                    .foregroundStyle(ComposerModelLabel.resolvedSecondaryInk(for: effectiveColorScheme))
+                    .accessibilityHidden(true)
             }
             ThemedIcon(Theme.Icon.choices).font(Theme.Font.labelHeavy).imageScale(.small).opacity(0.6)
         }
         .animation(UltracodeMark.motion, value: mark)
         .font(Theme.Font.labelMedium)
-        .foregroundStyle(known ? (tint == .secondary ? Color.primary : tint) : Color.secondary)
+        .foregroundStyle(foregroundInk)
         .padding(.horizontal, Theme.Space.m)
         .padding(.vertical, Theme.Space.sm)
-        .background((known && tint != .secondary ? tint : Color.primary).opacity(known && tint != .secondary ? 0.12 : 0.06), in: .capsule)
+        .background((known && tint != .secondary ? tint : foregroundInk).opacity(known && tint != .secondary ? 0.12 : 0.08), in: .capsule)
         .contentShape(.capsule)
+        .id(effectiveColorScheme)
     }
 }
 

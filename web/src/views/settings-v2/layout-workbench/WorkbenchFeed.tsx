@@ -1,13 +1,13 @@
 // Non-fullscreen full-site UI components vertical Feed for the Interface Layout workbench.
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { t } from "../../../i18n";
 import { Icon } from "../../../ui/icons";
 import { COMPOSER_SAVED_PROMPTS_REGION } from "../../chat/composer-saved-prompt-placements";
 import { WORKBENCH_DOMAINS } from "../interface-layout-catalog";
 import type { ResolvedWorkbenchRegion } from "../interface-layout-model";
 import { PrivateSavedPromptsEditor } from "./PrivateSavedPromptsEditor";
-import { visibleWorkbenchRegions } from "./projection";
-import { RegionEditorBody } from "./RegionEditorBody";
+import { RegionAdoptButton } from "./RegionAdoptButton";
+import { FeedRegionBody } from "./RegionEditorBody";
 import { isRegionSelected } from "./selection";
 import type { WorkbenchController } from "./useWorkbenchController";
 import {
@@ -19,6 +19,18 @@ import {
 
 const EMPTY_REGION_IDS: ReadonlySet<string> = new Set();
 const EMPTY_ITEMS_BY_REGION: ReadonlyMap<string, ReadonlySet<string>> = new Map();
+
+/** The same functions on every draw, each calling the newest handler of its name: a card that was not drawn again still
+ *  saves on top of the layout on screen, not the one it was drawn with. */
+function useNewestHandlers<T extends object>(handlers: T): T {
+  const newest = useRef(handlers);
+  newest.current = handlers;
+  const [stable] = useState(() => Object.fromEntries(Object.keys(handlers).map((name) => [
+    name,
+    (...args: unknown[]) => (newest.current as Record<string, (...args: unknown[]) => unknown>)[name]!(...args),
+  ])) as T);
+  return stable;
+}
 
 export interface WorkbenchFeedProps {
   controller: WorkbenchController;
@@ -41,7 +53,6 @@ export function WorkbenchFeed({ controller }: WorkbenchFeedProps) {
     assistantName,
     shownManagerId,
     effectiveScope,
-    resolvedRegions,
     visibleRegions,
     privateResolved,
     totalHiddenCount,
@@ -105,6 +116,19 @@ export function WorkbenchFeed({ controller }: WorkbenchFeedProps) {
     [isRetainingFilter, retentionKey],
   );
 
+  const cardEdits = useNewestHandlers(edits);
+  const { retainRegion, ...cardNavigation } = useNewestHandlers({
+    retainRegion: retainFeedRegion,
+    syncCanvasToRegion: navigation.syncCanvasToRegion,
+    selectControl,
+    jumpToManagement,
+  });
+  const cardController: WorkbenchController = {
+    ...controller,
+    edits: cardEdits,
+    navigation: { ...navigation, ...cardNavigation },
+  };
+
   const handleResetRegion = (resolved: ResolvedWorkbenchRegion) => {
     if (isRetainingFilter) {
       const hiddenIds =
@@ -129,17 +153,16 @@ export function WorkbenchFeed({ controller }: WorkbenchFeedProps) {
 
   const feedDomains = useMemo(() => {
     if (!isRetainingFilter || activeRetainedRegions.size === 0) return baseFeedDomains;
-    const allVisible = visibleWorkbenchRegions(resolvedRegions);
     return WORKBENCH_DOMAINS.map((domain) => ({
       domain,
-      regions: allVisible.filter((resolved) => {
+      regions: visibleRegions.filter((resolved) => {
         if (resolved.region.domain !== domain.id) return false;
         if (activeRetainedRegions.has(resolved.region.id)) return true;
         if (feedFilter === "modified") return resolved.modified;
         return resolved.items.some((entry) => entry.visibility === "hidden");
       }),
     })).filter((group) => group.regions.length > 0);
-  }, [activeRetainedRegions, baseFeedDomains, feedFilter, isRetainingFilter, resolvedRegions]);
+  }, [activeRetainedRegions, baseFeedDomains, feedFilter, isRetainingFilter, visibleRegions]);
 
   const showPrivateSavedPromptsInFeed =
     baseShowPrivateSavedPromptsInFeed ||
@@ -264,6 +287,7 @@ export function WorkbenchFeed({ controller }: WorkbenchFeedProps) {
                         </div>
 
                         <div className="uil-inspector-head-actions">
+                          {feedFilter !== "hidden" && <RegionAdoptButton regionId={region.id} controller={controller} />}
                           <button
                             type="button"
                             className="uil-subtle-btn uil-locate-canvas-btn"
@@ -295,13 +319,13 @@ export function WorkbenchFeed({ controller }: WorkbenchFeedProps) {
                           }
                         }}
                       >
-                        <RegionEditorBody
+                        <FeedRegionBody
                           resolved={resolved}
                           compact={false}
                           onlyHidden={feedFilter === "hidden"}
-                          controller={controller}
+                          controller={cardController}
                           externalRetainedItemIds={activeRetainedItemsByRegion.get(region.id)}
-                          onFilterInteraction={retainFeedRegion}
+                          onFilterInteraction={retainRegion}
                         />
                       </div>
                     </section>

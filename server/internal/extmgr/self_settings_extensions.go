@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/settingspatch"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -406,8 +406,8 @@ func (h *Manager) setExtensionWriteApproval(ctx context.Context, id, title strin
 		proposalDigest: settingProposalDigest(
 			key,
 			"set",
-			expectedGeneration+"\x00"+strconv.FormatBool(before),
-			expectedGeneration+"\x00"+strconv.FormatBool(skip),
+			expectedGeneration+"|"+strconv.FormatBool(before),
+			expectedGeneration+"|"+strconv.FormatBool(skip),
 		),
 		apply: func(ctx context.Context, _ map[string]string) (string, error) {
 			if err := h.extensions.setWriteApprovalForGeneration(ctx, id, expectedGeneration, before, skip, actorAssistant, key); err != nil {
@@ -436,13 +436,6 @@ func extensionDisplayName(p *extension.Extension) string {
 	return p.Record.ID
 }
 
-// savedSettings decodes the saved configuration by field.
-func savedSettings(raw json.RawMessage) map[string]json.RawMessage {
-	saved := map[string]json.RawMessage{}
-	_ = json.Unmarshal(raw, &saved)
-	return saved
-}
-
 // extensionSettingsText is get's answer: every field, in the form's order, for the model.
 func (h *Manager) extensionSettingsText(id string) (string, error) {
 	p := h.extensions.reg.Get(id)
@@ -451,7 +444,7 @@ func (h *Manager) extensionSettingsText(id string) (string, error) {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Settings of %s (%s); set changes only the fields given, null puts one back to its default:\n", extensionDisplayName(p), p.Record.ID)
-	saved, err := normalizeSavedConfig(p.Schema, h.extensions.reg.SavedConfig(p))
+	saved, err := settingspatch.NormalizeSavedConfig(p.Schema, h.extensions.reg.SavedConfig(p))
 	if err != nil {
 		return "", err
 	}
@@ -486,7 +479,7 @@ func (h *Manager) extensionSettingsText(id string) (string, error) {
 }
 
 func assistantExtensionFields(fields []extension.Field) []extension.Field {
-	hidden := assistantPreservedListFields(fields)
+	hidden := settingspatch.AssistantPreservedListFields(fields)
 	return slices.DeleteFunc(slices.Clone(fields), func(f extension.Field) bool { return hidden[f.Name] })
 }
 
@@ -500,7 +493,7 @@ func quotedTitle(f extension.Field) string {
 // writeFieldLine is one field for the model: name, title, kind, value (or its default), then what it is for.
 func writeFieldLine(b *strings.Builder, indent string, f extension.Field, saved map[string]json.RawMessage) {
 	now := "not set"
-	if v, ok := saved[f.Name]; ok && !isJSONNull(v) {
+	if v, ok := saved[f.Name]; ok && !settingspatch.IsJSONNull(v) {
 		now = string(v)
 	} else if f.Default != nil {
 		now = string(f.Default) + " (the default)"
@@ -537,7 +530,7 @@ func fieldKind(f extension.Field) string {
 		}
 		return kind
 	case "array":
-		if isAssistantEditableObjectList(f) {
+		if settingspatch.IsAssistantEditableObjectList(f) {
 			return objectListKind(f)
 		}
 		if f.Items == nil {
@@ -571,64 +564,6 @@ func fieldKind(f extension.Field) string {
 	return "text"
 }
 
-func isJSONNull(v json.RawMessage) bool { return string(bytes.TrimSpace(v)) == "null" }
-
-// patchSettings applies the fields of patch to saved (null deletes one, an object field takes its own fields the same
-// way) and says which are not the form's.
-func patchSettings(fields []extension.Field, saved, patch map[string]json.RawMessage) (map[string]json.RawMessage, error) {
-	next := maps.Clone(saved)
-	if next == nil {
-		next = map[string]json.RawMessage{}
-	}
-	for k, v := range patch {
-		f := fieldNamed(fields, k)
-		if f == nil {
-			return nil, fmt.Errorf("there is no setting %q (get lists them)", k)
-		}
-		if isJSONNull(v) {
-			delete(next, k)
-			continue
-		}
-		if f.Type != "object" {
-			next[k] = v
-			continue
-		}
-		var sub map[string]json.RawMessage
-		if json.Unmarshal(v, &sub) != nil || sub == nil {
-			return nil, fmt.Errorf("%s: an object of its fields to change", k)
-		}
-		group := map[string]json.RawMessage{}
-		if old, ok := next[k]; ok {
-			_ = json.Unmarshal(old, &group)
-		}
-		for sk, sv := range sub {
-			if fieldNamed(f.Fields, sk) == nil {
-				return nil, fmt.Errorf("%s has no setting %q (get lists them)", k, sk)
-			}
-			if isJSONNull(sv) {
-				delete(group, sk)
-			} else {
-				group[sk] = sv
-			}
-		}
-		if len(group) == 0 {
-			delete(next, k)
-		} else {
-			next[k], _ = json.Marshal(group)
-		}
-	}
-	return next, nil
-}
-
-func fieldNamed(fields []extension.Field, name string) *extension.Field {
-	for i := range fields {
-		if fields[i].Name == name {
-			return &fields[i]
-		}
-	}
-	return nil
-}
-
 // sameValue says whether two values (either maybe missing) are the same JSON.
 func sameValue(a, b json.RawMessage) bool {
 	var x, y any
@@ -654,8 +589,13 @@ func sameValue(a, b json.RawMessage) bool {
 // setExtensionSettings is set's card: the fields that change, before → after, checked first.
 func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*selfChange, error) {
 	var patch map[string]json.RawMessage
-	if err := json.Unmarshal(v, &patch); err != nil || patch == nil || connector.HasRepeatedField(v) {
+	if connector.HasRepeatedField(v) {
 		return nil, errors.New(`value must be an object of the fields to change, like {"<field>": <value>}`)
+	}
+	// Canonicalize before the card/digest so a restart replay sees the same spelling.
+	patch, err := settingspatch.ParsePatch(v)
+	if err != nil {
+		return nil, err
 	}
 	p := h.extensions.reg.Snapshot(id)
 	if p == nil {
@@ -669,12 +609,12 @@ func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*se
 	if p.ReadOnly() {
 		return nil, fmt.Errorf("%s is set in manager.json: change it there (or in the admin page)", id)
 	}
-	before, err := normalizeSavedConfig(p.Schema, p.Record.Config)
+	before, err := settingspatch.NormalizeSavedConfig(p.Schema, p.Record.Config)
 	if err != nil {
 		return nil, err
 	}
 	fields := assistantExtensionFields(p.Schema.Fields)
-	next, err := patchSettings(fields, before, patch)
+	next, err := settingspatch.PatchSettings(fields, before, patch)
 	if err != nil {
 		return nil, err
 	}
@@ -686,6 +626,9 @@ func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*se
 	lines := h.settingChanges(l, fields, before, next, "")
 	if len(lines) == 0 {
 		return &selfChange{summary: ss(l, "no_change", i18n.Args{"title": title})}, nil
+	}
+	if h.extensions.reg.RepositoryAddressMoves(context.Background(), p, raw) { // said before it is approved, not only after
+		lines = append(lines, i18n.T(l, "extension-status.repository_address_warning"))
 	}
 	patchedBefore := map[string]json.RawMessage{}
 	patchedAfter := map[string]json.RawMessage{}
@@ -717,7 +660,7 @@ func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*se
 			// The form projection can include a separate meeting consent switch.
 			// Only patch the stored configuration from this same immutable snapshot.
 			_, revision := reg.ConfigSnapshot(p)
-			now, err := normalizeSavedConfig(p.Schema, p.Record.Config)
+			now, err := settingspatch.NormalizeSavedConfig(p.Schema, p.Record.Config)
 			if err != nil {
 				return "", err
 			}
@@ -728,7 +671,7 @@ func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*se
 					return "", fmt.Errorf("%s changed since the card was shown; nothing saved: get it again", k)
 				}
 			}
-			next, err := patchSettings(assistantExtensionFields(p.Schema.Fields), now, patch)
+			next, err := settingspatch.PatchSettings(assistantExtensionFields(p.Schema.Fields), now, patch)
 			if err != nil {
 				return "", err
 			}
@@ -739,11 +682,14 @@ func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*se
 			if err := h.checkExtensionSettings(p, raw); err != nil {
 				return "", err
 			}
-			cleared, err := reg.SaveConfigPreservingFields(ctx, id, raw, "assistant", assistantPreservedListFields(p.Schema.Fields), revision)
+			cleared, err := reg.SaveConfigPreservingFields(ctx, id, raw, "assistant", settingspatch.AssistantPreservedListFields(p.Schema.Fields), revision)
 			if err != nil {
 				return "", settingsError(err)
 			}
 			out := title + " updated; " + extensionDisplayName(p) + " restarts with them."
+			if now := reg.Snapshot(id); p.Record.Enabled && now != nil && !now.Record.Enabled {
+				out = title + " updated; " + extensionDisplayName(p) + " is switched off because its repository address changed. The user enters the secret for the new address, checks the permissions and switches it on in Settings › Extensions."
+			}
 			if len(cleared) > 0 {
 				out += " Secrets bound to the old settings were deleted: " + strings.Join(cleared, ", ") + "."
 			}
@@ -758,7 +704,7 @@ func (h *Manager) checkExtensionSettings(p *extension.Extension, raw json.RawMes
 			return errors.New(fe.Path + ": " + fe.Message)
 		}
 	}
-	if err := p.Schema.CheckPreservingFields(raw, assistantPreservedListFields(p.Schema.Fields)); err != nil {
+	if err := p.Schema.CheckPreservingFields(raw, settingspatch.AssistantPreservedListFields(p.Schema.Fields)); err != nil {
 		return settingsError(err)
 	}
 	return nil
@@ -803,7 +749,7 @@ func (h *Manager) settingChangesMasked(l i18n.Lang, fields []extension.Field, be
 		}
 		if fieldMasked {
 			lines = append(lines, changeSummary(l, label, proto.Redacted, proto.Redacted))
-		} else if isAssistantEditableObjectList(f) {
+		} else if settingspatch.IsAssistantEditableObjectList(f) {
 			lines = append(lines, h.reviewList(l, f, label, was, now).summary...)
 		} else {
 			lines = append(lines, changeSummary(l, label, h.fieldValueText(l, f, was), h.fieldValueText(l, f, now)))
@@ -855,7 +801,7 @@ func (h *Manager) extensionChangePreview(l i18n.Lang, title string, fields []ext
 				continue
 			}
 			hasVisible = true
-			if isAssistantEditableObjectList(f) {
+			if settingspatch.IsAssistantEditableObjectList(f) {
 				var note string
 				if f.Confirm != "" && turnsOn(f, was, now) {
 					note = f.Confirm
@@ -921,7 +867,7 @@ func turnsOn(f extension.Field, was, now json.RawMessage) bool {
 		_ = json.Unmarshal(now, &a)
 		return a && !b
 	}
-	if isAssistantEditableObjectList(f) {
+	if settingspatch.IsAssistantEditableObjectList(f) {
 		b, a := listRows(f, was), listRows(f, now)
 		if len(a) > len(b) {
 			return true
@@ -949,7 +895,7 @@ func turnsOn(f extension.Field, was, now json.RawMessage) bool {
 // fieldValueText is a value as the card shows it, in l: a switch on or off, a choice by its title, a machine by its
 // name, a list joined; a missing one is its default, said so.
 func (h *Manager) fieldValueText(l i18n.Lang, f extension.Field, v json.RawMessage) string {
-	if len(v) == 0 || isJSONNull(v) {
+	if len(v) == 0 || settingspatch.IsJSONNull(v) {
 		if f.Default == nil {
 			return ""
 		}

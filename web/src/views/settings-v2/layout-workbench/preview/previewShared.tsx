@@ -54,6 +54,7 @@ export function PreviewZone({
   activeRegionId,
   focusedItemId,
   className,
+  leftOut,
   onSelectZone,
   children,
 }: {
@@ -61,9 +62,12 @@ export function PreviewZone({
   activeRegionId: string;
   focusedItemId: string | null;
   className?: string;
+  /** The region is left out (advanced options off): draw the children as plain background that cannot be selected. */
+  leftOut?: boolean;
   onSelectZone: (regionId: string, anchor: HTMLElement | null) => void;
   children: ReactNode;
 }) {
+  if (leftOut) return <div className={className}>{children}</div>;
   const isActive = activeRegionId === regionId;
   const hasFocus = isActive && focusedItemId !== null;
   return (
@@ -130,7 +134,6 @@ export function makeMenuItems(
     label: t(entry.item.titleKey),
     icon: entry.item.icon,
     danger:
-      entry.item.id === "core/conversation.archive" ||
       entry.item.id === "core/conversation.delete" ||
       entry.item.id === "core/message.rewind-code" ||
       entry.item.id === "core/message.delete" ||

@@ -380,6 +380,229 @@ class OCITests(unittest.TestCase):
             client.push_once("demo", "1.2.3", b"archive")
         self.assertEqual(sleeps, [])
 
+    def test_fetch_validates_content_length_strictly(self):
+        class FakeResponse:
+            status = 200
+
+            def __init__(self, headers, payload=b"ok"):
+                self.headers = headers
+                self._payload = payload
+                self.read_called = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size=-1):
+                self.read_called = True
+                return self._payload[:size] if size >= 0 else self._payload
+
+        for bad in ("-1", "abc", "10, 10", "", "+10", " 10 ", "10\n"):
+            with self.subTest(content_length=bad):
+                resp = FakeResponse({"Content-Length": bad})
+                with mock.patch.object(oci.urllib.request.OpenerDirector, "open", return_value=resp):
+                    with self.assertRaisesRegex(ValueError, "invalid OCI Content-Length"):
+                        oci.fetch("GET", "https://ghcr.io/v2/nwverse/persona-extensions/demo/manifests/1.2.3", limit=64)
+                self.assertFalse(resp.read_called)
+
+        duplicate_headers = email.message.Message()
+        duplicate_headers.add_header("Content-Length", "2")
+        duplicate_headers.add_header("Content-Length", "2")
+        dup_resp = FakeResponse(duplicate_headers)
+        with mock.patch.object(oci.urllib.request.OpenerDirector, "open", return_value=dup_resp):
+            with self.assertRaisesRegex(ValueError, "invalid OCI Content-Length"):
+                oci.fetch("GET", "https://ghcr.io/v2/nwverse/persona-extensions/demo/manifests/1.2.3", limit=64)
+        self.assertFalse(dup_resp.read_called)
+
+        over_resp = FakeResponse({"Content-Length": "65"})
+        with mock.patch.object(oci.urllib.request.OpenerDirector, "open", return_value=over_resp):
+            with self.assertRaisesRegex(ValueError, "exceeds size limit"):
+                oci.fetch("GET", "https://ghcr.io/v2/nwverse/persona-extensions/demo/manifests/1.2.3", limit=64)
+        self.assertFalse(over_resp.read_called)
+
+        ok_resp = FakeResponse({"Content-Length": "2"}, b"ok")
+        with mock.patch.object(oci.urllib.request.OpenerDirector, "open", return_value=ok_resp):
+            status, _, body = oci.fetch("GET", "https://ghcr.io/v2/nwverse/persona-extensions/demo/manifests/1.2.3", limit=2)
+        self.assertEqual((status, body), (200, b"ok"))
+
+        head_resp = FakeResponse({"Content-Length": "999999"}, b"")
+        with mock.patch.object(oci.urllib.request.OpenerDirector, "open", return_value=head_resp):
+            status, _, body = oci.fetch("HEAD", "https://ghcr.io/v2/nwverse/persona-extensions/demo/blobs/sha256:" + "1" * 64, limit=1)
+        self.assertEqual((status, body), (200, b""))
+
+    def test_registry_init_validates_path_and_credentials(self):
+        valid_path = oci.repository("demo")
+        for bad_path in (None, 123, b"nwverse/persona-extensions/demo", ["nwverse/persona-extensions/demo"]):
+            with self.subTest(path=bad_path), self.assertRaises(ValueError):
+                oci.Registry(bad_path, transport=self.server)
+
+        for bad_cred in ("", 123, False, "secret\r\nX-Injected: 1", "secret\n", "secret\x00", "secret\x7f"):
+            with self.subTest(credential=bad_cred), self.assertRaises(ValueError):
+                oci.Registry(valid_path, credential=bad_cred, username="synthetic", transport=self.server)
+
+        for bad_user in (None, "", 123, "user:colon", "user\r\nX-Injected: 1", "user\n", "user\x00", "user\x7f"):
+            with self.subTest(username=bad_user), self.assertRaises(ValueError):
+                oci.Registry(valid_path, credential="synthetic", username=bad_user, transport=self.server)
+
+    def test_authorize_rejects_non_object_and_injectable_tokens(self):
+        for payload in (b"[]", b'"token"', b"123", b"null", b"true"):
+            with self.subTest(payload=payload):
+                client = oci.Registry(
+                    oci.repository("demo"),
+                    transport=lambda method, url, headers=None, data=None, limit=oci.MAX_BLOB: (200, {}, payload),
+                )
+                with self.assertRaisesRegex(ValueError, "JSON object"):
+                    client.authorize()
+                self.assertIsNone(client.token)
+
+        for bad_token in (
+            "tok\r\nX-Injected: yes",
+            "tok\nnext",
+            "tok with space",
+            "tok\ttab",
+            "tok\x00null",
+            "tok\x7fdel",
+            "tok\u00e9nonascii",
+        ):
+            with self.subTest(token=bad_token):
+                body = json.dumps({"token": bad_token}).encode("utf-8")
+                client = oci.Registry(
+                    oci.repository("demo"),
+                    transport=lambda method, url, headers=None, data=None, limit=oci.MAX_BLOB: (200, {}, body),
+                )
+                with self.assertRaisesRegex(ValueError, "invalid characters"):
+                    client.authorize()
+                self.assertIsNone(client.token)
+
+    def test_blob_redirect_rejects_malformed_and_bypass_urls(self):
+        expected_digest = oci.digest(b"archive")
+        bad_targets = (
+            "https://.githubusercontent.com/blob",
+            "https://.blob.core.windows.net/blob",
+            "https://alpha..githubusercontent.com/blob",
+            "https://alpha..blob.core.windows.net/blob",
+            "https://githubusercontent.com/blob",
+            "https://blob.core.windows.net/blob",
+            "https://-bad.githubusercontent.com/blob",
+            "https://bad-.githubusercontent.com/blob",
+            "https://bad_host.githubusercontent.com/blob",
+            "https://pkg.githubusercontent.com./blob",
+            "https://[unclosed-ipv6/blob",
+            "https://pkg.githubusercontent.com:99999/blob",
+            "https://pkg.githubusercontent.com:abc/blob",
+            "https://pkg.githubusercontent.com:8443/blob",
+            "https://pkg.githubusercontent.com/blob#frag",
+            "https://pkg.githubusercontent.com/blob#",
+            "https://@pkg.githubusercontent.com/blob",
+            "https://user:@pkg.githubusercontent.com/blob",
+            "https://user" + "@" + "pkg.githubusercontent.com/blob",
+            "https://pkg.githubusercontent.com/blob\r\nX-Injected: 1",
+            "https://pkg.githubusercontent.com/blob\x00",
+            "https://pkg.githubusercontent.com/blob\x7f",
+            "http://pkg.githubusercontent.com/blob",
+        )
+        for target in bad_targets:
+            with self.subTest(target=target):
+                self.server.redirect = target
+                with self.assertRaisesRegex(ValueError, "untrusted OCI blob redirect"):
+                    self.client.read_blob(expected_digest, 7)
+
+        for good_target in (
+            "https://pkg-containers.githubusercontent.com/synthetic",
+            "https://pkg-containers.githubusercontent.com:443/synthetic",
+            "https://storage.blob.core.windows.net/container/object",
+        ):
+            with self.subTest(good_target=good_target):
+                self.server.redirect = good_target
+                def transport(method, url, headers=None, data=None, limit=oci.MAX_BLOB):
+                    if url == good_target:
+                        return 200, {}, b"archive"
+                    return self.server(method, url, headers, data, limit)
+                self.client.transport = transport
+                self.assertEqual(self.client.read_blob(expected_digest, 7), b"archive")
+
+    def test_upload_blob_rejects_control_chars_malformed_ipv6_and_digest_query_bypasses(self):
+        prefix = "/v2/" + self.client.path + "/blobs/upload/session"
+        self.client.token = "synthetic"
+        for bad_location in (
+            prefix + "\r\nX-Injected: 1",
+            prefix + "\n",
+            prefix + "\x00",
+            prefix + "\x7f",
+            "https://[unclosed-ipv6" + prefix,
+            prefix + "#",
+        ):
+            with self.subTest(bad_location=bad_location):
+                self.client.transport = mock.Mock(side_effect=[
+                    (404, {}, b""),
+                    (202, {"Location": bad_location}, b""),
+                ])
+                with self.assertRaisesRegex(ValueError, "untrusted OCI upload location"):
+                    self.client.upload_blob(b"archive")
+
+        for dup_query in (
+            prefix + "?digest=",
+            prefix + "?digest",
+            prefix + "?DIGEST=sha256:" + "1" * 64,
+            prefix + "?_state=synthetic&Digest=extra",
+        ):
+            with self.subTest(dup_query=dup_query):
+                self.client.transport = mock.Mock(side_effect=[
+                    (404, {}, b""),
+                    (202, {"Location": dup_query}, b""),
+                ])
+                with self.assertRaisesRegex(ValueError, "already has digest"):
+                    self.client.upload_blob(b"archive")
+
+    def test_strict_type_boundaries_for_read_blob_read_manifest_and_package_url(self):
+        valid_digest = oci.digest(b"x")
+        for bad_size in (True, False, 1.5, None, "1", 0, -1):
+            with self.subTest(size=bad_size):
+                with self.assertRaisesRegex(ValueError, "invalid blob descriptor"):
+                    self.client.read_blob(valid_digest, bad_size)
+        for bad_digest in (None, 123, b"sha256:" + b"1" * 64, ["sha256:" + "1" * 64]):
+            with self.subTest(expected_digest=bad_digest):
+                with self.assertRaisesRegex(ValueError, "invalid blob descriptor"):
+                    self.client.read_blob(bad_digest, 1)
+
+        for bad_ref in (None, 123, b"1.2.3", ["1.2.3"]):
+            with self.subTest(ref=bad_ref):
+                with self.assertRaisesRegex(ValueError, "unsafe manifest reference"):
+                    self.client.read_manifest(bad_ref)
+
+        for bad_id in (None, 123, b"demo"):
+            with self.subTest(extension_id=bad_id):
+                with self.assertRaisesRegex(ValueError, "unsafe extension registry path"):
+                    oci.package_url(bad_id, valid_digest)
+        for bad_digest in (None, 123, b"sha256:" + b"1" * 64):
+            with self.subTest(manifest_digest=bad_digest):
+                with self.assertRaisesRegex(ValueError, "invalid OCI manifest digest"):
+                    oci.package_url("demo", bad_digest)
+
+    def test_existing_and_verify_package_reject_json_bool_for_integer_size(self):
+        archive = b"x"
+        obj, _ = self.server.preload(archive)
+        bool_obj = copy.deepcopy(obj)
+        bool_obj["layers"][0]["size"] = True
+        bool_bytes = oci.manifest_bytes(bool_obj)
+        bool_ref = oci.digest(bool_bytes)
+        self.server.manifests["1.2.3"] = bool_bytes
+        self.server.manifests[bool_ref] = bool_bytes
+
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            self.client.existing(obj, "1.2.3")
+
+        package = {
+            "url": oci.package_url("demo", bool_ref),
+            "sha256": oci.digest(archive)[7:],
+            "size": 1,
+        }
+        anon = self.server.client(None, None)
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            oci.verify_package(anon, "demo", "1.2.3", package)
+
 
 if __name__ == "__main__":
     unittest.main()

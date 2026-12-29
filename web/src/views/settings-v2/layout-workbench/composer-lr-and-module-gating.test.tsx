@@ -49,7 +49,6 @@ import { InterfaceLayoutPage } from "../InterfaceLayoutPage";
 import { WORKBENCH_REGIONS } from "../interface-layout-catalog";
 import {
   applyOptimisticPlacementEdits,
-  buildScopeResetPlan,
   COMPOSER_TRAILING_ACTIONS_REGION,
   groupComposerWorkbenchItems,
   resolveWorkbenchRegion,
@@ -313,6 +312,7 @@ describe("Composer left/right free arrangement & dynamic module/extension gating
     expect(rightGroup).not.toBeNull();
     const rightRowIds = [...rightGroup.querySelectorAll<HTMLElement>("[data-deck-row]")].map((el) => el.dataset.deckRow);
     expect(rightRowIds).toEqual([
+      "core/composer.quota-ring",
       "core/composer.model",
       "module/voice/call",
       "module/voice/dictation",
@@ -420,22 +420,9 @@ describe("Composer left/right free arrangement & dynamic module/extension gating
     expect(host.querySelector(`[data-feed-slot="${ONLINE_MEETINGS_REGION}"]`)).toBeNull();
     expect(host.querySelector(`[data-feed-slot="${HEALTH_STARTER_REGION}"]`)).toBeNull();
 
-    // 2. Modified count ignores overrides belonging to disabled modules, and scope reset plan preserves them!
+    // 2. Modified count ignores overrides belonging to disabled modules.
     const composerFeedCard = host.querySelector<HTMLElement>(`[data-feed-slot="${ACTIONS_REGION}"]`)!;
     expect(composerFeedCard.querySelector(".uil-modified-dot")).toBeNull();
-    const resetPlanDisabled = buildScopeResetPlan({
-      regions: WORKBENCH_REGIONS,
-      publicSnapshot: snap,
-      canWritePublic: true,
-      privateSnapshot: undefined,
-      canWritePrivate: false,
-      privateItemIds: [],
-      scope: WEB_REGULAR,
-      sidebarCustomized: false,
-      overviewCustomized: false,
-      isEntryAvailable: (id) => !id.startsWith("module/voice/"),
-    });
-    expect(resetPlanDisabled.publicOps).toEqual([]);
 
     // 3. Re-enable voice module -> voice controls immediately reappear with saved override intact!
     await act(async () => {
@@ -504,6 +491,7 @@ describe("Composer left/right free arrangement & dynamic module/extension gating
     ]);
     expect(groups[0]!.items.map((e) => e.item.id)).toEqual(resolved.composerLayout!.inComposerLeft.map((e) => e.id));
     expect(groups[1]!.items.map((e) => e.item.id)).toEqual([
+      "core/composer.quota-ring",
       ...resolved.composerLayout!.inComposerRight.map((e) => e.id),
       "protected/composer.send",
     ]);

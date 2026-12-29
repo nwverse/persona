@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compaction"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 )
 
@@ -42,7 +43,7 @@ func SweepAssistants(d ReapDeps) {
 		recovering := d.RecoveryLookup(id)
 		p.W122Lock()
 		p.W122SetRelease(release[id])
-		if p.W122Manual() && now.Sub(p.W122LastActive()) > d.CompactTimeout() {
+		if p.W122Manual() && now.Sub(p.W122LastActive()) > compactDeadline(p, d.CompactTimeout()) {
 			p.W122MarkManualTimeout()
 			timedOut = append(timedOut, id)
 		}
@@ -64,7 +65,7 @@ func SweepAssistants(d ReapDeps) {
 	}
 	d.Unlock()
 	for _, id := range timedOut {
-		d.CompactionEnded(id, "\u538b\u7f29\u8d85\u8fc7 10 \u5206\u949f\u6ca1\u6709\u7ed3\u679c")
+		d.CompactionEnded(id, i18n.T("", "node-assistant-compact.timeout"))
 	}
 	d.SweepCompactions()
 	for _, p := range compact {
@@ -141,8 +142,8 @@ func ReapIdleHeld(d ReapDeps, id string, p Proc, skipped bool) {
 	runtimeextras.RecordWorkerExit(id, runtimeextras.WorkerExitIdle, now, idleMS, exitDetail)
 	d.LoggerPrintf("assistant %s: worker exit reason=%s idle_ms=%d detail=%s",
 		id[:8], runtimeextras.WorkerExitIdle, idleMS, exitDetail)
-	p.W122Stop()             // idle release preserves the independent cache snapshot
-	d.RememberTasks(id, nil) // let go on purpose: nothing to tell it after a restart
+	p.W122Stop()     // idle release preserves the independent cache snapshot
+	d.ClearTasks(id) // let go on purpose: nothing to tell it after a restart
 }
 
 // compactIdleInput is the /compact user message written to an idle process.

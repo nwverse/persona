@@ -19,6 +19,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -416,9 +418,10 @@ func sessionsOf(events []map[string]any) []string {
 // once the connection is resumed. One whose connection is never resumed is kept, and the next connection gets it
 // (#10829's review). So does a notification (#42030).
 func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
-	was, retry := resumeWindow, hooks.ReplayRetryAfter
-	resumeWindow, hooks.ReplayRetryAfter = 3*time.Second, []time.Duration{5 * time.Second}
-	t.Cleanup(func() { resumeWindow, hooks.ReplayRetryAfter = was, retry })
+	was := resumeWindow
+	resumeWindow = 3 * time.Second
+	t.Cleanup(func() { resumeWindow = was })
+	t.Cleanup(hooks.OverrideReplayRetryAfterForTest(5 * time.Second))
 	notes := make(chan string, 8) // "<title> <whether a first try> <spool id>" of what a manager was given
 	take := func(_ context.Context, method string, raw json.RawMessage) (any, error) {
 		if method == "notify" {
@@ -581,8 +584,11 @@ func TestAttachReplacementPreservesSessionOwnership(t *testing.T) {
 	if err := d.Deliveries().Once("accepted", func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
+	scan := []host.Agent{claudeIn("w1:p8", sidC, proto.StatusIdle)} // no Codex is left
+	left := bindReadonlyReport(t, old, "w1:p9", sidB)
+	waitFor(t, "a scan of the connection served to end a grant", func() bool { old.setAgents(scan); return !old.readonlyReports.Get().Has(left) })
 	tok := bindReadonlyReport(t, old, "w1:p2", sidA)
-	old.agents = map[string]host.Agent{sidA: {Agent: "codex", PaneID: "w1:p2"}}
+	seedLiveAgents(old, map[string]host.Agent{sidA: {Agent: "codex", PaneID: "w1:p2"}})
 	m, c := net.Pipe()
 	defer m.Close()
 	r.extra <- c
@@ -605,11 +611,31 @@ func TestAttachReplacementPreservesSessionOwnership(t *testing.T) {
 		t.Fatal("replacement lost the resident session directory")
 	}
 	next.mu.Lock()
-	next.panes, next.agents = old.panes, old.agents
-	_, status := next.readonlyReports.Check(tok, next.readonlyPresenceLocked())
+	next.panes = panes.SeededForTest(map[string]string{"w1:p2": sidA}, old.panes.View().AgentsSnapshot(), nil)
+	// The successor loads its session state and host inventory asynchronously. Until that settles its presence judges
+	// the carried grant pending even though the shared registry kept it: wait for the very condition Check uses, with
+	// waitFor, rather than a fixed delay or accepting pending.
+	presence := func() readonlyreport.Presence {
+		return next.sweeping(readonlyreport.CodexSessions{}).Presence(next.panes.View())
+	}
 	next.mu.Unlock()
-	if next.readonlyReports != old.readonlyReports || status != "live" {
+	waitFor(t, "the replacement connection's presence to be ready for the carried pane", func() bool {
+		return presence().ReadyFor("w1:p2")
+	})
+	_, status := next.readonlyReports.Get().Check(tok, presence())
+	if next.readonlyReports.Get() != old.readonlyReports.Get() || status != "live" {
 		t.Fatalf("replacement lost the carried reporting grant: status=%s", status)
+	}
+	if old.setAgents(scan); !next.readonlyReports.Get().Has(tok) {
+		t.Fatal("a late scan of the replaced connection ended its successor's grant")
+	}
+	w := seedManualWait(old, "w1:p2") // a Codex of the user's that the late scan finds gone
+	deleteLiveAgent(old, w.ID())
+	if attached := old.panes.Promote(old.paneGrants(), w, sidA, time.Now()); !attached || !next.readonlyReports.Get().Has(tok) {
+		t.Fatalf("attached %v before the late scan, or the grant is gone already", attached)
+	}
+	if old.setAgents(scan); !next.readonlyReports.Get().Has(tok) {
+		t.Fatal("a late scan that ended a manual thread ended its successor's grant")
 	}
 	if err := next.execution().Deliveries().Once("accepted", func() error { t.Fatal("resent accepted input"); return nil }); err != nil {
 		t.Fatal(err)

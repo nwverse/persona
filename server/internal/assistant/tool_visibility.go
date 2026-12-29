@@ -86,7 +86,7 @@ func (s *Service) toolVisibilityDecision(ctx context.Context, machine, session s
 	if !ok {
 		return visibilityFailClosed
 	}
-	return foldadapt.EvaluateVisibility(policy, time.Now(), machine, session, discovery, s.canonical, func() (bool, error) {
+	return foldadapt.EvaluateVisibility(policy, time.Now(), machine, session, discovery, s.canonical, func() bool { return s.sotaToolSurfaceOn(ctx) }, func() (bool, error) {
 		binding, found, err := s.startingAssistants.Profiles().Lookup(ctx, s.store(), s.canonical(machine), session, s.sameMachine, s.queryStartOpStatus)
 		return found && binding.Profile().IsRouter(), err
 	}, func() (assistantwire.ToolVisibilityRole, bool) {
@@ -157,7 +157,8 @@ func (s *Service) toolVisibilityRefusal(ctx context.Context, machine, session, n
 	if toolfold.SOTAAuthority(name) != name && (!scene.SupportsSOTASurface() || !s.sotaToolSurfaceOn(ctx)) {
 		return scene, i18n.Err("assistant-tool_visibility.refused")
 	}
-	if key := foldadapt.S2RefusalKey(s.ToolFoldingOn(ctx), scene, s.ToolFoldingSensitiveMode(ctx), name, s.ext, decision.Allowlist); key != "" {
+	prefs := s.ToolSettings(ctx)
+	if key := foldadapt.S2RefusalKey(prefs.Folds(), scene, prefs.SensitiveMode(), name, s.ext, decision.Allowlist); key != "" {
 		return scene, i18n.Err(key)
 	}
 	return scene, nil

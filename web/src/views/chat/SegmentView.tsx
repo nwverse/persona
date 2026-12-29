@@ -77,12 +77,15 @@ import {
   MESSAGE_PROCESS_BLOCKS_REGION,
   MESSAGE_THINKING_BLOCK,
   MESSAGE_TURN_CHANGES,
+  MESSAGE_TURN_MEMORY,
   MESSAGE_TURN_SOURCES,
   MESSAGE_WORK_STEPS,
 } from "./message-process-blocks-placements";
 
-// a finished reply's Sources row (#9132): its chunk loads only for a turn that looked something up on the web
-const TurnSources = lazy(() => import("./TurnSources").then((m) => ({ default: m.TurnSources })));
+// a finished reply's Sources row (#9132) and per-turn memory capsule: share one lazy chunk, loaded only when used
+const loadTurnSources = () => import("./TurnSources");
+const TurnSources = lazy(() => loadTurnSources().then((m) => ({ default: m.TurnSources })));
+const TurnMemoryInjections = lazy(() => loadTurnSources().then((m) => ({ default: m.TurnMemoryInjections })));
 // Source messages load when the transcript contains an automatic or relayed input.
 const RewindSlot = lazy(() => import("./RewindSlot").then((m) => ({ default: m.RewindSlot })));
 const SourceMessage = lazy(() => import("./SourceMessage").then((m) => ({ default: m.SourceMessage })));
@@ -102,6 +105,9 @@ export {
   bubbleLines,
   ENGINE_DIVIDER_HEIGHT,
   MODEL_DIVIDER_HEIGHT,
+  NOTIFY_USER_CARD_HEIGHT,
+  PROMOTED_RELAY_SOURCE_HEIGHT,
+  ROLE_ACTIVITY_SOURCE_HEIGHT,
   segmentHeight,
   TOOL_VIEW_HEIGHT,
 } from "./virtual/estimate";
@@ -255,8 +261,8 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
     return (
       <div className={attached ? "flex w-full min-w-0 flex-col items-start gap-1.5" : "ml-auto flex max-w-[min(100%,488px)] min-w-0 flex-col items-end gap-1.5"}
         data-user-bubble data-from-card={fromCard.view} data-items={[msg.id, ...msg.images.map((i) => i.id)].join(" ")}>
-        {msg.images.length > 0 && <MessagePictures items={msg.images} mid={mid} sid={sid} />}
-        {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
+        {msg.images.length > 0 && <MessagePictures items={msg.images} raw={msg.rawInput} mid={mid} sid={sid} />}
+        {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
         {contexts.length > 0 && <ContextGroup contexts={contexts} />}
         <CardReplyNote reply={{ ...fromCard, text: whole }} attached={attached} loaded={Boolean(cardPlace?.loaded)} mid={mid} sid={sid} />
@@ -271,15 +277,15 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
       ts={pending || starting ? undefined : msg.ts} mid={mid} sid={sid} own={own} dimmed={Boolean(dimmed && !starting)}
       gutterState={starting ? undefined : gutterState} gutterProcessing={feedback === "processing"} inline={inline} images={msg.images} />;
     const imageOnlyRewind = !editNode && !displayText && forwards.length === 0 && msg.images.length > 0 && !local && !onDelete && Boolean(chat?.rewind?.editInPlace) && !chat?.viewingHistory;
-    const imageStrip = msg.images.length > 0 && <MessagePictures items={msg.images} mid={mid} sid={sid} />;
+    const imageStrip = msg.images.length > 0 && <MessagePictures items={msg.images} raw={msg.rawInput} mid={mid} sid={sid} />;
     return (
-      <div ref={bubbleRef} className="ml-auto flex max-w-[min(100%,488px)] min-w-0 flex-col items-end gap-1.5 pl-[12%]" style={pending ? { animation: `fade-up 300ms ${EASE} both` } : undefined} data-user-bubble data-source-fingerprint={msg.rawInput?.[0]?.source_fingerprint} data-send-state={sendState} data-items={confirmed ? [msg.id, ...msg.images.map((i) => i.id)].join(" ") : undefined}>
+      <div ref={bubbleRef} className="ml-auto flex max-w-[min(100%,488px)] min-w-0 flex-col items-end gap-1.5 pl-[12%]" style={pending ? { animation: `fade-up 300ms ${EASE} both` } : undefined} data-user-bubble data-input-generation={msg.rawInput?.[0]?.input_generation} data-input-time={msg.ts} data-source-fingerprint={msg.rawInput?.[0]?.source_fingerprint} data-send-state={sendState} data-items={confirmed ? [msg.id, ...msg.images.map((i) => i.id)].join(" ") : undefined}>
         {imageOnlyRewind ? (
           <MessageActions text="" isUser imageOnly userMessage={msg} ts={msg.ts} side messageId={msg.id} images={msg.images} className="max-w-full">
             {imageStrip}
           </MessageActions>
         ) : imageStrip}
-        {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
+        {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
         {/* the composer's order (#29430): pictures, files, context chips, then forwards, quotes and comments in the bubble */}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
         {remaining.length > 0 && <ContextGroup contexts={remaining} />}
@@ -288,7 +294,7 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
             ? `${displayContexts.map((c) => contextXML({ ...c, kind: c.kind as ContextRef["kind"], title: c.title ?? "", url: c.url ?? "" })).join("\n")}\n\n${displayText}${displayTrailer}`
             : skillEditText(displayContexts, displayText)} isUser ts={msg.ts} side messageId={onDelete ? undefined : msg.id} userMessage={onDelete ? undefined : msg} onDelete={onDelete}
             starSource={!onDelete && !sendState ? { mid, sid, item: msg.id, fingerprint: msg.rawInput?.[0]?.source_fingerprint, userInputs: msg.rawInput } : undefined}
-            pinSource={!onDelete && confirmed && mid && sid && msg.id ? { mid, sid, id: msg.id, lineId, role: "user", ts: msg.ts } : undefined}
+            pinSource={!onDelete && confirmed && mid && sid && msg.id ? { mid, sid, id: msg.id, lineId, role: "user", ts: msg.ts, generation: msg.rawInput?.[0]?.input_generation } : undefined}
             images={msg.images} photos={msg.photos} disabled={Boolean(local)} className="max-w-full">
             <BlockShareContext.Provider value={shareBlock}>{bubble}</BlockShareContext.Provider>
           </MessageActions>
@@ -297,7 +303,7 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
         {(switcher || pinned) && (
           <div className="flex items-center justify-end gap-2">
             {switcher}
-            {pinned && <span className="text-[11px] text-ink-3 tabular-nums" data-latest-time>{clock(msg.ts)}</span>}
+            {pinned && <span className="text-[11px] text-ink-3 tabular-nums select-none" data-latest-time>{clock(msg.ts)}</span>}
           </div>
         )}
         {delivery}
@@ -393,7 +399,7 @@ function ChannelSource({ clientMsgId, openedBy }: { clientMsgId?: string; opened
   const [name, setName] = useState<string>();
   if (!via && openedBy) {
     return (
-      <span data-opened-by={openedBy.origin} className="flex items-center gap-1.5 whitespace-nowrap text-[11px] text-ink-3">
+      <span data-opened-by={openedBy.origin} className="flex items-center gap-1.5 whitespace-nowrap text-[11px] text-ink-3 select-none">
         <OriginMark origin={openedBy.origin} size={14} decorative session={openedBy} onName={setName} />
         {openerFrom(openedBy.origin, name)}
       </span>
@@ -401,7 +407,7 @@ function ChannelSource({ clientMsgId, openedBy }: { clientMsgId?: string; opened
   }
   if (!via) return null;
   return (
-    <span className="flex items-center gap-1.5 whitespace-nowrap text-[11px] text-ink-3">
+    <span className="flex items-center gap-1.5 whitespace-nowrap text-[11px] text-ink-3 select-none">
       <ChannelMark c={via} size={14} />
       {t("chat-segmentview.from", { name: via.name })}
     </span>
@@ -666,6 +672,11 @@ export const SegmentView = memo(function SegmentView({
   // starts inside it (no message of the user's): edits before the page would be missing from its counts
   // (and only while Settings › Agents › "Changed files after each reply" is on: off by default, lib/turn-changes-shown.ts)
   const cardOn = useTurnChangesShown();
+  const memoryInjections = useStore((s) =>
+    s.assistant?.memory_turn_display === true && !trace && seg.user && isOwnMessage(seg.user) && seg.memoryInjections?.length
+      ? seg.memoryInjections
+      : undefined,
+  );
   const counted = processBlocks.showTurnChanges && cardOn && showFinishedDetails && lineStyle === "agents" && Boolean(seg.user);
   // the session's folder from the store, so the card follows it when it comes in after the transcript
   const cwd = useStore(() => (counted ? getSession(mid, sid)?.cwd : undefined));
@@ -676,7 +687,8 @@ export const SegmentView = memo(function SegmentView({
   const usage = showFinishedDetails ? usageKey(seg.usage) : undefined;
   const groups = usage ? nodes.filter((n) => n.kind === "group") : [];
   const usageMs = groups.length === 1 ? groups[0].durationMs : undefined;
-  const toolViewCount = useMemo(() => trace ? 0 : estimateTurnToolViews(own), [trace, own]);
+  const toolViewEstimate = useMemo(() => (trace ? { views: 0, notifications: 0 } : estimateTurnToolViews(own)), [trace, own]);
+  const toolViewCount = toolViewEstimate.views + toolViewEstimate.notifications;
   const [toolViewsPresent, setToolViewsPresent] = useState(false);
   // Standalone response fragments, pictures and tool views stay before the words that describe them.
   const lastWork = collaborationRoles ? activeWorkNodes.findLast((n) => n.kind === "group") : activeWorkNodes[activeWorkNodes.length - 1];
@@ -688,7 +700,10 @@ export const SegmentView = memo(function SegmentView({
   const switched = Boolean(engineSwitch);
   const approvalResult = isApprovalResult(seg.user?.injected);
   // The exchange's first-draw estimate (also the virtualizer's estimate before the row has been measured).
-  const estimate = useMemo(() => segmentHeight(seg.user, nodes, divided, switched, toolViewCount) + (changes ? 12 + turnChangesHeight(changes) : 0) + (sourced ? 14 + SOURCES_HEIGHT : 0), [seg.user, nodes, divided, switched, toolViewCount, changes, sourced]);
+  const estimate = useMemo(() => segmentHeight(seg.user, nodes, divided, switched, toolViewEstimate.views, {
+    notifyViews: toolViewEstimate.notifications,
+    collaborationRoles,
+  }) + (changes ? 12 + turnChangesHeight(changes) : 0) + (sourced ? 14 + SOURCES_HEIGHT : 0), [seg.user, nodes, divided, switched, toolViewEstimate, collaborationRoles, changes, sourced]);
   // the model that wrote the finished reply: named for people, the provider's own name a tap away (#26534)
   const replyModel = showFinishedDetails ? seg.replyModel : undefined;
   const latestAnswer = (latestItem || streaming !== undefined) && (
@@ -714,6 +729,11 @@ export const SegmentView = memo(function SegmentView({
       {toolViewCount > 0 && <Suspense key="tool-views" fallback={null}><ToolViews steps={own} mid={mid} sid={sid} onContentChange={live ? setToolViewsPresent : undefined} /></Suspense>}
     </>
   );
+  const turnMemoryNode = memoryInjections && processBlocks.turnMemoryPlacement !== "hidden" ? (
+    <Suspense key="turn-memory" fallback={null}>
+      <TurnMemoryInjections memories={memoryInjections} />
+    </Suspense>
+  ) : null;
   // A message the owner did not type has no menu of its own: "Rewind to here" goes with it (RewindSlot).
   const rewindHere = rewindsHere && !approvalResult && seg.user && !isOwnMessage(seg.user) && <Suspense fallback={null}><RewindSlot msg={seg.user} trace={trace} /></Suspense>;
   const segmentBody = (
@@ -742,6 +762,9 @@ export const SegmentView = memo(function SegmentView({
       {seg.modelChange?.refusal && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} refusal={seg.modelChange.refusal} />}
       {live && <Fragment key="before-words">{beforeWords}</Fragment>}
       {messageStream[MESSAGE_PROCESS_BLOCKS_REGION](processBlocks, extras, (blockId) => {
+        if (blockId === MESSAGE_TURN_MEMORY) {
+          return turnMemoryNode;
+        }
         if (blockId === MESSAGE_THINKING_BLOCK) {
           if (thinkingNodes.length === 0) return null;
           return <WorkNodes nodes={thinkingNodes} p={thinkingProps} live={live} />;

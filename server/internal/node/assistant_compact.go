@@ -120,7 +120,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 				held, claimed := n.takeWarmOverflowHeal(id, p)
 				if claimed {
 					stopAndWait([]*assistantProc{held})
-					n.rememberTasks(id, nil)
+					n.clearTasks(id)
 					n.mu.Lock()
 					delete(n.ctxSent, id) // a fresh process takes the whole snapshot
 					n.mu.Unlock()
@@ -205,6 +205,11 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			// boundary: a successful empty model answer and an older hub are not ordinary-origin attestations.
 			return errAssistantOriginUnknown
 		}
+		if !isGuest && !execution.Visitor && (!answered || (current.Categories == nil && !current.CategoriesUnknown)) {
+			// Cold compaction without a fresh manager categories attestation must not fall back to the directory's
+			// default general categories when this node has no recorded session categories yet.
+			n.failClosedUnattestedSessionCategories(id)
+		}
 		if execution.Visitor && (proto.IsExternalLauncher(launcher) || agentKind != "claude") {
 			n.logVisitorWithoutIsolation(id, cmp.Or(agentKind, launcher))
 		}
@@ -272,7 +277,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		if st.Origin != execution.Origin || st.OriginKnown != execution.OriginKnown || (!st.Visitor && execution.Visitor) {
 			// Tool selection reads session state during spawn. Record the explicit decision before the process can start.
 			n.state.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: cwd, Visitor: execution.Visitor}, func(v *sessionState) bool {
-				v.Origin, v.OriginKnown, v.Visitor = execution.Origin, execution.OriginKnown, v.Visitor || execution.Visitor
+				v.Origin, v.OriginKnown, v.Visitor = execution.Origin, execution.OriginKnown, execution.Visitor
 				v.Cwd = cmp.Or(v.Cwd, cwd)
 				return true
 			})
@@ -614,15 +619,7 @@ func (d w122CompactDeps) RuntimeForItems(ctx context.Context, id string) (nodeas
 	return w122CompactRuntimeConn{h: h}, nil
 }
 func (d w122CompactDeps) RunningCompactionIDs() []string {
-	d.n.state.mu.Lock()
-	defer d.n.state.mu.Unlock()
-	var ids []string
-	for id, st := range d.n.state.Sessions {
-		if st.Compaction != nil && st.Compaction.State == proto.CompactionRunning {
-			ids = append(ids, id)
-		}
-	}
-	return ids
+	return d.n.state.compactingIDs()
 }
 func (d w122CompactDeps) RunningCompactionStart(id string) (time.Time, bool) {
 	st, ok := d.n.state.get(id)

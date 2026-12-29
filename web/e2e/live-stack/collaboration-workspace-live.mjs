@@ -119,7 +119,7 @@ async function startPipeline(id, stages, max = 2) {
   return await api("POST", `/api/v1/todos/${encodeURIComponent(id)}/pipeline`, { max_rework_rounds: max, stages });
 }
 async function receipt(id, r) {
-  return await api("POST", `/api/v1/todos/${encodeURIComponent(id)}/pipeline/receipt`, { receipt: r });
+  return await api("POST", `/api/v1/tasks/${encodeURIComponent(id)}/pipeline/receipt`, { receipt: r });
 }
 async function allTodos() { return (await api("GET", "/api/v1/todos")).todos ?? []; }
 async function pipelineOf(id) { return (await api("GET", `/api/v1/todos/${encodeURIComponent(id)}/pipeline`)).pipeline; }
@@ -164,7 +164,6 @@ const COPY = {
     rewindBubble: "保持 3 次尝试上限，并展示回归测试。",
     rewindMenu: "回退到这里",
     rewindCheckpoint: "回退代码和对话（检查点）",
-    rewindConfirm: "回退对话并从这一回合的检查点恢复文件",
     rewindDetail: "第 1 回合 · 2 个文件有改动",
     rewindDone: /已回退对话，恢复了 \d+ 个文件/,
   },
@@ -198,7 +197,6 @@ const COPY = {
     rewindBubble: "Keep the 3-attempt limit and show me the regression test.",
     rewindMenu: "Rewind to here",
     rewindCheckpoint: "Code and conversation (checkpoint)",
-    rewindConfirm: "Rewind the conversation and restore the files",
     rewindDetail: "turn 1 · 2 files changed",
     rewindDone: /Conversation rewound; \d+ files restored/,
   },
@@ -433,7 +431,8 @@ try {
       await dirty();
       const rewind = page.waitForResponse((r) => r.url().includes("/sessions/demo/demo-session/rewind") && r.request().method() === "POST");
       await page.getByRole("menuitem", { name: copy.rewindCheckpoint }).click();
-      await page.getByRole("menuitem", { name: new RegExp(copy.rewindConfirm) }).click();
+      await page.locator("[data-checkpoint-rewind-dialog]").waitFor({ state: "visible" });
+      await page.getByTestId("checkpoint-rewind-confirm").click();
       const rewindBody = await (await rewind).json();
       evidence.rewinds.push({ language: lang.key, mode: v.mode, response: rewindBody });
       assert.equal(rewindBody.conversation_rewound, true);

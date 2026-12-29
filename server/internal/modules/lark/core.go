@@ -4,14 +4,15 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/formats"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The Feishu turns (turn.go, cot.go, cot_worker.go, stream.go): how a run of the Feishu bot shows in the chat, its
@@ -21,7 +22,7 @@ import (
 
 // turns is the module's state of the Feishu turns, one per layer.
 type turns struct {
-	h  Host
+	h  host
 	mu sync.Mutex
 	// kitDown: CardKit would not make a progress card (stream.go); until then they are sent as messages.
 	kitDown time.Time
@@ -115,7 +116,7 @@ func (t *turns) wait(ctx context.Context) error {
 	return nil
 }
 
-func newTurns(h Host) *turns {
+func newTurns(h host) *turns {
 	t := &turns{h: h}
 	t.book.now = h.ChatNow
 	return t
@@ -126,7 +127,7 @@ func (t *turns) sink() feishuSink { return feishuSink{s: core{h: t.h, t: t}} }
 
 // core is the assistant as the turn code calls it: the host's methods under the names the code has always used.
 type core struct {
-	h Host
+	h host
 	t *turns
 }
 
@@ -174,13 +175,35 @@ func (s core) botPostTo(ctx context.Context, to feishuTarget, replyTo string, ca
 	if err == nil || !botcard.SensitiveContentRejected(err) {
 		return mid, err
 	}
-	// Feishu 230028 content audit / EMAIL_ADDRESS: every retry and rich-text/plain fallback carries the same refused
-	// text, so send the fixed content-free sensitive fallback card with the App deep link instead (card_design.go).
-	safeCard, safeFallback := sensitiveFallbackCard(s.botLang(ctx), s.sensitiveAppLink(ctx))
-	if key != "" {
-		key += ":sensitive"
+	// Feishu 230028 (and related content-audit rejections): redact matching sensitive values in a
+	// copy of the card JSON and retry once before falling back to the content-free safe card.
+	lang := s.botLang(ctx)
+	if card != nil {
+		cats := formats.ParseAuditCategories(err.Error())
+		note := i18n.T(lang, "assistant-feishu_cards.sensitive_redacted_note")
+		redactedCard, redactedFallback, hits := formats.RedactCardJSON(card.JSON(), fallback, cats, note)
+		if hits > 0 {
+			rmid, rerr := s.h.PostContent(ctx, to, replyTo, redactedCard, redactedFallback, formats.AuditDerivedKey(key, "redacted"))
+			var fenced interface{ SendNotStarted() bool }
+			if errors.As(rerr, &fenced) && fenced.SendNotStarted() {
+				return rmid, rerr // refused before anything was sent: let the caller defer the card
+			}
+			if rerr == nil {
+				s.logf("bots: card refused by content audit (code=%d); sent redacted retry (categories=%s hits=%d)",
+					botcard.ErrorCode(err), strings.Join(cats, ","), hits)
+				return rmid, nil
+			}
+			if !botcard.SensitiveContentRejected(rerr) {
+				s.logf("bots: redacted retry failed (code=%d; categories=%s hits=%d): %v",
+					botcard.ErrorCode(rerr), strings.Join(cats, ","), hits, rerr)
+				return rmid, rerr
+			}
+			s.logf("bots: redacted retry still refused by content audit (code=%d; categories=%s hits=%d); falling back to safe card",
+				botcard.ErrorCode(rerr), strings.Join(cats, ","), hits)
+		}
 	}
-	smid, serr := s.h.Post(ctx, to, replyTo, safeCard, safeFallback, key)
+	safeCard, safeFallback := sensitiveFallbackCard(lang, s.sensitiveAppLink(ctx))
+	smid, serr := s.h.Post(ctx, to, replyTo, safeCard, safeFallback, formats.AuditDerivedKey(key, "sensitive"))
 	var fenced interface{ SendNotStarted() bool }
 	if errors.As(serr, &fenced) && fenced.SendNotStarted() {
 		return smid, serr // refused before anything was sent: the caller defers the card instead of losing it
@@ -240,10 +263,6 @@ func (s core) runExts(r *channel.Run, keys ...string) map[string]string {
 func (s core) setRunExt(r *channel.Run, key, value string) { s.h.SetRunExt(r, key, value) }
 
 func (s core) runSteps(id string) []string { return s.h.RunSteps(id) }
-
-func (s core) unreachable(err error) bool { return s.h.Unreachable(err) }
-
-func (s core) botStepParts(l i18n.Lang, it proto.Item) (string, string) { return s.h.StepParts(l, it) }
 
 func (s core) linkNamer(ctx context.Context) func(*url.URL) string { return s.h.LinkNamer(ctx) }
 

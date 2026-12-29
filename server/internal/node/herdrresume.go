@@ -4,17 +4,18 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
+	"runtime"
 	"time"
 
 	classicherdr "github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
-	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	herdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -32,26 +33,6 @@ const resumeSource = herdr.ResumeSource
 type agentLaunch = herdr.Launch
 
 type claudeLaunch = agentLaunch
-
-// claudeCommandLine starts Claude for spec with args; the body is herdr.ClaudeCommandLine.
-func (n *Node) claudeCommandLine(spec claudeLaunch, args string, q func(string) string) string {
-	return herdr.ClaudeCommandLine(resumeBuildDeps{n: n}, spec, args, q)
-}
-
-func withDispatchReadonlyEnv(cmd string, readonly bool) string {
-	if readonly {
-		return localEnvironment(nodeclient.DispatchReadonlyEnv, "1", cmd)
-	}
-	return cmd
-}
-
-func withVisitorEnv(cmd string, visitor bool) string {
-	if !visitor {
-		return cmd
-	}
-	cmd = localEnvironment("ENABLE_TOOL_SEARCH", "false", cmd)
-	return localEnvironment("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1", cmd)
-}
 
 // dquote quotes s for a POSIX shell without apostrophes (herdr refuses them); body in herdr/resume_core.go.
 var dquote = herdr.Dquote
@@ -74,25 +55,8 @@ func windowsRestoreShells(home string) []string {
 	return windowsPaneShellDecision(true, "", nil, classicherdr.TerminalDefaultShell(home))
 }
 
-// powerShellResumeArgv registers a retained private script with a short Herdr-safe
-// invocation; the writer is in herdr/resume_core.go, resolver wired below.
-var (
-	powerShellResumeArgv   = herdr.PowerShellResumeArgv
-	powerShellResumeArgvIn = herdr.PowerShellResumeArgvIn
-)
-
 // maxResumeArgv is herdr's resume_argv total-length limit (agent_resume.rs, v0.9.5).
 const maxResumeArgv = herdr.MaxResumeArgv
-
-// resumeArgvMinHerdr is the first herdr keeping a reported resume_argv; an older
-// server drops the field and restarts with bare `claude --resume <id>` (#11792).
-var resumeArgvMinHerdr = herdr.ResumeArgvMinHerdr
-
-// herdrDropsResume reports whether a named server version is older than the gate; parser/gate in the core.
-var herdrDropsResume = herdr.DropsResume
-
-// resumeSayable reports whether herdr takes cmd as eval's argument; rule in herdr/resume_core.go.
-var resumeSayable = herdr.Sayable
 
 // Keep alias credentials out of herdr's persisted command: a restore re-reads the launcher words via the same resolver
 // as a file-based start.
@@ -100,42 +64,43 @@ func (n *Node) herdrCodexLauncher(name string, q func(string) string) string {
 	launcherCache.Lock()
 	words := launcherCache.codex[name]
 	launcherCache.Unlock()
-	if len(words) == 0 {
-		if _, managed := n.managedLauncher(name); managed {
-			return q(n.bin) + " launch " + q(name)
-		}
-		if name == "codex" {
-			return "codex" // codex-start resolves the stock CLI even before discovery
-		}
+	managed := ""
+	if _, ok := n.managedLauncher(name); ok {
+		managed = q(n.bin) + " launch " + q(name)
 	}
-	if name == "codex" && len(words) == 1 && (words[0] == "codex" || filepath.IsAbs(words[0])) {
-		return q(words[0])
-	}
-	// Rediscover custom launcher words in the marked shell on restore.
-	return "--launcher " + q(name)
+	return codexstart.RestoreLauncher(name, words, managed, q)
 }
 
 func herdrCodexRestore(args []string) (codexStartFile, error) {
-	if len(args) >= 2 && args[0] == "--launcher" {
-		name := args[1]
+	argv, token, err := readonlyreport.RestoreCodexArgs(args, func(name string) ([]string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		env := append(codexPaneEnv(&herdrHost{}), codexStartMarker)
-		out, err := scanLaunchers(ctx, env...)
+		out, err := scanLaunchers(ctx, append(codexPaneEnv(&herdrHost{}), codexStartMarker)...)
 		if err != nil {
-			return codexStartFile{}, err
+			return nil, err
 		}
 		_, launchers, _, _ := mergeLaunchers(string(out))
-		words := launchers[name]
-		if len(words) == 0 {
-			if name != "codex" {
-				return codexStartFile{}, fmt.Errorf("%s Codex launcher %q not found", codexStartError, name)
-			}
-			words = []string{"codex"} // a function or PATH entry only the marked shell sees
+		words := codexstart.RestoredLauncher(name, launchers)
+		if words == nil {
+			return nil, fmt.Errorf("%s Codex launcher %q not found", codexStartError, name)
 		}
-		args = append(words, args[2:]...)
+		return words, nil
+	}, readonlyreport.NewRestorePorts(
+		runtime.GOOS, launchhook.Configured(os.Environ()), codexOnRemote, readonlyreport.HerdrPaneFromEnv(),
+		func(session, pane string) (string, string, error) {
+			key, err := readLaunchKey(nodeclient.LaunchKeyPath())
+			if err != nil {
+				return "", "", err
+			}
+			return readonlyreport.RequestHerdrReissue(context.Background(), nodeclient.Dial, key, session, pane)
+		},
+		func() string { exe, _ := os.Executable(); return exe },
+		func(format string, a ...any) { codexStartNotef(os.Stderr, format, a...) },
+	))
+	if err != nil {
+		return codexStartFile{}, err
 	}
-	return codexStartFile{Argv: args, Agent: herdrAgentName("codex")}, nil
+	return codexStartFile{Argv: argv, Agent: herdrAgentName("codex"), ReadonlyReportToken: token}, nil
 }
 
 // agentResumeArgv builds the resume_argv for any Persona-started agent; the per-agent command rules live in
@@ -185,18 +150,10 @@ func (n *Node) backfillResume(agents []host.Agent) {
 	herdr.Backfill(resumeBuildDeps{n: n}, agents, h, cursor.EIsCursorSessionID)
 }
 
-// agyBackfillMode is the historical node name for the pure mode decider.
-func agyBackfillMode(kind, mode string) string { return herdr.AgyBackfillMode(kind, mode) }
-
 // backfillMode wraps the core mode decider with the sessionState shape; the
 // node-owned read-only/explicit rule is injected from secgate.
 func backfillMode(kind string, st sessionState) string {
 	return herdr.BackfillMode(kind, st.AppMode, st.AppModeExplicit, st.DispatchReadonly, validModes(st.AppMode, "") == nil, secgate.BackfillClaudeMode)
-}
-
-// backfillPlanThen wraps the core plan-then decider with the sessionState shape.
-func backfillPlanThen(kind string, st sessionState) string {
-	return herdr.BackfillPlanThen(kind, st.PlanThen, st.DispatchReadonly)
 }
 
 // followClaudeResumeMode is the Node binding for the core launch-map arbitration/report.
@@ -204,9 +161,11 @@ func (n *Node) followClaudeResumeMode(id, mode string, pick bool) {
 	herdr.FollowClaudeResumeMode(resumeBuildDeps{n: n}, id, mode, pick)
 }
 
-// noteAgyConversationMode is the Node binding for the core companion-state move.
+// noteAgyConversationMode records the companion row the core says is missing.
 func (n *Node) noteAgyConversationMode(paneSessionID, conversation, mode string) {
-	herdr.NoteAgyConversationMode(resumeBuildDeps{n: n}, paneSessionID, conversation, mode)
+	if id, st, ok := herdr.AgyCompanion(resumeBuildDeps{n: n}, paneSessionID, conversation, mode); ok {
+		n.state.startAgyCompanion(id, st, mode)
+	}
 }
 
 // resumeLocks is the per-pane report turn-taker; the body lives in the
@@ -257,7 +216,7 @@ func (d resumeBuildDeps) AllowedTools(plugin string) string {
 	return d.n.agentAllowedToolsWith(plugin)
 }
 func (d resumeBuildDeps) VisitorAllowedTools() string {
-	return d.n.assistantTools(!d.n.hubSupportsPersonaContracts())
+	return d.n.assistantTools()
 }
 func (d resumeBuildDeps) VisitorClaudeSettings(id, cwd, configDir, settings string, personaHooks bool) (string, error) {
 	return d.n.visitorSettingsFile(id, cwd, configDir, settings, personaHooks)
@@ -280,9 +239,6 @@ func (d resumeBuildDeps) PaneShell() string                  { return herdrPaneS
 func (d resumeBuildDeps) PSPane(shells ...string) bool       { return powerShellPane(shells...) }
 
 func (d resumeBuildDeps) ValidModes(mode, effort string) error { return validModes(mode, effort) }
-func (d resumeBuildDeps) ModeFlags(mode, effort string) string {
-	return modelpool.ModeFlags(mode, effort)
-}
 func (d resumeBuildDeps) PlanThenFlags(mode, then string) string {
 	return planThenFlags(mode, then)
 }
@@ -290,8 +246,15 @@ func (d resumeBuildDeps) OmpKnownFile(id string) string { return d.n.ompKnownFil
 func (d resumeBuildDeps) LocalInvocation(program string, q func(string) string) string {
 	return localInvocation(program, q)
 }
-func (d resumeBuildDeps) CodexLauncher(name string, q func(string) string) string {
-	return d.n.herdrCodexLauncher(name, q)
+func (d resumeBuildDeps) CodexLauncher(spec herdr.Launch, q func(string) string) string {
+	prefix := ""
+	if !spec.Visitor {
+		argv, _ := d.n.codexArgv(spec.Launcher)
+		if d.n.readonlyReportsReasonOn(runtime.GOOS, spec.Launcher, argv, spec.Mode, spec.DispatchReadonly) == "" {
+			prefix = readonlyreport.HerdrRestoreFlag + " "
+		}
+	}
+	return prefix + d.n.herdrCodexLauncher(spec.Launcher, q)
 }
 func (d resumeBuildDeps) CodexTaskFlags(text string, q func(string) string) string {
 	return codexTaskFlags(text, q)
@@ -399,11 +362,12 @@ func (d resumeBuildDeps) StateView(id string) (herdr.BackfillState, bool) {
 	}, true
 }
 
-func (d resumeBuildDeps) PaneSession(pane string) string { return d.n.panes[pane] }
+func (d resumeBuildDeps) PaneSession(pane string) string { return d.n.panes.View().Session(pane) }
 
 func (d resumeBuildDeps) LayoutTabTokens() map[string]string {
 	out := map[string]string{}
-	for _, p := range d.n.layouts[host.Herdr].panes {
+	l, _ := d.n.panes.View().LayoutOf(host.Herdr)
+	for p := range l.Panes() {
 		if tok := p.Tokens[personaTabToken]; tok != "" {
 			out[p.PaneID] = tok
 		}
@@ -470,16 +434,6 @@ func (d resumeBuildDeps) UpdateClaudeStoredMode(id, storedMode string) {
 			st.AppMode, st.AppModeExplicit, changed = storedMode, true, true
 		}
 		return changed
-	})
-}
-
-func (d resumeBuildDeps) PutAgyCompanion(convID string, st herdr.BackfillState, mode string) {
-	if d.n.state == nil {
-		return
-	}
-	d.n.state.put(convID, sessionState{
-		Launcher: st.Launcher, Cwd: st.Cwd, Model: st.Model, ModelEffort: st.ModelEffort,
-		AppMode: mode, StartedAt: st.StartedAt,
 	})
 }
 

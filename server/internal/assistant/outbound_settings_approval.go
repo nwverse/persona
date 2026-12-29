@@ -13,6 +13,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/appointments"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistant/tonecardstore"
@@ -25,12 +28,11 @@ import (
 )
 
 const outboundSettingsCardPrefix = "ix_outbound_settings_"
-const toneProposalCardPrefix = "ix_tone_proposal_" // a tone card proposal (tonecards), the same kind of card
+const toneProposalCardPrefix = tonecards.ProposalCardPrefix // a tone card proposal (tonecards), the same kind of card
 const outboundSettingsCardTTL = 24 * time.Hour
 
 var errOutboundSettingsChanged = i18n.Err("assistant-outbound.settings_changed")
 var errOwnerCardsBusy = errors.New("too many pending outward-message approvals")
-var errOutboundOwnerAnswer = i18n.Err("assistant-standing_authorizations.full_access")
 
 type outboundSettingsProposal struct {
 	AgentCommunication *bool                 `json:"agent_communication,omitempty"`
@@ -64,14 +66,14 @@ func (p outboundSettingsProposal) standingChange(before StandingAuthorizations, 
 func (s *Service) outboundMessageRoutes() {
 	s.handle("GET /api/v1/style/resolve", func(w http.ResponseWriter, r *http.Request) { // tone cards (tonecards)
 		if !todoWriter(r) { // a full device, or an extension token the hub let through with style.read
-			apierr.Write(w, http.StatusForbidden, errOutboundOwnerAnswer)
+			apierr.Write(w, http.StatusForbidden, cardbook.ErrOwnerOutbound)
 			return
 		}
 		s.tonecards().ServeResolve(w, r)
 	})
 	s.handle("GET /api/v1/assistant/outbound-messages", func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
-			apierr.Write(w, http.StatusForbidden, errOutboundOwnerAnswer)
+			apierr.Write(w, http.StatusForbidden, cardbook.ErrOwnerOutbound)
 			return
 		}
 		if id := r.URL.Query().Get("approval"); id != "" {
@@ -92,14 +94,12 @@ func (s *Service) outboundMessageRoutes() {
 		if privacy, err := s.outboundPrivacyMode(r.Context()); err == nil {
 			result["privacy"] = privacy
 		}
-		s.fleet.mu.Lock()
 		var latest proto.Interaction
-		for _, p := range s.fleet.interactions {
-			if !p.claimed && outboundSettingsCard(p.ix) && strings.HasPrefix(p.ix.ID, outboundSettingsCardPrefix) && time.Now().Before(p.ix.ExpiresAt) && p.ix.CreatedAt.After(latest.CreatedAt) {
-				latest = p.ix
+		for _, ix := range fleetstate.UnclaimedRawCards(s.fleet.cards.Views()) {
+			if outboundSettingsCard(ix) && strings.HasPrefix(ix.ID, outboundSettingsCardPrefix) && time.Now().Before(ix.ExpiresAt) && ix.CreatedAt.After(latest.CreatedAt) {
+				latest = ix
 			}
 		}
-		s.fleet.mu.Unlock()
 		if latest.ID != "" {
 			result["approval_id"] = latest.ID
 		}
@@ -107,7 +107,7 @@ func (s *Service) outboundMessageRoutes() {
 	})
 	s.handle("POST /api/v1/assistant/outbound-messages", func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
-			apierr.Write(w, http.StatusForbidden, errOutboundOwnerAnswer)
+			apierr.Write(w, http.StatusForbidden, cardbook.ErrOwnerOutbound)
 			return
 		}
 		// Before is captured by the manager; it is never supplied by the client.
@@ -211,44 +211,40 @@ func (s *Service) ownerSettingsCard(ctx context.Context, prefix, summary string,
 	if _, ok := s.store().(outboundSettingsStore); !ok || st == nil {
 		return ix, errors.New("outward-message approvals need persistent settings")
 	}
-	s.fleet.mu.Lock()
 	active := 0
-	for _, p := range s.fleet.interactions {
-		if outboundSettingsCard(p.ix) && strings.HasPrefix(p.ix.ID, prefix) && now.Before(p.ix.ExpiresAt) { // each kind its own budget
+	for _, v := range s.fleet.cards.Views() {
+		if open := v.Ix(); outboundSettingsCard(open) && strings.HasPrefix(open.ID, prefix) && now.Before(open.ExpiresAt) { // each kind its own budget
 			active++
-			if !p.claimed && bytes.Equal(p.ix.ToolInput, raw) {
-				s.fleet.mu.Unlock()
-				return p.ix, nil
+			if !v.Claimed() && bytes.Equal(open.ToolInput, raw) {
+				return open, nil
 			}
 		}
 	}
-	s.fleet.mu.Unlock()
 	if active >= 64 || prefix != outboundSettingsCardPrefix && active >= 8 {
 		return ix, errOwnerCardsBusy
 	}
 	ix = s.ownCard(ctx, proto.Interaction{ID: prefix + rand.Text(),
 		Kind: proto.IxPermission, ToolName: "persona_settings", SessionTitle: "Persona", Summary: summary,
 		ToolInput: raw, DecisionClass: decisionClass, CreatedAt: now, ExpiresAt: now.Add(outboundSettingsCardTTL), Resumable: true})
+	if prefix == toneProposalCardPrefix {
+		ix.RequiresReview = true
+	}
 	if err := st.InsertInteraction(ctx, ix); err != nil {
 		return proto.Interaction{}, err
 	}
-	s.fleet.mu.Lock()
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	s.ixMapLocked()[ix.ID] = p
-	s.orphanLocked(p) // a settings card has no hook; its own deadline governs recovery
-	s.fleet.mu.Unlock()
+	s.fleet.cards.RegisterOutlasting(cardbook.NewDraft(ix, time.Time{}), s.cardGraceOf(ix))
 	return ix, nil
 }
 
 func (s *Service) resolveOutboundSettingsCard(ctx context.Context, id string, r proto.Resolution) error {
 	if !devicewire.IsOwnerAnswer(ctx) {
-		return errOutboundOwnerAnswer
+		return cardbook.ErrOwnerOutbound
 	}
 	if r.SelectedSender != "" {
-		return errInvalidSenderSelection
+		return cardanswer.ErrInvalidSenderSelection
 	}
 	if r.Always || r.EditedText != "" || !(r.UserAllowed() || r.UserDenied() || r.Dismiss && r.Allow == nil) {
-		return errInvalidEditedAnswer
+		return cardanswer.ErrInvalidEditedAnswer
 	}
 	// The click may finish even if this client disconnects while the database commits.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), historyTimeout)
@@ -257,7 +253,7 @@ func (s *Service) resolveOutboundSettingsCard(ctx context.Context, id string, r 
 	defer s.standingMu.Unlock()
 	ix, ok := s.pendingIx(id)
 	if !ok || !outboundSettingsCard(ix) || !time.Now().Before(ix.ExpiresAt) {
-		return errNotPending
+		return cardanswer.ErrNotPending
 	}
 	st, ok := s.store().(outboundSettingsStore)
 	if !ok {
@@ -279,12 +275,12 @@ func (s *Service) resolveOutboundSettingsCard(ctx context.Context, id string, r 
 			change = &db.ApprovedSetting{Key: agentCommunicationKey, BeforeBoolean: &before, Value: *proposal.AgentCommunication}
 		} else if proposal.Privacy != "" {
 			if !validOutboundPrivacyMode(proposal.Privacy) || !validOutboundPrivacyMode(proposal.Before) {
-				return errOutboundOwnerAnswer
+				return cardbook.ErrOwnerOutbound
 			}
 			change = &db.ApprovedSetting{Key: outboundPrivacyKey, Before: proposal.Before, Default: privacyCombined, Value: proposal.Privacy}
 		} else if proposal.Scope == nil {
 			if !validMessageIdentity(proposal.Identity) || !validMessageIdentity(proposal.Before) {
-				return errOutboundOwnerAnswer
+				return cardbook.ErrOwnerOutbound
 			}
 			change = &db.ApprovedSetting{Key: outboundIdentityKey, Before: proposal.Before, Default: "bot", Value: proposal.Identity}
 		} else {
@@ -307,7 +303,7 @@ func (s *Service) resolveOutboundSettingsCard(ctx context.Context, id string, r 
 		return err
 	}
 	if outcome == "" {
-		return errNotPending
+		return cardanswer.ErrNotPending
 	}
 	s.finishInteraction(id)
 	if outcome == "failed" {
@@ -319,7 +315,7 @@ func (s *Service) resolveOutboundSettingsCard(ctx context.Context, id string, r 
 func (s *Service) outboundApprovalStatus(w http.ResponseWriter, r *http.Request, id string) {
 	st := s.fleetStore()
 	if !strings.HasPrefix(id, outboundSettingsCardPrefix) || st == nil {
-		apierr.Write(w, http.StatusNotFound, errNotPending)
+		apierr.Write(w, http.StatusNotFound, cardanswer.ErrNotPending)
 		return
 	}
 	status, answer, err := st.InteractionOutcome(r.Context(), id)
@@ -336,7 +332,7 @@ func (s *Service) outboundApprovalStatus(w http.ResponseWriter, r *http.Request,
 	case "pending", "failed":
 		// Both statuses are directly visible to the settings page.
 	case "":
-		apierr.Write(w, http.StatusNotFound, errNotPending)
+		apierr.Write(w, http.StatusNotFound, cardanswer.ErrNotPending)
 		return
 	default:
 		status = "declined"
@@ -361,13 +357,17 @@ func (s *Service) tonecardSets() tonecards.Sets {
 // askToneOwner puts ask on the owner's phone: an outward decision when the change can reach what is written as the
 // owner. An extension has at most toneProposalsEach cards waiting at once, and all extensions 8 (ownerSettingsCard):
 // tone_busy.
-func (s *Service) askToneOwner(ctx context.Context, ask tonecards.Ask) (assistantwire.ToneApprovalID, error) {
+func (s *Service) askToneOwner(ctx context.Context, ask tonecards.Ask) (id assistantwire.ToneApprovalID, err error) {
 	class, ix := proto.DecisionOwnerKnows, proto.Interaction{}
 	if ask.Outward() {
 		class = proto.DecisionOutward
 	}
 	if n := s.pendingToneProposals(ask.By()); n >= toneProposalsEach {
 		return "", &rpc.Error{Code: assistantwire.CodeToneBusy, Message: "tone card proposals from " + ask.By() + " already wait for the owner"}
+	}
+	title, known := s.toneConversationTitle(ctx, ask.Conversation())
+	if ask, err = ask.WithConversationTitle(title, known); err != nil {
+		return "", err
 	}
 	raw, err := json.Marshal(ask)
 	if err == nil {
@@ -380,24 +380,24 @@ func (s *Service) askToneOwner(ctx context.Context, ask tonecards.Ask) (assistan
 	return assistantwire.ToneApprovalID(ix.ID), err
 }
 
+func (s *Service) toneConversationTitle(ctx context.Context, ref assistantwire.ToneConversation) (string, bool) {
+	hasStoredSession := s.titleMachine(ctx, string(ref)) != ""
+	stored, _ := s.cachedConversationTitle(string(ref))
+	return tonecards.ResolveConversationTitle(ctx, ref, stored.Title(), hasStoredSession,
+		func(ctx context.Context, channel, target string) string {
+			return s.lookupOutboundChatTitle(ctx, channel, target)
+		},
+		i18n.T(s.lang(ctx), "assistant-ask_todo.followup_chat_unnamed"))
+}
+
 // toneProposalsEach is how many tone card proposals of one extension may wait for the owner at once.
 const toneProposalsEach = 2
 
 // pendingToneProposals counts the tone card proposals from by still waiting for the owner.
-func (s *Service) pendingToneProposals(by string) (n int) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	for _, p := range s.fleet.interactions {
-		var ask tonecards.Ask
-		if strings.HasPrefix(p.ix.ID, toneProposalCardPrefix) && time.Now().Before(p.ix.ExpiresAt) && json.Unmarshal(p.ix.ToolInput, &ask) == nil && ask.By() == by {
-			n++
-		}
-	}
-	return n
+func (s *Service) pendingToneProposals(by string) int {
+	return tonecards.PendingProposals(s.pendingInteractions(), time.Now(), by)
 }
 
-// toneProposal is where the card for id stands, told only to the extension that proposed it (or the owner's device,
-// for its own).
 func (s *Service) toneProposal(ctx context.Context, id assistantwire.ToneApprovalID) (assistantwire.ToneProposalStatus, error) {
 	var rec *db.InteractionRecord
 	var ask tonecards.Ask
@@ -418,24 +418,8 @@ func (s *Service) toneProposal(ctx context.Context, id assistantwire.ToneApprova
 // allowed one ends once its change is committed, or failed when the cards changed since or the change no longer holds;
 // a denied one holds its extension's next proposals back a while (tonecards.Declined). Any other card ends as answered.
 func (s *Service) commitToneProposal(ctx context.Context, ix proto.Interaction, answer proto.Resolution) (string, proto.Resolution, error) {
-	var ask tonecards.Ask
 	if !strings.HasPrefix(ix.ID, toneProposalCardPrefix) {
 		return endStatus(answer), answer, nil
-	} else if err := json.Unmarshal(ix.ToolInput, &ask); err != nil {
-		return "", answer, err
 	}
-	tc, id, allow := s.tonecards(), assistantwire.ToneApprovalID(ix.ID), true
-	if _, saved := tc.Applied(ctx, id); saved {
-		return "resolved", proto.Resolution{Allow: &allow}, nil
-	} else if !answer.UserAllowed() {
-		if answer.UserDenied() {
-			tc.Declined(ask.By())
-		}
-		return endStatus(answer), answer, nil
-	}
-	_, err := tc.Commit(ctx, ask, id)
-	if re := (*rpc.Error)(nil); errors.As(err, &re) && (re.Code == assistantwire.CodeToneConflict || re.Code == assistantwire.CodeToneInvalid) {
-		return "failed", answer, nil
-	}
-	return endStatus(answer), answer, err
+	return tonecards.CommitApproval(ctx, s.tonecards(), ix, answer)
 }

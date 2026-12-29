@@ -1,7 +1,7 @@
 import Foundation
 import PersonaWire
 
-/// Wire readers accept both generations. Writers without a hello keep the pre-rename contract;
+/// Readers accept the historical brand as well as the canonical name. Writing uses only the canonical contract;
 /// capability selection belongs to each hub link, never to a process-wide or persisted switch.
 nonisolated enum HubNaming {
     static let feature = "persona_contracts_v1"
@@ -23,6 +23,13 @@ nonisolated enum HubNaming {
         guard let match = agyMCPTool.firstMatch(in: name, range: range),
               let toolRange = Range(match.range(at: 1), in: name) else { return name }
         return "mcp__persona__" + name[toolRange]
+    }
+
+    /// Strips any `mcp__<server>__` prefix (after normalizing legacy single-underscore names) to obtain the bare tool name.
+    static func baseToolName(_ raw: String) -> String {
+        let name = canonicalMCPTool(raw)
+        if name.hasPrefix("mcp__") { return name.split(separator: "__").last.map(String.init) ?? name }
+        return name
     }
 
     static let personaMCPServers: Set<String> = ["persona", LegacyNames.product, "plugin_persona", "plugin_" + LegacyNames.product]
@@ -92,13 +99,6 @@ nonisolated enum HubNaming {
         return scheme == "persona" || scheme == LegacyNames.urlScheme
     }
 
-    #if !WIDGET_EXTENSION
-    static func operationHeaders(_ id: UUID) -> [String: String] {
-        let value = id.uuidString.lowercased()
-        return [OpRetry.header: value, LegacyNames.operationIDHeader: value]
-    }
-    #endif
-
     struct ContextBlockSpan: Sendable {
         let start: Int
         let openEnd: Int
@@ -118,9 +118,6 @@ nonisolated enum HubNaming {
     private static let contextToken = try! NSRegularExpression(
         pattern: "<" + contextPattern + #"(?:\s+[^<>]*)?>|</"# + contextPattern + #"\s*>"#
     )
-    private static let legacyOpenTag = try! NSRegularExpression(pattern: #"^<persona-context(?=[\s>])"#)
-    private static let legacyCloseTag = try! NSRegularExpression(pattern: #"^</persona-context(?=[\s>])"#)
-    private static let legacyFileTag = try! NSRegularExpression(pattern: #"(<\s*/?\s*)persona-file(?=[\s/>])"#)
 
     /// Depth-aware linear O(n) scanner for top-level context blocks; recovers 2-opens-1-close historical blocks too.
     static func findContextBlocks(_ text: String) -> [ContextBlockSpan] {
@@ -242,57 +239,5 @@ nonisolated enum HubNaming {
 
     private static func isASCIIOrUnicodeSpace(_ unit: unichar) -> Bool {
         unit == 0x20 || unit == 0x09 || unit == 0x0A || unit == 0x0D || unit == 0x0C || unit == 0x0B || unit == 0xA0 || unit == 0x3000
-    }
-
-    private static func rewriteFileTags(_ segment: String) -> String {
-        let ns = segment as NSString
-        return legacyFileTag.stringByReplacingMatches(
-            in: segment,
-            range: NSRange(location: 0, length: ns.length),
-            withTemplate: "$1" + LegacyNames.product + "-file"
-        )
-    }
-
-    /// Rewrite only outer matched protocol context block tags and standalone file tags, never literal tags inside
-    /// encapsulated bodies or ordinary user prose.
-    static func outbound(_ text: String, canonical: Bool) -> String {
-        guard !canonical, text.contains("persona-") else { return text }
-        let blocks = findContextBlocks(text)
-        guard !blocks.isEmpty else { return rewriteFileTags(text) }
-        let ns = text as NSString
-        var out = ""
-        var prev = 0
-        for b in blocks {
-            if b.start > prev {
-                out += rewriteFileTags(ns.substring(with: NSRange(location: prev, length: b.start - prev)))
-            }
-            let rawOpen = ns.substring(with: NSRange(location: b.start, length: b.openEnd - b.start))
-            let openTag = legacyOpenTag.stringByReplacingMatches(
-                in: rawOpen,
-                range: NSRange(location: 0, length: (rawOpen as NSString).length),
-                withTemplate: "<" + LegacyNames.product + "-context"
-            )
-            let rawClose = ns.substring(with: NSRange(location: b.closeAt, length: b.end - b.closeAt))
-            let closeTag = legacyCloseTag.stringByReplacingMatches(
-                in: rawClose,
-                range: NSRange(location: 0, length: (rawClose as NSString).length),
-                withTemplate: "</" + LegacyNames.product + "-context"
-            )
-            out += openTag + b.body + closeTag
-            prev = b.end
-        }
-        if prev < ns.length {
-            out += rewriteFileTags(ns.substring(from: prev))
-        }
-        return out
-    }
-
-    /// Dynamic compatibility keys stay outside the canonical Codable keys, so local snapshots encode canonical names.
-    struct Field: CodingKey {
-        let stringValue: String
-        var intValue: Int? { nil }
-        init(_ name: String) { stringValue = name }
-        init?(stringValue: String) { self.init(stringValue) }
-        init?(intValue: Int) { return nil }
     }
 }

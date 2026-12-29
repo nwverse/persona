@@ -1118,53 +1118,55 @@ function MenuPanel({
         )}
         {loadError && <div role="alert" className="relative z-10 px-2 py-1.5 text-[12px] break-words whitespace-pre-wrap text-red">{loadError}</div>}
         {!loading && !loadError && depth > 0 && items.length === 0 && <div className="relative z-10 flex h-8 items-center px-2 text-[12.5px] text-ink-3 pointer-coarse:min-h-11">{t("ui-atoms.menu_empty")}</div>}
-        {items.map((it, i) => [
-          it.divider && i > 0 && <div key={`${it.key}-sep`} role="separator" className="mx-1 my-1 h-px bg-line" />,
-          it.heading ? (
-            <div
-              key={it.key}
-              ref={(el) => {
-                els.current[i] = el;
-              }}
-              role="presentation"
-              className="relative z-10 px-2 pt-1.5 pb-1 text-[10.5px] font-medium tracking-[0.06em] text-ink-3 uppercase"
-            >
-              {it.label}
-            </div>
-          ) : it.note ? (
-            <NoteRow
-              key={it.key}
-              item={it}
-              refCb={(el) => {
-                els.current[i] = el;
-              }}
-            />
-          ) : renaming === it.key && it.rename ? (
-            <RenameRow
-              key={it.key}
-              item={it}
-              busy={busy === it.key}
-              onCommit={(name) => onRename(it, name)}
-              onCancel={onCancelRename}
-              refCb={(el) => {
-                els.current[i] = el;
-              }}
-            />
-          ) : (
-            <MenuRow
-              embedded={Boolean(embedded)}
-              key={it.key}
-              item={it}
-              asking={confirming === it.key}
-              working={busy === it.key}
-              refCb={(el) => {
-                els.current[i] = el;
-              }}
-              onHover={() => !it.disabled && onHover(i)}
-              onChoose={() => onChoose(i)}
-            />
-          ),
-        ])}
+        {items.map((it, i) => {
+          const heading = it.section ?? (it.heading ? it : undefined);
+          return [
+            it.divider && i > 0 && <div key={`${it.key}-sep`} role="separator" className="mx-1 my-1 h-px bg-line" />,
+            heading && (
+              <div
+                key={`${it.key}-heading`}
+                ref={it.heading ? (el) => { els.current[i] = el; } : undefined}
+                role="presentation"
+                className={cx("relative z-10 px-2 pt-1.5 pb-1 text-[10.5px] font-medium text-ink-3", heading.lead ? "flex items-center gap-1.5" : "tracking-[0.06em] uppercase")}
+              >
+                {heading.lead}{heading.label}
+              </div>
+            ),
+            it.heading ? null : it.note ? (
+              <NoteRow
+                key={it.key}
+                item={it}
+                refCb={(el) => {
+                  els.current[i] = el;
+                }}
+              />
+            ) : renaming === it.key && it.rename ? (
+              <RenameRow
+                key={it.key}
+                item={it}
+                busy={busy === it.key}
+                onCommit={(name) => onRename(it, name)}
+                onCancel={onCancelRename}
+                refCb={(el) => {
+                  els.current[i] = el;
+                }}
+              />
+            ) : (
+              <MenuRow
+                embedded={Boolean(embedded)}
+                key={it.key}
+                item={it}
+                asking={confirming === it.key}
+                working={busy === it.key}
+                refCb={(el) => {
+                  els.current[i] = el;
+                }}
+                onHover={() => !it.disabled && onHover(i)}
+                onChoose={() => onChoose(i)}
+              />
+            ),
+          ];
+        })}
       </div>
       {failure && (
         <div role="alert" className="mx-1 mt-1 max-h-28 overflow-y-auto border-t border-line px-1 pt-1.5 pb-1 text-submeta break-words whitespace-pre-wrap text-red">
@@ -1219,11 +1221,11 @@ function MenuRow({ item: it, embedded, asking, working, refCb, onHover, onChoose
       {detail ? (
         // label over its explanation, both wrapping: the explanation never pushes the label (or the check) off the row
         <span className="min-w-0 flex-1">
-          <span className="block break-words">{label}{tag}</span>
+          <span lang={it.lang} className={cx("block break-words", it.systemFont && "font-system")}>{label}{tag}</span>
           <span id={detailId} className="mt-0.5 block text-submeta leading-snug break-words whitespace-pre-line text-ink-3">{detail}</span>
         </span>
       ) : (
-        <span className={cx("min-w-0 flex-1", it.wrap ? "break-all" : "truncate", it.mono && "font-mono")}>{label}{tag}</span>
+        <span lang={it.lang} className={cx("min-w-0 flex-1", it.wrap ? "break-all" : "truncate", it.mono && "font-mono", it.systemFont && "font-system")}>{label}{tag}</span>
       )}
       {it.state && <StatePill state={it.state} />}
       {!working && !!it.badge && <span data-menu-badge aria-hidden={it.badgeLabel ? true : undefined} className={cx("flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10.5px] font-semibold whitespace-nowrap tabular-nums", it.badgeTone === "neutral" ? "text-ink-2" : "text-status-needs-ink")}>{it.badge > 99 ? "99+" : it.badge}</span>}

@@ -23,7 +23,7 @@ APPLE_HEADER = APPLE + "ConversationHeaderPlacement.swift"
 APPLE_ACTIONS = APPLE + "ConversationActionPlacements.swift"
 APPLE_PROCESS = APPLE + "MessageProcessPlacement.swift"
 APPLE_SECONDARY = APPLE + "SecondaryPagePlacements.swift"
-APPLE_READERS = {"ios": "apple/Persona/App/HubLinks.swift", "macos": "apple/Mac/Sources/PersonaMac/AppController.swift"}
+APPLE_READERS = {"ios": "apple/Persona/App/HubLinks.swift", "macos": "apple/Persona/App/HubLinks.swift"}
 ANDROID_CHAT = "android/feature/chat/src/main/kotlin/persona/feature/chat/"
 ANDROID_HEADER = ANDROID_CHAT + "ConversationHeaderPlacement.kt"
 ANDROID_ACTIONS = ANDROID_CHAT + "ChatActionPlacement.kt"
@@ -452,6 +452,12 @@ def apple_registry(sources, host, size):
             only = re.search(r"placementScope\s*==\s*\.(\w+)\s*\?\s*\[\s*" + registration, reader)
             if only and only[1] != device:
                 continue
+            excluded = re.search(
+                r"placementScope\s*==\s*\.(\w+)\s*\?\s*\[\s*\]\s*:\s*\[[^\]]*\b" + registration,
+                reader,
+            )
+            if excluded and excluded[1] == device:
+                continue
             region = required(r"UIPlacementRegionID\(\s*" + STRING, enum)
             cases = swift_cases(enum)
             names = cases.keys()
@@ -642,6 +648,7 @@ def check_behavior(fixture, scopes):
           ("search-chats", "open-split", "theme", "fullscreen")),
         ("core/navigation.sidebar-footer", "core/navigation.sidebar-spaces"),
         ("core/navigation.sidebar-footer", "core/navigation.sidebar-usage"),
+        ("core/composer.trailing-actions", "core/composer.quota-ring"),
     }
     entries = web["entry_choices"]
     require(len(entries) == len(targets) and {(item["region_id"], item["id"]) for item in entries} == targets <= bindings,
@@ -653,9 +660,14 @@ def check_behavior(fixture, scopes):
     }
     for item in entries:
         key = item["id"]
-        toggle = item["region_id"] == "core/navigation.sidebar-footer" or key in {"core/navigation.search-chats", "core/navigation.open-split"}
+        toggle = item["region_id"] == "core/navigation.sidebar-footer" or key in {
+            "core/navigation.search-chats", "core/navigation.open-split", "core/composer.quota-ring",
+        }
         require(set(item) == {"region_id", "id", "variants", "visibilities"}, f"unexpected Web entry fields for {key}")
-        require(item["variants"] == variants_by_id.get(key, ["icon", "icon-label"]), f"wrong Web variants or default for {key}")
+        expected_variants = variants_by_id.get(key, ["icon", "icon-label"])
+        if key == "core/composer.quota-ring":
+            expected_variants = []
+        require(item["variants"] == expected_variants, f"wrong Web variants or default for {key}")
         require(item["visibilities"] == (["pinned", "hidden"] if toggle else fixture["visibilities"]),
                 f"unsupported Web visibility for {key}")
     require(fixture["edit"] == {"id": meter, "variant": "ring"} and "ring" in choices[meter]["variants"],
@@ -685,8 +697,14 @@ def check_behavior(fixture, scopes):
             [("more", "pinned"), ("hidden", "hidden"), ("pinned", "pinned")], "incomplete V1 fallback and restoration")
     sidebar = fixture["sidebar"]
     mask = sidebar["initial"]["sidebar_omitted"]
-    require(sidebar["protected"] == "settings" and "settings" in sidebar["more"] and "settings" not in mask and
-            mask and mask == sidebar["expected"]["sidebar_omitted"] and set(sidebar["legacy"]) == {"pages"} and
+    has_protected = "protected" in sidebar
+    if has_protected:
+        require(sidebar["protected"] == "settings" and "settings" in sidebar["more"] and "settings" not in mask,
+                "missing independent sidebar mask, protected Settings or legacy write")
+    else:
+        require(sidebar.get("settings_omittable") is True,
+                "missing independent sidebar mask or settings_omittable marker")
+    require(mask and mask == sidebar["expected"]["sidebar_omitted"] and set(sidebar["legacy"]) == {"pages"} and
             sidebar["shown"] and all(record["pages"]["hidden"] and set(mask).isdisjoint(record["pages"]["hidden"])
                                      for record in (sidebar["initial"], sidebar["legacy"], sidebar["expected"])),
             "missing independent sidebar mask, protected Settings or legacy write")
@@ -723,11 +741,15 @@ def client_projection(sources, problems, *, allow_generated_defaults=False):
 
 def host_protections(sources, projection, problems):
     """Host-owned recovery routes are not optional Go entries. Track their declarations, not a second catalog."""
+    # Sidebar settings row is allowed to be omitted/opt-in (#44362) while host-protected surfaces
+    # (AssistantSwitcherMenu, PhoneTabBar, ⌘,/⌘K) keep Settings reachable. Keep verifying that the
+    # hub and Web sidebar visibility declarations stay well-formed and mutually consistent.
     pages = body(r"\bPROTECTED_NAV_PAGES\b[^=]*=\s*new\s+Set(?:<string>)?\s*\(\s*\[", sources[WEB_SIDEBAR])
     predicate = body(r"func\s+canOmitPage\b[^{]*\{", sources[NAV_PREFS])
-    protected = "settings" in re.findall(STRING, pages) and "settings" in re.findall(r"key\s*!=\s*" + STRING, predicate)
-    if not protected:
-        problems.append("Sidebar settings must stay protected in the hub and Web navigation")
+    web_protects = "settings" in re.findall(STRING, pages)
+    hub_protects = "settings" in re.findall(r"key\s*!=\s*" + STRING, predicate)
+    if web_protects != hub_protects:
+        problems.append("Sidebar settings protection must match between the hub and Web navigation")
     registry = sources[WEB]
     helper = body(r"function\s+protectedSurface\b[^{]*\{", registry)
     surfaces = re.findall(r"\bprotectedSurface\s*\(\s*" + STRING, registry)
@@ -737,7 +759,6 @@ def host_protections(sources, projection, problems):
     for host, size in SCOPES:
         if host != "web":
             continue
-        projection[Key("core/navigation.sidebar", "settings", "web", size)] = Default(True, None, protected)
         for region in surfaces:
             projection[Key(region, "", "web", size)] = Default(True, None, True)
 

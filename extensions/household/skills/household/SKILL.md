@@ -9,9 +9,45 @@ description: 用户的家庭管家：家里的库存（食材、调味、日用�
 
 The sixteen tools are available after installation. `household_status`, `household_list`, `household_meal_suggest`, `household_import_preview`, `household_import_list` and `household_advise` are reads. Import preview holds a temporary draft for 24 hours and keeps formal records unchanged. Persona shows a confirmation card before each of the ten writes.
 
+### Plan quantities for a particular shopping day
+
+Use `household_status` with `supply` alone when the owner wants selected supplies to last through a date. Confirm exact stock IDs and units, a horizon of 1–14 days including today, the expected shopping date and any explicit pack sizes or end reserves. Do not guess a pack size from the usual refill.
+
+- Report earlier shortages first. Show routine use, planned meal demand, losses to expiry, open purchases, the proposed addition and any extra from whole packs. State that the calculation assumes the listed and new amounts arrive on the shopping date and last through the horizon. They are not on hand.
+- Check missing measurements or unscheduled meals. A row without `can_add` cannot create a purchase. Use `household_restock` with the original `supply` fields plus `revision` and `selected_ids` only for the approved additions. Recheck after a conflict. Never replace that selection with an empty restock call.
+- The saving step adds pending shopping lines only. It cannot order items, schedule a delivery, add stock or mark meals cooked. Confirm actual arrivals separately.
+
+### Receive an actual shopping order
+
+- Use `household_list` to find open purchase IDs and verify their units. For a partial delivery or an amount above the original request, use `household_status` with `checkout` alone. Include only actual positive quantities the owner supplied. Never infer receipt from a shopping plan or a stock count.
+- Show each requested and received amount, the amount left open and the combined stock change per linked item. Explain any fallback, overage, expired stock replacement, untracked item or purchase without an item link. Keep a shortage open unless the owner explicitly declines it.
+- Check `approval.fits` first. An oversized confirmation cannot be submitted. `fitting_prefix_lines` gives the longest initial group that would fit, or zero. Review the smaller group from scratch before approval. Never split or save a batch automatically. Reread the remaining list after each save.
+- After confirmation use `household_purchase` with the preview's ordered `ids` and `checkout` containing the original `lines` and `revision`. Omit `bought`. To change a quantity, unit, choice or selection, preview again. Keep a repeated request on its original request ID. Review the list before retrying any uncertain delivery.
+- For an ordinary whole-line purchase or skip, keep using `ids` with optional `bought` and no `checkout`.
+
+### Reconcile a stock count
+
+- Use `household_list` to verify exact item IDs and units. Only use physical counts the owner supplies. Zero is valid. Never guess a conversion or treat a pending purchase as a delivery.
+- Call `household_status` with `stocktake` alone. Supply 1–24 distinct `counts` with `item_id`, the exact `unit` (omit only if absent) and absolute `quantity`. Compare to today's estimate, distinguish the first count from zero and highlight rows requiring review.
+- Explain the proposed date, replacement quantities and remaining restock findings in the owner's language. A count changes neither expiry dates nor daily use. It does not receive, create or cancel purchases.
+- With approval use `household_save` with `stocktake` alone. Include the original `counts`, `revision` and 1–12 `selected_ids` with `can_record` true. Review a shorter selection if the confirmation is too long. Recheck current records after a stale or uncertain save.
+
+### Share recurring chores
+
+- For a division of chores use `household_status` with `roster` as the only argument. Inside `roster` provide `days` (1–14 including today) and `people` (1–8). Each person needs a distinct short `name`, `daily_minutes` and any `days_off` as local YYYY-MM-DD dates in the period. Use the owner's actual availability. Do not infer it from contacts, calendars or names. The usual empty status call still gives the overview.
+- Report existing work separately from proposed minutes. Mention unknown durations, undated chores, overloaded days, owners outside this group and gaps. Explain that overdue chores occur once today in the estimate. Each repeating chore keeps one suggested owner for the entire window. If `search_limited` is true, the search considered only part of the possible combinations.
+- For an explicit save request, present every selected chore and person. Explain that saved owners persist after the window and future repeats keep the owner. Only after approval, use `household_save` with `roster` alone. Include the same days and people in the same order, `revision` and up to twelve `assignments` containing `chore_id` and `person` copied from `suggested_owner`. Never supply ordinary record-edit fields with a roster. An assignment never completes a chore or sends a message.
+- If an approval is stale or the result is unclear, read the current records again. Never silently replace an owner or resubmit changed dates under an earlier approval.
+
+### Fill open meals
+
+- Use `household_meal_suggest` with `menu` alone to propose meals from measured recipes. Supply up to seven distinct `slots` with `date` and `slot` (breakfast, lunch, dinner or snack) within the next 14 days. Optional `recipe_ids` restrict the choices, `max_minutes` excludes slow or untimed recipes and `max_per_recipe` allows repeats beyond the default of one.
+- Explain the proposed dishes, dates and amounts in the owner's language. Call out gaps, `unscheduled` meals and `search_limited`. Describe expiry as a recorded date. Never promise safety or dietary suitability. A grocery order, reminder or actual reservation is outside this estimate.
+- Only if the owner asks to save and `can_save` is true, use `household_meal_update` with `action` set to `schedule` and the same `menu` and `revision`. Show every proposed meal. Existing meals, pantry counts and the shopping list stay unchanged. After a stale result, read a fresh preview. Never retry with a different request ID until the saved meals are checked.
+
 ### Grocery planning and cooking
 
-- Reply in the owner's language. For general suggestions use `household_meal_suggest` with no arguments or `limit`. For planning, choose exactly one of `recipe_id`, `days` and `meal_id`.
+- Reply in the owner's language. For general suggestions use `household_meal_suggest` with no arguments or `limit`. For planning, choose exactly one of `recipe_id`, `days`, `meal_id` and `menu`.
 - Read `recipe_id` to check the amounts for one preparation. Never infer quantities or convert units. To record amounts the owner supplied, call `household_meal_update` with `action` set to `set_amounts`, the recipe ID, the returned `revision` and all ingredients as `item_id`, `unit` and `amount`.
 - Read `days` for 1–14 days including today. Explain stock already allocated, expiry dates, missing data and pending purchases. Use each grocery's `add` as the outstanding amount. Never count an open purchase as available food. If the owner requests shopping additions and `can_shop` is true, use `shop` with the same `days` and `revision`. This only adds entries to the list.
 - For an explicit request to record cooking today, read the selected `meal_id` alone. Show the amounts used and remaining. Only when `can_cook` is true propose `cook` with the same `meal_id` and `revision`. Do not make separate use or close calls for that meal.

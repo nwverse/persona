@@ -36,9 +36,9 @@ func taskRecheckHub(t *testing.T) (*inboxHub, Todo, *InboxItem) {
 	it.Recap = "The investigation traced the crash to screen rotation."
 	it.Context = "The original human message reports a login crash when rotating the screen."
 	it.Suggestion = &InboxSuggestion{Kind: SuggestReply, Text: it.Agent.Draft, Version: 3}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.Release()
 	return h, todo, it
 }
 
@@ -55,7 +55,7 @@ func TestInboxTaskRecheckDraft(t *testing.T) {
 		t.Fatalf("recheck: %d %+v; agent %+v", code, out, it.Agent)
 	}
 	after := *it.Agent
-	if string(rawJSON(before)) != string(rawJSON(after)) || !it.open() || it.Handling.State != HandlingDone || it.Suggestion.Version != 3 {
+	if string(rawJSON(before)) != string(rawJSON(after)) || !it.Open() || it.Handling.State != HandlingDone || it.Suggestion.Version != 3 {
 		t.Fatalf("processing changed: %+v / %+v / %+v", it.Agent, it.Handling, it.Suggestion)
 	}
 	c := onlyJudgeCall(t, calls())
@@ -118,7 +118,7 @@ func TestInboxTaskRecheckConcurrentChanges(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			h, todo, it := taskRecheckHub(t)
 			model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				h.Service.inbox.mu.Lock()
+				h.Service.inbox.Hold()
 				switch change {
 				case "new message":
 					it.Last = "new"
@@ -128,7 +128,7 @@ func TestInboxTaskRecheckConcurrentChanges(t *testing.T) {
 				case "linked elsewhere":
 					it.Agent.TodoID = "other"
 				}
-				h.Service.inbox.mu.Unlock()
+				h.Service.inbox.Release()
 				if change == "task closed" {
 					h.Service.todos.mu.Lock()
 					now := time.Now()
@@ -170,9 +170,9 @@ func TestInboxTaskRecheckSaveFailure(t *testing.T) {
 	if got := h.Service.matchInboxTaskURL(t.Context(), it); got != "" {
 		t.Fatalf("before the closing text changed, matched %q", got)
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	pr.Context = "Fixes #7"
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	h.in.setModel(fakeModel(t, `{"task_id":"`+todo.ID+`","evidence":"Check the fix"}`))
 	before := stateOf(h, it)
 	st.failAll = true

@@ -1,10 +1,13 @@
 package program
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	portable "github.com/nwverse/persona-extensions/extensions/mail/internal/mail"
 )
 
 // The read tools' answers as JSON, for source subscriptions (connector.ReadJSON through the mail connector,
@@ -44,7 +47,7 @@ type searchJSON struct {
 	More bool `json:"more"`
 	// NextBeforeUID continues a one-account search (before_uid); a search of every inbox has none.
 	NextBeforeUID uint32 `json:"next_before_uid,omitempty"`
-	// HeadersOnly: the server's search found nothing, so subjects, senders and recipients were matched instead.
+	// HeadersOnly: at least one mailbox used local header matching.
 	HeadersOnly bool          `json:"headers_only,omitempty"`
 	UIDValidity uint32        `json:"uid_validity,omitempty"`
 	Messages    []messageJSON `json:"messages"`
@@ -55,6 +58,12 @@ func (s *Service) CallJSON(ctx context.Context, name string, args json.RawMessag
 	var data any
 	switch name {
 	case ToolAccounts:
+		if len(bytes.TrimSpace(args)) > 0 {
+			var req struct{}
+			if err := portable.DecodeStrictJSON(args, &req, true); err != nil {
+				return nil, true, fmt.Errorf("invalid arguments: %w", err)
+			}
+		}
 		accounts, err := s.ListAccounts()
 		if err != nil {
 			return nil, true, err

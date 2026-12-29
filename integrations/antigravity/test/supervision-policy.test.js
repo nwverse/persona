@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -230,9 +230,13 @@ test('busy role change is refused without altering disk policy; same policy whil
       supervision_instructions: 'BUSY_POLICY_V2',
       client_msg_id: 'busy-change',
     }),
-    (err) => err.code === 'busy',
+    { code: 'busy', data: { delivered: 'none', retryable: true } },
   )
   assert.equal(readPolicy(env.policyRoot, raw), policyV1, 'failed busy change must leave on-disk policy untouched')
+
+  await assert.rejects(n.peer.call('session.send', {
+    session_id: pid, text: 'Invalid policy', supervision_instructions: 42,
+  }), { code: SUPERVISION_ERROR_CODE, data: { delivered: 'none', retryable: false } })
 
   // Sending with the SAME policy while busy queues cleanly without error.
   await n.peer.call('session.send', {
@@ -249,6 +253,14 @@ test('busy role change is refused without altering disk policy; same policy whil
   assert.equal(received(env.record).filter((m) => m.ended === raw).length, 1)
   assert.equal(received(env.record).filter((m) => m.method === 'session/prompt').length, 1)
   assert.equal(readPolicy(env.policyRoot, raw), policyV1)
+
+  await n.peer.call('session.send', {
+    session_id: pid, text: 'change policy now', assistant: true,
+    supervision_instructions: 'BUSY_POLICY_V2', client_msg_id: 'busy-change',
+  })
+  await until('retried prompt finished', () => received(env.record).filter(m => m.ended === raw).length === 2, SLOW)
+  assert.equal(received(env.record).filter(m => m.method === 'session/prompt').length, 2)
+  assert.equal(readPolicy(env.policyRoot, raw), 'BUSY_POLICY_V2')
 })
 
 test('ordinary Assistant turns omit optional memory on ACP without directory support', async (t) => {
@@ -319,7 +331,7 @@ test('fail closed when agy acp does not advertise additionalDirectories; ordinar
       supervision_instructions: 'SUPERVISION_ONLY',
       client_msg_id: 'sup-fail',
     }),
-    (err) => err.code === SUPERVISION_ERROR_CODE,
+    { code: SUPERVISION_ERROR_CODE, data: { delivered: 'none', retryable: false } },
   )
   assert.equal(received(env.record).filter((m) => m.method === 'session/prompt').length, promptsBefore, 'prompt must never run when policy cannot be applied')
   assert.equal(existsSync(policyDirOf(env.policyRoot, raw)), false)
@@ -380,7 +392,7 @@ test('fail closed on unwritable policyRoot, oversized policy (>48KB), and roll b
       supervision_instructions: tooBig,
       client_msg_id: 'too-big',
     }),
-    (err) => err.code === SUPERVISION_ERROR_CODE,
+    { code: SUPERVISION_ERROR_CODE, data: { delivered: 'none', retryable: false } },
   )
   assert.equal(readPolicy(sizeEnv.policyRoot, raw), 'INITIAL_OK', 'oversized policy leaves previous valid policy intact')
   assert.equal(received(sizeEnv.record).filter((m) => m.method === 'session/prompt').length, 0)
@@ -755,6 +767,67 @@ test('policy metadata tracks version/hash, refreshes stale templates on !hasPoli
   assert.equal(existsSync(policyDirOf(env2.policyRoot, liveId)), true, 'startup sweep keeps live session policy dir')
 })
 
+test('a frozen skill list hides the shared skills per conversation, and a new revision loads the session again', async (t) => {
+  const env = setupAgy(t)
+  const { n } = await startRuntime(t, env)
+  assert.equal(n.hello.caps.opening_record, true)
+  const params = { assistant: true, supervision_instructions: 'policy with skills' }
+  const hidden = ['/shared/.agents/skills/alpha', '/shared/.agents/skills/beta']
+  const start = async (opening) => {
+    const { session } = await n.peer.call('session.start', { ...params, cwd: env.assistantDir, permission_mode: 'default', ...(opening ? { opening } : {}) })
+    return session.session_id
+  }
+  const id = await start({ revision: 1, hide_skills: hidden })
+  const raw = toAgyId(id)
+  const dir = join(policyDirOf(env.policyRoot, raw), 'skills')
+  const config = () => JSON.parse(readFileSync(join(dir, '.agents', 'skills.json'), 'utf8'))
+  const loads = () => received(env.record).filter(m => m.method === 'session/resume' && m.params.sessionId === raw)
+  let turns = 0
+  const send = async (text, opening) => {
+    await n.peer.call('session.send', { ...params, session_id: id, text, client_msg_id: text, ...(opening ? { opening } : {}) })
+    turns++
+    await until('prompt ended', () => received(env.record).filter(m => m.ended === raw).length === turns, SLOW)
+  }
+  await send('one', { revision: 1, hide_skills: hidden })
+  assert.deepEqual(config(), { exclude: hidden })
+  assert.ok(loads().at(-1).params.additionalDirectories.includes(dir))
+  const before = loads().length
+  await send('two', { revision: 1, hide_skills: [...hidden, '/shared/.agents/skills/gamma'] })
+  assert.equal(config().exclude.length, 3, 'a skill added later is hidden too')
+  await send('three')
+  assert.equal(config().exclude.length, 3, 'a send from an older node keeps the exclusion')
+  assert.equal(loads().length, before, 'the same revision never loads the session again')
+  await send('four', { revision: 2 })
+  assert.ok(loads().length > before)
+  assert.equal(existsSync(dir), false, 'without a frozen list agy lists the skills itself')
+
+  const plain = await start()
+  await n.peer.call('session.send', { ...params, session_id: plain, text: 'plain' })
+  await until('plain prompt ended', () => received(env.record).some(m => m.ended === toAgyId(plain)), SLOW)
+  assert.equal(existsSync(join(policyDirOf(env.policyRoot, toAgyId(plain)), 'skills')), false, 'an older node changes nothing')
+})
+
+test('without a policy a new revision still loads the session again, and agy keeps listing the skills', async (t) => {
+  const env = setupAgy(t)
+  const { n } = await startRuntime(t, env)
+  const { session } = await n.peer.call('session.start', { assistant: true, cwd: env.assistantDir, permission_mode: 'default', opening: { revision: 1 } })
+  const raw = toAgyId(session.session_id)
+  const loads = () => received(env.record).filter(m => m.method === 'session/resume' && m.params.sessionId === raw).length
+  let turns = 0
+  const send = async (text, opening) => {
+    await n.peer.call('session.send', { assistant: true, session_id: session.session_id, text, client_msg_id: text, opening })
+    turns++
+    await until('prompt ended', () => received(env.record).filter(m => m.ended === raw).length === turns, SLOW)
+  }
+  await send('one', { revision: 1 })
+  const before = loads()
+  await send('two', { revision: 1 })
+  assert.equal(loads(), before, 'the same revision never loads the session again')
+  await send('three', { revision: 2, hide_skills: ['/shared/.agents/skills/alpha'] })
+  assert.ok(loads() > before, 'a new revision takes the current tools')
+  assert.equal(existsSync(policyDirOf(env.policyRoot, raw)), false, 'no list reached the model, so nothing is hidden')
+})
+
 test('Assistant memory stays in a private rule through /compact and grants only direct notes', async (t) => {
   const env = setupAgy(t)
   const { n, rt } = await startRuntime(t, env)
@@ -851,4 +924,81 @@ test('losing optional directory support retires the previous Assistant memory gr
   assert.equal(resumes().at(-1).params.additionalDirectories, undefined)
   assert.equal(existsSync(rule), false)
   assert.ok(!['once', 'always'].includes(await readIndex()))
+})
+
+test('syncPolicy pre-validates overflow/stale part dirs and meta before mutating primary files, and replaces hardlinks', (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'agy-policy-preval-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const root = join(base, 'root')
+  const outside = join(base, 'outside')
+  mkdirSync(root, { recursive: true })
+  mkdirSync(outside, { recursive: true })
+
+  // 1. Multi-part write fails BEFORE mutating AGENTS.md when overflow part dir p2 is a symlink.
+  const idSymPart = 'sess-sym-part'
+  syncPolicy(root, idSymPart, 'ORIGINAL_POLICY', 32)
+  const dirSymPart = policyDirOf(root, idSymPart)
+  symlinkSync(outside, join(dirSymPart, 'p2'))
+  const multiPartPolicy = 'Line for multi-part policy.\n'.repeat(6) // > 64 bytes -> requires p2
+  assert.throws(
+    () => syncPolicy(root, idSymPart, multiPartPolicy, 32),
+    (err) => err.code === SUPERVISION_ERROR_CODE,
+  )
+  assert.equal(readFileSync(join(dirSymPart, 'AGENTS.md'), 'utf8'), 'ORIGINAL_POLICY', 'primary AGENTS.md must stay untouched when p2 is a symlink')
+
+  // 2. Multi-part write fails BEFORE mutating AGENTS.md when p2/AGENTS.md is a directory.
+  const idDirInPart = 'sess-dir-in-part'
+  syncPolicy(root, idDirInPart, 'KEEP_INTACT', 32)
+  const dirInPart = policyDirOf(root, idDirInPart)
+  mkdirSync(join(dirInPart, 'p2', 'AGENTS.md'), { recursive: true })
+  assert.throws(
+    () => syncPolicy(root, idDirInPart, multiPartPolicy, 32),
+    (err) => err.code === SUPERVISION_ERROR_CODE,
+  )
+  assert.equal(readFileSync(join(dirInPart, 'AGENTS.md'), 'utf8'), 'KEEP_INTACT', 'primary AGENTS.md must stay untouched when p2/AGENTS.md is a directory')
+
+  // 3. Shrinking write fails BEFORE mutating AGENTS.md when stale p2 is a symlink.
+  const idStaleSym = 'sess-stale-sym'
+  syncPolicy(root, idStaleSym, 'KEEP_BEFORE_SHRINK', 32)
+  const dirStaleSym = policyDirOf(root, idStaleSym)
+  symlinkSync(outside, join(dirStaleSym, 'p2'))
+  assert.throws(
+    () => syncPolicy(root, idStaleSym, 'NEW_SHORT', 32),
+    (err) => err.code === SUPERVISION_ERROR_CODE,
+  )
+  assert.equal(readFileSync(join(dirStaleSym, 'AGENTS.md'), 'utf8'), 'KEEP_BEFORE_SHRINK', 'primary AGENTS.md must stay untouched when stale p2 is a symlink')
+
+  // 4. Write fails BEFORE mutating AGENTS.md when .policy-meta.json is a directory.
+  const idBadMeta = 'sess-bad-meta'
+  syncPolicy(root, idBadMeta, 'KEEP_META_CHECK', 32)
+  const dirBadMeta = policyDirOf(root, idBadMeta)
+  rmSync(join(dirBadMeta, POLICY_META_FILE))
+  mkdirSync(join(dirBadMeta, POLICY_META_FILE))
+  assert.throws(
+    () => syncPolicy(root, idBadMeta, 'NEW_POLICY_TEXT', 32),
+    (err) => err.code === SUPERVISION_ERROR_CODE,
+  )
+  assert.equal(readFileSync(join(dirBadMeta, 'AGENTS.md'), 'utf8'), 'KEEP_META_CHECK', 'primary AGENTS.md must stay untouched when .policy-meta.json is a directory')
+
+  // 5. Hardlinked AGENTS.md and .policy-meta.json with matching content are replaced with isolated single-link files.
+  const idHard = 'sess-hardlink'
+  const dirHard = policyDirOf(root, idHard)
+  mkdirSync(dirHard, { recursive: true })
+  const victim = join(outside, 'victim-policy.md')
+  writeFileSync(victim, 'MATCHING_POLICY')
+  linkSync(victim, join(dirHard, 'AGENTS.md'))
+  assert.equal(lstatSync(join(dirHard, 'AGENTS.md')).nlink, 2)
+
+  syncPolicy(root, idHard, 'MATCHING_POLICY')
+  const primaryStat = lstatSync(join(dirHard, 'AGENTS.md'))
+  assert.equal(primaryStat.nlink, 1, 'hardlinked AGENTS.md must be replaced atomically even when content matches')
+  assert.notEqual(primaryStat.ino, lstatSync(victim).ino)
+
+  const metaPath = join(dirHard, POLICY_META_FILE)
+  const victimMeta = join(outside, 'victim-meta.json')
+  linkSync(metaPath, victimMeta)
+  assert.equal(lstatSync(metaPath).nlink, 2)
+  syncPolicy(root, idHard, 'MATCHING_POLICY')
+  assert.equal(lstatSync(metaPath).nlink, 1, 'hardlinked .policy-meta.json must be replaced atomically even when metadata matches')
+  assert.notEqual(lstatSync(metaPath).ino, lstatSync(victimMeta).ino)
 })

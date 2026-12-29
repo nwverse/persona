@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/extmgr/owneraction"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -53,7 +54,7 @@ func (w *botWorld) topicsOn(t *testing.T, chats ...string) {
 	}
 }
 
-// botStarted waits for the two calls each bot start makes in the background (restartBotLocked: turning the bot on, new
+// botStarted waits for the two calls each bot start makes in the background (restartBot: turning the bot on, new
 // credentials, a restart; pairing and other settings changes do not start it): the read of its own identity (GET
 // /bot/v3/info, #14219) and the long connection's first attempt (POST /callback/ws/endpoint, which fails in tests,
 // #14986). A count of the calls the bot makes taken before they end would count them as calls a message caused; where
@@ -63,7 +64,7 @@ func (w *botWorld) botStarted(t *testing.T) {
 	t.Helper()
 	eventually(t, 5*time.Second, "the bot's start-up calls", func() bool {
 		w.h.bots.mu.Lock()
-		read, conn := w.h.bots.info.OpenID != "", w.h.bots.conn
+		read, conn := w.h.bots.link.Info().OpenID != "", w.h.bots.link.Current()
 		w.h.bots.mu.Unlock()
 		return read && conn != nil && !conn.State().Since.IsZero()
 	})
@@ -104,19 +105,19 @@ func TestTopicOwnerMessageInAnOptedInGroupReachesTheAssistant(t *testing.T) {
 		t.Fatalf("handed %v, action %q, from %q, event %s", w.handed(), m.Action, m.From, m.Event)
 	}
 	for _, kind := range []string{proto.IxPlan, proto.IxPermission, proto.IxScreen} {
-		if err := w.h.takeOwnerAction(m.Action, channel.Feishu, "ix_other", kind); !errors.Is(err, errNoOwnerAction) {
+		if err := w.h.chans.in.actions.Take(m.Action, channel.Feishu, "ix_other", kind, time.Time{}); !errors.Is(err, owneraction.ErrNone) {
 			t.Fatalf("topic owner action answered %s: %v", kind, err)
 		}
 	}
-	if _, err := w.h.takeOwnerApproval(m.Action, channel.Feishu, "ix_perm", proto.IxPermission, assistantwire.OwnerApprovalProof{
+	if _, err := w.h.chans.in.actions.TakeApproval(m.Action, channel.Feishu, "ix_perm", proto.IxPermission, assistantwire.OwnerApprovalProof{
 		MessageID: "om_g1", ParentID: "om_parent", ChatID: topicChat, Text: "yes",
-	}); !errors.Is(err, errNoOwnerAction) {
+	}); !errors.Is(err, owneraction.ErrNone) {
 		t.Fatalf("topic owner action approved permission: %v", err)
 	}
-	if err := w.h.takeOwnerAction(m.Action, channel.Feishu, "ix_q1", proto.IxQuestion); err != nil {
+	if err := w.h.chans.in.actions.Take(m.Action, channel.Feishu, "ix_q1", proto.IxQuestion, time.Time{}); err != nil {
 		t.Fatalf("topic owner action did not answer IxQuestion: %v", err)
 	}
-	if err := w.h.takeOwnerAction(m.Action, channel.Feishu, "ix_q2", proto.IxQuestion); !errors.Is(err, errNoOwnerAction) {
+	if err := w.h.chans.in.actions.Take(m.Action, channel.Feishu, "ix_q2", proto.IxQuestion, time.Time{}); !errors.Is(err, owneraction.ErrNone) {
 		t.Fatalf("topic owner action was reusable: %v", err)
 	}
 	if set := w.settings(); set.Owner.ChatID != "oc_p2p" {
@@ -664,7 +665,7 @@ func TestTopicsCommandIsInForceForTheNextMessage(t *testing.T) {
 	needsLarkModule(t)
 	w := newBotWorld(t)
 	w.pair(t)
-	api := w.h.bots.api
+	api := w.h.bots.link.Client()
 	at := func(id, text, thread string) []string { // the list at the moment the next message is let go
 		var seen []string
 		ev := groupEvent(id, "ou_me", text, topicChat, thread)
@@ -877,10 +878,10 @@ func TestTopicRequireOwnerMentionAnswerOnlyBypass(t *testing.T) {
 		if ev.Message.MessageID != wantID || m.From != wantFrom || m.Action == "" {
 			t.Fatalf("call %d: id=%q from=%q action=%q; want id=%q from=%q non-empty action", idx, ev.Message.MessageID, m.From, m.Action, wantID, wantFrom)
 		}
-		if err := w.h.takeOwnerAction(m.Action, channel.Feishu, "ix_perm", proto.IxPermission); !errors.Is(err, errNoOwnerAction) {
+		if err := w.h.chans.in.actions.Take(m.Action, channel.Feishu, "ix_perm", proto.IxPermission, time.Time{}); !errors.Is(err, owneraction.ErrNone) {
 			t.Fatalf("call %d (%s): action authorized IxPermission: %v", idx, wantID, err)
 		}
-		if err := w.h.takeOwnerAction(m.Action, channel.Feishu, "ix_q_"+wantID, proto.IxQuestion); err != nil {
+		if err := w.h.chans.in.actions.Take(m.Action, channel.Feishu, "ix_q_"+wantID, proto.IxQuestion, time.Time{}); err != nil {
 			t.Fatalf("call %d (%s): action rejected IxQuestion: %v", idx, wantID, err)
 		}
 	}

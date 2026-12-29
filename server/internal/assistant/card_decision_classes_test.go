@@ -267,10 +267,8 @@ func TestAskEscalateWhyOwnerSplitsLedgerCategories(t *testing.T) {
 			ix := askQuestion("ix_esc_"+tc.whyOwner, "worker-1")
 			done := e.raise(ix)
 			waitFor(t, "routed to supervisor", func() bool {
-				e.s.fleet.mu.Lock()
-				defer e.s.fleet.mu.Unlock()
-				p := e.s.fleet.interactions[ix.ID]
-				return p != nil && p.route != nil
+				v, _ := e.s.fleet.cards.View(ix.ID)
+				return v.Routed()
 			})
 			raw, _ := json.Marshal(map[string]any{
 				"todo_id":        e.todo.ID,
@@ -478,9 +476,8 @@ func (m *outboundSettingsMem) FinishSettingInteraction(context.Context, string, 
 // TestOutboundSettingsApprovalStampsDecisionClass verifies createOutboundSettingsCard stamps
 // every outward-message settings card (scope, identity, privacy) so none fall back to category-0 settings_change.
 func TestOutboundSettingsApprovalStampsDecisionClass(t *testing.T) {
-	st := &outboundSettingsMem{fleetMem: newFleetMem()}
-	s, _ := newTaskServiceOn(t, st)
-
+	s, _ := newTaskServiceOn(t, &outboundSettingsMem{fleetMem: newFleetMem()})
+	s.titleSet("server", "conv_known", "Project review", titleByUser)
 	cases := []struct {
 		name      string
 		body      string
@@ -494,7 +491,7 @@ func TestOutboundSettingsApprovalStampsDecisionClass(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			card := postOutboundSettingsCard(t, s, tc.body)
-			if card.DecisionClass != tc.wantClass {
+			if title, known := s.toneConversationTitle(t.Context(), "conv_known"); !known || title != "Project review" || card.DecisionClass != tc.wantClass || card.RequiresReview {
 				t.Fatalf("DecisionClass = %q, want %q", card.DecisionClass, tc.wantClass)
 			}
 			if got := s.inputCardSource(card, false); got != tc.wantSrc {

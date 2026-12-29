@@ -1,6 +1,7 @@
 package startfailure
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -11,7 +12,30 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+func TestStatusReadTimeoutCanWaitForReconnect(t *testing.T) {
+	for _, err := range []error{context.DeadlineExceeded, &rpc.Error{Code: "timeout", Message: "status read failed"}} {
+		_, unsent := PlacementTarget([]assistantwire.Device{{ID: "slow", Reachable: true}}, "slow", err)
+		if !errors.Is(unsent, rpc.ErrNotSent) || apierr.NodeCode(unsent) != "timeout" {
+			t.Fatalf("inventory failure must override a stale target: %v", unsent)
+		}
+		immediate, checkCapability, checkDown := ReconnectStartMatch(unsent, false, false, false)
+		if immediate || !checkCapability || checkDown || AttemptUnconfirmed(unsent, false, "none") {
+			t.Fatalf("expected a definite preflight failure eligible for the reconnect queue: %v", unsent)
+		}
+	}
+	for _, err := range []error{
+		context.DeadlineExceeded,
+		rpc.NotSent(&rpc.Error{Code: devicewire.CodeDeadline, Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}),
+		rpc.NotSent(&rpc.Error{Code: devicewire.CodeDeadline, Data: json.RawMessage(`{"delivered":"unknown"}`)}),
+	} {
+		if _, checkCapability, _ := ReconnectStartMatch(err, false, false, false); checkCapability {
+			t.Fatalf("missing retry evidence: %v", err)
+		}
+	}
+}
 
 func TestDedicatedWorkspaceDir(t *testing.T) {
 	for _, tc := range []struct {
@@ -293,5 +317,87 @@ func TestSameStartSettlement(t *testing.T) {
 		if got := SameStartSettlement(tc.ptTodo, tc.tTodo, tc.ptRun, tc.tRun, tc.ptKey, tc.tKey); got != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// Every combination of what a retry can learn about the earlier start: only a session no other to-do owns is adopted,
+// refused or, once it has stopped, replaced.
+func TestUnkeyedStartOutcome(t *testing.T) {
+	const pending = "a previous start for this task is still running on Mac; wait for it to settle instead of starting a duplicate"
+	const switching = "a previous start already created session s1 on Mac; inspect or stop it before starting on claude"
+	for _, state := range []proto.StartStatusState{proto.StartStatusPending, proto.StartStatusStarted, proto.StartStatusUnknown} {
+		for _, sid := range []string{"", "s1"} {
+			for _, owner := range []string{"nobody", "this to-do", "another to-do", "a linked to-do", "unreadable"} {
+				for _, stopped := range []bool{false, true} {
+					for _, launcher := range []string{"", "claude"} {
+						wantRow, wantStopped, wantErr := "", false, ""
+						if state == proto.StartStatusPending {
+							wantErr = pending
+						}
+						if state == proto.StartStatusStarted && sid != "" && (owner == "nobody" || owner == "this to-do") {
+							switch {
+							case stopped:
+								wantStopped = true
+							case launcher != "":
+								wantErr = switching
+							default:
+								wantRow = "s1"
+							}
+						}
+						known := func() (map[string]bool, bool) {
+							return map[string]bool{"s1": owner == "a linked to-do"}, owner != "unreadable"
+						}
+						lookup := func(string) proto.Session { // not listed: the row has no id of its own
+							var row proto.Session
+							switch owner {
+							case "this to-do":
+								row.SetCreationID("todo_a")
+							case "another to-do":
+								row.SetCreationID("todo_b")
+							}
+							return row
+						}
+						row, gotStopped, err := UnkeyedStartOutcome(proto.StartStatus{State: state, SessionID: wireids.SessionID(sid)},
+							"todo_a", "Mac", launcher, known, lookup, func(id string) bool { return id == "s1" && stopped })
+						gotErr := ""
+						if err != nil {
+							gotErr = err.Error()
+						}
+						if row.SessionID != wantRow || gotStopped != wantStopped || gotErr != wantErr {
+							t.Errorf("%s %q owned by %s, stopped=%t, launcher=%q: got row %q stopped=%t err=%q, want %q %t %q", state, sid, owner, stopped,
+								launcher, row.SessionID, gotStopped, gotErr, wantRow, wantStopped, wantErr)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestSessionReportsWritable(t *testing.T) {
+	// The accepted modes mirror node observedFor; only modes that say the session may write report writable.
+	for _, tc := range []struct {
+		name string
+		mode string
+		want bool
+	}{
+		{name: "empty", mode: "", want: false},
+		{name: "default", mode: proto.ModeDefault, want: false},
+		{name: "plan", mode: proto.ModePlan, want: false},
+		{name: "readonly", mode: "readonly", want: false},
+		{name: "read-only", mode: "read-only", want: false},
+		{name: "acceptEdits", mode: "acceptEdits", want: true},
+		{name: "auto", mode: "auto", want: true},
+		{name: "bypassPermissions", mode: proto.ModeBypass, want: true},
+		{name: "unknown", mode: "future-mode", want: true},
+	} {
+		if got := SessionReportsWritable(proto.Session{PermissionMode: tc.mode}); got != tc.want {
+			t.Errorf("%s: SessionReportsWritable(%q) = %v, want %v", tc.name, tc.mode, got, tc.want)
+		}
+	}
+	// A UI read-only reason (stopped/plugin message) does not change the write-permission verdict: a bypass row with
+	// such a reason still reports writable.
+	if !SessionReportsWritable(proto.Session{PermissionMode: proto.ModeBypass, ReadOnlyReason: "stopped"}) {
+		t.Fatal("bypass session with a ReadOnlyReason must still report writable")
 	}
 }

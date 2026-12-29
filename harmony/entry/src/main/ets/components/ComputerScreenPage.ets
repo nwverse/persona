@@ -179,7 +179,12 @@ export struct ComputerScreenPage {
 
   @Monitor('model.connected') connectionChanged(): void { if (!this.model.connected) this.dismissForOwnerChange(); }
 
-  @Monitor('model.features') featuresChanged(): void { if (this.isVisible()) this.screen.endIfModuleOff(); }
+  /** A hello and a roster update can each bring the module switch. */
+  @Monitor('model.features', 'model.managers') modulesChanged(): void {
+    if (!this.isVisible()) return;
+    this.screen.endIfModuleOff();
+    this.screen.offerAfterModuleOn();
+  }
 
   @Monitor('model.machines') machinesChanged(): void {
     const machine: ResourceRow | undefined = this.model.machines.find((candidate: ResourceRow) => this.sameMachine(candidate));
@@ -199,10 +204,14 @@ export struct ComputerScreenPage {
     if (!this.screen.hasFrame && !this.screen.switchingDisplay && !this.screen.videoShowing) this.clearFrame();
   }
 
-  @Monitor('screen.videoShowing', 'screen.videoLink.width', 'screen.videoLink.height')
+  // The link itself is stable. Its traced dimensions can change without a new frame or visibility event.
+  @Computed private get videoAspect(): number { return this.screen.displayAspect(); }
+  @Computed private get reducedMotion(): boolean { return this.env.reduceMotion; }
+
+  @Monitor('screen.videoShowing', 'videoAspect')
   videoDisplayChanged(): void {
     if (this.screen.videoShowing) {
-      const aspect = this.screen.displayAspect();
+      const aspect = this.videoAspect;
       if (aspect > 0) {
         this.frameRatio = aspect;
         this.viewport.layout(this.frameAreaWidth, this.frameAreaHeight, this.frameRatio);
@@ -211,7 +220,7 @@ export struct ComputerScreenPage {
     this.syncLoadingOverlay();
   }
 
-  @Monitor('screen.phase', 'screen.hasFrame', 'framePixels', 'screen.switchingDisplay', 'env.reduceMotion', 'env.foreground')
+  @Monitor('screen.phase', 'screen.hasFrame', 'framePixels', 'screen.switchingDisplay', 'reducedMotion', 'env.foreground')
   loadingStateChanged(): void {
     if (!this.screen.isLive()) {
       this.lockedInlineHeight = 0;

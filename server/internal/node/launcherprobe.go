@@ -30,11 +30,6 @@ const probeMarker = nodekit.LauncherProbeMarker
 const probeEnv = nodekit.LauncherProbeEnv
 const probeShellEnv = nodekit.LauncherProbeShellEnv
 
-// errProbeUnseen means a completed probe saw no agent: the launcher is undefined or never reached a stub.
-// It provides no evidence of the launcher's agent or profile; starts must not infer either from its name.
-// The sentinel lives in usagequota so the quota answer rule can classify it without importing the node root.
-var errProbeUnseen = usagequota.ErrProbeUnseen
-
 // probeScript runs launcher `name` with the agents stubbed; a file for it is reported, not run (pathlaunchers.go).
 func probeScript(name string, args ...string) string {
 	if runtime.GOOS == "windows" {
@@ -106,15 +101,13 @@ func shellEnvProbe(ctx context.Context) (Probe, error) {
 	if runtime.GOOS == "windows" {
 		script = hostproc.PowerShellProbeEnvironment
 	}
-	cmd := loginShell(ctx, script)
-	killGroupOnCancel(cmd)
-	out, err := cmd.Output()
+	out, err := oneShot(loginShell(ctx, script)).Output()
 	if err != nil {
 		return Probe{}, errors.Join(ctx.Err(), err)
 	}
 	p, _ := parseProbe(string(out))
 	if p.Shell == nil {
-		return Probe{}, errProbeUnseen
+		return Probe{}, usagequota.ErrProbeUnseen
 	}
 	return p, nil
 }
@@ -165,7 +158,7 @@ func (n *Node) launcherProbeCached(ctx context.Context, name string) (proto.Laun
 			p, err := n.keptProbe(ctx, name)
 			if err != nil {
 				d := proto.LauncherDetail{Error: err.Error()}
-				if errors.Is(err, errProbeUnseen) {
+				if errors.Is(err, usagequota.ErrProbeUnseen) {
 					d.Agent = n.agentKindOf(name, "") // discovery only; starts must check Error
 				}
 				return d, "", "", err
@@ -212,9 +205,7 @@ func (n *Node) launcherProbe(ctx context.Context, name string, args ...string) (
 	}
 	ctx, cancel := context.WithTimeout(ctx, launcherProbeTimeout)
 	defer cancel()
-	cmd := loginShell(ctx, probeScript(name, args...))
-	killGroupOnCancel(cmd)
-	out, err := cmd.Output()
+	out, err := oneShot(loginShell(ctx, probeScript(name, args...))).Output()
 	if err != nil {
 		return Probe{}, errors.Join(ctx.Err(), err)
 	}
@@ -227,10 +218,10 @@ func (n *Node) launcherProbe(ctx context.Context, name string, args ...string) (
 		return withSettingsEnv(sp, n.home), nil
 	}
 	if !ok && !listed {
-		return Probe{}, nodekit.NotReady(errProbeUnseen) // it may be a launcher added in Persona, not one of the shell's
+		return Probe{}, nodekit.NotReady(usagequota.ErrProbeUnseen) // it may be a launcher added in Persona, not one of the shell's
 	}
 	if !ok {
-		return Probe{}, errProbeUnseen
+		return Probe{}, usagequota.ErrProbeUnseen
 	}
 	return withSettingsEnv(p, n.home), nil
 }
@@ -414,20 +405,16 @@ func indexOf(list []string, want ...string) int {
 	return -1
 }
 
-// killGroupOnCancel: on timeout kill everything the shell started (a token script, a hung network call) and stop
-// waiting for its output soon after; killing only the shell left Output() waiting on the children's open pipe. Its own
-// session, not just its own group: an interactive login shell under a node with a terminal (personad node in the
-// foreground, go test in a terminal) was stopped for good reaching for that terminal (#3265).
+// killGroupOnCancel is osproc.KillGroupOnCancel; on Windows the child gets no console window either.
 func killGroupOnCancel(cmd *exec.Cmd) {
-	cmd.SysProcAttr = osproc.SessionGroupAttr()
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return osproc.StopGroup(cmd.Process.Pid, true)
-	}
-	cmd.WaitDelay = 2 * time.Second
-	if runtime.GOOS == "windows" {
-		prepareDesktopChild(cmd)
-	}
+	osproc.KillGroupOnCancel(cmd)
+	prepareDesktopChild(cmd)
+}
+
+// oneShot runs a read-only command and leaves nothing it started running (osproc.OneShot, #42682). A launcher that runs
+// a model stays on killGroupOnCancel: it may have started a proxy other sessions share.
+func oneShot(cmd *exec.Cmd) osproc.OneShot {
+	run := osproc.NewOneShot(cmd)
+	prepareDesktopChild(cmd)
+	return run
 }

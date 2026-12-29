@@ -3,6 +3,7 @@
 package assistant
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -16,7 +17,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -99,6 +103,41 @@ func TestOutboundPromptsFitExistingBudget(t *testing.T) {
 	}
 }
 
+// The fixture was written by the previous standing-authorization encoder.
+// Load it as stored JSON so a change to today's writer cannot mask a read regression.
+func TestOutboundStandingStoredMessageScopesPostgres(t *testing.T) {
+	ctx, database := t.Context(), taskRecoveryDatabase(t)
+	raw, err := os.ReadFile("testdata/outbound_standing_grants.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.PutSetting(ctx, standingAuthorizationsKey, json.RawMessage(raw)); err != nil {
+		t.Fatal(err)
+	}
+	s := newServiceOn(t, newFakeHub().withMachine(), database)
+	list, err := s.standingAuthorizations(ctx)
+	if err != nil || list.Revision != 7 || len(list.Authorizations) != 3 {
+		t.Fatalf("read stored scopes: %+v, %v", list, err)
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, raw); err != nil || !bytes.Equal(compact.Bytes(), standingJSON(t, list)) {
+		t.Fatalf("stored scope changed: %+v, %v", list, err)
+	}
+	for _, tc := range []struct{ source, target, scenario, identity, want string }{
+		{"larkcli", "oc_team", "assistant_message", "bot", "sa_group"},
+		{"larkcli", "oc_another", "assistant_message", "bot", "sa_all"},
+		{"other", "oc_team", "assistant_message", "bot", ""},
+		{"larkcli", "ou_someone", "assistant_message", "bot", ""},
+		{"larkcli", "oc_team", "inbox_reply", "bot", ""},
+		{"larkcli", "oc_team", "inbox_reply", "user", ""},
+	} {
+		g, err := s.messageGrant(ctx, tc.source, tc.target, tc.scenario, tc.identity)
+		if err != nil || (g != nil) != (tc.want != "") || g != nil && g.ID != tc.want {
+			t.Fatalf("scope %+v matched %+v, %v", tc, g, err)
+		}
+	}
+}
+
 func TestOutboundScopeIsStructuredAndConservative(t *testing.T) {
 	grant := messageTestGrant("inbox_reply")
 	if err := checkStandingGrant(grant); err != nil {
@@ -148,13 +187,13 @@ func TestOutboundInboxAutomaticSendAndRevocation(t *testing.T) {
 	if w := serve(h.Service, "DELETE", "/api/v1/assistant/standing-authorizations/sa_messages", ""); w.Code != 200 {
 		t.Fatalf("revoke: %d %s", w.Code, w.Body)
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	it.Agent.State = AgentRunning
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"A later update must wait."}`); err != nil {
 		t.Fatal(err)
 	}
-	if len(c.got) != 1 || currentSuggestion(it) == nil {
+	if len(c.got) != 1 || record.CurrentSuggestion(it) == nil {
 		t.Fatal("revoked grant still sent, or manual draft disappeared")
 	}
 	if grants, err := h.Service.standingForDirectory(ctx, "", "/code/example"); err != nil || len(grants) != 0 {
@@ -190,7 +229,7 @@ func TestOutboundInboxDefaultsAndScopeMismatchesStayManual(t *testing.T) {
 			if _, err := suggestTool(t, h, body); err != nil {
 				t.Fatal(err)
 			}
-			if len(c.got) != 0 || currentSuggestion(it) == nil {
+			if len(c.got) != 0 || record.CurrentSuggestion(it) == nil {
 				t.Fatalf("%s bypassed confirmation", tc)
 			}
 		})
@@ -210,11 +249,11 @@ func TestOutboundHandedOffSuggestionStaysManual(t *testing.T) {
 	}))); err != nil {
 		t.Fatal(err)
 	}
-	h.Service.inbox.mu.Lock()
-	g := currentSuggestion(it)
+	h.Service.inbox.Hold()
+	g := record.CurrentSuggestion(it)
 	waiting := g != nil && g.Conversation != nil && g.Conversation.SessionID == "m1"
 	version := it.SuggestSeq
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	if !waiting || len(c.got) != 0 || len(st.audit) != 0 {
 		t.Fatalf("handed-off reply bypassed confirmation: waiting=%v sends=%+v audit=%+v", waiting, c.got, st.audit)
 	}
@@ -239,9 +278,9 @@ func TestOutboundAutomaticSendFailsClosedWithoutAudit(t *testing.T) {
 	if len(c.got) != 0 {
 		t.Fatal("send escaped without durable audit")
 	}
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
-	a := suggestionAttempt(it, it.SuggestSeq)
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
+	a := record.SuggestionAttempt(it, it.SuggestSeq)
 	if a == nil || a.Status != suggestionFailed || a.Code != assistantwire.CodeInboxSendUnrecorded {
 		t.Fatalf("audit failure should be recorded as unsent: %+v", a)
 	}
@@ -360,16 +399,16 @@ func TestOutboundInboxDuplicateSettlesSentAndFollowUp(t *testing.T) {
 	if len(st.audit) != 1 || !strings.Contains(string(st.audit[0].LetThrough), `"outcome":"already_delivered"`) {
 		t.Fatalf("duplicate lost its audit outcome: %+v", st.audit)
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	if it.Handling.State != HandlingWaiting || it.Agent.SentOf != it.Last || it.Follow == nil ||
-		it.Follow.CheckAt.IsZero() || currentSuggestion(it) != nil {
+		it.Follow.CheckAt.IsZero() || record.CurrentSuggestion(it) != nil {
 		t.Errorf("delivered duplicate lost sent/waiting state: handling=%+v agent=%+v follow=%+v", it.Handling, it.Agent, it.Follow)
 	}
 	kinds := chainKinds(it)
 	if len(kinds) < 2 || kinds[len(kinds)-2] != ChainSent || kinds[len(kinds)-1] != ChainWaiting {
 		t.Errorf("delivered duplicate lost sent/waiting chain: %v", kinds)
 	}
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	st.imu.Lock()
 	raw := append([]byte(nil), st.rows[it.ID]...)
 	st.imu.Unlock()
@@ -405,9 +444,9 @@ func TestOutboundInboxRewordingCannotRetryAnUncertainSend(t *testing.T) {
 	putMessageGrant(t, st, "inbox_reply")
 	c.fail = errors.New("delivery outcome unknown")
 	for _, text := range []string{"First wording.", "A reworded retry."} {
-		h.Service.inbox.mu.Lock()
+		h.Service.inbox.Hold()
 		it.Agent.State = AgentRunning
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Release()
 		body, _ := json.Marshal(map[string]string{"kind": "reply", "text": text})
 		if _, err := suggestTool(t, h, string(body)); err == nil {
 			t.Fatal("uncertain/repeated source-message reply reported success")
@@ -633,8 +672,8 @@ func TestOutboundPendingCardRejectsChangedIdentity(t *testing.T) {
 			}
 			yes := true
 			if _, err := h.Service.Action(ctx, Action{Op: "answer", InteractionID: card.ID,
-				Answer: standingJSON(t, proto.Resolution{Allow: &yes})}); !errors.Is(err, errNotPending) {
-				t.Fatalf("stale sender answer err = %v, want errNotPending", err)
+				Answer: standingJSON(t, proto.Resolution{Allow: &yes})}); !errors.Is(err, cardanswer.ErrNotPending) {
+				t.Fatalf("stale sender answer err = %v, want cardanswer.ErrNotPending", err)
 			}
 			select {
 			case err := <-done:
@@ -707,7 +746,9 @@ func TestOutboundRegistryAndLedgerPersistInDatabase(t *testing.T) {
 	database := taskRecoveryDatabase(t)
 	f := newFakeHub().withMachine()
 	f.answerApp(AppInbox, assistantwire.InboxConfigMethod, func(json.RawMessage) (any, error) { return assistantwire.InboxConfig{}, nil })
-	f.answerApp(AppInbox, assistantwire.InboxOutboundPrepare, func(json.RawMessage) (any, error) { return assistantwire.InboxOutboundPrepareResult{}, nil })
+	f.prepareOutbound = func(context.Context, assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
+		return assistantwire.InboxOutboundPrepareResult{}, nil
+	}
 	f.answerApp(AppInbox, assistantwire.InboxMessagePolicy, func(json.RawMessage) (any, error) { return map[string]bool{"sender_identity": true}, nil })
 	sends := 0
 	f.answerApp(AppInbox, assistantwire.InboxReply, func(raw json.RawMessage) (any, error) {
@@ -1042,7 +1083,7 @@ func TestOutboundMessageSendLearnsBotStandingRuleAndBlocksUserIdentity(t *testin
 			allow := true
 			if _, err := h.Service.Action(ctx, Action{
 				Op: "answer", InteractionID: card.ID,
-				Answer: standingJSON(t, proto.Resolution{Allow: &allow, EditedText: fmt.Sprintf("Owner edited text %d.", i)}),
+				Answer: standingJSON(t, proto.Resolution{Allow: &allow, EditedText: fmt.Sprintf("Owner edited text %d.", i), ApprovedTextSHA256: proto.DraftSHA256(fmt.Sprintf("Owner edited text %d.", i))}),
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -1280,6 +1321,13 @@ func TestOutboundStandingBotGroupReplyVerificationAndFailClosed(t *testing.T) {
 			}
 			return "", false, nil
 		})
+		send := botConn.sendFn
+		botConn.sendFn = func(ctx context.Context, req connector.OutboundSend) (connector.OutboundSendResult, error) {
+			if outboundvoice.AllowsDispatch(ctx, botConn.ID(), req.OptionKey, true) {
+				t.Error("standing grant lost its host-only restriction before dispatch")
+			}
+			return send(ctx, req)
+		}
 		extPlug := &stubSenderConnector{
 			id: "extim", name: "External IM",
 			prepareFn: func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
@@ -1789,12 +1837,9 @@ func TestMessageSendPairedGroupBot(t *testing.T) {
 		t.Run(tc, func(t *testing.T) {
 			f := newFakeHub().withMachine()
 			st := &outboundMemoryStore{inboxMemStore: newInboxMemStore()}
-			s := newTestService(t, f)
-			s.setStore(func() Store { return st })
 			f.answerApp(AppInbox, assistantwire.InboxConfigMethod, func(json.RawMessage) (any, error) { return assistantwire.InboxConfig{}, nil })
-			f.answerApp(AppInbox, assistantwire.InboxOutboundPrepare, func(raw json.RawMessage) (any, error) {
-				var p assistantwire.InboxOutboundPrepareParams
-				if json.Unmarshal(raw, &p) != nil || !p.IncludeGroupBot || p.Target != target || (tc == "exact grant" && p.Connector != "larkcli") {
+			f.prepareOutbound = func(_ context.Context, p assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
+				if !p.IncludeGroupBot || p.Target != target || (tc == "exact grant" && p.Connector != "larkcli") {
 					t.Errorf("unexpected probe: %+v", p)
 				}
 				opts := []assistantwire.InboxOutboundOption{{Key: sender, Connector: "larkcli", OptionKey: key, Label: "Bot", Identity: connectorwire.OutboundIdentityBot, ChatScope: connectorwire.OutboundChatScopeGroup, DispatchTarget: target, ResolvedTarget: target}}
@@ -1808,7 +1853,9 @@ func TestMessageSendPairedGroupBot(t *testing.T) {
 					opts = append(opts, assistantwire.InboxOutboundOption{Key: "lark:user", Connector: "lark", OptionKey: "user", Label: "Me", Identity: connectorwire.OutboundIdentityUser, ChatScope: connectorwire.OutboundChatScopeGroup})
 				}
 				return assistantwire.InboxOutboundPrepareResult{Options: opts, HasCapOutboundSend: true}, nil
-			})
+			}
+			s := newTestService(t, f)
+			s.setStore(func() Store { return st })
 			calls := 0
 			f.answerApp(AppInbox, assistantwire.InboxOutboundSend, func(raw json.RawMessage) (any, error) {
 				var p assistantwire.InboxOutboundSendParams
@@ -1880,13 +1927,11 @@ func TestMessageSendPairedGroupBot(t *testing.T) {
 				want = 1
 			}
 			expectedDefault := proto.SenderKey(sender)
-			if tc == "failed probe" {
-				expectedDefault = "other:bot"
-			}
-			if tc == "user default" {
+			if tc == "user default" || tc == "failed probe" {
 				expectedDefault = ""
 			}
 			if calls != want || len(card.SenderOptions) != 2 || card.DefaultSender != expectedDefault ||
+				tc == "failed probe" && (card.SenderOptions[0].Key != "other:bot" || card.SenderOptions[0].Disabled) ||
 				tc == "private" && !card.Private || tc == "strict lint" && (card.LintReport == nil || len(card.LintReport.HardBlocks) == 0) {
 				t.Fatalf("calls=%d card=%+v", calls, card)
 			}

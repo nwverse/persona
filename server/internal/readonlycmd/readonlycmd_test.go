@@ -32,6 +32,12 @@ func TestSafeClassifier(t *testing.T) {
 		{"git grep -o only-matching", `git grep -o 'foo.*bar'`},
 		{"git grep -no bundled only-matching", `git grep -no 'end$' server/internal/assistant`},
 		{"git grep -oe bundled pattern", `git grep -oe '\bfunc\b' server/internal/assistant`},
+		{"git grep -- regex pattern", `git grep -n -- '\bfunc\b' server/internal/assistant`},
+		{"git grep -- dollar pattern", `git grep -- 'end$' server/internal/assistant`},
+		{"git grep -- traversal-like pattern", `git grep -- '../' server/internal/assistant`},
+		{"git grep -- credential-like pattern", `git grep -- '.env' server/internal/assistant`},
+		{"git grep -- dash pattern", `git grep -n -- '-e' server/internal/assistant`},
+		{"git grep -- dash pattern with path separator", `git grep -n -- '-e' -- server/internal/assistant`},
 		{"git log -G space-separated regex", `git log -n 5 -G '\bfunc\b'`},
 		{"git diff -G space-separated dollar regex", `git diff -G 'error$' HEAD~1`},
 		{"git show -S space-separated dollar string", `git show -S '$PATH' HEAD`},
@@ -139,6 +145,11 @@ func TestSafeClassifier(t *testing.T) {
 		{"git grep -nO bundle", `git grep -nO 'sh -c id' package`},
 		{"git grep -oO bundle", `git grep -oO 'sh -c id' package`},
 		{"git grep -o outside path", `git grep -o foo /etc/passwd`},
+		{"git grep -e pattern -- credential path", `git grep -e foo -- .env`},
+		{"git grep positional pattern -- credential path", `git grep foo -- .env`},
+		{"git grep -- pattern then credential path", `git grep -- foo .env`},
+		{"git grep -- pattern -- credential path", `git grep -- '-e' -- .env`},
+		{"git grep -- pattern then outside path", `git grep -- '-e' /etc/passwd`},
 		{"git diff -o separate", `git diff -o patch.diff`},
 		{"git log -G missing value", `git log -G`},
 		{"git diff -S missing value", `git diff -S`},
@@ -1333,6 +1344,12 @@ func TestReadonlyCmdCLIQueriesFalsePositives(t *testing.T) {
 		`yq -o=json '.name' config.yaml`,
 		`yq -r -M '.items[0]' config.yaml`,
 		`cat config.yaml | yq -o json -P '.name'`,
+		`cat config.yaml | yq '.name' -r`,
+		`cat config.yaml | yq '.items[0]' -o json`,
+		`yq '.items[0]' config.yaml -o json`,
+		`yq '.name' config.yaml -r -P -I 2`,
+		`yq eval '.metadata' deploy.yaml --output-format=json`,
+		`yq -p json '.name' data.json -o yaml`,
 		`tree --inodes --device --nolinks -L 2 src`,
 	} {
 		raw, _ := json.Marshal(map[string]string{"command": cmd})
@@ -1357,6 +1374,10 @@ func TestReadonlyCmdCLIQueriesFalsePositives(t *testing.T) {
 		`ps --sort -E`,
 		`ps auxef`,
 		`yq -i '.name' config.yaml`,
+		`yq '.name' config.yaml -i`,
+		`yq '.name' config.yaml --inplace`,
+		`yq '.name' config.yaml -o=shell`,
+		`yq '.name' .env -o json`,
 		`yq -o=shell '.name' config.yaml`,
 		`yq -o=json '.name' .env`,
 		`yq -o=json '.name' ../.env`,
@@ -1443,7 +1464,8 @@ func TestReadonlyCmdGitRangeDiffFalsePositives(t *testing.T) {
 		`git range-diff origin/main..old origin/main..new`,
 		`git range-diff --dual-color --creation-factor=60 A...B`,
 		`git range-diff --creation-factor 60 --left-only A..B C..D`,
-		`git range-diff --diff-merges remerge --no-dual-color A...B`,
+		`git range-diff --diff-merges first-parent --no-dual-color A...B`,
+		`git range-diff --diff-merges=combined A...B`,
 		`git range-diff --word-diff-regex '[a-z]+' A...B -- src/`,
 	} {
 		raw, _ := json.Marshal(map[string]string{"command": cmd})
@@ -1462,12 +1484,23 @@ func TestReadonlyCmdGitRangeDiffFalsePositives(t *testing.T) {
 		`git range-diff -o /tmp/out A...B`,
 		`git range-diff --creation-factor`,
 		`git range-diff --diff-merges`,
+		`git range-diff --remerge-diff A...B`,
+		`git range-diff --no-dual-color --remerge-diff A...B`,
+		`git range-diff --diff-merges remerge --no-dual-color A...B`,
+		`git range-diff --diff-merges=remerge A...B`,
+		`git range-diff --diff-merges r A...B`,
+		`git range-diff --diff-merges=r A...B`,
+		`git range-diff --diff-merges= A...B`,
+		`git range-diff --diff-merges=unknown A...B`,
 		`git range-diff A..B C..D -- .env`,
 		`git range-diff A..B C..D -- ~/.ssh/id_rsa`,
 	} {
 		raw, _ := json.Marshal(map[string]string{"command": cmd})
 		if Safe(raw, cwd) {
-			t.Errorf("expected unsafe command to be blocked: %q", cmd)
+			t.Errorf("expected unsafe command to be blocked by Safe: %q", cmd)
+		}
+		if res := EvaluateForDispatch(raw, cwd, nil); res.Allowed {
+			t.Errorf("expected unsafe command to be blocked by EvaluateForDispatch: %q", cmd)
 		}
 	}
 }
@@ -1596,6 +1629,12 @@ func TestReadonlyCmdJqPsDockerKubeFalsePositives(t *testing.T) {
 		`cat data.json | jq --seq '.name'`,
 		`cat data.json | jq --stream '.'`,
 		`jq --stream-errors '.name' data.json`,
+		`jq '.items[0]' data.json -r`,
+		`jq '.name' a.json b.json -c -S`,
+		`jq '.items[] | select(.id == $id)' data.json --arg id 42 --raw-output`,
+		`cat data.json | jq -r '.name' -`,
+		`cat data.json | jq '.name' - -r`,
+		`jq -r '.name' data.json -`,
 		`ps --ppid 1234 -o pid,comm`,
 		`ps --user=alice --no-headers`,
 		`ps --group staff -o pid,comm`,
@@ -1626,6 +1665,13 @@ func TestReadonlyCmdJqPsDockerKubeFalsePositives(t *testing.T) {
 
 	for _, cmd := range []string{
 		`cat data.json | jq --indent=2 '.'`,
+		`jq '.name' .env -r`,
+		`jq '.name' ../.env -r`,
+		`jq '.name' data.json -f script.jq`,
+		`jq '.name' data.json --rawfile x /etc/passwd`,
+		`jq '.name' data.json --arg ENV 1`,
+		`jq -r -`,
+		`jq '.name' -- .env`,
 		`ps -Ce nginx`,
 		`docker container rm web`,
 		`docker compose -f compose.yml ps`,
@@ -1670,6 +1716,7 @@ func TestReadonlyCmdFdStringsGoTreeColumnFalsePositives(t *testing.T) {
 		`go version -m -v bin/server`,
 		`go doc --help`,
 		`go help test`,
+		`go mod verify`,
 		`tree -F src`,
 		`tree -aF -L 2 src`,
 		`tree -J -L 2 src`,
@@ -1717,6 +1764,10 @@ func TestReadonlyCmdFdStringsGoTreeColumnFalsePositives(t *testing.T) {
 		`go version -m ../.env`,
 		`go run main.go`,
 		`go test ./...`,
+		`go mod tidy`,
+		`go mod download`,
+		`go mod verify extra`,
+		`go mod edit -go=1.24`,
 		`tree -F ../.env`,
 		`tree -Fo out.txt src`,
 		`tree -Fl src`,
@@ -2019,6 +2070,65 @@ func TestGrepAndFileToolLongValueFlagAbbreviations(t *testing.T) {
 		}
 		if res := EvaluateForDispatch(raw, cwd, nil); !res.Allowed {
 			t.Errorf("EvaluateForDispatch rejected valid read-only command %q: %+v", cmd, res)
+		}
+	}
+}
+
+func TestReadonlyChecksumCheckRejectsStdin(t *testing.T) {
+	cwd := t.TempDir()
+	for _, f := range []string{"README.md", "checksums.txt"} {
+		if err := os.WriteFile(filepath.Join(cwd, f), []byte("ok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Stdin check mode lets a read-only pipeline feed arbitrary paths (including
+	// protected credential files) to checksum tools without policy.readPath checks.
+	for _, cmd := range []string{
+		`printf '0000  .env\n' | sha256sum -c`,
+		`echo '0000  .env' | sha256sum --check`,
+		`echo '0000  .env' | sha256sum -c -`,
+		`echo '0000  .env' | sha256sum -bc`,
+		`echo '0000  .env' | shasum -a 256 -c`,
+		`echo '0000  .env' | shasum -a 256 --check -`,
+		`echo '0000  .env' | md5sum -c`,
+		`echo '0000  .env' | b2sum --check`,
+		`cat checksums.txt | sha256sum -c`,
+		`cat checksums.txt | sha256sum --check -`,
+		`sha256sum -c`,
+		`sha256sum --check`,
+		`sha256sum -c -`,
+		`sha256sum -c -- -`,
+		`sha256sum -c checksums.txt -`,
+		`sha256sum -c < checksums.txt`,
+		`shasum -a 256 -c < checksums.txt`,
+		`md5sum --check < checksums.txt`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("Safe allowed stdin checksum check command: %q", cmd)
+		}
+		if res := EvaluateForDispatch(raw, cwd, nil); res.Allowed {
+			t.Errorf("EvaluateForDispatch allowed stdin checksum check command: %q", cmd)
+		}
+	}
+
+	// Explicit file -c/--check and non-check stdin hashing remain allowed.
+	for _, cmd := range []string{
+		`sha256sum -c checksums.txt`,
+		`sha256sum --check checksums.txt`,
+		`shasum -a 256 -c checksums.txt`,
+		`cat README.md | sha256sum`,
+		`cat README.md | sha256sum -`,
+		`cat README.md | sha256sum -b -`,
+		`cat README.md | shasum -a 256`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("Safe rejected valid checksum command: %q", cmd)
+		}
+		if res := EvaluateForDispatch(raw, cwd, nil); !res.Allowed {
+			t.Errorf("EvaluateForDispatch rejected valid checksum command %q: %+v", cmd, res)
 		}
 	}
 }

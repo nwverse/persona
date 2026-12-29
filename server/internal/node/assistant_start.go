@@ -3,7 +3,6 @@ package node
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,12 +12,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -193,93 +190,42 @@ func (n *Node) spawnAssistantWith(id, cwd, launcher string, resume, spare bool, 
 	return n.spawnClaudeWith(id, cwd, launcher, resume, spare, round, options...)
 }
 
-// claudeAssistantMCPAndTools are a conversation's --mcp-config and tool permission flags.
-func (n *Node) claudeAssistantMCPAndTools(id, cwd string, legacyMCP bool) []string {
-	return n.claudeAssistantMCPAndToolsFor(id, cwd, legacyMCP, "")
-}
-
-// claudeAssistantMCPAndToolsFor is claudeAssistantMCPAndTools for a process with tool set toolSet ("" the assistant's
-// own): a supervision round (roundToolSet) mounts only Persona's server, which asks the manager for the round's tools,
-// with no extension or other MCP server (--strict-mcp-config) and only the built-ins roundBuiltinTools.
-func (n *Node) claudeAssistantMCPAndToolsFor(id, cwd string, legacyMCP bool, toolSet string) []string {
-	flags, _ := n.claudeAssistantMCPFlags(id, cwd, legacyMCP, toolSet, n.assistantOrigin(id) == originInbox, n.preparedMCPMounts(cwd), false)
-	return flags
-}
-
 // visitorMCPAndTools returns the isolated MCP and tool flags for a visitor-tree conversation: Persona's MCP server
 // alone with --strict-mcp-config, no built-in tools (--tools ""), and only Persona MCP tools allowed.
-func (n *Node) visitorMCPAndTools(id string, legacyMCP bool) []string {
-	return nodekit.VisitorMCPFlags(n.bin, nodekit.AssistantMCPEnv(id, n.dir), n.assistantTools(legacyMCP), legacyMCP)
+func (n *Node) visitorMCPAndTools(id string) []string {
+	return nodekit.VisitorMCPFlags(n.bin, nodekit.AssistantMCPEnv(id, n.dir), n.assistantTools())
 }
 
 // claudeAssistantMCPFlags: direct is a conversation under the direct prompt profile (direct_prompt.go): Claude Code's
 // whole built-in tool set in place of the assistant's list. A guest, a supervision round and an Inbox conversation keep
 // theirs; the MCP servers, permission and deny rules are the same.
-func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet string, inbox bool, mounts assistantwire.AssistantMCPMounts, direct bool) ([]string, bool) {
+func (n *Node) claudeAssistantMCPFlags(id, cwd string, toolSet string, inbox bool, mounts assistantwire.AssistantMCPMounts, direct bool) ([]string, bool) {
 	if isGuest, _, kind, guestTools, _ := n.guestSessionInfo(id, cwd); isGuest { // assistant_guest.go: nothing else of the below
 		st, _ := n.state.get(id)
-		return n.guestMCPAndTools(id, kind, guestTools, meetingWebReadAllowed(kind, st.GuestWebRead), legacyMCP), false
+		return nodekit.GuestMCPFlags(n.bin, nodekit.AssistantMCPEnv(id, n.dir), kind,
+			meetingGuestDefaultBuiltinTools, meetingGuestWebReadBuiltinTools, guestTools,
+			meetingWebReadAllowed(kind, st.GuestWebRead), kind == guestMeeting), false
 	}
 	if n.isVisitorSession(id) {
-		return n.visitorMCPAndTools(id, legacyMCP), false
+		return n.visitorMCPAndTools(id), false
 	}
-	// Per-process MCP config: the assistant-only tools (ask_user, agents_*, lark_*…) and the conversation they act for.
-	env := nodekit.AssistantMCPEnv(id, n.dir)
-	if toolSet != "" {
-		env["PERSONA_TOOL_SET"] = toolSet
-	}
-	servers := map[string]any{"persona": map[string]any{
-		"command": n.bin, "args": []string{"mcp"}, "env": env,
-	}}
-	// The extensions' MCP servers whose command is on this machine (assistant_mcp.go).
-	var allow, deny []string
-	var privateConfig bool
-	builtins := assistantBuiltinTools
 	inbox = toolSet == "" && inbox
+	builtins := assistantBuiltinTools
+	var extensions []proto.AssistantMCPServer
+	var inboxRead, inboxDeny []string
 	if toolSet == "" {
 		if inbox {
 			builtins = assistantInboxBuiltinTools
+			inboxRead, inboxDeny = n.inboxReadRules(), n.inboxSecretDenyRules() // inbox_policy.go
 		} else if direct {
 			builtins = directBuiltinTools
 		}
-		extensions := n.assistantLark(context.Background()).MCPServers
-		var extra map[string]any
-		extra, allow, deny = nodeassistant.MCPServers(nodeassistant.ExtensionMCPMounts(extensions, mounts.ExtensionPins))
-		for name, s := range extra {
-			servers[name] = s
-		}
-		if !inbox {
-			privateConfig = nodeassistant.AddCustomMCPMounts(servers, mounts.Servers, extensions)
-		}
+		extensions = n.assistantLark(context.Background()).MCPServers // assistant_mcp.go
 	} else {
 		builtins = roundBuiltinTools
 	}
-	builtins = claudeShellBuiltins(runtime.GOOS, builtins)
-	mcp, _ := json.Marshal(map[string]any{"mcpServers": compat.MCPRegistrationServers(servers, legacyMCP)})
-	if inbox {
-		// Local Read is investigation. Network, shell and mutation tools keep their normal permission flow. Credential
-		// denies are appended below as individual arguments, after the legacy comma-joined MCP rules.
-		allow = append(allow, "Read")
-		allow = append(allow, n.inboxReadRules()...) // inbox_policy.go
-	}
-	allow = append(allow, nodeassistant.HealthReportRules(cwd)...)
-	toolFlags := []string{"--mcp-config", string(mcp), "--allowedTools", strings.Join(append([]string{n.assistantTools(legacyMCP)}, allow...), ","), "--tools", builtins}
-	if toolSet != "" {
-		toolFlags = append(toolFlags, "--strict-mcp-config")
-	}
-	// One --disallowedTools with a word per rule (it takes several, up to the next flag): a path may hold a comma.
-	if len(deny) > 0 {
-		deny = []string{strings.Join(deny, ",")}
-	}
-	if inbox {
-		deny = append(deny, n.inboxSecretDenyRules()...)
-	}
-	deny = append(deny, n.healthDenyRules(cwd)...)                  // healthdeny.go
-	deny = append(deny, nodeassistant.SpaceSystemDenyRules(cwd)...) // Space system files stay manager-owned (#29846)
-	if len(deny) > 0 {
-		toolFlags = append(toolFlags, append([]string{"--disallowedTools"}, deny...)...)
-	}
-	return toolFlags, privateConfig
+	return nodeassistant.BuildClaudeMCPFlags(n.bin, n.dir, id, cwd, toolSet, inbox, mounts,
+		builtins, n.assistantTools(), extensions, inboxRead, inboxDeny, n.healthDenyRules(cwd)) // healthdeny.go
 }
 
 func claudeShellBuiltins(goos, tools string) string { return nodekit.ClaudeShellBuiltins(goos, tools) }
@@ -516,10 +462,6 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	if hooks != "" {
 		args = append(args, "--plugin-dir", hooks)
 	}
-	// Snapshot the connection capability once for the MCP config and its permission lists. Historical tool_use
-	// blocks under the old namespace remain valid on a resume with only Persona offered (verified on Claude Code 2.1.322);
-	// an old hub that still addresses the legacy namespace keeps the alias.
-	legacyMCP := !n.hubSupportsPersonaContracts()
 	// The no-ask rules' key from the same state the rules below come from (assistantTools), before anything later in
 	// the start syncs the skills: a copy that sync repairs then changes the key, and the next message starts again with
 	// the rule (instructionsStale). A guest gets none of those rules.
@@ -533,14 +475,12 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	privateMCP := false
 	if execution.TurnResumeToolsDisabled {
 		args = append(args, turnresume.ClaudeToolArgs()...)
-	} else if visitor {
-		args = append(args, n.visitorMCPAndTools(id, legacyMCP)...)
-	} else if router {
-		args = append(args, nodekit.RouterMCPFlags(n.bin, nodekit.AssistantMCPEnv(id, n.dir), n.assistantTools(legacyMCP), legacyMCP)...)
+	} else if visitor || router {
+		args = append(args, n.visitorMCPAndTools(id)...)
 	} else {
 		mounts = n.preparedMCPMounts(cwd)
 		var mcpFlags []string
-		mcpFlags, privateMCP = n.claudeAssistantMCPFlags(id, cwd, legacyMCP, round.toolSet, procOrigin == originInbox, mounts, compaction.direct)
+		mcpFlags, privateMCP = n.claudeAssistantMCPFlags(id, cwd, round.toolSet, procOrigin == originInbox, mounts, compaction.direct)
 		args = append(args, mcpFlags...)
 	}
 	model := resolvedModel
@@ -565,13 +505,13 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	// start that cannot tell where its requests go gets nothing: Claude Code decides, as before #7371. A value the
 	// node inherited never reaches claude.
 	startEnv := []string{"PERSONA_ASSISTANT=1"}
-	if procOrigin == originInbox || visitor || (oneMemory(cwd) && n.assistantLark(context.Background()).AutoMemoryOff) {
+	if procOrigin == originInbox || visitor || n.localMemoryOff(context.Background(), cwd) {
 		startEnv = append(startEnv, "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1")
 	}
 	if toolSearch.env != "" {
 		startEnv = append(startEnv, toolSearchEnv+"="+toolSearch.env)
 	}
-	env := identity.Environment(withoutEnv(os.Environ(), []string{toolSearchEnv, categoriesEnv}), append(startEnv, compaction.env()...)...)
+	env := identity.Environment(withoutEnv(os.Environ(), []string{toolSearchEnv, categoriesEnv, categoriesFileEnv}), append(startEnv, compaction.env()...)...)
 	env = n.claudeProcessEnv(env, configDir)
 	if cacheProxy != nil {
 		env = identity.Environment(env,
@@ -585,7 +525,11 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	if !isolated {
 		gateEnv, releaseGates = n.assistantLarkEnv(cwd, id) // its addresses at the gate proxy go with the process
 	}
-	categories := categoriesFromEnv(gateEnv)
+	categories, categoriesFile := categoriesFromEnv(gateEnv), ""
+	if !isolated && !proto.IsExternalLauncher(launcher) {
+		categoriesFile = nodeassistant.NewCategoriesFile(n.dir, categories.value, categories.known)
+		gateEnv = append(gateEnv, categoriesFileEnv+"="+categoriesFile) // "" when it could not be made: a change needs a new process
+	}
 	cleanupMCP := func() {}
 	cleanupAdapter := func() {}
 	started := false
@@ -594,6 +538,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 			cleanupMCP()
 			cleanupAdapter()
 			releaseGates()
+			nodeassistant.RemoveCategoriesFile(categoriesFile)
 		}
 	}()
 	if runner != nil {
@@ -696,9 +641,9 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	// Effort is deliberately unconfirmed here: --effort cannot express auto and
 	// launcher environment/policy can override a flag. syncAssistantModes must
 	// receive its ACK before the user's first input, just as for live changes.
-	p := &assistantProc{fixedEffort: fixedEffort, runner: runner, cacheProxy: cacheProxy, id: id, agent: "claude", launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), exitDone: make(chan struct{}), ready: make(chan struct{}),
+	p := &assistantProc{fixedEffort: fixedEffort, runner: runner, cacheProxy: cacheProxy, id: id, agent: "claude", launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), cleaned: make(chan struct{}), exitDone: make(chan struct{}), ready: make(chan struct{}),
 		stderrDone: make(chan struct{}), stdoutDone: nodekit.NewDoneOnce(), born: time.Now(), lastActive: time.Now(), mode: startMode, canBypass: startMode == proto.ModeBypass, model: processExecution, fingerprint: n.executionFingerprint(launcher, processExecution), procKey: procKey,
-		catalogDigest: catalog, noAskSkills: noAskSkills, noAsk: noAsk, personaMCPOnly: !legacyMCP, categories: categories, guest: guest, visitor: visitor, direct: compaction.direct, origin: procOrigin, compactIdleAt: compaction.idle(), declaredWindow: compaction.declared(),
+		catalogDigest: catalog, noAskSkills: noAskSkills, noAsk: noAsk, categories: categories, categoriesFile: categoriesFile, guest: guest, visitor: visitor, direct: compaction.direct, origin: procOrigin, compactIdleAt: compaction.idle(), declaredWindow: compaction.declared(),
 		writeLaunchPolicy: writePolicy,
 		mcpRevision:       mounts.Revision,
 		round:             round.anchor != "" && !round.rewind, requireInit: round.anchor != "", toolSet: round.toolSet, toolSearch: toolSearch, endpoint: compaction.endpoint, tui: tui, inputJournal: inputJournal, tuiNote: tuiNote,
@@ -709,6 +654,9 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	}
 	if tui {
 		p.mode, p.effort = tuiMode, tuiEffort // its start flags: nothing to set by control request (syncAssistantModes)
+	}
+	if !guest && !execution.TurnResumeToolsDisabled && !tui && !proto.IsExternalLauncher(launcher) {
+		p.mcpStartup.Arm(n.logf)
 	}
 	local, isLocal := n.managedLauncher(launcher)
 	isLocal = isLocal && local.Local && !tui
@@ -777,19 +725,19 @@ func (n *Node) watchClaudeExit(p *assistantProc, cmd *exec.Cmd, cacheProxy assis
 	cleanupMCP()
 	cleanupAdapter()
 	releaseGates()
-	liveAssistants.Delete(p)
-	close(p.exited)
+	nodeassistant.RemoveCategoriesFile(p.categoriesFile)
+	nodeassistant.ReportExit(p.exited, p.cleaned, p.runner.cleanupDone(), func() { liveAssistants.Delete(p) })
 	n.retireAuthority(true, p, false) // kept by a handover while its group was being swept
 	if wasSpare {
 		return
 	}
 	if recovery != nil {
-		owner.finishAssistantRecoveryOnExit(p, recovery)
+		owner.finishAssistantRecoveryOnExit(p, recovery, waitErr)
 		return
 	}
 	o := p.ownerOr(owner)
 	o.recordAssistantExitError(id, p, waitErr)
-	o.emitDelta(id, "")
+	o.emitLive(p, "")
 	o.notifySessions()
 	p.mu.Lock()
 	pending := p.tui || p.round // a supervision round runs without the bridge that replays what waits
@@ -855,11 +803,6 @@ func (n *Node) awaitLocalLauncher(ctx context.Context, p *assistantProc, resume 
 
 // assistantStopWait bounds the wait for a stopped process to be reaped: stop gives a shell this long before SIGKILL.
 const assistantStopWait = 7 * time.Second
-
-// stderrLines are the last lines the process printed on stderr.
-func (p *assistantProc) stderrLines() []string {
-	return nodeassistant.StderrLines(w123StartProc{p})
-}
 
 // checkFirstTurn is the turn error of a local launcher's new conversation whose first turn, which ended well, left no
 // record in the chosen directory: its script sends Claude Code elsewhere, so Persona could neither show nor resume it.

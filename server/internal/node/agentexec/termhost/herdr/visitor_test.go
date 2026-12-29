@@ -39,19 +39,20 @@ func (stubVisitorBuildDeps) AgentCommand(cmd string, _ func(string) string, _ ..
 func (stubVisitorBuildDeps) AgentStartCommand(cmd string, _ func(string) string, _ ...string) string {
 	return cmd
 }
-func (stubVisitorBuildDeps) RestoreShells(string) []string        { return []string{"/bin/sh"} }
-func (stubVisitorBuildDeps) PaneShell() string                    { return "/bin/sh" }
-func (stubVisitorBuildDeps) PSPane(...string) bool                { return false }
-func (stubVisitorBuildDeps) ValidModes(string, string) error      { return nil }
-func (stubVisitorBuildDeps) ModeFlags(mode, effort string) string { return ModeFlags(mode, effort) }
-func (stubVisitorBuildDeps) PlanThenFlags(string, string) string  { return "" }
-func (stubVisitorBuildDeps) OmpKnownFile(string) string           { return "" }
+func (stubVisitorBuildDeps) RestoreShells(string) []string       { return []string{"/bin/sh"} }
+func (stubVisitorBuildDeps) PaneShell() string                   { return "/bin/sh" }
+func (stubVisitorBuildDeps) PSPane(...string) bool               { return false }
+func (stubVisitorBuildDeps) ValidModes(string, string) error     { return nil }
+func (stubVisitorBuildDeps) PlanThenFlags(string, string) string { return "" }
+func (stubVisitorBuildDeps) OmpKnownFile(string) string          { return "" }
 func (stubVisitorBuildDeps) LocalInvocation(program string, q func(string) string) string {
 	return q(program)
 }
-func (stubVisitorBuildDeps) CodexLauncher(name string, q func(string) string) string { return q(name) }
-func (stubVisitorBuildDeps) CodexTaskFlags(string, func(string) string) string       { return "" }
-func (stubVisitorBuildDeps) WorkAgent(string) (string, string, bool)                 { return "", "", false }
+func (stubVisitorBuildDeps) CodexLauncher(spec Launch, q func(string) string) string {
+	return q(spec.Launcher)
+}
+func (stubVisitorBuildDeps) CodexTaskFlags(string, func(string) string) string { return "" }
+func (stubVisitorBuildDeps) WorkAgent(string) (string, string, bool)           { return "", "", false }
 func (stubVisitorBuildDeps) WorkAgentCommand(string, string, string, string, string) string {
 	return ""
 }

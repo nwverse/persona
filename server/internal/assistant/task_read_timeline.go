@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/events"
 	"github.com/nwverse/persona/server/internal/assistant/task/events/eventsadapt"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
@@ -19,10 +20,11 @@ import (
 
 func (s *Service) readTaskTimeline(w http.ResponseWriter, r *http.Request) {
 	ctx, id := r.Context(), r.PathValue("id")
-	if !s.todosReadable(ctx, w) {
+	t, found, err := s.todo(ctx, id)
+	if err != nil {
+		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
 		return
 	}
-	t, found := s.todoNow(id)
 	if !found {
 		writeTaskNotFound(w)
 		return
@@ -77,10 +79,10 @@ func (s *Service) taskTimeline(ctx context.Context, t Todo, includeLineage, forE
 				continue
 			}
 			switch entry.Kind {
-			case briefEventDispatch:
+			case briefs.EventDispatch:
 				record(events.KindStarted(), entry.At)
 				started = true
-			case briefEventCompletion:
+			case briefs.EventCompletion:
 				record(events.KindDelivered(), entry.At)
 				delivered = true
 			}

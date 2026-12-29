@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/orcart"
@@ -17,7 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The manager update inventory with Orca among the hosts (#17049): Orca's update read (hostorca_update.go) against a
+// The manager update inventory with Orca among the hosts (#17049): Orca's update read (hostorca_launch.go) against a
 // fake Orca runtime and a fake process table. No test here talks to a real Orca.
 
 // orcaUpdateFixture is an update inventory node whose hosts are Orca (plus extra), on a fake runtime with no
@@ -93,7 +94,7 @@ func TestOrcaUpdateInventoryCoversRemoteCodex(t *testing.T) {
 			o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "codex"))
 			o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 				orcarttest.Agent("tab1:leaf1", "codex", "done")))
-			procs.set("tab1:leaf1", orcaProc{pid: 120, agent: "codex"}, orcaProc{pid: 123, agent: "codex"}) // npm's wrapper, then codex
+			procs.set("tab1:leaf1", orca.NewProc(120, "codex", "", time.Time{}, ""), orca.NewProc(123, "codex", "", time.Time{}, "")) // npm's wrapper, then codex
 			argv := map[string][]string{
 				"subcommand":           {"/usr/bin/codex", "resume", "--remote", c.spec.Endpoint, remoteRaw},
 				"global":               {"codex", "--remote", c.spec.Endpoint, "resume", remoteRaw},
@@ -139,13 +140,13 @@ func TestOrcaUpdateInventoryRefusesWhatItCannotCover(t *testing.T) {
 			n.codices.mu.Unlock()
 			o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "codex"))
 			trees := []map[string]any{orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x")}
-			procs.set("tab1:leaf1", orcaProc{pid: 123, agent: "codex"})
+			procs.set("tab1:leaf1", orca.NewProc(123, "codex", "", time.Time{}, ""))
 			bound := []string{"codex", "--remote", c.spec.Endpoint, "resume", remoteRaw}
 			argv := map[int][]string{123: bound}
 			p := doctor.UpdateProcess{PID: 123, Signature: strings.Repeat("b", 64), RemoteEndpoint: c.spec.Endpoint, RemoteThread: remoteRaw}
 			switch name {
 			case "claude":
-				procs.set("tab1:leaf1", orcaProc{pid: 123, agent: "claude"})
+				procs.set("tab1:leaf1", orca.NewProc(123, "claude", "", time.Time{}, ""))
 				p = doctor.UpdateProcess{PID: 123, Signature: strings.Repeat("b", 64)}
 			case "local-codex":
 				argv[123] = []string{"codex", "--no-daemon"}
@@ -153,7 +154,7 @@ func TestOrcaUpdateInventoryRefusesWhatItCannotCover(t *testing.T) {
 			case "argv-unreadable":
 				delete(argv, 123)
 			case "two-threads":
-				procs.set("tab1:leaf1", orcaProc{pid: 123, agent: "codex"}, orcaProc{pid: 124, agent: "codex"})
+				procs.set("tab1:leaf1", orca.NewProc(123, "codex", "", time.Time{}, ""), orca.NewProc(124, "codex", "", time.Time{}, ""))
 				argv[124] = []string{"codex", "--remote", c.spec.Endpoint, "resume", remoteOther}
 			case "chat":
 				trees[0] = orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",

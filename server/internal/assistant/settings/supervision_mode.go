@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -67,6 +68,7 @@ type PreparedReversible[S any] struct {
 	current     func(S) any
 	assign      func(*S) error
 	applied     string
+	customSave  func(context.Context) (string, error)
 	afterSave   func(context.Context)
 	restoreArgs json.RawMessage
 }
@@ -74,10 +76,13 @@ type PreparedReversible[S any] struct {
 // PreparedChange is the package-independent result of validating a setting.
 // A nil Apply means the setting was unchanged.
 type PreparedChange[S any] struct {
-	summary    string
-	cardText   func(i18n.Lang) string
-	apply      func(context.Context) (string, error)
-	reversible *PreparedReversible[S]
+	summary             string
+	cardText            func(i18n.Lang) string
+	apply               func(context.Context) (string, error)
+	reversible          *PreparedReversible[S]
+	applyChecksProposal bool
+	layoutRestore       json.RawMessage
+	stage               func(*BatchRows) error
 }
 
 // Summary returns the unchanged or applied summary.
@@ -91,6 +96,15 @@ func (c PreparedChange[S]) ApplyFunc() func(context.Context) (string, error) { r
 
 // ReversibleImage returns the restore image.
 func (c PreparedChange[S]) ReversibleImage() *PreparedReversible[S] { return c.reversible }
+
+// ApplyChecksProposal reports whether Apply verifies its own prepared state and revision.
+func (c PreparedChange[S]) ApplyChecksProposal() bool { return c.applyChecksProposal }
+
+// LayoutRestore returns the optional revision-bound layout restore payload.
+func (c PreparedChange[S]) LayoutRestore() json.RawMessage { return c.layoutRestore }
+
+// StageFunc returns the optional batch staging callback.
+func (c PreparedChange[S]) StageFunc() func(*BatchRows) error { return c.stage }
 
 // Before returns the previous value.
 func (r *PreparedReversible[S]) Before() any { return r.before }
@@ -118,6 +132,11 @@ func (r *PreparedReversible[S]) Assign() func(*S) error { return r.assign }
 
 // Applied returns the applied confirmation text.
 func (r *PreparedReversible[S]) Applied() string { return r.applied }
+
+// CustomSave returns the optional custom save closure for an automatic edit.
+func (r *PreparedReversible[S]) CustomSave() func(context.Context) (string, error) {
+	return r.customSave
+}
 
 // AfterSave returns the post-save side effect.
 func (r *PreparedReversible[S]) AfterSave() func(context.Context) { return r.afterSave }
@@ -360,4 +379,16 @@ func contains(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// IndependentSince marks the first deliberate opt-in on a supporting manager.
+// Replaying a sparse settings write must not move the boundary past in-flight work.
+func IndependentSince(previous *bool, since *time.Time, main bool, now time.Time) *time.Time {
+	if main {
+		return nil
+	}
+	if previous != nil && !*previous && since != nil && !since.IsZero() {
+		return since
+	}
+	return &now
 }

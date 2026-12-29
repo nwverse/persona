@@ -22,7 +22,14 @@ type Conversation struct {
 	Updated time.Time // its last activity
 	Origin  string    // hub conversation origin: user, channel, extension, spawned, task…
 	Space   string    // assistant space slug ("": main space, "health", "finance"…)
+
+	probed      []Turn    // in-memory turns fetched during Stage-1 probing; omitted from JSON
+	probedStart time.Time // inclusive lower bound of probed turns
+	probedEnd   time.Time // exclusive upper bound of probed turns (from kbsrc.ObservedUntil)
+	unverified  bool      // probe timed out or errored; Day() checks hasRealUserTurn
 }
+
+var maxProbedBytes = 32 << 20
 
 // Reader is where the conversations come from: the hub (assistant.read, nwverse/persona#1292) or, offline, a copy of
 // the assistant's transcripts. Both give only words: the user's messages and the assistant's replies, in time order.
@@ -40,16 +47,19 @@ var ErrNoAccess = errors.New("no access to the assistant's conversations")
 // ErrAway: the assistant (its manager or its computer) is not connected now; try again on the next run.
 var ErrAway = errors.New("the assistant is away")
 
+// errListIncomplete marks a partial assistant.conversations listing where later pages were not fetched.
+var errListIncomplete = errors.New("conversation list incomplete")
+
 // ErrReadRefused: the hub explicitly refused reading a single conversation's messages (for example,
 // bad_request for a non-root physical segment of a logical conversation, forbidden/permission_denied,
 // refused, conversation_deleted, or not_found). Aliases kbsrc.ErrReadRefused so callers can match either.
 var ErrReadRefused = kbsrc.ErrReadRefused
 
-// Origins of a conversation opened directly by the user: in the app, with a channel's /new, or from a space
-// extension (space-conversations). Spawned supervisor conversations and space-tagged interactive task conversations
-// (such as health workout debriefs) are additionally admitted when they contain genuine human RoleUser turns,
-// filtering out pure automated relays and task templates.
-var userOrigins = []string{"user", "channel", "extension"}
+// Origins of a conversation opened directly by the user: in the app or with a channel's /new.
+// Extension-opened conversations ("extension") are excluded because extension scripts/prompts are not direct owner chat.
+// Spawned supervisor conversations and space-tagged interactive task conversations (such as health workout debriefs)
+// are additionally admitted when they contain genuine human RoleUser turns, filtering out pure automated relays and task templates.
+var userOrigins = []string{"user", "channel"}
 
 // UserOrigin says whether a conversation of this origin was opened directly by the user.
 func UserOrigin(origin string) bool { return slices.Contains(userOrigins, origin) }
@@ -188,49 +198,135 @@ func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conve
 	if !until.IsZero() {
 		p.Until = until.UTC().Format(time.RFC3339)
 	}
-	var out []Conversation
+	obsUntil, hasObs := kbsrc.ObservedUntil(ctx)
+	probeUntil := until
+	if hasObs && (probeUntil.IsZero() || probeUntil.After(obsUntil)) {
+		probeUntil = obsUntil
+	}
+	var probeCache map[string]bool
+	dirty := 0
+	if hasObs {
+		probeCache = make(map[string]bool)
+		_ = kbsrc.LoadSourceCheckpoint(ctx, "assistant.conversations.probe", &probeCache)
+		defer func() {
+			if dirty > 0 {
+				kbsrc.SaveSourceCheckpoint(ctx, "assistant.conversations.probe", probeCache)
+			}
+		}()
+	}
+	var (
+		out               []Conversation
+		listDur, probeDur time.Duration
+		probedBytes       int
+	)
 	for {
-		var r hubConversationsResult
-		if err := h.H.Call(ctx, "assistant.conversations", p, &r); err != nil {
-			return out, mapErr(err)
+		if err := kbsrc.CheckYield(ctx); err != nil {
+			return out, err
+		}
+		tList := time.Now()
+		r, err := kbsrc.RunRPC(ctx, "assistant.conversations", false, func(c context.Context) (hubConversationsResult, error) {
+			var res hubConversationsResult
+			cerr := h.H.Call(c, "assistant.conversations", p, &res)
+			return res, cerr
+		})
+		listDur += time.Since(tList)
+		if err != nil {
+			merr := mapErr(err)
+			if errors.Is(merr, ErrAway) || kbsrc.IsYieldError(err) || (ctx.Err() != nil && !errors.Is(err, context.DeadlineExceeded)) {
+				return out, merr
+			}
+			return out, fmt.Errorf("%w: %w", errListIncomplete, merr)
 		}
 		for _, c := range r.Items {
 			if c.Updated.Before(since) {
 				continue
 			}
 			space := firstSpace(c.Space, c.OriginSpace, InferSpace(c.ID, c.Title))
+			conv := Conversation{ID: c.ID, Title: c.Title, Updated: c.Updated, Origin: c.Origin, Space: space}
+			needProbe := false
 			switch {
 			case UserOrigin(c.Origin):
 				// User-opened main, channel, or space-extension conversation.
 			case c.Origin == "spawned":
 				// Business supervisor conversation: admit only when genuine human RoleUser input exists.
-				turns, err := h.Messages(ctx, c.ID, since, until)
-				if errors.Is(err, ErrAway) {
-					return out, err
-				}
-				if err != nil || !hasRealUserTurn(turns) {
-					continue
-				}
+				needProbe = true
 			case c.Origin == "task":
 				// Space-scoped interactive task conversation (e.g. SPACE:health workout debriefs): require both
 				// an explicit space marker and genuine human interactive turns.
 				if space == "" {
 					continue
 				}
-				turns, err := h.Messages(ctx, c.ID, since, until)
-				if errors.Is(err, ErrAway) {
-					return out, err
-				}
-				if err != nil || !hasRealUserTurn(turns) {
-					continue
-				}
+				needProbe = true
 			default:
 				continue
 			}
-			out = append(out, Conversation{ID: c.ID, Title: c.Title, Updated: c.Updated, Origin: c.Origin, Space: space})
+			if needProbe {
+				if hasObs {
+					if hasHuman, ok := probeCache[c.ID]; ok {
+						if !hasHuman {
+							continue
+						}
+						out = append(out, conv)
+						continue
+					}
+				}
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					conv.unverified = true
+					out = append(out, conv)
+					continue
+				}
+				tProbe := time.Now()
+				turns, err := h.Messages(ctx, c.ID, since, probeUntil)
+				probeDur += time.Since(tProbe)
+				if err != nil {
+					if errors.Is(err, ErrAway) || kbsrc.IsYieldError(err) || (ctx.Err() != nil && !errors.Is(err, context.DeadlineExceeded)) {
+						return out, err
+					}
+					if yErr := kbsrc.CheckYield(ctx); yErr != nil && !errors.Is(yErr, context.DeadlineExceeded) {
+						return out, yErr
+					}
+					if errors.Is(err, ErrReadRefused) {
+						continue
+					}
+					conv.unverified = true
+					out = append(out, conv)
+					continue
+				}
+				hasHuman := hasRealUserTurn(turns)
+				if hasObs {
+					probeCache[c.ID] = hasHuman
+					dirty++
+					if dirty >= 20 {
+						kbsrc.SaveSourceCheckpoint(ctx, "assistant.conversations.probe", probeCache)
+						dirty = 0
+					}
+				}
+				if !hasHuman {
+					continue
+				}
+				if hasObs {
+					est := 64
+					for _, t := range turns {
+						est += len(t.Text) + 48
+					}
+					if probedBytes+est <= maxProbedBytes {
+						conv.probed = turns
+						conv.probedStart = since
+						conv.probedEnd = probeUntil
+						probedBytes += est
+					}
+				}
+			}
+			out = append(out, conv)
 		}
-		if r.NextOffset == nil || *r.NextOffset <= p.Offset {
-			return out, nil
+		lastPage := r.NextOffset == nil || *r.NextOffset <= p.Offset
+		if lastPage || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			kbsrc.Logf(ctx, "source=assistant.conversations.detail list_elapsed=%.2fs probe_elapsed=%.2fs",
+				listDur.Seconds(), probeDur.Seconds())
+			if !lastPage {
+				return out, fmt.Errorf("%w: %w", errListIncomplete, ctx.Err())
+			}
+			return out, ctx.Err()
 		}
 		p.Offset = *r.NextOffset
 	}
@@ -339,18 +435,51 @@ func (h Hub) SessionPlaces(ctx context.Context, ids []string) ([]SessionPlace, e
 	return out, nil
 }
 
+// SessionRoots returns the aliases the Hub explicitly resolved in this batch.
+func (h Hub) SessionRoots(ctx context.Context, ids []string) (map[string]string, error) {
+	places, err := h.SessionPlaces(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	roots := make(map[string]string)
+	for _, place := range places {
+		if place.Found && place.LogicalID != "" && place.LogicalID != place.ID {
+			roots[place.ID] = place.LogicalID
+		}
+	}
+	return roots, nil
+}
+
 // maxPages bounds one conversation-day's reading: a page can be empty after a long stretch of tool work, so the
 // loop follows next_seq, but never forever.
 const maxPages = 200
+
+type hubMessage struct {
+	wire.AssistantMessage
+	Origin     string `json:"origin,omitempty"`
+	SenderKind string `json:"sender_kind,omitempty"`
+}
+
+type hubMessagesResult struct {
+	Messages []hubMessage `json:"messages"`
+	NextSeq  *int         `json:"next_seq,omitempty"`
+}
 
 func (h Hub) Messages(ctx context.Context, id string, since, until time.Time) ([]Turn, error) {
 	p := wire.AssistantMessagesParams{ID: id, Since: since.UTC().Format(time.RFC3339), Limit: 500}
 	if !until.IsZero() {
 		p.Until = until.UTC().Format(time.RFC3339)
 	}
-	var msgs []wire.AssistantMessage
+	var msgs []hubMessage
 	for i := 0; i < maxPages; i++ {
-		r, err := h.H.AssistantMessages(ctx, p)
+		if err := kbsrc.CheckYield(ctx); err != nil {
+			return nil, err
+		}
+		r, err := kbsrc.RunRPC(ctx, "assistant.messages", false, func(c context.Context) (hubMessagesResult, error) {
+			var res hubMessagesResult
+			cerr := h.H.Call(c, "assistant.messages", p, &res)
+			return res, cerr
+		})
 		if err != nil {
 			return nil, mapMessageErr(err)
 		}
@@ -361,7 +490,7 @@ func (h Hub) Messages(ctx context.Context, id string, since, until time.Time) ([
 		next := *r.NextSeq
 		p.AfterSeq = &next
 	}
-	return fromMessages(msgs), nil
+	return fromHubMessages(msgs), nil
 }
 
 // mapMessageErr maps per-conversation assistant.messages RPC errors while preserving the underlying
@@ -403,6 +532,14 @@ func mapErr(err error) error {
 // cleaned (the hub has already removed context blocks and Persona's own notices; what it may have missed is removed
 // here too) and pasted material cut, the assistant's consecutive replies joined into one and kept head and tail.
 func fromMessages(msgs []wire.AssistantMessage) []Turn {
+	hm := make([]hubMessage, len(msgs))
+	for i, m := range msgs {
+		hm[i].AssistantMessage = m
+	}
+	return fromHubMessages(hm)
+}
+
+func fromHubMessages(msgs []hubMessage) []Turn {
 	sort.SliceStable(msgs, func(i, j int) bool { return msgs[i].Seq < msgs[j].Seq })
 	var out []Turn
 	var reply []string
@@ -418,7 +555,7 @@ func fromMessages(msgs []wire.AssistantMessage) []Turn {
 		case wire.AssistantRoleUser:
 			flush()
 			if text, ok := cleanUser(m.Text); ok && !isAutomatedTurn(text) {
-				out = append(out, Turn{At: m.At, User: true, Text: text})
+				out = append(out, Turn{At: m.At, User: true, Text: text, Origin: m.Origin, SenderKind: m.SenderKind})
 			}
 		case wire.AssistantRoleAssistant:
 			if t := strings.TrimSpace(m.Text); t != "" {

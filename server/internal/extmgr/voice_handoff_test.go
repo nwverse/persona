@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/builtinext"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -121,16 +122,22 @@ func voicePackageDir(t *testing.T, version string, runs, events bool) string {
 }
 
 // stageOfficialVoice puts the package of dir in the test's official market and answers the market's id.
-func stageOfficialVoice(t *testing.T, h *Manager, phone, dir string) string {
+func stageOfficialVoice(t *testing.T, h *Manager, phone, dir string, others ...string) string {
 	t.Helper()
 	pkg := tarDir(t, dir)
 	key := newMarketKey(t)
 	useOfficialMarket(t, "github:example/plugins", key.text)
-	ix, err := json.Marshal(map[string]any{"market_version": 1, "name": "Official", "extensions": []any{marketEntry(t, dir, "release:v1/voice.tar.gz", pkg)}})
+	entries, assets := []any{marketEntry(t, dir, "release:v1/voice.tar.gz", pkg)}, map[string][]byte{"voice.tar.gz": pkg}
+	for i, other := range others {
+		name := fmt.Sprintf("other-%d.tar.gz", i)
+		assets[name] = tarDir(t, other)
+		entries = append(entries, marketEntry(t, other, "release:v1/"+name, assets[name]))
+	}
+	ix, err := json.Marshal(map[string]any{"market_version": 1, "name": "Official", "extensions": entries})
 	if err != nil {
 		t.Fatal(err)
 	}
-	gh := &fakeGitHub{release: "v1", files: map[string][]byte{extension.IndexFile: key.sign(ix)}, assets: map[string][]byte{"voice.tar.gz": pkg}}
+	gh := &fakeGitHub{release: "v1", files: map[string][]byte{extension.IndexFile: key.sign(ix)}, assets: assets}
 	srv := httptest.NewTLSServer(gh)
 	t.Cleanup(srv.Close)
 	gh.storage = srv.URL
@@ -270,7 +277,7 @@ func TestVoiceBuiltinMarketHandoff(t *testing.T) {
 
 	cur := reg.SnapshotExact(voiceExtensionID)
 	if cur == nil || cur.Record.Source != extension.SourceInstalled || !cur.Record.VerifiedBuiltinPredecessor() || !cur.Record.Enabled ||
-		h.extensions.isVoice(cur) || !h.extensions.isVoiceProvider(cur) || !cur.Record.InstalledAt.Equal(before.InstalledAt) ||
+		h.extensions.isVoice(cur) || !h.installedModuleProvider(ctx, cur).Official || !cur.Record.InstalledAt.Equal(before.InstalledAt) ||
 		cur.Record.StorageKey() != before.StorageKey() ||
 		!sameValue(reg.SavedConfig(cur), before.Config) {
 		t.Fatalf("after the handoff %+v\nbefore %+v", cur.Record, before)
@@ -602,8 +609,8 @@ func TestVoiceProviderKeysOutliveTheirAddresses(t *testing.T) {
 			reg := restartExtensions(h)
 			reloadMarkets(h)
 			p := reg.SnapshotExact(voiceExtensionID)
-			if p == nil || p.Record.Source != extension.SourceInstalled || h.extensions.isVoiceProvider(p) != tc.official {
-				t.Fatalf("listed %+v, provider %v", p, h.extensions.isVoiceProvider(p))
+			if p == nil || p.Record.Source != extension.SourceInstalled || h.installedModuleProvider(ctx, p).Official != tc.official {
+				t.Fatalf("listed %+v, provider %v", p, h.installedModuleProvider(ctx, p).Official)
 			}
 			keySet := func(name string) bool { return reg.SecretsSet(ctx, reg.Get(voiceExtensionID))[name] }
 			if err := reg.SetSecret(ctx, voiceExtensionID, voiceSecretKey, "sk-test-voice", "test"); err != nil {
@@ -718,8 +725,18 @@ func TestVoiceInstalledPackageKeepsItsSlotOnModuleBuild(t *testing.T) {
 		h.extensions.voiceID != "" || reg.CanHandoffBuiltin(voiceExtensionID) || strings.Contains(p.Problem, "身份") {
 		t.Fatalf("the installed package: %+v (voice id %q)", p, h.extensions.voiceID)
 	}
-	if h.IsTranscriptionContribution("") || !h.extensions.isVoiceProvider(p) {
+	if h.IsTranscriptionContribution("") || !h.installedModuleProvider(t.Context(), p).Official {
 		t.Fatal("the fresh package took the default transcription, or lost the key's guarantee")
+	}
+	// Its files gone, the enabled channel is listed with the error rather than hidden.
+	row := officialVoiceRow(mid, false, `{}`)
+	row.Enabled = true
+	if err := errors.Join(os.RemoveAll(p.Dir), h.store.(extension.Store).PutExtension(t.Context(), row)); err != nil {
+		t.Fatal(err)
+	}
+	restartExtensions(h)
+	if v, ok := h.voiceChannel(t.Context()); !ok || !v.Enabled || v.State != channel.StateError || v.Error == "" {
+		t.Fatalf("broken voice package: %+v, listed %t", v, ok)
 	}
 }
 
@@ -906,12 +923,7 @@ func TestReportModulesFollowRegistryForVoice(t *testing.T) {
 	reg := h.extensions.reg
 	voice := func(step string, want ...extwire.ModuleProvider) {
 		t.Helper()
-		var got []extwire.ModuleProvider
-		for _, m := range h.report().Modules {
-			if m.ID == "voice" {
-				got = append(got, m)
-			}
-		}
+		got := slices.DeleteFunc(h.report().Modules, func(m extwire.ModuleProvider) bool { return m.ID != "voice" })
 		if !slices.Equal(got, want) {
 			t.Fatalf("%s: report's voice = %+v, want %+v", step, got, want)
 		}

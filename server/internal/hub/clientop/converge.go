@@ -26,6 +26,20 @@ type clientOpFinisher interface {
 	FinishClientOp(ctx context.Context, id, state string, result json.RawMessage) error
 }
 
+// fencedClientOpFinisher is the token-guarded completion the durable store
+// provides. It guards an orphan takeover that advanced updated_at after the
+// convergence read, which FinishClientOp's state-only guard would still overwrite.
+type fencedClientOpFinisher interface {
+	FinishClientOpFenced(ctx context.Context, id, state string, result json.RawMessage, expectedUpdatedAt time.Time) (bool, error)
+}
+
+// strictClientOpConverger is the read-side convergence write. Its predicate is
+// bound to the snapshot state, so a pending snapshot cannot match a row a slot
+// switch just recovered and an unknown snapshot must name the exact recovery.
+type strictClientOpConverger interface {
+	ConvergeClientOpFenced(ctx context.Context, id, state string, result json.RawMessage, expectedState string, expectedUpdatedAt time.Time, expectedRecoveredAt *time.Time) (bool, error)
+}
+
 type clientOpReader interface {
 	ClientOp(ctx context.Context, id string) (*db.ClientOp, error)
 }
@@ -135,19 +149,42 @@ func Converge(ctx context.Context, store any, op *db.ClientOp, now time.Time) *d
 		return op
 	}
 	result := timeoutResultJSON()
-	if finisher, ok := store.(clientOpFinisher); ok {
+	wrote := false
+	// strictReady reports whether the snapshot carries the token the strict predicate needs for its state.
+	strictReady := (op.State == "pending" && !op.UpdatedAt.IsZero()) ||
+		(op.State == "unknown" && op.RecoveredAt != nil)
+	if converger, ok := store.(strictClientOpConverger); ok && strictReady {
+		writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		applied, err := converger.ConvergeClientOpFenced(writeCtx, op.ID, "unknown", result, op.State, op.UpdatedAt, op.RecoveredAt)
+		cancel()
+		switch {
+		case err == nil && applied:
+			wrote = true
+		case err == nil && !applied:
+			return missFreshOrNonTerminal(ctx, store, op, now)
+		}
+		// A write error falls through to the read-side fallback below.
+	} else if fencer, ok := store.(fencedClientOpFinisher); ok && !op.UpdatedAt.IsZero() {
+		writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		applied, err := fencer.FinishClientOpFenced(writeCtx, op.ID, "unknown", result, op.UpdatedAt)
+		cancel()
+		switch {
+		case err == nil && applied:
+			wrote = true
+		case err == nil && !applied:
+			return missFreshOrNonTerminal(ctx, store, op, now)
+		}
+	} else if finisher, ok := store.(clientOpFinisher); ok {
 		writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := finisher.FinishClientOp(writeCtx, op.ID, "unknown", result)
 		cancel()
 		if err == nil {
-			if reader, ok := store.(clientOpReader); ok {
-				readCtx, rcancel := context.WithTimeout(ctx, 5*time.Second)
-				fresh, rerr := reader.ClientOp(readCtx, op.ID)
-				rcancel()
-				if rerr == nil && fresh != nil {
-					return fresh
-				}
-			}
+			wrote = true
+		}
+	}
+	if wrote {
+		if fresh := readFreshClientOp(ctx, store, op.ID); fresh != nil {
+			return fresh
 		}
 	}
 	copyOp := *op
@@ -155,6 +192,45 @@ func Converge(ctx context.Context, store any, op *db.ClientOp, now time.Time) *d
 	copyOp.Result = result
 	copyOp.RecoveredAt = nil
 	return &copyOp
+}
+
+// missFreshOrNonTerminal returns the authoritative row after a fence miss when it can be read; otherwise it returns a
+// non-terminal projection of the snapshot so a GET does not report terminal:true with no recorded outcome.
+func missFreshOrNonTerminal(ctx context.Context, store any, op *db.ClientOp, now time.Time) *db.ClientOp {
+	if fresh := readFreshClientOp(ctx, store, op.ID); fresh != nil {
+		return fresh
+	}
+	return nonTerminalConvergenceCopy(op, now)
+}
+
+// nonTerminalConvergenceCopy refreshes the projection clock. A pending receipt is no longer stale; an unknown
+// recovered receipt is kept inside the late-finish grace, which is what IsTerminal checks before declaring it terminal.
+func nonTerminalConvergenceCopy(op *db.ClientOp, now time.Time) *db.ClientOp {
+	copyOp := *op
+	copyOp.UpdatedAt = now
+	if op.State == "unknown" {
+		recoveredAt := now
+		copyOp.RecoveredAt = &recoveredAt
+	} else {
+		copyOp.RecoveredAt = nil
+	}
+	return &copyOp
+}
+
+// readFreshClientOp returns the row as the store now holds it, or nil when the
+// store cannot be read so the caller keeps the in-memory fallback.
+func readFreshClientOp(ctx context.Context, store any, id string) *db.ClientOp {
+	reader, ok := store.(clientOpReader)
+	if !ok {
+		return nil
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	fresh, err := reader.ClientOp(readCtx, id)
+	if err != nil || fresh == nil {
+		return nil
+	}
+	return fresh
 }
 
 func stripReconcileStart(op *db.ClientOp) *db.ClientOp {
@@ -189,7 +265,7 @@ func ReadView(ctx context.Context, store any, op *db.ClientOp, lang i18n.Lang, n
 	if op == nil {
 		return nil
 	}
-	op = stripReconcileStart(Converge(ctx, store, op, now))
+	op = stripStartDedup(stripReconcileStart(Converge(ctx, store, op, now)))
 	terminal := IsTerminal(op, now)
 	if op.Kind != "message" {
 		return struct {

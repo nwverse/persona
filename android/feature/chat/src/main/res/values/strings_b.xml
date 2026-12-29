@@ -58,6 +58,7 @@
     <string name="chat_chrome_actions_title">Session actions</string>
     <string name="chat_chrome_todo">To-do · %1$s</string>
     <string name="chat_chrome_terminal">Terminal</string>
+    <string name="chat_chrome_git">Git</string>
     <string name="chat_chrome_resume_in_terminal">Resume in Terminal</string>
     <string name="chat_chrome_resume_no_engine">No terminal engine on %1$s</string>
     <string name="chat_chrome_search">Search</string>
@@ -323,6 +324,7 @@
     <string name="chat_dictation_stop">Stop dictation</string>
     <string name="chat_dictation_listening">Listening…</string>
     <string name="chat_dictation_slide">Slide left to cancel</string>
+    <string name="chat_dictation_transcribing">Transcribing…</string>
     <string name="chat_dictation_stopped">Dictation stopped. Try again.</string>
     <string name="chat_dictation_permission">Allow microphone access to dictate.</string>
     <string name="chat_dictation_prompt">Go ahead; what you say goes into the message box</string>
@@ -444,7 +446,7 @@
     <string name="chat_queue_send_now_message_persona">%1$s gets them right away instead of at its next step. What it is doing now stops, or goes on in the background when it can, and it starts again with your messages.</string>
     <string name="chat_queue_count">%1$d queued</string>
     <string name="chat_queue_relayed_from">From %1$s: %2$s</string>
-    <string name="chat_queue_relayed_note_no_wake">Arrives with the next message</string>
+    <string name="chat_queue_relayed_note_no_wake">Held quietly for your next message</string>
     <plurals name="chat_queue_relayed_summary">
         <item quantity="one">%1$d message from another conversation is waiting</item>
         <item quantity="other">%1$d messages from other conversations are waiting</item>

@@ -77,7 +77,7 @@ use it as acceptance for a change there; the named Go tests are.
 | --- | --- | --- |
 | `Boot` restarts in `may_commit`, then `ResumeMigrate` / `Commit` go on from the durable prefix | Startup stops in `may_commit` for every build and keeps all files. Nothing resumes a migration automatically; a person reconciles it | `TestDecideRecovery`, `TestRecoveryMatchesLegacy` |
 | `ResumeBackup` reuses a backup published before a crash in `quiesced` | A restarted candidate takes the backup again. It cannot publish over the finished one, so activation fails before the fence and the programs go back | `ControlledBackup.Save`, `FailedControlledStart` |
-| `Confirm`, `ResolveCommit` and `FinishCommit` finish a commit, and `ResolveCommit` clears the marker with the attempt | Separate durable steps: move the record to `adopting.json`, resolve the attempt, publish node packages, write history, clean up, then remove the record. A restart repeats the finishing work from the record | `TestConfirmedDevelopmentAdoptionResumesAfterRestart` |
+| `Confirm`, `ResolveCommit` and `FinishCommit` finish a commit, and `ResolveCommit` clears the marker with the attempt | Separate durable steps: move the record to `adopting.json`, resolve the attempt, publish node packages, write history, clean up, then remove the record. A restart repeats the finishing work from the record | `TestConfirmedDevelopmentAdoptionResumesAfterRestart`, `TestFinishingSurvivesAKill` |
 | `Restore` and `RetireRollback` are separate actions with a crash point between them and no lock | `RollbackPrograms` does both under the journal lock. The crash point exists, but no other writer can act in between | `TestWatchdogClaimBarrierFencesConcurrentCommit` |
 | `Claim` and `RenameWatch` belong to the watchdog | The Edge takes the same two steps: the journal grant, then the same rename | `TestEdgeRestore*`, `TestEdgeControlledClaimResumesAtTheNextStart` |
 | Every update has a journal | An ordinary update has none. Its confirmation, the claims and the start count compete only through `pending.json` | `TestEdgeRestoreAndConfirmationHaveOneWinner`, `TestStartCountDoesNotRecreateAClaimedMarker`, `TestSaveExistingNeverRecreatesAClaimedMarker` |
@@ -122,8 +122,8 @@ pattern is the durable anchor.
 | Watch driver / rename target / history marker | `server/internal/update/watch.go:31 / 98 / 81` |
 | **B2** `Unclaim` (`.watch` → pending) | `update/watch.go:126` |
 | **B2** boot calls `Unclaim` before the phase branch | `server/internal/hub/updateprogram/boot.go:94` |
-| Real boot recovery entry for drills | `hub/selfupdate.go:355` (`BootRecoveryForTest`) |
-| Begin-cutover save callback wiring | `server/internal/hub/selfupdate_cutover.go:41` |
+| Real boot recovery entry for drills | `hub/selfupdate.go:177` (`BootRecoveryForTest`) |
+| Begin-cutover save callback wiring | `server/internal/hub/updateprogram/coordinator_cutover.go:11` |
 | Watchdog atomic claim before rename | `server/internal/hubcli/updatewatch.go:61` |
 | Restored-group SHA-256 identity | `server/internal/update/restore_identity.go:17` |
 | **B3** strict `ReconcileNoAttemptPending` gate | `server/internal/upgrade/retired_rollback.go:47` |

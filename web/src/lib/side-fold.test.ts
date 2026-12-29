@@ -2,7 +2,7 @@
 // unread step, the rollup from the side rows a list holds, the panel's order and where a side's card and link go. Without
 // `sessions_side_fold` in hello nothing folds a side.
 import { afterEach, describe, expect, it } from "vitest";
-import { requestRoute } from "./card-focus";
+import { requestRoute } from "./request-route";
 import { foldedChildren, foldedState, isFoldedIn, listedKeys, requestHome } from "./child-sessions";
 import { childCards, foldedRow, foldRows, homeKey } from "./folded-rows";
 import { countSides, foldedStateWith, foldHome, foldsUnder, hubSides, isSide, searchHitSide, setSideFold, sideOrder, sidesAmong } from "./side-fold";

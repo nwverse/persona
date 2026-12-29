@@ -37,6 +37,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/files/servemime"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/lookupload"
@@ -48,6 +49,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/reviewshares"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/startplan"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hub/transcripttext"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hubedge"
@@ -81,8 +83,8 @@ func (h *Hub) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/ready", h.ready)
 	mux.HandleFunc("GET /api/v1/health/deep", h.healthDeep)
 	mux.HandleFunc("GET /healthz", h.healthz)
-	passwordAPI := h.passwordLoginHandler()
-	browserAPI := h.browserLoginHandler()
+	passwordAPI, browserAPI := h.passwordLoginHandler(), h.browserLoginHandler()
+	mux.Handle("POST /api/v1/web-boot-errors", httpauth.NewWebBootErrorHandler(authSourceKey, maskedSource, h.logf))
 	h.registerPasswordLoginRoutes(mux, passwordAPI)
 	h.registerBrowserLoginRoutes(mux, browserAPI)
 	h.extensionLoopbackAuthRoutes(mux)
@@ -112,7 +114,7 @@ func (h *Hub) routes() http.Handler {
 
 func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	if h.upd != nil {
-		updateprogram.RegisterRoutes(api, h.upd.routesDeps())
+		updateprogram.RegisterRoutes(api, h.upd.RoutesDeps())
 	}
 	api.HandleFunc("GET /api/v1/hub/errors/summary", h.hubErrorSummary)
 	api.HandleFunc("GET /api/v1/hub/traces", h.hubTraces)
@@ -222,7 +224,7 @@ func (h *Hub) authFailed(r *http.Request, extension bool) int {
 func (h *Hub) authFailure(w http.ResponseWriter, r *http.Request, extension, presented bool) (failures int, refused bool) {
 	if _, forwarded := forwardedOf(r); forwarded {
 		if presented {
-			notePeerAuthRefused(r.Context())
+			federation.NotePeerAuthRefused(r.Context())
 		}
 		return 0, false
 	}
@@ -390,7 +392,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			msg := "this device can only read and answer"
 			if p.Role == roleLink || p.Role == roleLinkPair {
 				msg = "a Persona Link credential only opens its machine's link"
-			} else if p.Role == rolePeer || p.Role == rolePeerPair {
+			} else if p.Role == federation.RolePeer || p.Role == federation.RolePeerPair {
 				msg = "a peer credential only opens the mesh link"
 			}
 			writeErr(w, http.StatusForbidden, errors.New(msg))
@@ -406,7 +408,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 		if p.registeredDevice && !signedAuth {
 			h.touchDeviceToken(p.ID)
 		}
-		notePeerAuth(r.Context(), p)
+		federation.NotePeerAuth(r.Context(), peerIdentityOf(p))
 		if p.PairHash != "" && r.URL.Path == "/api/v1/ws" {
 			ctx, cancel := h.pairContext(r.Context(), p)
 			defer cancel()
@@ -539,13 +541,13 @@ func requestLogPath(p string) (path string, hideQuery bool) {
 	if strings.HasPrefix(p, publicshare.PagePrefix) || strings.HasPrefix(p, publicshare.Prefix) {
 		return publicshare.RedactPath(p), true
 	}
-	if rest, ok := strings.CutPrefix(p, installScriptPath); ok {
+	if rest, ok := strings.CutPrefix(p, federation.InstallScriptPath); ok {
 		code, tail, _ := strings.Cut(rest, "/")
 		if code != "" {
 			if tail != "" {
 				tail = (&url.URL{Path: "/" + tail}).EscapedPath()
 			}
-			return installScriptPath + "<code>" + tail, true
+			return federation.InstallScriptPath + "<code>" + tail, true
 		}
 		return p, true
 	}
@@ -777,7 +779,6 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 		params["strict_read"] = true
 	}
 	userInputs := q.Get("user_inputs") == "1"
-	metaOnly := q.Get("meta_only") == "1"
 	if userInputs { // the index carries positions and bounded excerpts
 		for _, key := range [...]string{"user_inputs", "meta_only", "highlights"} {
 			if q.Get(key) == "1" {
@@ -794,14 +795,7 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 			params[k] = atoi(v)
 		}
 	}
-	if q.Has("after_seq") { // what came after the app's newest item (background sync); has_more is meaningless here
-		params["after_seq"] = atoi(q.Get("after_seq"))
-	}
-	for _, key := range [...]string{"lazy_images", "fold_work", "fold_background", "timeline_meta"} {
-		if q.Get(key) == "1" {
-			params[key] = true
-		}
-	}
+	sessioncache.ApplyItemsRPCParams(params, q)
 	if classes := q.Get("fold_classes"); classes != "" {
 		params["fold_classes"] = classes
 	}
@@ -814,20 +808,14 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	sid := r.PathValue("sid")
 	key, session := m.cacheSession(sid)
 	if userInputs {
-		var index proto.UserInputIndex
-		if err := m.call(ctx, "session.items", params, &index); err != nil {
+		index, err := sessioncache.ReadInputIndex(ctx, params, m.indexWarmUntil, m.call)
+		if err != nil {
 			callErr(w, r, err)
 			return
 		}
 		if index.Inputs == nil || index.Total != len(index.Inputs) {
 			writeErr(w, http.StatusBadGateway, errors.New("incomplete user input index"))
 			return
-		}
-		if metaOnly {
-			// An older node may have returned the legacy index with excerpts.
-			for i := range index.Inputs {
-				index.Inputs[i] = index.Inputs[i].WithoutExcerpts()
-			}
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		telemetry.ItemsRead(r.Context(), "user_inputs", h.sessionCache.ObserveIndexHistory(key, session, index.History).String())
@@ -839,9 +827,8 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	if !cached.Served() {
 		// One remote read per page and read fence, shared by the requests asking for it meanwhile (sessioncache Read).
 		var err error
-		res, err = h.sessionCache.Read(ctx, key, session, cacheQuery, func(ctx context.Context) (p sessioncache.Page, err error) {
-			err = m.call(ctx, "session.items", params, &p)
-			return p, err
+		res, err = h.sessionCache.Read(ctx, key, session, cacheQuery, func(ctx context.Context) (sessioncache.Page, error) {
+			return sessioncache.ReadItemsPage(ctx, params, m.indexWarmUntil, m.call)
 		})
 		if err != nil {
 			callErr(w, r, err)
@@ -1434,7 +1421,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		opID = replay.opID
 	}
 	canHold := replay == nil && !handoff && p.ResumeSessionID == "" && opID != "" &&
-		clientOpUUID.MatchString(opID) && personSent(r.Context()) && h.requestWants(r, proto.FeatureAgentStartHold)
+		clientop.IsUUID(opID) && personSent(r.Context()) && h.requestWants(r, proto.FeatureAgentStartHold)
 	if canHold && !m.isConnected() && h.tryHoldStart(r.Context(), w, r, m, orig, opID, true) {
 		return
 	}
@@ -1866,9 +1853,10 @@ type client struct {
 	fold            bool // asked for backlogs with the agent's work folded (subscribe with fold_work)
 	name            string
 	since           time.Time
-	meta            clientMeta // what it said about itself in client_hello (clientmeta.go)
-	acceptLang      i18n.Lang  // its upgrade request's Accept-Language (locale.go)
-	deviceSessionID int64      // immutable after registration in Hub.clients
+	meta            clientMeta            // what it said about itself in client_hello (clientmeta.go)
+	told            taskcaps.ToldFeatures // of the features: its hello, then pushFeatures
+	acceptLang      i18n.Lang             // its upgrade request's Accept-Language (locale.go)
+	deviceSessionID int64                 // immutable after registration in Hub.clients
 }
 
 // sendJSON queues a frame without blocking on slow clients.
@@ -2639,7 +2627,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 	if json.Unmarshal(data, &msg) != nil {
 		return
 	}
-	if c.role == roleScoped && !scopedSocketCommand(msg.Type) || c.role == roleExtension && !extsocket.Command(msg.Type) {
+	if c.role == roleScoped && !httpauth.ScopedSocketCommand(msg.Type) || c.role == roleExtension && !extsocket.Command(msg.Type) {
 		return
 	}
 	if c.role == roleReadOnly && (h.rejectDisabledReadOnly(c) || !httpauth.ReadOnlySocketCommand(msg.Type)) {
@@ -2944,7 +2932,7 @@ func (h *Hub) admitClient(w http.ResponseWriter, r *http.Request, who principal)
 	ctx := context.WithValue(r.Context(), principalKey{}, who)
 	r = r.WithContext(context.WithValue(ctx, requestClientKey{}, client))
 	switch who.Role {
-	case roleLink, roleLinkPair, rolePeer, rolePeerPair, roleExtension:
+	case roleLink, roleLinkPair, federation.RolePeer, federation.RolePeerPair, roleExtension:
 		return r
 	}
 	if h.stopping.Load() || h.quiesce.switching.Load() {

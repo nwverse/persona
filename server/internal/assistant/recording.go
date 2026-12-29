@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
@@ -13,14 +12,12 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 func (s *Service) loadRecording() {
-	enabled := meetingbook.RecordingInBuild(s.moduleSwitch)
-	runtime, err := meetingbook.NewConfiguredRecordingRuntime(context.Background(), enabled, s.currentStore(), s.recordingPorts())
+	runtime, err := meetingbook.NewConfiguredRecordingRuntime(context.Background(), s.moduleSwitch.On("recording"), meetingbook.RecordingCompiled(), s.currentStore(), s.recordingPorts())
 	s.backgroundComponents.recordingRuntime = runtime
 	if err != nil {
 		if s.logf != nil {
@@ -51,7 +48,7 @@ func (s *Service) enterRecordingWriter(w http.ResponseWriter, r *http.Request) (
 	if runtime == nil {
 		return func() {}, true
 	}
-	release, err := runtime.Enter(r.Context())
+	_, _, release, err := runtime.Enter(r.Context())
 	if err != nil {
 		http.Error(w, "recording writer is unavailable for cutover", http.StatusServiceUnavailable)
 		return func() {}, false
@@ -59,12 +56,8 @@ func (s *Service) enterRecordingWriter(w http.ResponseWriter, r *http.Request) (
 	return release, true
 }
 
-func (s *Service) recordingWait(time.Duration) {}
-
-var recordingCapabilities = spacework.RecordingCapabilities
-
 func withRecording(caps []string, svc *Service) []string {
-	on := meetingbook.RecordingInBuild(moduleswitch.Set{})
+	on := meetingbook.RecordingCompiled()
 	if svc != nil {
 		on = svc.recordingOn()
 	}
@@ -119,7 +112,7 @@ func (s *Service) RecordingCapture() recordingwire.Capture {
 	if s.backgroundComponents.recordingRuntime != nil {
 		capture = s.backgroundComponents.recordingRuntime.Capture()
 	}
-	return meetingbook.ProjectCaptureWithBridge(capture, s.meetingSession, s.knowledge, s.runCtx, s.defaultRoomTools, s.transcriptionTarget, s.trans, s.writerLease.EnterAudioStream)
+	return meetingbook.ProjectCaptureWithBridge(capture, s.meetingSession, s.knowledge, s.runCtx, s.defaultRoomTools, s.transcriptionTarget, func() meetingbook.Transcriptions { return s.trans }, s.writerLease.EnterAudioStream)
 }
 
 func (s *Service) recordingPorts() *meetingbook.Ports {
@@ -129,7 +122,7 @@ func (s *Service) recordingPorts() *meetingbook.Ports {
 	if s.backgroundComponents.recordingRuntime != nil && s.backgroundComponents.recordingRuntime.Ports() != nil {
 		return s.backgroundComponents.recordingRuntime.Ports()
 	}
-	ports := meetingbook.NewRecordingBridgeProvider(s.meetingSession, s.knowledge, s.runCtx, s.defaultRoomTools, s.transcriptionTarget, s.trans, s.writerLease.EnterAudioStream)
+	ports := meetingbook.NewRecordingBridgeProvider(s.meetingSession, s.knowledge, s.runCtx, s.defaultRoomTools, s.transcriptionTarget, func() meetingbook.Transcriptions { return s.trans }, s.writerLease.EnterAudioStream)
 	host := recordingHost{s: s, Port: meetingbook.NewPort(s.meetingSession, s.defaultRoomTools), Ports: ports}
 	mark := func(machine, session string) (func(), error) { return s.meetingSession().JustMeMarkE(machine, session) }
 	ports = ports.WithSpaceOwnership(func(ctx context.Context, rawID string) (bool, error) {
@@ -150,7 +143,7 @@ func (s *Service) recordingPorts() *meetingbook.Ports {
 		ReadTurn: func(ctx context.Context, r *channel.Run) (channel.Reading, error) {
 			return channel.ReadTurn(ctx, s.transcript(r), r)
 		}, RoomOf: host.RoomOf, GuestOf: host.GuestOf, RoomHost: host,
-	}, ports)).WithRoomHost(s.moduleSwitch, s.lang, s.actionTodo, s.RecordingRuntime)
+	}, ports)).WithRoomHost(s.lang, s.actionTodo, s.RecordingRuntime)
 }
 
 func (s *Service) RecordingBridge() any        { return s.recordingPorts() }
@@ -179,11 +172,11 @@ func (s *Service) meetingRefuses(ctx context.Context, machine, session, name str
 	return meetingbook.MeetingTurnToolRefusal(running, err, name, s.lang(ctx))
 }
 func (s *Service) roomRefusesSend(ctx context.Context, machine, session, lang string) error {
-	if !s.recordingModuleOn() || s.recordingOn() {
+	if !s.recordingModuleOn() {
 		return nil
 	}
 	listed := func() (proto.Session, bool) { return s.nodeSession(machine, session) } // asked only when the guest book cannot be read
-	return meetingbook.CandidateRoomSendError(ctx, meetingbook.NewPort(s.meetingSession, s.defaultRoomTools), s.recordingOn(), machine, session, s.appLang(ctx, lang), listed)
+	return meetingbook.CandidateRoomSendError(ctx, meetingbook.NewPort(s.meetingSession, s.defaultRoomTools), s.recordingOn(), machine, session, s.appLang(ctx, lang), listed, s.knowledge)
 }
 func (s *Service) roomToolCall(ctx context.Context, recording, name string, args json.RawMessage) proto.ToolResult {
 	if !s.recordingModuleOn() {

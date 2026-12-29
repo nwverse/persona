@@ -41,8 +41,17 @@ FIXTURE = HERE / "testdata/upgrade_cutover_drill"
 WEBDEV_HELPER = Path("server/internal/update/webdev.py")
 # The parent of #19911, before personad could fence writes by database generation.
 LEGACY_REVISION = "32c1e23dd28bfcb3558960190800c81f199568cf"
-SCENARIOS = ("normal", "fresh-install", "controlled", "pre-commit-rollback", "post-commit-restore",
+# Updates without a controlled migration.
+ORDINARY = ("normal", "edge-rollback", "node-missing-rollback", "watchdog-rollback")
+SCENARIOS = (*ORDINARY, "fresh-install", "controlled", "pre-commit-rollback", "post-commit-restore",
              "legacy-backup", "plain-packages", "release-confirm-restart", "dev-confirm-restart")
+PREVIOUS = "v0.16.0"
+HISTORY = (PREVIOUS, "v0.17.0", "v0.18.0")
+VARIANTS = {"history": ("fresh", *HISTORY, "install-v0.17.0", "install-v0.18.0"),
+            "post-commit-restore": ("hub", "external"),
+            "legacy-backup": ("generation-1", "generation-4"),
+            "client-compat": ("cutover", "watchdog"),
+            "client-protocol-3": ("bridge", "skip", "watchdog")}
 DATABASES = {"hub": "hub", "hub_manager": "manager", "external": "manager"}
 COMPANIONS = ("persona-hub", "persona-manager")
 POLICY = {"format": 1, "hub_from_generation": 3, "manager_from_generation": 3,
@@ -51,14 +60,20 @@ UPDATE = "/api/v1/hub/update"
 READ_SETTINGS = "/api/v1/read-settings"
 # What the drill says it speaks, as a current app does. The Hub refuses an app below proto.MinClientProtocol.
 CLIENT_PROTOCOL = 2
-PREVIOUS = "v0.16.0"
 # Each scenario raises the oldest accepted app protocol to this floor, from one protocol below it.
 CLIENT_FLOORS = {"client-compat": 2, "client-protocol-3": 3}
 # The stable release client-protocol-3 starts from unless --from-bin supplies another one.
 STABLE = "v0.26.0"
 NATIVE_PLATFORMS = ("ios", "macos", "android", "harmony")
 INSTALL_COMMAND = 'curl -fsSL "$bridge/install.sh" | PERSONA_DL="$bridge" sh -s -- --hub'
-HISTORY = (PREVIOUS, "v0.17.0", "v0.18.0")
+# The longest Unix socket path in a case: a built-in extension of the external Manager. PostgreSQL uses TCP only.
+LONGEST_SOCKET = "manager/extensions/knowledge-history.sock"
+SOCKET_LIMIT = 107  # Linux gives sun_path 108 bytes, one of them for the terminating NUL.
+# What the Hub logs when a confirmed update keeps its record because a last step failed.
+UNFINISHED = "is confirmed but not finished"
+# What the Hub logs when it gives an update to the Edge, and what the Edge logs when that update is not confirmed in time.
+HANDING_OVER = "update: handing over to "
+NOT_CONFIRMED = "was not confirmed within"
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -69,7 +84,9 @@ class DrillError(Exception):
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--scenario", choices=("all", *SCENARIOS, "history", *CLIENT_FLOORS), default="all",
-                        help="history builds all stable tags since v0.16.0 and the bridge. client-compat is opt-in: requires v0.16.0, npm ci in web/ and Chromium (CHROME_BIN); "
+                        help="history builds the v0.16.0, v0.17.0 and v0.18.0 stable tags and the bridge release built from this checkout. "
+                             "Check a release from v0.19.0 onward one at a time with --scenario normal --from-bin <release binary>. "
+                             "client-compat is opt-in: requires v0.16.0, npm ci in web/ and Chromium (CHROME_BIN); "
                              "waits for the real 15-minute confirmation expiry and Watchdog rollback. "
                              "client-protocol-3 is opt-in: raises the client minimum from 2 to 3, with the same npm and Chromium needs")
     parser.add_argument("--from-bin", type=Path, help="trusted predecessor personad release binary")
@@ -326,7 +343,7 @@ def prepare(root, args, scenarios):
             path = binary.resolve(strict=True)
             supplied[role] = (path, local_binary(run, path))
     variants = {"old": build_metadata("v0.0.1", 200001010000, commit)}
-    if "normal" in scenarios:
+    if any(scenario in ORDINARY for scenario in scenarios):
         variants["normal"] = build_metadata("v0.0.2", 209901010000, commit)
     if client:
         previous = run("release-commit", ["git", "-C", ROOT, "rev-parse", PREVIOUS + "^{commit}"], capture=True).strip()
@@ -355,7 +372,7 @@ def prepare(root, args, scenarios):
         require(variants["old"]["build"] < variants["bridge"]["build"], "the bridge must be newer than the starting release")
         for kind, origin in origins.items():
             emit(phase="provenance", role=kind, origin=origin, version=variants[kind]["version"], commit=variants[kind]["commit"])
-    if any(scenario not in ("normal", "dev-confirm-restart", *CLIENT_FLOORS) for scenario in scenarios):
+    if any(scenario not in (*ORDINARY, "dev-confirm-restart", *CLIENT_FLOORS) for scenario in scenarios):
         variants["controlled"] = build_metadata("v0.0.2", 209901010000, commit)
     if "controlled" in scenarios:
         variants["successor"] = build_metadata("v0.0.3", 209901010002, commit)
@@ -470,6 +487,12 @@ def namespace(root, scenario):
     for path in ("/usr", "/bin", "/sbin", "/lib", "/lib64"):
         if Path(path).is_dir():
             command.extend(["--ro-bind", path, path])
+    # A Node adds /usr/local/bin to its PATH, so an installed herdr would become its terminal host. No scenario
+    # needs one: cover it with a file that cannot run. A link that leaves these mounts is already broken inside.
+    for folder in ("/usr/local/bin", "/usr/bin", "/bin"):
+        herdr = Path(folder, "herdr")
+        if herdr.is_file() and str(herdr.resolve()).startswith(("/usr/", "/bin/")):
+            command.extend(["--ro-bind", "/dev/null", herdr])
     if scenario in CLIENT_FLOORS:
         chrome = Path(read_json(root / "chrome.json"))
         command.extend(["--ro-bind", chrome.parent, "/browser"])
@@ -479,10 +502,24 @@ def namespace(root, scenario):
             "-c", "import upgrade_cutover_drill as drill; drill.sandbox_main()", root, scenario]
 
 
+def case_directory(root, scenario, variant):
+    return root / "-".join(filter(None, ("case", scenario, variant)))
+
+
+def check_socket_paths(root, scenarios):
+    cases = [case_directory(root, scenario, variant) for scenario in scenarios
+             for variant in VARIANTS.get(scenario, ("",))]
+    path = max((str(case / LONGEST_SOCKET) for case in cases), key=len)
+    size = len(os.fsencode(path))
+    require(size <= SOCKET_LIMIT,
+            f"socket path is {size} bytes and the limit is {SOCKET_LIMIT}; choose a shorter TMPDIR: {path}")
+
+
 def execute(root, args):
     require(sys.platform == "linux" and os.getuid() != 0 and shutil.which("bwrap"),
             "run as a non-root Linux user with bubblewrap installed")
     scenarios = SCENARIOS if args.scenario == "all" else (args.scenario,)
+    check_socket_paths(root, scenarios)
     (root / "etc").mkdir()
     (root / "etc/passwd").write_text(f"drill:x:{os.getuid()}:{os.getgid()}:Upgrade drill:{root}:/bin/sh\n")
     (root / "etc/group").write_text(f"drill:x:{os.getgid()}:\n")
@@ -500,7 +537,8 @@ def execute(root, args):
 def run_sandbox(root, scenario):
     process = start(namespace(root, scenario), root / (scenario + ".log"), cwd=root,
                     env=clean_environment(os.environ), stdout=sys.stdout)
-    timeout = {"client-compat": 1800, "client-protocol-3": 900, "history": 600}.get(scenario, 240)
+    timeout = {"client-compat": 1800, "client-protocol-3": 900, "history": 600,
+               "edge-rollback": 480, "node-missing-rollback": 480, "watchdog-rollback": 480}.get(scenario, 240)
     require(finish_command(process, timeout) == 0, "isolated scenario failed")
 
 
@@ -604,7 +642,7 @@ class Lab:
         self.root, self.directory, self.scenario, self.source = root, directory, scenario, source
         self.builds = read_json(root / "builds.json")
         self.previous = "old"
-        self.candidate = {"normal": "normal", "dev-confirm-restart": "development",
+        self.candidate = {**dict.fromkeys(ORDINARY, "normal"), "dev-confirm-restart": "development",
                           **dict.fromkeys(CLIENT_FLOORS, "bridge")}.get(scenario, "controlled")
         self.controlled = self.candidate != "normal"
         self.publisher_packages = scenario in ("controlled", "pre-commit-rollback", "post-commit-restore")
@@ -705,6 +743,9 @@ class Lab:
                 log.write(error.read() + b"\n")
             raise
 
+    def start_node(self):
+        self.node_process = self.spawn("node", [self.node_bin, "node", "--attach", "--supervised"])
+
     def start_hub(self):
         self.hub_process = self.spawn("hub", [self.hub_bin, "hub", "run"])
 
@@ -787,7 +828,7 @@ class Lab:
         if self.scenario == "release-confirm-restart":
             self.hub_config["assistant"] = {"mode": "service"}
         write_json(self.home / "hub.json", self.hub_config)
-        self.spawn("node", [self.node_bin, "node", "--attach", "--supervised"])
+        self.start_node()
         wait("resident Node socket", (self.home / "node-attach.sock").exists)
         self.start_hub()
         starting_build = self.new if fresh else self.old
@@ -930,7 +971,9 @@ class Lab:
         with request_path.open("rb") as source:
             process = start([sys.executable, self.root / helper], self.directory / "make-backup.log",
                             cwd=self.directory, env=self.env, stdin=source)
-            require(finish_command(process, 30) == 0, "saved program backup creation succeeded")
+            # The historical helper compresses the whole program at gzip's highest level, about 20 seconds of CPU
+            # time. On a computer with a load near 60 that took more than 30 seconds.
+            require(finish_command(process, 120) == 0, "saved program backup creation succeeded")
         backup_id = read_json(result)["id"]
         manifest = read_json(store / backup_id / "manifest.json")
         require(manifest["programs"]["personad"]["sha256"] == digest(self.root / role),
@@ -1511,6 +1554,27 @@ class Lab:
         require(status["t"] == "status" and status["pid"] > 0, "local serving Edge")
         return status
 
+    def node_past_size_limit(self):
+        """Nodes before v0.23.0 refuse a program over 256 MiB: do the one manual upgrade that their card asks for."""
+        def outcome():
+            row = next((m for m in self.api("/api/v1/machines")["machines"] if m["id"] == "drill-node"), {})
+            if "node_update_bootstrap_size_cliff" in (row.get("deploy_error") or ""):
+                return "refused"
+            return row.get("online") and row.get("node_version") == self.new["version"] and "updated"
+
+        if wait("resident Node update or its size refusal", outcome) == "updated":
+            return
+        release = re.match(r"v?(\d+)\.(\d+)\.", self.old["version"])
+        # Synthetic predecessors built from this checkout are v0.0.x, not legacy releases.
+        check(release and (0, 1) <= tuple(map(int, release.groups())) < (0, 23)
+              and (self.root / self.candidate).stat().st_size > 256 << 20 and digest(self.node_bin) == digest(self.root / self.previous),
+              "a Node before v0.23.0 kept its program and its card asks for one manual upgrade")
+        stop_process(self.node_process)
+        staged = self.node_bin.with_name("personad.new")
+        copy_program(self.root / self.candidate, staged)
+        staged.replace(self.node_bin)  # a local relay may still run the old program
+        self.start_node()
+
     def hot_upgrade(self):
         before = self.edge_status()
         self.check_release()
@@ -1526,6 +1590,7 @@ class Lab:
             time.sleep(0.1)
         else:
             raise DrillError("hot upgrade did not switch")
+        self.node_past_size_limit()
         self.connected(self.new, self.new)
         self.no_backup()
         for database in DATABASES:
@@ -1656,6 +1721,91 @@ esac
         if self.builds["built_predecessor"]:
             check(refresh, "the current Edge advertises and performs idle refresh")
         emit(assertion="ordinary rollback and upgrade preserved every seeded row", status="PASS")
+
+    def edge_rollback(self):
+        """The candidate serves but never confirms: the Edge goes back when its three minutes are over."""
+        self.check_release()
+        edge = self.edge_status()
+        self.update()
+        log = self.directory / "hub.log"
+        wait("handover to the Edge", lambda: HANDING_OVER + self.new["version"] in log.read_text())
+        # The candidate's own Node takes over eight seconds later, which leaves time to freeze it unconfirmed.
+        stop_process(self.node_process)
+
+        def unconfirmed():
+            health = self.api("/api/v1/health")
+            return health["build"] == self.new["build"] and health["update"]["confirmed"] is False
+
+        wait("candidate serving unconfirmed", unconfirmed)
+        frozen = self.slot_pid()
+        os.killpg(frozen, signal.SIGSTOP)
+        require(read_json(self.pending)["to_build"] == self.new["build"], "the frozen candidate owns the update")
+        self.start_node()
+        wait("Edge rollback", lambda: self.hub_ready(self.old), timeout=300)
+        text = log.read_text()
+        check(f"the update to build {self.new['build']} {NOT_CONFIRMED}" in text and self.slot_pid() != frozen
+              and self.hub_process.poll() is None and self.edge_status()["edge"] == edge["edge"],
+              "the same Edge replaced the frozen candidate with the previous build")
+        self.went_back()
+
+    def node_missing_rollback(self):
+        """The resident Node never reconnects: the candidate stays unconfirmed and rolls itself back after two minutes."""
+        self.check_release()
+        edge = self.edge_status()
+        self.update()
+        log = self.directory / "hub.log"
+        wait("handover to the Edge", lambda: HANDING_OVER + self.new["version"] in log.read_text())
+        # Freeze the resident before the candidate's Manager connects: it keeps node-attach.sock and its .run lock, so
+        # the new stdio relays wait out the attach window and still cannot reach it. Stopping it would let the relay
+        # serve standalone after eight seconds.
+        os.killpg(self.node_process.pid, signal.SIGSTOP)
+
+        def unconfirmed():
+            health = self.api("/api/v1/health")
+            return health["build"] == self.new["build"] and health["update"]["confirmed"] is False
+
+        wait("candidate serving unconfirmed", unconfirmed)
+        wait("candidate rollback for the missing Node", lambda: self.hub_ready(self.old), timeout=300)
+        text = log.read_text()
+        check(re.search(rf"going back to {re.escape(self.old['version'])}: .*drill-node", text)
+              and NOT_CONFIRMED not in text
+              and self.hub_process.poll() is None and self.edge_status()["edge"] == edge["edge"],
+              "the candidate went back by itself, naming the computer that had not reconnected")
+        os.killpg(self.node_process.pid, signal.SIGCONT)
+        self.went_back()
+
+    def watchdog_rollback(self):
+        """Without an Edge the candidate replaces the Hub's process and cannot start: the watchdog goes back."""
+        self.check_release()
+        # The serving Hub keeps the configuration that it has read.
+        config = self.home / "hub.json"
+        raw = config.read_bytes()
+        config.write_bytes(b"{")
+        try:
+            self.update()
+            require(self.hub_process.wait(timeout=60) != 0, "the candidate failed to start")
+            require(read_json(self.pending)["to_build"] == self.new["build"], "the failed candidate left its update")
+        finally:
+            config.write_bytes(raw)
+        wait("watchdog rollback", lambda: self.hub_ready(self.old), timeout=225)
+        self.went_back()
+
+    def went_back(self):
+        self.connected(self.old, self.old)
+
+        def results():
+            history = self.api(UPDATE + "/history")["history"]
+            return [item["result"] for item in history if item["to_build"] == self.new["build"]]
+
+        wait("recorded rollback", results)
+        latest = self.api(UPDATE + "/check", {})["latest"]
+        check(self.rollback_ready() and not self.pending.with_suffix(".json.watch").exists()
+              and not self.pending.with_name("rolledback.json").exists() and not self.adopting.exists()
+              and not self.attempt.exists() and results() == ["rolled_back"] and latest["bad"],
+              "previous program restored, one rollback recorded, the build refused, no pending state")
+        self.no_backup()
+        for database in DATABASES:
+            self.verify_data(database, migrated=False)
 
     def forward(self):
         if self.scenario == "plain-packages":
@@ -1822,7 +1972,9 @@ esac
 
         with block_web_cleanup(blocker):
             self.apply_backup(backup_id)
-            wait("post-Resolve Web cleanup", lambda: "update: confirmation Web cleanup:" in hub_log.read_text())
+            retained = f"web-previous-{self.new['build']}"
+            wait("post-Resolve Web cleanup", lambda: any(UNFINISHED in line and retained in line
+                                                         for line in hub_log.read_text().splitlines()))
             resolved = read_json(self.attempt)
             receipt = read_json(self.adopting)
             previous_web = Path(receipt["web_prev"])
@@ -1960,7 +2112,7 @@ esac
 
 
 def run_case(root, scenario, variant):
-    directory = root / "-".join(filter(None, ("case", scenario, variant)))
+    directory = case_directory(root, scenario, variant)
     directory.mkdir()
     releases = directory / "release"
     releases.mkdir()
@@ -1977,6 +2129,8 @@ def run_case(root, scenario, variant):
                 lab.env["PERSONA_HUB_EDGE"] = "0"
             elif variant == "skip":
                 lab.candidate = "compat"
+        elif scenario == "watchdog-rollback":
+            lab.env["PERSONA_HUB_EDGE"] = "0"
         fresh = scenario == "fresh-install" or variant == "fresh"
         if scenario == "history" and not fresh:
             lab.previous, lab.candidate, lab.controlled = variant.removeprefix("install-"), "old", False
@@ -2015,6 +2169,12 @@ def run_case(root, scenario, variant):
                     lab.profile_round_trip()
             elif scenario == "normal":
                 lab.normal()
+            elif scenario == "edge-rollback":
+                lab.edge_rollback()
+            elif scenario == "node-missing-rollback":
+                lab.node_missing_rollback()
+            elif scenario == "watchdog-rollback":
+                lab.watchdog_rollback()
             elif fresh:
                 lab.fresh_install()
                 if scenario == "history":
@@ -2073,12 +2233,7 @@ def sandbox_main():
     os.umask(0o077)
     root, scenario = Path(sys.argv[1]), sys.argv[2]
     try:
-        variants = {"history": ("fresh", *HISTORY, "install-v0.17.0", "install-v0.18.0"),
-                    "post-commit-restore": ("hub", "external"),
-                    "legacy-backup": ("generation-1", "generation-4"),
-                    "client-compat": ("cutover", "watchdog"),
-                    "client-protocol-3": ("bridge", "skip", "watchdog")}
-        results = [run_case(root, scenario, variant) for variant in variants.get(scenario, ("",))]
+        results = [run_case(root, scenario, variant) for variant in VARIANTS.get(scenario, ("",))]
         if scenario == "history":
             check(False in results, "exercised an Edge without idle refresh")
     except DrillError as failure:

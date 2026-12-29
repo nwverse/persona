@@ -57,6 +57,14 @@ type codexPendingAsk struct {
 	ExpiresAt time.Time       `json:"expires_at"`
 }
 
+// codexHandoverSendNowDoubt is the only Send-now state handed over: the queue
+// submission whose steer was acknowledged but whose removal is unconfirmed.
+// It carries opaque ids only, never message content or file paths (#44358).
+type codexHandoverSendNowDoubt struct {
+	SubmissionID string `json:"submission_id"`
+	ClientMsgID  string `json:"client_message_id,omitempty"`
+}
+
 // codexHandover is a runner-hosted app-server conversation's adapter state (sessionhost.Hosted.AdapterBlob). It holds no
 // credentials: gate leases are keys of local proxy addresses the app-server already holds in its environment.
 type codexHandover struct {
@@ -84,6 +92,9 @@ type codexHandover struct {
 	SpeedModel  string              `json:"speed_model,omitempty"`
 	ServiceTier string              `json:"service_tier,omitempty"`
 	RefuseAsks  bool                `json:"refuse_asks,omitempty"`
+	// SendNowDoubt preserves a steer whose queue removal was unconfirmed across
+	// the runner handoff; older snapshots omit it and restore without a doubt.
+	SendNowDoubt *codexHandoverSendNowDoubt `json:"send_now_doubt,omitempty"`
 }
 
 // codexProtocolLedger keeps what codexConn itself does not: the method, parameters and expiry of every request of the
@@ -292,6 +303,9 @@ func (r codexRunner) handOff(_ string, p *assistantProc, cursor uint64, gp runne
 	h.Pending = slices.Sorted(maps.Keys(c.pending))
 	h.Files = maps.Clone(c.files)
 	h.SpeedModel, h.ServiceTier, h.RefuseAsks = c.speedModel, c.serviceTier, c.refuseAsks
+	if doubt := c.sendNowDoubt; doubt != nil && doubt.submissionID != "" {
+		h.SendNowDoubt = &codexHandoverSendNowDoubt{SubmissionID: doubt.submissionID, ClientMsgID: doubt.clientMsgID}
+	}
 	c.mu.Unlock()
 	p.mu.Lock()
 	h.Interrupted = p.turnInterrupted
@@ -368,11 +382,11 @@ func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hos
 	}
 	rec.Model.SupervisionRole = rec.SupervisionRole
 	p := &assistantProc{runner: runner, id: id, agent: r.agent, launcher: rec.Launcher, cwd: rec.Cwd, cmd: cmd, stdin: runner,
-		exited: make(chan struct{}), exitDone: make(chan struct{}), stderrDone: make(chan struct{}), born: rec.Born, lastActive: rec.LastActive, parentTextAt: rec.ParentTextAt,
+		exited: make(chan struct{}), cleaned: make(chan struct{}), exitDone: make(chan struct{}), stderrDone: make(chan struct{}), born: rec.Born, lastActive: rec.LastActive, parentTextAt: rec.ParentTextAt,
 		mode: rec.Mode, effort: rec.Effort, canBypass: rec.CanBypass, model: rec.Model, fingerprint: rec.Fingerprint, procKey: rec.ProcKey,
-		catalogDigest: rec.CatalogDigest, personaMCPOnly: rec.PersonaMCPOnly, codexRoutine: rec.CodexRoutine, categories: sessionCategoriesState{value: rec.Categories, known: rec.CategoriesSet},
+		catalogDigest: rec.CatalogDigest, codexRoutine: rec.CodexRoutine, categories: sessionCategoriesState{value: rec.Categories, known: rec.CategoriesSet},
 		writeLaunchPolicy: rec.WritePolicy,
-		guest:             rec.Guest, origin: rec.Origin, compactIdleAt: rec.CompactIdleAt, declaredWindow: rec.DeclaredWindow, endpoint: rec.Endpoint,
+		guest:             rec.Guest, visitor: rec.Visitor, origin: rec.Origin, compactIdleAt: rec.CompactIdleAt, declaredWindow: rec.DeclaredWindow, endpoint: rec.Endpoint,
 		busy: rec.Busy, finalMessage: rec.FinalMessage, context: rec.Context, tasks: slices.Clone(rec.Tasks), tasksObserved: rec.TasksObserved,
 		turnInterrupted: h.Interrupted, pidStart: meta.ChildStartTime}
 	if p.born.IsZero() {
@@ -384,10 +398,14 @@ func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hos
 	if files == nil {
 		files = map[string][]string{}
 	}
+	var sendNowDoubt *codexSendNowDoubt
+	if h.SendNowDoubt != nil && h.SendNowDoubt.SubmissionID != "" {
+		sendNowDoubt = &codexSendNowDoubt{submissionID: h.SendNowDoubt.SubmissionID, clientMsgID: h.SendNowDoubt.ClientMsgID}
+	}
 	c := &codexConn{n: n, p: p, key: h.Key, visitorID: h.VisitorID, memDir: h.MemDir, pending: map[int64]chan codexReply{}, asks: map[string]context.CancelFunc{},
 		files: files, resumeSource: codexSource{home: h.ResumeHome, thread: h.ResumeThread, path: h.ResumePath},
 		nextID: max(h.NextID, slices.Max(append([]int64{0}, h.Pending...))), threadID: h.ThreadID, turnID: h.TurnID, endedTurnID: h.EndedTurnID,
-		speedModel: h.SpeedModel, serviceTier: h.ServiceTier, refuseAsks: h.RefuseAsks}
+		speedModel: h.SpeedModel, serviceTier: h.ServiceTier, refuseAsks: h.RefuseAsks, sendNowDoubt: sendNowDoubt}
 	p.cx = c
 	ledger := trackCodexProtocol(c)
 	runner.attach(client, meta, entry.OutSeq)

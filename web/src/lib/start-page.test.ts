@@ -23,6 +23,7 @@ vi.mock("./store", () => ({
   // the sidebar's placements (#29316) load ui-placements-client, which subscribes to these when it loads; no test sends one
   onUIPlacementMessage: () => () => {},
   onAppSocket: () => () => {},
+  subscribe: () => () => {},
 }));
 // The modules each test loads afresh (load(), the Settings row's), transformed and evaluated while the file is
 // collected, outside the test timeout (as highlight-lazy.test.tsx, #4955). Each test still resets and runs them again;
@@ -56,7 +57,7 @@ class Socket {
 
 const TODAY = "p:example-today/today";
 // what the made-up hub keeps: undefined until something is stored; "missing" for a hub without the route
-let hub: { start?: string; pages?: unknown; overview?: unknown; sidebar_omitted?: unknown } | "missing";
+let hub: { start?: string; pages?: unknown; overview?: unknown; sidebar_omitted?: unknown; sidebar_enabled?: unknown } | "missing";
 let puts: unknown[];
 
 beforeEach(() => {
@@ -101,6 +102,7 @@ const flush = async () => {
 async function load(stored?: string) {
   if (stored !== undefined) localStorage.setItem("persona.startPage", stored);
   const page = await import("./start-page");
+  const visibilityWrite = await import("./sidebar-visibility-write");
   const hello = async (extra: Record<string, unknown> = {}) => {
     features = Array.isArray(extra.features) ? extra.features : [];
     const message = { type: "hello", features, ...extra };
@@ -108,14 +110,14 @@ async function load(stored?: string) {
     hubListeners.get("hello")?.forEach((listener) => listener(message));
     await flush();
   };
-  return { ...page, store: { disconnect: () => { Socket.last.close(); hubListeners.clear(); } }, hello };
+  return { ...page, ...visibilityWrite, store: { disconnect: () => { Socket.last.close(); hubListeners.clear(); } }, hello };
 }
 
 // Warm the exact dynamic-import path too: static imports transform these modules, but the first full-suite call to
 // load() can still spend seconds evaluating the graph, and the two-device test calls it three times. No socket is
 // connected, no request is made and no state is asserted here; every test resets these modules before its own load.
 beforeAll(async () => {
-  await Promise.all([import("./start-page"), import("./store"), import("../views/settings/StartPage")]);
+  await Promise.all([import("./start-page"), import("./sidebar-visibility-write"), import("./store"), import("../views/settings/StartPage")]);
 });
 
 describe("startRoute", () => {
@@ -232,7 +234,7 @@ describe("the hub's choice", () => {
     // the laptop chooses Today
     const laptop = await load();
     await laptop.hello();
-    const { saveStartPage } = await import("./start-page");
+    const { saveStartPage } = await import("./start-page-choice");
     await saveStartPage(TODAY);
     expect(puts).toEqual([{ start: TODAY }]);
     laptop.store.disconnect();
@@ -255,7 +257,7 @@ describe("the hub's choice", () => {
 });
 
 describe("sidebar entry visibility", () => {
-  const capable = { features: ["navigation_sidebar_visibility_v1"] };
+  const capable = { features: ["navigation_sidebar_visibility_v1", "navigation_sidebar_visibility_v2"] };
 
   it("keeps placement, start and browser-only choices independent of the hub mask across pushes and reloads", async () => {
     const pages = { order: ["inbox"], shown: ["inbox"], hidden: ["kb"], future: { mode: 2 } };
@@ -265,7 +267,7 @@ describe("sidebar entry visibility", () => {
     const { setNavPageHidden, getHiddenNavPages } = await import("./sidebar-display");
     setNavPageHidden("home", true);
     await client.hello(capable);
-    expect([...getSidebarOmitted()]).toEqual(["inbox", "kb", "routines", "machines", TODAY, "future"]);
+    expect([...getSidebarOmitted()]).toEqual(["inbox", "settings", "kb", "routines", "machines", TODAY, "future"]);
     expect(getSidebarPrefs()).toEqual(pages);
     client.openStartPage();
     expect(location.pathname).toBe("/inbox");
@@ -308,29 +310,48 @@ describe("sidebar entry visibility", () => {
     expect(puts).toEqual([]);
   });
 
-  it("negotiates edits, sends only one canonical operation and takes the changed field without a pages write", async () => {
+  it("negotiates edits, sends only one canonical operation including settings and sidebar_enabled without a pages write", async () => {
     const client = await load();
-    const { getSidebarOmitted } = await loadPages();
+    const { getSidebarEnabled, getSidebarOmitted } = await loadPages();
     await client.hello({ features: ["navigation_tabs"] });
     expect(client.hasSidebarVisibility(features)).toBe(false);
+    expect(client.hasSidebarVisibilityV2(features)).toBe(false);
     expect(await client.patchSidebarVisibility("omit_page", "inbox")).toBe("unsupported");
+    expect(await client.patchSidebarEnabled("enable_page", "home")).toBe("unsupported");
     expect(fetch).toHaveBeenCalledTimes(1);
     await client.hello({ ...capable, resumed: true });
     expect(client.hasSidebarVisibility(features)).toBe(true);
-    await expect(client.patchSidebarVisibility("omit_page", "settings")).rejects.toThrow();
+    expect(client.hasSidebarVisibilityV2(features)).toBe(true);
+    await expect(client.patchSidebarVisibility("omit_page", "")).rejects.toThrow();
     expect(fetch).toHaveBeenCalledTimes(1);
     const edits: unknown[] = [];
     vi.mocked(fetch).mockImplementation(async (url, init) => {
       expect(new URL(String(url), location.href).pathname).toBe("/api/v1/navigation");
       expect(init?.method).toBe("PATCH");
-      edits.push(JSON.parse(String(init?.body)));
-      return Response.json({ sidebar_omitted: edits.length === 1 ? ["future", "kb"] : ["future"] });
+      const body = JSON.parse(String(init?.body)) as { op: string; page: string };
+      edits.push(body);
+      if (body.op === "enable_page" || body.op === "disable_page") {
+        return Response.json({ sidebar_enabled: body.op === "enable_page" ? ["settings"] : [] });
+      }
+      return Response.json({ sidebar_omitted: body.op === "omit_page" ? ["future", body.page] : ["future"] });
     });
     expect(await client.patchSidebarVisibility("omit_page", "knowledge")).toBe("saved");
     expect([...getSidebarOmitted()]).toEqual(["future", "kb"]);
     await client.patchSidebarVisibility("restore_page", "kb");
     expect([...getSidebarOmitted()]).toEqual(["future"]);
-    expect(edits).toEqual([{ op: "omit_page", page: "kb" }, { op: "restore_page", page: "kb" }]);
+    expect(await client.patchSidebarVisibility("omit_page", "settings")).toBe("saved");
+    expect([...getSidebarOmitted()]).toEqual(["future", "settings"]);
+    expect(await client.patchSidebarEnabled("enable_page", "settings")).toBe("saved");
+    expect([...getSidebarEnabled()]).toEqual(["settings"]);
+    expect(await client.patchSidebarEnabled("disable_page", "settings")).toBe("saved");
+    expect([...getSidebarEnabled()]).toEqual([]);
+    expect(edits).toEqual([
+      { op: "omit_page", page: "kb" },
+      { op: "restore_page", page: "kb" },
+      { op: "omit_page", page: "settings" },
+      { op: "enable_page", page: "settings" },
+      { op: "disable_page", page: "settings" },
+    ]);
   });
 
   it("ignores stale PATCH responses, rejects missing receipts and falls back to local-only on a legacy hub", async () => {
@@ -430,7 +451,7 @@ describe("a hub without the route", () => {
     const { hello, startPage, startPageSynced } = await load();
     await hello();
     expect(startPageSynced()).toBe(false);
-    const { saveStartPage } = await import("./start-page");
+    const { saveStartPage } = await import("./start-page-choice");
     await saveStartPage("inbox");
     expect(startPage()).toBe("inbox");
     expect(localStorage.getItem("persona.startPage")).toBe("inbox");
@@ -447,13 +468,14 @@ describe("a hub without the route", () => {
     const { hello, startPage } = await load();
     await hello();
     vi.mocked(fetch).mockImplementationOnce(async () => Response.json({ error: "database down" }, { status: 503 }));
-    const { saveStartPage } = await import("./start-page");
+    const { saveStartPage } = await import("./start-page-choice");
     await saveStartPage("kb");
     expect(startPage()).toBe("inbox");
   });
 
   it("maps legacy saved 'health' start page to standalone p:health/home and waits for extension places", async () => {
-    const { resolveStartPageKey, startRoute, startPageGone } = await import("./start-page");
+    const { startRoute, startPageGone } = await import("./start-page");
+    const { resolveStartPageKey } = await import("./start-page-choice");
     expect(startRoute("health")).toEqual({ name: "extension", extension: "health", ui: "home" });
     expect(resolveStartPageKey("health", (k) => k === "p:health/home")).toBe("p:health/home");
     expect(resolveStartPageKey("health", () => false)).toBe("health");
@@ -464,9 +486,8 @@ describe("a hub without the route", () => {
 
   it("clears legacy 'health' omission when restoring 'p:health/home' via patchSidebarVisibility", async () => {
     const client = await load();
-    features = ["navigation_sidebar_visibility_v1"];
     hub = { sidebar_omitted: ["health"] };
-    await client.hello();
+    await client.hello({ features: ["navigation_sidebar_visibility_v1"] });
     const ops: Array<{ op: string; page: string }> = [];
     vi.mocked(fetch).mockImplementation(async (_url, init) => {
       const body = JSON.parse(String((init as RequestInit).body)) as { op: string; page: string };
@@ -480,6 +501,25 @@ describe("a hub without the route", () => {
     ]);
     const { getSidebarOmitted } = await import("./sidebar-pages");
     expect([...getSidebarOmitted()]).toEqual([]);
+  });
+
+  it("clears legacy 'health' opt-in when disabling 'p:health/home' via patchSidebarEnabled", async () => {
+    const client = await load();
+    hub = { sidebar_enabled: ["health"] };
+    await client.hello({ features: ["navigation_sidebar_visibility_v1", "navigation_sidebar_visibility_v2"] });
+    const ops: Array<{ op: string; page: string }> = [];
+    vi.mocked(fetch).mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String((init as RequestInit).body)) as { op: string; page: string };
+      ops.push(body);
+      return Response.json({ sidebar_enabled: body.page === "health" ? [] : ["health"] });
+    });
+    expect(await client.patchSidebarEnabled("disable_page", "p:health/home")).toBe("saved");
+    expect(ops).toEqual([
+      { op: "disable_page", page: "p:health/home" },
+      { op: "disable_page", page: "health" },
+    ]);
+    const { getSidebarEnabled } = await import("./sidebar-pages");
+    expect([...getSidebarEnabled()]).toEqual([]);
   });
 });
 

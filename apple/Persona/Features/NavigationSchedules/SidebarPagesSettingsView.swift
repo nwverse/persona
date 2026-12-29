@@ -11,7 +11,12 @@ struct SidebarPagesSettingsView: View {
 
     private var snapshot: SidebarNavigationController.Snapshot { controller.snapshot }
     private var canEdit: Bool { controller.canEdit }
-    private var canUpdateSidebar: Bool { controller.canUpdateSidebar(features: model.hubFeatures) }
+    private var canUpdateSidebar: Bool {
+        controller.canUpdateSidebar(features: model.hubFeatures)
+            || controller.canToggleLocalSidebarVisibility(features: model.hubFeatures)
+    }
+    private var effectiveEnabled: Set<NavigationPageID> { controller.effectiveSidebarEnabled(features: model.hubFeatures) }
+    private var hasVisibilityOverrides: Bool { !effectiveEnabled.isEmpty || !snapshot.sidebarOmitted.isEmpty }
     private var busy: Bool { snapshot.isSaving || controller.updatingEntry != nil }
 
     @State private var sections = SidebarNavigationCatalog.EditorPages()
@@ -20,6 +25,7 @@ struct SidebarPagesSettingsView: View {
         let available: [SidebarNavigationCatalog.PageItem]
         let arrangement: NavigationArrangement
         let omitted: Set<NavigationPageID>
+        let enabled: Set<NavigationPageID>
         let places: SidebarPlaceAvailability
     }
 
@@ -52,8 +58,9 @@ struct SidebarPagesSettingsView: View {
             fixedDestinationsSection
         }
         .onChange(of: EditorInput(available: availablePages, arrangement: snapshot.arrangement,
-                                  omitted: snapshot.sidebarOmitted, places: .current), initial: true) { _, input in
-            sections = .init(input.available, arrangement: input.arrangement, omitted: input.omitted, places: input.places)
+                                  omitted: snapshot.sidebarOmitted, enabled: effectiveEnabled, places: .current), initial: true) { _, input in
+            sections = .init(input.available, arrangement: input.arrangement, omitted: input.omitted,
+                             enabled: input.enabled, places: input.places)
         }
         .themedGroupedPage()
         .environment(\.editMode, .constant(canEdit ? .active : .inactive))
@@ -200,7 +207,10 @@ struct SidebarPagesSettingsView: View {
 
     private func update(_ op: NavigationClient.SidebarUpdate.Operation, page: SidebarNavigationCatalog.PageItem) {
         Haptics.tap()
-        controller.updateSidebar(op, page: page.id, features: model.hubFeatures)
+        _ = controller.setPageVisible(
+            page.id, visible: op == .restore || op == .enable, features: model.hubFeatures,
+            extensionPages: ExtensionSlots.shared.pages
+        )
     }
 
     @ViewBuilder private func hiddenSection(_ hidden: [SidebarNavigationCatalog.PageItem]) -> some View {
@@ -214,12 +224,12 @@ struct SidebarPagesSettingsView: View {
                         SidebarPageLabel(page: page)
                         if canUpdateSidebar {
                             Button { update(.restore, page: page) } label: {
-                                Text("Restore").lineLimit(1).fixedSize().tapTargetHeight().contentShape(.rect)
+                                Text("Show").lineLimit(1).fixedSize().tapTargetHeight().contentShape(.rect)
                             }
                             .buttonStyle(.borderless)
                             .disabled(busy)
-                            .accessibilityLabel("Restore \(page.title)")
-                            .accessibilityHint("Returns this shortcut to its previous location on all devices.")
+                            .accessibilityLabel("Show \(page.title)")
+                            .accessibilityHint("Shows this page in the sidebar and More across your devices.")
                             .accessibilityIdentifier("sidebar-page-restore-\(page.id.rawValue)")
                         }
                     }
@@ -228,7 +238,7 @@ struct SidebarPagesSettingsView: View {
                 Text("Hidden from Sidebar")
             } footer: {
                 if canUpdateSidebar {
-                    Text("Hiding a shortcut keeps the page and its notifications available.")
+                    Text("Sidebar pages stay hidden by default until enabled. Hiding a shortcut keeps the page and its notifications available.")
                 } else {
                     Text("This layout is read-only.")
                 }
@@ -238,14 +248,20 @@ struct SidebarPagesSettingsView: View {
 
     private func move(_ source: IndexSet, to destination: Int, in pages: [SidebarNavigationCatalog.PageItem]) {
         guard canEdit, !busy else { return }
-        var reordered = pages.map(\.id)
-        reordered.move(fromOffsets: source, toOffset: destination)
+        var reordered = pages.filter(\.supportsArrangement).map(\.id)
+        let arrangeableIndices = pages.enumerated().compactMap { $0.element.supportsArrangement ? $0.offset : nil }
+        guard !arrangeableIndices.isEmpty else { return }
+        let mappedSource = IndexSet(source.compactMap { arrangeableIndices.firstIndex(of: $0) })
+        guard !mappedSource.isEmpty else { return }
+        let mappedDestination = arrangeableIndices.prefix(while: { $0 < destination }).count
+        reordered.move(fromOffsets: mappedSource, toOffset: mappedDestination)
         Haptics.tap()
         controller.apply(.reorder(reordered))
     }
 
     private func pagesSection(_ pages: [SidebarNavigationCatalog.PageItem]) -> some View {
-        Section {
+        let arrangeableCount = pages.filter(\.supportsArrangement).count
+        return Section {
             if snapshot.access == .unloaded && snapshot.isRefreshing && pages.isEmpty {
                 HStack(spacing: Theme.Space.m) {
                     ProgressView()
@@ -255,20 +271,28 @@ struct SidebarPagesSettingsView: View {
                 }
             } else {
                 ForEach(Array(pages.enumerated()), id: \.element.id) { index, page in
+                    let rowCanEdit = canEdit && page.supportsArrangement
                     SidebarPageArrangementRow(
-                        page: page, index: index, count: pages.count,
-                        visibility: snapshot.arrangement.visibility(of: page.id),
-                        canEdit: canEdit, canOmit: canUpdateSidebar,
+                        page: page,
+                        index: index,
+                        count: page.supportsArrangement ? arrangeableCount : pages.count,
+                        visibility: SidebarNavigationCatalog.visibility(of: page, in: snapshot.arrangement),
+                        canEdit: rowCanEdit,
+                        canOmit: canUpdateSidebar,
                         onMove: { offset in move(IndexSet(integer: index), to: offset, in: pages) },
                         onOmit: { update(.omit, page: page) },
                         onSelectVisibility: { next in
                             Haptics.tap()
-                            controller.apply(.setVisibility(page.id, next))
+                            _ = controller.apply(.setVisibility(SidebarNavigationCatalog.arrangementKey(for: page), next))
+                            if SidebarNavigationCatalog.isHealthExtensionBacked(page),
+                               snapshot.arrangement.visibility(of: SidebarNavigationCatalog.health) != .automatic {
+                                _ = controller.apply(.setVisibility(SidebarNavigationCatalog.health, .automatic))
+                            }
                         }
                     )
                     .disabled(busy)
                     .deleteDisabled(true)
-                    .moveDisabled(!canEdit || busy)
+                    .moveDisabled(!rowCanEdit || busy)
                 }
                 .onMove { move($0, to: $1, in: pages) }
             }
@@ -283,7 +307,7 @@ struct SidebarPagesSettingsView: View {
         } footer: {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 if canUpdateSidebar {
-                    Text("Hiding and restoring shortcuts takes effect immediately on all devices.")
+                    Text("Hiding and showing shortcuts takes effect immediately on all devices.")
                 }
                 Text(canEdit
                      ? String(localized: "Use the menu or drag to reorder, then tap Save to sync across devices.")
@@ -292,21 +316,26 @@ struct SidebarPagesSettingsView: View {
         }
     }
 
-    /// Reset to Default (#24252): the whole arrangement forgotten, as the web's Reset does, as a draft like every other
-    /// edit here, so Save sends it to every device and Discard takes it back. Only while something is arranged.
+    /// Reset to Default (#24252, #44514): resets sidebar visibility (`sidebar_enabled: []`, `sidebar_omitted: []`) back
+    /// to all sidebar pages hidden, and resets any custom `pages` arrangement draft when present.
     @ViewBuilder private var resetSection: some View {
-        if canEdit && !snapshot.arrangement.isDefault {
+        if (canEdit && !snapshot.arrangement.isDefault) || (hasVisibilityOverrides && canUpdateSidebar) {
             Section {
                 Button {
                     Haptics.tap()
-                    _ = controller.apply(.reset)
+                    if hasVisibilityOverrides && canUpdateSidebar {
+                        _ = controller.resetSidebarVisibility(features: model.hubFeatures)
+                    }
+                    if canEdit && !snapshot.arrangement.isDefault {
+                        _ = controller.apply(.reset)
+                    }
                 } label: {
                     Text(String(localized: "Reset to Default [Sidebar Pages]", defaultValue: "Reset to Default", comment: "Put the sidebar pages back in their default order and visibility"))
                 }
                 .disabled(busy)
                 .accessibilityIdentifier("sidebar-pages-reset")
             } footer: {
-                Text(String(localized: "Puts every page back in its default order and visibility. Save to apply it on all your devices."))
+                Text(String(localized: "Puts every page back in its default order and visibility. Sidebar pages return to hidden by default."))
             }
         }
     }
@@ -321,7 +350,7 @@ struct SidebarPagesSettingsView: View {
             )
             fixedRow(
                 title: String(localized: "Settings"),
-                detail: String(localized: "Always available at the bottom of the sidebar"),
+                detail: String(localized: "Always reachable from the sidebar footer, More bar, and assistant menu"),
                 symbol: Theme.Icon.settings,
                 id: "sidebar-pages-fixed-settings"
             )
@@ -414,7 +443,8 @@ private struct SidebarPageArrangementRow: View {
                     }
                 } label: {
                     HStack(spacing: Theme.Space.xs) {
-                        Text(SidebarNavigationText.visibilityTitle(visibility)).font(Theme.Font.captionMedium).lineLimit(1)
+                        Text(page.supportsArrangement ? SidebarNavigationText.visibilityTitle(visibility) : SidebarNavigationText.visibilityTitle(.shown))
+                            .font(Theme.Font.captionMedium).lineLimit(1)
                         ThemedIcon(Theme.Icon.moreMenu)
                     }
                     .fixedSize()
@@ -423,11 +453,13 @@ private struct SidebarPageArrangementRow: View {
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel(page.title)
-                .accessibilityValue("\(SidebarNavigationText.visibilityTitle(visibility)), \(index + 1) of \(count)")
+                .accessibilityValue(page.supportsArrangement
+                    ? "\(SidebarNavigationText.visibilityTitle(visibility)), \(index + 1) of \(count)"
+                    : SidebarNavigationText.visibilityTitle(.shown))
                 .accessibilityHint(canEdit ? Text("Move this page or change its visibility.") : Text("Hide from Sidebar"))
                 .accessibilityIdentifier("sidebar-page-visibility-\(page.id.rawValue)")
             } else {
-                Text(SidebarNavigationText.visibilityTitle(visibility))
+                Text(page.supportsArrangement ? SidebarNavigationText.visibilityTitle(visibility) : SidebarNavigationText.visibilityTitle(.shown))
                     .font(Theme.Font.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

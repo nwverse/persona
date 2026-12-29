@@ -41,6 +41,7 @@ type RecordInfo struct {
 	SubjectID        string      `json:"subject_id"`
 	SubjectTitle     string      `json:"subject_title,omitempty"`
 	Title            string      `json:"title"`
+	AutoTitle        bool        `json:"auto_title,omitempty"`
 	Alias            string      `json:"alias,omitempty"`
 	Tags             []string    `json:"tags,omitempty"`
 	Pinned           bool        `json:"pinned,omitempty"`
@@ -194,6 +195,7 @@ func buildRecordInfo(record Record, types map[string]CustomType, subjectTitle st
 		SubjectID:    record.SubjectID,
 		SubjectTitle: subjectTitle,
 		Title:        record.ownerTitle(types, reveal),
+		AutoTitle:    record.AutoTitle,
 		Alias:        record.Alias,
 		Tags:         slices.Clone(record.Tags),
 		Pinned:       record.Pinned,
@@ -220,11 +222,25 @@ func buildRecordInfo(record Record, types map[string]CustomType, subjectTitle st
 			fi.PlainValue = item.value
 		} else if item.level == L1 {
 			fi.PublicValue = item.value
-		} else if item.level == L3 && strings.Contains(info.Title, item.value) {
+		}
+		info.Fields = append(info.Fields, fi)
+	}
+	if !reveal {
+		if containsSecretValue(info.Title, fields) {
 			// A previously saved title may repeat a field whose level changed.
 			info.Title = "****"
 		}
-		info.Fields = append(info.Fields, fi)
+		if containsSecretValue(info.Alias, fields) {
+			info.Alias = ""
+		}
+		if len(info.Tags) > 0 {
+			info.Tags = slices.DeleteFunc(info.Tags, func(tag string) bool {
+				return containsSecretValue(tag, fields)
+			})
+			if len(info.Tags) == 0 {
+				info.Tags = nil
+			}
+		}
 	}
 	info.AvailableRecipes = matchingRecipes(available)
 	return info, nil
@@ -266,6 +282,22 @@ func buildProfileInfo(profile Profile, records map[string]Record, reveal bool) (
 			fi.PlainValue = item.value
 		}
 		info.Fields = append(info.Fields, fi)
+	}
+	if !reveal {
+		if containsSecretValue(info.Title, fields) {
+			info.Title = "****"
+		}
+		if containsSecretValue(info.Alias, fields) {
+			info.Alias = ""
+		}
+		if len(info.Tags) > 0 {
+			info.Tags = slices.DeleteFunc(info.Tags, func(tag string) bool {
+				return containsSecretValue(tag, fields)
+			})
+			if len(info.Tags) == 0 {
+				info.Tags = nil
+			}
+		}
 	}
 	info.AvailableRecipes = matchingRecipes(available)
 	return info, nil
