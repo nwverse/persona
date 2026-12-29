@@ -295,6 +295,10 @@ nonisolated enum OutboxQueueEngine {
             debouncer.run(work)
         }
 
+        func flush() {
+            flushNow(hurry: false)
+        }
+
         func flushNow(hurry: Bool = false) {
             debouncer.flush()
             if hurry { CacheWrites.hurry() }
