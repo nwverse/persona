@@ -447,6 +447,25 @@ func callExtensionManager(ctx context.Context, c buswire.Caller, method string, 
 	return json.Unmarshal(reply, out)
 }
 
+// phoneReadyLocked runs on registration and on a late hello. Only the live
+// socket matters here. Storage and manager writes stay off the socket reader.
+func (h *Hub) phoneReadyLocked(c *client, platform string) {
+	physical := c.phonePhysical && !clientClosed(c) && !h.socketUnavailableLocked(c)
+	if event := h.phoneReady.Register(c, c.device, c.osName(), platform, physical, c.phoneToolNames, time.Now(), randomHex); event != nil {
+		go h.emitPhoneToolsReady(event)
+	}
+}
+
+func (h *Hub) emitPhoneToolsReady(event map[string]string) {
+	for _, peer := range h.busRoster() {
+		if r := h.extReportOf(peer.ID); peer.Role == bus.RoleManager && r != nil && r.PhoneToolsReady {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			h.emitToExtensionsContext(ctx, peer.ID, "phone.tools.ready", event)
+			cancel()
+		}
+	}
+}
+
 // emitToExtensions tells manager owner's extensions something the hub saw about one of its sessions (agent.finished,
 // agent.needs_you, agent.changed): only the session's manager's, never another's (ownership.go).
 func (h *Hub) emitToExtensions(owner, event string, params any) {
