@@ -34,21 +34,23 @@ const (
 const tuiRecoveryWait = time.Second
 
 type tuiPendingInput struct {
-	ID        string          `json:"id"`
-	Token     string          `json:"token"`
-	Line      json.RawMessage `json:"line,omitempty"`
-	Sent      time.Time       `json:"sent"`
-	HubAt     time.Time       `json:"hub_input_at,omitzero"`
-	Path      string          `json:"path,omitempty"`
-	Offset    int64           `json:"offset,omitempty"`
-	Anchor    [32]byte        `json:"anchor"`
-	PanePID   int             `json:"pane_pid,omitempty"`
-	PaneStart string          `json:"pane_start,omitempty"`
-	PaneBoot  string          `json:"pane_boot,omitempty"`
-	Retried   bool            `json:"retried,omitempty"`
-	Waiting   bool            `json:"waiting,omitempty"` // accepted, never typed
-	Status    tuiInputStatus  `json:"status,omitempty"`
-	ModelLine string          `json:"model_line,omitempty"`
+	QueuePosition  int             `json:"queue_position,omitempty"`
+	UrgentAccepted bool            `json:"urgent_accepted,omitempty"`
+	ID             string          `json:"id"`
+	Token          string          `json:"token"`
+	Line           json.RawMessage `json:"line,omitempty"`
+	Sent           time.Time       `json:"sent"`
+	HubAt          time.Time       `json:"hub_input_at,omitzero"`
+	Path           string          `json:"path,omitempty"`
+	Offset         int64           `json:"offset,omitempty"`
+	Anchor         [32]byte        `json:"anchor"`
+	PanePID        int             `json:"pane_pid,omitempty"`
+	PaneStart      string          `json:"pane_start,omitempty"`
+	PaneBoot       string          `json:"pane_boot,omitempty"`
+	Retried        bool            `json:"retried,omitempty"`
+	Waiting        bool            `json:"waiting,omitempty"` // accepted, never typed
+	Status         tuiInputStatus  `json:"status,omitempty"`
+	ModelLine      string          `json:"model_line,omitempty"`
 	// Earlier attempts typed under the same delivery ID, newest first: only where their read would show.
 	Earlier []tuiPendingInput `json:"earlier,omitempty"`
 }

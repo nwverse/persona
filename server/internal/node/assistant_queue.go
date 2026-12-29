@@ -152,9 +152,7 @@ func (w assistantInput) W122QueueText() string { return w.text }
 
 // assistantQueueProc is the claude running conversation id, or a refusal saying why its queue can't be changed.
 func (n *Node) assistantQueueProc(id string) (*assistantProc, error) {
-	n.mu.Lock()
-	p := n.processes.Session(id)
-	n.mu.Unlock()
+	p := n.localSessionProc(id)
 	if p == nil || !p.alive() {
 		return nil, refusal("nothing_queued", "nothing is queued for the conversation any more", nil)
 	}
@@ -326,9 +324,7 @@ func (d w122QueueDeps) W122QueueProc(id string) (nodeassistant.W122QueueProc, er
 	return w122QueueProcAdapter{p: p}, nil
 }
 func (d w122QueueDeps) W122Process(id string) (any, bool) {
-	d.n.mu.Lock()
-	defer d.n.mu.Unlock()
-	p := d.n.processes.Session(id)
+	p := d.n.localSessionProc(id)
 	return p, p != nil
 }
 func (d w122QueueDeps) W122ProcFor(process any) nodeassistant.W122QueueProc {
@@ -347,22 +343,22 @@ func (d w122QueueDeps) W122WriteAgain(ctx context.Context, process any, item nod
 	w, _ := item.Raw().(assistantInput)
 	return d.n.writeQueuedAgain(p, w)
 }
-func (d w122QueueDeps) W122NotifySessions()                    { d.n.notifySessions() }
-func (d w122QueueDeps) W122JournalPath(id string) string       { return d.n.tuiInputPath(id) }
+func (d w122QueueDeps) W122NotifySessions() { d.n.notifySessions() }
+func (d w122QueueDeps) W122JournalPath(id string) string {
+	return tuisubmit.QueuePath(d.n.tuiInputPath(id))
+}
 func (d w122QueueDeps) W122Refusal(code, message string) error { return refusal(code, message, nil) }
 
 type w122QueueProcAdapter struct{ p *assistantProc }
 
-func (a w122QueueProcAdapter) Raw() any        { return a.p }
-func (a w122QueueProcAdapter) ID() string      { return a.p.id }
-func (a w122QueueProcAdapter) ShortID() string { return short(a.p.id) }
-func (a w122QueueProcAdapter) Agent() string   { return a.p.agent }
-func (a w122QueueProcAdapter) Alive() bool     { return a.p.alive() }
+func (a w122QueueProcAdapter) Raw() any      { return a.p }
+func (a w122QueueProcAdapter) ID() string    { return a.p.id }
+func (a w122QueueProcAdapter) Agent() string { return a.p.agent }
+func (a w122QueueProcAdapter) Alive() bool   { return a.p.alive() }
 func (a w122QueueProcAdapter) Queued() []nodeassistant.W122QueueItem {
 	a.p.mu.Lock()
-	queued := a.p.queuedLocked()
-	a.p.mu.Unlock()
-	return w122QueueItems(queued)
+	defer a.p.mu.Unlock()
+	return w122QueueItems(a.p.queuedLocked())
 }
 func (a w122QueueProcAdapter) Supervision() []nodeassistant.W122QueueItem {
 	a.p.mu.Lock()

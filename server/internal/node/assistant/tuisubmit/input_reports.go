@@ -47,6 +47,9 @@ func ForEachInputJournal(ctx context.Context, dir string, visit func(string)) {
 		}
 		id, ok := strings.CutSuffix(file.Name(), ".json")
 		if !ok {
+			id, ok = strings.CutSuffix(file.Name(), ".json.queue")
+		}
+		if !ok {
 			id, ok = strings.CutSuffix(file.Name(), ".accepted")
 		}
 		if ok && !seen[id] {
@@ -62,7 +65,7 @@ func RunInputReports(ctx context.Context, dir string, send func(context.Context,
 	result func(string, bool, error)) {
 	wake := inputReportWake(ctx)
 	flush := func(id string) {
-		notice, err := FlushInputReports(ctx, filepath.Join(dir, id+".json"), send)
+		notice, _, err := flushBoth(ctx, filepath.Join(dir, id+".json"), send)
 		if errors.Is(err, os.ErrNotExist) || ctx.Err() != nil {
 			err = nil
 		}
@@ -119,6 +122,9 @@ func reportedInputs(path string) func(tuiPendingInput) bool {
 func unacknowledgedInputs(path string, inputs []tuiPendingInput) []tuiPendingInput {
 	reported := reportedInputs(path)
 	return slices.DeleteFunc(inputs, func(in tuiPendingInput) bool {
+		if in.QueuePosition > 0 {
+			return len(in.Line) == 0 && reported(in)
+		}
 		return reported(in) && (!in.lateRead() || time.Since(in.Sent) > lateReadKeep)
 	})
 }
@@ -133,6 +139,27 @@ func unreportedInputs(path string, inputs []tuiPendingInput) []tuiPendingInput {
 // can own and write the journal without waiting on a network call. The report
 // lock also serializes sends across overlapping node connections.
 func FlushInputReports(ctx context.Context, path string, send func(context.Context, devicewire.ModelInputReport) error) (unconfirmed bool, err error) {
+	interactive, queue, err := flushBoth(ctx, path, send)
+	return interactive || queue, err
+}
+
+// Queue notices are projected from the local record. Only interactive
+// receipts should produce the generic exit warning.
+func flushBoth(ctx context.Context, path string, send func(context.Context, devicewire.ModelInputReport) error) (bool, bool, error) {
+	interactive, err := flushJournal(ctx, path, send)
+	queuePath := QueuePath(path)
+	if _, statErr := os.Stat(queuePath); errors.Is(statErr, os.ErrNotExist) {
+		return interactive, false, err
+	}
+	queue, qerr := flushJournal(ctx, queuePath, send)
+	if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
+	return interactive, queue, errors.Join(err, qerr)
+}
+
+func flushJournal(ctx context.Context, path string, send func(context.Context, devicewire.ModelInputReport) error) (bool, error) {
+	var unconfirmed bool
 	wait, cancel := context.WithTimeout(ctx, tuiRecoveryWait)
 	defer cancel()
 	lock, err := lockTUIInputs(wait, path+".report.lock")

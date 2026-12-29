@@ -1,4 +1,7 @@
 {
+  "queue_photo": "[图片]",
+  "queue_urgent_accepted": "紧急消息已送到 Claude，请勿重发。请核对这些排队消息是否送达：{items}",
+  "queue_unconfirmed": "请核对这些排队消息是否已送到 Claude：{items}",
   "model_input_unconfirmed": "尚未确认这条消息进入对话。请查看对话，需要时重发。",
   "model_input_recovery_unavailable": "部分排队消息的送达状态未确认。请查看对话，需要时重发。",
   "guard_need_id": "发送到这个会话必须带消息标识，避免断线后重复发送",

@@ -2408,6 +2408,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		return "", err
 	}
 	n.inputAccepted(ctx, id, previousStopAt, round.rewind || forceFreshRewind)
+	tuisubmit.ResolveQueueNotice(n.tuiInputPath(id), in.recoverID, in.text, in.images)
 	commit()
 	nodeassistant.AwaitList(n.notifySessionsSoon(), listPushWait)
 	return id, nil

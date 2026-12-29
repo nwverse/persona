@@ -62,7 +62,6 @@ func (q W122QueueItem) Raw() any { return q.raw }
 type W122QueueProc interface {
 	Raw() any
 	ID() string
-	ShortID() string
 	Agent() string
 	Alive() bool
 	Queued() []W122QueueItem

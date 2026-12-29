@@ -24,7 +24,7 @@ func (q W122QueueItem) WithDeliveryID(id string) W122QueueItem {
 type queueChange struct {
 	items   []W122QueueItem
 	pending map[string]bool
-	finish  func([]string) error
+	finish  func([]string, bool) error
 }
 
 func stageChange(ctx context.Context, d W122QueueDeps, id string, items []W122QueueItem) (*queueChange, error) {
@@ -62,7 +62,7 @@ func (c *queueChange) settle(accepted bool, failures ...error) error {
 			ids = append(ids, item.delivery)
 		}
 	}
-	if err := c.finish(ids); err != nil {
+	if err := c.finish(ids, accepted); err != nil {
 		cause = errors.Join(cause, err)
 		ids = nil
 		for _, item := range c.items {

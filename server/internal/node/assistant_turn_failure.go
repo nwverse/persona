@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -126,6 +127,7 @@ func (n *Node) decorateAssistantExitError(s *proto.Session) {
 	if n == nil || s == nil || s.SessionID == "" {
 		return
 	}
+	defer tuisubmit.DecorateQueueNotice(n.tuiInputPath(s.SessionID), s)
 	if s.Status == proto.StatusWorking {
 		n.clearAssistantExitError(s.SessionID)
 		return

@@ -183,3 +183,73 @@ func TestClaudeQueueMissingCancellationReceipt(t *testing.T) {
 		}
 	}
 }
+
+// A bridge that fell back to print mode keeps its interactive journal open
+// until the child exits. All queue operations must work under that lock.
+func TestClaudeQueueWhileFallbackOwnsJournal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "inputs.json")
+	bridge, _, _, err := tuisubmit.PrepareInputJournal(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+	q := failureQueue("A", "C")
+	q.path = tuisubmit.QueuePath(path)
+	if _, err := W122QueueEdit(q, t.Context(), "s", []int{1, 0}, nil); err != nil || !slices.Equal(q.ids(), []string{"C", "A"}) {
+		t.Fatalf("move: queue %v, error %v", q.ids(), err)
+	}
+	if err := q.urgent(t.Context()); err != nil || !slices.Equal(q.ids(), []string{"U", "C", "A"}) {
+		t.Fatalf("urgent: queue %v, error %v", q.ids(), err)
+	}
+	if _, err := W122QueueEdit(q, t.Context(), "s", []int{0, 2}, nil); err != nil || !slices.Equal(q.ids(), []string{"U", "A"}) {
+		t.Fatalf("withdraw: queue %v, error %v", q.ids(), err)
+	}
+	q.failAt = "A"
+	if err := q.urgent(t.Context()); !UrgentAccepted(err) {
+		t.Fatalf("restore: %v", err)
+	}
+	checkQueueReports(t, q.path, "A")
+}
+
+func TestClaudeQueueNoticeSurvivesAcknowledgement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "inputs.json")
+	q := failureQueue("A", "C")
+	q.path = tuisubmit.QueuePath(path)
+	photo := []proto.Image{{Mime: "image/png", Data: "iVBORw0KGgo="}}
+	q.queue[1] = NewW122QueueItem("C", "", photo, false, nil)
+	q.failAt = "A"
+	if err := q.urgent(t.Context()); !UrgentAccepted(err) {
+		t.Fatal(err)
+	}
+	notice := func(base string, status string) string {
+		row := proto.Session{Status: status}
+		tuisubmit.DecorateQueueNotice(base, &row)
+		return row.TurnError
+	}
+	busy := notice(path, proto.StatusWorking)
+	if !strings.Contains(busy, "1. A") || !strings.Contains(busy, "2. ") || strings.Contains(busy, photo[0].Data) {
+		t.Fatalf("busy: %q", busy)
+	}
+	checkQueueReports(t, q.path, "A", "C")
+	for _, status := range []string{proto.StatusWorking, proto.StatusDone, proto.StatusIdle} {
+		if got := notice(path, status); got != busy {
+			t.Fatalf("after acknowledgement %q, want %q", got, busy)
+		}
+	}
+	if got := notice(path+"-next", proto.StatusIdle); got != "" {
+		t.Fatalf("another session inherited %q", got)
+	}
+	tuisubmit.ResolveQueueNotice(path, "", "A", nil)
+	if got := notice(path, proto.StatusDone); got != busy {
+		t.Fatalf("background send cleared %q", got)
+	}
+	tuisubmit.ResolveQueueNotice(path, "owner-photo", "", photo)
+	if got := notice(path, proto.StatusDone); !strings.Contains(got, "1. A") || strings.Contains(got, "2. ") {
+		t.Fatalf("after photo retry: %q", got)
+	}
+	tuisubmit.ResolveQueueNotice(path, "owner-text", "A", nil)
+	if got := notice(path, proto.StatusIdle); got != "" {
+		t.Fatalf("handled notice returned %q", got)
+	}
+	checkQueueReports(t, q.path)
+}
