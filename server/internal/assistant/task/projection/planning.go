@@ -42,7 +42,7 @@ func PlanningLink(todo, continues, supersededBy string) assistantwire.TaskPlanni
 func visiblePlanning(p *assistantwire.TaskPlanning, shown map[assistantwire.TaskID]bool) *assistantwire.TaskPlanning {
 	out := *p
 	out.After = slices.DeleteFunc(slices.Clone(p.After), func(id assistantwire.TaskID) bool { return !shown[id] })
-	out.DependenciesComplete = len(out.After) == len(p.After)
+	out.DependenciesComplete = p.DependenciesComplete && len(out.After) == len(p.After)
 	out.PrerequisiteBlockers = slices.Clone(p.PrerequisiteBlockers)
 	for i, id := range out.PrerequisiteBlockers {
 		if !shown[assistantwire.TaskID(id)] {

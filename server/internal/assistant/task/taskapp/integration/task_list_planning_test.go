@@ -124,8 +124,12 @@ func TestTaskListPlanningColdHistory(t *testing.T) {
 		prev := ""
 		for i, id := range []string{"todo_first", "todo_next"} {
 			done := at.Add(time.Duration(i) * time.Hour)
+			var after []string
+			if prev != "" {
+				after = []string{prev}
+			}
 			mustSeedSetting(t, d.CreateTodo(ctx, db.TodoRow{ID: id, Title: "Report", Notes: "Stored notes " + id, Origin: apartChat, ItemType: db.ItemTypeTask,
-				CreatedAt: done, UpdatedAt: done, DoneAt: &done, DoneBy: db.DoneByReview, DueDate: &at}))
+				CreatedAt: done, UpdatedAt: done, DoneAt: &done, DoneBy: db.DoneByReview, DueDate: &at, After: after}))
 			_, err = d.SeeTodo(ctx, id, &done)
 			mustSeedSetting(t, err)
 			_, err = d.LinkTaskBriefTodo(ctx, db.TaskBriefTodoRow{BriefID: "shared", TodoID: id, LinkedAt: done, Continues: prev})
@@ -145,7 +149,8 @@ func TestTaskListPlanningColdHistory(t *testing.T) {
 			t.Fatalf("%s: %s", role, body)
 		}
 		p := page.Tasks[0].Planning
-		if p.Notes != "Stored notes todo_next" || len(p.Agents) != 1 || p.Agents[0].SessionID != "worker" ||
+		if !slices.Equal(p.After, []w.TaskID{"todo_first"}) || !p.DependenciesComplete ||
+			p.Notes != "Stored notes todo_next" || len(p.Agents) != 1 || p.Agents[0].SessionID != "worker" ||
 			p.Agents[0].Title != "Draft" || !p.Agents[0].ReleasedAt.Equal(at) || p.Thread == nil || p.Thread.ChatID != "room" ||
 			p.DueDate != at.Format(time.DateOnly) || strings.Contains(body, "omitted") || len(p.Lineage) != 2 ||
 			p.Lineage[0].SupersededBy != "todo_next" || p.Lineage[1].Continues != "todo_first" {

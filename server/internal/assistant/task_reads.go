@@ -125,7 +125,8 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 			func(row listedTodo) (assistantwire.TaskSummary, string, string) {
 				task := *row.taskSummary
 				if page.Planning() {
-					p := taskview.Planning(row.Notes, row.After, row.PrerequisiteBlockers, row.RequireAcceptedAfter)
+					p := taskview.Planning(row.Notes, row.planningAfter, row.PrerequisiteBlockers, row.RequireAcceptedAfter)
+					p.DependenciesComplete = !row.blockerReadFailed
 					p.StartError, p.Stage, p.StageKind = assistantwire.TaskStartError(row.StartError), row.Stage, assistantwire.TaskStageKind(row.StageKind)
 					p.PrURL, p.DueDate = row.PRURL, row.DueDate
 					if row.Thread != nil {

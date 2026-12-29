@@ -29,6 +29,7 @@ func TestPlanningVisibilityProperties(t *testing.T) {
 			}
 		}
 		p := Planning("", ids, ids, false)
+		p.DependenciesComplete = rapid.Bool().Draw(t, "readComplete")
 		for _, id := range ids {
 			p.Lineage = append(p.Lineage, PlanningLink(id, ids[0], ids[len(ids)-1]))
 		}
@@ -43,7 +44,7 @@ func TestPlanningVisibilityProperties(t *testing.T) {
 			t.Fatal("planning changed the extension summary")
 		}
 		if got.After == nil || got.Agents == nil || got.PrerequisiteBlockers == nil || !slices.Equal(got.After, after) ||
-			got.DependenciesComplete != (len(ids) == len(shown)) || !slices.Equal(got.PrerequisiteBlockers, blockers) ||
+			got.DependenciesComplete != (p.DependenciesComplete && len(ids) == len(shown)) || !slices.Equal(got.PrerequisiteBlockers, blockers) ||
 			len(got.Lineage) != len(shown) || !slices.Equal(p.PrerequisiteBlockers, all) || len(p.After) != len(ids) {
 			t.Fatalf("visibility %v: got %+v, source %+v", visibility, got, p)
 		}
