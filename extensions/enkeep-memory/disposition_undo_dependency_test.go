@@ -26,16 +26,6 @@ func depHarden(t *testing.T, a *app, r *ledger.LedgerRule, correctionID string, 
 	return out["op_id"].(string)
 }
 
-func depCreateRule(t *testing.T, a *app, correctionID string) string {
-	t.Helper()
-	out, err := callDecide(a, dispositionDecision{Action: "harden", CorrectionIDs: []string{correctionID},
-		Text: "Synthetic first rule wording"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return out["results"].([]any)[0].(map[string]any)["rule_id"].(string)
-}
-
 func depBlocked(t *testing.T, a *app, older string, newer ...string) {
 	t.Helper()
 	err := callUndo(a, older)

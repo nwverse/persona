@@ -184,22 +184,15 @@ func dispositionSet(values []string) map[string]struct{} {
 	return out
 }
 
-func dispositionRuleSet(d *DispositionState) map[string]struct{} {
-	ids := make([]string, 0, len(d.Rules))
+func dispositionTouchedRuleSet(d *DispositionState) map[string]struct{} {
+	ids := make([]string, 0, len(d.Rules)+len(d.LedgerRefWrites))
 	for _, r := range d.Rules {
 		ids = append(ids, r.ID)
 	}
-	return dispositionSet(ids)
-}
-
-func dispositionRefTargetSet(d *DispositionState) map[string]struct{} {
-	out := make(map[string]struct{}, len(d.LedgerRefWrites))
 	for _, target := range d.LedgerRefWrites {
-		if target != "" {
-			out[target] = struct{}{}
-		}
+		ids = append(ids, target)
 	}
-	return out
+	return dispositionSet(ids)
 }
 
 func dispositionSetsIntersect(a, b map[string]struct{}) bool {
@@ -212,23 +205,8 @@ func dispositionSetsIntersect(a, b map[string]struct{}) bool {
 }
 
 func dispositionsIntersect(a, b *DispositionState) bool {
-	ar, br := dispositionRuleSet(a), dispositionRuleSet(b)
-	if dispositionSetsIntersect(ar, br) ||
-		dispositionSetsIntersect(dispositionSet(a.CorrectionIDs), dispositionSet(b.CorrectionIDs)) ||
-		dispositionSetsIntersect(dispositionRefTargetSet(a), dispositionRefTargetSet(b)) {
-		return true
-	}
-	for target := range dispositionRefTargetSet(a) {
-		if _, ok := br[target]; ok {
-			return true
-		}
-	}
-	for target := range dispositionRefTargetSet(b) {
-		if _, ok := ar[target]; ok {
-			return true
-		}
-	}
-	return false
+	return dispositionSetsIntersect(dispositionTouchedRuleSet(a), dispositionTouchedRuleSet(b)) ||
+		dispositionSetsIntersect(dispositionSet(a.CorrectionIDs), dispositionSet(b.CorrectionIDs))
 }
 
 // UndoDisposition restores whole before-images only after every rule's decided
