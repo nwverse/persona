@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -597,6 +599,146 @@ func TestRapidInterruptedNoticeDecision(t *testing.T) {
 		if !wantCall && h.fh.appCalls != 0 {
 			t.Fatalf("notice must be suppressed (liveRun=%v recalled=%v anchor=%v complete=%v), appCalls=%d",
 				runLive, runRecalled, hasAnchor, anchorComplete, h.fh.appCalls)
+		}
+	})
+}
+
+// ---------- earlier handoffs before a trailing review ----------
+
+// handoffStep is one finished tool call. waits: the owner still has to act on it, whatever follows.
+// reached: it hands the turn over as the last call.
+type handoffStep struct {
+	name, tool, input, receipt string
+	failed, waits, reached     bool
+}
+
+const modelSwitchReceipt = "Rework round 2 of 10 is started on the next model candidate. When the agent stops again you get a message to review it again."
+
+var (
+	handoffActions = []handoffStep{
+		{name: "read", tool: "Read", receipt: "ok"},
+		{name: "notify", tool: "mcp__persona__notify_user", receipt: "Sent", reached: true},
+		{name: "urgent call", tool: "mcp__persona__urgent_call", receipt: "Called", reached: true},
+		{name: "failed notify", tool: "mcp__persona__notify_user", receipt: "no channel", failed: true},
+		{name: "open question", tool: "mcp__persona__ask_user", receipt: "Sent", waits: true, reached: true},
+		{name: "failed question", tool: "mcp__persona__ask_user", receipt: "no channel", failed: true},
+		{name: "answered question", tool: "mcp__persona__ask_user", receipt: "The user answered:\n- Scope → Phase 1", reached: true},
+		{name: "owner escalation", tool: "mcp__persona__ask_escalate", receipt: "The question went to the user.", waits: true, reached: true},
+	}
+	handoffReviews = []handoffStep{
+		{name: "accepted", input: `{"verdict":"accepted"}`, receipt: "Task todo_example is accepted and closed."},
+		{name: "accepted in background", input: `{"verdict":"accepted"}`, receipt: `{"background":true}`},
+		{name: "conclusion card", input: `{"verdict":"accepted"}`, receipt: "Task todo_example is accepted and closed. Its conclusion card (the verdict) went to the user", reached: true},
+		{name: "owner check", input: `{"verdict":"accepted","user_check":true}`, receipt: "Awaiting verification", waits: true, reached: true},
+		{name: "cancelled", input: `{"verdict":"cancelled"}`, receipt: "Cancelled"},
+		{name: "rework", input: `{"verdict":"rework"}`, receipt: "Sent back"},
+		{name: "rework by another model", input: `{"verdict":"rework"}`, receipt: modelSwitchReceipt},
+		{name: "rework escalated", input: `{"verdict":"rework"}`, receipt: "Rework round 2 of 3 is handed to the owner (waits for the user).", waits: true, reached: true},
+		{name: "parked", input: `{"verdict":"parked"}`, receipt: "Parked"},
+		{name: "postponement", input: `{"verdict":"parked"}`, receipt: "The owner was asked whether to postpone it", waits: true, reached: true},
+		{name: "decision", input: `{"verdict":"needs_user"}`, receipt: "Decision card sent.", waits: true, reached: true},
+		{name: "refused decision", input: `{"verdict":"needs_user"}`, receipt: "not allowed", failed: true},
+	}
+)
+
+func (h *resumeHarness) addSteps(steps ...handoffStep) {
+	for _, s := range steps {
+		seq := len(h.fh.items) + 10
+		id, tool := fmt.Sprintf("step-%d", seq), s.tool
+		if tool == "" {
+			tool = "mcp__persona__task_review"
+		}
+		h.fh.items = append(h.fh.items,
+			proto.Item{ID: id, Seq: seq, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: id, ToolName: tool, ToolInput: json.RawMessage(s.input)},
+			proto.Item{ID: id + "-result", Seq: seq + 1, Role: "user", Kind: proto.KindToolResult, ToolUseID: id, Text: s.receipt, IsError: s.failed})
+	}
+}
+
+// restartAfterSteps runs two startup scans, after a late idle end event when lateEnd is set.
+func (h *resumeHarness) restartAfterSteps(ctx context.Context, lateEnd bool) {
+	if lateEnd {
+		h.fh.execution.StopCause = proto.StopRestart // the node's record; the listed row carries none
+		h.comp.SettleLedger(ctx, "m1", proto.Session{SessionID: "s1", Status: proto.StatusIdle})
+	}
+	for range 2 {
+		New(h.host).Sweep(ctx, time.Now())
+	}
+}
+
+// TestRapidReviewAfterHandoff checks that only the trailing review, or a decision the owner still has to
+// make, settles an interrupted turn. What the turn told the owner earlier does not.
+func TestRapidReviewAfterHandoff(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		all := append(slices.Clone(handoffActions), handoffReviews...)
+		steps := rapid.SliceOfN(rapid.SampledFrom(all), 0, 4).Draw(t, "earlier")
+		steps = append(steps, rapid.SampledFrom(handoffReviews).Draw(t, "review"))
+		end := rapid.SampledFrom([]string{"restart", "late end", "answer", "user stop"}).Draw(t, "end")
+		h := newResumeHarness()
+		h.addSteps(steps...)
+		want := db.TurnResuming
+		if steps[len(steps)-1].reached || slices.ContainsFunc(steps, func(s handoffStep) bool { return s.waits }) {
+			want = db.TurnDone
+		}
+		switch end {
+		case "answer":
+			h.fh.items = append(h.fh.items, proto.Item{ID: "answer", Seq: len(h.fh.items) + 10, Role: "assistant", Kind: proto.KindText, Text: "All done."})
+			want = db.TurnDone
+		case "user stop":
+			h.fh.execution.StopCause = proto.StopUser
+			want = db.TurnCancelled
+		}
+		h.restartAfterSteps(context.Background(), end == "late end")
+		sends := 0
+		if want == db.TurnResuming {
+			sends = 1
+		}
+		if h.row().State != want || h.sends() != sends || h.fs.claimCalls != sends {
+			t.Fatalf("%s after %+v: want state=%s sends=%d, got state=%s sends=%d claims=%d", end, steps, want, sends, h.row().State, h.sends(), h.fs.claimCalls)
+		}
+	})
+}
+
+// TestReviewAfterHandoff keeps the minimized failures of TestRapidReviewAfterHandoff.
+func TestReviewAfterHandoff(t *testing.T) {
+	step := func(steps []handoffStep, name string) handoffStep {
+		return steps[slices.IndexFunc(steps, func(s handoffStep) bool { return s.name == name })]
+	}
+	for _, tc := range []struct {
+		earlier, review string
+		resume          bool
+	}{
+		{"notify", "rework by another model", true},
+		{"notify", "rework", true},
+		{"notify", "accepted", true},
+		{"urgent call", "parked", true},
+		{"answered question", "rework by another model", true},
+		{"open question", "rework by another model", false},
+		{"owner escalation", "rework by another model", false},
+		{"notify", "decision", false},
+		{"notify", "conclusion card", false},
+	} {
+		for _, lateEnd := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s then %s/late end %v", tc.earlier, tc.review, lateEnd), func(t *testing.T) {
+				h := newResumeHarness()
+				h.addSteps(step(handoffActions, tc.earlier), step(handoffReviews, tc.review))
+				h.restartAfterSteps(t.Context(), lateEnd)
+				want, sends := db.TurnDone, 0
+				if tc.resume {
+					want, sends = db.TurnResuming, 1
+				}
+				if h.row().State != want || h.sends() != sends || h.fs.claimCalls != sends {
+					t.Fatalf("want state=%s sends=%d, got state=%s sends=%d claims=%d", want, sends, h.row().State, h.sends(), h.fs.claimCalls)
+				}
+			})
+		}
+	}
+	t.Run("ended by itself", func(t *testing.T) {
+		h := newResumeHarness()
+		h.addSteps(step(handoffActions, "notify"), step(handoffReviews, "rework by another model"))
+		h.comp.SettleLedger(t.Context(), "m1", proto.Session{SessionID: "s1", Status: proto.StatusIdle})
+		h.restartAfterSteps(t.Context(), false)
+		if h.row().State != db.TurnDone || h.sends() != 0 {
+			t.Fatalf("a turn that ended after telling the owner was continued: state=%s sends=%d", h.row().State, h.sends())
 		}
 	})
 }

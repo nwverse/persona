@@ -194,6 +194,15 @@ func (c *Component) fetchScope(ctx context.Context, machineID, physicalSession, 
 	return merged, true, true
 }
 
+// mayBeRestart reads the node's own record of a session that a listed row calls ended. It reports a restart,
+// or a node that cannot tell yet. A session that stopped without a cause ended by itself.
+func (c *Component) mayBeRestart(ctx context.Context, machineID, sessionID string) bool {
+	raw, err := c.host.ReadOnlyPhysical(ctx, machineID, "assistant.execution", map[string]any{"session_id": sessionID})
+	var execution proto.AssistantExecution
+	return err != nil || json.Unmarshal(raw, &execution) != nil ||
+		execution.State == proto.ExecutionUnknown || execution.StopCause == proto.StopRestart
+}
+
 func (c *Component) RecoverOne(ctx context.Context, t db.TurnExecution) {
 	c.reconcile(ctx, t, nil, time.Now(), false)
 }
@@ -323,6 +332,11 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		switch {
 		case end.TurnError == "" && end.Status != proto.StatusInterrupted && end.Status != proto.StatusOffline &&
 			transcript.TurnReachedUser(boundary.OwnerItems(pageItems)):
+			// A listed end carries no restart cause. If a restart cut off work that followed the last message
+			// to the owner, only the startup sweep can continue it.
+			if !transcript.LastCallReachedUser(boundary.OwnerItems(pageItems)) && c.mayBeRestart(ctx, active.MachineID, active.SessionID) {
+				return
+			}
 			c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
 		case restsWithFailure(boundary, end.TurnError, end.TurnErrorKind):
 			// The session's error must belong to this owner turn.

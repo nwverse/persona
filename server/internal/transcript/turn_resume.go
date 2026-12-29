@@ -132,15 +132,36 @@ func itemsBetween(items []proto.Item, after, through int) []proto.Item {
 }
 
 // LastCallReachedUser reports that the last tool call of items succeeded in reaching the
-// owner. A trailing review can close internal work after a question or delivery;
-// keep that earlier handoff. Other calls may represent new unfinished work.
+// owner. An earlier message says nothing about the work a later call was still doing.
+// A trailing review also keeps an earlier handoff that still waits for the owner.
 func LastCallReachedUser(items []proto.Item) bool {
 	for i := len(items) - 1; i >= 0; i-- {
 		if items[i].Kind == proto.KindToolUse {
 			if name, _ := supervisionToolCall(items[i]); name == "task_review" {
-				return TurnReachedUser(items)
+				return TurnReachedUser(items[i:]) || awaitingOwnerDecision(items) || handedToOwner(items)
 			}
 			return HasUserVisibleAction(items[i:])
+		}
+	}
+	return false
+}
+
+// handedToOwner reports a question escalated to the owner, or a supervision round finished with a reply to them.
+func handedToOwner(items []proto.Item) bool {
+	paired, _ := PairedToolResults(items)
+	for i, result := range paired {
+		if result.IsError {
+			continue
+		}
+		switch name, _ := supervisionToolCall(items[i]); name {
+		case "ask_escalate":
+			if !internalAskEscalateResult(*result) {
+				return true
+			}
+		case "supervision_finish":
+			if supervisionFinishVisibility(*result) == "user" {
+				return true
+			}
 		}
 	}
 	return false
@@ -625,6 +646,33 @@ func isTurnActivity(it proto.Item) bool {
 	default:
 		return false
 	}
+}
+
+// An unanswered card still belongs to this owner input after a later tool
+// call. An owner answer in the result lets subsequent work continue.
+func awaitingOwnerDecision(items []proto.Item) bool {
+	paired, _ := PairedToolResults(items)
+	for i, result := range paired {
+		if result.IsError {
+			continue
+		}
+		var call highlightEvent
+		extractToolUseHighlight(&call, items[i])
+		switch call.supervisionTool {
+		case "ask_user":
+			if OwnerAnsweredDecisionTool(items[i], *result) == "" {
+				return true
+			}
+		case "task_review":
+			// A rework handed to another model stays with the agents, although the timeline keeps it visible.
+			if taskReviewEscalatedToOwner(*result) && !strings.Contains(result.Text, "started on the next model candidate") ||
+				call.taskReviewVerdict == "needs_user" ||
+				call.taskReviewVerdict == "accepted" && call.taskReviewUserCheck {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func clearsResumeAnswer(it proto.Item) bool {
