@@ -307,7 +307,7 @@ func attachCorrectionsToTarget(ls *ledger.State, st *store.State, r *ledger.Ledg
 			return fmt.Errorf("correction %s belongs to other rule %s; name it in drop_ids or retry without correction_ids", e.ID, linked.ID)
 		}
 		if linked == nil {
-			ledger.AccountEntryToRuleWithPolicy(ls, st, e, "reinforce", ledger.DefaultPolicy(), r.ID)
+			ledger.AccountEntryToRuleWithPolicy(ls, st, e, "reinforce", day, ledger.DefaultPolicy(), r.ID)
 		}
 	}
 	return nil
