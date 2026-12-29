@@ -1434,7 +1434,7 @@ final class TodoStore {
         if let knownDomain = byID[id]?.domain {
             domain = knownDomain
         } else {
-            domain = await api.resolveTodoWriteDomain(id: id)
+            domain = try await api.resolveTodoWriteDomain(id: id)
         }
         let reply = try await api.updateTodoReply(id: id, title: title, notes: notes, done: done, domain: domain)
         let res = stamped(reply.todo, as: owner, routes: api.taskRouteFeatures)
@@ -1456,7 +1456,7 @@ final class TodoStore {
         if let knownDomain = byID[id]?.domain {
             domain = knownDomain
         } else {
-            domain = await api.resolveTodoWriteDomain(id: id)
+            domain = try await api.resolveTodoWriteDomain(id: id)
         }
         let res = try await stamped(api.updateTodoPlan(id: id, change, domain: domain), as: owner,
                                     routes: api.taskRouteFeatures)

@@ -751,8 +751,28 @@ extension APIClient {
     /// outbox classifies the write as not sent rather than marking it done.
     func resolveTodoWriteDomain(id: String) async throws -> TodoDomain {
         guard taskRouteFeatures.targetUnknown else { return defaultTodoWriteDomain }
-        let viewed = try await todo(id: id)
-        return viewed.todo.domain
+        do {
+            let viewed = try await todo(id: id)
+            return viewed.todo.domain
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error where TaskRouteFallback.isPersonalTodosModuleOff(error) {
+            throw error
+        } catch let api as APIError where api.status == 404 {
+            // The row is genuinely absent: keep the original error so deleted-row handling (404 -> done) applies.
+            throw api
+        } catch {
+            // The write request has not been sent yet. Reuse the hub's "nothing delivered" receipt convention so
+            // TodoOutbox classifies a 5xx/timeout/connection failure as .notSent instead of guessing a domain.
+            if var api = error as? APIError {
+                var fields = api.fields
+                fields["delivered"] = "none"
+                api.fields = fields
+                throw api
+            }
+            throw APIError(status: 0, message: error.localizedDescription,
+                           fields: ["delivered": "none"])
+        }
     }
 
     /// Link or unlink a whole project on a to-do (`PUT`/`DELETE …/tasks/{id}/spaces…` when advertised, `/todos/…` on an older hub).

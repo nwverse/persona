@@ -715,6 +715,44 @@ struct TaskRouteMigrationTests {
         #expect(hub.requests.filter { $0.path.hasPrefix("/api/v1/todos") }.isEmpty)
     }
 
+    /// A detail read failure before the write is sent must not guess Personal and turn into a module 404 "done":
+    /// the error carries the nothing-delivered convention, the outbox classifies it `.notSent`, and a later retry
+    /// after detail succeeds PATCHes the task route once.
+    @Test func missingRowDetailFailureIsNotSentThenRetryWritesOnce() async throws {
+        let hub = FakeHub()
+        hub.taskRouteManagers = ["home": TaskRouteFeatures([write])]
+        hub.taskRouteDefaultManager = "home"
+        var detailCalls = 0
+        hub.on("GET", "/api/v1/tasks/t1") { _ in
+            detailCalls += 1
+            if detailCalls == 1 {
+                throw APIError(status: 503, message: "assistant offline")
+            }
+            return Data(#"{"task":{"id":"t1","title":"Ship","phase":"idle","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-22T08:00:00Z"}}"#.utf8)
+        }
+        hub.on("PATCH", "/api/v1/tasks/t1",
+               json: #"{"task":{"id":"t1","title":"Ship","phase":"done","done_at":"2026-12-22T08:00:00Z","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-22T08:00:00Z"}}"#)
+        let api = hub.client.manager("ghost")
+
+        let store = TodoStore(cachedTodos: [], cacheWriter: nil, hubListChanged: {},
+                              read: { _, _ in TodosPage(list: []) },
+                              v1: .on(features: TodoFeatures()), pushes: .immediate)
+        defer { store.forget() }
+        let write = TodoOutbox.Write.done(true)
+
+        do {
+            _ = try await store.write(write, todo: "t1", manager: nil, opID: UUID(), api: api)
+            Issue.record("the 503 detail read should fail the write before any PATCH")
+        } catch {
+            #expect(TodoOutbox.outcome(error, of: write) == .notSent)
+        }
+        #expect(hub.sent("PATCH", "/api/v1/tasks/t1").isEmpty)
+
+        _ = try await store.write(write, todo: "t1", manager: nil, opID: UUID(), api: api)
+        #expect(hub.sent("GET", "/api/v1/tasks/t1").count == 2)
+        #expect(hub.sent("PATCH", "/api/v1/tasks/t1").count == 1)
+    }
+
     /// On an unknown target resolved to a task, a plan carrying remind_at (always sent by the UI, even as null) is
     /// rejected with a non-replayable 400 by /tasks: keep that edit on the legacy route.
     @Test func unknownTaskReminderPlanStaysOnLegacyRoute() async throws {

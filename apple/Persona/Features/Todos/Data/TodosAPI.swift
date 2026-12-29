@@ -129,7 +129,6 @@ nonisolated extension APIClient {
                         throw TaskRouteFallback.PersonalTodosModuleOffError()
                     }
                 }
-                }
                 throw error
             }
         }
@@ -190,7 +189,7 @@ nonisolated extension APIClient {
         let path = Self.todoPath(id)
         if domain == .task {
             let data = try await request("PUT", "/api/v1/todos/\(path)/someday", body: Body(until: until), opID: opID)
-            return try checkedTodoIdentity(try JSON.decoder.decode(TodoAnswer.self, from: data).todo, expected: id)
+            return try checkedTodoIdentity(try JSON.decoder.decode(TodoResponse.self, from: data).todo, expected: id)
         }
         return try await TaskRouteFallback.personalWrite(api: self) {
             let data = try await request("PUT", "/api/v1/modules/personal-todos/items/\(path)/someday",
