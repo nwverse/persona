@@ -131,15 +131,16 @@ func (s *Service) suggestFrom(ctx context.Context, sessionID string, in suggestI
 // last looked at. Models, settings and tasks are asked between two looks; the ledger takes the result only while the item
 // still is as at the last one.
 type suggesting struct {
-	s       *Service
-	session string
-	in      suggestIn
-	cfg     assistantwire.InboxConfig
-	policy  record.ReplyPolicySpec
-	v       *ledger.Viewed
-	it      *record.InboxItem // a copy, as v saw it
-	from    *SessionRef       // the conversation the item was handed to; nil for the one processing it
-	written bool              // the composer was asked about the text
+	s        *Service
+	session  string
+	in       suggestIn
+	cfg      assistantwire.InboxConfig
+	policy   record.ReplyPolicySpec
+	v        *ledger.Viewed
+	it       *record.InboxItem // a copy, as v saw it
+	from     *SessionRef       // the conversation the item was handed to; nil for the one processing it
+	written  bool              // the composer was asked about the text
+	judgedBy *suggestGrounds   // once set, every later look at the item is held to them
 }
 
 // suggestGrounds is what the judgements of a hand-in went by that are made once, before it is taken: a model, or a gate
@@ -237,7 +238,10 @@ func (x *suggesting) find(ctx context.Context) error {
 	return x.same(ctx)
 }
 
-// same looks at the item again; it must still be this one, answered by this conversation.
+// same looks at the item again; it must still be this one, answered by this conversation. Every look goes through here, so
+// this is where a change of what the hand-in is judged by is noticed, whichever wait it came in. What the hand-in itself
+// writes meanwhile, its task link, is no part of the grounds. An item that is filed or has another turn is left to the
+// caller, which has its own words for that.
 func (x *suggesting) same(ctx context.Context) error {
 	v, _, err := x.look(ctx)
 	if err != nil {
@@ -247,6 +251,9 @@ func (x *suggesting) same(ctx context.Context) error {
 		return errNotProcessing
 	}
 	x.see(v)
+	if x.judgedBy != nil && x.it.Open() && !x.superseded() && !reflect.DeepEqual(*x.judgedBy, x.grounds()) {
+		return errStaleInboxTurn
+	}
 	return nil
 }
 
@@ -542,11 +549,13 @@ func (x *suggesting) link(ctx context.Context, follow *InboxFollow, to suggestTa
 		}
 	}
 	more := inboxreconcile.SuggestHasWrite(in.Kind, in.Follow != nil, in.Reported != nil, in.Recap, in.Title, in.Summary, len(in.Related))
-	switch gone := x.same(ctx) != nil; {
-	case gone && more:
-		return &linked, true, errNotProcessing
-	case gone:
+	switch err := x.same(ctx); {
+	case err != nil && !more:
 		return &linked, true, nil
+	case errors.Is(err, errStaleInboxTurn):
+		return &linked, true, err
+	case err != nil:
+		return &linked, true, errNotProcessing
 	case in.ProcessingTurn != x.it.Agent.ProcessingTurn && more:
 		return &linked, true, errStaleInboxTurn
 	case in.ProcessingTurn != x.it.Agent.ProcessingTurn:
@@ -693,6 +702,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		}
 	}
 	grounds := x.grounds()
+	x.judgedBy = &grounds
 	var decision *record.InboxReplyPolicySnapshot
 	if x.policy.AppliesTo(x.it) && authorizes && x.it.Open() {
 		var id string
@@ -753,10 +763,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 			}
 			x.hold(cfg)
 			if err = x.same(ctx); err == nil {
-				if err = x.check(); err == nil && !reflect.DeepEqual(grounds, x.grounds()) {
-					err = errStaleInboxTurn
-				}
-				err = cmp.Or(err, x.aimed(to))
+				err = cmp.Or(x.check(), x.aimed(to))
 			} else if it, ok := s.inbox.ItemCopy(x.it.ID); x.from == nil {
 				err = x.lost(err)
 			} else if !ok || !it.Open() || it.ExternalReview == nil {
