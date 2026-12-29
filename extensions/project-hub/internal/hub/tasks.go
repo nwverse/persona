@@ -23,7 +23,8 @@ const (
 	personalItemsRel  = "modules/personal-todos/items"
 )
 
-// errOwnerRowsNotHonored marks a task-list answer from a peer that ignored include=owner_rows.
+// errOwnerRowsNotHonored marks a task-list answer from a peer that ignored include=owner_rows. Servers from v0.18 to
+// v0.22 ignore unknown includes and answer 200 with core tasks only; their complete ledger is /api/v1/todos.
 var errOwnerRowsNotHonored = errors.New("任务列表未确认 owner_rows 能力")
 
 func errorFields(body []byte) (code, message string) {
@@ -64,10 +65,11 @@ func (c *Client) todoPrefix() string {
 }
 
 // routeGenerationAbsent reports whether the hub lacks the planning task list contract. Only a
-// pre-handler absent route or the exact 400 invalid_task_include rejection permits the legacy read;
-// a present route with incomplete planning data is a hard error and must not be masked by fallback.
+// pre-handler absent route, the exact 400 invalid_task_include rejection or an answer without the
+// owner-rows marker permits the legacy read; a marked answer with incomplete planning data is a hard
+// error and must not be masked by fallback.
 func routeGenerationAbsent(err error) bool {
-	if ext.IsExtensionRouteAbsent(err) {
+	if ext.IsExtensionRouteAbsent(err) || errors.Is(err, errOwnerRowsNotHonored) {
 		return true
 	}
 	var he *ext.HubHTTPError
@@ -209,7 +211,7 @@ func (c *Client) snapshotTasks(ctx context.Context) (TodoSnapshot, error) {
 			return TodoSnapshot{}, err
 		}
 		if header.Get(ext.TaskOwnerRowsHeader) != "1" {
-			return TodoSnapshot{}, fmt.Errorf("%w: %v", ErrTodoIncomplete, errOwnerRowsNotHonored)
+			return TodoSnapshot{}, errOwnerRowsNotHonored
 		}
 		for _, raw := range out.Tasks {
 			var row struct {
