@@ -109,7 +109,6 @@ type taskReviewArgs struct {
 	OwnerCancelDecisionID   string        `json:"owner_cancel_decision_id"`
 	OwnerDeliveryDecisionID string        `json:"owner_delivery_decision_id"`
 	Verdict                 string        `json:"verdict"`
-	RetryRework             string        `json:"retry_rework"`
 	ReworkKind              string        `json:"rework_kind"`
 	QualityDefect           bool          `json:"quality_defect"`
 	Checks                  []ReviewCheck `json:"checks"`
@@ -253,7 +252,7 @@ func readTaskReviewArgs(ctx context.Context, args json.RawMessage, modelLed bool
 	}
 	a.Outcome = strings.TrimSpace(a.Outcome)
 	reworkHasUnmet := slices.ContainsFunc(a.Checks, func(c ReviewCheck) bool { return !c.Met })
-	if err := supervisepure.ValidateReviewPreDecision(a.Verdict, a.Outcome, a.CoveredByTodoID, coverEnabled, a.Note != "" || a.RetryRework != "", reworkHasUnmet); err != nil {
+	if err := supervisepure.ValidateReviewPreDecision(a.Verdict, a.Outcome, a.CoveredByTodoID, coverEnabled, a.Note != "" || reworkescalation.RetryKey(a.Verdict, a.DeliveryReviewKey) != "", reworkHasUnmet); err != nil {
 		return taskReviewCall{}, err
 	}
 	// A needs_user is a decision the owner can answer, or it is refused (#3804). A rework past its rounds becomes one
@@ -404,11 +403,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			return "", taskapp.NotHandedOutError(t.ID)
 		}
 	}
-	if a.RetryRework != "" {
-		if a.Verdict != reviewRework || t.Supervision == nil {
-			return "", db.ErrTodoSupervisionChanged
+	if retry := reworkescalation.RetryKey(a.Verdict, a.DeliveryReviewKey); retry != "" {
+		if t.Supervision == nil {
+			return "", reworkescalation.StaleRetry(s.lang(ctx), retry, db.ErrTodoSupervisionChanged)
 		}
-		return s.sendReviewRework(context.WithValue(ctx, reworkReviewerKey{}, beginResumeReview(self)), turn, t, *t.Supervision, a.RetryRework, false, "", nil)
+		return s.sendReviewRework(context.WithValue(ctx, reworkReviewerKey{}, beginResumeReview(self)), turn, t, *t.Supervision, retry, false, "", nil)
 	}
 	if a.Verdict == taskapp.ReviewStageResult {
 		return rolepipeline.SupervisorResult(ctx, s.rolePipelineManagerHost(), t.ID, self, a.StageResult, s.reviewsNow(ctx, self, t.ID), time.Now())

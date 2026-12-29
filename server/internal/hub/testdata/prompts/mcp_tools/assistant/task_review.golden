@@ -98,9 +98,6 @@
       "stage": {
         "type": "object"
       },
-      "retry_rework": {
-        "type": "string"
-      },
       "rework_kind": {
         "type": "string",
         "enum": [
@@ -367,7 +364,7 @@
         "properties": {
           "reason": {
             "type": "string",
-            "description": "why override"
+            "description": "why override a failed review"
           }
         }
       },

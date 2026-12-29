@@ -59,9 +59,6 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
       }
     },
     "stage": {"type": "object"},
-    "retry_rework": {
-      "type": "string"
-    },
     "rework_kind": {
       "type": "string",
       "enum": ["external_input", "substantive_new", "repeated_error", "low_roi_edge"]
@@ -200,7 +197,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
       "properties": {
         "reason": {
           "type": "string",
-          "description": "why override"
+          "description": "why override a failed review"
         }
       }
     },

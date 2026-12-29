@@ -988,7 +988,7 @@ func TestParentEndStandsAcrossARestartMidRound(t *testing.T) {
 func recordDisconnectedRework(t *testing.T, s *assistant.Service, todoID, note string) {
 	t.Helper()
 	msg, err := runToolOn(t, s, "server", "main0001", "task_review", map[string]any{"todo_id": todoID, "verdict": "rework", "note": note})
-	if err == nil || !strings.Contains(msg, "did not receive") || !strings.Contains(msg, "node box disconnected") || !strings.Contains(msg, "retry_rework=") {
+	if err == nil || !strings.Contains(msg, "did not receive") || !strings.Contains(msg, "node box disconnected") || !strings.Contains(msg, "delivery_review_key=") {
 		t.Fatalf("missing disconnected worker feedback: %s", msg)
 	}
 	if cur := readStaleTodo(t, s, todoID); cur.Supervision == nil || cur.Supervision.State != "rework" {

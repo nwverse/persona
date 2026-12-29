@@ -23,12 +23,12 @@ func reworkService(st assistant.Store, h *autoReviewHub) *assistant.Service {
 func retryRecordedRework(t *testing.T, s *assistant.Service) string {
 	t.Helper()
 	view := callTodoGet(t, s, arTodoID)
-	_, tail, ok := strings.Cut(view, "retry_rework=")
+	_, tail, ok := strings.Cut(view, "delivery_review_key=")
 	if !ok || !strings.Contains(view, "rework_delivery: not_sent") {
 		t.Fatal(view)
 	}
 	key := strings.Fields(tail)[0]
-	args := map[string]any{"todo_id": arTodoID, "verdict": "rework", "retry_rework": key, "note": "replacement"}
+	args := map[string]any{"todo_id": arTodoID, "verdict": "rework", "delivery_review_key": key, "note": "replacement"}
 	if msg, bad := acceptAutoReview(t, s, args); bad {
 		t.Fatal(msg)
 	}
@@ -61,12 +61,12 @@ func TestReworkBindingTimeoutAllowsOneRetry(t *testing.T) {
 	calls := 0
 	h.beforeSend = func(context.Context, string, json.RawMessage) error { calls++; return nil }
 	msg, bad := reviewOfflineTask(t, reworkService(g, h), "rework")
-	if !bad || g.failed == "" || calls != 0 || !strings.Contains(msg, "did not receive") || !strings.Contains(msg, "deadline exceeded") || strings.Count(msg, "retry_rework=") != 1 {
+	if !bad || g.failed == "" || calls != 0 || !strings.Contains(msg, "did not receive") || !strings.Contains(msg, "deadline exceeded") || strings.Count(msg, "delivery_review_key=") != 1 {
 		t.Fatal(calls, msg)
 	}
 	key := retryRecordedRework(t, reworkService(st, h))
 	_, round := autoReviewSupervisionState(st)
-	if calls != 1 || round != 1 || key == g.failed || !strings.Contains(msg, key) {
+	if calls != 1 || round != 1 || key == "rework:"+g.failed || !strings.Contains(msg, key) {
 		t.Fatal(calls, round, msg)
 	}
 }
@@ -95,8 +95,8 @@ func TestUserCheckReworkRetryAtRestartTime(t *testing.T) {
 		cold := reworkService(st, h)
 		if later {
 			view := callTodoGet(t, cold, arTodoID)
-			_, bad := acceptAutoReview(t, cold, map[string]any{"todo_id": arTodoID, "verdict": "rework", "retry_rework": reviews[0].Delivery.Attempt})
-			if !bad || strings.Contains(view, "retry_rework=") || len(h.snapshotSends()) != 0 {
+			_, bad := acceptAutoReview(t, cold, map[string]any{"todo_id": arTodoID, "verdict": "rework", "delivery_review_key": "rework:" + reviews[0].Delivery.Attempt})
+			if !bad || strings.Contains(view, "delivery_review_key=") || len(h.snapshotSends()) != 0 {
 				t.Fatal(view)
 			}
 			continue

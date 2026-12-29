@@ -293,14 +293,14 @@ func TestReworkRetryConsumesOneUnsentAttempt(t *testing.T) {
 			if err != nil || len(reviews) != 1 || reviews[0].Delivery.Attempt == "" {
 				t.Fatal(err, view)
 			}
-			key := reviews[0].Delivery.Attempt
-			if strings.Contains(view, "retry_rework="+key) == unknown {
+			key := "rework:" + reviews[0].Delivery.Attempt
+			if strings.Contains(view, "delivery_review_key="+key) == unknown {
 				t.Fatal(view)
 			}
 			replies := make(chan bool, 2)
 			for range 2 {
 				go func() {
-					_, failed := acceptAutoReview(t, cold, map[string]any{"todo_id": arTodoID, "verdict": "rework", "retry_rework": key})
+					_, failed := acceptAutoReview(t, cold, map[string]any{"todo_id": arTodoID, "verdict": "rework", "delivery_review_key": key})
 					replies <- failed
 				}()
 			}
@@ -346,12 +346,12 @@ func TestReworkRestartBeforeDispatch(t *testing.T) {
 	}
 	cold := start(st)
 	view := callTodoGet(t, cold, arTodoID)
-	_, tail, ok := strings.Cut(view, "retry_rework=")
+	_, tail, ok := strings.Cut(view, "delivery_review_key=")
 	if !ok || !strings.Contains(view, "rework_delivery: not_sent") {
 		t.Fatal(view)
 	}
 	key := strings.Fields(tail)[0]
-	if msg, failed := acceptAutoReview(t, cold, map[string]any{"todo_id": arTodoID, "verdict": "rework", "retry_rework": key}); failed {
+	if msg, failed := acceptAutoReview(t, cold, map[string]any{"todo_id": arTodoID, "verdict": "rework", "delivery_review_key": key}); failed {
 		t.Fatal(msg)
 	}
 	if _, round := autoReviewSupervisionState(st); round != 1 || len(h.snapshotSends()) != 1 {

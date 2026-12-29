@@ -3,10 +3,32 @@ package reworkescalation
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
+
+const retryPrefix = "rework:"
+
+// RetryKey keeps acceptance fingerprints out of the rework path. An expired
+// retry must still reach validation even when the caller also supplied a note.
+func RetryKey(verdict, key string) string {
+	key = strings.TrimSpace(key)
+	if verdict == "rework" && strings.HasPrefix(key, retryPrefix) {
+		return key
+	}
+	return ""
+}
+
+func DeliveryKey(attempt string) string { return retryPrefix + attempt }
+
+func StaleRetry(lang i18n.Lang, retry string, cause error) error {
+	if retry == "" {
+		return cause
+	}
+	return fmt.Errorf("%s: %w", i18n.T(lang, "assistant-tasks.rework_delivery_stale", nil), cause)
+}
 
 // DeliveryError distinguishes a refused send from a missing receipt after recording a round.
 func DeliveryError(lang i18n.Lang, round int, err error, unknown bool, retryKey string) error {
@@ -15,7 +37,7 @@ func DeliveryError(lang i18n.Lang, round int, err error, unknown bool, retryKey 
 		return errors.New(i18n.T(lang, "assistant-tasks.rework_delivery_unknown", args))
 	}
 	if retryKey != "" {
-		args["key"] = retryKey
+		args["key"] = DeliveryKey(retryKey)
 		return errors.New(i18n.T(lang, "assistant-tasks.rework_delivery_retry", args))
 	}
 	return errors.New(i18n.T(lang, "assistant-tasks.rework_delivery_failed", args))
@@ -108,7 +130,7 @@ func ReworkReceipt(lang i18n.Lang, round int, d assistantwire.ManualRework, retr
 		receipt += fmt.Sprintf(" %q", d.Reason)
 	}
 	if retry && d.State == "not_sent" {
-		receipt += " retry_rework=" + d.Attempt
+		receipt += " delivery_review_key=" + DeliveryKey(d.Attempt)
 	}
 	return receipt + "\n"
 }

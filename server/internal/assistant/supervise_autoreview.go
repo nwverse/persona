@@ -964,9 +964,9 @@ func (s *Service) sendReviewRework(ctx context.Context, turn *acceptance.Turn, t
 	}
 	r := v.Reviews[len(v.Reviews)-1]
 	if v.State != reviewRework || r.Verdict != reviewRework || r.Round != v.Round ||
-		r.Delivery.State != "not_sent" || r.Delivery.Attempt == "" || retry != "" && retry != r.Delivery.Attempt ||
+		r.Delivery.State != "not_sent" || r.Delivery.Attempt == "" || retry != "" && retry != reworkescalation.DeliveryKey(r.Delivery.Attempt) ||
 		t.ReopenedAt != nil && r.At.Before(*t.ReopenedAt) {
-		return "", db.ErrTodoSupervisionChanged
+		return "", reworkescalation.StaleRetry(s.lang(ctx), retry, db.ErrTodoSupervisionChanged)
 	}
 	ctx, stop := s.accept.StartRework(ctx, t.ID)
 	defer stop()
@@ -974,7 +974,7 @@ func (s *Service) sendReviewRework(ctx context.Context, turn *acceptance.Turn, t
 		var err error
 		note, checks, err = records.ReworkInstructions(ctx, s.store(), t.ID, r.At, r.Round, r.Note, r.Checks)
 		if err != nil {
-			return "", reworkescalation.DeliveryError(s.lang(ctx), r.Round, err, false, retry)
+			return "", reworkescalation.DeliveryError(s.lang(ctx), r.Round, err, false, r.Delivery.Attempt)
 		}
 	}
 	token := randomHex(12)

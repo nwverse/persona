@@ -57,7 +57,7 @@ func leaderReworkFixture(t *testing.T, send func(context.Context) error) *dispos
 func TestLeaderOfflineReworkReportsRefusal(t *testing.T) {
 	fx := leaderReworkFixture(t, func(context.Context) error { return errors.New("worker has exited") })
 	res := callAgentTool(t, fx.s, "box", "lead_sess", "task_review", json.RawMessage(`{"todo_id":"todo_worker","verdict":"rework","note":"Correct the missing totals"}`))
-	if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "worker has exited") || !strings.Contains(res.Content[0].Text, "retry_rework") {
+	if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "worker has exited") || !strings.Contains(res.Content[0].Text, "delivery_review_key") {
 		t.Fatalf("leader delivery result: %+v", res)
 	}
 }
@@ -108,7 +108,7 @@ func TestLeaderReworkRetryAtRestartTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	args := json.RawMessage(`{"todo_id":"todo_worker","verdict":"rework","retry_rework":"once"}`)
+	args := json.RawMessage(`{"todo_id":"todo_worker","verdict":"rework","delivery_review_key":"rework:once"}`)
 	for _, wantError := range []bool{false, true} {
 		res := callAgentTool(t, fx.s, "box", "lead_sess", "task_review", args)
 		if res.IsError != wantError || calls != 1 {
