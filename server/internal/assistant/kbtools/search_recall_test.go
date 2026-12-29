@@ -1638,7 +1638,7 @@ func TestLocalDecisionsScopedProjectsBeyondScanLimit(t *testing.T) {
 		if err := h.e.Store.PutProject(&kb.Project{Slug: slug, Name: name, Status: "active"}); err != nil {
 			t.Fatal(err)
 		}
-		if err := h.e.AppendProjectMemory(slug, kb.ProjectMemoryRecord{ID: slug, Type: kb.ProjectMemoryDecision, Question: "Orchard irrigation schedule", Decision: slug, Verification: kb.ProjectMemoryAccepted}); err != nil {
+		if err := h.e.AppendProjectMemory(slug, kb.ProjectMemoryRecord{ID: slug, Type: kb.ProjectMemoryDecision, Question: "Copper Orchard irrigation schedule", Decision: slug, Verification: kb.ProjectMemoryAccepted}); err != nil {
 			t.Fatal(err)
 		}
 	}
