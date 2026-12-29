@@ -458,4 +458,434 @@ describe("an inbox item's chat of another manager", () => {
     expect(loadDraft(draftKey("f1", undefined, "mgr-x")).text).toBe("Existing mgr-x draft");
     expect(loadDraft(assistantKey).text).toBe("Real assistant private draft");
   });
+
+  it("fences pre-init same-token re-pairs with failed epoch writes while preserving normal cold-start drafts", async () => {
+    const tokenSame = "jd_preinit_repair_same_tok_4422";
+    setToken(tokenSame);
+    const oldKey = draftKey("f1", undefined, "mgr-a");
+    saveDraft(oldKey, { text: "Previous owner pre-init secret", replyTo: { id: "m1", text: "消息 m1" } });
+    expect(localStorage.getItem(oldKey)).not.toBeNull();
+
+    // 1) Normal cold start (credential-1) after lazy module load MUST preserve existing valid drafts.
+    vi.resetModules();
+    await (await import("../../i18n")).initI18n("zh-Hans");
+    const coldApi = await import("../../lib/api");
+    expect(coldApi.credentialOwner()).toBe("credential-1");
+    const coldManager = await import("../../lib/manager-choice");
+    coldManager.setRosterDefault("assistant");
+    const coldLarkChat = await import("../../lib/lark-chat");
+    const { LarkThread: ColdLarkThread } = await import("./LarkThread");
+    const { createRoot: coldCreateRoot } = await import("react-dom/client");
+    const { act: coldAct } = await import("react");
+
+    const coldHost = document.createElement("div");
+    document.body.append(coldHost);
+    const coldRoot = coldCreateRoot(coldHost);
+    try {
+      coldAct(() => coldRoot.render(<ColdLarkThread chat={{ feed: "f1", title: "Cold Start", manager: "mgr-a" }} />));
+      for (let i = 0; i < 8; i++) await coldAct(async () => { await Promise.resolve(); });
+      expect(coldHost.querySelector<HTMLTextAreaElement>("textarea")!.value).toBe("Previous owner pre-init secret");
+      expect([...coldHost.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.title === "取消引用")).toBeDefined();
+      expect(coldLarkChat.loadDraft(oldKey).text).toBe("Previous owner pre-init secret");
+    } finally {
+      coldAct(() => coldRoot.unmount());
+      coldHost.remove();
+    }
+
+    // 2) Pre-init same-token re-pair with failed persona.credentialEpoch write before lark-chat evaluates
+    //    must immediately purge and retire the stale scope so neither text nor quote leaks.
+    vi.resetModules();
+    await (await import("../../i18n")).initI18n("zh-Hans");
+    const repairApi = await import("../../lib/api");
+    const realSetItem = Storage.prototype.setItem;
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k: string, v: string) {
+      if (k === "persona.credentialEpoch") throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      return realSetItem.call(this, k, v);
+    });
+    try {
+      repairApi.setPairedToken(tokenSame);
+      expect(repairApi.credentialOwner()).not.toBe("credential-1");
+    } finally {
+      setItemSpy.mockRestore();
+    }
+
+    const repairManager = await import("../../lib/manager-choice");
+    repairManager.setRosterDefault("assistant");
+    const repairLarkChat = await import("../../lib/lark-chat");
+    const { LarkThread: RepairLarkThread } = await import("./LarkThread");
+    const { createRoot: repairCreateRoot } = await import("react-dom/client");
+    const { act: repairAct } = await import("react");
+
+    const repairHost = document.createElement("div");
+    document.body.append(repairHost);
+    const repairRoot = repairCreateRoot(repairHost);
+    try {
+      repairAct(() => repairRoot.render(<RepairLarkThread chat={{ feed: "f1", title: "Pre-init Re-pair", manager: "mgr-a" }} />));
+      for (let i = 0; i < 8; i++) await repairAct(async () => { await Promise.resolve(); });
+      expect(repairHost.querySelector<HTMLTextAreaElement>("textarea")!.value).toBe("");
+      expect([...repairHost.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.title === "取消引用")).toBeUndefined();
+      expect(localStorage.getItem(oldKey)).toBeNull();
+      expect(repairLarkChat.loadDraft(oldKey)).toEqual({ text: "" });
+      expect(repairLarkChat.draftKey("f1", undefined, "mgr-a")).not.toBe(oldKey);
+    } finally {
+      repairAct(() => repairRoot.unmount());
+      repairHost.remove();
+    }
+
+    // 3) Fresh sign-in with succeeded epoch write before lazy load still keeps new drafts across a later reload.
+    localStorage.clear();
+    vi.resetModules();
+    const freshApi = await import("../../lib/api");
+    expect(freshApi.credentialOwner()).toBe("credential-1");
+    freshApi.setPairedToken("jd_fresh_signin_reload_3311");
+    const freshLarkChat = await import("../../lib/lark-chat");
+    const freshKey = freshLarkChat.draftKey("f1", undefined, "mgr-a");
+    freshLarkChat.saveDraft(freshKey, { text: "Draft after fresh sign-in" });
+
+    vi.resetModules();
+    const reloadedApi = await import("../../lib/api");
+    expect(reloadedApi.credentialOwner()).toBe("credential-1");
+    const reloadedLarkChat = await import("../../lib/lark-chat");
+    expect(reloadedLarkChat.loadDraft(reloadedLarkChat.draftKey("f1", undefined, "mgr-a")).text).toBe("Draft after fresh sign-in");
+  });
+
+  it("keeps a draft saved by another tab after a shared re-pair before chat loads", async () => {
+    const token = "shared-pairing";
+    setToken(token);
+    vi.resetModules();
+    const listeningApi = await import("../../lib/api");
+    const before = listeningApi.credentialOwner();
+    const stop = listeningApi.subscribeCredentialOwner(() => {});
+    try {
+      // The first module graph represents the tab that pairs and saves the draft.
+      const epochKey = "persona.credentialEpoch";
+      const oldEpoch = localStorage.getItem(epochKey);
+      setPairedToken(token);
+      const newEpoch = localStorage.getItem(epochKey);
+      expect(newEpoch).not.toBe(oldEpoch);
+      const key = draftKey("f1", undefined, "mgr-x");
+      const draft = { text: "Draft from the newly paired tab", replyTo: { id: "m2", text: "Latest quote" } };
+      saveDraft(key, draft);
+      window.dispatchEvent(new StorageEvent("storage", { key: epochKey, oldValue: oldEpoch, newValue: newEpoch, storageArea: localStorage }));
+      expect(listeningApi.credentialOwner()).not.toBe(before);
+
+      const lateLarkChat = await import("../../lib/lark-chat");
+      expect(lateLarkChat.draftKey("f1", undefined, "mgr-x")).toBe(key);
+      expect(lateLarkChat.loadDraft(key)).toMatchObject(draft);
+      expect(localStorage.getItem(key)).not.toBeNull();
+    } finally {
+      stop();
+    }
+  });
+
+  it("reconciles existing pending drafts when lark-chat loads after the roster default has already settled", async () => {
+    const tokenPrimary = "jd_late_load_primary_5511";
+    const tokenOther = "jd_late_load_other_6622";
+
+    // Seed pending drafts under two different credential scopes before the roster settles.
+    resetManagerChoice();
+    setToken(tokenOther);
+    const otherPendingKey = draftKey("f1", undefined, undefined);
+    saveDraft(otherPendingKey, { text: "Other credential pending draft" });
+
+    setToken(tokenPrimary);
+    const primaryPendingKey = draftKey("f1", undefined, undefined);
+    saveDraft(primaryPendingKey, { text: "Pending draft before late load", replyTo: { id: "m1", text: "消息 m1" } });
+    expect(primaryPendingKey).toContain(":pending:");
+    expect(localStorage.getItem(primaryPendingKey)).not.toBeNull();
+
+    // Simulate reload where watchRoster settles the default BEFORE lark-chat.ts is lazily evaluated.
+    vi.resetModules();
+    await (await import("../../i18n")).initI18n("zh-Hans");
+    const lateApi = await import("../../lib/api");
+    expect(lateApi.credentialOwner()).toBe("credential-1");
+    const lateManager = await import("../../lib/manager-choice");
+    lateManager.setRosterDefault("mgr-x");
+
+    const lateLarkChat = await import("../../lib/lark-chat");
+    const { LarkThread: LateLarkThread } = await import("./LarkThread");
+    const { createRoot: lateCreateRoot } = await import("react-dom/client");
+    const { act: lateAct } = await import("react");
+
+    // Pending key for active scope is reconciled to mgr-x; foreign credential's pending key stays untouched.
+    expect(localStorage.getItem(primaryPendingKey)).toBeNull();
+    expect(localStorage.getItem(otherPendingKey)).not.toBeNull();
+    const mgrXKey = lateLarkChat.draftKey("f1", undefined, "mgr-x");
+    expect(lateLarkChat.loadDraft(mgrXKey)).toEqual({
+      text: "Pending draft before late load",
+      replyTo: { id: "m1", text: "消息 m1" },
+      mentions: undefined,
+    });
+
+    const lateHost = document.createElement("div");
+    document.body.append(lateHost);
+    const lateRoot = lateCreateRoot(lateHost);
+    try {
+      // Explicit and implicit default owners both see the reconciled draft and quote.
+      lateAct(() => lateRoot.render(<LateLarkThread chat={{ feed: "f1", title: "Explicit Settled", manager: "mgr-x" }} />));
+      for (let i = 0; i < 8; i++) await lateAct(async () => { await Promise.resolve(); });
+      expect(lateHost.querySelector<HTMLTextAreaElement>("textarea")!.value).toBe("Pending draft before late load");
+      expect([...lateHost.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.title === "取消引用")).toBeDefined();
+
+      // A later default change to mgr-y must NOT move mgr-x's reconciled draft to mgr-y.
+      await lateAct(async () => { lateManager.setRosterDefault("mgr-y"); });
+      for (let i = 0; i < 8; i++) await lateAct(async () => { await Promise.resolve(); });
+      expect(lateLarkChat.loadDraft(lateLarkChat.draftKey("f1", undefined, "mgr-x")).text).toBe("Pending draft before late load");
+      expect(lateLarkChat.loadDraft(lateLarkChat.draftKey("f1", undefined, "mgr-y")).text).toBe("");
+    } finally {
+      lateAct(() => lateRoot.unmount());
+      lateHost.remove();
+    }
+  });
+
+  it("keeps source pending drafts intact when target setItem fails on full or blocked storage", async () => {
+    resetManagerChoice();
+    const pendingKey = draftKey("f1", undefined, undefined);
+    const targetPrefix = ":m:mgr-x:";
+
+    // 1) Mounted composer during roster settlement when target setItem fails: source pending copy stays recoverable.
+    act(() => root.render(<LarkThread chat={{ feed: "f1", title: "Quota Full" }} />));
+    await flush();
+    await act(async () => replyButtons()[0]!.click());
+    await act(async () => typeInto(composerBox(), "Recoverable draft under full storage"));
+    saveDraft(pendingKey, { text: "Recoverable draft under full storage", replyTo: { id: "m1", text: "消息 m1" } });
+    expect(localStorage.getItem(pendingKey)).not.toBeNull();
+
+    const realSetItem = Storage.prototype.setItem;
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k: string, v: string) {
+      if (k.includes(targetPrefix)) throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      return realSetItem.call(this, k, v);
+    });
+    try {
+      await act(async () => { setRosterDefault("mgr-x"); });
+      await flush();
+
+      // Target write failed: source pending key MUST NOT have been deleted prematurely.
+      expect(localStorage.getItem(pendingKey)).not.toBeNull();
+      expect(localStorage.getItem(draftKey("f1", undefined, "mgr-x"))).toBeNull();
+      // Replacement composer still recovers the pending draft and quote instead of wiping the box.
+      expect(composerBox().value).toBe("Recoverable draft under full storage");
+      expect(clearQuoteButton()).toBeDefined();
+
+      // Direct saveDraft(pendingKey, ...) when target setItem fails also keeps the source pending entry.
+      saveDraft(pendingKey, { text: "Another attempt under full storage", replyTo: { id: "m1", text: "消息 m1" } });
+      expect(localStorage.getItem(pendingKey)).not.toBeNull();
+    } finally {
+      setItemSpy.mockRestore();
+    }
+
+    // Once storage recovers, loading the resolved key migrates and cleans up the pending entry.
+    const settledKey = draftKey("f1", undefined, "mgr-x");
+    const recovered = loadDraft(settledKey);
+    expect(recovered.text).toBe("Another attempt under full storage");
+    expect(recovered.replyTo?.id).toBe("m1");
+    expect(localStorage.getItem(pendingKey)).toBeNull();
+    expect(localStorage.getItem(settledKey)).not.toBeNull();
+  });
+
+  it.each([false, true])("keeps newer pending edits after partial migration (independent target edit: %s)", (targetEdited) => {
+    resetManagerChoice();
+    const pendingKey = draftKey("f1");
+    const targetKey = draftKey("f1", undefined, "mgr-x");
+    const older = { text: "Old draft", replyTo: { id: "m1", text: "Old quote" } };
+    const newer = { text: "Latest pending draft", replyTo: { id: "m2", text: "Latest quote" } };
+    saveDraft(pendingKey, older);
+
+    let blockTargetWrite = false;
+    let blockPendingRemove = true;
+    const realSetItem = Storage.prototype.setItem;
+    const realRemoveItem = Storage.prototype.removeItem;
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k: string, v: string) {
+      if (blockTargetWrite && k === targetKey) throw new DOMException("Storage is full", "QuotaExceededError");
+      return realSetItem.call(this, k, v);
+    });
+    const removeItemSpy = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(function (this: Storage, k: string) {
+      if (blockPendingRemove && k === pendingKey) throw new DOMException("Removal is blocked", "SecurityError");
+      return realRemoveItem.call(this, k);
+    });
+    try {
+      setRosterDefault("mgr-x");
+      expect(JSON.parse(localStorage.getItem(targetKey)!)).toMatchObject(older);
+      expect(localStorage.getItem(pendingKey)).not.toBeNull();
+
+      blockTargetWrite = true;
+      saveDraft(targetKey, newer);
+      expect(JSON.parse(localStorage.getItem(pendingKey)!)).toMatchObject(newer);
+      blockPendingRemove = false;
+
+      if (targetEdited) {
+        const independent = { text: "Separately edited target" };
+        realSetItem.call(localStorage, targetKey, JSON.stringify(independent));
+        expect(loadDraft(targetKey)).toMatchObject(independent);
+        expect(JSON.parse(localStorage.getItem(pendingKey)!)).toMatchObject(newer);
+      } else {
+        expect(loadDraft(targetKey)).toMatchObject(newer);
+        expect(localStorage.getItem(pendingKey)).not.toBeNull();
+        blockTargetWrite = false;
+        expect(loadDraft(targetKey)).toMatchObject(newer);
+        expect(JSON.parse(localStorage.getItem(targetKey)!)).toMatchObject(newer);
+        expect(localStorage.getItem(pendingKey)).toBeNull();
+      }
+    } finally {
+      setItemSpy.mockRestore();
+      removeItemSpy.mockRestore();
+    }
+  });
+
+  it("restores newer edits from the resolved composer while the target draft cannot be written", async () => {
+    resetManagerChoice();
+    const pendingKey = draftKey("f1");
+    const targetKey = draftKey("f1", undefined, "mgr-x");
+    saveDraft(pendingKey, { text: "Earlier draft", replyTo: { id: "m1", text: "消息 m1" } });
+
+    const realSetItem = Storage.prototype.setItem;
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k: string, v: string) {
+      if (k === targetKey) throw new DOMException("Storage is full", "QuotaExceededError");
+      return realSetItem.call(this, k, v);
+    });
+    const chat = { feed: "f1", title: "Draft recovery" };
+    try {
+      act(() => setRosterDefault("mgr-x"));
+      act(() => root.render(<LarkThread chat={chat} />));
+      await flush();
+      expect(composerBox().value).toBe("Earlier draft");
+
+      await act(async () => replyButtons()[1]!.click());
+      await act(async () => typeInto(composerBox(), "Latest draft"));
+      act(() => root.render(null));
+      act(() => root.render(<LarkThread chat={chat} />));
+      await flush();
+      expect(localStorage.getItem(targetKey)).toBeNull();
+      expect(composerBox().value).toBe("Latest draft");
+      expect(loadDraft(targetKey).replyTo?.id).toBe("m2");
+    } finally {
+      setItemSpy.mockRestore();
+    }
+
+    expect(loadDraft(targetKey)).toMatchObject({ text: "Latest draft", replyTo: { id: "m2" } });
+    expect(localStorage.getItem(pendingKey)).toBeNull();
+  });
+
+  it.each(["length", "key"] as const)("keeps chat usable when storage access to %s throws during reconciliation", async (property) => {
+    resetManagerChoice();
+    // Use a fresh pairing so the module reload keeps the same persisted draft partition.
+    setToken(`storage-${property}`);
+    const pendingKey = draftKey("f1");
+    const targetKey = draftKey("f1", undefined, "mgr-x");
+    saveDraft(pendingKey, { text: "Draft before storage was blocked" });
+    vi.resetModules();
+    const lateManager = await import("../../lib/manager-choice");
+    lateManager.setRosterDefault("mgr-x");
+
+    const descriptor = Object.getOwnPropertyDescriptor(Storage.prototype, property)!;
+    Object.defineProperty(Storage.prototype, property, {
+      configurable: true,
+      get() { throw new DOMException("Storage access is blocked", "SecurityError"); },
+    });
+    try {
+      const lateLarkChat = await import("../../lib/lark-chat");
+      expect(lateLarkChat.draftKey("f1")).toBe(targetKey);
+      expect(localStorage.getItem(pendingKey)).not.toBeNull();
+      expect(lateLarkChat.loadDraft(targetKey).text).toBe("Draft before storage was blocked");
+      expect(() => lateManager.setRosterDefault("mgr-y")).not.toThrow();
+    } finally {
+      Object.defineProperty(Storage.prototype, property, descriptor);
+    }
+  });
+
+  it("isolates an earlier pairing when the storage capability check throws", async () => {
+    const token = "storage-repair";
+    setToken(token);
+    const oldKey = draftKey("f1", undefined, "mgr-x");
+    saveDraft(oldKey, { text: "Draft from the earlier pairing" });
+    vi.resetModules();
+    const repairApi = await import("../../lib/api");
+    const realSetItem = Storage.prototype.setItem;
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k: string, v: string) {
+      if (k === "persona.credentialEpoch") throw new DOMException("Storage is full", "QuotaExceededError");
+      return realSetItem.call(this, k, v);
+    });
+    try {
+      repairApi.setPairedToken(token);
+      expect(repairApi.credentialOwner()).not.toBe("credential-1");
+    } finally {
+      setItemSpy.mockRestore();
+    }
+
+    const lengthSpy = vi.spyOn(Storage.prototype, "length", "get").mockImplementation(() => {
+      throw new DOMException("Storage access is blocked", "SecurityError");
+    });
+    try {
+      const repairLarkChat = await import("../../lib/lark-chat");
+      expect(repairLarkChat.draftKey("f1", undefined, "mgr-x")).not.toBe(oldKey);
+      expect(repairLarkChat.loadDraft(oldKey)).toEqual({ text: "" });
+    } finally {
+      lengthSpy.mockRestore();
+    }
+  });
+
+  it("preserves newer unmount flush edits after debounced pending migration while keeping genuine pre-existing target drafts", async () => {
+    vi.useFakeTimers();
+    try {
+      // 1) Debounced pending snapshot + newer unsaved edit + roster settlement -> newer edit and quote win.
+      resetManagerChoice();
+      act(() => root.render(<LarkThread chat={{ feed: "f1", title: "Debounced Pending" }} />));
+      await flush();
+      await act(async () => replyButtons()[0]!.click());
+      await act(async () => typeInto(composerBox(), "Older debounced draft"));
+      // Let the 300 ms debounce persist the older snapshot under pending:.
+      await act(async () => { vi.advanceTimersByTime(350); });
+      const pendingKey = draftKey("f1", undefined, undefined);
+      expect(loadDraft(pendingKey).text).toBe("Older debounced draft");
+
+      // User makes a newer edit and changes quote BEFORE the next debounce fires.
+      await act(async () => replyButtons()[1]!.click());
+      await act(async () => typeInto(composerBox(), "Older debounced draft + newer unsaved edit"));
+
+      // Roster settles: migration moves the older snapshot first, then unmount flush must update it with the newer edit.
+      await act(async () => { setRosterDefault("mgr-x"); });
+      await flush();
+      expect(composerBox().value).toBe("Older debounced draft + newer unsaved edit");
+      expect(clearQuoteButton()).toBeDefined();
+      expect(host.textContent).toContain("消息 m2");
+      const migratedX = loadDraft(draftKey("f1", undefined, "mgr-x"));
+      expect(migratedX.text).toBe("Older debounced draft + newer unsaved edit");
+      expect(migratedX.replyTo?.id).toBe("m2");
+
+      // 2) Debounced pending snapshot that the user clears before settlement must NOT resurrect after settlement.
+      act(() => root.unmount());
+      resetManagerChoice();
+      root = createRoot(host);
+      act(() => root.render(<LarkThread chat={{ feed: "f1", title: "Cleared Pending" }} />));
+      await flush();
+      await act(async () => replyButtons()[0]!.click());
+      await act(async () => typeInto(composerBox(), "Snapshot to be cleared"));
+      await act(async () => { vi.advanceTimersByTime(350); });
+      await act(async () => clearQuoteButton()!.click());
+      await act(async () => typeInto(composerBox(), ""));
+      await act(async () => { setRosterDefault("mgr-z"); });
+      await flush();
+      expect(composerBox().value).toBe("");
+      expect(clearQuoteButton()).toBeUndefined();
+      expect(loadDraft(draftKey("f1", undefined, "mgr-z"))).toEqual({ text: "" });
+
+      // 3) Genuine independent pre-existing target draft MUST still win over a debounced + edited pending draft.
+      act(() => root.unmount());
+      saveDraft(draftKey("f1", undefined, "mgr-w"), { text: "Genuine pre-existing mgr-w draft", replyTo: { id: "m1", text: "消息 m1" } });
+      resetManagerChoice();
+      root = createRoot(host);
+      act(() => root.render(<LarkThread chat={{ feed: "f1", title: "Existing Target Wins" }} />));
+      await flush();
+      await act(async () => typeInto(composerBox(), "Pending debounced text"));
+      await act(async () => { vi.advanceTimersByTime(350); });
+      await act(async () => typeInto(composerBox(), "Pending debounced text + extra"));
+      await act(async () => { setRosterDefault("mgr-w"); });
+      await flush();
+      expect(composerBox().value).toBe("Genuine pre-existing mgr-w draft");
+      expect(clearQuoteButton()).toBeDefined();
+      expect(loadDraft(draftKey("f1", undefined, "mgr-w")).text).toBe("Genuine pre-existing mgr-w draft");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
