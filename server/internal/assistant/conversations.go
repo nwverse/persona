@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
@@ -903,7 +904,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)
 	method := DeviceAssistantSend
 	params := map[string]any{"session_id": to, "text": text, "message_source": source}
-	if err := s.accept.replyImages.LoadSignalImagesToParams(ctx, s.store(), params, msg.DecisionImageRefs); err != nil {
+	if err := s.tasks.replyImages.LoadSignalImagesToParams(ctx, s.store(), params, msg.DecisionImageRefs); err != nil {
 		return superviseRoundReply{}, false, beforeNodeWrite(DeviceAssistantSend, err)
 	}
 	autonomy.PutContentTaint(params, msg.ContentTaint)
@@ -1023,13 +1024,7 @@ func (s *Service) relayDeliveredWithLater(ctx context.Context, to string, msg re
 			}
 			s.fleet.mu.Lock()
 			if p := s.fleet.interactions[ix.ID]; p != nil && p.route != nil {
-				matched := p.route.routedAt.Equal(msg.At)
-				if msg.CardRouted {
-					matched = p.route.held.Equal(msg.At)
-				}
-				if matched {
-					p.route.delivered = true
-				}
+				p.route.MarkDeliveredAt(msg.At, msg.CardRouted)
 			}
 			s.fleet.mu.Unlock()
 			s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_delivered", map[string]any{"id": ix.ID, "to": to})
@@ -1419,14 +1414,14 @@ func (s *Service) toolConversationRename(ctx context.Context, self string, args 
 	if topic == "" {
 		return "", errors.New("topic is empty")
 	}
-	by, started := s.titleOf(c.SessionID)
+	by, started := s.titles.Of(c.SessionID)
 	if by == titleByUser && !a.UserAsked {
 		return "", fmt.Errorf("the user named this conversation 「%s」 themselves: rename it only when they ask you to, and then pass user_asked", c.Title)
 	}
 	if started.IsZero() { // started before titles were kept: today's day is the best guess
 		started = time.Now()
 	}
-	title := titleDay(started, s.location(ctx)) + " | " + a.Kind + " | " + topic
+	title := titlebook.Day(started, s.location(ctx)) + " | " + a.Kind + " | " + topic
 	if err := s.confirmCrossSpaceMutation(ctx, self, c, "conversation_rename", title, "rename "+conversationName(c, s.settings(ctx).Main)+" to "+title, args, "nothing changed"); err != nil {
 		return "", err
 	}
@@ -2219,20 +2214,11 @@ func (s *Service) availabilityAsks(ctx context.Context, since time.Time) []accep
 // since since and answered, as the acceptance book still has them: by the owner, the task's supervisor, or by default
 // at a reversible decision's deadline. A card whose task was closed or asked again is no longer in the book.
 func (s *Service) availAsks(ctx context.Context, since time.Time) []availability.TaskAsk {
-	b := &s.accept
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.loadAcceptLocked(ctx) {
-		return nil
-	}
 	var out []availability.TaskAsk
-	for _, a := range b.asks {
-		if a == nil || a.AskedAt.Before(since) || a.AcceptedAt.IsZero() {
-			continue
-		}
+	for _, a := range s.accept.Passed(ctx, since) {
 		t := availability.TaskAsk{Kind: "verify", Who: availability.AskByOwner, After: max(a.AcceptedAt.Sub(a.AskedAt).Seconds(), 0)}
 		switch {
-		case decideAsk(a):
+		case a.IsDecision():
 			t.Kind = "decision"
 		case a.Conclusion:
 			t.Kind = "conclusion"

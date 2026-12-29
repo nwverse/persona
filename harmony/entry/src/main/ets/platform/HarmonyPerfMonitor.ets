@@ -2,13 +2,17 @@ import { displaySync } from '@kit.ArkGraphics2D';
 import { FrameCallback, UIContext, window } from '@kit.ArkUI';
 import { taskpool } from '@kit.ArkTS';
 import { systemDateTime } from '@kit.BasicServicesKit';
-import { hidebug, hiAppEvent } from '@kit.PerformanceAnalysisKit';
+import { hidebug, hiAppEvent, hilog } from '@kit.PerformanceAnalysisKit';
 import {
   FrameJankTracker, MemoryWatermarkTracker, StartupTtiTracker, evaluateColdStartBudget, formatPerfProfilingReport
 } from '../core/PerfTelemetry';
 import type {
   ChatSwitchDriftReport, MemorySample, PerfDiagnosticsSnapshot, ScrollFrameBenchSummary
 } from '../core/PerfTelemetry';
+import {
+  formatColdTtiTrace, formatScrollPerfTrace, formatSwitchCommitTrace, PERSONA_PERF_TAG, sanitizePerfSpaceTag
+} from '../core/PerfTrace';
+import type { ScrollPerfReport } from '../core/PerfTrace';
 import { resolveMemoryPressureTier } from '../core/RuntimeMemoryBudget';
 import { NativeMemoryOptimizer, nativeMemoryOptimizer } from './NativeMemoryOptimizer';
 import type { MemoryTrimReport } from './NativeMemoryOptimizer';
@@ -16,6 +20,11 @@ import type { MemoryTrimReport } from './NativeMemoryOptimizer';
 type Stop = () => void;
 type FrameListener = (timestampNs: number, targetTimestampNs?: number) => void;
 type EventListener = (freezes: number, janks: number, overlimits: number) => void;
+
+interface FrameTimestampObserver {
+  readonly onFrame: (timestampNs: number) => void;
+  readonly onGap?: () => void;
+}
 
 export interface PerfMonitorBackend {
   nowMs: () => number | undefined;
@@ -25,6 +34,7 @@ export interface PerfMonitorBackend {
   // A headless backend can supply the render boundary. The device always needs a WindowStage.
   postResumeFrame?: (callback: FrameCallback) => void;
   watchEvents?: (listener: EventListener) => Stop | undefined;
+  logPerf?: (line: string) => void;
 }
 
 const PRE_TRIM_TTL_MS = 10000;
@@ -118,8 +128,16 @@ function watchEvents(listener: EventListener): Stop | undefined {
   return (): void => { try { hiAppEvent.removeWatcher(watcher); } catch (_) {} };
 }
 
+function emitPerfTraceLine(line: string): void {
+  try {
+    hilog.info(0x0000, PERSONA_PERF_TAG, '%{public}s', line);
+  } catch (err) {
+    console.warn('perf:trace_hilog_failed', err instanceof Error ? err.name : 'error');
+  }
+}
+
 const deviceBackend: PerfMonitorBackend = {
-  nowMs: uptimeMs, readMemory, readPssKb, startFrames, watchEvents
+  nowMs: uptimeMs, readMemory, readPssKb, startFrames, watchEvents, logPerf: emitPerfTraceLine
 };
 
 class AfterRender extends FrameCallback {
@@ -140,6 +158,7 @@ export class HarmonyPerfMonitor {
   private painted = false;
   private contentLoaded = false;
   private ready = false;
+  private coldTtiLogged = false;
   private contentGeneration = 0;
   private lifetime = 0;
   private epoch = 0;
@@ -150,6 +169,7 @@ export class HarmonyPerfMonitor {
   private stopReports?: Stop;
   private continuousSamplingEnabled = false;
   private activeWindows: Set<number> = new Set();
+  private frameObservers: Set<FrameTimestampObserver> = new Set();
   private windowSeq = 0;
   private preTrim?: MemorySample;
   private memorySampleSeq = 0;
@@ -261,7 +281,68 @@ export class HarmonyPerfMonitor {
   markInteractive(): void {
     if (!this.created) return;
     this.ready = true;
-    if (this.painted && !this.resumed) this.startup.markInteractive(this.nowMs());
+    if (this.painted && !this.resumed) {
+      this.startup.markInteractive(this.nowMs());
+      this.emitColdTtiOnce();
+    }
+  }
+
+  private emitColdTtiOnce(): void {
+    if (this.coldTtiLogged) return;
+    const cold = this.startup.snapshot().cold;
+    if (!cold) return;
+    this.coldTtiLogged = true;
+    this.emitPerfTrace(formatColdTtiTrace({
+      createToWindowMs: cold.create_to_window_ms,
+      windowToPaintMs: cold.window_to_paint_ms,
+      paintToInteractiveMs: cold.paint_to_interactive_ms,
+      ttiMs: cold.ttiMs
+    }));
+  }
+
+  private emitPerfTrace(line: string): void {
+    if (!line) return;
+    try {
+      this.backend.logPerf?.(line);
+    } catch (err) {
+      console.warn('perf:trace_emit_failed', err instanceof Error ? err.name : 'error');
+    }
+  }
+
+  recordSpaceSwitchCommit(fromSpace: string, toSpace: string, commitMs: number): string {
+    const line = formatSwitchCommitTrace({
+      from: sanitizePerfSpaceTag(fromSpace),
+      to: sanitizePerfSpaceTag(toSpace),
+      commitMs: commitMs
+    });
+    this.emitPerfTrace(line);
+    return line;
+  }
+
+  recordScrollPerfReport(report: ScrollPerfReport): string {
+    const line = formatScrollPerfTrace(report);
+    this.emitPerfTrace(line);
+    return line;
+  }
+
+  /** Monotonic uptime milliseconds when available, falling back to `Date.now()` for elapsed timers. */
+  currentTimeMs(): number {
+    const now = this.nowMs();
+    return now !== undefined ? now : Date.now();
+  }
+
+  /** Monotonic foreground lifecycle epoch incremented on every `onBackground()` and `dispose()`. */
+  foregroundEpoch(): number {
+    return this.epoch;
+  }
+
+  /** Subscribe to live DisplaySync frame timestamps while an active sampling window is running. */
+  subscribeFrameTimestamps(onFrame: (timestampNs: number) => void, onGap?: () => void): Stop {
+    const observer: FrameTimestampObserver = { onFrame: onFrame, onGap: onGap };
+    this.frameObservers.add(observer);
+    return (): void => {
+      this.frameObservers.delete(observer);
+    };
   }
 
   private ensureFramesRunning(epoch: number): void {
@@ -274,6 +355,13 @@ export class HarmonyPerfMonitor {
       const unsubscribe = this.backend.startFrames?.((timestampNs: number, targetTimestampNs?: number): void => {
         if (!active || epoch !== this.epoch || !this.foreground) return;
         this.frames.onFrame(timestampNs, targetTimestampNs);
+        if (this.frameObservers.size > 0) {
+          this.frameObservers.forEach((observer: FrameTimestampObserver): void => {
+            try { observer.onFrame(timestampNs); } catch (err) {
+              console.warn('perf:frame_observer_failed', err instanceof Error ? err.name : 'error');
+            }
+          });
+        }
       });
       if (unsubscribe) {
         this.stopFrames = (): void => {
@@ -297,6 +385,13 @@ export class HarmonyPerfMonitor {
         console.warn('perf:stop_frames_failed', err instanceof Error ? err.name : 'error');
       }
       this.frames.onBackground();
+      if (this.frameObservers.size > 0) {
+        this.frameObservers.forEach((observer: FrameTimestampObserver): void => {
+          try { observer.onGap?.(); } catch (err) {
+            console.warn('perf:frame_gap_observer_failed', err instanceof Error ? err.name : 'error');
+          }
+        });
+      }
     }
   }
 
@@ -354,8 +449,11 @@ export class HarmonyPerfMonitor {
   }
 
   /** Extends the idle detach timeout while a scroll or transition stays active. */
-  touchWindow(idleTimeoutMs: number = DEFAULT_FRAME_WINDOW_IDLE_MS): void {
+  touchWindow(idleTimeoutMs: number = DEFAULT_FRAME_WINDOW_IDLE_MS, token?: number): void {
     if (!this.created || !this.foreground) return;
+    if (token !== undefined && token > 0) {
+      this.activeWindows.add(token);
+    }
     if (!this.stopFrames) {
       this.ensureFramesRunning(this.epoch);
     }
@@ -519,6 +617,7 @@ export class HarmonyPerfMonitor {
     this.lifetime++;
     this.continuousSamplingEnabled = false;
     this.activeWindows.clear();
+    this.frameObservers.clear();
     this.onBackground();
     this.clearIdleFrameTimer();
     this.clearMemoryTimer();
@@ -530,6 +629,7 @@ export class HarmonyPerfMonitor {
     this.stopReports = undefined;
     this.preTrim = undefined;
     this.resumed = false;
+    this.coldTtiLogged = false;
     this.markContentLoading();
     this.startup = new StartupTtiTracker();
     this.frames = new FrameJankTracker();
