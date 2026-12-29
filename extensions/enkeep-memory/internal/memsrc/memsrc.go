@@ -3733,8 +3733,18 @@ type pagePoolCacheState struct {
 // ViewSet is one served snapshot's view cache. It never shares pool bases or
 // standing slots with another published version.
 type ViewSet struct {
-	page     pagePoolCacheState
-	standing standingCacheState
+	page           pagePoolCacheState
+	standing       standingCacheState
+	poolViewBuilds atomic.Int64
+}
+
+// PoolViewBuildCount returns actual pool-room builds performed for this view set,
+// including both background warming and foreground cache misses.
+func (v *ViewSet) PoolViewBuildCount() int64 {
+	if v == nil {
+		return 0
+	}
+	return v.poolViewBuilds.Load()
 }
 
 var defaultViewSet ViewSet
@@ -4174,6 +4184,7 @@ func pagePoolViewCtxWithQuarantine(ctx context.Context, st *store.State, sum *pr
 		pagePoolCache.mu.RUnlock()
 
 		buildStarted := time.Now()
+		viewSet.poolViewBuilds.Add(1)
 		evReadsBefore := st.EvidenceDiskReads()
 		msReadsBefore := st.MemberSummaryDiskReads()
 		rcBefore := st.ServeReadCacheStats()

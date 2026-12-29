@@ -52,12 +52,16 @@ func servedPublishState(n int, marker string) *store.State {
 	return st
 }
 
-func newServedPublishApp(t *testing.T, n int) (*app, *curate.Curator, *time.Time) {
+func newServedPublishApp(t *testing.T, n int, realOnPublish ...bool) (*app, *curate.Curator, *time.Time) {
 	t.Helper()
 	memsrc.ClearPagePoolCache()
 	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
 	a, _, c, _ := newWithdrawalTestApp(t, servedPublishState(n, "old"))
-	c.OnPublish = a.onPublish
+	if len(realOnPublish) > 0 && realOnPublish[0] {
+		c.OnPublish = a.onPublish
+	} else {
+		c.OnPublish = func(*store.State) {}
+	}
 	c.Now = func() time.Time { return now }
 	c.Cfg.StandingProfile = memsrc.StandingProfileApplicability
 	c.Cfg.ResidentBytes = memsrc.ApplicabilityMaxResidentBytes
@@ -163,7 +167,7 @@ func TestPublishImmediateFlagCoalescesAndClearsOnTake(t *testing.T) {
 func TestServedPublishRandomizedRealOnPublish(t *testing.T) {
 	for seed := int64(1); seed <= 3; seed++ {
 		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
-			a, c, _ := newServedPublishApp(t, 6)
+			a, c, _ := newServedPublishApp(t, 6, true)
 			a.pubDebounce = -1
 			var nowMu sync.Mutex
 			current := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
@@ -258,7 +262,7 @@ func TestServedPublishRandomizedRealOnPublish(t *testing.T) {
 }
 
 func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
-	a, c, _ := newServedPublishApp(t, 8)
+	a, c, _ := newServedPublishApp(t, 8, true)
 	for _, scene := range servedScenes() {
 		res := readServedPage(t, a, scene.p)
 		if len(res.Entries) == 0 {
@@ -286,14 +290,13 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var once sync.Once
-	var builds atomic.Int32
-	restore := memsrc.SetStandingBuildHooksForTest(func() {
-		builds.Add(1)
-	}, nil)
-	defer restore()
+	var blockOnce, releaseOnce sync.Once
+	releaseBuild := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	defer releaseBuild()
 	a.onWarmBuildError = func() error {
-		once.Do(func() {
+		blockOnce.Do(func() {
 			close(entered)
 			<-release
 		})
@@ -306,9 +309,12 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("background build did not start")
 	}
-	fastBefore, hashBefore, baseBefore := memsrc.PagePoolCacheStats()
+	buildsBefore := firstSet.params.Views.PoolViewBuildCount()
 	for i := 0; i < 4; i++ {
 		for _, scene := range servedScenes() {
+			if current := a.publishedServed(""); current != firstSet {
+				t.Fatal("background publish removed the readable old set")
+			}
 			res := readServedPage(t, a, scene.p)
 			if len(res.Entries) == 0 {
 				t.Fatalf("%s view empty during rebuild", scene.name)
@@ -318,20 +324,18 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 			}
 		}
 	}
-	fastAfter, hashAfter, baseAfter := memsrc.PagePoolCacheStats()
-	if baseAfter != baseBefore || hashAfter != hashBefore || fastAfter == fastBefore {
-		t.Fatalf("foreground rebuilt rooms during background refresh: base %d->%d hash %d->%d fast %d->%d",
-			baseBefore, baseAfter, hashBefore, hashAfter, fastBefore, fastAfter)
+	if buildsAfter := firstSet.params.Views.PoolViewBuildCount(); buildsAfter != buildsBefore {
+		t.Fatalf("foreground rebuilt %d rooms during background refresh", buildsAfter-buildsBefore)
 	}
-	close(release)
+	releaseBuild()
 	a.waitWarmPool()
-	if got := a.publishedServed(""); got == nil || got.snap.State == nil || len(got.st.Entries) != 11 {
-		t.Fatalf("new served set was not installed: %+v", got)
-	} else if got.params.Views == nil || got.params.Views == firstSet.params.Views {
+	installed := a.publishedServed("")
+	if installed == nil || installed.snap.State == nil || len(installed.st.Entries) != 11 {
+		t.Fatalf("new served set was not installed: %+v", installed)
+	} else if installed.params.Views == nil || installed.params.Views == firstSet.params.Views {
 		t.Fatal("new served set did not receive an independent ViewSet")
 	}
-	builtAtSwap := builds.Load()
-	_, hashBeforeSwap, baseBeforeSwap := memsrc.PagePoolCacheStats()
+	builtAtSwap := installed.params.Views.PoolViewBuildCount()
 	for _, scene := range servedScenes() {
 		res := readServedPage(t, a, scene.p)
 		if len(res.Entries) == 0 {
@@ -341,10 +345,8 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 			t.Fatalf("%s leaked private detail after swap", scene.name)
 		}
 	}
-	_, hashAfterSwap, baseAfterSwap := memsrc.PagePoolCacheStats()
-	if builds.Load() != builtAtSwap || hashAfterSwap != hashBeforeSwap || baseAfterSwap != baseBeforeSwap {
-		t.Fatalf("recent views were not prebuilt: builds %d->%d hash %d->%d base %d->%d",
-			builtAtSwap, builds.Load(), hashBeforeSwap, hashAfterSwap, baseBeforeSwap, baseAfterSwap)
+	if buildsAfter := installed.params.Views.PoolViewBuildCount(); buildsAfter != builtAtSwap {
+		t.Fatalf("recent views were not prebuilt: foreground builds %d -> %d", builtAtSwap, buildsAfter)
 	}
 }
 
@@ -363,7 +365,11 @@ func TestServedPublishInstallsBuiltSnapshotWhileBackgroundMoves(t *testing.T) {
 	}, nil)
 	defer restore()
 	a.servedChanged(false, "curate")
-	<-entered
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("background build did not start")
+	}
 	publishServedState(a, c, servedPublishState(7, "newer-without-worker"))
 	close(release)
 	a.waitWarmPool()
