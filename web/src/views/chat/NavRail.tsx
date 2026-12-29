@@ -19,12 +19,15 @@ import {
 } from "../../lib/nav-rail-highlights";
 import type { UserInputPosition } from "../../lib/user-input-index";
 import { useFinePointer } from "../../lib/viewport";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { NAV_RAIL_METRICS as M } from "../../ui/nav-rail-metrics";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { NARROW_QUERY, useMedia } from "../../ui/overlay";
 import { t } from "../../i18n";
 import type { QuestionMark, QuestionState } from "../../lib/question-states";
 import { HighlightMarkPills, HighlightShapeGlyph, highlightMarkLabel, highlightOriginLabel } from "./TimelineHighlightsShape";
+import { NAV_RAIL_BUCKET_JUMP, NAV_RAIL_BUCKET_RETRY, projectNavRailBucket } from "./nav-rail-bucket-placements";
 import type { TurnStarControl } from "./timeline-star";
 import "./nav-rail.css";
 
@@ -178,6 +181,12 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
 }) {
   const isLeft = side === "left";
   const finePointer = useFinePointer();
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW_QUERY);
+  const bucketPlacements = useMemo(
+    () => projectNavRailBucket(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
   /** A touch screen's rail: with question states or when timeline highlights is enabled. */
   const touch = !finePointer && (Boolean(marks) || highlights);
   const enabled = finePointer || touch;
@@ -1368,54 +1377,60 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
             <p data-nav-preview-title className="text-sm font-semibold text-ink">
               {t("chat-navrail.bucket_range", { start: previewBucket.startOrdinal, end: previewBucket.endOrdinal, count: previewBucket.count })}
             </p>
-            <div data-nav-bucket-rows className="-mx-2 mt-2 flex flex-col">
-              {bucketRows.map((row, i) => {
-                const ordinal = row.tick.ordinal ?? row.at + 1;
-                const aside = row.attachments ? t("chat-navrail.attachments", { count: row.attachments }) : "";
-                const quiet = !row.words && !aside && !row.read?.loading && !row.read?.failed && (!row.read || row.read.settled);
-                return (
-                  <button
-                    key={row.tick.id}
-                    type="button"
-                    data-nav-bucket-row={i}
-                    data-selected={i === selectedRow ? "true" : undefined}
-                    data-nav-bucket-target={i === bucketTarget ? "true" : undefined}
-                    aria-label={[t("chat-navrail.bucket_turn", { index: ordinal }), row.words || aside || (quiet ? t("chat-navrail.bucket_no_words") : "")].filter(Boolean).join(": ")}
-                    aria-description={i === bucketTarget ? t("chat-navrail.bucket_dot_opens") : undefined}
-                    className={cx("flex w-full items-baseline gap-2 rounded-control px-2 py-1.5 text-left", i === selectedRow && "bg-hover")}
-                    onMouseEnter={() => setBucketRow({ bucket: previewBucket.id, row: i })}
-                    onFocus={() => setBucketRow({ bucket: previewBucket.id, row: i })}
-                    onClick={() => {
-                      if (selected.current?.origin === "hold") dismissPreview();
-                      void jump(row.tick.id);
-                    }}
-                  >
-                    <span aria-hidden className="shrink-0 text-right text-xs text-ink-3 tabular-nums" style={{ minWidth: `${String(previewBucket.endOrdinal).length}ch` }}>{ordinal}</span>
-                    {row.words
-                      ? <span aria-hidden className="line-clamp-2 min-w-0 flex-1 break-words text-sm text-ink">{row.words}</span>
-                      : aside || quiet
-                        ? <span aria-hidden className="min-w-0 flex-1 truncate text-sm text-ink-3">{aside || t("chat-navrail.bucket_no_words")}</span>
-                        : row.read?.loading
-                          ? <span aria-hidden data-nav-bucket-skeleton className="h-2.5 w-3/4 self-center animate-pulse busy-motion rounded-full bg-field" />
-                          : <span aria-hidden className="min-w-0 flex-1 text-sm text-ink-3">…</span>}
-                  </button>
-                );
-              })}
-            </div>
+            {bucketPlacements.jump && (
+              <div data-nav-bucket-rows className="-mx-2 mt-2 flex flex-col">
+                {bucketRows.map((row, i) => {
+                  const ordinal = row.tick.ordinal ?? row.at + 1;
+                  const aside = row.attachments ? t("chat-navrail.attachments", { count: row.attachments }) : "";
+                  const quiet = !row.words && !aside && !row.read?.loading && !row.read?.failed && (!row.read || row.read.settled);
+                  return bucketPlacements.jump && (
+                    <button
+                      key={row.tick.id}
+                      type="button"
+                      data-ui-placement={NAV_RAIL_BUCKET_JUMP}
+                      data-nav-bucket-row={i}
+                      data-selected={i === selectedRow ? "true" : undefined}
+                      data-nav-bucket-target={i === bucketTarget ? "true" : undefined}
+                      aria-label={[t("chat-navrail.bucket_turn", { index: ordinal }), row.words || aside || (quiet ? t("chat-navrail.bucket_no_words") : "")].filter(Boolean).join(": ")}
+                      aria-description={i === bucketTarget ? t("chat-navrail.bucket_dot_opens") : undefined}
+                      className={cx("flex w-full items-baseline gap-2 rounded-control px-2 py-1.5 text-left", i === selectedRow && "bg-hover")}
+                      onMouseEnter={() => setBucketRow({ bucket: previewBucket.id, row: i })}
+                      onFocus={() => setBucketRow({ bucket: previewBucket.id, row: i })}
+                      onClick={() => {
+                        if (selected.current?.origin === "hold") dismissPreview();
+                        void jump(row.tick.id);
+                      }}
+                    >
+                      <span aria-hidden className="shrink-0 text-right text-xs text-ink-3 tabular-nums" style={{ minWidth: `${String(previewBucket.endOrdinal).length}ch` }}>{ordinal}</span>
+                      {row.words
+                        ? <span aria-hidden className="line-clamp-2 min-w-0 flex-1 break-words text-sm text-ink">{row.words}</span>
+                        : aside || quiet
+                          ? <span aria-hidden className="min-w-0 flex-1 truncate text-sm text-ink-3">{aside || t("chat-navrail.bucket_no_words")}</span>
+                          : row.read?.loading
+                            ? <span aria-hidden data-nav-bucket-skeleton className="h-2.5 w-3/4 self-center animate-pulse busy-motion rounded-full bg-field" />
+                            : <span aria-hidden className="min-w-0 flex-1 text-sm text-ink-3">…</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             <div className="nav-hl-bucket-actions">
               <span className="flex min-w-0 items-center gap-2 text-xs text-ink-3">
                 {bucketLoading && <span role="status" className="sr-only">{t("chat-navrail.loading_preview")}</span>}
                 {bucketFailed && (
                   <>
                     <span role="status" className="min-w-0 truncate">{t("chat-navrail.bucket_failed")}</span>
-                    <button
-                      type="button"
-                      data-nav-bucket-retry
-                      className="nav-hl-bucket-expand shrink-0"
-                      onClick={retry}
-                    >
-                      {t("chat-navrail.bucket_retry")}
-                    </button>
+                    {bucketPlacements.retry && (
+                      <button
+                        type="button"
+                        data-ui-placement={NAV_RAIL_BUCKET_RETRY}
+                        data-nav-bucket-retry
+                        className="nav-hl-bucket-expand shrink-0"
+                        onClick={retry}
+                      >
+                        {t("chat-navrail.bucket_retry")}
+                      </button>
+                    )}
                   </>
                 )}
               </span>
