@@ -18,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"maps"
 	"strings"
 	"time"
 )
@@ -159,10 +158,8 @@ func (s *Service) channelReceiveHooks(ctx context.Context, binding *threadBindin
 		var err error
 		if delivery != nil {
 			err = s.applyChannelRouteCommand(ctx, binding, delivery, target)
-		} else if target.Kind == channel.TargetNew && binding.isThread() {
-			err = s.resetThreadBinding(binding)
 		} else {
-			err = s.setChannelTarget(ctx, *binding, target)
+			err = s.routeChannel(ctx, binding, target)
 		}
 		// The route op refreshes the root ref's generation in place; hand the refreshed value back so channelpace's
 		// snapshot matches the pointer HEAD's post-command currency check read.
@@ -223,33 +220,30 @@ func (s *Service) forwardChannelMessage(ctx context.Context, binding threadBindi
 }
 func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingRef, v channel.View, m channel.Message) (*preparedChannelTurn, error) {
 	turn, err := channelpace.BuildChannelTurn(ctx, channelPorts{s}, bindingToChannelpace(binding), v, m)
-	if err != nil {
-		if errors.Is(err, channelpace.ErrAdmissionChanged) {
-			return nil, errChannelAdmissionChanged
-		}
+	if errors.Is(err, channelpace.ErrAdmissionChanged) {
+		return nil, errChannelAdmissionChanged
+	}
+	if err != nil || turn == nil {
 		return nil, err
 	}
-	if turn == nil {
-		return nil, nil
-	}
-	run := turn.Run()
+	run, owner := turn.Run(), m.VerifiedOwner()
 	if st := turn.Start(); st != nil {
 		pick, _ := st.Pick().(*models.TierCandidate)
 		return &preparedChannelTurn{Run: run, TransientTarget: turn.TransientTarget(), Start: &channelFirstTurn{
-			Text: st.Text(), Images: st.Images(), Main: st.Main(), Public: st.Public(), Owner: m.Owner == nil || *m.Owner,
+			Text: st.Text(), Images: st.Images(), Main: st.Main(), Public: st.Public(), Owner: owner,
 			DefaultTags: st.DefaultTags(), Pick: pick, Purpose: st.Purpose(), ModelOverride: st.ModelOverride(),
 		}}, nil
 	}
 	spec := turn.Send()
-	p := map[string]any{"session_id": spec.SessionID(), "text": spec.Text(), "client_msg_id": spec.ClientMsgID()}
+	p := spec.ModelParams()
+	p["session_id"], p["text"], p["client_msg_id"] = spec.SessionID(), spec.Text(), spec.ClientMsgID()
 	if spec.Public() {
 		p["public"] = true
 	}
 	if len(spec.Images()) > 0 {
 		p["images"] = spec.Images()
 	}
-	maps.Copy(p, spec.ModelParams())
-	params, err := s.SendParams(ctx, SendParams{MachineID: run.MachineID, SessionID: run.SessionID, Params: p, ChannelOwner: m.Owner == nil || *m.Owner})
+	params, err := s.messageParams(ctx, SendParams{MachineID: run.MachineID, SessionID: run.SessionID, Params: p, ChannelOwner: owner}, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -649,6 +643,10 @@ func (p channelPorts) StopMatchingRun(_ context.Context, b channelpace.Binding, 
 	c.st.Runs = channelpace.RemoveMatchingRuns(c.st.Runs, id, session)
 	_ = p.s.saveChannelStateLocked()
 	return nil
+}
+func (p channelPorts) StartRun(b channelpace.Binding, r *channel.Run) {
+	ref := bindingFromChannelpace(b)
+	p.s.startChannelRunForBinding(r, &ref)
 }
 func (p channelPorts) ChannelsChanged() { p.s.channelsChanged() }
 func (p channelPorts) Typing(ctx context.Context, id string, on bool) {

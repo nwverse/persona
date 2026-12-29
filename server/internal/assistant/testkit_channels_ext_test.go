@@ -538,11 +538,12 @@ func (s *Service) threadBindingForTest(ctx context.Context, id string, m channel
 }
 
 func (s *Service) channelReceive(id string, m channel.Message, action string) {
-	binding, _, err := s.threadBindingForTest(context.Background(), id, m)
+	ctx := context.Background()
+	m.Owner = new(true) // Simulate the paired owner for command and card reply fixtures.
+	binding, _, err := s.threadBindingForTest(ctx, id, m)
 	if err != nil {
 		panic(err)
 	}
-	ctx := context.Background()
 	run, err := s.receiveChannelMessage(ctx, binding, m, action, nil)
 	if err != nil && s.threadBindingCurrent(binding) {
 		_ = s.channelTell(ctx, id, m.ID, channelFailureNotice(s.botLang(ctx), err), channel.OutNote)
@@ -564,16 +565,14 @@ func (s *Service) followTestChannelTurn(ctx context.Context, binding threadBindi
 	if run == nil {
 		return
 	}
+	destination := channel.Target{Kind: channel.TargetConversation, MachineID: run.MachineID, SessionID: run.SessionID}
 	if binding.isThread() {
-		if topic := s.storedThreadBindingByIDForTest(binding); !s.refreshThreadBinding(topic, run.MachineID, run.SessionID) {
+		binding = s.storedThreadBindingByIDForTest(binding)
+		if s.routeChannel(ctx, &binding, destination) != nil {
 			return
-		} else {
-			binding = topic
 		}
 	} else if target, _ := s.channelTarget(ctx, binding.channel); target.isNew && !target.main {
-		_ = s.setChannelTarget(ctx, binding, channel.Target{
-			Kind: channel.TargetConversation, MachineID: run.MachineID, SessionID: run.SessionID,
-		})
+		_ = s.routeChannel(ctx, &binding, destination)
 	}
 	s.startChannelRunForBinding(run, &binding)
 }
@@ -607,7 +606,7 @@ func (s *Service) seedThreadBinding(id, key, machine, session string) bool {
 	keys := channelroute.For(channel.View{Capabilities: channel.Capabilities{Threads: true}}, "").Keys(channel.Message{Thread: key})
 	ref, err := s.resolveThreadTopicLocked(threadBindingRef{channel: id, channelGeneration: s.chans.bindings.Generation(id), idleTTL: channelThreadsKeepFor}, p, keys, s.saveChannelsLocked)
 	s.chans.mu.Unlock()
-	return err == nil && s.refreshThreadBinding(ref, machine, session)
+	return err == nil && s.routeChannel(context.Background(), &ref, channel.Target{Kind: channel.TargetConversation, MachineID: machine, SessionID: session}) == nil
 }
 
 // event asks the assistant for extension id's event the way the manager does, params being the extension's own.

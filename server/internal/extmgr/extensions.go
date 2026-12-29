@@ -36,6 +36,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
+	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -708,8 +709,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	reg.Reserve("mcp_tools", prompts.ToolNames()...)
 	// Reserved mcp_tools names stay host-managed offers; the same generic claim also lets a verified successor take
 	// a reserved connector (the lark sync handover). The composition supplies the declarations and source rule.
-	reg.HostClaim = h.successorRule().HostClaim(h.hostManagedToolName)
-	reg.MayRemove = h.successorRule().MayRemove(h.savedSyncOwner)
+	reg.HostClaim, reg.MayRemove = h.successorRule().HostClaim(h.hostManagedToolName), syncsucc.MayRemove(h.savedSyncOwner)
 	// No agent_sources id is reserved: the hub has no personal agents source of its own (extension_agents.go).
 	if err := reg.AddBuiltinTranslated(cuaManifest(h), "", false, cuaTranslations()); err != nil { // off until the user turns it on (computer.go)
 		h.logf("plugin cua: %v", err)
@@ -1541,18 +1541,8 @@ func (hp *hubExtension) setProxy(id string) {
 			q.Del("token")
 			r.Out.URL.RawQuery = q.Encode()
 			r.Out.Header.Del("Authorization")
-			if id == recordingExtensionID && trustedRecordingProxyRequest(r.In) {
-				if run, ok := recordingProxyRunFrom(r.In); ok {
-					r.Out.Header.Set("Authorization", "Bearer "+run.token)
-				} else if hp.seams != nil {
-					generation := uint64(0)
-					if hp.proc != nil {
-						generation = hp.proc.Generation()
-					}
-					if _, token, ok := hp.seams.RunCredential(id, generation); ok {
-						r.Out.Header.Set("Authorization", "Bearer "+token)
-					}
-				}
+			if token, ok := host.ProxyCredential(r.In.Context()); ok {
+				r.Out.Header.Set("Authorization", "Bearer "+token)
 			}
 			r.Out.Host = "plugin"
 		},
@@ -2336,7 +2326,7 @@ func (h *Manager) addExtensionConnector(ctx context.Context, extID string, c *pr
 			reg = h.extensions.reg
 		}
 		// An owner that cannot be read is not the extension: the hub's own connector stays.
-		if owner, _ := h.savedSyncOwner(ctx); !rule.MayRegister(c.ID(), extID, owner, reg) {
+		if owner, _, _ := h.savedSyncOwner(ctx); !rule.MayRegister(c.ID(), extID, owner, reg) {
 			return nil
 		}
 	}
