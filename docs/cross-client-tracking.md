@@ -19,7 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [mobile-chats-first](#mobile-chats-first) | `P2` | `feature` | `n/a` | `n/a` | `experiment` | `gap` | `gap` |
+| [mobile-chats-first](#mobile-chats-first) | `P2` | `feature` | `n/a` | `n/a` | `experiment` | `experiment` | `experiment` |
 | [inbox-twin-computer-and-retry](#inbox-twin-computer-and-retry) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [workspace-project-groups](#workspace-project-groups) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [orca-bot-rows](#orca-bot-rows) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `gap` |
@@ -100,6 +100,7 @@
 | [decision-reply-images](#decision-reply-images) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 | [partial-plan-dismissal](#partial-plan-dismissal) | `P2` | `sync-fix` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [assistant-computer-migration](#assistant-computer-migration) | `P1` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `gap` |
+| [passed-up-conversation-cards](#passed-up-conversation-cards) | `P1` | `sync-fix` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 
 ## Item profiles
 
@@ -117,12 +118,12 @@
    - **Server** (`n/a`): Device-local mobile shell presentation trial; adds no server routes, wire fields or shared profile writes.
    - **Web** (`n/a`): Web shipped its own default chat-first home screen and progressive Agents sidebar disclosure separately (#48955); this entry tracks the mobile device-local Chats first trial aligned to iOS.
    - **iOS** (`experiment`): Opt-in iPhone trial behind Settings › About & Labs › Labs › This Device › Chats first (#42803, #43491): resumes conversations over a stationary chat with full-width history, editable up-to-four-shortcut More strip and reversible rollback.
-   - **Android** (`gap`): Not yet implemented; follow the iOS Chats first contract (#42803, #43491) in `docs/design/DESIGN_SYSTEM.md`.
-   - **Harmony** (`gap`): Not yet implemented; follow the iOS Chats first contract (#42803, #43491) in `docs/design/DESIGN_SYSTEM.md`.
+   - **Android** (`experiment`): Opt-in Android compact-phone trial behind Settings › Labs › This device › Chats first (#49077, #49136, #49172, following iOS #42803/#43491): live light/dark/reduced-motion preview, pairing/assistant-scoped chat/draft/reading resume, full-screen stationary-chat history with custom groups and pinned Unpin-only swipe guard, editable up-to-four-shortcut More strip (drag and tap), direct Labs/About access in Settings, and lossless rollback.
+   - **Harmony** (`experiment`): Opt-in HarmonyOS compact-phone trial behind Settings › Labs › This Device › Chats first (#49078, following iOS #42803/#43491): scoped chat/draft/reading resume, full-screen stationary-chat history with pinned Unpin-only swipe guard, editable up-to-four-shortcut More strip and lossless rollback. Host/domain tests pass; DevEco API 26 HAP build and device light/dark verification remain pending SDK/device access.
 5. **Exit bar**: Android and HarmonyOS ship the opt-in device-local Chats first trial matching the iOS reference contract (history layer, stationary chat, four-shortcut More bar, reversible rollback) with light/dark verification.
 6. **Evidence**:
-   - Issues: [#42803](https://github.com/nwverse/persona/issues/42803), [#43491](https://github.com/nwverse/persona/issues/43491), [#48955](https://github.com/nwverse/persona/issues/48955)
-   - Paths: `docs/design/DESIGN_SYSTEM.md`, `apple/Persona/App/PhoneChatResume.swift`, `apple/Persona/DesignSystem/PhoneChats.swift`, `apple/Persona/DesignSystem/ShellTabBar.swift`, `apple/Persona/Views/Settings/LabsSettingsView.swift`, `apple/Persona/Views/Shell/MoreTab.swift`, `apple/Persona/Views/Shell/PhoneBarEditor.swift`, `apple/Persona/Views/Shell/PhoneChatTabs.swift`
+   - Issues: [#42803](https://github.com/nwverse/persona/issues/42803), [#43491](https://github.com/nwverse/persona/issues/43491), [#48955](https://github.com/nwverse/persona/issues/48955), [#49077](https://github.com/nwverse/persona/issues/49077), [#49078](https://github.com/nwverse/persona/issues/49078), [#49136](https://github.com/nwverse/persona/issues/49136), [#49172](https://github.com/nwverse/persona/issues/49172)
+   - Paths: `docs/design/DESIGN_SYSTEM.md`, `apple/Persona/App/PhoneChatResume.swift`, `apple/Persona/DesignSystem/PhoneChats.swift`, `apple/Persona/DesignSystem/ShellTabBar.swift`, `apple/Persona/Views/Settings/LabsSettingsView.swift`, `apple/Persona/Views/Shell/MoreTab.swift`, `apple/Persona/Views/Shell/PhoneBarEditor.swift`, `apple/Persona/Views/Shell/PhoneChatTabs.swift`, `android/core/domain/src/main/kotlin/persona/core/domain/navigation/PhoneChatNavigation.kt`, `android/core/designsystem/src/main/kotlin/persona/core/designsystem/PhoneChatsComponents.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/PhoneChatResume.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/PhoneChatsHistory.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/LabsScreen.kt`, `android/app/src/main/java/persona/android/ui/PhoneChatsShell.kt`, `android/app/src/main/java/persona/android/ui/Root.kt`, `harmony/entry/src/main/ets/core/PhoneChats.ts`, `harmony/entry/src/main/ets/models/PhoneChatsController.ets`, `harmony/entry/src/main/ets/components/settings/PhoneFirstTrialViews.ets`, `harmony/entry/src/main/ets/components/LabsSettingsPage.ets`
 
 ### inbox-twin-computer-and-retry
 
@@ -1771,3 +1772,23 @@
 6. **Evidence**:
    - Issues: [#48620](https://github.com/nwverse/persona/issues/48620)
    - Paths: `apple/Persona/Views/Settings/AssistantMigrationSheet.swift`, `apple/Persona/Views/Settings/AssistantMigrationModel.swift`, `apple/PersonaTests/AssistantMigrationTests.swift`, `server/internal/assistant/settings/migrate/state.go`, `server/internal/assistant/settings/migrate/migrate_rapid_test.go`, `server/internal/assistantwire/migration.go`, `web/src/views/settings-v2/AssistantPage.tsx`, `web/src/views/settings-v2/AssistantMigrationWizard.tsx`, `spec/cross-client-tracking.yaml`
+
+### passed-up-conversation-cards
+
+**Title:** Show cards passed up from another conversation in the main chat · **Priority:** `P1` · **Kind:** `sync-fix`
+
+1. **Client changes** (`sync-fix`):
+   - List a card passed up to the owner (no longer `delegating`, with `delegate` words) from another Persona conversation in the main chat's Needs you, count it once and answer it in place.
+   - Keep a card its reviewer still holds, and a question asked of the owner in that conversation, out of the main chat.
+2. **Impact**: A direction's question no longer waits unseen after the main chat was told that the user is asked.
+3. **Rollout**: The rule reads existing wire fields, so no hub change is needed and older clients keep today's behavior.
+4. **Client status**:
+   - **Server** (`shipped`): The hand-over fields and the `persona_cards` count already cover these cards.
+   - **Web** (`shipped`): Main chat docks, lists, counts and answers the card under the asking conversation's name.
+   - **iOS** (`gap`): The main conversation's tray reads only its own session's cards.
+   - **Android** (`shipped`): The main chat tray, its card pager and the home-screen widget share the rule.
+   - **Harmony** (`gap`): The tray skips every Assistant session but the open conversation.
+5. **Exit bar**: Every client replays spec/fixtures/passed-up-cards and lists the card in the main chat exactly once.
+6. **Evidence**:
+   - Issues: [#49160](https://github.com/nwverse/persona/issues/49160)
+   - Paths: `spec/fixtures/passed-up-cards/cases.json`, `web/src/lib/main-chat-cards.ts`, `android/core/domain/src/main/kotlin/persona/core/domain/tasks/TrayNeedsYou.kt`
