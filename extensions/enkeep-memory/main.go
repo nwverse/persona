@@ -57,8 +57,9 @@
 //	enkeep-memory state-digest-diff -before FILE -after FILE
 //	                                       compare two state-digest files and check zero-regression invariants
 //	                                       (loads both digest files into memory; same soft limit and env override)
-//	enkeep-memory evidence-backfill -state DIR -input FILE [-apply] [-backup-root DIR] [-rule-compare FILE] [-json]
-//	                                       validate by default; -apply writes with a whole-directory backup
+//	enkeep-memory evidence-backfill -state DIR [-input FILE] [-apply] [-backup-root DIR] [-restore DIR] [-json]
+//	                                       validate by default; -apply writes with a whole-directory backup;
+//	                                       -restore atomically stages and restores a backup during the same stopped pass
 //	                                       (content-free output; owner rows are never rewritten)
 //	enkeep-memory backfill-cold-claims -state DIR [-dry-run | -check] [-force] [-json]
 //	                                       idempotent backfill of MemberSummary.ColdClaims on hot containers without

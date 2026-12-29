@@ -2,7 +2,6 @@ package settle
 
 import (
 	"reflect"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -78,10 +77,12 @@ type ClaimsContext struct {
 	// entries) may enter MemberCache. When nil, hot entries are never cached so
 	// transient cold-decoded *entry.Entry pointers can never be pinned.
 	MemberCacheResident func(*entry.Entry) bool `json:"-"`
-	// ClaimsReadable overrides ReadableFor using precomputed lazy-evidence digests.
+	// ClaimsReadable, when non-nil, overrides c.ReadableFor(e.Evidence) so
+	// lazy-evidence states validate c.Seen against the precomputed full-evidence
+	// digest without reading the evidence sidecar on disk.
 	ClaimsReadable func(*entry.Entry, *entry.Claims) (bool, string) `json:"-"`
-	CurrentEntry   *entry.Entry                                     `json:"-"`
-	EntryEvidence  func(*entry.Entry) []entry.Evidence              `json:"-"`
+	// EntryEvidence optionally resolves full evidence rows when Claims is absent or unreadable.
+	EntryEvidence func(*entry.Entry) []entry.Evidence `json:"-"`
 	// EntrySelfFact, when non-nil, evaluates entry.SelfFact(e) in O(1) against lazy
 	// evidence metadata without reading the evidence sidecar on disk.
 	EntrySelfFact func(*entry.Entry) bool `json:"-"`
@@ -291,7 +292,23 @@ func claimSeedOnly(g entry.ClaimGroup) bool {
 // claimGroupDirect reports whether g carries direct-user standing for reading
 // purposes: a seed-only group never widens applicability via the direct flag.
 func claimGroupDirect(g entry.ClaimGroup) bool {
-	return g.K.D && !claimSeedOnly(g)
+	return g.K.D && !claimSeedOnly(g) && claimGroupPlaceActive(g)
+}
+
+func claimCoordCountsForPlace(p entry.ClaimCoord) bool {
+	return !strings.EqualFold(strings.TrimSpace(p.RK), "agents") || p.Ow == entry.ClaimOwnerVerified
+}
+
+func claimGroupPlaceActive(g entry.ClaimGroup) bool {
+	if len(g.P) == 0 || g.K.B != "" || claimSeedOnly(g) {
+		return true
+	}
+	for _, p := range g.P {
+		if claimCoordCountsForPlace(p) {
+			return true
+		}
+	}
+	return false
 }
 
 // ClaimGroupLegacyDefaultGlobal is the group's LegacyDefaultGlobal:
@@ -408,42 +425,10 @@ func claimGroupCorrections(g entry.ClaimGroup, cs []ClaimsCorrection) []Applicab
 	return out
 }
 
-func claimRefAllVerified(p entry.ClaimCoord, ctx ClaimsContext) bool {
-	if ctx.CurrentEntry == nil {
-		return false
-	}
-	evs := ctx.CurrentEntry.Evidence
-	if ctx.EntryEvidence != nil {
-		evs = ctx.EntryEvidence(ctx.CurrentEntry)
-	}
-	ref := claimCoordRef(p)
-	evs = slices.DeleteFunc(slices.Clone(evs), func(ev entry.Evidence) bool { return ev.Ref != ref })
-	if len(evs) == 0 {
-		return false
-	}
-	return !slices.ContainsFunc(evs, func(ev entry.Evidence) bool {
-		return !entry.IsVerifiedOwnerEvidenceResolved(ev, entry.SessionQuoteHint{}, "", true)
-	})
-}
-
+// ClaimGroupInput builds one group's applicability input. Agent coordinates
+// participate only with Ow=1; unverified coordinates are omitted individually.
 func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
-	verifiedPlace := len(g.P) == 0 || g.K.B != "" || claimSeedOnly(g)
-	if !verifiedPlace {
-		agentGroup := false
-		for _, p := range g.P {
-			if !strings.HasPrefix(strings.ToLower(claimCoordRef(p)), "agents/") {
-				continue
-			}
-			agentGroup = true
-			if p.Ow == entry.ClaimOwnerVerified || (p.Ow == 0 && claimRefAllVerified(p, ctx)) {
-				verifiedPlace = true
-				break
-			}
-		}
-		if !agentGroup {
-			verifiedPlace = true
-		}
-	}
+	verifiedPlace := claimGroupPlaceActive(g)
 	in := ApplicabilityInput{
 		ID:                  ctx.ID + "#" + g.ID,
 		LegacyDefaultGlobal: ClaimGroupLegacyDefaultGlobal(g),
@@ -492,6 +477,9 @@ func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
 		in.AddressedActors = append(in.AddressedActors, ActorRole(r))
 	}
 	for i, p := range g.P {
+		if !claimCoordCountsForPlace(p) {
+			continue
+		}
 		_, last := g.CoordDays(i)
 		in.Evidence = append(in.Evidence, entry.Evidence{
 			Source:       p.S,
@@ -629,7 +617,6 @@ func readEntryClaimsRaw(e *entry.Entry, c *entry.Claims, born string, ctx Claims
 	var r ClaimsReading
 	var ok bool
 	var why string
-	ctx.CurrentEntry = e
 	if ctx.ClaimsReadable != nil {
 		ok, why = ctx.ClaimsReadable(e, c)
 	} else {

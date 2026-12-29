@@ -187,12 +187,6 @@ func targetAttribution(row EvidenceBackfillRow, before EvidenceAttribution) Evid
 	}
 }
 
-type evidenceMatch struct {
-	row   int
-	index int
-	ev    entry.Evidence
-}
-
 // PlanEvidenceBackfill validates every row with whole-batch CAS semantics. Either every matched row is at its
 // expected old value (first apply), or every matched row is already at its target (idempotent rerun).
 func PlanEvidenceBackfill(st *State, rows []EvidenceBackfillRow) (*EvidenceBackfillPlan, error) {
@@ -351,6 +345,21 @@ func ApplyEvidenceBackfill(st *Store, plan *EvidenceBackfillPlan) (int, error) {
 			}
 			applyAttribution(ev, ch.After)
 			updated++
+		}
+	}
+	allIDs := make([]string, 0, len(st.S.Entries))
+	for id := range st.S.Entries {
+		allIDs = append(allIDs, id)
+	}
+	sort.Strings(allIDs)
+	for _, id := range allIDs {
+		e := st.S.Entries[id]
+		if e == nil || e.Claims == nil {
+			continue
+		}
+		claims := e.Claims.Clone()
+		if entry.RefreshClaimOwnerProofs(claims, e.Evidence) {
+			st.MutateEntry(id).Claims = claims
 		}
 	}
 	return updated, nil

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -62,6 +63,37 @@ func TestEvidenceBackupWholeDirectoryRestoreAndIntegrity(t *testing.T) {
 	}
 	if err := restoreEvidenceBackup(stateDir, backupRoot, false); err == nil {
 		t.Fatal("tampered backup restored without error")
+	}
+}
+
+func TestEvidenceRestoreCopyFailureLeavesLiveStateUntouched(t *testing.T) {
+	parent := t.TempDir()
+	stateDir := filepath.Join(parent, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	want := []byte(`{"version":5,"live":true}`)
+	if err := os.WriteFile(filepath.Join(stateDir, "state.json"), want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backupRoot := filepath.Join(parent, "backup")
+	backupState := filepath.Join(backupRoot, "state")
+	if err := copyDirectory(stateDir, backupState); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTreeSHA256(backupState, filepath.Join(backupRoot, "files.sha256")); err != nil {
+		t.Fatal(err)
+	}
+
+	oldCopy := copyDirectoryForEvidenceRestore
+	copyDirectoryForEvidenceRestore = func(_, _ string) error { return errors.New("staged copy failed") }
+	t.Cleanup(func() { copyDirectoryForEvidenceRestore = oldCopy })
+	if err := restoreEvidenceBackup(stateDir, backupRoot, false); err == nil {
+		t.Fatal("restore succeeded despite staged copy failure")
+	}
+	got, err := os.ReadFile(filepath.Join(stateDir, "state.json"))
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("live state changed: %q err=%v", got, err)
 	}
 }
 

@@ -147,7 +147,7 @@ func RunEvidenceBackfillCLI(opts EvidenceBackfillCLIOptions) (EvidenceBackfillCL
 	rep.S1Evidence, rep.S1Covered = plan.S1Evidence, plan.S1Covered
 	rep.AlreadyTarget = plan.AllTarget && !plan.AllExpected
 	rep.Changed = len(plan.Changes)
-	if opts.DryRun || len(plan.Changes) == 0 {
+	if opts.DryRun {
 		if opts.JSON {
 			return rep, json.NewEncoder(opts.Out).Encode(rep)
 		}
@@ -193,10 +193,12 @@ func RunEvidenceBackfillCLI(opts EvidenceBackfillCLIOptions) (EvidenceBackfillCL
 		lr, _ = ledger.RecomputeProvenanceCacheForSessions(ls, st, nil, plan.AffectedEntries)
 		rep.LedgerCache = &lr
 	}
+	// Event suppression must not disable Save's normal cold retier and member-summary rebuild.
+	stStore.NoEvents = false
 	if err := stStore.Save(); err != nil {
 		return rep, fmt.Errorf("save state (backup at %s): %w", backupRoot, err)
 	}
-	if ls != nil && (lr.RulesUpdated > 0 || lr.VersionFrom != lr.VersionTo) {
+	if ls != nil {
 		if err := ledger.SaveState(opts.StateDir, ls); err != nil {
 			return rep, fmt.Errorf("save ledger (state saved; backup at %s): %w", backupRoot, err)
 		}
@@ -379,6 +381,8 @@ func evidenceFileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+var copyDirectoryForEvidenceRestore = copyDirectory
+
 func restoreEvidenceBackup(stateDir, backupRoot string, dryRun bool) error {
 	backupState := filepath.Join(backupRoot, "state")
 	if _, err := os.Stat(filepath.Join(backupState, "state.json")); err != nil {
@@ -390,18 +394,31 @@ func restoreEvidenceBackup(stateDir, backupRoot string, dryRun bool) error {
 	if dryRun {
 		return nil
 	}
+	staging := uniquePath(stateDir + ".restore-stage-" + time.Now().UTC().Format("20060102T150405Z"))
+	if err := copyDirectoryForEvidenceRestore(backupState, staging); err != nil {
+		_ = os.RemoveAll(staging)
+		return fmt.Errorf("stage backup copy: %w", err)
+	}
+	if err := verifyTreeSHA256(staging, filepath.Join(backupRoot, "files.sha256")); err != nil {
+		_ = os.RemoveAll(staging)
+		return fmt.Errorf("verify staged backup: %w", err)
+	}
 	lock, err := acquireServeExclusiveLock(stateDir)
 	if err != nil {
+		_ = os.RemoveAll(staging)
 		return err
 	}
 	defer releaseServeLock(lock)
 	preserved := uniquePath(stateDir + ".before-restore-" + time.Now().UTC().Format("20060102T150405Z"))
 	if err := os.Rename(stateDir, preserved); err != nil {
+		_ = os.RemoveAll(staging)
 		return fmt.Errorf("move current state aside: %w", err)
 	}
-	if err := copyDirectory(backupState, stateDir); err != nil {
-		_ = os.Rename(preserved, stateDir)
-		return fmt.Errorf("restore backup (current state preserved at %s): %w", preserved, err)
+	if err := os.Rename(staging, stateDir); err != nil {
+		if rollbackErr := os.Rename(preserved, stateDir); rollbackErr != nil {
+			return fmt.Errorf("restore rename: %w (rollback also failed: %v; preserved at %s)", err, rollbackErr, preserved)
+		}
+		return fmt.Errorf("restore rename failed; original state restored: %w", err)
 	}
 	return nil
 }

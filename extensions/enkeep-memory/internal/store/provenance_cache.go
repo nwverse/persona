@@ -102,13 +102,6 @@ func entryProvenanceJSON(st *State, e *entry.Entry) json.RawMessage {
 	return raw
 }
 
-func applyEntryProvenanceJSON(e *entry.Entry, raw json.RawMessage) {
-	var snap entryProvSnap
-	if json.Unmarshal(raw, &snap) == nil {
-		e.ObservedUserWeeks, e.ObservedSceneTypes, e.MemberSummary = snap.W, snap.S, snap.M
-	}
-}
-
 func AffectedEntriesForSessions(st *State, changed map[string]bool) map[string]bool {
 	affected := map[string]bool{}
 	if st == nil || len(changed) == 0 {
@@ -134,6 +127,11 @@ func AffectedEntriesForSessions(st *State, changed map[string]bool) map[string]b
 			}
 		}
 	}
+	expandAffectedAncestors(st, affected)
+	return affected
+}
+
+func expandAffectedAncestors(st *State, affected map[string]bool) {
 	for hop := 0; hop < 6; hop++ {
 		added := false
 		for id, e := range st.Entries {
@@ -148,7 +146,6 @@ func AffectedEntriesForSessions(st *State, changed map[string]bool) map[string]b
 			break
 		}
 	}
-	return affected
 }
 
 func resolveMemberEntry(lookup func(string) *entry.Entry, id string) *entry.Entry {
@@ -182,6 +179,7 @@ func ensureProvenanceCacheWithMutator(st *State, force bool, mutate func(id stri
 		affected = AffectedEntriesForSessions(st, changedSessions)
 	} else if affectedEntries != nil {
 		affected = affectedEntries
+		expandAffectedAncestors(st, affected)
 	}
 	hints := st.QuoteHintLookup()
 	ids := make([]string, 0, len(st.Entries))

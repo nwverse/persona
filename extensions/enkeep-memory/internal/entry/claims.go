@@ -174,6 +174,61 @@ func ClaimOwnerProof(ev Evidence) int8 {
 	return -1
 }
 
+// RefreshClaimOwnerProofs rewrites persisted agent-coordinate conclusions after
+// evidence backfill. Every evidence row at every unit pointing to the coordinate
+// must pass; missing evidence is unresolved (-1), never verified.
+func RefreshClaimOwnerProofs(c *Claims, evs []Evidence) bool {
+	if c == nil {
+		return false
+	}
+	byRef := map[string][]Evidence{}
+	for _, ev := range evs {
+		byRef[ev.Ref] = append(byRef[ev.Ref], ev)
+	}
+	changed := false
+	for gi := range c.G {
+		g := &c.G[gi]
+		for i := range g.P {
+			p := &g.P[i]
+			if !strings.EqualFold(strings.TrimSpace(p.RK), "agents") {
+				continue
+			}
+			refs := map[string]bool{}
+			for _, u := range g.U {
+				for _, x := range u.X {
+					if x.I == i && strings.HasPrefix(strings.ToLower(u.R), "agents/") {
+						refs[u.R] = true
+					}
+				}
+			}
+			if len(refs) == 0 && strings.HasPrefix(strings.ToLower(p.T), "agents/") {
+				refs[p.T] = true
+			}
+			next := int8(-1)
+			rows := 0
+			for ref := range refs {
+				for _, ev := range byRef[ref] {
+					rows++
+					if !IsVerifiedOwnerEvidenceResolved(ev, SessionQuoteHint{}, "", true) {
+						next = -1
+						goto done
+					}
+				}
+			}
+			if rows > 0 {
+				next = ClaimOwnerVerified
+			}
+		done:
+			if p.Ow != next {
+				p.Ow = next
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+// ClaimCoord is one evidence coordinate in a group; coordinates are sorted by claimCoordSortKey.
 type ClaimCoord struct {
 	S   string `json:"s,omitempty"`
 	RK  string `json:"rk,omitempty"`
@@ -184,7 +239,7 @@ type ClaimCoord struct {
 	Au  string `json:"au,omitempty"`
 	Ro  string `json:"ro,omitempty"`
 	Era string `json:"era,omitempty"`
-	Ow  int8   `json:"ow,omitempty"`
+	Ow  int8   `json:"ow,omitempty"` // 1 verified owner, -1 unresolved/non-owner, 0 legacy unknown; used for agents/ coordinates
 }
 
 // ClaimUnit is one unit's share of a group.
@@ -736,7 +791,7 @@ func cleanClaimCoord(c ClaimCoord) ClaimCoord {
 
 // claimCoordSortKey orders a group's coordinates.
 func claimCoordSortKey(c ClaimCoord) string {
-	return strings.Join([]string{c.S, c.RK, c.T, c.Sp, c.Ws, c.Cls, c.Au, c.Ro, c.Era}, "\x1f")
+	return strings.Join([]string{c.S, c.RK, c.T, c.Sp, c.Ws, c.Cls, c.Au, c.Ro, c.Era, strconv.Itoa(int(c.Ow))}, "\x1f")
 }
 
 // --- Day sets ---
