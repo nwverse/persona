@@ -225,9 +225,10 @@ func insertLinkedItem(s *Service, id, todoID, last, preview string) *record.Inbo
 	return it
 }
 
-// A read error rolls the count back on both send routes; an explicit exclusion skips without rolling it back (#43790).
+// An unreadable visibility read before Take leaves the item uncounted and unqueued; the direct-agent route queues the
+// supervisor signal on its second read failure; an explicit exclusion is counted but not told (#43790).
 func TestInboxSignalConfigErrorRetries(t *testing.T) {
-	for _, mode := range []string{"loop", "agent", "excluded"} {
+	for _, mode := range []string{"loop", "agent", "unlinked", "excluded"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, s, f, in := signalFixture(t)
 			switch mode {
@@ -239,23 +240,26 @@ func TestInboxSignalConfigErrorRetries(t *testing.T) {
 					in.mu.Lock()
 					defer in.mu.Unlock()
 					if reads++; reads == 1 {
-						in.configErr = errors.New("synthetic config outage") // the signal-loop read (#2) fails
+						in.configErr = errors.New("synthetic config outage") // the second read (foreign/visibility) fails
 					}
 				}
-				s.superviseInbox(ctx, []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
-				g, ok := pendingInbox(s, todo.ID)
-				if !ok {
-					t.Fatal("the signal should stay queued for the supervisor on a read error")
-				}
-				if c, last := it.Agent.Signaled(); c != 1 || last != "12" {
-					t.Fatalf("the count must not be rolled back: %d %q", c, last)
-				}
-				if _, ok, retry := s.digestEntryChecked(ctx, g, ""); ok || !retry {
-					t.Fatalf("while unreadable the digest must retain it without rendering: ok=%v retry=%v", ok, retry)
+				for pass := 0; pass < 2; pass++ { // unreadable: neither told nor counted, and it waits again
+					s.superviseInbox(ctx, []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+					if _, ok := pendingInbox(s, todo.ID); ok {
+						t.Fatal("an unreadable visibility config queued a signal")
+					}
+					if c, last := it.Agent.Signaled(); c != 0 || last != "" {
+						t.Fatalf("counted while unreadable: %d %q", c, last)
+					}
 				}
 				in.configErr = nil
+				s.superviseInbox(ctx, []*record.InboxItem{it}, nil)
+				g, ok := pendingInbox(s, todo.ID)
+				if !ok || g.Inbox == nil || g.Inbox.Count != 1 {
+					t.Fatalf("after recovery the next pass tells it once: %+v ok=%v", g.Inbox, ok)
+				}
 				if e, ok, _ := s.digestEntryChecked(ctx, g, ""); !ok || e.Inbox == nil || e.Inbox.Preview != "今天能修好吗？" {
-					t.Fatalf("after recovery the supervisor gets it once: ok=%v inbox=%+v", ok, e.Inbox)
+					t.Fatalf("the supervisor entry renders once: ok=%v inbox=%+v", ok, e.Inbox)
 				}
 				h := &inboxHub{Service: s, f: f, in: in}
 				h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
@@ -288,6 +292,42 @@ func TestInboxSignalConfigErrorRetries(t *testing.T) {
 				if e, ok, _ := s.digestEntryChecked(ctx, g, ""); !ok || e.Inbox == nil {
 					t.Fatalf("after recovery the supervisor entry renders: ok=%v", ok)
 				}
+			case "unlinked":
+				todo := agentTask(t, s, f)
+				it := linkedPRItem(s, todo.ID, "c1", "Please merge current main into this branch.")
+				s.inbox.Hold()
+				s.inbox.look().Items()[it.ID] = it
+				s.inbox.Release()
+				blocked, release := make(chan struct{}), make(chan struct{})
+				before := len(sentToAgent(f))
+				reads := 0
+				in.configHook = func() {
+					in.mu.Lock()
+					reads++
+					n := reads
+					in.mu.Unlock()
+					if n == 2 {
+						close(blocked)
+						<-release
+					}
+				}
+				done := make(chan struct{})
+				go func() {
+					s.superviseInbox(ctx, []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+					close(done)
+				}()
+				<-blocked
+				s.inbox.Hold() // unlink while the visibility read is in flight
+				it.Agent.TodoID = ""
+				s.inbox.Release()
+				close(release)
+				<-done
+				if got := len(sentToAgent(f)) - before; got != 0 {
+					t.Fatalf("the unlinked item was sent to an executor: %d", got)
+				}
+				if _, ok := pendingInbox(s, todo.ID); ok {
+					t.Fatal("the unlinked item queued a signal")
+				}
 			case "excluded":
 				h := &inboxHub{Service: s, f: f, in: in}
 				todo := supervisedTodo(t, s, "修登录崩溃")
@@ -296,16 +336,41 @@ func TestInboxSignalConfigErrorRetries(t *testing.T) {
 				in.mu.Lock()
 				in.configQueue = []assistantwire.InboxConfig{{}} // first read (admission) allows; signal read denies
 				in.mu.Unlock()
+				it.Agent.SignalUpTo(1, "12") // previously counted: denial must not roll that back
 				s.superviseInbox(ctx, []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
 				if _, ok := pendingInbox(s, todo.ID); ok {
 					t.Fatal("excluded item raised a signal")
 				}
 				if c, last := it.Agent.Signaled(); c != 1 || last != "12" {
-					t.Fatalf("exclusion must not roll the cursor back: %d %q", c, last)
+					t.Fatalf("exclusion must not roll the count back: %d %q", c, last)
 				}
 				s.superviseInbox(ctx, []*record.InboxItem{it}, nil)
 				if _, ok := pendingInbox(s, todo.ID); ok || len(f.notices()) != 0 {
 					t.Fatal("an excluded item sent on the next pass")
+				}
+				if c, last := it.Agent.Signaled(); c != 1 || last != "12" {
+					t.Fatalf("second pass rolled the count back: %d %q", c, last)
+				}
+			case "agent-excluded":
+				h := &inboxHub{Service: s, f: f, in: in}
+				todo := agentTask(t, s, f)
+				for _, persistent := range []bool{false, true} {
+					it := linkedPRItem(s, todo.ID, "c1", "SECRET-AGENT-COMMENT")
+					it.VisibilityExcluded = persistent
+					if !persistent {
+						h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
+					}
+					s.inbox.Hold()
+					s.inbox.look().Items()[it.ID] = it
+					s.inbox.Release()
+					s.inboxToAgent(ctx, superviseSignal{Todo: todo.ID, Kind: sigInbox, Key: "denied-agent",
+						Inbox: &prompts.SuperviseInbox{Item: it.ID, Preview: "SECRET-AGENT-COMMENT"}})
+					if _, ok := pendingInbox(s, todo.ID); ok {
+						t.Fatalf("persistent=%v denied Agent delivery fell back to a notification", persistent)
+					}
+					if got := f.notices(); len(got) != 0 {
+						t.Fatalf("persistent=%v produced notices: %q", persistent, got)
+					}
 				}
 			}
 		})

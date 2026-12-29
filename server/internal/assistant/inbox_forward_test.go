@@ -21,43 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestExtractInboxGitHubURLsFromMailAndThread(t *testing.T) {
-	// Mail Message-ID extraction.
-	mailItem := &record.InboxItem{
-		ID:     "mail:gh1",
-		Source: "mail",
-		Kind:   record.KindMail,
-		Title:  "Re: [example/repo] Fix bug (#99)",
-		Mail:   &record.InboxMail{MessageID: strings.Join([]string{"<example/repo/pull/99/c12345", "github.com>"}, "@")},
-	}
-	prs, issues, _ := extractInboxGitHubURLs(mailItem)
-	if len(prs) != 1 || prs[0] != "https://github.com/example/repo/pull/99" || len(issues) != 0 {
-		t.Fatalf("mail Message-ID extract = prs:%v issues:%v", prs, issues)
-	}
-
-	// Fallback thread extraction must reject #0 (and #00) and normalize positive numbers.
-	for _, invalidThread := range []string{"example/repo#0", "example/repo#00", "example/repo#999999999999999999999999"} {
-		it := &record.InboxItem{
-			ID:        "github:zero",
-			Source:    "github",
-			Connector: &InboxConnector{Thread: invalidThread},
-		}
-		gotPRs, gotIssues, gotFallback := extractInboxGitHubURLs(it)
-		if len(gotPRs) != 0 || len(gotIssues) != 0 || len(gotFallback) != 0 {
-			t.Fatalf("extractInboxGitHubURLs(thread=%q) = (%v, %v, %v), want all empty", invalidThread, gotPRs, gotIssues, gotFallback)
-		}
-	}
-	validThreadItem := &record.InboxItem{
-		ID:        "github:thread42",
-		Source:    "github",
-		Connector: &InboxConnector{Thread: " Example/Repo#042 "},
-	}
-	_, _, gotFallback := extractInboxGitHubURLs(validThreadItem)
-	if len(gotFallback) != 1 || gotFallback[0] != "example/repo#42" {
-		t.Fatalf("extractInboxGitHubURLs(thread=Example/Repo#042) fallback = %v, want [example/repo#42]", gotFallback)
-	}
-}
-
 func TestInboxTodoForwardSharedNumberPreservesEventKindAndRejectsZeroThread(t *testing.T) {
 	ctx := context.Background()
 	s, f, _, repoStore := forwardHub(t, nil)
@@ -715,30 +678,43 @@ func (f *flakyLedger) store() *memOver {
 	}}
 }
 
-func TestInboxTodoForwardLedgerWriteFailureRetries(t *testing.T) {
+func newLedgerFailureForward(t *testing.T, prURL string) (context.Context, *Service, *fakeHub, *fakeInbox, *flakyLedger, Todo) {
+	t.Helper()
 	ctx := context.Background()
 	ledger := &flakyLedger{failPut: true}
-	st := ledger.store()
 	f := newFakeHub().withMachine()
-	s := newServiceOn(t, f, st)
+	s := newServiceOn(t, f, ledger.store())
 	if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	forwardInbox(t, s, f, nil)
+	in := newFakeInbox()
+	f.inbox, in.svc = in, s
+	if err := s.inboxReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	turnInboxTodoForwardOn(t, s)
 	turnInboxSignalsOn(t, s)
-
 	todo := agentTask(t, s, f)
-	setTodoPRURL(s, "https://github.com/example/repo/pull/501", todo)
+	setTodoPRURL(s, prURL, todo)
+	return ctx, s, f, in, ledger, todo
+}
 
+func insertForwardItem(s *Service, it *record.InboxItem) {
+	s.inbox.Hold()
+	s.inbox.look().Items()[it.ID] = it
+	s.inbox.Release()
+}
+
+func TestInboxTodoForwardLedgerWriteFailureRetries(t *testing.T) {
 	it := &record.InboxItem{
 		ID: "github:pr501", Source: "github", Kind: KindMention, Title: "PR #501", Sender: "reviewer",
 		Preview: "Please fix", Last: "c1", Count: 1, UpdatedAt: time.Now(),
 		Connector: &InboxConnector{URL: "https://github.com/example/repo/pull/501"},
-		Agent:     &record.InboxAgent{State: record.AgentQueued, TodoID: todo.ID},
+		Agent:     &record.InboxAgent{State: record.AgentQueued, TodoID: ""},
 	}
-	s.inbox.Hold()
-	s.inbox.look().Items()[it.ID] = it
-	s.inbox.Release()
+	ctx, s, f, _, ledger, todo := newLedgerFailureForward(t, "https://github.com/example/repo/pull/501")
+	insertForwardItem(s, it)
+	it.Agent.TodoID = todo.ID
 
 	// Pass 1: PutSetting fails; authoritative in-memory ledger must NOT commit and item must stay retryable.
 	s.forwardInboxToTodos(ctx)
@@ -1242,26 +1218,9 @@ func TestInboxTodoForwardMultiHostMRAndSelfAuthorSemantics(t *testing.T) {
 // After a confirmed forward the supervisor loop must not undo the count on a later config error: the next pass must
 // not tell the executor a second time (#43790 review C).
 func TestInboxSignalAfterConfirmedForwardDoesNotRetell(t *testing.T) {
-	ctx := context.Background()
-	ledger := &flakyLedger{failPut: true}
-	f := newFakeHub().withMachine()
-	s := newServiceOn(t, f, ledger.store())
-	if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
-		t.Fatal(err)
-	}
-	in := newFakeInbox()
-	f.inbox, in.svc = in, s
-	if err := s.inboxReady(ctx); err != nil {
-		t.Fatal(err)
-	}
-	turnInboxTodoForwardOn(t, s)
-	turnInboxSignalsOn(t, s)
-	todo := agentTask(t, s, f)
-	setTodoPRURL(s, linkedPRURL, todo)
+	ctx, s, f, in, _, todo := newLedgerFailureForward(t, linkedPRURL)
 	it := linkedPRItem(s, todo.ID, "c1", "Please merge current main into this branch.")
-	s.inbox.Hold()
-	s.inbox.look().Items()[it.ID] = it
-	s.inbox.Release()
+	insertForwardItem(s, it)
 
 	blocked, release := make(chan struct{}), make(chan struct{})
 	reads := 0
@@ -1291,8 +1250,13 @@ func TestInboxSignalAfterConfirmedForwardDoesNotRetell(t *testing.T) {
 	close(release)
 	<-done
 
-	if _, ok := pendingInbox(s, todo.ID); !ok {
-		t.Fatal("the failed config read should leave the signal queued for the supervisor")
+	// The pre-Take read failed: the loop leaves it uncounted and queued nowhere (the C rule), while the confirmed
+	// forward's own Reached cursor must stand. The next pass therefore has no news to tell the executor again.
+	if _, ok := pendingInbox(s, todo.ID); ok {
+		t.Fatal("the failed pre-Take read queued a signal")
+	}
+	if count, last := it.Agent.Signaled(); count != 1 || last != it.Last {
+		t.Fatalf("Reached cursor was undone: %d %q", count, last)
 	}
 	before := len(sentToAgent(f))
 	s.superviseInbox(ctx, []*record.InboxItem{it}, nil)
@@ -1304,73 +1268,68 @@ func TestInboxSignalAfterConfirmedForwardDoesNotRetell(t *testing.T) {
 // When the task waits for the owner and the forward record write fails, the supervisor still gets the non-destructive
 // external-info wake once; a later successful record write is deduplicated by the same key (#43790 review D).
 func TestInboxTodoForwardLedgerFailureWakesNeedsUserSupervisor(t *testing.T) {
-	ctx := context.Background()
-	ledger := &flakyLedger{failPut: true}
-	f := newFakeHub().withMachine()
-	s := newServiceOn(t, f, ledger.store())
-	if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
-		t.Fatal(err)
-	}
-	forwardInbox(t, s, f, nil)
-	turnInboxSignalsOn(t, s)
-	todo := agentTask(t, s, f)
-	setTodoPRURL(s, linkedPRURL, todo)
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.State = reviewNeedsUser
-		return true
-	}); err != nil {
-		t.Fatal(err)
-	}
-	it := linkedPRItem(s, todo.ID, "c1", "Please merge current main into this branch.")
-	s.inbox.Hold()
-	s.inbox.look().Items()[it.ID] = it
-	s.inbox.Release()
-
-	pendingForwardWakes := func() int {
-		s.supervise.mu.Lock()
-		defer s.supervise.mu.Unlock()
-		n := 0
-		for _, p := range s.supervise.pending {
-			if p.Kind == sigNeedsUserExternalInfo && p.Inbox != nil && p.Inbox.Item == it.ID &&
-				strings.HasPrefix(p.Key, "inbox_forward:"+it.ID+"@") {
-				n++
+	for _, bound := range []bool{true, false} {
+		t.Run(map[bool]string{true: "bound", false: "unbound-then-linked"}[bound], func(t *testing.T) {
+			ctx, s, f, _, ledger, todo := newLedgerFailureForward(t, linkedPRURL)
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+				v.State = reviewNeedsUser
+				return true
+			}); err != nil {
+				t.Fatal(err)
 			}
-		}
-		return n
-	}
-	distinctClientIDs := func() int {
-		seen := map[string]bool{}
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		for _, call := range f.calls {
-			if call.Method == DeviceSessionSend {
-				var p map[string]any
-				if json.Unmarshal(call.Params, &p) == nil {
-					if cid, _ := p["client_msg_id"].(string); cid != "" && !strings.HasPrefix(cid, "asend_") {
-						seen[cid] = true
+			it := linkedPRItem(s, todo.ID, "c1", "Please merge current main into this branch.")
+			if !bound {
+				it.Agent.TodoID = "" // not linked yet; the successful retry binds it
+			}
+			insertForwardItem(s, it)
+
+			wakes := func() int {
+				s.supervise.mu.Lock()
+				defer s.supervise.mu.Unlock()
+				n := 0
+				for _, p := range s.supervise.pending {
+					if p.Kind == sigNeedsUserExternalInfo && p.Inbox != nil && p.Inbox.Item == it.ID &&
+						strings.HasPrefix(p.Key, "inbox:"+it.ID+"@") {
+						n++
 					}
 				}
+				return n
 			}
-		}
-		return len(seen)
-	}
+			clientIDs := func() int {
+				seen := map[string]bool{}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				for _, call := range f.calls {
+					if call.Method == DeviceSessionSend {
+						var p map[string]any
+						if json.Unmarshal(call.Params, &p) == nil {
+							if cid, _ := p["client_msg_id"].(string); cid != "" && !strings.HasPrefix(cid, "asend_") {
+								seen[cid] = true
+							}
+						}
+					}
+				}
+				return len(seen)
+			}
 
-	s.forwardInboxToTodos(ctx)
-	if n := pendingForwardWakes(); n != 1 {
-		t.Fatalf("first pass: %d supervisor wakes, want 1", n)
-	}
-	if got := distinctClientIDs(); got != 1 {
-		t.Fatalf("first pass: %d distinct executor messages, want 1", got)
-	}
+			s.forwardInboxToTodos(ctx) // device received; ledger write failed
+			if n := wakes(); n != 1 {
+				t.Fatalf("first pass: %d supervisor wakes, want 1", n)
+			}
+			if got := clientIDs(); got != 1 {
+				t.Fatalf("first pass: %d distinct executor messages, want 1", got)
+			}
 
-	ledger.mu.Lock()
-	ledger.failPut = false
-	ledger.mu.Unlock()
-	s.forwardInboxToTodos(ctx)
-	if n := pendingForwardWakes(); n != 1 {
-		t.Fatalf("second pass: %d supervisor wakes, want the same single deduplicated one", n)
-	}
-	if got := distinctClientIDs(); got != 1 {
-		t.Fatalf("second pass: %d distinct executor messages, want 1", got)
+			ledger.mu.Lock()
+			ledger.failPut = false
+			ledger.mu.Unlock()
+			s.forwardInboxToTodos(ctx) // ledger written; normal path links the item and emits the same key
+			if n := wakes(); n != 1 {
+				t.Fatalf("second pass: %d supervisor wakes, want the same single deduplicated one", n)
+			}
+			if got := clientIDs(); got != 1 {
+				t.Fatalf("second pass: %d distinct executor messages, want 1", got)
+			}
+		})
 	}
 }

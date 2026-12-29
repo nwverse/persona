@@ -122,10 +122,6 @@ func extractInboxTaskURLs(it *record.InboxItem) (prs, issues, fallbackRepoNums [
 	return inboxlink.SubjectOf(it).TaskURLs(false)
 }
 
-func extractInboxGitHubURLs(it *record.InboxItem) (prs, issues, fallbackRepoNums []string) {
-	return inboxlink.SubjectOf(it).TaskURLs(true)
-}
-
 // inboxForwardTodoIndex holds canonical PR and Issue URL bindings for open task to-dos.
 type inboxForwardTodoIndex struct {
 	open           map[string]Todo
@@ -934,14 +930,14 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 }
 
 // emitForwardNeedsUserInfo wakes the supervisor with the forwarded item when the task waits for the owner's decision.
-// The wake key is stable, so a later successful record write that re-runs this is deduplicated.
+// It shares the "inbox:" key shape and round suffix used by superviseInbox, so the two paths dedupe on one wake.
 func (s *Service) emitForwardNeedsUserInfo(ctx context.Context, curTodo Todo, snap record.InboxItem, canonicalURL string, prs []string) {
 	if !needsUserWakeEligible(curTodo) {
 		return
 	}
 	if foreign, err := s.inboxForeignPRChecked(ctx, curTodo, snap.ID, prs); !foreign || err != nil { // unread: its recheck reads them
 		s.emitNeedsUserInboxInfo(ctx, curTodo, prompts.SuperviseInbox{Item: snap.ID, Title: clip(oneLine(snap.Title), 80), Sender: clip(oneLine(snap.Sender), 40),
-			Preview: clip(oneLine(snap.Preview), 140), Count: max(snap.Count, 1), URL: canonicalURL, PRs: prs}, "inbox_forward:"+snap.ID+"@"+snap.Last)
+			Preview: clip(oneLine(snap.Preview), 140), Count: max(snap.Count, 1), URL: canonicalURL, PRs: prs}, "inbox:"+snap.ID+"@"+snap.Last)
 	}
 }
 
