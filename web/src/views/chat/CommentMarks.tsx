@@ -114,20 +114,28 @@ function rectInBounds(range: Range, bounds: DOMRect): CommentBarAnchor | null {
   return { x: (last.left + last.right) / 2, top: first.top, bottom: last.bottom };
 }
 
+function canScrollAxis(overflow: string): boolean {
+  return overflow === "" || overflow === "auto" || overflow === "scroll" || overflow === "overlay";
+}
+
 function onScrollerScrollbar(e: PointerEvent, el: HTMLElement | null): boolean {
-  if (!el || !(e.target instanceof Node) || !el.contains(e.target)) return false;
-  const vScroll = el.scrollHeight > el.clientHeight;
-  const hScroll = el.scrollWidth > el.clientWidth;
+  if (!el || e.pointerType !== "mouse" || e.button !== 0 || !(e.target instanceof Node) || !el.contains(e.target)) return false;
+  const style = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+  const vScroll = el.scrollHeight > el.clientHeight && canScrollAxis(style?.overflowY ?? "");
+  const hScroll = el.scrollWidth > el.clientWidth && canScrollAxis(style?.overflowX ?? "");
   if (!vScroll && !hScroll) return false;
   const bounds = el.getBoundingClientRect();
   if (e.clientX < bounds.left || e.clientX > bounds.right || e.clientY < bounds.top || e.clientY > bounds.bottom) return false;
+  const px = (v: string | undefined) => parseFloat(v ?? "") || 0;
   if (vScroll) {
-    const gutter = Math.max(CHAT_SCROLLBAR.edgeWidth, el.offsetWidth - el.clientWidth);
-    const rtl = typeof getComputedStyle === "function" && getComputedStyle(el).direction === "rtl";
+    const borderX = px(style?.borderLeftWidth) + px(style?.borderRightWidth);
+    const gutter = Math.max(CHAT_SCROLLBAR.edgeWidth, el.offsetWidth - el.clientWidth - borderX);
+    const rtl = style?.direction === "rtl";
     if (rtl ? e.clientX <= bounds.left + gutter : e.clientX >= bounds.right - gutter) return true;
   }
   if (hScroll) {
-    const gutter = Math.max(CHAT_SCROLLBAR.edgeWidth, el.offsetHeight - el.clientHeight);
+    const borderY = px(style?.borderTopWidth) + px(style?.borderBottomWidth);
+    const gutter = Math.max(CHAT_SCROLLBAR.edgeWidth, el.offsetHeight - el.clientHeight - borderY);
     if (e.clientY >= bounds.bottom - gutter) return true;
   }
   return false;
@@ -359,6 +367,8 @@ export function CommentMarks({ scroller, scrollEl, jump, visitMessage, onAddImag
     const bounds = el.getBoundingClientRect();
     if (bounds.width <= 0 || bounds.height <= 0) return hide();
     const rect = rectInBounds(range, bounds);
+    // Never open a brand-new bar from a stale off-screen selection (e.g. after dismissing a docked bar and clicking a transcript button).
+    if (!rect && !draftRef.current) return hide();
     const nextBounds = { left: bounds.left, top: bounds.top, right: bounds.right, bottom: bounds.bottom };
     setScrollerBounds((prev) => (sameBounds(prev, nextBounds) ? prev : nextBounds));
     void preloadCommentBar().catch(() => {});
@@ -374,33 +384,6 @@ export function CommentMarks({ scroller, scrollEl, jump, visitMessage, onAddImag
       !focused && prev && prev.text === next.text && sameAnchor(prev.rect, next.rect) && sameRange(prev.range, next.range) ? prev : next,
     );
   }, [can, scroller, scrollEl, reposition]);
-
-  const barOpen = Boolean(draft || editingPin);
-  useEffect(() => {
-    if (!barOpen) return;
-    syncBounds();
-    const el = scrollEl ?? scroller.current;
-    const content = el?.firstElementChild;
-    let frame = 0;
-    const soon = () => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        syncBounds();
-        reposition();
-      });
-    };
-    const ro = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(soon) : null;
-    if (ro && el) {
-      ro.observe(el);
-      if (content) ro.observe(content);
-    }
-    window.addEventListener("resize", soon);
-    return () => {
-      cancelAnimationFrame(frame);
-      ro?.disconnect();
-      window.removeEventListener("resize", soon);
-    };
-  }, [barOpen, scroller, scrollEl, syncBounds, reposition]);
 
   useEffect(() => {
     let frame = 0;
@@ -440,7 +423,9 @@ export function CommentMarks({ scroller, scrollEl, jump, visitMessage, onAddImag
         dragging.current = true;
         mouseDrag = e.button === 0 && e.pointerType === "mouse" ? e.pointerId : undefined;
         if (can && e.button === 0 && !dataSaverEnabled()) void preloadCommentBar().catch(() => {});
-        if (!draftRef.current?.focused && draftNoteRef.current === "") setDraft(null);
+        if (draftRef.current && !draftRef.current.focused && draftNoteRef.current === "" && !draftRef.current.quote.id) {
+          closeDraft();
+        }
       }
     };
     const up = (e: PointerEvent) => {
@@ -479,7 +464,7 @@ export function CommentMarks({ scroller, scrollEl, jump, visitMessage, onAddImag
       el?.removeEventListener("scroll", soonIfOpen);
       window.removeEventListener("resize", soonIfOpen);
     };
-  }, [can, read, reposition, scroller, scrollEl]);
+  }, [can, closeDraft, read, reposition, scroller, scrollEl]);
 
   // C, with words picked and the keyboard not in a field: focus (or refocus after blur) the floating bar at the selection
   useEffect(() => {
@@ -727,6 +712,30 @@ export function CommentMarks({ scroller, scrollEl, jump, visitMessage, onAddImag
     };
   }, [highlightOwner, nativeHighlight]);
 
+  const barOpen = Boolean(draft || editingPin);
+  const hasMarks = marks.length > 0;
+  useEffect(() => {
+    if (!barOpen) return;
+    syncBounds();
+    const el = scrollEl ?? scroller.current;
+    const content = el?.firstElementChild;
+    // When marks are active and content exists, the marks effect below already observes `el` and `content`
+    // and runs `reposition()` alongside `measure()` in a single frame.
+    if (!el || (hasMarks && content) || typeof ResizeObserver === "undefined") return;
+    let frame = 0;
+    const soon = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(reposition);
+    };
+    const ro = new ResizeObserver(soon);
+    ro.observe(el);
+    if (content) ro.observe(content);
+    return () => {
+      cancelAnimationFrame(frame);
+      ro.disconnect();
+    };
+  }, [barOpen, hasMarks, scroller, scrollEl, syncBounds, reposition]);
+
   // Passive effect so ancestor refs (ChatView's ref={scrollRef} wrapping CommentMarks) are attached before measuring.
   useEffect(() => {
     if (!marks.length) {
@@ -822,7 +831,7 @@ export function CommentMarks({ scroller, scrollEl, jump, visitMessage, onAddImag
         target?.scrollIntoView?.({ block: "center", behavior: scrollBehavior() });
       }
     } else if (cur.anchor && visitMessage) {
-      visitMessage(cur.anchor, () => requestAnimationFrame(reposition), () => draftRef.current === cur, cur.text);
+      visitMessage(cur.anchor, () => requestAnimationFrame(reposition), () => draftRef.current?.quote === cur.quote, cur.text);
     }
     requestAnimationFrame(reposition);
   }, [scroller, scrollEl, reposition, visitMessage]);
