@@ -1476,9 +1476,8 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	if readChanged {
 		a.invalidateMemoryCaches("config")
 	}
-	publishRefresh := false
 	if refreshCfgChanged {
-		publishRefresh = a.scheduleConfigPublishRefresh()
+		a.scheduleConfigPublishRefresh()
 	}
 	if modelRouteChanged {
 		log.Printf("enkeep-memory: model route updated (mode=%s, primary=%d, fallback=%d)",
