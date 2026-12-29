@@ -174,8 +174,7 @@ func ClaimOwnerProof(ev Evidence) int8 {
 	return -1
 }
 
-// ClaimCoord is one distinct evidence coordinate of a group. A group's
-// coordinates are sorted by claimCoordSortKey.
+// ClaimCoord is one distinct evidence coordinate of a group.
 type ClaimCoord struct {
 	S   string `json:"s,omitempty"`
 	RK  string `json:"rk,omitempty"`
