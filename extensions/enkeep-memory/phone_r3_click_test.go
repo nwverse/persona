@@ -196,7 +196,7 @@ func TestR3PortraitQuotesResolveAllEvidenceFromClick(t *testing.T) {
 	e := a.c.St.S.Entries[entryID]
 	e.Evidence = append(e.Evidence, r3Automated("chats/r3-c", "生成后才到的同句新证据"))
 	e.Evidence = append(e.Evidence, r3Automated("chats/r3-d-new", "生成后另一个出处出现同句"))
-	a.c.St.SeenSessions["machine-a/auto-cold"] = &store.SeenSession{ByPersona: true, SessionClass: entry.SessionDispatchedTask}
+	a.c.St.S.SeenSessions["machine-a/auto-cold"] = &store.SeenSession{ByPersona: true, SessionClass: entry.SessionDispatchedTask}
 	a.c.St.Unlock()
 
 	s := page{Tab: tabStart, Open: "pt:pt-r3-quotes"}
