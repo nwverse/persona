@@ -41,19 +41,24 @@ func (h ownerHub) AppCall(ctx context.Context, call assistant.AppCall) (json.Raw
 	return h.replyImagesHub.AppCall(ctx, call)
 }
 
-func ownerService(t *testing.T) (*assistant.Service, *ownerStore) {
+func ownerService(t *testing.T, id string) (*assistant.Service, *ownerStore, ownerHub) {
 	t.Helper()
 	store := &ownerStore{receipts: make(chan db.AssistantShareReceipt, 10)}
 	store.settled = make(chan db.ChannelAdmission, 1)
 	seedSettings(t, &store.ChannelStore)
 	h := ownerHub{newReplyImagesHub("local", t.TempDir(), "assistant", channel.KindIM)}
-	s := assistant.New(assistant.Options{Hub: h, Store: func() assistant.Store { return store }, Logf: t.Logf})
+	s := assistant.New(assistant.Options{Hub: h, Store: func() assistant.Store { return store }, Logf: func(string, ...any) {}})
 	t.Cleanup(s.Close)
-	return s, store
+	t.Cleanup(func() {
+		if err := s.ChannelUnbound(context.Background(), assistant.ChannelUnbound{Channel: id}); err != nil {
+			t.Error(err)
+		}
+	})
+	return s, store, h
 }
 
 func TestFeishuTopicOwnerReceipt(t *testing.T) {
-	s, store := ownerService(t)
+	s, store, hub := ownerService(t, channel.Feishu)
 	// The module processes events in arrival order. The last message is the barrier for the rejected senders.
 	for _, tc := range []struct{ id, sender, kind string }{
 		{"om_member", "ou_member", "user"},
@@ -75,18 +80,40 @@ func TestFeishuTopicOwnerReceipt(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	select {
-	case r := <-store.receipts:
-		if r.ClientMsgID != channel.ClientMsgID(channel.Feishu, "om_verified") || r.SessionID != "m1" || r.OwnerTypedText != "Check the release notes." {
-			t.Fatalf("unexpected topic receipt: %+v", r)
+	if !eventually(t, 10*time.Second, func() bool {
+		var saved struct{ Runs []channel.Run }
+		_, err := store.Setting(t.Context(), "channels.state", &saved)
+		return err == nil && len(saved.Runs) == 1 && saved.Runs[0].ReplyTo == "om_verified"
+	}) {
+		t.Fatal("the verified topic turn did not reach the conversation")
+	}
+	if len(store.receipts) != 1 {
+		t.Fatalf("got %d owner receipts, want one", len(store.receipts))
+	}
+	r := <-store.receipts
+	if r.ClientMsgID != channel.ClientMsgID(channel.Feishu, "om_verified") || r.SessionID != "m1" || r.OwnerTypedText != "Check the release notes." {
+		t.Fatalf("unexpected topic receipt: %+v", r)
+	}
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	var sends []proto.Item
+	for _, call := range hub.deviceCalls {
+		if call.Method == assistantwire.DeviceSessionSendOnce {
+			var item proto.Item
+			if err := json.Unmarshal(call.Params, &item); err != nil {
+				t.Fatal(err)
+			}
+			sends = append(sends, item)
 		}
-		it := proto.Item{Role: "user", Kind: proto.KindText, ClientMsgID: r.ClientMsgID, Text: r.OwnerTypedText}
-		msg, ok := conversationhistory.MessageWithReceipts(it, conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{r}), false)
-		if !ok || msg.Origin != "human_direct" || msg.SenderKind != "human" {
-			t.Fatalf("unexpected topic origin: %+v", msg)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("no verified topic receipt")
+	}
+	if len(sends) != 1 || sends[0].ClientMsgID != r.ClientMsgID {
+		t.Fatalf("unexpected topic sends: %+v", sends)
+	}
+	it := sends[0]
+	it.Role, it.Kind = "user", proto.KindText
+	msg, ok := conversationhistory.MessageWithReceipts(it, conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{r}), false)
+	if !ok || msg.Origin != "human_direct" || msg.SenderKind != "human" || msg.Text != r.OwnerTypedText {
+		t.Fatalf("unexpected topic projection: %+v", msg)
 	}
 }
 
@@ -101,7 +128,7 @@ func TestPluginOwnerReceiptRequiresExplicitAttestation(t *testing.T) {
 		{"verified send", "main", channel.ClientMsgID("examplechat", "request"), new(true)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, store := ownerService(t)
+			s, store, _ := ownerService(t, "examplechat")
 			raw, err := json.Marshal(channel.Message{ID: "request", Text: "Review the draft.", Owner: tc.owner, TargetOverride: &channel.Target{Kind: tc.target}})
 			if err != nil {
 				t.Fatal(err)
