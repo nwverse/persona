@@ -48,8 +48,8 @@ func TestHasRunningVoice(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := HasRunningVoice([]byte(tc.body), tc.key); got != tc.want {
-				t.Fatalf("HasRunningVoice(%s, %q) = %v, want %v", tc.body, tc.key, got, tc.want)
+			if got := HasRunningExtension([]byte(tc.body), tc.key, "voice", "voice"); got != tc.want {
+				t.Fatalf("HasRunningExtension(%s, %q, voice, voice) = %v, want %v", tc.body, tc.key, got, tc.want)
 			}
 		})
 	}

@@ -243,7 +243,7 @@ func waitLocalVoiceReady(t *testing.T, hub *voiceMeshHub, token string) {
 	t.Helper()
 	eventually(t, 15*time.Second, hub.h.hubName()+" local voice extension running", func() bool {
 		st, b := hub.do(t, http.MethodGet, "/api/v1/extensions", token, "")
-		return st == http.StatusOK && voicetest.HasRunningVoice(b, "extensions")
+		return st == http.StatusOK && voicetest.HasRunningExtension(b, "extensions", "voice", "voice")
 	})
 }
 
@@ -482,7 +482,7 @@ func TestMemberVoiceFallbackWhenCenterUnreachable(t *testing.T) {
 		}
 		b := readVoiceTestBody(t, resp)
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || !voicetest.HasRunningVoice(b, tc.key) {
+		if resp.StatusCode != http.StatusOK || !voicetest.HasRunningExtension(b, tc.key, "voice", "voice") {
 			t.Errorf("GET %s during outage = %d %s, want 200 with running voice", tc.path, resp.StatusCode, b)
 		}
 	}
@@ -585,7 +585,7 @@ func TestMemberVoiceFallbackWhenCenterVoiceUnavailable(t *testing.T) {
 		}
 		b := readVoiceTestBody(t, resp)
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || !voicetest.HasRunningVoice(b, "extensions") {
+		if resp.StatusCode != http.StatusOK || !voicetest.HasRunningExtension(b, "extensions", "voice", "voice") {
 			t.Errorf("GET /api/v1/extensions = %d %s, want running local voice supplemented", resp.StatusCode, b)
 		}
 
@@ -847,7 +847,7 @@ func TestMemberVoiceFallbackWhenCenterVoiceUnavailable(t *testing.T) {
 		}
 		listBody := readVoiceTestBody(t, listResp)
 		listResp.Body.Close()
-		if voicetest.HasRunningVoice(listBody, "extensions") {
+		if voicetest.HasRunningExtension(listBody, "extensions", "voice", "voice") {
 			t.Fatalf("real extension list reports running voice although the manager has none: %s", listBody)
 		}
 

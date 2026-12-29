@@ -1,12 +1,12 @@
-// Package voicetest reads the hub's extension lists for the voice integration tests.
+// Package voicetest reads the hub's extension lists for hub integration tests.
 //
 //persona:layer testkit
 package voicetest
 
 import "encoding/json"
 
-// HasRunningVoice reports whether body lists the voice extension as running under key.
-func HasRunningVoice(body []byte, key string) bool {
+// HasRunningExtension reports whether body lists the named extension of kind as running under key.
+func HasRunningExtension(body []byte, key, id, kind string) bool {
 	var top map[string]json.RawMessage
 	if json.Unmarshal(body, &top) != nil {
 		return false
@@ -20,7 +20,7 @@ func HasRunningVoice(body []byte, key string) bool {
 		return false
 	}
 	for _, item := range items {
-		if item.ID == "voice" && item.Kind == "voice" && item.Status == "running" {
+		if item.ID == id && item.Kind == kind && item.Status == "running" {
 			return true
 		}
 	}
