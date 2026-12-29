@@ -134,8 +134,10 @@ func (c *Component) Sweep(ctx context.Context, started time.Time) {
 }
 
 type turnResumePage struct {
-	Items   []proto.Item `json:"items"`
-	HasMore bool         `json:"has_more"`
+	History    string       `json:"history"`
+	NextBefore int          `json:"next_before_seq"`
+	Items      []proto.Item `json:"items"`
+	HasMore    bool         `json:"has_more"`
 }
 
 // turnResumeScopePages bounds how many exchange pages the recovery reads to find the owner's
@@ -143,13 +145,15 @@ type turnResumePage struct {
 // were inserted after the kill.
 const turnResumeScopePages = 6
 
-// fetchTurnResumeScope reads exchange pages from the tail until the owner's delivery id (or its
+// fetchScope reads exchange pages from the tail until the owner's delivery id (or its
 // hash-verified text) is in scope or the page history is exhausted. A single turns:1 page can be
 // entirely an inserted supervisor round and hide the interrupted owner turn.
 func (c *Component) fetchScope(ctx context.Context, machineID, physicalSession, inputID string) ([]proto.Item, bool, bool) {
 	var merged []proto.Item
 	seenID := map[string]bool{}
 	beforeSeq := 0
+	var history string
+	gap := false
 	for range turnResumeScopePages {
 		params := map[string]any{
 			"session_id": physicalSession, "turns": 3, "lazy_images": true, "fold_work": false,
@@ -162,8 +166,19 @@ func (c *Component) fetchScope(ctx context.Context, machineID, physicalSession, 
 			return nil, false, false
 		}
 		var page turnResumePage
-		if json.Unmarshal(raw, &page) != nil || len(page.Items) == 0 {
+		if json.Unmarshal(raw, &page) != nil || page.Items == nil {
 			return nil, false, false
+		}
+		if beforeSeq == 0 {
+			history = page.History
+		} else if page.History != history {
+			// A rewrite can replace the answer at the same sequence. Restart
+			// from the tail within the original read budget.
+			merged = nil
+			clear(seenID)
+			beforeSeq = 0
+			gap = false
+			continue
 		}
 		foundInput := false
 		for _, it := range page.Items {
@@ -180,18 +195,26 @@ func (c *Component) fetchScope(ctx context.Context, machineID, physicalSession, 
 				(it.Kind == proto.KindText || it.Kind == proto.KindImage)
 		}
 		if foundInput || !page.HasMore {
+			if gap {
+				// An empty bounded page can skip an oversized line, even an answer.
+				return nil, true, false
+			}
 			sort.SliceStable(merged, func(i, j int) bool { return merged[i].Seq < merged[j].Seq })
 			return merged, page.HasMore, true
 		}
-		oldest := page.Items[0].Seq
-		if oldest <= 0 || (beforeSeq > 0 && oldest >= beforeSeq) {
-			sort.SliceStable(merged, func(i, j int) bool { return merged[i].Seq < merged[j].Seq })
-			return merged, true, true
+		next := page.NextBefore
+		if len(page.Items) > 0 {
+			next = page.Items[0].Seq
+		} else {
+			gap = true
 		}
-		beforeSeq = oldest
+		if next <= 0 || (beforeSeq > 0 && next >= beforeSeq) {
+			break
+		}
+		beforeSeq = next
 	}
-	sort.SliceStable(merged, func(i, j int) bool { return merged[i].Seq < merged[j].Seq })
-	return merged, true, true
+	// Never assess a partial text match after a stalled or exhausted scan.
+	return nil, true, false
 }
 
 func (c *Component) RecoverOne(ctx context.Context, t db.TurnExecution) {
@@ -305,6 +328,10 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		return transcript.AssessTurnResumeWithCause(items, t.ClientMsgID, t.OwnerTextHash, cause, settled)
 	}
 	boundary, reason := assess(pageItems)
+	if len(pageItems) == 0 && t.State != db.TurnResuming {
+		// A successful empty history has no input yet, not a truncated turn.
+		reason = transcript.TurnResumeNoOwner
+	}
 	if reason == transcript.TurnResumeNoOwner && len(t.OwnerTextHash) == 32 && c.hydrateTruncatedUserItems(ctx, active.MachineID, active.SessionID, pageItems, !transcript.IsSystemTurnID(t.ClientMsgID)) {
 		boundary, reason = assess(pageItems)
 	}
