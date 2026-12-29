@@ -29,12 +29,12 @@ func TestSupervisorWhoAfterGroupFoldOnlyNarrows(t *testing.T) {
 		t.Fatalf("who=%+v no_send=%v", w.Who, w.NoSend)
 	}
 	for _, role := range []string{"main", "leader"} {
-		if !containsString(w.Who.Executors, role) {
+		if !whoContainsString(w.Who.Executors, role) {
 			t.Fatalf("%s should be allowed", role)
 		}
 	}
 	for _, role := range []string{"worker", "background", ""} {
-		if containsString(w.Who.Executors, role) {
+		if whoContainsString(w.Who.Executors, role) {
 			t.Fatalf("%s should not be allowed", role)
 		}
 	}
@@ -71,7 +71,7 @@ func TestSupervisorWhoPreservesUserProtectionAndRevokes(t *testing.T) {
 	}
 }
 
-func containsString(values []string, want string) bool {
+func whoContainsString(values []string, want string) bool {
 	for _, value := range values {
 		if value == want {
 			return true

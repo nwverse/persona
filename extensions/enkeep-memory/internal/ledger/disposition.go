@@ -45,7 +45,7 @@ func cloneDispositionState(in *DispositionState) *DispositionState {
 	if in == nil {
 		return nil
 	}
-	out := &DispositionState{CorrectionIDs: append([]string(nil), in.CorrectionIDs...), Events: append([]string(nil), in.Events...)}
+	out := &DispositionState{CorrectionIDs: append([]string(nil), in.CorrectionIDs...), Events: append([]settle.ApplicabilityLogEvent(nil), in.Events...)}
 	for _, r := range in.Rules {
 		out.Rules = append(out.Rules, DispositionRule{ID: r.ID, Before: cloneDispositionRule(r.Before), After: cloneDispositionRule(r.After)})
 	}
