@@ -530,3 +530,125 @@ func TestMarkdownBriefDropsLinksWithCredentialsOrRedactionTraces(t *testing.T) {
 		t.Fatalf("tool call output rendered unsafe link:\n%s", out)
 	}
 }
+
+func TestDetailSecretIDOmitsWriteButtonsKeepsBack(t *testing.T) {
+	token := "secretref"
+	item := sampleMR()
+	item.References.Full = "group/repo!" + token
+	item.UpdatedAt = "2026-12-29T10:00:00Z"
+	v := detailViewWithToken(
+		&ext.UIRequest{UIParams: wire.UIParams{Locale: "en", UIVersion: 6}},
+		pageState{Mode: "detail", Project: "17", IID: 42, DraftID: "draft-1", FocusFilter: "ready", ShowMarkdown: true},
+		item, nil, token, "",
+	)
+	if err := wire.CheckView(v); err != nil {
+		t.Fatal(err)
+	}
+	for _, sec := range v.Sections {
+		for _, comp := range sec.Items {
+			if comp.Type == wire.ComponentButton && comp.Action != nil {
+				switch comp.Action.ID {
+				case "approve", "unapprove", "comment", "markdown":
+					t.Fatalf("button %q mounted for secret-bearing reference", comp.Action.ID)
+				}
+			}
+		}
+	}
+	back := pfFindComponent(v.Sections[0].Items, func(c wire.Component) bool {
+		return c.Type == wire.ComponentButton && c.Action != nil && c.Action.ID == "back"
+	})
+	if back == nil {
+		t.Fatal("back button missing for secret-bearing reference")
+	}
+	if v.State != ext.EncodeState(pageState{}) {
+		t.Fatalf("secret ID state = %q, want root", v.State)
+	}
+
+	// An ordinary reference keeps the write buttons.
+	normal := detailViewWithToken(
+		&ext.UIRequest{UIParams: wire.UIParams{Locale: "en", UIVersion: 6}},
+		pageState{Mode: "detail", Project: "17", IID: 42, DraftID: "draft-1"},
+		sampleMR(), nil, "unrelated-token", "",
+	)
+	for _, id := range []string{"approve", "unapprove", "comment", "back"} {
+		if pfFindComponent(normal.Sections[0].Items, func(c wire.Component) bool {
+			return c.Type == wire.ComponentButton && c.Action != nil && c.Action.ID == id
+		}) == nil {
+			t.Fatalf("ordinary detail missing %q button", id)
+		}
+	}
+}
+
+func TestDetailTitleRedactsNumericTokenMatchingIID(t *testing.T) {
+	clearRedactProxyEnv(t)
+	token := "424242"
+	item := sampleMR()
+	item.IID = 424242
+	item.ProjectID = 17
+	item.Title = ""
+	item.UpdatedAt = "2026-12-29T10:00:00Z"
+	item.References.Full = "group/repo!424242"
+	v := detailViewWithToken(
+		&ext.UIRequest{UIParams: wire.UIParams{Locale: "en", UIVersion: 6}},
+		pageState{Mode: "detail", Project: "17", IID: 424242, DraftID: "draft-1"},
+		item, nil, token,
+	)
+	if err := wire.CheckView(v); err != nil {
+		t.Fatal(err)
+	}
+	if v.Title != "MR ![REDACTED]" {
+		t.Fatalf("View.Title = %q, want redacted numeric token", v.Title)
+	}
+	if len(v.Sections[0].Items) == 0 || v.Sections[0].Items[0].Text != "MR ![REDACTED]" {
+		t.Fatalf("fallback title = %+v, want redacted numeric token", v.Sections[0].Items)
+	}
+	for _, sec := range v.Sections {
+		for _, comp := range sec.Items {
+			fields := []string{comp.Title, comp.Text, comp.Subtitle, comp.URL}
+			if comp.Action != nil {
+				fields = append(fields, comp.Action.Confirm)
+			}
+			for _, field := range fields {
+				if strings.Contains(field, token) {
+					t.Fatalf("detail view leaked numeric token in %q", field)
+				}
+			}
+		}
+	}
+	// A non-empty title still redacts the view title.
+	named := sampleMR()
+	named.IID = 424242
+	named.Title = "Ordinary title"
+	named.UpdatedAt = "2026-12-29T10:00:00Z"
+	named.References.Full = "group/repo!424242"
+	v2 := detailViewWithToken(
+		&ext.UIRequest{UIParams: wire.UIParams{Locale: "en", UIVersion: 6}},
+		pageState{Mode: "detail", Project: "17", IID: 424242, DraftID: "draft-1"},
+		named, nil, token,
+	)
+	if err := wire.CheckView(v2); err != nil {
+		t.Fatal(err)
+	}
+	if v2.Title != "MR ![REDACTED]" {
+		t.Fatalf("named View.Title = %q, want redacted numeric token", v2.Title)
+	}
+	// A numeric proxy credential matching the IID is redacted the same way.
+	clearRedactProxyEnv(t)
+	t.Setenv("HTTPS_PROXY", "http://u:777777@proxy.example:8080")
+	proxied := sampleMR()
+	proxied.IID = 777777
+	proxied.Title = ""
+	proxied.UpdatedAt = "2026-12-29T10:00:00Z"
+	proxied.References.Full = "group/repo!777777"
+	v3 := detailViewWithToken(
+		&ext.UIRequest{UIParams: wire.UIParams{Locale: "en", UIVersion: 6}},
+		pageState{Mode: "detail", Project: "17", IID: 777777, DraftID: "draft-1"},
+		proxied, nil, "unrelated-token",
+	)
+	if err := wire.CheckView(v3); err != nil {
+		t.Fatal(err)
+	}
+	if v3.Title != "MR ![REDACTED]" || v3.Sections[0].Items[0].Text != "MR ![REDACTED]" {
+		t.Fatalf("proxy numeric title = %q / %q, want redacted", v3.Title, v3.Sections[0].Items[0].Text)
+	}
+}
