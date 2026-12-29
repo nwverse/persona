@@ -1098,6 +1098,29 @@ export interface OutboundItem {
    * in outbound.schema.json.
    */
   surfaces: string[];
+  /**
+   * Optional binding of this provider's stable annotation codes (the codes it returns in outbound.prepare) to the
+   * neutral card hint categories Core renders. The hint is only attached when a prepare result for a declared surface
+   * returns that code; Core never derives it from the provider response. A code omitted here carries no card
+   * suggestion. The message categories require the message surface and the document category requires the document
+   * surface.
+   */
+  annotation_hints?: OutboundAnnotationHint[];
+}
+
+/**
+ * One provider annotation code bound to a neutral card hint category for one outbound surface. Codes are
+ * provider-owned machine identifiers; the category is Core's fixed presentation vocabulary. The hub rejects a hint
+ * whose surface mismatch with the declaring item and duplicate codes for the same surface.
+ */
+export interface OutboundAnnotationHint {
+  /** The annotation code this extension returns in outbound.prepare results. */
+  code: string;
+  /**
+   * Neutral card category: missing_decision_ask and dialect_residual bind to the message surface,
+   * referenced_doc_stale to the document surface.
+   */
+  hint: string;
 }
 
 /**
@@ -9214,6 +9237,8 @@ export interface ChannelSendParams {
   kind: ChannelSendKind;
   /** The owner's message it answers (ChannelMessage.id). */
   reply_to?: string;
+  /** Experimental. This answer reports progress while the conversation still supervises open work. */
+  work_pending?: boolean;
   /**
    * Pictures to send after text, in order, to a channel with capabilities.images_out only: JPEG or PNG of at most 3
    * MB each. text may then be empty. They belong to this ref: sent once with it, like the text.
@@ -9242,6 +9267,11 @@ export interface ChannelAsk {
  */
 export interface ChannelSendResult {
   message_id?: string;
+  /**
+   * Experimental. Return this opaque, account-scoped receipt for a pending answer to opt into a receipt-only
+   * channel.edit. Reuse it for retries and split pieces of the same reply.
+   */
+  work_receipt?: string;
 }
 
 /**
@@ -9315,14 +9345,16 @@ export interface ChannelTypingParams {
 }
 
 /**
- * channel.edit (capabilities.progress, or capabilities.asks buttons): replace the text of a message sent before. On a
- * message sent with ask it also removes the buttons: the question is over and text says how it ended.
+ * channel.edit replaces the text of a previous message (progress or asks buttons) and removes any question buttons. A
+ * program that issued a work receipt also accepts a receipt-only edit to finish the original indicator without
+ * changing message content.
  */
-export interface ChannelEditParams {
+export type ChannelEditParams = {
   contribution: string;
-  message_id: string;
-  text: string;
-}
+} & (
+  | { message_id: string; text: string; work_receipt?: never }
+  | { message_id?: never; text?: never; work_receipt: string }
+);
 
 /**
  * The host selects the provider, source, account and chat for this import.
