@@ -155,6 +155,50 @@ describe("conversation-scoped history: Core /tasks filter (#34745)", () => {
     expect(new URL(api.mock.calls[2]![0], "http://hub").searchParams.get("cursor")).toBe("legacy-2");
   });
 
+  it("reads a v0.28-shaped Core conversation page (origin present, no state_revision) without losing rows", async () => {
+    rosterWith(true);
+    // v0.28 TaskSummary has origin but omits state_revision; the conversation query is still supported by that build.
+    const v28 = {
+      id: "task_v28", title: "v0.28 task", phase: "done", manager: "work",
+      origin: conv, updated_at: "2026-12-20T00:00:00Z", done_at: "2026-12-20T00:00:00Z",
+    };
+    api.mockResolvedValueOnce({ tasks: [v28], next_cursor: undefined });
+
+    const result = await loadConversationHistoryPage({ conversationId: conv, manager: "work" });
+
+    expect(result.rows.map((row) => row.id)).toEqual(["task_v28"]);
+    expect(result.rows[0]?.origin).toBe(conv);
+    expect(getState().todos.map((row) => row.id)).toContain("task_v28");
+    expect(new URL(api.mock.calls[0]![0], "http://hub").searchParams.get("related_conversation_id")).toBe(conv);
+  });
+
+  it("restarts the Core conversation walk from page one when a legacy cursor is held after capability arrives", async () => {
+    rosterWith(true);
+    const legacyCursor = Buffer.from(JSON.stringify({ created_at: "2026-10-01T00:00:00Z", id: "legacy_boundary" })).toString("base64url");
+    // The row the legacy walk already displayed stays in the cache; the Core first page repeats it and adds one.
+    updateTodoCache(() => ({ todos: [cachedRow("legacy_boundary")] }));
+    api.mockResolvedValueOnce({
+      tasks: [
+        { ...summary, id: "legacy_boundary", title: "Already shown" },
+        { ...summary, id: "task_new" },
+      ],
+      next_cursor: undefined,
+    });
+
+    const result = await loadConversationHistoryPage({ conversationId: conv, manager: "work", cursor: legacyCursor });
+
+    expect(result.transport).toBe("tasks");
+    const url = new URL(api.mock.calls[0]![0], "http://hub");
+    expect(url.pathname).toBe("/tasks");
+    expect(url.searchParams.get("cursor")).toBeNull();
+    expect(url.searchParams.get("related_conversation_id")).toBe(conv);
+    expect(api.mock.calls.some(([path]) => String(path).startsWith("/todos"))).toBe(false);
+    expect(result.rows.map((row) => row.id)).toEqual(["legacy_boundary", "task_new"]);
+    // Dedup keeps one cache row per id, and the previously displayed row is not duplicated.
+    expect(getState().todos.filter((row) => row.id === "legacy_boundary")).toHaveLength(1);
+    expect(getState().todos.map((row) => row.id)).toContain("task_new");
+  });
+
   it("does not replay a later Core cursor against /todos after an error", async () => {
     rosterWith(true);
     const refusal = new ApiError(400, "invalid cursor", { code: "invalid_task_cursor" });
@@ -627,7 +671,33 @@ describe("closed to-do history (strict /tasks domain)", () => {
     expect(getState().closedCursors.a).toEqual({ has_more: true, next_cursor: "a-2" });
   });
 
-  it("routes a legacy base64 cursor to /todos even when the strict contract is advertised", async () => {
+  it("restarts the Core walk from the first page when a legacy cursor is held under the strict contract", async () => {
+    const legacyCursor = Buffer.from(JSON.stringify({ created_at: "2026-10-01T00:00:00Z", id: "todo_boundary" })).toString("base64url");
+    updateTodoCache(() => ({ closedCursors: { assistant: { has_more: true, next_cursor: legacyCursor } } }));
+    api.mockResolvedValueOnce({
+      tasks: [{
+        id: "todo_legacy_older", title: "Older", phase: "done",
+        updated_at: "2026-10-01T00:00:00Z", done_at: "2026-10-01T00:00:00Z",
+      }],
+      next_cursor: undefined,
+    });
+
+    await loadOlderClosed("assistant");
+
+    const [path] = api.mock.calls[0]!;
+    const url = new URL(path, "http://hub");
+    expect(url.pathname).toBe("/tasks");
+    expect(url.searchParams.get("cursor")).toBeNull();
+    expect(url.searchParams.get("filter")).toBe("closed");
+    expect(url.searchParams.get("include")).toBe("owner_rows");
+    expect(api.mock.calls.some(([p]) => String(p).startsWith("/todos"))).toBe(false);
+    expect(getState().todos.map((t) => t.id)).toContain("todo_legacy_older");
+    // The legacy position is replaced by the Core walk's terminal cursor.
+    expect(getState().closedCursors.assistant).toEqual({ has_more: false, next_cursor: "" });
+  });
+
+  it("keeps a legacy cursor on /todos while the strict contract is not advertised", async () => {
+    getState().features = [];
     const legacyCursor = Buffer.from(JSON.stringify({ created_at: "2026-10-01T00:00:00Z", id: "todo_boundary" })).toString("base64url");
     updateTodoCache(() => ({ closedCursors: { assistant: { has_more: true, next_cursor: legacyCursor } } }));
     api.mockResolvedValueOnce({

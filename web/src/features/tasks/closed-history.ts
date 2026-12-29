@@ -123,13 +123,22 @@ async function readOlderClosed(
   for (const [manager, start] of starts) {
     delete errors[manager];
     let cursor = start.next_cursor;
-    for (let page = 0; cursor && page < 3; page++) {
+    // The Core capability is live: a cursor minted by the legacy /todos ledger (created_at dialect) cannot be replayed
+    // against /tasks. Drop it and walk the Core closed window from its first page instead; already displayed rows are
+    // skipped by the id dedupe below, so nothing is lost or duplicated.
+    let restartedFromFirstPage = false;
+    if (domainGate && cursorTransport(cursor, domainGate) === "legacy") {
+      cursor = "";
+      restartedFromFirstPage = true;
+    }
+    for (let page = 0; (cursor || (page === 0 && restartedFromFirstPage)) && page < 3; page++) {
       try {
         const domain = cursorTransport(cursor, domainGate) === "tasks";
         if (domain) {
           // The backbone seeds these cursors from an include=owner_rows closed window; the server binds the cursor to
           // that projection and rejects a replay without the same include.
-          const query = new URLSearchParams({ filter: "closed", limit: "50", cursor, include: "owner_rows" });
+          const query = new URLSearchParams({ filter: "closed", limit: "50", include: "owner_rows" });
+          if (cursor) query.set("cursor", cursor);
           const answer = await api<TaskClosedPageAnswer>(`/tasks?${query}`, { headers: stampedHeaders(manager) });
           const known = currentIds();
           if (!known) return;
@@ -236,17 +245,20 @@ export async function loadConversationHistoryPage({
 
   let fetched: Todo[];
   let nextCursor: string;
-  // A cursor is self-describing (Core keyset JSON has manager+updated_at; legacy has created_at). Once the stale
-  // capability fallback returned a legacy cursor the caller carries `transport`, so following pages stay on /todos
-  // even though the roster still advertises the filter.
-  const useTasks = transport
-    ? transport === "tasks"
-    : cursorTransport(cursor ?? "", conversationTasksEnabled(manager)) === "tasks";
-  const startsAuthoritativeRead = useTasks && !cursor && Boolean(conversationId);
-  const previousRun = useTasks && cursor ? authoritativeReads.get(conversationId) : undefined;
+  // A cursor is self-describing (Core keyset JSON has manager+updated_at; legacy has created_at). An explicit
+  // transport carries the domain a prior page negotiated (including a stale-capability 409 replay), so its cursor
+  // stays on that domain. With no negotiated transport, a legacy-dialect position held while the Core capability is
+  // live cannot be replayed against /tasks either: restart the Core walk from its first page and merge by id.
+  const capabilityOn = conversationTasksEnabled(manager);
+  const dialect = cursor ? cursorTransport(cursor, capabilityOn) : capabilityOn ? "tasks" : "legacy";
+  const staleLegacyPosition = !transport && Boolean(cursor) && capabilityOn && dialect === "legacy";
+  const useTasks = transport ? transport === "tasks" : dialect === "tasks" || staleLegacyPosition;
+  const effectiveCursor = staleLegacyPosition ? undefined : cursor;
+  const startsAuthoritativeRead = useTasks && !effectiveCursor && Boolean(conversationId);
+  const previousRun = useTasks && effectiveCursor ? authoritativeReads.get(conversationId) : undefined;
   const readRun: AuthoritativeRead | undefined = startsAuthoritativeRead
     ? { owner, nextCursor: "", ids: new Set() }
-    : previousRun?.owner === owner && previousRun.nextCursor === cursor ? previousRun : undefined;
+    : previousRun?.owner === owner && previousRun.nextCursor === effectiveCursor ? previousRun : undefined;
   if (startsAuthoritativeRead && readRun) authoritativeReads.set(conversationId, readRun);
   const runIsCurrent = () => readRun !== undefined && authoritativeReads.get(conversationId) === readRun;
   if (useTasks) {
@@ -258,7 +270,7 @@ export async function loadConversationHistoryPage({
       // the server binds the page cursor to this projection. Every page must ask for the same owner rows.
       include: "owner_rows",
     });
-    if (cursor) query.set("cursor", cursor);
+    if (effectiveCursor) query.set("cursor", effectiveCursor);
     try {
       const answer = await api<TaskClosedPageAnswer>(`/tasks?${query}`, { ...(headers ? { headers } : {}), signal });
       fetched = (answer.tasks ?? []).map((summary) => taskSummaryToTodo(summary));
@@ -266,7 +278,7 @@ export async function loadConversationHistoryPage({
     } catch (error) {
       if (startsAuthoritativeRead && runIsCurrent()) authoritativeReads.delete(conversationId);
       else if (signal?.aborted && runIsCurrent()) authoritativeReads.delete(conversationId);
-      const staleCapability = !cursor && (isPreHandlerRouteAbsent(error) || isConversationFilterUnavailable(error));
+      const staleCapability = !effectiveCursor && (isPreHandlerRouteAbsent(error) || isConversationFilterUnavailable(error));
       if (!staleCapability) throw error;
       const answer = await readLegacy();
       fetched = answer.todos ?? [];

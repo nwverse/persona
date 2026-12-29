@@ -94,10 +94,12 @@ afterEach(() => {
 
 describe("old To-dos links", () => {
   it("replaces the old conversation URL once and keeps its filter through refresh, Back and Forward", async () => {
-    const fetcher = fetchFor(() => Response.json({ todos: [
-      { id: "one", title: "Task in this conversation", origin: "side-chat" },
-      { id: "two", title: "Task from another conversation", origin: "another-chat" },
-    ] }));
+    const fetcher = fetchFor((path) => path.startsWith("/api/v1/tasks?")
+      ? Response.json({ tasks: [
+        { id: "one", title: "Task in this conversation", phase: "done", origin: "side-chat", manager: "work", updated_at: "2026-12-20T00:00:00Z" },
+        { id: "two", title: "Task from another conversation", phase: "done", origin: "another-chat", manager: "work", updated_at: "2026-12-20T00:00:00Z" },
+      ] })
+      : Response.json({ todos: [] }));
     await mount("/overview");
     const old = "/todos?conversation=side-chat&manager=work";
     const canonical = "/tasks?conversation=side-chat&manager=work";
@@ -123,7 +125,10 @@ describe("old To-dos links", () => {
     const scopedReads = fetcher.mock.calls.filter(([url]) => url !== "/api/v1/managers");
     expect(scopedReads.length).toBeGreaterThan(0);
     for (const [url, options] of scopedReads) {
-      expect(new URL(url, location.origin).searchParams.get("related_conversation_id")).toBe("side-chat");
+      const parsed = new URL(url, location.origin);
+      // `work` omits the per-manager filter flag, so the Core read carries no server filter and the page filters locally.
+      expect(parsed.pathname).toBe("/api/v1/tasks");
+      expect(parsed.searchParams.get("related_conversation_id")).toBeNull();
       expect(new Headers(options?.headers).get(MANAGER_HEADER)).toBe(work.id);
     }
   });
@@ -235,14 +240,16 @@ describe("saved conversation links read the Core task domain (#34745)", () => {
     expect(host.textContent).not.toContain(t("lib-state-labels.follow_up"));
   });
 
-  it("stays on /todos for a manager without the filter and keeps the local tie check", async () => {
-    const fetcher = fetchFor(() => Response.json({ todos: [
-      legacyRow,
-      { id: "eff-dir", title: "Effective direction task", origin: "main", effective_direction_id: "side-chat" },
-      { id: "explicit-dir", title: "Explicit direction task", origin: "main", direction_id: "side-chat" },
-      { id: "other", title: "Another conversation's task", origin: "another-chat" },
-      { id: "other-dir", title: "Another direction's task", origin: "main", effective_direction_id: "another-dir" },
-    ] }));
+  it("reads Core without the conversation parameter for a manager without the filter and keeps the local tie check", async () => {
+    const fetcher = fetchFor((path) => path.startsWith("/api/v1/tasks?")
+      ? Response.json({ tasks: [
+        { id: "legacy-one", title: "Legacy task in this conversation", phase: "done", origin: "side-chat", manager: "work", updated_at: "2026-12-20T00:00:00Z" },
+        { id: "eff-dir", title: "Effective direction task", phase: "done", origin: "main", effective_direction_id: "side-chat", manager: "work", updated_at: "2026-12-20T00:00:00Z" },
+        { id: "explicit-dir", title: "Explicit direction task", phase: "done", origin: "main", direction_id: "side-chat", manager: "work", updated_at: "2026-12-20T00:00:00Z" },
+        { id: "other", title: "Another conversation's task", phase: "done", origin: "another-chat", manager: "work", updated_at: "2026-12-20T00:00:00Z" },
+        { id: "other-dir", title: "Another direction's task", phase: "done", origin: "main", effective_direction_id: "another-dir", manager: "work", updated_at: "2026-12-20T00:00:00Z" },
+      ] })
+      : Response.json({ todos: [] }));
     await mount("/overview");
     await act(async () => navigate("/tasks?conversation=side-chat&manager=work"));
     await settle();
@@ -252,9 +259,42 @@ describe("saved conversation links read the Core task domain (#34745)", () => {
     expect(host.textContent).toContain("Explicit direction task");
     expect(host.textContent).not.toContain("Another conversation's task");
     expect(host.textContent).not.toContain("Another direction's task");
-    const reads = fetcher.mock.calls.filter(([url]) => String(url).startsWith("/api/v1/todos?"));
+    const taskReads = fetcher.mock.calls.filter(([url]) => String(url).startsWith("/api/v1/tasks?"));
+    expect(taskReads).toHaveLength(1);
+    const query = new URL(taskReads[0]![0], location.origin).searchParams;
+    expect(query.get("related_conversation_id")).toBeNull();
+    expect(query.get("include")).toBe("owner_rows");
+    expect(fetcher.mock.calls.some(([url]) => String(url).startsWith("/api/v1/todos?"))).toBe(false);
+  });
+
+  it("keeps conversation rows from a v0.27-shaped Core list (no origin field) with local filtering", async () => {
+    // v0.27 TaskSummary carries effective_direction_id but no origin; the adapter folds the direction into the row's
+    // origin, and this manager has no server-side conversation filter flag.
+    const fetcher = fetchFor((path) => path.startsWith("/api/v1/tasks?")
+      ? Response.json({ tasks: [
+        { id: "v27-dir", title: "v0.27 direction task", phase: "done", manager: "work", effective_direction_id: "side-chat", updated_at: "2026-12-20T00:00:00Z", done_at: "2026-12-20T00:00:00Z" },
+        { id: "v27-other", title: "v0.27 other task", phase: "done", manager: "work", effective_direction_id: "another-chat", updated_at: "2026-12-20T00:00:00Z", done_at: "2026-12-20T00:00:00Z" },
+      ] })
+      : Response.json({ todos: [] }));
+    await mount("/overview");
+    await act(async () => navigate("/tasks?conversation=side-chat&manager=work"));
+    await settle();
+
+    expect(host.textContent).toContain("v0.27 direction task");
+    expect(host.textContent).not.toContain("v0.27 other task");
+    const reads = fetcher.mock.calls.filter(([url]) => String(url).startsWith("/api/v1/tasks?"));
     expect(reads).toHaveLength(1);
-    expect(new URL(reads[0]![0], location.origin).searchParams.get("related_conversation_id")).toBe("side-chat");
+    expect(new URL(reads[0]![0], location.origin).searchParams.get("related_conversation_id")).toBeNull();
+  });
+
+  it("keeps the existing closed state and never reads legacy for a manager that withholds the Core contract", async () => {
+    const fetcher = fetchFor(() => Response.json({ todos: [legacyRow] }));
+    await mount("/overview");
+    await act(async () => navigate("/tasks?conversation=side-chat&manager=legacy"));
+    await settle();
+
+    expect(host.textContent).toContain(t("todos-split.link_unknown"));
+    expect(fetcher.mock.calls.some(([url]) => String(url).startsWith("/api/v1/todos?"))).toBe(false);
     expect(fetcher.mock.calls.some(([url]) => String(url).startsWith("/api/v1/tasks?"))).toBe(false);
   });
 
