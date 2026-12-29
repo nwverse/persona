@@ -369,6 +369,7 @@ func serverWorkspaceProblems(t *testing.T, goBin, file string, nested bool, serv
 //   - a nested module under server/ (which the walk skips) does not require the server's code or replace modules with
 //     arbitrary local directories, nor does a go.work workspace of its own.
 func TestServerTreeIsolationAndNoLegacyPlugins(t *testing.T) {
+	t.Parallel()
 	root := sdkResolved(t, serverDir)
 	for _, problem := range serverTreeIsolationProblems(t, root) {
 		t.Error(problem)

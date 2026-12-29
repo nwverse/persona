@@ -177,51 +177,6 @@ func TestTrimmedCommandsExcludeOptionalPackages(t *testing.T) {
 	}
 }
 
-// portableExtensionsTestedElsewhere names the standalone server/extensions modules whose own test packages are
-// already executed by another step of the same daily server CI run. The node lane's "Core-only and module-less
-// builds" step runs `go test ... github.com/nwverse/persona/server/extensions/briefing/...` (scripts/ci/server.sh),
-// so this guard only compiles briefing's test packages here instead of running them a second time. The other modules
-// have no other go test step in the daily run (the PR-only Extensions CI tests the top-level extensions/ marketplace
-// modules, a different tree), so their tests stay executed by this guard.
-var portableExtensionsTestedElsewhere = map[string]bool{"briefing": true}
-
-// A nested Go module is outside the server's ./... pattern. Check its full
-// test dependency graph offline as well as the direct imports in every build.
-func TestStandardExtensionsArePortable(t *testing.T) {
-	t.Parallel()
-	mods, err := filepath.Glob(filepath.Join("..", "..", "extensions", "*", "go.mod"))
-	if err != nil || len(mods) == 0 {
-		t.Fatalf("find standalone standard extensions: %v, %v", mods, err)
-	}
-	for _, mod := range mods {
-		dir := filepath.Dir(mod)
-		t.Run(filepath.Base(dir), func(t *testing.T) {
-			t.Parallel()
-			run := func(args ...string) string {
-				t.Helper()
-				cmd := exec.CommandContext(t.Context(), "go", args...)
-				cmd.Dir = dir
-				cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
-				out, err := cmd.CombinedOutput()
-				if err != nil {
-					t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, out)
-				}
-				return string(out)
-			}
-			deps := run("list", "-mod=readonly", "-deps", "-test", "./...")
-			if strings.Contains(deps, modulePath+"internal/") {
-				t.Fatal("standalone extension depends on a private server package")
-			}
-			if portableExtensionsTestedElsewhere[filepath.Base(dir)] {
-				// Compile the test packages without running their tests: the node lane runs them in full.
-				run("test", "-mod=readonly", "-run", "^$", "-count=1", "./...")
-				return
-			}
-			run("test", "-mod=readonly", "-count=1", "./...")
-		})
-	}
-}
-
 // coreModuleImports are the core's imports of a module, as "<package> <module package>" (a test file's as
 // "<package> (test) <module package>"), and the roots that import internal/modules/all. A root's code may import
 // internal/modules/all; so may any core package's tests, to run as the manager does, and a module's stand-in

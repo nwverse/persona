@@ -120,6 +120,7 @@ func judgeAccessList(name, what string, now, listed, base []string) (failures []
 }
 
 func TestRelayStateAccess(t *testing.T) {
+	t.Parallel()
 	path := serverModule + "/" + assistantRootPkg
 	root := checkedServerPackage(path)
 	if root.err != nil {

@@ -79,6 +79,7 @@ func TestOptionalDeviceCapabilitiesAreAskedOfThePhysicalDevices(t *testing.T) {
 // #18578 compile-time gate: PhysicalCtx composite literals may only live in physical_ctx.go so no caller
 // can mint an unleased PhysicalCtx to bypass logicalPhysical's boundary checks.
 func TestPhysicalCtxIsTheOnlyRouteToANode(t *testing.T) {
+	t.Parallel()
 	entries, err := os.ReadDir(assistantRootDir)
 	if err != nil {
 		t.Fatal(err)

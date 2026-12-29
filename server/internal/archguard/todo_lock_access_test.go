@@ -190,6 +190,7 @@ func judgeTodoLockAccess(now, listed, base, decls []string) (failures []string) 
 }
 
 func TestTodoLockAccess(t *testing.T) {
+	t.Parallel()
 	path := serverModule + "/" + assistantRootPkg
 	root := checkedServerPackage(path)
 	if root.err != nil {

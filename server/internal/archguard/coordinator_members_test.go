@@ -64,6 +64,7 @@ func unlistedMembers(uses, listed []string) []string {
 }
 
 func TestHubRootUsesListedCoordinatorMembers(t *testing.T) {
+	t.Parallel()
 	path, owner := serverModule+"/internal/hub", serverModule+"/internal/hub/updateprogram"
 	root := checkedServerPackage(path)
 	if root.err != nil {

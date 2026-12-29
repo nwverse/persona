@@ -21,6 +21,7 @@ import (
 //  3. No extension go.mod may require or locally replace an outer directory
 //     (other than sdk/go and pluginkit) or a sibling extension.
 func TestTopLevelExtensionsIsolation(t *testing.T) {
+	t.Parallel()
 	repoRoot := filepath.Clean(filepath.Join(serverDir, ".."))
 	extRoot := filepath.Join(repoRoot, "extensions")
 	entries, err := os.ReadDir(extRoot)
