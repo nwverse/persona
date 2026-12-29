@@ -218,4 +218,57 @@ describe("the items-load error notice and hint, prefetched after the first rende
     expect(parts.loadErrorReady()).toBe(true);
     expect(parts.SplitDropZones.ready()).toBe(false);
   });
+
+  // the second failed try asks the server about the file the error names (lib/chunk-recovery.ts staleBuild, real here)
+  async function failTwice(answer: () => Promise<Response>) {
+    const reloads: unknown[] = [];
+    const heads: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "HEAD") heads.push(String(url));
+      return answer();
+    }));
+    const realTimeout = globalThis.setTimeout;
+    const retryMs = (await import("./after-paint")).RETRY_MS;
+    const waits: (() => void)[] = [];
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number, ...rest: unknown[]) => {
+      if (ms === retryMs) {
+        waits.push(run);
+        return 0 as unknown as ReturnType<typeof setTimeout>;
+      }
+      return realTimeout(run, ms, ...rest);
+    }) as typeof setTimeout);
+    offline();
+    vi.doMock("../lib/chunk-recovery", async (orig) => ({
+      ...(await orig<typeof import("../lib/chunk-recovery")>()),
+      reloadForStaleChunk: (error: unknown) => (reloads.push(error), true),
+    }));
+    const parts = await import("./after-paint");
+    await act(async () => { root.render(<Shell><parts.ItemsLoadErrorNotice error="The server did not answer" onRetry={() => {}} /></Shell>); });
+    await settle(() => waits.length > 0);
+    expect(heads).toEqual([]);
+    await act(async () => waits[0]());
+    await settle(() => waits.length > 1);
+    await settle(() => heads.length > 0 && (reloads.length > 0 || waits.length > 1));
+    return { reloads, heads, waits };
+  }
+
+  it("reload the page once when the second try fails and the server says the file is gone (a redeploy)", async () => {
+    const { reloads, heads } = await failTwice(async () => new Response(null, { status: 404 }));
+    await settle(() => reloads.length > 0);
+    expect(heads).toHaveLength(1);
+    expect(heads[0]).toContain("/assets/ItemsLoadErrorNotice.js");
+    expect(reloads).toHaveLength(1);
+    expect(host.querySelector("[data-testid=shell-down]")).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it("keep waiting, with no reload, when the second try fails and the server cannot be reached", async () => {
+    const { reloads, heads, waits } = await failTwice(async () => { throw new TypeError("Failed to fetch"); });
+    await settle(() => false);
+    expect(heads).toHaveLength(1);
+    expect(reloads).toEqual([]);
+    expect(waits.length).toBeGreaterThan(1);
+    expect(host.querySelector("[data-testid=shell-down]")).toBeNull();
+    vi.unstubAllGlobals();
+  });
 });

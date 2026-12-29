@@ -4,6 +4,7 @@
 // Where a service worker runs, it keeps these chunks with the shell it keeps (vite.config.ts names them in the page,
 // lib/sw-routes.ts afterPaintIn), so a page it opens offline has them too.
 import { Component, Suspense, type ComponentProps, type ErrorInfo, type ReactNode } from "react";
+import { reloadForStaleChunk, staleBuild } from "../lib/chunk-recovery";
 import { reportBoundary } from "../lib/error-hook";
 import { lazyPage } from "../lib/lazy-page";
 import { lazyOverlay } from "./LazyOverlay";
@@ -18,7 +19,9 @@ export const SplitDropZones = lazyOverlay(() => import("./SplitDropZones").then(
 // The items-load error notice and its hint say the newest messages could not be read, which is when the network or the
 // Persona server is likely gone. If their chunk could not be had either (a connection already bad at start), each draws
 // nothing in its place rather than take the shell down to PageBoundary, and asks again once the browser is back online
-// or RETRY_MS later. Any other error goes on to PageBoundary, as before the move.
+// or RETRY_MS later. When that try fails too, it asks the server whether the file is still there (lib/chunk-recovery.ts
+// staleBuild): only a 404 or 410, the page's build gone after a redeploy, reloads the page once for the new one
+// (reloadForStaleChunk); a server out of reach leaves it waiting as before. Any other error goes on to PageBoundary.
 export const RETRY_MS = 15_000;
 // One report a page: a long spell offline fails every part, and every retry, in the same way.
 let reported = false;
@@ -26,6 +29,8 @@ let reported = false;
 class AfterPaintBoundary extends Component<{ children: ReactNode }, { error: unknown }> {
   state: { error: unknown } = { error: null };
   private stop: (() => void) | null = null;
+  private failures = 0;
+  private gone = false;
 
   static getDerivedStateFromError(error: unknown) {
     return { error };
@@ -35,6 +40,12 @@ class AfterPaintBoundary extends Component<{ children: ReactNode }, { error: unk
     if (!isChunkError(error)) return;
     if (!reported) reportBoundary(error, "after_paint_boundary", true, info.componentStack);
     reported = true;
+    // the try after the wait failed as well: a build that is gone will not come back, so ask the server once
+    if (++this.failures === 2) {
+      void staleBuild(error).then((stale) => {
+        if (stale && !this.gone) reloadForStaleChunk(error);
+      });
+    }
     const retry = () => {
       this.stop?.();
       this.setState({ error: null });
@@ -49,6 +60,7 @@ class AfterPaintBoundary extends Component<{ children: ReactNode }, { error: unk
   }
 
   componentWillUnmount() {
+    this.gone = true;
     this.stop?.();
   }
 
