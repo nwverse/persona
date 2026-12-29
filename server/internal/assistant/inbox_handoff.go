@@ -492,6 +492,10 @@ func draftReplyWithAgent(s *Service, ctx context.Context, id string, in inboxcon
 	} else if !allowed {
 		return InboxItem{}, SessionRef{}, record.ErrCannotReply
 	}
+	if _, there := b.ItemCopy(id); !there {
+		// The copy does not show that the item was quarantined before it left: its text goes to no model.
+		return InboxItem{}, SessionRef{}, ledger.ErrNoItem
+	}
 	if policyApplied {
 		if _, err := s.gateReplyPolicySuggestion(ctx, policy, policyItem, existingSnap, in.Instruction()); err != nil {
 			return InboxItem{}, SessionRef{}, record.ErrReplyPolicyBlocked
