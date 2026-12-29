@@ -256,6 +256,65 @@ struct HealthPlaceRoutingTests {
         )) == .readOnlyHistory)
     }
 
+    /// The legacy Health workspace hides intake/strength only when the *resolved* route is the extension
+    /// home. A slot that the resolver falls back on (runtime unsupported, low page version, offline,
+    /// Demo, legacy Manager) must keep every block visible, otherwise both surfaces are empty (#41753 U-Apple-2).
+    @Test func dashboardSectionsHideOnlyForResolvedExtensionHomeRoute() {
+        func input(
+            isDemo: Bool = false,
+            connected: Bool = true,
+            features: Set<String> = ["modules", "module.health", "extension_ui_slots"],
+            hasLegacyModulePage: Bool = true,
+            hasExtensionHomeSlot: Bool = true,
+            extensionSlotsReady: Bool = true,
+            extensionHomeUnsupported: Bool = false,
+            pageVersion: Int = 18
+        ) -> HealthPlaceRouteInput {
+            HealthPlaceRouteInput(
+                isDemo: isDemo,
+                connected: connected,
+                features: features,
+                hasLegacyModulePage: hasLegacyModulePage,
+                hasExtensionHomeSlot: hasExtensionHomeSlot,
+                extensionSlotsReady: extensionSlotsReady,
+                extensionHomeUnsupported: extensionHomeUnsupported,
+                pageVersion: pageVersion
+            )
+        }
+
+        let cases: [(name: String, input: HealthPlaceRouteInput, expectedMode: HealthPlaceRouteMode)] = [
+            ("extension home available", input(), .extensionHome),
+            ("extension home unsupported at runtime", input(extensionHomeUnsupported: true), .legacy),
+            ("page version below requirement", input(pageVersion: 3), .legacy),
+            ("offline", input(connected: false), .legacy),
+            ("demo", input(isDemo: true), .legacy),
+            ("legacy manager without home slot", input(hasExtensionHomeSlot: false), .legacy),
+            ("health module disabled, data retained",
+             input(features: ["modules", "extension_ui_slots"], hasLegacyModulePage: false, hasExtensionHomeSlot: false),
+             .readOnlyHistory)
+        ]
+
+        for scenario in cases {
+            let mode = HealthPlaceRouteResolver.resolve(scenario.input)
+            #expect(mode == scenario.expectedMode, "\(scenario.name): resolved mode")
+            for section in HealthDashboardSection.allCases {
+                let retired = HealthPlaceRouteResolver.isDashboardSectionRetired(section, input: scenario.input)
+                let expectedRetired: Bool
+                switch section {
+                case .today, .strength:
+                    expectedRetired = scenario.expectedMode == .extensionHome
+                case .activity, .trends:
+                    expectedRetired = false
+                }
+                #expect(retired == expectedRetired,
+                        "\(scenario.name): \(section) retirement (mode \(mode))")
+            }
+            // The mode-based entry point must agree with the input-based one.
+            #expect(HealthPlaceRouteResolver.isDashboardSectionRetired(.today, mode: mode)
+                    == HealthPlaceRouteResolver.isDashboardSectionRetired(.today, input: scenario.input))
+        }
+    }
+
     @Test func extensionHomeProbeUsesDefaultManagerWhenSecondaryManagerIsSelected() async {
         let hub = FakeHub()
         var fetchedWithManagerHeader: String? = "unset"

@@ -32,15 +32,7 @@ struct HealthPlacePage: View {
     }
 
     private var routeMode: HealthPlaceRouteMode {
-        HealthPlaceRouteResolver.resolve(HealthPlaceRouteInput(
-            isDemo: model.isDemo,
-            connected: model.hub != nil && !model.hubFeatures.isEmpty,
-            features: model.hubFeatures,
-            hasLegacyModulePage: page != nil,
-            hasExtensionHomeSlot: extensionProbe.hasExtensionHome,
-            extensionSlotsReady: extensionProbe.ready,
-            extensionHomeUnsupported: extensionProbe.extensionHomeUnsupported
-        ))
+        model.healthPlaceRouteMode(probe: extensionProbe)
     }
 
     var body: some View {

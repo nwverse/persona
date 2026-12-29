@@ -13,6 +13,16 @@ nonisolated enum HealthExtensionRoute {
     static let minPageVersion = 8
 }
 
+/// Legacy dashboard sections the official `health/home` extension may already provide.
+nonisolated enum HealthDashboardSection: String, CaseIterable, Sendable {
+    /// Today's water/protein intake block (`HealthItemsModel.SectionID.today`).
+    case today
+    case strength
+    /// Activity and trends stay on the legacy page until the extension serves `AreaActivity`.
+    case activity
+    case trends
+}
+
 /// Resolved presentation mode for `HealthPlacePage` (#41753, part of #38391).
 nonisolated enum HealthPlaceRouteMode: String, Equatable, Sendable {
     /// Default Manager advertises the official `health/home` `nav_page` extension slot.
@@ -88,6 +98,25 @@ nonisolated enum HealthPlaceRouteResolver {
         case .extensionHome: .extensionHome
         case .legacy: .workspace
         case .readOnlyHistory: .history
+        }
+    }
+
+    /// Whether the legacy workspace retires a dashboard section for the route input. The input is
+    /// resolved once here, so a slot advertised while the runtime/version/connectivity/Demo fallback
+    /// resolves to `.legacy` keeps every section visible (#41753 U-Apple-2).
+    static func isDashboardSectionRetired(_ section: HealthDashboardSection,
+                                          input: HealthPlaceRouteInput) -> Bool {
+        isDashboardSectionRetired(section, mode: resolve(input))
+    }
+
+    /// Pure "current route + section -> hidden" decision. Only the genuinely active extension-home
+    /// route retires intake/strength; `.legacy` and `.readOnlyHistory` keep the full dashboard.
+    static func isDashboardSectionRetired(_ section: HealthDashboardSection,
+                                          mode: HealthPlaceRouteMode) -> Bool {
+        guard mode == .extensionHome else { return false }
+        switch section {
+        case .today, .strength: return true
+        case .activity, .trends: return false
         }
     }
 

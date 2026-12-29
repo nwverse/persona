@@ -301,6 +301,33 @@ struct HealthView: View {
     /// The default manager's assistant machine (the hub's unless set otherwise), where the health space's directory is.
     private var machine: MachineRef { model.hubRef(model.healthMachineID) }
 
+    /// The route actually resolved by `HealthPlaceRouteResolver`, composed once on AppModel and shared
+    /// with `HealthPlacePage`. The official `health/home` extension owns today's intake and strength only
+    /// while the route is `.extensionHome` (see `HealthPlaceRouteResolver`). Runtime-unsupported pages,
+    /// an older page protocol, offline state, Demo mode or an older/unmigrated Manager resolve to
+    /// `.legacy`, so this page — the one the user then sees — keeps the full dashboard and no block
+    /// disappears on either surface (#41753 U-Apple-2).
+    private var healthRouteMode: HealthPlaceRouteMode {
+        model.healthPlaceRouteMode()
+    }
+
+    private var extensionHomeOwnsDashboard: Bool {
+        HealthPlaceRouteResolver.isDashboardSectionRetired(.today, mode: healthRouteMode)
+    }
+
+    /// Only sections the extension actually serves today are duplicated. Activity/trends await the
+    /// extension's `AreaActivity` feature, so they stay on this page until that ships.
+    private func extensionHomeOwns(_ section: HealthItemsModel.SectionID) -> Bool {
+        let dashboardSection: HealthDashboardSection
+        switch section {
+        case .today: dashboardSection = .today
+        case .strength: dashboardSection = .strength
+        case .activity: dashboardSection = .activity
+        case .trends: dashboardSection = .trends
+        }
+        return HealthPlaceRouteResolver.isDashboardSectionRetired(dashboardSection, mode: healthRouteMode)
+    }
+
     private func uploadReports(_ urls: [URL]) {
         guard model.loadsHealth else { return }
         let send = send
@@ -439,10 +466,29 @@ struct HealthView: View {
                     Section { HealthWaterMigrationCard(page: page) }
                 }
                 #endif
+                if extensionHomeOwnsDashboard {
+                    // The extension home already provides intake and strength. Activity/trends are not registered by
+                    // the extension yet (`AreaActivity` is a later slice), so they stay below until that feature ships.
+                    Section {
+                        Text("Daily intake and strength training now live in Health Home. Activity and trends remain here for now; checkup reports, health chats and Health Memory stay on this page.")
+                            .font(Theme.Font.secondary)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("health-dashboard-relocated")
+                        #if os(iOS)
+                        HealthIntakeSyncLink()
+                        #endif
+                    }
+                }
                 if items.supported {
-                    if items.question { Section { HealthItemsQuestion(page: items) } }
-                    if !items.question, let error = items.error { Section { LoadProblem(text: error) } }
-                    ForEach(items.sections) { section in
+                    // Only the one-time question is retired with the extension-owned intake/strength
+                    // setup; the read/save error must stay visible. When the question is shown it
+                    // already carries the same error inline, so do not duplicate it.
+                    let questionVisible = !extensionHomeOwnsDashboard && items.question
+                    if questionVisible { Section { HealthItemsQuestion(page: items) } }
+                    if !questionVisible, let error = items.error { Section { LoadProblem(text: error) } }
+                    ForEach(items.sections.filter { section in
+                        !extensionHomeOwnsDashboard || !extensionHomeOwns(section)
+                    }) { section in
                         switch section {
                         case .today:
                             Section {
@@ -468,12 +514,14 @@ struct HealthView: View {
                         }
                     }
                 } else {
-                    Section {
-                        HealthTodaySection(page: page) { intakeDetail = .init(kind: $0) }
-                        #if os(iOS)
-                        HealthIntakeSyncLink()
-                        #endif
-                    } header: { Text("Today") }
+                    if !extensionHomeOwnsDashboard {
+                        Section {
+                            HealthTodaySection(page: page) { intakeDetail = .init(kind: $0) }
+                            #if os(iOS)
+                            HealthIntakeSyncLink()
+                            #endif
+                        } header: { Text("Today") }
+                    }
                     #if os(iOS)
                     if UIDevice.current.userInterfaceIdiom == .phone {
                         #if DEBUG

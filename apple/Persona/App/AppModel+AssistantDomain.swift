@@ -92,6 +92,25 @@ extension AppModel {
             && HealthPlaceRouteResolver.hasHealthExtensionHomeSlot(in: slots.pages)
     }
 
+    /// The one composition of the Health route input shared by `HealthPlacePage` and the legacy
+    /// `HealthView` workspace, so dashboard retirement follows the actually resolved route rather
+    /// than a slot the resolver falls back on (#41753 U-Apple-2).
+    func healthPlaceRouteInput(probe: HealthExtensionHomeProbe = .shared) -> HealthPlaceRouteInput {
+        HealthPlaceRouteInput(
+            isDemo: isDemo,
+            connected: hub != nil && !hubFeatures.isEmpty,
+            features: hubFeatures,
+            hasLegacyModulePage: Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil,
+            hasExtensionHomeSlot: probe.hasExtensionHome,
+            extensionSlotsReady: probe.ready,
+            extensionHomeUnsupported: probe.extensionHomeUnsupported
+        )
+    }
+
+    func healthPlaceRouteMode(probe: HealthExtensionHomeProbe = .shared) -> HealthPlaceRouteMode {
+        HealthPlaceRouteResolver.resolve(healthPlaceRouteInput(probe: probe))
+    }
+
     /// The domain spaces' open conversations the hub has pushed, newest first (`SpaceHomeModel` adds each space's list).
     var spaceConversations: [Session] { assistantLists(for: hub?.group ?? "").spaces }
 
