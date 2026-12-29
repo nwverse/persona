@@ -109,7 +109,7 @@ func sanitizeMultiline(s string) string {
 
 func isURLAuthorityEnd(b byte) bool {
 	switch b {
-	case '/', '?', '#', '\\', ' ', '\t', '\r', '\n', '"', '\'', ')', ']':
+	case '/', '?', '#', ' ', '\t', '\r', '\n', '\v', '\f':
 		return true
 	default:
 		return false
