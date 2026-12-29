@@ -52,7 +52,7 @@ func TestWatchNonFiniteSensorStateDoesNotFire(t *testing.T) {
 		synctest.Wait()
 
 		w.mu.Lock()
-		got := len(w.queue)
+		got := len(w.queue) + len(w.log) + len(w.sent)
 		w.mu.Unlock()
 		if got != 0 {
 			t.Fatalf("non-finite states fired %d notifications, want 0", got)
@@ -107,20 +107,21 @@ func TestWatchHoldCanceledWhenEntityLeavesTargetFilter(t *testing.T) {
 		synctest.Wait()
 
 		w.mu.Lock()
-		earlyCount := len(w.queue)
+		earlyCount := len(w.queue) + len(w.log) + len(w.sent)
 		w.mu.Unlock()
 		if earlyCount != 0 {
-			t.Fatalf("stale hold fired prematurely after re-entry: got %d firings, want 0", earlyCount)
+			t.Fatalf("stale hold fired prematurely after re-entry: got %d firing records, want 0", earlyCount)
 		}
 
 		// Full 60s from re-entry (t=50s -> t=110s) must fire once.
 		time.Sleep(45 * time.Second)
 		synctest.Wait()
 		w.mu.Lock()
-		finalCount := len(w.queue)
+		finalCount := len(w.queue) + len(w.log)
+		_, hasSent := w.sent[key]
 		w.mu.Unlock()
-		if finalCount != 1 {
-			t.Fatalf("expected 1 firing after fresh hold elapsed, got %d", finalCount)
+		if finalCount != 1 || !hasSent {
+			t.Fatalf("expected 1 firing after fresh hold elapsed, got count=%d hasSent=%v", finalCount, hasSent)
 		}
 	})
 }
@@ -234,21 +235,74 @@ func TestWatchBoundsAndHoldCancellationProperty(t *testing.T) {
 
 			var prev *State
 			var activeSince time.Time
+			var firstFireAt time.Time
 			hasActive := false
-			fired := false
+			hasFired := false
+
+			checkFiring := func(step int, phase string, checkElapsed bool) bool {
+				w.mu.Lock()
+				queueCopy := append([]firing(nil), w.queue...)
+				logCopy := append([]fired(nil), w.log...)
+				sentAt, hasSent := w.sent[key]
+				w.mu.Unlock()
+
+				observed := len(queueCopy) > 0 || len(logCopy) > 0 || hasSent
+				if !observed {
+					if checkElapsed && hasActive && !hasFired && !time.Now().Before(activeSince.Add(time.Minute)) {
+						failMsg = fmt.Sprintf("step %d (%s): hold reached +%s without firing", step, phase, time.Since(activeSince))
+						return false
+					}
+					return true
+				}
+				if hasFired {
+					if !hasSent || !sentAt.Equal(firstFireAt) || len(queueCopy)+len(logCopy) > 1 {
+						failMsg = fmt.Sprintf("step %d (%s): unexpected duplicate firing during cooldown (queue=%d log=%d)", step, phase, len(queueCopy), len(logCopy))
+						return false
+					}
+					return true
+				}
+				if !hasActive {
+					failMsg = fmt.Sprintf("step %d (%s): unexpected firing with no active hold (queue=%d log=%d hasSent=%v)", step, phase, len(queueCopy), len(logCopy), hasSent)
+					return false
+				}
+				deadline := activeSince.Add(time.Minute)
+				if !hasSent {
+					failMsg = fmt.Sprintf("step %d (%s): firing recorded without sent timestamp (queue=%d log=%d)", step, phase, len(queueCopy), len(logCopy))
+					return false
+				}
+				if sentAt.Before(deadline) {
+					failMsg = fmt.Sprintf("step %d (%s): premature firing at +%s before 60s hold deadline (sent)", step, phase, sentAt.Sub(activeSince))
+					return false
+				}
+				for _, q := range queueCopy {
+					if q.At.Before(deadline) {
+						failMsg = fmt.Sprintf("step %d (%s): premature firing at +%s before 60s hold deadline (queue)", step, phase, q.At.Sub(activeSince))
+						return false
+					}
+				}
+				for _, l := range logCopy {
+					if l.At.Before(deadline) {
+						failMsg = fmt.Sprintf("step %d (%s): premature firing at +%s before 60s hold deadline (log)", step, phase, l.At.Sub(activeSince))
+						return false
+					}
+				}
+				if time.Now().Before(deadline) {
+					failMsg = fmt.Sprintf("step %d (%s): premature firing observed at +%s before 60s hold deadline", step, phase, time.Since(activeSince))
+					return false
+				}
+				firstFireAt = sentAt
+				hasFired = true
+				hasActive = false
+				return true
+			}
 
 			for i, in := range inputs {
 				time.Sleep(in.advance)
 				synctest.Wait()
 
-				// Check if a legitimately held timer expired during sleep.
-				w.mu.Lock()
-				if len(w.queue) > 0 {
-					fired = true
-				}
-				w.mu.Unlock()
-				if hasActive && time.Since(activeSince) >= time.Minute {
-					hasActive = false
+				// Record and validate any firing timestamp before updating latch state.
+				if !checkFiring(i, "after-sleep", true) {
+					return
 				}
 
 				var attrs map[string]any
@@ -282,7 +336,6 @@ func TestWatchBoundsAndHoldCancellationProperty(t *testing.T) {
 
 				w.mu.Lock()
 				timerNow := w.timers[key]
-				queueLen := len(w.queue)
 				w.mu.Unlock()
 
 				// Property 2: whenever the current state is untargeted or fails numeric bounds,
@@ -291,7 +344,7 @@ func TestWatchBoundsAndHoldCancellationProperty(t *testing.T) {
 					failMsg = fmt.Sprintf("step %d: timer still active after non-matching state raw=%q hasClass=%v", i, in.raw, in.hasClass)
 					return
 				}
-				if expectedMatch && !hasActive && !fired {
+				if expectedMatch && !hasActive && !hasFired {
 					if timerNow != nil {
 						hasActive = true
 						activeSince = time.Now()
@@ -299,8 +352,8 @@ func TestWatchBoundsAndHoldCancellationProperty(t *testing.T) {
 				} else if !expectedMatch {
 					hasActive = false
 				}
-				if queueLen > 0 && !fired && hasActive && time.Since(activeSince) < time.Minute {
-					failMsg = fmt.Sprintf("step %d: premature firing before 60s hold elapsed", i)
+				// Property 3: a 60s hold rule must never fire synchronously on change or before its deadline.
+				if !checkFiring(i, "after-change", false) {
 					return
 				}
 
@@ -311,6 +364,7 @@ func TestWatchBoundsAndHoldCancellationProperty(t *testing.T) {
 			w.mu.Lock()
 			w.stopTimersLocked()
 			w.mu.Unlock()
+			w.wg.Wait()
 		})
 		if failMsg != "" {
 			rt.Fatal(failMsg)
