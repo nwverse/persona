@@ -20,6 +20,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import persona.core.contracts.generated.CollaborationRoleSlug
+import persona.core.contracts.generated.CoreTaskNeeds
+import persona.core.contracts.generated.CoreTaskPhase
 import persona.core.contracts.generated.RolePipelineStageKind
 import persona.core.contracts.generated.RolePipelineSummary
 import persona.core.contracts.generated.TodoDecisionOption
@@ -407,6 +409,16 @@ data class Todo(
     /** Owning direction conversation (`direction_id`) and effective direction (`effective_direction_id`); null when unset. */
     @SerialName("direction_id") val directionId: String? = null,
     @SerialName("effective_direction_id") val effectiveDirectionId: String? = null,
+    /** Task-level conversation link (`conversation_id`); null when unset or on older hubs. */
+    @SerialName("conversation_id") val conversationId: String? = null,
+    /** Server-owned decision freshness group (`current` or `recheck`); null on older hubs. */
+    val freshness: String? = null,
+    /** Core task phase (`phase` on a summary row); null on older hubs and for to-do-only rows. */
+    val phase: CoreTaskPhase? = null,
+    /** What a `needs_you` task asks of the owner (`needs`); null when absent or on older hubs. */
+    val needs: CoreTaskNeeds? = null,
+    /** Whether the task currently has an open ask awaiting the owner (`ask_pending`); null on older hubs. */
+    @SerialName("ask_pending") val askPending: Boolean? = null,
 ) {
     val isDone: Boolean get() = doneAt != null
     /** Closed by cancellation, including the legacy supervision-only representation; never counted as completed (#5732). */
@@ -449,6 +461,13 @@ sealed interface TodoDue {
     data class At(val at: Instant) : TodoDue
     data class Day(val day: LocalDate) : TodoDue
 }
+
+/**
+ * The last instant of [day] in [zone]: one second before the next calendar day starts there. Subtracting from next
+ * midnight (rather than adding 24 hours) keeps the correct wall-clock end across a DST transition.
+ */
+fun LocalDate.endOfDayInstant(zone: ZoneId): Instant =
+    plusDays(1).atStartOfDay(zone).toInstant().minusSeconds(1)
 
 /**
  * A to-do's due date, reminder and priority as the detail page sets them together (#4636, iOS `TodoPlanChange`,
@@ -565,6 +584,8 @@ data class TodoAsk(
     val card: PendingCard? = null,
     /** Optional visual evidence (screenshots, metrics, links) shown on decision cards (#38512). */
     @SerialName("visual_evidence") val visualEvidence: DecisionVisualEvidence? = null,
+    /** The conversation an ephemeral `todo_ask_*` question came from; null on ordinary asks and older hubs. */
+    @SerialName("ask_conversation") val askConversation: String? = null,
 ) {
     /** True when any decision option grants or switches execution permissions and requires full confirmation. */
     val hasExecutionOffer: Boolean

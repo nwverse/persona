@@ -1067,8 +1067,8 @@ final class AppModel {
         #endif
         personas = store ?? PersonaStore()
         appearance = AppearanceStore(
-            style: AppStyle.current,
-            onStyleChange: { AppStyle.current = $0 }
+            style: StyleDispatch.currentStyle,
+            onStyleChange: { StyleDispatch.currentStyle = $0 }
         )
         RetiredPreferences.clear(from: .standard)
         Task.detached(priority: .utility) { LarkAttachment.staging.sweep() }
@@ -1369,7 +1369,7 @@ final class AppModel {
 
     /// A merged page can carry unchanged rows from other managers. Only a
     /// change to this exact key supersedes its outstanding detail request.
-    func invalidateDetails(on ref: MachineRef, from previous: [Session], to rows: [Session]) {
+    func invalidateDetails(on ref: MachineRef, from previous: [Session], to rows: [Session], summaries: Bool = false) {
         if let key = resolvingLink, key.machineRef == ref, rows.contains(where: { $0.key == key }) {
             resolvingLink = nil
         }
@@ -1377,6 +1377,9 @@ final class AppModel {
             if previous.first(where: { $0.key == key }) != rows.first(where: { $0.key == key }) {
                 read.listGeneration &+= 1
                 detailAt[key] = nil
+                if summaries, read.gate.isRunning, read.gate.waiting == .none {
+                    _ = read.gate.start(nil)
+                }
             }
         }
     }
@@ -1474,11 +1477,6 @@ final class AppModel {
     /// The agents waiting for the user at each assistant of each hub group, by group then manager id
     /// (`AssistantBadges.waiting`): counted with the tab badges, set only when a number changes.
     var assistantWaitingByGroup: [String: [String: Int]] = [:]
-    /// The agents waiting for the user at each assistant of the hub-level group's hub, by manager id.
-    var assistantWaiting: [String: Int] {
-        guard let group = hub?.group else { return [:] }
-        return assistantWaitingByGroup[group] ?? [:]
-    }
     /// The hub-level hub's sessions in Needs You, every assistant's, as last read from a hub with bounded lists
     /// (`readNeedsYou`); nil until read, or where the app's own lists are whole.
     @ObservationIgnored var needsYou: (group: String, rows: [Session])?
@@ -1669,6 +1667,7 @@ final class AppModel {
         // Paths whose lookup failed while the hub was unreachable are looked up again (#4352).
         filePresence.reconnected(group: group)
         let mine = subscribed.filter { $0.group == group }
+        refreshHeldSessionDetails(group)
         // Updating… until the open chats' backlog and the pending interactions are in (ConnectionStatus); nothing when
         // resumed (an empty catch-up only lets the outbox go).
         connection.startCatchUp(group, plan.refetch ? [Self.interactionsPart(group)] + mine.map(Self.catchUpPart) : [])
@@ -1825,6 +1824,7 @@ final class AppModel {
 
     func landDeletedConversation(_ key: SessionKey, fallback: SessionKey? = nil) {
         guard deletedConversations.insert(key).inserted else { return }
+        itemsETagCache.invalidate(key)
         let ref = key.machineRef
         if let pending = pendingSessions[ref] {
             pendingSessions[ref] = pending.filter { $0.key != key }
@@ -1944,7 +1944,8 @@ final class AppModel {
     /// update once for the lot, and only when a list really changed; the notifications, the watch and the chats kept
     /// current in the background (`AgentSync`) follow them. The one place the lists land (msg-render's SessionStore
     /// replaces its inside, docs/apple/ios-state.md).
-    func applySessions(_ byMachine: [MachineRef: [Session]], complete: Bool = true, observeAgentSwitch: Bool = true) {
+    func applySessions(_ byMachine: [MachineRef: [Session]], complete: Bool = true, observeAgentSwitch: Bool = true,
+                       summaries: Bool = false) {
         let sanitized = byMachine.mapValues { keepingUndeletedConversations($0) }
         if complete { reconcileHeldRetries(sanitized) }
         let marksBefore = seenOutbox.marks.count
@@ -1955,7 +1956,7 @@ final class AppModel {
         for (machineID, list) in byMachine {
             let old = lists[machineID] ?? []
             guard old != list else { continue } // the same rows again: no transition, nothing new for AgentSync (#4683)
-            invalidateDetails(on: machineID, from: old, to: list)
+            invalidateDetails(on: machineID, from: old, to: list, summaries: summaries)
             lists[machineID] = list
             olds.append((old, list))
         }
@@ -3168,6 +3169,8 @@ final class AppModel {
     @ObservationIgnored var itemsLoadGenerations: [SessionKey: Int] = [:]
     @ObservationIgnored var itemsAutoRetryTasks: [SessionKey: (id: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored var itemsRetryAttempts: [SessionKey: Int] = [:]
+    /// Bounded per-session ETag cache for conditional `GET /items` (`If-None-Match` / `304 Not Modified`).
+    @ObservationIgnored var itemsETagCache = ItemsETagCache()
     /// Test override for retry backoff durations (`ItemsAutoRetryPolicy.delaysSeconds` in production).
     @ObservationIgnored var itemsRetryDelaysForTests: [TimeInterval]? = nil
     @ObservationIgnored var unfolding: [String: Task<[Item], Error>] = [:]

@@ -1575,17 +1575,18 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if !background {
 			waitBacklogHint = s.supervisorBacklogHintOnWait(ctx, self, t.ID, reviewNeedsUser)
 		}
-		briefingOn, phone := false, false
+		briefingOn, pushNotice := false, ""
 		if held {
 			briefingOn = !s.briefingDue(ctx, time.Now()).IsZero()
 		} else {
-			var err error
-			if phone, err = s.pushDecisionErr(ctx, t.ID); err != nil || phone && s.attentionMode().HoldsDecisions(ctx) {
+			receipt, err := s.pushDecisionErr(ctx, t.ID)
+			pushNotice = pushgrade.DecisionPushNotice(receipt, err)
+			if err != nil || receipt != nil && s.attentionMode().HoldsDecisions(ctx) {
 				s.accept.Unpushed(ctx, t.ID, conclusion.AskedAt)
 			}
 		}
 		return supervisepure.NeedsUserReviewReply(t.ID, deadlineStr, permconfirm.NoDefaultReason(decision.Options, decision.Recommend, decision.WhyOwner), directionwake.NoWaitReason(notHeld, decisionDeadline, !acceptance.NeverDefault(decision.WhyOwner) && grantsByPress(decision.Options, decision.Recommend)), waitBacklogHint, visualNotice,
-			reversible, grantsByPress(decision.Options, decision.Recommend), over, overSafetyCap, held, briefingOn, heldMainTold, phone, carded, conclusion.Recommend != "", background,
+			reversible, grantsByPress(decision.Options, decision.Recommend), over, overSafetyCap, held, briefingOn, heldMainTold, pushNotice, carded, conclusion.Recommend != "", background,
 			overCount, reworkCap, maxTotalReworkRounds), nil
 	case reviewParked:
 		if !ledgerChanged {
@@ -2020,7 +2021,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 // by the review when it accepted the work and cancelled when not. It only sets those four fields; storing the row and
 // what follows a close stay with reviewDoneTodoLocked.
 func reviewClose(row *db.TodoRow, reason string, accepted bool, at time.Time) {
-	row.DoneAt, row.DoneBy, row.DoneReason, row.UpdatedAt = &at, db.DoneByReview, reason, at
+	row.DoneAt, row.DoneBy, row.DoneReason, row.StartError, row.UpdatedAt = &at, db.DoneByReview, reason, "", at
 	if !accepted {
 		row.DoneBy = db.DoneByCancelled
 	}

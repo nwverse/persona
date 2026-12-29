@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS messages (
   type TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', at REAL NOT NULL DEFAULT 0,
   root TEXT NOT NULL DEFAULT '', parent TEXT NOT NULL DEFAULT '', at_me INTEGER NOT NULL DEFAULT 0,
   media TEXT NOT NULL DEFAULT '[]', mentions TEXT NOT NULL DEFAULT '[]', markdown TEXT NOT NULL DEFAULT '',
-  in_topic INTEGER NOT NULL DEFAULT 0);
+  parts TEXT NOT NULL DEFAULT '[]', in_topic INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat, position);
 CREATE INDEX IF NOT EXISTS messages_topic ON messages (chat, root) WHERE root NOT IN ('', '0');
 CREATE TABLE IF NOT EXISTS names (id TEXT PRIMARY KEY, name TEXT NOT NULL);
@@ -127,6 +127,9 @@ class Store:
         # Older messages have no verified safe Markdown representation and keep their original plain-text display.
         if "markdown" not in columns:
             self._db.execute("ALTER TABLE messages ADD COLUMN markdown TEXT NOT NULL DEFAULT ''")
+        # Older messages carry no structured Persona Message parts and keep their plain-text display.
+        if "parts" not in columns:
+            self._db.execute("ALTER TABLE messages ADD COLUMN parts TEXT NOT NULL DEFAULT '[]'")
         # Older messages have no explicit thread-membership signal; treat them as non-topic unless normalized with one.
         if "in_topic" not in columns:
             self._db.execute("ALTER TABLE messages ADD COLUMN in_topic INTEGER NOT NULL DEFAULT 0")
@@ -187,13 +190,14 @@ class Store:
         deleted = 1 if m.get("deleted") else 0
         inserted = self._do(
             "INSERT OR IGNORE INTO messages (id, chat, position, sender, sender_name, mine, type, text, at, root, parent,"
-            " at_me, at_all, sender_type, recalled, deleted, media, mentions, markdown, in_topic, history_only)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " at_me, at_all, sender_type, recalled, deleted, media, mentions, markdown, parts, in_topic, history_only)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             m["id"], m["chat"], m.get("position") or 0, m.get("sender") or "", sender_name, 1 if mine else 0,
             m.get("type") or "", m.get("text") or "", m.get("at") or 0, m.get("root") or "", m.get("parent") or "",
             1 if m.get("at_me") else 0, 1 if m.get("at_all") else 0, m.get("sender_type") or "",
             recalled, deleted, json.dumps(m.get("media") or [], ensure_ascii=False),
             json.dumps(m.get("mentions") or [], ensure_ascii=False), m.get("markdown") or "",
+            json.dumps(m.get("parts") or [], ensure_ascii=False),
             1 if m.get("in_topic") else 0, int(history_only)) > 0
         if not inserted and (recalled or deleted):
             self._do("UPDATE messages SET recalled = MAX(recalled, ?), deleted = MAX(deleted, ?) WHERE id = ?",
@@ -207,7 +211,8 @@ class Store:
         self._do("UPDATE messages SET deleted = 1 WHERE id = ?", str(msg_id))
 
     def update_message_text(self, msg_id, text):
-        self._do("UPDATE messages SET text = ? WHERE id = ?", str(text), str(msg_id))
+        # Edited text no longer matches parsed POST parts or its Markdown rendering; rebuild from text.
+        self._do("UPDATE messages SET text = ?, markdown = '', parts = '[]' WHERE id = ?", str(text), str(msg_id))
 
     def repair_card(self, m, previous):
         self._do("UPDATE messages SET text=? WHERE chat=? AND id=? AND position=? AND type='CARD' AND text=?",
@@ -333,6 +338,73 @@ class Store:
             where, args = "chat = ? AND position < ?", [chat, before]
         rows = self._all("SELECT * FROM messages WHERE %s ORDER BY position DESC, at DESC, seq DESC LIMIT ?" % where, *args, limit)
         return [_message(r) for r in reversed(rows)]
+
+    def read_boundary_at(self, chat, read_position):
+        """Activity time of the cached main-chat message exactly at read_position, or None when that message is
+        not cached (or it has no timestamp). An older cached message is never a boundary for newer messages."""
+        read_position = max(0, int(read_position or 0))
+        if read_position <= 0:
+            return None
+        row = self._one(
+            "SELECT at FROM messages WHERE chat = ? AND position = ?"
+            " ORDER BY at DESC, seq DESC LIMIT 1", chat, read_position)
+        if row is None:
+            return None
+        try:
+            value = float(row.get("at") or 0)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+
+    def unread_messages(self, chat, read_position, unread, limit):
+        """Up to limit newest unread non-system incoming messages of chat (never the signed-in user's own), oldest first.
+
+        With a known read position, main-chat messages after it count. Topic replies all share one non-positive
+        position (see inbox_topics), so the main-chat read position cannot order them: they count when their
+        activity time (at) is newer than the cached main-chat message at read_position. When that exact boundary
+        is not cached, the newest max(unread, 0) topic replies count instead while unread is positive. Without
+        any read position, unread activity is the newest max(unread, 0) non-system messages by activity time,
+        topic replies included."""
+        read_position = max(0, int(read_position or 0))
+        unread = max(0, int(unread or 0))
+        limit = max(1, int(limit or 1))
+        if read_position > 0:
+            main = self._all(
+                "SELECT * FROM messages WHERE chat = ? AND position > ? AND type != 'SYSTEM' AND mine = 0"
+                " ORDER BY at DESC, position DESC, seq DESC LIMIT ?", chat, read_position, limit)
+            boundary = self.read_boundary_at(chat, read_position)
+            if boundary is not None:
+                topic = self._all(
+                    "SELECT * FROM messages WHERE chat = ? AND position <= 0 AND type != 'SYSTEM' AND mine = 0 AND at > ?"
+                    " ORDER BY at DESC, seq DESC LIMIT ?", chat, boundary, limit)
+            elif unread > 0:
+                topic = self._all(
+                    "SELECT * FROM messages WHERE chat = ? AND position <= 0 AND type != 'SYSTEM' AND mine = 0"
+                    " ORDER BY at DESC, seq DESC LIMIT ?", chat, min(unread, limit))
+            else:
+                topic = []
+            merged = {}
+            for row in main + topic:
+                merged.setdefault(row["seq"], row)
+            ordered = sorted(merged.values(),
+                             key=lambda r: (r.get("at") or 0, r.get("position") or 0, r.get("seq") or 0))
+            return [_message(r) for r in ordered[-limit:]]
+        if unread > 0:
+            rows = self._all(
+                "SELECT * FROM messages WHERE chat = ? AND type != 'SYSTEM' AND mine = 0"
+                " ORDER BY at DESC, seq DESC, position DESC LIMIT ?", chat, min(unread, limit))
+            return [_message(r) for r in reversed(rows)]
+        return []
+
+    def cached_positions(self, chat, lo, hi):
+        """Main-chat positions in [lo, hi] that have a cached message of chat."""
+        lo, hi = int(lo or 0), int(hi or 0)
+        if hi < lo:
+            return set()
+        rows = self._all(
+            "SELECT DISTINCT position FROM messages WHERE chat = ? AND position >= ? AND position <= ?",
+            chat, lo, hi)
+        return {r["position"] for r in rows}
 
     def inbox_topics(self, chat, since, limit):
         """Recent group messages partitioned by topic, with the empty key for chat-level traffic."""
@@ -531,6 +603,11 @@ def _message(row):
     row = dict(row)
     row["media"] = json.loads(row.get("media") or "[]")
     row["mentions"] = json.loads(row.get("mentions") or "[]")
+    try:
+        parts = json.loads(row.get("parts") or "[]")
+    except (TypeError, ValueError):
+        parts = []
+    row["parts"] = parts if isinstance(parts, list) else []
     row["mine"] = bool(row.get("mine"))
     row["at_me"] = bool(row.get("at_me"))
     row["at_all"] = bool(row.get("at_all"))

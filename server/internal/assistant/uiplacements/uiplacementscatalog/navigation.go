@@ -180,6 +180,7 @@ func navigationRegionDecls() []regionDecl {
 			id: "core/navigation.sidebar-footer", domain: "navigation", countRule: CountRuleNone,
 			entries: []entryDecl{
 				webEntry("core/navigation.sidebar-spaces", pinned).webVariant("icon-label"),
+				iosAdopted(hostedEntry("core/navigation.sidebar-new-space", hidden, "ios"), pinned),
 				webEntry("core/navigation.sidebar-usage", pinned).webVariant("summary"),
 			},
 		},
@@ -229,6 +230,14 @@ func navigationRegionDecls() []regionDecl {
 			id: "core/shell.side-workspace", domain: "navigation", countRule: CountRuleNone,
 			entries: []entryDecl{
 				webEntry("core/shell.side-workspace-new-tab", pinned),
+			},
+		},
+		{
+			id: "core/navigation.page-pin", domain: "navigation", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/navigation.pin-to-sidebar", pinned).
+					releasedAt("web:compact", hidden).
+					releasedAt("web:regular", hidden),
 			},
 		},
 		{

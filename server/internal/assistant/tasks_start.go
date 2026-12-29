@@ -2085,7 +2085,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 		view, err := s.continueTask(ctx, cur)
 		return view, false, err
 	}
-	failed := cur.failedStart()
+	failed := cur.failedStart() && !s.todoSuperseded(cur)
 	var st taskapp.StartClaim
 	busy := s.tasks.starts.TaskStartOnWay(todoID)
 	if failed {
@@ -2671,6 +2671,7 @@ func (s *Service) prepareRolePlanStart(ctx context.Context, t *PlanTask, stage a
 	t.callerPick, t.Resolved = nil, nil
 	if stage.ReadOnly {
 		t.Readonly, t.Permission, t.Capability, t.CallerPermission = true, "plan", "readonly", nil
+		_ = s.enforceReadonlyRole(ctx, t, map[string]rolePolicyLookup{}) // it refuses only writable work
 	}
 	if stage.Worktree && !t.usesPreparedWorkspace() && (t.Workspace == nil || t.Workspace.Mode != workspaceNew) {
 		t.Workspace = &TaskWorkspace{Mode: workspaceNew}

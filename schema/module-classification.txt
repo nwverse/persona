@@ -861,6 +861,7 @@ go server/internal/hub/files/archivehttp core
 go server/internal/hub/files/archivehttp/archivetest core
 go server/internal/hub/files/downloadtest core
 go server/internal/hub/files/servemime core
+go server/internal/hub/files/uploadstream core
 go server/internal/hub/httpauth core
 go server/internal/hub/httpauth/healthstatus core
 go server/internal/hub/hubttft core
@@ -869,6 +870,7 @@ go server/internal/hub/inboxdelta/deltatest core
 go server/internal/hub/jsoncut core
 go server/internal/hub/lookupload core
 go server/internal/hub/machinecards core
+go server/internal/hub/machinecards/assignment core
 go server/internal/hub/machinecards/keptentry core
 go server/internal/hub/machineremove core
 go server/internal/hub/peercount core
@@ -1045,6 +1047,7 @@ go server/internal/node/assistant/tuisubmit core
 go server/internal/node/assistant/tuisubmit/tuisubmittest core
 go server/internal/node/assistant/turnend core
 go server/internal/node/assistantrecovery core
+go server/internal/node/botmuxcursortest core
 go server/internal/node/checkpointrewind core
 go server/internal/node/clipshare core
 go server/internal/node/codexapptest core
@@ -1100,6 +1103,7 @@ go server/internal/node/peerrelaytest core
 go server/internal/node/planstarttest core
 go server/internal/node/preview/local core
 go server/internal/node/resident core
+go server/internal/node/resident/update core
 go server/internal/node/resumesignintest core
 go server/internal/node/rewindtest core
 go server/internal/node/runtimeextras core
@@ -1328,6 +1332,7 @@ apple apple/Persona/Views/Knowledge knowledge-ui
 apple apple/Persona/Views/Mail mail
 apple apple/Packages/BeautifulUI appearance-styles
 apple apple/Packages/PersonaAgentSwitch core
+apple apple/Packages/PersonaClientInfo core
 apple apple/Packages/PersonaCore core
 apple apple/Packages/PersonaInputKit core
 apple apple/Packages/PersonaIntegrations core

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
@@ -189,8 +190,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if in.Readonly != nil {
-		if err := json.Unmarshal(in.Readonly, &in.ReadonlyMode); err != nil || !validReadonlyMode(in.ReadonlyMode) {
-			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_readonly_mode"))
+		if err := settings.ReadReadonlyMode(in.Readonly, &in.ReadonlyMode); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
 		if !s.explicitSettingsTarget(w, r) {
@@ -309,7 +310,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	machine := before.MachineID
 	if in.MachineID != "" {
-		if _, ok := s.device(ctx, in.MachineID); !ok {
+		if _, ok := s.device(devicelist.Live(ctx), in.MachineID); !ok {
 			apierr.Write(w, http.StatusBadRequest, errors.New("unknown machine"))
 			return
 		}
@@ -755,8 +756,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.MinutesDays != nil {
 			v.MinutesDays = in.MinutesDays
 		}
+		// kb_topics is accepted on PUT for rolling-upgrade compatibility with older clients, but topic curation stays always on.
 		settings.ApplyOptionalBools(
-			settings.CopyBool(&v.KBTopics, in.KBTopics),
 			settings.CopyBool(&v.Dashboards, in.Dashboards),
 			settings.CopyBool(&v.MainBackgroundHoldsTurn, in.MainBackgroundHoldsTurn),
 			settings.CopyBool(&v.MainBackgroundToNotifications, in.MainBackgroundToNotifications),

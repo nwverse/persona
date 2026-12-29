@@ -251,6 +251,26 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
       ],
     },
   },
+  "core/conversation.nav-rail-bucket": {
+    "web:compact": {
+      region_id: "core/conversation.nav-rail-bucket",
+      scope: "web:compact",
+      count_rule: "none",
+      entries: [
+        { id: "core/conversation.nav-rail-bucket-jump", visibility: "pinned" },
+        { id: "core/conversation.nav-rail-bucket-retry", visibility: "pinned" },
+      ],
+    },
+    "web:regular": {
+      region_id: "core/conversation.nav-rail-bucket",
+      scope: "web:regular",
+      count_rule: "none",
+      entries: [
+        { id: "core/conversation.nav-rail-bucket-jump", visibility: "pinned" },
+        { id: "core/conversation.nav-rail-bucket-retry", visibility: "pinned" },
+      ],
+    },
+  },
   "core/conversation.checkpoint-fork": {
     "web:compact": {
       region_id: "core/conversation.checkpoint-fork",
@@ -972,6 +992,24 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
       count_rule: "none",
       entries: [
         { id: "core/shell.side-workspace-new-tab", visibility: "pinned" },
+      ],
+    },
+  },
+  "core/navigation.page-pin": {
+    "web:compact": {
+      region_id: "core/navigation.page-pin",
+      scope: "web:compact",
+      count_rule: "none",
+      entries: [
+        { id: "core/navigation.pin-to-sidebar", visibility: "hidden" },
+      ],
+    },
+    "web:regular": {
+      region_id: "core/navigation.page-pin",
+      scope: "web:regular",
+      count_rule: "none",
+      entries: [
+        { id: "core/navigation.pin-to-sidebar", visibility: "hidden" },
       ],
     },
   },

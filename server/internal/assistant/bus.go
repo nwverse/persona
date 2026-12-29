@@ -165,6 +165,7 @@ func (b *BusHub) CallRing(ctx context.Context, c assistantwire.CallRing) (assist
 }
 
 type busEvent struct {
+	end    *endObservation
 	name   string
 	params json.RawMessage
 	conn   uint64 // the connection it came on (BusHub.conns as it was read)
@@ -254,6 +255,7 @@ func NewBusHub(o BusOptions) *BusHub {
 			b.sourceMu.Unlock()
 			if svc := b.service(); svc != nil {
 				svc.phoneKept.Reconnected() // the phones may have changed while the hub was away (#40169)
+				svc.invalidateDevicesList()
 			}
 			return func(event string, params json.RawMessage) {
 				// Credential revocation goes to both managers and can write to their stores.
@@ -587,6 +589,7 @@ func (b *BusHub) afterHelloStageB(ctx context.Context, conn uint64, svc *Service
 	reported.seal()
 	b.status.AfterHello(ctx, liveStatus)
 	if svc != nil {
+		svc.pubMu.sender.Reset()
 		svc.workReconnected() // turns that ended while it was away are looked for at the next tick (agents_work.go)
 		go func() {
 			if b.client.Wait(ctx) == nil && conn == b.conns.Load() {
@@ -602,7 +605,7 @@ func (b *BusHub) afterHelloStageB(ctx context.Context, conn uint64, svc *Service
 		}()
 		go svc.channelsReconnected(context.WithoutCancel(ctx))
 		go svc.kernel.Helloed(context.WithoutCancel(ctx))
-		if h.SessionsPatch {
+		if h.SessionsPatch || h.ArchivedPatch {
 			svc.fleet.sentMu.Lock()
 			svc.fleet.sent.Reset()
 			svc.fleet.sentMu.Unlock()
@@ -666,6 +669,8 @@ func (b *BusHub) mergeHello(ctx context.Context, s *Service, h Hello, reconnect 
 		keep()
 		return h, changes
 	}
+	s.phoneKept.SetEventDriven(h.CacheInvalidationEvents)
+	s.devicesList.SetEventDriven(h.CacheInvalidationEvents)
 	if reconnect && b.keptConn == 0 {
 		s.prefs.profile.Invalidate(nil)
 	} else {
@@ -1413,6 +1418,8 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 			return err
 		}
 		if p.ID != "" {
+			s.phoneKept.Invalidate()
+			s.invalidateDevicesList()
 			s.keptMessages().CredentialRevoked(ctx, p.ID)
 			if b.opts.Devices != nil {
 				b.opts.Devices.Event(ev.name, ev.params)
@@ -1448,7 +1455,12 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		if err := decode(&p); err != nil {
 			return err
 		}
-		go s.TurnEnded(ctx, p)
+		if ev.end != nil {
+			obs := *ev.end
+			obs.machine = p.MachineID
+			ctx = context.WithValue(ctx, endObservationKey{}, obs)
+		}
+		go s.TurnEnded(s.observeEnd(ctx, p.MachineID, time.Now()), p)
 	case assistantwire.EventSessionsChanged:
 		var p DeviceSessions
 		if err := decode(&p); err != nil {
@@ -1525,7 +1537,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		if ev.conn == 0 || ev.conn == b.conns.Load() {
 			go s.Resync(ctx)
 		}
-	case assistantwire.EventFleetSessionsResync:
+	case assistantwire.EventFleetSessionsResync, assistantwire.EventFleetArchivedResync:
 		if ev.conn == 0 || ev.conn == b.conns.Load() {
 			s.FleetEvent(ctx, ev.name, ev.params)
 		}
