@@ -312,7 +312,10 @@ func CheckBinary(ctx context.Context, bin string, m *Manifest) error {
 }
 
 // CheckResidentBinary verifies an installed local program against the serving Hub.
-func CheckResidentBinary(ctx context.Context, bin string, hub Build) error {
+func CheckResidentBinary(ctx context.Context, bin, program string, hub Build) error {
+	if ProgramOf(bin) != program {
+		return errors.New("replacement does not match the resident node's program")
+	}
 	return checkBinary(ctx, bin, versionLine(hub.Version, hub.Channel, hub.Number), hub.Edition.Marker())
 }
 

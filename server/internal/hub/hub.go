@@ -1140,7 +1140,7 @@ func residentProgram(binDir, path string) (string, string) {
 // Only a package whose own checks match the confirmed build can replace a
 // local split node. The install never changes a service's program or wrapper.
 func prepareResidentTarget(ctx context.Context, path, program string, want update.Build) error {
-	if err := verifyResident(ctx, path, program, want); err != nil {
+	if err := update.CheckResidentBinary(ctx, path, program, want); err != nil {
 		if !update.IsDeviceFile(path) {
 			return err
 		}
@@ -1154,17 +1154,10 @@ func prepareResidentTarget(ctx context.Context, path, program string, want updat
 		if readErr != nil || strings.TrimSpace(string(version)) != want.Version {
 			return err
 		}
-		if err := verifyResident(ctx, pkg, program, want); err != nil {
+		if err := update.CheckResidentBinary(ctx, pkg, program, want); err != nil {
 			return err
 		}
 		return update.InstallPrepared(path, pkg)
 	}
 	return nil
-}
-
-func verifyResident(ctx context.Context, path, program string, want update.Build) error {
-	if update.ProgramOf(path) != program {
-		return errors.New("replacement does not match the resident node's program")
-	}
-	return update.CheckResidentBinary(ctx, path, want)
 }

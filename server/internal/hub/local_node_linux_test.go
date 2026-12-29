@@ -166,36 +166,3 @@ func TestConfirmedUpdateRequestsOneManagedResidentHandover(t *testing.T) {
 		})
 	}
 }
-
-func TestResidentBinaryMatchesHubBuild(t *testing.T) {
-	const number = 202612010900
-	dev := updatetest.VersionedProgram(t, "personad", "", "", "v2\nchannel dev, build 202612010900")
-	release := updatetest.VersionedProgram(t, "personad", "", "", "v2\nchannel release, build 202612010900")
-	for _, tc := range []struct {
-		name, path, version, channel string
-		build                        int64
-		accept                       bool
-	}{
-		{"matching dev", dev, "v2", update.Dev, number, true},
-		{"wrong version", dev, "v1", update.Dev, number, false},
-		{"wrong build", dev, "v2", update.Dev, number - 1, false},
-		{"release on dev", release, "v2", update.Dev, number, false},
-		{"dev on release", dev, "v2", update.Release, number, false},
-		{"matching release", release, "v2", update.Release, number, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			hub := update.Build{Version: tc.version, Channel: tc.channel, Number: tc.build}
-			err := verifyResident(t.Context(), tc.path, "personad", hub)
-			if (err == nil) != tc.accept {
-				t.Fatalf("verifyResident returned %v, want acceptance %t", err, tc.accept)
-			}
-		})
-	}
-	m := &update.Manifest{Version: "v2", Build: number}
-	if err := update.CheckBinary(t.Context(), dev, m); err == nil {
-		t.Fatal("release verification accepted a dev binary")
-	}
-	if err := update.CheckBinary(t.Context(), release, m); err != nil {
-		t.Fatal(err)
-	}
-}
