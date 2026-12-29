@@ -152,6 +152,30 @@ describe("routine run history loading", () => {
     expect(marks.some((mark) => mark.classList.contains("bg-field") && mark.classList.contains("text-red"))).toBe(true);
   });
 
+  it("shows a saved note independently of whether a run finished", async () => {
+    const paused = { ...run, phase: "unconfirmed", progress_saved: true, waiting_at_exit: true };
+    runsReply = () => json({ runs: [], run_states: [paused] });
+    await render();
+    const text = () => history().textContent;
+    expect(text()).toContain(t("lib-routines.status_unconfirmed"));
+    expect(text()).toContain(t("lib-routines.waited_for_reply"));
+    expect(text()).toContain(t("lib-routines.progress_saved"));
+    expect(text()).not.toContain(t("lib-routines.status_succeeded"));
+    runsReply = () => json({ runs: [{ ...run, phase: "succeeded", progress_saved: true }] });
+    await refresh();
+    expect(text()).toContain(t("lib-routines.status_succeeded"));
+    expect(text()).toContain(t("lib-routines.progress_saved"));
+    expect(text()).not.toContain(t("lib-routines.waited_for_reply"));
+
+    const reason = "Could not load the latest billing statement from the connected account.";
+    runsReply = () => json({ runs: [{ ...run, phase: "failed", status: "failed", progress_saved: true, error: reason }] });
+    await refresh();
+    const error = [...history().querySelectorAll("span")].find(e => e.textContent === reason);
+    expect(error?.classList.contains("truncate")).toBe(true);
+    expect(error?.parentElement?.classList.contains("truncate")).toBe(false);
+    expect(error?.parentElement?.textContent).toContain(t("lib-routines.progress_saved"));
+  });
+
   it("keeps receipts, working and unknown outcomes neutral and opens only the recorded chat", async () => {
     const accepted = { ...run, phase: "accepted", session_id: "original" };
     const unconfirmed = { ...accepted, phase: "unconfirmed", status: "failed", error: "Expired" };
