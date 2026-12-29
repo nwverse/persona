@@ -42,7 +42,7 @@ func newOrcaCloseFixture(t *testing.T) orcaCloseFixture {
 		t.Fatal(err)
 	}
 	pane := created.Pane.String()
-	n.putAgentState(ctx, h, sidA, sessionState{Pane: pane, Cwd: cwd, Launcher: "claude"})
+	n.state.startOtherAgent(ctx, sidA, n.resolveAlias, startPlaceOf(ctx, h, pane, sidA), "claude", cwd, "", "", false)
 	n.bindPane(pane, sidA)
 	st, _ := n.state.get(sidA)
 	if st.OrcaTerminal == nil || mark.pane != pane {
@@ -266,7 +266,7 @@ func TestOrcaRekeyedTerminalNeedsLiveProof(t *testing.T) {
 func TestOrcaCloseDoesNotUseCachedLiveAgentAfterExit(t *testing.T) {
 	f := newOrcaCloseFixture(t)
 	f.n.mu.Lock()
-	seedLiveAgentLocked(f.n, sidA, host.Agent{PaneID: f.owner.Pane, Agent: "claude", AgentStatus: proto.StatusIdle})
+	seedLiveAgent(f.n, sidA, host.Agent{PaneID: f.owner.Pane, Agent: "claude", AgentStatus: proto.StatusIdle})
 	f.n.mu.Unlock()
 	if _, err := request(t, f.n, "session.close", map[string]any{"session_id": sidA}); err != nil {
 		t.Fatal(err)

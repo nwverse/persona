@@ -39,6 +39,33 @@ struct InboxStoreCacheTests {
         #expect(restored.storedCursor == nil)
     }
 
+    @Test func loadSavedDecodesCurrentRecordAndHandlesMissingOrCorruptCache() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        // Missing file returns an empty record cleanly.
+        let missing = InboxStore.loadSaved(in: folder)
+        #expect(missing.items.isEmpty && missing.cursor == nil && missing.hub == nil)
+
+        // Current Saved format decodes in one pass with cursor, hub, and owner intact.
+        let hub = try #require(URL(string: "https://hub-one.example.com"))
+        let items = [try item("current", at: 200)]
+        let saved = InboxStore.Saved(items: items, cursor: "m1.abc", hub: hub, owner: "pairing:p1")
+        StateCache.save("inbox-items", saved, in: folder)
+        await CacheWrites.drain()
+        let restored = InboxStore.loadSaved(in: folder)
+        #expect(restored.items == items)
+        #expect(restored.cursor == "m1.abc")
+        #expect(restored.hub == hub)
+        #expect(restored.owner == "pairing:p1")
+
+        // Corrupt JSON falls back to an empty record cleanly.
+        let rawFile = folder.appending(path: "inbox-items.json")
+        try Data("{not-valid-json".utf8).write(to: rawFile)
+        let corrupt = InboxStore.loadSaved(in: folder)
+        #expect(corrupt.items.isEmpty && corrupt.cursor == nil && corrupt.hub == nil)
+    }
+
     @Test func localEditsAndPendingMarksWithholdTheCursor() throws {
         let hub = try #require(URL(string: "https://hub-one.example.com"))
         let cursor = (value: "m1.clean", hub: hub)
@@ -290,5 +317,19 @@ extension InboxStoreCacheTests {
         secondReply.resume(returning: emptyDelta("m1.last"))
         await first.value
         #expect(hub.sent("GET", "/api/v1/inbox").count == 2)
+    }
+
+    @Test func reloadAlwaysRequestsAllSourcesIncludingConnectors() async throws {
+        let hub = FakeHub()
+        // First response omits cursor so the second reload exercises the ETag fallback path as well.
+        hub.on("GET", "/api/v1/inbox", json: #"{"items":[]}"#)
+        let store = InboxStore(saved: .init(items: [], cursor: nil, hub: nil), cacheFolder: nil)
+
+        await store.reload(from: hub.client).value
+        await store.reload(from: hub.client).value
+
+        let requests = hub.sent("GET", "/api/v1/inbox")
+        #expect(requests.count == 2)
+        #expect(requests.allSatisfy { $0.query["sources"] == "all" })
     }
 }

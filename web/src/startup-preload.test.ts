@@ -12,7 +12,7 @@ import { rememberHubModules } from "./core/module-hub-storage";
 import { storedKeyAlias } from "./lib/compatibility";
 import { shellFingerprint } from "./lib/new-version";
 import { assetsIn, laterIn } from "./lib/sw-routes";
-import { bootFiles, brotliCopies, BROTLI_MIN_SIZE, earlyAssistantScript, earlyCatalogBytes, EARLY_CATALOG_BUDGET, EXPORT_NAME_PLACEHOLDER, FIRST_SCREEN_LOW_ROOM, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes, HASH_PLACEHOLDER, idleImports, localeDirs, nameHashes, placeholderExportNames, placeholderHashes, preloadAfterBase, preloadScript, standalonePages, startupGaps, startupSurplus, stylesheetScript } from "./startup-preload";
+import { afterPaintFiles, bootFiles, brotliCopies, BROTLI_MIN_SIZE, chatSlotModules, earlyAssistantScript, earlyCatalogBytes, EARLY_CATALOG_BUDGET, EXPORT_NAME_PLACEHOLDER, FIRST_SCREEN_LOW_ROOM, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes, HASH_PLACEHOLDER, idleImports, localeDirs, nameHashes, placeholderExportNames, placeholderHashes, preloadAfterBase, preloadScript, standalonePages, STARTUP_AFTER_PAINT, startupGaps, startupSurplus, stylesheetScript } from "./startup-preload";
 
 const langs = localeDirs(join(__dirname, "i18n/locales"));
 
@@ -305,6 +305,26 @@ describe("inline assistant read", () => {
 });
 
 describe("startup preload script", () => {
+  it("loads no application assets, styles, fonts or early reads during native recovery", () => {
+    const sheet = { part: "assets/part.css", whole: "assets/whole.css" };
+    const write = vi.spyOn(document, "write").mockImplementation(() => {});
+    const frame = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
+    vi.stubGlobal("__personaRecovery", () => {});
+    vi.stubGlobal("fetch", vi.fn());
+    try {
+      localStorage.setItem("persona.token", "fixture");
+      new Function(preloadScript({ ...files, sheet }, { earlyAssistant: true }))();
+      new Function(stylesheetScript(sheet))();
+      new Function(fontStartupScript("assets/fonts.js"))();
+      expect(document.head.querySelector("link")).toBeNull();
+      expect(write).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(frame).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("has a catalog for every client language", () => {
     expect(Object.keys(langs).sort()).toEqual([...LANGS].sort());
     expect(files.matches).toEqual(LANG_MATCHES);
@@ -435,6 +455,102 @@ describe("files the page loads before it draws", () => {
   });
 });
 
+describe("after-paint startup chunks kept with the shell (#48635)", () => {
+  it("resolves facade chunks, coalesced bodies, transitive static JS/CSS deps, and skips already-loaded boot files", () => {
+    const loaded = new Set(["assets/app-first-1.js", "assets/entry-shared-2.js"]);
+    const chunks = [
+      { fileName: "assets/app-first-1.js", moduleIds: ["/web/src/App.tsx"], imports: [] },
+      {
+        fileName: "assets/urgent-calls-3.js",
+        facadeModuleId: "/web/src/views/assistant/urgent-calls.ts",
+        moduleIds: [],
+        imports: ["assets/chat-early-4.js"],
+      },
+      {
+        fileName: "assets/chat-early-4.js",
+        facadeModuleId: null,
+        moduleIds: ["/web/src/views/assistant/urgent-calls.ts", "/web/src/views/assistant/MainChatAgentNotice.tsx"],
+        imports: ["assets/app-first-1.js"],
+      },
+      {
+        fileName: "assets/SidebarSpaces-5.js",
+        facadeModuleId: "/web/src/views/SidebarSpaces.tsx",
+        moduleIds: ["/web/src/views/SidebarSpaces.tsx"],
+        imports: ["assets/app-first-1.js", "assets/tracks-6.js"],
+        viteMetadata: { importedCss: new Set(["assets/spaces-7.css"]) },
+      },
+      {
+        fileName: "assets/tracks-6.js",
+        facadeModuleId: null,
+        moduleIds: ["/web/src/lib/tracks.ts"],
+        imports: ["assets/entry-shared-2.js"],
+        viteMetadata: { importedCss: new Set(["assets/spaces-7.css"]) },
+      },
+      {
+        fileName: "assets/slots-8.js",
+        facadeModuleId: "/web/src/modules/voice/chat/slots.tsx",
+        moduleIds: ["/web/src/modules/voice/chat/slots.tsx"],
+        imports: ["assets/calls-9.js"],
+      },
+      {
+        fileName: "assets/calls-9.js",
+        facadeModuleId: null,
+        moduleIds: ["/web/src/modules/voice/calls.ts"],
+        imports: [],
+      },
+    ];
+    expect(
+      afterPaintFiles(
+        ["/web/src/views/assistant/urgent-calls.ts", "/web/src/views/SidebarSpaces.tsx", "/web/src/modules/voice/chat/slots.tsx"],
+        chunks,
+        loaded,
+      ),
+    ).toEqual([
+      "assets/urgent-calls-3.js",
+      "assets/chat-early-4.js",
+      "assets/SidebarSpaces-5.js",
+      "assets/spaces-7.css",
+      "assets/tracks-6.js",
+      "assets/slots-8.js",
+      "assets/calls-9.js",
+    ]);
+  });
+
+  it("throws when a declared after-paint root is missing from the bundle", () => {
+    expect(() => afterPaintFiles(["/web/src/views/Missing.tsx"], [], new Set()))
+      .toThrow("startup-preload: no chunk holds after-paint root /web/src/views/Missing.tsx");
+  });
+
+  it("lists existing `/` startup lazy entries and discovers chat-slot modules", () => {
+    expect(STARTUP_AFTER_PAINT).toEqual(expect.arrayContaining([
+      "app-after-render.ts",
+      "views/SidebarSpaces.tsx",
+      "views/assistant/urgent-calls.ts",
+      "views/assistant/MainRuntimeBadge.tsx",
+      "views/assistant/MainChatAgentNotice.tsx",
+      "views/chat/CommentMarks.tsx",
+      "views/chat/ChatNavRail.tsx",
+      "views/shell/navigation/PhoneTabBar.tsx",
+    ]));
+    for (const rel of STARTUP_AFTER_PAINT) {
+      expect(existsSync(join(__dirname, rel)), rel).toBe(true);
+    }
+    expect(chatSlotModules(join(__dirname, "modules"))).toEqual(["voice"]);
+    const dir = mkdtempSync(join(tmpdir(), "chat-slots-"));
+    try {
+      mkdirSync(join(dir, "talk"));
+      writeFileSync(join(dir, "talk", "module.ts"), 'export const talk = { id: "talk", chatSlots: ["chat.bar"] };');
+      mkdirSync(join(dir, "empty"));
+      writeFileSync(join(dir, "empty", "module.ts"), 'export const empty = { id: "empty", chatSlots: [] };');
+      mkdirSync(join(dir, "plain"));
+      writeFileSync(join(dir, "plain", "module.ts"), 'export const plain = { id: "plain" };');
+      expect(chatSlotModules(dir)).toEqual(["talk"]);
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  });
+});
+
 describe("modules' pages of their own", () => {
   it("reads each module's standalonePages, and refuses one without its standalone.tsx", () => {
     expect(standalonePages(join(__dirname, "modules"))).toEqual([{ base: "screen", module: "screen-share" }]);
@@ -460,6 +576,8 @@ it("defers the font startup module until the app has committed and had a frame t
     expect(frame).not.toHaveBeenCalled();
     root.appendChild(document.createElement("main"));
     await Promise.resolve();
+    expect(frame).not.toHaveBeenCalled();
+    window.dispatchEvent(new Event("persona-app-commit"));
     expect(frame).toHaveBeenCalledTimes(1);
     frame.mock.calls[0]![0](0);
     expect(frame).toHaveBeenCalledTimes(2);

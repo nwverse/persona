@@ -76,10 +76,6 @@ var movedClusters = []struct {
 	// codex_desktop_native_queue.go (plus codex_registry.go and codex_remote.go as callers); the package's exports are
 	// the moved cluster and are absent from the root.
 	{"node", "node/codexqueue", nil, nil},
-	// The stateless Claude/Codex/AGY ModelInvoker adapters and registry assembly (#34538) pulled off the model.run
-	// dispatch. modelrun.go is the sole root wiring and keeps the *Node model-run entry; the invoker/registry names
-	// live in modelrunreg and must not be redeclared in the root.
-	{"node", "node/modelrunreg", nil, nil},
 	// The local-extension coarse domain (W8-1b #33387) absorbs the former node/mcpcatalog micro-package whole
 	// (CacheKey/Query/Snapshots and the prepare/evict/clear path) and the former node/memoryselect micro-package
 	// (guest-only exact memory-file selection), plus the node root's clearest-boundary skill/memory/MCP/plugin pure
@@ -198,7 +194,7 @@ var movedClusters = []struct {
 	// node/goalpause into sessionexec/goalpause; W10-2g moved it to node/sessionexec/goalpause.
 	{"node", "node/sessionexec/goalpause", nil, nil},
 	// The pane bindings and the state of a Codex without a known thread (#33387) were map fields of the root's Node; the
-	// root keeps the calls, made under its lock.
+	// root keeps the calls; the book has its own lock.
 	{"node", "node/sessionexec/panes", nil, nil},
 	// Hub watch stdio-silence / transcript rendering (#30709); stdio_stop.go and node.go stay root.
 	{"node", "node/hubwatch", nil, nil},

@@ -345,7 +345,7 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	// receipts of recorded answers (todo.answer_delivery, todo_receipts.go).
 	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true, UIPlacementHubScope: h.hubID(),
 		SessionsPatch: proto.DecodeChangedSessions, IncompleteSessions: true, TodosTold: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
-		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true, UnverifiedP0Held: true}
+		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true, UnverifiedP0Held: true, LookBundles: true, SlimSnapshot: true, ArchivedPatch: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
 	}
@@ -439,7 +439,8 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 				"complete": h.devicesUpFor(from) && !h.trustUnknown(), "others": others, "apps": h.clientAppList(ctx)})
 		case assistantwire.DeviceInteractionsList:
 			list := []proto.Interaction{}
-			for _, ix := range h.pendingInteractions() {
+			cards, _ := h.reported.cards.Snapshot()
+			for _, ix := range cards {
 				// A manager reconnects authoritative operations; display copies belong only in app snapshots.
 				if ix.MirrorOf == "" && cmp.Or(ix.Manager, assistantwire.AssistantID) == from && h.cardAllowed(from, ix) {
 					list = append(list, ix)
@@ -464,7 +465,8 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			return nil, noDevice(p.Device)
 		}
 		list := []proto.Interaction{}
-		for _, ix := range h.pendingInteractions() {
+		cards, _ := h.reported.cards.Snapshot()
+		for _, ix := range cards {
 			// A manager reconnects authoritative operations; display copies belong only in app snapshots.
 			if ix.MirrorOf == "" && (ix.MachineID == "" || ix.MachineID == m.cfg.ID) && cmp.Or(ix.Manager, assistantwire.AssistantID) == from && h.cardAllowed(from, ix) {
 				list = append(list, ix)

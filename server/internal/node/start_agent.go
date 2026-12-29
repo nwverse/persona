@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -121,12 +122,11 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 	}
 	pane := created.Pane.String()
 	// Exclude existing sessions when the normal scan has to infer a Codex rollout.
-	n.mu.Lock()
-	existing := make(map[string]bool, n.panes.AgentCount())
-	for id := range n.panes.Agents() {
+	v := n.panes.View()
+	existing := make(map[string]bool, v.AgentCount())
+	for id := range v.Agents() {
 		existing[id] = true
 	}
-	n.mu.Unlock()
 	if err := n.settleShell(ctx, pane); err != nil { // the fresh shell at rest first (shellsettle.go, #2570)
 		return nil, n.startTabFailed(ctx, launch, created, ws, resume, err)
 	}
@@ -181,17 +181,15 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 		if err := n.refreshHosts(ctx); err != nil {
 			continue
 		}
-		n.mu.Lock()
 		var id string
 		var agent host.Agent
-		for candidate, a := range n.panes.Agents() {
+		for candidate, a := range n.panes.View().Agents() {
 			if a.PaneID == pane && a.Agent == kind && candidate != "" &&
 				((resume == "" && !existing[candidate]) || candidate == resume) {
 				id, agent = candidate, a
 				break
 			}
 		}
-		n.mu.Unlock()
 		if id == "" {
 			continue
 		}
@@ -204,22 +202,18 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 				continue
 			}
 		}
-		st := sessionState{Pane: pane, Launcher: launcher, Cwd: cwd, Model: model, ModelEffort: effort, StartedAt: time.Now().UTC()}
-		st.ExternalResume = resume != "" && !n.state.ownsLaunch(id)
-		if resume != "" {
-			if previous, ok := n.state.get(id); ok {
-				st.Cwd = keepSpaceCwd(previous.Cwd, st.Cwd)
-			}
-		}
-		id = n.putAgentState(ctx, launch, id, st)
+		id = n.state.startOtherAgent(ctx, id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, model, effort, resume != "")
 		if effort != "" {
 			n.noteModes(id, "", effort)
 		}
 		n.bindPane(pane, id)
 		n.namePersonaTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
-		session := n.sessionFor(id, agent)
-		session.Agent = kind
-		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, ID: id, Model: model, Effort: effort})
+		var session *proto.Session
+		panes.WriteCurrent(id, n.resolveAlias, func(id string) { // this look at the pane may be the scan that names it
+			session = n.sessionFor(id, agent)
+			session.Agent = kind
+			n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, ID: id, Model: model, Effort: effort})
+		})
 		return session, nil
 	}
 }
@@ -228,13 +222,14 @@ func (n *Node) canReclaimTimedOutStartPane(ctx context.Context, pane, kind, resu
 	_ = n.refreshHosts(ctx)
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.panes.Session(pane) != "" {
+	v := n.panes.View()
+	if v.Session(pane) != "" {
 		return false
 	}
 	if _, kept := n.keptStarts[pane]; kept {
 		return false
 	}
-	for candidate, a := range n.panes.Agents() {
+	for candidate, a := range v.Agents() {
 		if a.PaneID == pane && candidate != "" &&
 			((resume == "" && !existing[candidate]) || candidate == resume) {
 			return false

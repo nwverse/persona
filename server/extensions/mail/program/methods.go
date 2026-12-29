@@ -67,9 +67,9 @@ func (s *Service) Methods() ext.Handler {
 			raw, ok, err := s.CallJSON(ctx, p.Name, p.Args)
 			return mailwire.JSONResult{Data: raw, Available: ok}, err
 		}),
-		"actions.describe": strictMethod(false, true, func(ctx context.Context, p mailwire.Call) (mailwire.Approval, error) {
+		"actions.describe": strictMethod(false, true, func(ctx context.Context, p mailwire.Call) (describeApproval, error) {
 			ctx = i18n.With(ctx, i18n.Lang(p.Language))
-			out := mailwire.Approval{Action: wire.ConnectorAction{Name: p.Name}}
+			out := describeApproval{Approval: mailwire.Approval{Action: wire.ConnectorAction{Name: p.Name}}}
 			switch p.Name {
 			case ToolMove:
 				summary, apply, err := s.PrepareMove(ctx, p.Args)
@@ -83,6 +83,7 @@ func (s *Service) Methods() ext.Handler {
 					return out, err
 				}
 				out.Summary = portable.SendSummary(d)
+				out.Preview = sendPreviewFor(d)
 				if len(d.Attachments) > 0 {
 					out.Files = attachmentSummary(ctx, d)
 				}
@@ -158,7 +159,16 @@ func (s *Service) Methods() ext.Handler {
 		"mail.folders": strictMethod(false, true, func(ctx context.Context, p mailwire.MessageRef) ([]string, error) {
 			return s.IntakeMailboxes(ctx, p.Account.String())
 		}),
-		"mail.list": strictMethod(false, true, s.ListMessages),
+		"mail.list": strictMethod(false, true, func(ctx context.Context, p ListOptions) (*ListResult, error) {
+			res, err := s.ListMessages(ctx, p)
+			if err != nil {
+				return nil, err
+			}
+			if err := listResponseBudgetError(res, true); err != nil {
+				return nil, err
+			}
+			return res, nil
+		}),
 		"mail.message": strictMethod(false, true, func(ctx context.Context, p messageRefParams) (mailwire.Body, error) {
 			validity, err := p.validity()
 			if err != nil {

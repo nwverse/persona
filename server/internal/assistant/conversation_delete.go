@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
@@ -98,6 +100,18 @@ func (s *Service) loadDeletedConversationsCached(ctx context.Context) error {
 		}
 	}
 	return s.loadDeletedConversations(ctx)
+}
+
+// deletedConversationRows returns a copy of the deletion ledger rows, loading or refreshing the cached ledger under
+// its lock. Callers outside this file use it instead of touching the book's lock or map directly.
+func (s *Service) deletedConversationRows(ctx context.Context) ([]deletedConversation, error) {
+	b := &s.deletedConversations
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := s.loadDeletedConversations(ctx); err != nil {
+		return nil, err
+	}
+	return slices.Collect(maps.Values(b.rows)), nil
 }
 
 // deletedConversationsSnapshot returns the cached deletion ledger, loading or
@@ -339,10 +353,10 @@ func (s *Service) deleteConversationWithOptions(ctx context.Context, machine, id
 	if key := convpins.DeleteProtectionKeyForWithGroup(cfg.Main == id || s.isBackground(ctx, id), isLead, convpins.HasPin(cfg.PinnedConversations, id), isGrouped, endDirection); key != "" {
 		return false, &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), key)}
 	}
-	var d direction
+	var d directionowner.Direction
 	var loaded bool
 	if endDirection {
-		d, _, loaded = s.directionSnapshot(ctx, id)
+		d, _, loaded = s.directions().Snapshot(ctx, id)
 	}
 	endingDirection, canHandBack, err := convpins.PrepareDeleteDirection(endDirection, isLead, loaded, d.Outside != nil, d.EndedAt != nil, s.lang(ctx), errDirectionUnavailable)
 	if err != nil {

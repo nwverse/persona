@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
+	"pgregory.net/rapid"
 )
 
 func TestRedactToolTextScrubsHostPathsSSHTargetsAndSecrets(t *testing.T) {
@@ -866,4 +868,914 @@ func TestRedactToolTextBareIPv6BoundariesAndAdjacentLiterals(t *testing.T) {
 			t.Errorf("RedactToolText altered non-IPv6 text %q to %q", fixed, got)
 		}
 	}
+}
+
+func TestRedactToolTextNetipIPv6EdgeCases(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		want     string
+		leaks    []string
+		preserve []string
+	}{
+		{
+			name:     "trailing_single_colon_diagnostic",
+			input:    `64 bytes from 2001:db8::1: icmp_seq=1`,
+			want:     `64 bytes from [REDACTED_HOST]: icmp_seq=1`,
+			leaks:    []string{"2001", "db8", "::1"},
+			preserve: []string{`[REDACTED_HOST]:`, `icmp_seq=1`},
+		},
+		{
+			name:     "leading_single_colon_label",
+			input:    `host:2001:db8::1`,
+			want:     `host:[REDACTED_HOST]`,
+			leaks:    []string{"2001", "db8", "::1"},
+			preserve: []string{`host:`},
+		},
+		{
+			name:     "leading_label_and_trailing_colon",
+			input:    `host:2001:db8::1:`,
+			want:     `host:[REDACTED_HOST]:`,
+			leaks:    []string{"2001", "db8", "::1"},
+			preserve: []string{`host:`, `:`},
+		},
+		{
+			name:     "compressed_ipv6_five_digit_port",
+			input:    `2001:db8::1:54321`,
+			want:     `[REDACTED_HOST]`,
+			leaks:    []string{"2001", "db8", "::1", "54321"},
+			preserve: []string{},
+		},
+		{
+			name:     "compressed_ipv6_max_port",
+			input:    `2001:db8::1:65535`,
+			want:     `[REDACTED_HOST]`,
+			leaks:    []string{"2001", "db8", "::1", "65535"},
+			preserve: []string{},
+		},
+		{
+			name:     "nat64_ipv4_embedded_ipv6",
+			input:    `64:ff9b:0:0:0:0:192.0.2.1`,
+			want:     `[REDACTED_HOST]`,
+			leaks:    []string{"64", "ff9b", "192.0.2.1"},
+			preserve: []string{},
+		},
+		{
+			name:     "ipv4_mapped_ipv6",
+			input:    `::ffff:192.0.2.1`,
+			want:     `[REDACTED_HOST]`,
+			leaks:    []string{"ffff", "192.0.2.1"},
+			preserve: []string{},
+		},
+		{
+			name:     "label_with_ipv6_and_port",
+			input:    `peer:2001:db8::1:54321`,
+			want:     `peer:[REDACTED_HOST]`,
+			leaks:    []string{"2001", "db8", "::1", "54321"},
+			preserve: []string{`peer:`},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactToolText(tc.input)
+			if got != tc.want {
+				t.Fatalf("RedactToolText(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+			for _, leak := range tc.leaks {
+				if strings.Contains(got, leak) {
+					t.Errorf("RedactToolText leaked %q in %q", leak, got)
+				}
+			}
+			for _, keep := range tc.preserve {
+				if !strings.Contains(got, keep) {
+					t.Errorf("RedactToolText dropped %q in %q", keep, got)
+				}
+			}
+			if again := RedactToolText(got); again != got {
+				t.Fatalf("RedactToolText is not idempotent: once=%q twice=%q", got, again)
+			}
+		})
+	}
+
+	for _, fixed := range []string{
+		`failed:: check`,
+		`error:: failed`,
+		`std::bad`,
+		`cast(x::int)`,
+		`std::vector<int> v`,
+		`2026-12-29T07:50:00Z`,
+		`elapsed 12:34:56`,
+	} {
+		if got := RedactToolText(fixed); got != fixed {
+			t.Errorf("RedactToolText altered non-IPv6 text %q to %q", fixed, got)
+		}
+	}
+}
+
+func TestRedactToolTextIPv6PunctuationBracketAndPrefixEdges(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		want     string
+		leaks    []string
+		preserve []string
+	}{
+		{
+			name:     "trailing_period_ipv6",
+			input:    `Failed to connect to 2001:db8::1.`,
+			want:     `Failed to connect to [REDACTED_HOST].`,
+			leaks:    []string{"2001", "db8", "::1"},
+			preserve: []string{`[REDACTED_HOST].`, `Failed to connect to `},
+		},
+		{
+			name:     "trailing_bang_ipv6",
+			input:    `Cannot reach fe80::1!`,
+			want:     `Cannot reach [REDACTED_HOST]!`,
+			leaks:    []string{"fe80", "::1"},
+			preserve: []string{`[REDACTED_HOST]!`},
+		},
+		{
+			name:     "trailing_question_nat64",
+			input:    `connect to 64:ff9b:0:0:0:0:192.0.2.1?`,
+			want:     `connect to [REDACTED_HOST]?`,
+			leaks:    []string{"64", "ff9b", "192.0.2.1"},
+			preserve: []string{`[REDACTED_HOST]?`},
+		},
+		{
+			name:     "trailing_period_ipv6_port",
+			input:    `2001:db8::1:54321.`,
+			want:     `[REDACTED_HOST].`,
+			leaks:    []string{"2001", "db8", "::1", "54321"},
+			preserve: []string{`[REDACTED_HOST].`},
+		},
+		{
+			name:     "trailing_punctuation_and_colon",
+			input:    `connect to 2001:db8::1.:`,
+			want:     `connect to [REDACTED_HOST].:`,
+			leaks:    []string{"2001", "db8", "::1"},
+			preserve: []string{`[REDACTED_HOST].:`},
+		},
+		{
+			name:     "bracketed_zone_with_port",
+			input:    `[fe80::1%eth0]:54321`,
+			want:     `[REDACTED_HOST]`,
+			leaks:    []string{"fe80", "eth0", "54321"},
+			preserve: []string{},
+		},
+		{
+			name:     "bracketed_ipv4_mapped_with_port",
+			input:    `[::ffff:192.0.2.1]:54321`,
+			want:     `[REDACTED_HOST]`,
+			leaks:    []string{"ffff", "192.0.2.1", "54321"},
+			preserve: []string{},
+		},
+		{
+			name:     "bracketed_nat64_with_port",
+			input:    `[64:ff9b:0:0:0:0:192.0.2.1]:54321`,
+			want:     `[REDACTED_HOST]`,
+			leaks:    []string{"64", "ff9b", "192.0.2.1", "54321"},
+			preserve: []string{},
+		},
+		{
+			name:     "bracketed_zone_without_port",
+			input:    `connect to [fe80::1%eth0] now`,
+			want:     `connect to [REDACTED_HOST] now`,
+			leaks:    []string{"fe80", "eth0"},
+			preserve: []string{`connect to `, ` now`},
+		},
+		{
+			name:     "multi_label_prefix",
+			input:    `error:host:2001:db8::1`,
+			want:     `error:host:[REDACTED_HOST]`,
+			leaks:    []string{"2001", "db8", "::1"},
+			preserve: []string{`error:host:`},
+		},
+		{
+			name:     "multi_label_prefix_with_period",
+			input:    `error:host:2001:db8::1.`,
+			want:     `error:host:[REDACTED_HOST].`,
+			leaks:    []string{"2001", "db8", "::1"},
+			preserve: []string{`error:host:`, `[REDACTED_HOST].`},
+		},
+		{
+			name:     "three_label_prefix",
+			input:    `x:y:z:2001:db8::1`,
+			want:     `x:y:z:[REDACTED_HOST]`,
+			leaks:    []string{"2001", "db8", "::1"},
+			preserve: []string{`x:y:z:`},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactToolText(tc.input)
+			if got != tc.want {
+				t.Fatalf("RedactToolText(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+			for _, leak := range tc.leaks {
+				if strings.Contains(got, leak) {
+					t.Errorf("RedactToolText leaked %q in %q", leak, got)
+				}
+			}
+			for _, keep := range tc.preserve {
+				if !strings.Contains(got, keep) {
+					t.Errorf("RedactToolText dropped %q in %q", keep, got)
+				}
+			}
+			if again := RedactToolText(got); again != got {
+				t.Fatalf("RedactToolText is not idempotent: once=%q twice=%q", got, again)
+			}
+		})
+	}
+
+	for _, fixed := range []string{
+		`failed:: check`,
+		`error:: failed`,
+		`std::bad`,
+		`cast(x::int)`,
+		`2026-12-29T07:50:00Z`,
+	} {
+		if got := RedactToolText(fixed); got != fixed {
+			t.Errorf("RedactToolText altered non-IPv6 text %q to %q", fixed, got)
+		}
+	}
+}
+
+func TestRedactToolTextIPv6DelimiterWhitelistAndPortOverflow(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		want     string
+		leaks    []string
+		preserve []string
+	}{
+		{
+			name:     "backtick_wrapped_ipv6",
+			input:    "`2001:db8::1`",
+			want:     "`[REDACTED_HOST]`",
+			leaks:    []string{"2001", "db8", "::1"},
+			preserve: []string{"`[REDACTED_HOST]`"},
+		},
+		{
+			name:     "markdown_star_wrapped_ipv6",
+			input:    `**2001:db8::1**`,
+			want:     `**[REDACTED_HOST]**`,
+			leaks:    []string{"2001", "db8", "::1"},
+			preserve: []string{`**[REDACTED_HOST]**`},
+		},
+		{
+			name:     "tilde_wrapped_ipv6",
+			input:    `~fe80::1~`,
+			want:     `~[REDACTED_HOST]~`,
+			leaks:    []string{"fe80", "::1"},
+			preserve: []string{`~[REDACTED_HOST]~`},
+		},
+		{
+			name:     "backtick_wrapped_ipv6_with_period",
+			input:    "`2001:db8::1.`",
+			want:     "`[REDACTED_HOST].`",
+			leaks:    []string{"2001", "db8", "::1"},
+			preserve: []string{"`[REDACTED_HOST].`"},
+		},
+		{
+			name:     "full_ipv6_port_overflow_70000",
+			input:    `2001:db8:0:0:0:0:0:1:70000`,
+			want:     `[REDACTED_HOST]:70000`,
+			leaks:    []string{"2001", "db8", "0:0:0:0"},
+			preserve: []string{`[REDACTED_HOST]:70000`},
+		},
+		{
+			name:     "compressed_ipv6_port_zero",
+			input:    `2001:db8::1:0`,
+			want:     `[REDACTED_HOST]`,
+			leaks:    []string{"2001", "db8", "::1"},
+			preserve: []string{`[REDACTED_HOST]`},
+		},
+		{
+			name:     "compressed_ipv6_port_overflow_99999",
+			input:    `2001:db8::1:99999`,
+			want:     `[REDACTED_HOST]:99999`,
+			leaks:    []string{"2001", "db8", "::1"},
+			preserve: []string{`[REDACTED_HOST]:99999`},
+		},
+		{
+			name:     "compressed_ipv6_port_overflow_123456",
+			input:    `2001:db8::1:123456`,
+			want:     `[REDACTED_HOST]:123456`,
+			leaks:    []string{"2001", "db8", "::1"},
+			preserve: []string{`[REDACTED_HOST]:123456`},
+		},
+		{
+			name:     "label_prefix_with_port_overflow",
+			input:    `error:host:2001:db8::1:70000`,
+			want:     `error:host:[REDACTED_HOST]:70000`,
+			leaks:    []string{"2001", "db8", "::1"},
+			preserve: []string{`error:host:[REDACTED_HOST]:70000`},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactToolText(tc.input)
+			if got != tc.want {
+				t.Fatalf("RedactToolText(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+			for _, leak := range tc.leaks {
+				if strings.Contains(got, leak) {
+					t.Errorf("RedactToolText leaked %q in %q", leak, got)
+				}
+			}
+			for _, keep := range tc.preserve {
+				if !strings.Contains(got, keep) {
+					t.Errorf("RedactToolText dropped %q in %q", keep, got)
+				}
+			}
+			if again := RedactToolText(got); again != got {
+				t.Fatalf("RedactToolText is not idempotent: once=%q twice=%q", got, again)
+			}
+		})
+	}
+}
+
+func TestRedactToolTextIPv6DoubleColonTerminatedWithPort(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		want     string
+		leaks    []string
+		preserve []string
+	}{
+		{
+			name:     "double_colon_terminated_valid_port",
+			input:    `2001:db8:::443`,
+			want:     `[REDACTED_HOST]`,
+			leaks:    []string{"2001", "db8", "443"},
+			preserve: []string{`[REDACTED_HOST]`},
+		},
+		{
+			name:     "double_colon_terminated_overflow_port",
+			input:    `2001:db8:::70000`,
+			want:     `[REDACTED_HOST]:70000`,
+			leaks:    []string{"2001", "db8"},
+			preserve: []string{`[REDACTED_HOST]:70000`},
+		},
+		{
+			name:     "double_colon_terminated_zero_port",
+			input:    `2001:db8:::0`,
+			want:     `[REDACTED_HOST]:0`,
+			leaks:    []string{"2001", "db8"},
+			preserve: []string{`[REDACTED_HOST]:0`},
+		},
+		{
+			name:     "fe80_double_colon_terminated_with_port",
+			input:    `fe80:::22`,
+			want:     `[REDACTED_HOST]`,
+			leaks:    []string{"fe80", "22"},
+			preserve: []string{`[REDACTED_HOST]`},
+		},
+		{
+			name:     "label_prefix_double_colon_terminated_overflow_port",
+			input:    `error:host:2001:db8:::70000`,
+			want:     `error:host:[REDACTED_HOST]:70000`,
+			leaks:    []string{"2001", "db8"},
+			preserve: []string{`error:host:[REDACTED_HOST]:70000`},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactToolText(tc.input)
+			if got != tc.want {
+				t.Fatalf("RedactToolText(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+			for _, leak := range tc.leaks {
+				if strings.Contains(got, leak) {
+					t.Errorf("RedactToolText leaked %q in %q", leak, got)
+				}
+			}
+			for _, keep := range tc.preserve {
+				if !strings.Contains(got, keep) {
+					t.Errorf("RedactToolText dropped %q in %q", keep, got)
+				}
+			}
+			if again := RedactToolText(got); again != got {
+				t.Fatalf("RedactToolText is not idempotent: once=%q twice=%q", got, again)
+			}
+		})
+	}
+}
+
+func TestConnectorInboxStatusScheduleAndToastRedactSensitiveDetails(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	backupDir := filepath.Join(root, "secret-backup-dir")
+	personaHome := filepath.Join(root, "secret-persona-home")
+	remote, err := ParseRemoteTarget("alice@backup-box.internal", "backups/hub-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		Mode:            ModeBuiltin,
+		StatusFile:      filepath.Join(backupDir, "status.json"),
+		LogFile:         filepath.Join(backupDir, "backup.log"),
+		StaleAfterHours: 36,
+		AlertOnDegraded: true,
+		Builtin: BuiltinConfig{
+			PersonaHome: personaHome,
+			BackupDir:   backupDir,
+			Remote:      remote,
+		},
+	}
+
+	raw := []byte(fmt.Sprintf(`{
+		"snapshot":"2026-12-29T033000+0000",
+		"started_at":"2026-12-29T03:30:00Z",
+		"local_ok":false,
+		"remote_ok":false,
+		"error":"open %s/hub.json failed; ssh alice@[fe80::1%%eth0]:22; FATAL: password authentication failed for user \"pgalice\" on 2001:db8::1:5432; connect to host backup-box.internal port 2222; backups/hub-secret"
+	}`, personaHome))
+
+	leaks := []string{
+		personaHome, backupDir, "secret-backup-dir", "secret-persona-home",
+		"alice", "pgalice", "backup-box.internal", "hub-secret",
+		"fe80::1", "eth0", "2001:db8::1", "5432", "2222",
+	}
+
+	svc := newService(deps{
+		now:       func() time.Time { return now },
+		homeDir:   func() (string, error) { return root, nil },
+		readFile:  func(string, int64) ([]byte, error) { return raw, nil },
+		readTail:  readTailLines,
+		triggerer: &fakeRunner{result: TriggerResult{Outcome: TriggerFailed, Detail: "systemctl failed for /home/alice/unit on 198.51.100.10:22"}},
+		cmdExec:   &fakeCmdExec{},
+	})
+	svc.config.Store(&cfg)
+
+	st, err := svc.connStatus(context.Background(), wire.ConnectorParams{Contribution: ConnectorID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range leaks {
+		if strings.Contains(st.Account, leak) {
+			t.Errorf("connStatus.Account leaked %q in %q", leak, st.Account)
+		}
+	}
+
+	collected, err := svc.connInboxCollect(context.Background(), wire.ConnectorParams{Contribution: ConnectorID})
+	if err != nil || len(collected.Things) != 1 {
+		t.Fatalf("connInboxCollect got %d things err=%v", len(collected.Things), err)
+	}
+	thing := collected.Things[0]
+	for name, val := range map[string]string{
+		"Preview": thing.Preview,
+		"Context": thing.Context,
+		"Why":     thing.Why,
+	} {
+		for _, leak := range leaks {
+			if strings.Contains(val, leak) {
+				t.Errorf("connInboxCollect.%s leaked %q in %q", name, leak, val)
+			}
+		}
+	}
+
+	actionRes, err := svc.handleAction(context.Background(), &ext.UIRequest{
+		UIParams: wire.UIParams{Contribution: PageID, Action: ActionRunBackup, Locale: "en"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{personaHome, backupDir, "secret-persona-home", "secret-backup-dir"} {
+		if strings.Contains(actionRes.Toast, leak) {
+			t.Errorf("handleAction builtin toast leaked %q in %q", leak, actionRes.Toast)
+		}
+	}
+
+	extCfg, err := ParseConfig(json.RawMessage(`{"execution_mode":"external","systemd_unit":"persona-backup.service"}`), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.config.Store(&extCfg)
+	extAct, err := svc.handleAction(context.Background(), &ext.UIRequest{
+		UIParams: wire.UIParams{Contribution: PageID, Action: ActionRunBackup, Locale: "en"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{"/home/alice", "198.51.100.10"} {
+		if strings.Contains(extAct.Toast, leak) {
+			t.Errorf("handleAction external toast leaked %q in %q", leak, extAct.Toast)
+		}
+	}
+	_, schedErr := svc.handleSchedule(context.Background(), nil, wire.ScheduleRunParams{Contribution: ScheduleIDDaily})
+	if schedErr == nil {
+		t.Fatal("expected external schedule error")
+	}
+	for _, leak := range []string{"/home/alice", "198.51.100.10"} {
+		if strings.Contains(schedErr.Error(), leak) {
+			t.Errorf("handleSchedule external error leaked %q in %q", leak, schedErr.Error())
+		}
+	}
+}
+
+func TestRedactToolTextSSHIPv6ZonesMappedAndBracketedPaths(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		want     string
+		leaks    []string
+		preserve []string
+	}{
+		{
+			name:     "ssh_user_at_bracketed_ipv6_zone_port",
+			input:    `ssh alice@[fe80::1%eth0]:22 failed`,
+			want:     `ssh [REDACTED_SSH] failed`,
+			leaks:    []string{"alice", "fe80", "eth0", "22"},
+			preserve: []string{"ssh ", " failed"},
+		},
+		{
+			name:     "ssh_user_at_bracketed_ipv4_mapped_ipv6",
+			input:    `ssh alice@[::ffff:192.0.2.1]:2222 failed`,
+			want:     `ssh [REDACTED_SSH] failed`,
+			leaks:    []string{"alice", "ffff", "192.0.2.1", "2222"},
+			preserve: []string{"ssh ", " failed"},
+		},
+		{
+			name:     "ssh_user_at_bare_loopback_ipv6",
+			input:    `ssh alice@::1 failed`,
+			want:     `ssh [REDACTED_SSH] failed`,
+			leaks:    []string{"alice", "::1"},
+			preserve: []string{"ssh ", " failed"},
+		},
+		{
+			name:     "rsync_bracketed_ipv6_relative_path",
+			input:    `rsync [2001:db8::1]:backups/hub-data/: failed`,
+			want:     `rsync [REDACTED_SSH]: failed`,
+			leaks:    []string{"2001", "db8", "backups/hub-data"},
+			preserve: []string{"rsync ", ": failed"},
+		},
+		{
+			name:     "rsync_bracketed_ipv6_zone_home_path",
+			input:    `rsync [fe80::1%eth0]:~/backups/hub-data/: failed`,
+			want:     `rsync [REDACTED_SSH]: failed`,
+			leaks:    []string{"fe80", "eth0", "backups/hub-data"},
+			preserve: []string{"rsync ", ": failed"},
+		},
+		{
+			name:     "non_ipv6_bracket_not_false_matched",
+			input:    `item [42]:ok/done`,
+			want:     `item [42]:ok/done`,
+			preserve: []string{`[42]:ok/done`},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactToolText(tc.input)
+			if got != tc.want {
+				t.Fatalf("RedactToolText(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+			for _, leak := range tc.leaks {
+				if strings.Contains(got, leak) {
+					t.Errorf("leaked %q in %q", leak, got)
+				}
+			}
+			for _, keep := range tc.preserve {
+				if !strings.Contains(got, keep) {
+					t.Errorf("dropped %q in %q", keep, got)
+				}
+			}
+			if again := RedactToolText(got); again != got {
+				t.Fatalf("not idempotent: once=%q twice=%q", got, again)
+			}
+		})
+	}
+
+	remote, err := ParseRemoteTarget("backup", "mirror/hub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Mode: ModeBuiltin, Builtin: BuiltinConfig{Remote: remote}}
+	msg := `hub-backup kept 3 backups; target backup:22 and backup,backup failed`
+	got := RedactToolTextForConfig(msg, cfg)
+	for _, keep := range []string{"hub-backup", "3 backups"} {
+		if !strings.Contains(got, keep) {
+			t.Errorf("pure-word remote_host mangled %q in %q", keep, got)
+		}
+	}
+	if strings.Contains(got, "backup:22") || strings.Contains(got, "backup,backup") {
+		t.Errorf("pure-word remote_host leaked in %q", got)
+	}
+	if again := RedactToolTextForConfig(got, cfg); again != got {
+		t.Fatalf("RedactToolTextForConfig not idempotent: once=%q twice=%q", got, again)
+	}
+}
+
+func TestPropertyRedactSSHIPv6TargetsNeverLeakAndStayIdempotent(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		user := rapid.StringMatching(`[a-z][a-z0-9]{3,7}`).Draw(rt, "user")
+		zone := rapid.StringMatching(`[a-z]{2,4}[0-9]`).Draw(rt, "zone")
+		segA := rapid.StringMatching(`[a-z]{4,7}`).Draw(rt, "segA")
+		segB := rapid.StringMatching(`[a-z]{4,7}`).Draw(rt, "segB")
+		port := rapid.IntRange(1, 65535).Draw(rt, "port")
+		h1 := rapid.IntRange(0x1000, 0x9999).Draw(rt, "h1")
+		addr := fmt.Sprintf("fe80::%x%%%s", h1, zone)
+
+		s1 := fmt.Sprintf("ssh %s@[%s]:%d failed", user, addr, port)
+		got1 := RedactToolText(s1)
+		for _, leak := range []string{user, zone, fmt.Sprintf("%x", h1)} {
+			if strings.Contains(got1, leak) {
+				rt.Fatalf("leaked %q from %q -> %q", leak, s1, got1)
+			}
+		}
+		if RedactToolText(got1) != got1 {
+			rt.Fatalf("not idempotent: %q", got1)
+		}
+
+		s2 := fmt.Sprintf("rsync [%s]:%s/%s/ failed", addr, segA, segB)
+		got2 := RedactToolText(s2)
+		for _, leak := range []string{zone, segA, segB, fmt.Sprintf("%x", h1)} {
+			if strings.Contains(got2, leak) {
+				rt.Fatalf("leaked %q from %q -> %q", leak, s2, got2)
+			}
+		}
+		if RedactToolText(got2) != got2 {
+			rt.Fatalf("not idempotent: %q", got2)
+		}
+	})
+}
+
+func TestRedactToolTextForConfigRedactedTokenHostAndUserAvoidsLoopAndDoubleWrapping(t *testing.T) {
+	t.Run("replaceHostToken_single_pass_adjacent_overlap_and_marker_skip", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			input string
+			host  string
+			want  string
+		}{
+			{
+				name:  "adjacent_slash_with_port",
+				input: "mybox/mybox:22",
+				host:  "mybox",
+				want:  "[REDACTED_SSH]/[REDACTED_SSH]",
+			},
+			{
+				name:  "adjacent_comma_and_ports",
+				input: "mybox:22,mybox:443/mybox",
+				host:  "mybox",
+				want:  "[REDACTED_SSH],[REDACTED_SSH]/[REDACTED_SSH]",
+			},
+			{
+				name:  "host_equals_REDACTED_SSH_skips_existing_marker",
+				input: "target REDACTED_SSH and [REDACTED_SSH] and REDACTED_SSH/REDACTED_SSH:22",
+				host:  "REDACTED_SSH",
+				want:  "target [REDACTED_SSH] and [REDACTED_SSH] and [REDACTED_SSH]/[REDACTED_SSH]",
+			},
+			{
+				name:  "host_equals_REDACTED_skips_all_markers",
+				input: "[REDACTED] [REDACTED_SSH] [REDACTED_HOST] REDACTED/REDACTED:22",
+				host:  "REDACTED",
+				want:  "[REDACTED] [REDACTED_SSH] [REDACTED_HOST] [REDACTED_SSH]/[REDACTED_SSH]",
+			},
+			{
+				name:  "pure_word_does_not_mangle_compound_words",
+				input: "hub-backup kept 3 backups; backup/backup:22 failed",
+				host:  "backup",
+				want:  "hub-backup kept 3 backups; [REDACTED_SSH]/[REDACTED_SSH] failed",
+			},
+			{
+				name:  "six_digit_suffix_keeps_non_port_tail",
+				input: "mybox:123456 and mybox:22abc",
+				host:  "mybox",
+				want:  "[REDACTED_SSH]:123456 and [REDACTED_SSH]:22abc",
+			},
+			{
+				name:  "untrusted_bracketed_prose_not_skipped_as_marker",
+				input: "[REDACTED host=REDACTED_SSH]",
+				host:  "REDACTED_SSH",
+				want:  "[REDACTED host=[REDACTED_SSH]]",
+			},
+			{
+				name:  "forged_uppercase_marker_not_skipped",
+				input: "[REDACTED_VAULT] [REDACTED_SSH]",
+				host:  "REDACTED_VAULT",
+				want:  "[[REDACTED_SSH]] [REDACTED_SSH]",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := replaceHostToken(tc.input, tc.host, "[REDACTED_SSH]")
+				if got != tc.want {
+					t.Fatalf("replaceHostToken(%q, %q) = %q, want %q", tc.input, tc.host, got, tc.want)
+				}
+				if again := replaceHostToken(got, tc.host, "[REDACTED_SSH]"); again != got {
+					t.Fatalf("replaceHostToken not idempotent: once=%q twice=%q", got, again)
+				}
+			})
+		}
+	})
+
+	t.Run("replaceLiteralSkippingMarkers_exact_whitelist_only", func(t *testing.T) {
+		allKnown := strings.Join(emittedRedactionMarkers[:], " ")
+		input := allKnown + " [REDACTED_VAULT] [REDACTED_SECRET_01]"
+		got := replaceLiteralSkippingMarkers(input, "VAULT", "[REDACTED_SSH]")
+		want := allKnown + " [REDACTED_[REDACTED_SSH]] [REDACTED_SECRET_01]"
+		if got != want {
+			t.Fatalf("replaceLiteralSkippingMarkers = %q, want %q", got, want)
+		}
+		if again := replaceLiteralSkippingMarkers(got, "VAULT", "[REDACTED_SSH]"); again != got {
+			t.Fatalf("replaceLiteralSkippingMarkers not idempotent: once=%q twice=%q", got, again)
+		}
+		// Exact whitelisted markers stay untouched even when secret equals a marker stem.
+		for _, stem := range []string{"REDACTED", "REDACTED_HOST", "REDACTED_PATH", "REDACTED_PEM", "REDACTED_PORT", "REDACTED_SSH", "REDACTED_URL"} {
+			if out := replaceLiteralSkippingMarkers(allKnown, stem, "[REDACTED_SSH]"); out != allKnown {
+				t.Fatalf("replaceLiteralSkippingMarkers modified whitelisted markers for stem %q: got %q", stem, out)
+			}
+		}
+	})
+
+	t.Run("forged_uppercase_markers_are_not_skipped", func(t *testing.T) {
+		allKnown := strings.Join(emittedRedactionMarkers[:], " ")
+		cases := []struct {
+			name       string
+			remoteHost string
+			remoteDir  string
+			input      string
+			forbid     []string
+			preserve   []string
+		}{
+			{
+				name:       "remote_dir_VAULT_inside_forged_REDACTED_VAULT",
+				remoteHost: "mybox",
+				remoteDir:  "VAULT",
+				input:      allKnown + " forged=[REDACTED_VAULT] path=VAULT/data",
+				forbid:     []string{"VAULT"},
+				preserve:   emittedRedactionMarkers[:],
+			},
+			{
+				name:       "remote_dir_with_digits_inside_forged_marker",
+				remoteHost: "mybox",
+				remoteDir:  "SECRET_01",
+				input:      allKnown + " forged=[REDACTED_SECRET_01]",
+				forbid:     []string{"SECRET_01"},
+				preserve:   emittedRedactionMarkers[:],
+			},
+			{
+				name:       "remote_host_equals_REDACTED_VAULT_inside_forged_marker",
+				remoteHost: "REDACTED_VAULT",
+				remoteDir:  "backups/hub",
+				input:      allKnown + " target=[REDACTED_VAULT] and REDACTED_VAULT:22",
+				forbid:     []string{"REDACTED_VAULT"},
+				preserve:   emittedRedactionMarkers[:],
+			},
+			{
+				name:       "remote_user_equals_REDACTED_VAULT_inside_forged_marker",
+				remoteHost: "REDACTED_VAULT@mybox",
+				remoteDir:  "backups/hub",
+				input:      allKnown + " actor=[REDACTED_VAULT] host=mybox",
+				forbid:     []string{"REDACTED_VAULT", "mybox"},
+				preserve:   emittedRedactionMarkers[:],
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				remote, err := ParseRemoteTarget(tc.remoteHost, tc.remoteDir)
+				if err != nil {
+					t.Fatalf("ParseRemoteTarget(%q, %q): %v", tc.remoteHost, tc.remoteDir, err)
+				}
+				cfg := Config{Mode: ModeBuiltin, Builtin: BuiltinConfig{Remote: remote}}
+				once := RedactToolTextForConfig(tc.input, cfg)
+				for _, bad := range tc.forbid {
+					if strings.Contains(once, bad) {
+						t.Errorf("RedactToolTextForConfig leaked %q in %q", bad, once)
+					}
+				}
+				for _, keep := range tc.preserve {
+					if !strings.Contains(once, keep) {
+						t.Errorf("RedactToolTextForConfig altered whitelisted marker %q in %q", keep, once)
+					}
+				}
+				if twice := RedactToolTextForConfig(once, cfg); twice != once {
+					t.Fatalf("RedactToolTextForConfig not idempotent:\n once=%q\ntwice=%q", once, twice)
+				}
+			})
+		}
+	})
+
+	t.Run("replaceWordToken_skips_existing_markers", func(t *testing.T) {
+		got := replaceWordToken("user REDACTED_SSH saw [REDACTED_SSH] and REDACTED_SSH/REDACTED_SSH", "REDACTED_SSH", "[REDACTED_SSH]")
+		want := "user [REDACTED_SSH] saw [REDACTED_SSH] and [REDACTED_SSH]/[REDACTED_SSH]"
+		if got != want {
+			t.Fatalf("replaceWordToken = %q, want %q", got, want)
+		}
+		if again := replaceWordToken(got, "REDACTED_SSH", "[REDACTED_SSH]"); again != got {
+			t.Fatalf("replaceWordToken not idempotent: once=%q twice=%q", got, again)
+		}
+	})
+
+	t.Run("config_with_marker_named_host_user_and_dir", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			remoteHost string
+			remoteDir  string
+			input      string
+			forbid     []string
+		}{
+			{
+				name:       "host_is_REDACTED_SSH",
+				remoteHost: "REDACTED_SSH",
+				remoteDir:  "backups/hub",
+				input:      "connect to REDACTED_SSH failed; [REDACTED_SSH]; pair REDACTED_SSH/REDACTED_SSH:22",
+				forbid:     []string{"[[REDACTED", "REDACTED_SSH]]", "REDACTED_SSH:22", "backups/hub"},
+			},
+			{
+				name:       "user_is_REDACTED_SSH",
+				remoteHost: "REDACTED_SSH@mybox",
+				remoteDir:  "backups/hub",
+				input:      "ssh REDACTED_SSH@mybox:22 failed for REDACTED_SSH on mybox/mybox:22 with [REDACTED_SSH]",
+				forbid:     []string{"[[REDACTED", "REDACTED_SSH]]", "mybox", "backups/hub"},
+			},
+			{
+				name:       "both_user_and_host_are_REDACTED_SSH",
+				remoteHost: "REDACTED_SSH@REDACTED_SSH",
+				remoteDir:  "REDACTED_SSH",
+				input:      "ssh REDACTED_SSH@REDACTED_SSH:22 failed; [REDACTED_SSH] and REDACTED_SSH/REDACTED_SSH:22",
+				forbid:     []string{"[[REDACTED", "REDACTED_SSH]]", "REDACTED_SSH:22"},
+			},
+			{
+				name:       "host_is_REDACTED_HOST_and_adjacent_overlap",
+				remoteHost: "alice@REDACTED_HOST",
+				remoteDir:  "REDACTED_HOST",
+				input:      "target REDACTED_HOST/REDACTED_HOST:22 user alice [REDACTED_HOST] [REDACTED_SSH]",
+				forbid:     []string{"[[REDACTED", "REDACTED_HOST]]", "REDACTED_SSH]]", "alice"},
+			},
+			{
+				name:       "ordinary_host_adjacent_overlap",
+				remoteHost: "ops@vault",
+				remoteDir:  "mirror/hub",
+				input:      "sync vault/vault:22 and vault/vault via ops failed (mirror/hub)",
+				forbid:     []string{"vault", "ops", "mirror/hub", "[[REDACTED"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				remote, err := ParseRemoteTarget(tc.remoteHost, tc.remoteDir)
+				if err != nil {
+					t.Fatalf("ParseRemoteTarget(%q, %q): %v", tc.remoteHost, tc.remoteDir, err)
+				}
+				cfg := Config{
+					Mode:    ModeBuiltin,
+					Builtin: BuiltinConfig{Remote: remote},
+				}
+				once := RedactToolTextForConfig(tc.input, cfg)
+				for _, bad := range tc.forbid {
+					if strings.Contains(once, bad) {
+						t.Errorf("RedactToolTextForConfig produced forbidden %q in %q", bad, once)
+					}
+				}
+				twice := RedactToolTextForConfig(once, cfg)
+				if twice != once {
+					t.Fatalf("RedactToolTextForConfig not idempotent:\n once=%q\ntwice=%q", once, twice)
+				}
+				thrice := RedactToolTextForConfig(twice, cfg)
+				if thrice != twice {
+					t.Fatalf("RedactToolTextForConfig drifted on 3rd pass:\n twice=%q\nthrice=%q", twice, thrice)
+				}
+			})
+		}
+	})
+}
+
+func TestPropertyRedactToolTextForConfigBoundedAndIdempotent(t *testing.T) {
+	markerLike := []string{"REDACTED_SSH", "REDACTED_HOST", "REDACTED_PATH", "REDACTED", "backup", "vault01"}
+	delims := []string{"/", ",", " ", ";", "(", ")", ":"}
+	rapid.Check(t, func(rt *rapid.T) {
+		hostPart := rapid.SampledFrom(markerLike).Draw(rt, "host")
+		useUser := rapid.Bool().Draw(rt, "useUser")
+		rawHost := hostPart
+		if useUser {
+			userPart := rapid.SampledFrom(markerLike).Draw(rt, "user")
+			rawHost = userPart + "@" + hostPart
+		}
+		dirPart := rapid.SampledFrom([]string{"REDACTED_SSH", "REDACTED_HOST", "backups/hub", "mirror"}).Draw(rt, "dir")
+		remote, err := ParseRemoteTarget(rawHost, dirPart)
+		if err != nil {
+			rt.Fatalf("ParseRemoteTarget(%q, %q): %v", rawHost, dirPart, err)
+		}
+		cfg := Config{Mode: ModeBuiltin, Builtin: BuiltinConfig{Remote: remote}}
+
+		d1 := rapid.SampledFrom(delims).Draw(rt, "d1")
+		d2 := rapid.SampledFrom(delims).Draw(rt, "d2")
+		port := rapid.IntRange(1, 65535).Draw(rt, "port")
+		input := fmt.Sprintf("err %s%s%s:%d %s [REDACTED_SSH] [REDACTED_HOST] [REDACTED] %s",
+			hostPart, d1, hostPart, port, rawHost, dirPart+d2+"end")
+
+		once := RedactToolTextForConfig(input, cfg)
+		if strings.Contains(once, "[[REDACTED") || strings.Contains(once, "REDACTED_SSH]]") || strings.Contains(once, "REDACTED_HOST]]") {
+			rt.Fatalf("double-wrapped marker for host=%q dir=%q: %q -> %q", rawHost, dirPart, input, once)
+		}
+		// Replacement expansion must stay linearly bounded relative to input length.
+		if len(once) > len(input)*8+64 {
+			rt.Fatalf("unexpected output growth: in=%d out=%d (%q)", len(input), len(once), once)
+		}
+		twice := RedactToolTextForConfig(once, cfg)
+		if twice != once {
+			rt.Fatalf("not idempotent for host=%q dir=%q:\n   in=%q\n once=%q\ntwice=%q", rawHost, dirPart, input, once, twice)
+		}
+	})
 }

@@ -207,7 +207,7 @@ func (r *Registry) PreviewMarket(ctx context.Context, mk *Market, marketID strin
 func MorePermissions(cur *Extension, m *Manifest) bool {
 	was := cur.Full
 	return !cur.Record.Granted.Covers(m.Permissions) || (m.Runtime != nil && was.Runtime == nil) || NodeAdds(was, m) ||
-		len(NewTools(was, m)) > 0 || len(newHostIntegrations(was, m)) > 0 || len(newSecrets(was, m)) > 0 ||
+		len(NewTools(was, m)) > 0 || len(newSecrets(was, m)) > 0 ||
 		slices.ContainsFunc(m.Topics(), func(t string) bool { return !slices.Contains(was.Topics(), t) }) ||
 		slices.ContainsFunc(m.Surfaces(), func(t string) bool { return !slices.Contains(was.Surfaces(), t) }) ||
 		len(quickActionNames(m, was)) > 0 ||
@@ -596,7 +596,8 @@ func (r *Registry) provenance(id string) (Source, bool) {
 }
 
 // ProvenanceOf is the install source and official-signature provenance of an installed extension, for host rules
-// that must tell a verified package from a same-id local one.
+// that must tell a verified package from a same-id local one. A package that only names the official market, without its
+// key saved, is not official.
 func ProvenanceOf(p *Extension) (Source, bool) {
 	if p == nil {
 		return Source{}, false
@@ -607,9 +608,7 @@ func ProvenanceOf(p *Extension) (Source, bool) {
 		return Source{Kind: SourceBuiltin}, true
 	case SourceInstalled:
 		if market := FromMarket(row.Origin); market != "" {
-			official := market == officialMarketID() || row.MarketKey == Official.SigningKey ||
-				slices.Contains(Official.PreviousSigningKeys, row.MarketKey)
-			return Source{Kind: "market", Path: market}, official
+			return Source{Kind: "market", Path: market}, row.hasOfficialMarketKey()
 		}
 		return Source{Kind: "installed", Path: row.Origin}, false
 	default:

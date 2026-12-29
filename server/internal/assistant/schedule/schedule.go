@@ -487,10 +487,15 @@ type ScheduleRun struct {
 	ConclusionRelayed bool      `json:"conclusion_relayed,omitempty"`
 	QuietRev          int64     `json:"quiet_rev,omitempty"`
 	QuietAt           time.Time `json:"quiet_at,omitzero"`
+	// WaitingAtExit records a concrete request at the end of observation, not a live card.
+	WaitingAtExit bool `json:"waiting_at_exit,omitempty"`
+	// ProgressSaved is projected from StateClaim only for run history.
+	ProgressSaved bool `json:"progress_saved,omitempty"`
 	// WatchExtendedUntil bounds late notification correlation. The outcome write clips it to settlement time.
 	WatchExtendedUntil time.Time `json:"watch_extended_until,omitzero"`
 	// QuestionChecks names only the IDs in the task input, never the private source material.
-	QuestionChecks checkBatch `json:"question_checks,omitzero"`
+	QuestionChecks checkBatch   `json:"question_checks,omitzero"`
+	ToolRecovery   toolRecovery `json:"tool_recovery,omitzero"`
 	// StateClaim is the saved state a recurring run may still replace once no watcher owns it (schedule_state.go).
 	StateClaim runStateClaim `json:"state_claim,omitzero"`
 	// Of is when the scheduler started this run (the task's LastRun then; "Run now"'s tap): a run that finishes after a
@@ -2641,7 +2646,12 @@ func (c *Component) RunDue(ctx context.Context, now time.Time) {
 	pendingDispatches, err := c.admitDueLocked(ctx, sc, batch, now)
 	sc.Mu.Unlock()
 	if err != nil {
-		c.logf("admit scheduled tasks: %v", err)
+		var uncertain *uncertainAdmission
+		if !errors.As(err, &uncertain) {
+			c.logf("admit scheduled tasks: %v", err)
+			return
+		}
+		c.reconcileAdmission(ctx, uncertain, pendingDispatches, batch.skipped)
 		return
 	}
 	for _, r := range batch.skipped {
@@ -3034,19 +3044,18 @@ func oneOffRetryAllowed(cause error) bool {
 // (BackgroundWorking) does not block scheduled runs.
 func (s *Component) SessionBusy(ctx context.Context, machine, id string) bool {
 	c, ok := s.ownSession(ctx, machine, id)
-	return ok && (c.Status == proto.StatusWorking || (c.State == proto.StateWorking && !c.BackgroundWorking) || c.State == proto.StateNeedsYou)
+	return ok && (schedulewatch.SessionInProgress(c) || c.State == proto.StateNeedsYou)
 }
 
-// ownSession is session as the conversation's own: a needs_you that only questions the manager opened about it make
-// (managerOwnedQuestion: the triage's work card, a session review's result, a tool-loop check) is left out, and the row
-// reads the state it would have without them, with none pending. Such a card holds no turn of the conversation: a new
+// ownSession leaves manager notices and verified asynchronous asks on the owner's
+// screen, but removes their effect on the scheduler's view. Neither holds the turn: a new
 // turn takes a triage or tool-loop card down (workStartedObserved) and a review's card stays answerable beside it. Read
 // as a wait, such a card skipped a scheduled task's conversation at every round until it expired, since the round
 // that would end it never started, and a round that went in past one was ended at its first poll (#22136). What asks
 // whether a conversation is on a turn or waits on the user reads this: sessionBusy and the watch of a sent turn.
 func (s *Component) ownSession(ctx context.Context, machine, id string) (proto.Session, bool) {
 	c, ok := s.host.Session(ctx, machine, id)
-	if ok && c.State == proto.StateNeedsYou {
+	if ok && c.State == proto.StateNeedsYou && !waitingOwnerInput(c) {
 		if state, only := s.stateWithoutManagerCards(machine, id); only {
 			c.State, c.PendingInteractions = state, 0
 		}
@@ -3054,14 +3063,22 @@ func (s *Component) ownSession(ctx context.Context, machine, id string) (proto.S
 	return c, ok
 }
 
-// stateWithoutManagerCards is the state the session's row would read without the questions the manager opened about
-// it. only is false unless every card counted on its row is a managerOwnedQuestion and no card of the conversation's
-// own is on its way to the fleet; a count that does not match (the main conversation's cards the row leaves out) is
+// Kept and held messages can wait without a logical delivery reason. Both the
+// fetched row and the fresh decorated row must be clear before dropping a wait.
+func waitingOwnerInput(row proto.Session) bool {
+	return row.Undelivered != nil && slices.ContainsFunc(*row.Undelivered, func(m proto.UndeliveredMessage) bool {
+		return m.State == proto.UndeliveredWaiting
+	})
+}
+
+// stateWithoutManagerCards reads the underlying row only if no synchronous question
+// is on its way and every counted card is known not to hold the turn. A mismatched count is
 // false too. Recompute the agent, background and delivery states so a terminal dialog, background work and the
 // owner's input that has not gone in still read needs_you or working.
 func (c *Component) stateWithoutManagerCards(machine, id string) (state string, only bool) {
 	d, ok := c.host.DecoratedSession(machine, id)
-	if !ok || d.PendingInteractions <= 0 || c.questions.OwnQuestionOut(machine, id) {
+	if !ok || d.PendingInteractions <= 0 || waitingOwnerInput(d) || d.AwaitsReply || strings.TrimSpace(d.Asks) != "" ||
+		d.Status == proto.StatusUnknown || d.Status == proto.StatusOffline || c.questions.OwnQuestionOut(machine, id) {
 		return "", false
 	}
 	if n, only := c.cards.ManagerCardsOf(machine, id); !only || n != d.PendingInteractions {
@@ -3329,6 +3346,7 @@ func (c *Component) pageRoutineRunEvidenceStatus(ctx context.Context, t Task, ru
 // recordScheduledWatchUnknown settles a delivered run whose watcher expired without observing a terminal turn. It
 // deliberately has no retry path: the turn may still finish or may already have performed its side effects.
 func (c *Component) recordScheduledWatchUnknown(ctx context.Context, t Task, run ScheduleRun, m *assistantwire.Device) error {
+	c.logf("schedule_dispatch outcome=no_terminal_result run=%s due=%s", run.ID, run.Due.UTC().Format(time.RFC3339Nano))
 	body := i18n.T(c.host.Lang(ctx), "assistant-schedule.watch_unknown")
 	run.Phase = assistantwire.ScheduleUnconfirmed
 	_, err := c.UpdateRunResultMissing(run, RunFailed, body, true, true)
@@ -3517,7 +3535,6 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		ctx           context.Context
 		cancelVerify  context.CancelFunc
 		replayed      bool
-		missingChecks bool
 	)
 	for {
 		ended, _ := c.waitRunTurn(window.ctx, m.ID, run.SessionID, nil, watch.rebuilt || replayed, watch.baseline, working, func() context.Context {
@@ -3574,7 +3591,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 			if terminalEvidence && silentRun(turnItems, t) && c.stillEnded(ctx, m.ID, run.SessionID, turnItems) {
 				text = silentTurnErrorIn(c.host.Lang(ctx))
 				run.emptyAnswer = true
-				// Its failure is pushed below. noteAsked holds back the conversation's finished pushes for the next three
+				// Its failure is pushed below. NoteAsked holds back the conversation's finished pushes for the next three
 				// minutes (notifyFinished), so the turn's own "Morning briefing · done" does not go out next to it.
 				c.host.NoteAsked(run.SessionID)
 			}
@@ -3610,6 +3627,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 					needsYouSettled := settlement.exitReason == "needs_you" && schedulewatch.ConcreteUserWait(failedSession)
 					if needsYouSettled || settlement.exitReason == "hard_stop" || settlement.exitReason == "turn_error" {
 						saveStagedState = needsYouSettled
+						run.WaitingAtExit = needsYouSettled
 						unconfirmed()
 						cancelVerify()
 						return
@@ -3639,7 +3657,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 			var quiet quietRunCall
 			var verifiedQuiet bool
 			if hasSession {
-				quiet, verifiedQuiet = c.QuietRunTurn(ctx, m.ID, failedSession)
+				quiet, verifiedQuiet = c.quietRunTurnForTask(ctx, t, m.ID, failedSession)
 				verifiedQuiet = verifiedQuiet && quiet.Task == t.ID
 			}
 			// A verified quiet tool result belongs to its live round even when automated messages joined that turn. Every
@@ -3662,6 +3680,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 					return
 				}
 			}
+			run.ToolRecovery.ShellOnly = shellOnlyTurn(run, verifiedItems)
 			var checksKnown bool
 			if text, checksKnown = c.questionCheckFailure(ctx, run); !checksKnown {
 				saveStagedState = true
@@ -3670,7 +3689,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 				return
 			}
 			if text != "" {
-				missingChecks = true
+				run.ToolRecovery.ChecksMissing = true
 				break
 			}
 			if t.PageID != "" && c.pageRoutineRunEvidenceStatus(ctx, t, run, &lastPageAcceptanceLog) != "current" {
@@ -3710,18 +3729,19 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 				}
 			}
 			run.Phase = assistantwire.ScheduleSucceeded
+			var archiveErr error
 			if saveErr == nil {
-				c.applySavedRunSuccess(ctx, t, run, m.ID, failedSession, verifiedQuiet, quiet)
+				archiveErr = c.applySavedRunSuccess(ctx, t, run, m.ID, failedSession, verifiedQuiet, quiet)
 			}
 			delivered := true
 			if !verifiedQuiet {
 				delivered = c.relayConclusionVerified(ctx, t, run, m.ID, failedSession, "", verifiedItems, saveErr == nil, false)
 			}
-			if saveErr == nil && delivered {
+			if saveErr == nil && delivered && archiveErr == nil {
 				finishWatch()
 			} else {
-				c.host.Logf("schedule run %s settlement/delivery incomplete (saveErr=%v delivered=%v); scheduling bounded retry", run.ID, saveErr, delivered)
-				go c.retryIncompleteWatch(baseCtx, t, run, m.ID, failedSession, verifiedQuiet, quiet, verifiedItems, saveErr != nil, delivered, finishWatch)
+				c.host.Logf("schedule run %s settlement/delivery incomplete (saveErr=%v delivered=%v archiveErr=%v); scheduling bounded retry", run.ID, saveErr, delivered, archiveErr)
+				go c.retryIncompleteWatch(baseCtx, t, run, m.ID, failedSession, verifiedQuiet, quiet, verifiedItems, saveErr != nil, delivered, finishWatch, archiveErr != nil)
 			}
 			c.EndRound(m.ID, run.SessionID, t.ID, run)
 			cancelVerify()
@@ -3757,7 +3777,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 	hasPendingWake := c.hasPendingTransientWake(m.ID, run.SessionID)
 	// A completed turn missing source checks may already have acted. Keep
 	// outstanding checks due, but never replay the entire task to collect them.
-	runtimeStopped := missingChecks || sessionCode == proto.TurnErrorRuntimeRetryStopped
+	runtimeStopped := run.ToolRecovery.ChecksMissing || sessionCode == proto.TurnErrorRuntimeRetryStopped
 	rec := scheduledRecovery{}
 	if !runtimeStopped && !run.Retried && !hasPendingWake && backoffCode == "" {
 		rec = c.runRecovery(ctx, m.ID, run.SessionID, failedSession, hasSession, full, now)

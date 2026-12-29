@@ -7,6 +7,9 @@ import (
 	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/db"
@@ -70,7 +73,7 @@ func (s *Service) registerOwnerAction(ctx context.Context, ix proto.Interaction)
 		_, _ = s.waitInteractionReadyResult(context.Background(), ix, nil, ready)
 	}, func() bool {
 		current, pending := s.pendingIx(ix.ID)
-		return pending && sameApprovalOccurrence(ix, current)
+		return pending && askround.SameOccurrence(ix, current)
 	})
 }
 
@@ -140,7 +143,7 @@ func (s *Service) toolOwnerActionPrepare(ctx context.Context, machine, self stri
 	syncCtx := context.WithoutCancel(ctx)
 	resolution, err := s.waitOwnerActionBatch(ctx, batchIX)
 	if err == nil && !resolution.Dismiss {
-		if err := s.syncOwnerActionBatch(syncCtx, batch.ID); err != nil && !errors.Is(err, errNotPending) {
+		if err := s.syncOwnerActionBatch(syncCtx, batch.ID); err != nil && !errors.Is(err, cardanswer.ErrNotPending) {
 			return "", err
 		}
 	}
@@ -160,7 +163,7 @@ func (s *Service) toolOwnerActionPrepare(ctx context.Context, machine, self stri
 		return "", errors.New("exact owner-action proposals accept only Allow or Deny")
 	}
 	if script != "" {
-		allow, settled, err := book.ProposalOutcome(ctx, batch.ID, "")
+		allow, settled, _, err := book.ProposalOutcome(ctx, batch.ID, "")
 		if err != nil || !settled {
 			return "", errOwnerActionProof
 		}
@@ -188,10 +191,10 @@ func (s *Service) waitOwnerActionBatch(ctx context.Context, ix proto.Interaction
 		resolution proto.Resolution
 		err        error
 	}
-	registered := make(chan *pending, 1)
+	registered := make(chan *cardbook.Card, 1)
 	finished := make(chan result, 1)
 	go func() {
-		r, err := s.waitRegisteredInteraction(context.Background(), ix, nil, func(p *pending) { registered <- p })
+		r, err := s.waitRegisteredInteraction(context.Background(), ix, nil, func(p *cardbook.Card) { registered <- p })
 		finished <- result{r, err}
 	}()
 	select {
@@ -200,7 +203,7 @@ func (s *Service) waitOwnerActionBatch(ctx context.Context, ix proto.Interaction
 	case p := <-registered:
 		// An item decision may already be durable when the batch card is first published.
 		err := s.syncOwnerActionBatch(context.WithoutCancel(ctx), ix.ApprovalBatchID)
-		if err != nil && !errors.Is(err, errNotPending) {
+		if err != nil && !errors.Is(err, cardanswer.ErrNotPending) {
 			return proto.Resolution{}, err
 		}
 		return s.await(ctx, p)
@@ -211,114 +214,31 @@ func ownerActionCardProof(ix proto.Interaction, source string) ownerReplyProof {
 	return ownercard.CardProof(ix, source)
 }
 
-// claimOwnerProposal arbitrates the live card against timeout before the
-// durable decision can commit. The persisting marker makes a timeout wait for
-// the decision rather than recording a competing expiry.
-func (s *Service) claimOwnerProposal(ix proto.Interaction, r proto.Resolution, expected *interactionExpectation) (*pending, error) {
-	return s.claimOwnerProposalBy(ix, r, expected, "")
-}
-
-func (s *Service) claimOwnerProposalBy(ix proto.Interaction, r proto.Resolution, expected *interactionExpectation, by string) (*pending, error) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	p := s.fleet.interactions[ix.ID]
-	occurrence := &interactionExpectation{occurrence: &ix}
-	if p == nil || !ownerActionProposal(p.ix) || !occurrence.matches(p.ix) || !expected.matches(p.ix) || p.claimed || p.persisting != nil {
-		return nil, errNotPending
-	}
-	p.claimed = true
-	p.resolution = &r
-	p.endedBy = by
-	p.persisting = &questionPersistence{done: make(chan struct{})}
-	p.persistenceErr = nil
-	if p.resolved == nil {
-		p.resolved = make(chan struct{})
-	}
-	p.answeredBy, p.answeredReason = r.AnsweredBy, r.Reason
-	if r.AnsweredBy != "" {
-		p.answeredWith = r.Answers
-	}
-	signalPersistenceWakeLocked(p)
-	return p, nil
-}
-
-// releaseOwnerProposalClaim wakes timeout and duplicate answers after the
-// durable decision. A rejected decision restores the unclaimed pending state;
-// awaitOnce turns retry into a fresh arbitration instead of a false answer.
-func (s *Service) releaseOwnerProposalClaim(p *pending, decisionErr error, retry bool) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	attempt := p.persisting
-	if attempt == nil {
-		return
-	}
-	if retry {
-		p.claimed, p.resolution = false, nil
-		p.answeredBy, p.answeredReason, p.answeredWith = "", "", nil
-		p.endedBy = ""
-		attempt.retry = true
-	}
-	attempt.err = decisionErr
-	p.persisting = nil
-	close(attempt.done)
-	signalPersistenceWakeLocked(p)
-}
-
-// failOwnerProposalClaim wakes local waiters on service shutdown without
-// exposing the provisional answer or allowing expiry to rewrite an uncertain
-// durable outcome. The claimed card remains for restart reconciliation.
-func (s *Service) failOwnerProposalClaim(p *pending, claimErr error) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	attempt := p.persisting
-	if attempt == nil {
-		return
-	}
-	p.resolution = nil
-	p.answeredBy, p.answeredReason, p.answeredWith = "", "", nil
-	p.persistenceErr = claimErr
-	attempt.err = claimErr
-	p.persisting = nil
-	close(attempt.done)
-	signalPersistenceWakeLocked(p)
-}
-
-func (s *Service) completeOwnerProposalClaim(p *pending, r proto.Resolution) {
-	s.fleet.mu.Lock()
-	p.resolution = &r
-	p.answeredBy, p.answeredReason = r.AnsweredBy, r.Reason
-	p.answeredWith = r.Answers
-	by := p.endedBy
-	s.fleet.mu.Unlock()
+func (s *Service) completeOwnerProposalClaim(card *cardbook.Card, r proto.Resolution) {
+	ix, by := s.fleet.cards.SettleProposal(card, r)
 	status := endStatus(r)
-	told := redacted(p.ix, r)
-	if err := s.recordEndOccurrenceStrictBy(p.ix, status, by, &told); err != nil {
+	told := redacted(ix, r)
+	if err := s.recordEndOccurrenceStrictBy(ix, status, by, &told); err != nil {
 		s.logf("record owner-action proposal outcome: %v", err)
 	}
-	s.channelsEnded(p.ix, &told)
-	go s.InteractionResolved(context.Background(), InteractionResolved{Interaction: p.ix, Resolution: told, Status: status})
-	s.releaseOwnerProposalClaim(p, nil, false)
-	close(p.resolved)
-	select {
-	case p.done <- r:
-	default:
-	}
-	s.finishPending(p)
+	s.channelsEnded(ix, &told)
+	go s.InteractionResolved(context.Background(), InteractionResolved{Interaction: ix, Resolution: told, Status: status})
+	s.fleet.cards.ProposalSaved(card)
+	s.fleet.cards.Deliver(card, r)
+	s.finishPending(card)
 }
 
 func ownerProposalDefinitiveError(err error) bool {
 	return errors.Is(err, errOwnerActionProof) || errors.Is(err, errOwnerActionConflict)
 }
 
-// decideOwnerProposal reads the effective target state after every decision, including success. Another manager's
-// first decision may have won, and a storage error does not prove that its write was not applied. The deny reason
-// follows the event that won (ownercard.DenyMessage); a loser's reason is not attached.
-func (s *Service) decideOwnerProposal(ctx context.Context, book *ownerActionBook, ix proto.Interaction, proof ownerReplyProof, allow bool, message string) (proto.Resolution, bool, error) {
+// decideOwnerProposal reads the effective target state after every decision; another manager's first decision may have
+// won and a storage error does not prove its write was unapplied. The deny reason is read from the stored record.
+func (s *Service) decideOwnerProposal(ctx context.Context, book *ownerActionBook, ix proto.Interaction, proof ownerReplyProof, allow bool) (proto.Resolution, bool, error) {
 	_, decisionErr := book.Decide(ctx, proof, allow)
-	effective, settled, won, outcomeErr := book.DecisionOutcome(ctx, ix.ApprovalBatchID, ix.ApprovalItemID, proof.EventID)
+	effective, settled, message, outcomeErr := book.ProposalOutcome(ctx, ix.ApprovalBatchID, ix.ApprovalItemID)
 	if outcomeErr == nil && settled {
-		r := proto.Resolution{Allow: &effective, Reason: "exact owner-action decision " + ix.ApprovalBatchID, Message: ownercard.DenyMessage(effective, won, message)}
-		return honest(ix, r), true, nil
+		return honest(ix, proto.Resolution{Allow: &effective, Reason: "exact owner-action decision " + ix.ApprovalBatchID, Message: message}), true, nil
 	}
 	if decisionErr != nil {
 		return proto.Resolution{}, false, decisionErr
@@ -332,20 +252,17 @@ func (s *Service) decideOwnerProposal(ctx context.Context, book *ownerActionBook
 // reconcileOwnerProposalClaim keeps an uncertain storage outcome fail-closed.
 // Only a definitive rejection with a still-pending durable target releases the
 // claim for normal expiry/cancellation arbitration.
-func (s *Service) reconcileOwnerProposalClaim(ix proto.Interaction, p *pending, proof ownerReplyProof, allow bool, message string) {
-	unlockAdmission := s.lockInteractionAdmission(ix.ID)
+func (s *Service) reconcileOwnerProposalClaim(ix proto.Interaction, p *cardbook.Card, proof ownerReplyProof, allow bool) {
+	unlockAdmission := s.fleet.admissions.Lock(ix.ID)
 	defer unlockAdmission()
 	runCtx := s.runCtx()
 	defer func() {
 		if runCtx.Err() != nil {
-			s.failOwnerProposalClaim(p, runCtx.Err())
+			s.fleet.cards.AbandonProposal(p, runCtx.Err())
 		}
 	}()
 	for {
-		s.fleet.mu.Lock()
-		current := s.fleet.interactions[ix.ID] == p && p.claimed
-		s.fleet.mu.Unlock()
-		if !current {
+		if !s.fleet.cards.HoldsProposal(p) {
 			return
 		}
 		book, reconcileErr := s.ownerActions()
@@ -353,7 +270,7 @@ func (s *Service) reconcileOwnerProposalClaim(ix proto.Interaction, p *pending, 
 		settled := false
 		if reconcileErr == nil {
 			ctx, cancel := context.WithTimeout(runCtx, historyTimeout)
-			r, settled, reconcileErr = s.decideOwnerProposal(ctx, book, ix, proof, allow, message)
+			r, settled, reconcileErr = s.decideOwnerProposal(ctx, book, ix, proof, allow)
 			cancel()
 		}
 		if settled {
@@ -364,7 +281,7 @@ func (s *Service) reconcileOwnerProposalClaim(ix proto.Interaction, p *pending, 
 			return
 		}
 		if ownerProposalDefinitiveError(reconcileErr) {
-			s.releaseOwnerProposalClaim(p, reconcileErr, true)
+			s.fleet.cards.ReleaseProposal(p, reconcileErr)
 			return
 		}
 		select {
@@ -380,17 +297,18 @@ func (s *Service) reconcileOwnerProposalClaim(ix proto.Interaction, p *pending, 
 // claimed and the book decides; projection then uses its own occurrence fence.
 func (s *Service) resolveOwnerProposalAt(ctx context.Context, ix proto.Interaction, r proto.Resolution, proof ownerReplyProof, expected *interactionExpectation) error {
 	if r.SelectedSender != "" {
-		return errInvalidSenderSelection
+		return cardanswer.ErrInvalidSenderSelection
 	}
 	if !ownerActionProposal(ix) || r.Allow == nil || r.Always || r.EditedText != "" || len(r.Values) > 0 {
 		return errOwnerActionProof
 	}
 	proof.BatchID, proof.ItemID = ix.ApprovalBatchID, ix.ApprovalItemID
+	proof.Reason = r.Message // stored on the item only when this event wins the denial
 	book, err := s.ownerActions()
 	if err != nil {
 		return err
 	}
-	unlockAdmission := s.lockInteractionAdmission(ix.ID)
+	unlockAdmission := s.fleet.admissions.Lock(ix.ID)
 	admissionHeld := true
 	defer func() {
 		if admissionHeld {
@@ -402,16 +320,19 @@ func (s *Service) resolveOwnerProposalAt(ctx context.Context, ix proto.Interacti
 	if r.Reason == "" {
 		r.Reason = "exact owner-action decision " + ix.ApprovalBatchID
 	}
-	p, err := s.claimOwnerProposalBy(ix, r, expected, cmpOr(endedByOf("", &r), db.EndedBy(ctx)))
+	seen := &interactionExpectation{occurrence: &ix}
+	p, err := s.fleet.cards.ClaimProposal(ix, r, cardbook.NewAnswerer(cmpOr(endedByOf("", &r), db.EndedBy(ctx)), func(open proto.Interaction) bool {
+		return seen.matches(open) && expected.matches(open)
+	}))
 	if err != nil {
 		return err
 	}
-	effective, settled, decisionErr := s.decideOwnerProposal(ctx, book, ix, proof, *r.Allow, r.Message)
+	effective, settled, decisionErr := s.decideOwnerProposal(ctx, book, ix, proof, *r.Allow)
 	if !settled && !ownerProposalDefinitiveError(decisionErr) {
 		// One immediate idempotent retry normally resolves a transient store
 		// error without making the owner wait for background reconciliation.
 		retryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), historyTimeout)
-		effective, settled, decisionErr = s.decideOwnerProposal(retryCtx, book, ix, proof, *r.Allow, r.Message)
+		effective, settled, decisionErr = s.decideOwnerProposal(retryCtx, book, ix, proof, *r.Allow)
 		cancel()
 	}
 	if settled {
@@ -421,10 +342,10 @@ func (s *Service) resolveOwnerProposalAt(ctx context.Context, ix proto.Interacti
 		return s.syncOwnerActionBatch(context.WithoutCancel(ctx), ix.ApprovalBatchID)
 	}
 	if ownerProposalDefinitiveError(decisionErr) {
-		s.releaseOwnerProposalClaim(p, decisionErr, true)
+		s.fleet.cards.ReleaseProposal(p, decisionErr)
 		return decisionErr
 	}
-	go s.reconcileOwnerProposalClaim(ix, p, proof, *r.Allow, r.Message)
+	go s.reconcileOwnerProposalClaim(ix, p, proof, *r.Allow)
 	return decisionErr
 }
 
@@ -449,7 +370,7 @@ func (s *Service) syncOwnerActionBatch(ctx context.Context, batchID string) erro
 		if !pending || !ownerActionProposal(current) || !expectation.matches(current) {
 			return nil // a replacement is not the durable proposal's card
 		}
-		if err := s.resolveAnswerAt(ctx, ix.ID, r, true, nil, nil, expectation); err != nil && !errors.Is(err, errNotPending) {
+		if err := s.resolveAnswerAt(ctx, ix.ID, r, true, nil, nil, expectation); err != nil && !errors.Is(err, cardanswer.ErrNotPending) {
 			return err
 		}
 		return nil

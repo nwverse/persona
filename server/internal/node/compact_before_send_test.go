@@ -32,13 +32,13 @@ func (h *compactTestHost) Read(context.Context, host.PaneRef, host.ReadOpts) (st
 func newCompactTestNode(screen string, err error) (*Node, *compactTestHost) {
 	h := &compactTestHost{bareHost: bareHost{kind: host.Herdr}, screen: screen, err: err}
 	a := host.Agent{Agent: "codex", PaneID: "w1:p1", AgentStatus: proto.StatusIdle}
-	return &Node{hosts: host.NewRegistry(h), panes: panes.PaneBookWithRows(map[string]host.Agent{"s1": a}, nil), paths: map[string]string{}}, h
+	return &Node{hosts: host.NewRegistry(h), panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": a}, nil), paths: map[string]string{}}, h
 }
 
 func TestCompactLivenessLiveScreenNotQuit(t *testing.T) {
 	for _, text := range []string{cxReady, compactWorking} {
 		n, _ := newCompactTestNode(text, nil)
-		deleteLiveAgentLocked(n, "s1")
+		deleteLiveAgent(n, "s1")
 		if compactliveness.NewTracker(1).Observe(n.compactLivenessObservation(t.Context(), "s1", "w1:p1", false)) {
 			t.Fatalf("live screen counted as exit: %q", text)
 		}
@@ -49,7 +49,7 @@ func TestCompactLivenessTerminalConfirmed(t *testing.T) {
 	transient := errors.New("socket busy")
 	for _, err := range []error{&herdr.Error{Code: "pane_not_found"}, host.ErrNotRunning, errTerminalFinished, transient} {
 		n, _ := newCompactTestNode("", err)
-		deleteLiveAgentLocked(n, "s1")
+		deleteLiveAgent(n, "s1")
 		obs := n.compactLivenessObservation(t.Context(), "s1", "w1:p1", false)
 		if gone := compactliveness.NewTracker(4).Observe(obs); gone != (err != transient) {
 			t.Fatalf("read error %v: gone = %v", err, gone)
@@ -73,15 +73,8 @@ func TestCompactTurnCollisionFromRollout(t *testing.T) {
 func TestCompactLockedDefersActiveTurnWithoutTyping(t *testing.T) {
 	n, _ := newCompactTestNode(cxReady, nil)
 	setAgentStatus(n, "s1", proto.StatusWorking)
-	if err := n.compactLocked(t.Context(), "s1"); !errors.Is(err, errCompactTurnActive) {
-		t.Fatalf("compactLocked with an active turn = %v, want errCompactTurnActive", err)
-	}
-}
-
-func TestClassifyCompactFailure(t *testing.T) {
-	if classifyCompactFailure(errCompactTurnActive) != compactliveness.ClassHoldTurn ||
-		classifyCompactFailure(errors.New("no compaction record within 10m0s")) != compactliveness.ClassOther {
-		t.Fatal("only a turn collision should defer delivery")
+	if err := n.compactLocked(t.Context(), "s1"); !errors.Is(err, compactliveness.ErrTurnActive) {
+		t.Fatalf("compactLocked with an active turn = %v, want ErrTurnActive", err)
 	}
 }
 
@@ -103,10 +96,8 @@ func TestCodexComposerReadyConfirmedExitKeepsQuitClass(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- n.codexComposerReady(t.Context(), "s1") }()
 		synctest.Wait()
-		n.mu.Lock()
-		deleteLiveAgentLocked(n, "s1")
-		n.mu.Unlock()
-		if err := <-done; !errors.As(err, new(*compactConfirmedQuitError)) || classifyCompactFailure(err) != compactliveness.ClassQuit {
+		deleteLiveAgent(n, "s1")
+		if err := <-done; !errors.As(err, new(*compactliveness.ConfirmedQuitError)) || compactliveness.ClassifyError(err) != compactliveness.ClassQuit {
 			t.Fatalf("expected a confirmed quit, got %T: %v", err, err)
 		}
 	})
@@ -131,9 +122,7 @@ func TestSendAfterTurnReleasesInputDuringRetryWait(t *testing.T) {
 		retry := <-time.After(compactPoll)
 		synctest.Wait() // The collision has sent the holder back to waitTurnEnd.
 		release, ok := n.execution().Writes().TryTake("s1")
-		n.mu.Lock()
-		deleteLiveAgentLocked(n, "s1")
-		n.mu.Unlock()
+		deleteLiveAgent(n, "s1")
 		if end := <-done; !ok || !end.After(retry) {
 			t.Fatalf("input available = %t at %v, holder ended at %v", ok, retry, end)
 		}

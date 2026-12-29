@@ -83,6 +83,8 @@ type RelayMessage[Request, Reply any] struct {
 	ScanFrom     int `json:"scan_from,omitempty"`
 	ScanThrough  int `json:"scan_through,omitempty"`
 	ReadFailures int `json:"read_failures,omitempty"`
+	// UnreadableTold: the owner knows that nobody could read whether this approval result arrived. Older versions drop it.
+	UnreadableTold bool `json:"unreadable_told,omitempty"`
 	// CancellationCount records consecutive explicit cancellation replies.
 	CancellationCount int  `json:"cancellation_count,omitempty"`
 	RetryStopped      bool `json:"retry_stopped,omitempty"` // sender notice saved, only retirement remains
@@ -117,4 +119,16 @@ type RelayMessage[Request, Reply any] struct {
 	DecisionImageRefs string `json:"decision_image_refs,omitempty"`
 	// LaterID belongs to the dedicated persistence row and is never serialized into relay state.
 	LaterID int64 `json:"-"`
+}
+
+// DeliveryTries is what one process hands to the next of its tries to deliver messages: by message when the first try in doubt
+// began (Doubted), how often its receiver was said to be gone (Gone) and the errors in a row no retry mends (Perm); by
+// receiver when it last took none (Failed) and whether it was only projected then (Wait); by both when a message failed
+// (MsgFail) and how long it waits after that (MsgBack). The names are those of the stored payload.
+type DeliveryTries struct {
+	Doubted, Failed map[string]time.Time
+	MsgFail         map[string]map[string]time.Time
+	MsgBack         map[string]map[string]time.Duration
+	Gone, Perm      map[string]int
+	Wait            map[string]bool
 }

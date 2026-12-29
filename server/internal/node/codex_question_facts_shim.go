@@ -20,10 +20,26 @@ func (n *Node) nativeQuestionVisible(row proto.Session, own func() ownPersona) b
 	return row.SessionID != "" && n.sessionSourceVisible(&row, own) && !n.listBlocked(row.SessionID, row.Cwd)
 }
 
+func (p *assistantProc) mainCodexQuestions() *codexConn {
+	if p == nil || p.agent != "codex" || p.cx == nil || p.guest || p.visitor || p.origin == originInbox || !p.attributable() || p.retiring.Load() {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.model.IsMain {
+		return nil
+	}
+	return p.cx
+}
+
 func (n *Node) nativeQuestionRow(ctx context.Context, id string) (proto.Session, bool) {
 	n.mu.Lock()
-	a, ok := n.panes.AgentOK(id)
+	c := n.processes.Session(id).mainCodexQuestions()
 	n.mu.Unlock()
+	if c != nil {
+		return proto.Session{SessionID: id, Cwd: c.p.cwd}, true
+	}
+	a, ok := n.panes.View().AgentOK(id)
 	if ok && a.Agent == "codex" && a.PaneID != "" {
 		cwd := n.reportedAgentCwd(ctx, id, a)
 		return proto.Session{SessionID: id, Cwd: cwd, PaneID: a.PaneID}, true

@@ -16,6 +16,7 @@ vi.mock("../../lib/handoff", async (orig) => ({ ...(await orig<typeof import("..
 import { getState } from "../../lib/store";
 import MainPipelineDock from "./MainPipelineDock";
 import { HandoffCard } from "./Handoff";
+import { avatarParts } from "../../ui/CodingAgentAvatar";
 import PipelineLaunchReceipt from "./PipelineLaunchReceipt";
 import { PlanCardView } from "./AssistantPlanCard";
 import { AssistantTrayContents } from "../shell/overlays/AssistantTrayContents";
@@ -279,6 +280,42 @@ describe("MainPipelineDock", () => {
     const label = host.querySelector("[data-pipeline-dock-label]")?.textContent ?? "";
     expect(label).toContain("3 条流水线");
     expect(label).not.toContain("1 项待处理");
+  });
+
+  it("sinks parked and externally waiting pipelines below active work under an older Hub summary", () => {
+    const oldNeeds = (effective: "needs_user" | "blocked", updated_at: string, extra: Partial<Todo>) =>
+      makeTodo("", "Old Hub pipeline", makeSummary({ state: "needs_user", effective_state: effective, current: 1, updated_at }), extra);
+    Object.assign(getState(), {
+      todos: [
+        makeTodo("t-owner", "Needs owner", makeSummary({ state: "needs_user", current: 1, updated_at: "2026-12-21T08:00:00Z" })),
+        makeTodo("t-run", "Running task", makeSummary({ state: "running", current: 1, updated_at: "2026-12-21T08:01:00Z" })),
+        makeTodo("t-ready", "Queued task", makeSummary({ state: "ready", current: 0, updated_at: "2026-12-21T08:02:00Z" })),
+        { ...oldNeeds("needs_user", "2026-12-21T08:05:00Z", {
+          supervision: { state: "parked", supervisor: "conv-main", parked: { summary: "waiting on child" } },
+        } as unknown as Partial<Todo>), id: "t-parked-sup", title: "Parked supervision" },
+        { ...oldNeeds("blocked", "2026-12-21T08:04:00Z", {
+          view: { section: "can_wait", reason: "parked", phase: "waiting" },
+        } as unknown as Partial<Todo>), id: "t-parked-view", title: "Parked can-wait" },
+        { ...oldNeeds("blocked", "2026-12-21T08:03:00Z", {
+          supervision: { state: "waiting" },
+          wait: { kind: "external", reason: "PR checks" },
+        } as unknown as Partial<Todo>), id: "t-parked-wait", title: "Parked external wait" },
+      ],
+    });
+    renderDock({ mode: "capsule" });
+    const capsule = host.querySelector("[data-pipeline-dock-capsule]");
+    expect(capsule?.getAttribute("data-pipeline-dock-count")).toBe("6");
+    expect(capsule?.getAttribute("data-pipeline-dock-needs")).toBe("1");
+    const label = host.querySelector("[data-pipeline-dock-label]")?.textContent ?? "";
+    expect(label).toContain(t("role-pipeline.dock_multi_needs", { count: 1 }));
+    expect(label).not.toContain(t("role-pipeline.dock_multi_needs", { count: 4 }));
+
+    renderDock({ mode: "panel", open: true });
+    const ordered = [...host.querySelectorAll<HTMLElement>("[data-pipeline-dock-item]")].map((el) => el.dataset.pipelineDockItem);
+    expect(ordered).toEqual(["t-owner", "t-run", "t-ready", "t-parked-sup", "t-parked-view", "t-parked-wait"]);
+    const heading = host.querySelector("[data-pipeline-dock-panel='multi'] h2")?.textContent ?? "";
+    expect(heading).toContain(t("role-pipeline.dock_title_multi", { count: 6 }));
+    expect(heading).toContain(t("role-pipeline.dock_multi_needs", { count: 1 }));
   });
 
   it("lingers briefly on completed pipelines before retiring", () => {
@@ -1018,5 +1055,46 @@ describe("Task-projected no-home pipeline counts on the tray only", () => {
     });
     await act(async () => { await Promise.resolve(); });
     expect(host.querySelector("[data-pipeline-pulse]")?.getAttribute("data-pipeline-needs")).toBe("0");
+  });
+});
+
+
+describe("MainPipelineDock expanded Agent meta", () => {
+  it("shows the executing Agent avatar and device name on expanded active rows", async () => {
+    await act(async () => { await avatarParts.load(); });
+    const t1 = makeTodo("t1", "Fix login crash", makeSummary({
+      current: 1,
+      stages: [
+        { id: rolePipelineStageID("investigate"), kind: "investigate", role: collaborationRoleSlug("@codeinsight"), done: true },
+        { id: rolePipelineStageID("implement"), kind: "implement", role: collaborationRoleSlug("@dev"), runtime: "codex", current: true },
+        { id: rolePipelineStageID("review"), kind: "review", role: collaborationRoleSlug("@review") },
+      ],
+    }), { agents: [{ machine_id: "m1", session_id: "s1", linked_at: "2026-12-21T08:00:00Z" }] } as Partial<Todo>);
+    const t2 = makeTodo("t2", "Update release notes", makeSummary({ current: 0 }), {
+      agents: [{ machine_id: "m2", session_id: "s2", linked_at: "2026-12-21T08:00:00Z" }],
+    } as Partial<Todo>);
+    Object.assign(getState(), {
+      todos: [t1, t2],
+      machines: [
+        { id: "m1", name: "Build Mac", online: true },
+        { id: "m2", name: "Release PC", online: false },
+      ],
+      sessions: {
+        m1: [{ machine_id: "m1", session_id: "s1", title: "worker", cwd: "/app", state: "working", status: "working", agent: "codex", updated_at: "2026-12-21T08:00:00Z" }],
+        m2: [{ machine_id: "m2", session_id: "s2", title: "worker", cwd: "/app", state: "working", status: "working", agent: "claude", updated_at: "2026-12-21T08:00:00Z" }],
+      },
+    });
+    renderDock({ mode: "panel", open: true });
+    const rows = [...host.querySelectorAll<HTMLElement>("[data-pipeline-dock-item]")];
+    expect(rows).toHaveLength(2);
+    const byId = new Map(rows.map((row) => [row.dataset.pipelineDockItem, row]));
+    const first = byId.get("t1")!.querySelector<HTMLElement>("[data-pipeline-agent-meta]")!;
+    expect(first.querySelector<HTMLElement>("[data-coding-agent-avatar]")?.dataset.codingAgentAvatar).toBe("codex");
+    expect(first.querySelector("[data-pipeline-device]")?.textContent).toContain("Build Mac");
+    const second = byId.get("t2")!.querySelector<HTMLElement>("[data-pipeline-agent-meta]")!;
+    expect(second.querySelector<HTMLElement>("[data-coding-agent-avatar]")?.dataset.codingAgentAvatar).toBe("claude");
+    expect(second.querySelector("[data-pipeline-device]")?.textContent).toContain("Release PC");
+    expect(second.querySelector("[data-pipeline-device]")?.textContent).toContain(t("assistant-tasks.handoff_device_offline"));
+    expect(second.dataset.pipelineDeviceOffline).toBe("true");
   });
 });

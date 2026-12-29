@@ -160,7 +160,7 @@ func (b *Book) stageMergeLocked(items []*record.InboxItem, now time.Time) (sv *r
 // rollbackMergeLocked conditionally restores each merged item whose state and generation still match the failed merge.
 func (b *Book) rollbackMergeLocked(changed []*record.InboxItem, before map[string]record.InboxItem, applied map[string][]byte, gens map[string]uint64) {
 	for _, it := range changed {
-		if b.HoldsState(it, gens[it.ID], applied[it.ID]) {
+		if b.holdsState(it, gens[it.ID], applied[it.ID]) {
 			*it = before[it.ID]
 			b.Touched(it.ID)
 		}
@@ -177,7 +177,7 @@ func (b *Book) Unmerge(sv *record.InboxItem, now time.Time) []*record.InboxItem 
 		if m == nil || m.MergedInto != sv.ID {
 			continue
 		}
-		b.ObserveCardFiling(m)
+		b.observeCardFiling(m)
 		m.InvalidateExternalReview()
 		m.RetireTurn(true)
 		m.MergedInto = ""
@@ -350,11 +350,4 @@ func restoreMergeTitle(sv *record.InboxItem) {
 		sv.Title, sv.TitleBy = sv.PreMergeTitle, sv.PreMergeTitleBy
 	}
 	sv.PreMergeTitle, sv.PreMergeTitleBy, sv.MergeTitle = "", "", ""
-}
-
-// NoteMergeTitle remembers the title a survivor had before the first merge that retitled it.
-func NoteMergeTitle(sv *record.InboxItem) {
-	if sv.MergeTitle == "" {
-		sv.PreMergeTitle, sv.PreMergeTitleBy = sv.Title, sv.TitleBy
-	}
 }

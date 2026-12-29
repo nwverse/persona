@@ -152,9 +152,12 @@ func (s *Service) releaseStaleQueuedOwnerTurn(machine, to string, tried time.Tim
 
 // Only a complete miss can advance the retry budget.
 func (s *Service) lookForRelay(machine, to string, msg *relayMsg) (bool, time.Duration) {
-	landed, err := scanRelay(s, machine, to, msg)
+	target := s.relayTarget(machine, to, *msg)
+	landed, err := s.scanTarget(&target, msg)
 	if err != nil {
-		return false, deferRelayScan(s, to, msg, err)
+		wait := deferRelayScan(s, to, msg, err)
+		supervisequeue.NobodyToRead((*relayMessage)(msg), approvalResultFrom, err)
+		return false, wait
 	}
 	msg.ScanFrom, msg.ScanThrough, msg.ReadFailures = 0, 0, 0
 	if landed {
@@ -162,17 +165,22 @@ func (s *Service) lookForRelay(machine, to string, msg *relayMsg) (bool, time.Du
 			return false, deferRelayScan(s, to, msg, nil)
 		}
 		s.logf("relay to %s: transcript confirmed a try in doubt; queue retirement pending", short(to))
-		s.relayDelivered(context.Background(), to, *msg)
+		if !s.confirmedRelay(context.Background(), target, *msg, false) {
+			return false, deferRelayScan(s, to, msg, errSupervisionRelayUnconfirmed)
+		}
 		return true, 0
 	}
-	return false, s.advanceRelayLookFor(machine, to, msg)
+	if msg.Withdrawn {
+		return false, 0
+	}
+	return false, s.advanceRelayLookFor(target.caller.MachineID, to, msg)
 }
 
 func deferRelayScan(s *Service, to string, msg *relayMsg, err error) time.Duration {
 	if err == nil {
 		err = errors.New("pending to-do acknowledgment")
 	}
-	pending := msg.ScanFrom > 0 && errors.Is(err, agentdelivery.ErrRelayScanPending)
+	pending := errors.Is(err, agentdelivery.ErrRelayScanPending)
 	if !pending {
 		s.logf("relay to %s: message %s: transcript check failed: %v", short(to), relayMsgID(to, *msg), err)
 	}
@@ -186,26 +194,73 @@ func (s *Service) advanceRelayLookFor(machine, to string, msg *relayMsg) time.Du
 		})
 }
 
+// The node receipt and every subsequent scan share the installation's machine.
+func (s *Service) relayTarget(machine, to string, msg relayMsg) supervisionEnd {
+	target := supervisionEnd{key: to, caller: SessionRef{MachineID: machine, SessionID: to}}
+	if msg.Tool == superviseTool {
+		b := &s.supervise
+		b.mu.Lock()
+		target.hold = b.leases().Lookup(to, relayMsgID(to, msg))
+		b.mu.Unlock()
+		if r := target.hold.receipt; r != nil {
+			_, target.caller.SessionID, _ = r.Route()
+			target.caller.MachineID = target.hold.Machine
+		} else if machine == "" {
+			target.caller.MachineID = s.directionMachineNow(context.Background(), to)
+		}
+	}
+	return target
+}
+
+func (s *Service) scanTarget(target *supervisionEnd, msg *relayMsg) (bool, error) {
+	return supervisequeue.ScanDelivery(target.hold.receipt, target.key, relayMsgID(target.key, *msg), &target.caller.SessionID, (*relayMessage)(msg),
+		func(id string, m *relayMessage) (bool, error) {
+			return scanRelay(s, target.caller.MachineID, id, (*relayMsg)(m))
+		}, func() {
+			b := &s.supervise
+			b.mu.Lock()
+			b.holdsDirty = true
+			_ = s.saveSupervisionHoldsLocked(context.Background())
+			b.retirements.Unlock(&b.mu)
+		})
+}
+
+func (s *Service) confirmedRelay(ctx context.Context, target supervisionEnd, msg relayMsg, queued bool) bool {
+	if msg.Tool == superviseTool {
+		msg.DeliveryQueued = queued
+		h := target.hold
+		if h.receipt != nil && !s.bindSupervisionReceiver(ctx, target.key, supervisionHoldLease{h.At, h.RelayID}, target.caller.SessionID, true) {
+			_, owner, confirmed := h.receipt.Route()
+			return confirmed && owner == target.caller.SessionID
+		}
+		ctx = context.WithValue(ctx, backgroundDeliveryKey{relayMsgID(target.key, msg)}, target)
+	}
+	s.relayDelivered(ctx, target.key, msg)
+	target.hold.receipt.Confirm(target.caller.SessionID)
+	return true
+}
+
 // confirmSupervisionRelay checks the destination transcript after a supervision send, including a successful RPC
 // return (#12567). Only a durable queue can take over delivery without a transcript item (#33163).
 func (s *Service) confirmSupervisionRelay(ctx context.Context, machine, to string, msg *relayMsg, res superviseRoundReply, round, inDoubt bool) (bool, time.Duration) {
+	target := s.relayTarget(machine, to, *msg)
+	if !res.holdLease.at.IsZero() && !target.hold.At.Equal(res.holdLease.at) {
+		return false, relayLookGap
+	}
+	target.caller.SessionID = cmp.Or(res.SessionID, target.caller.SessionID)
 	if supervisequeue.QueuedReceiptCompletesSupervision(msg.Tool == superviseTool, res.Queued, res.QueuedDurable, inDoubt) {
+		msg.DeliveryQueued = true
 		if s.confirmTodoRelay(ctx, *msg) {
 			s.deferSupervisionHoldLease(to, res.holdLease, true)
-			s.relayDelivered(ctx, to, *msg)
-			s.forgetDoubt(to, *msg)
+			if !s.confirmedRelay(ctx, target, *msg, true) {
+				return false, deferRelayScan(s, to, msg, errSupervisionRelayUnconfirmed)
+			}
+			s.delivery().Settled(relayMsgID(to, *msg))
 			return true, 0
 		}
-		msg.DeliveryQueued = true
-		return false, s.advanceRelayLookFor(machine, to, msg)
+		return false, s.advanceRelayLookFor(target.caller.MachineID, to, msg)
 	}
-	check := func() (bool, error) {
-		landed, err := scanRelay(s, machine, to, msg)
-		if !landed && err == nil && res.SessionID != "" && res.SessionID != to {
-			landed, err = s.relayArrived(machine, res.SessionID, *msg)
-		}
-		return landed, err
-	}
+	check := func() (bool, error) { return s.scanTarget(&target, msg) }
 	var delays []time.Duration
 	if !inDoubt && !res.Queued && !msg.DeliveryQueued {
 		delays = supervisionConfirmDelays
@@ -218,39 +273,35 @@ func (s *Service) confirmSupervisionRelay(ctx context.Context, machine, to strin
 		if !inDoubt && round {
 			s.superviseRoundAnswered(to, res)
 		}
-		s.relayDelivered(ctx, to, *msg)
+		if !s.confirmedRelay(ctx, target, *msg, false) {
+			return false, deferRelayScan(s, to, msg, errSupervisionRelayUnconfirmed)
+		}
 		return true, 0
 	}
 	msg.DeliveryQueued = res.Queued || msg.DeliveryQueued
 	if err != nil || landed {
 		return false, deferRelayScan(s, to, msg, err)
 	}
-	return false, s.advanceRelayLookFor(machine, to, msg)
+	return false, s.advanceRelayLookFor(target.caller.MachineID, to, msg)
 }
 
-func (s *Service) noteDoubt(to string, msg relayMsg, tried time.Time) {
-	b := &s.relays
-	b.mu.Lock()
-	supervisequeue.FirstDoubt(&b.doubted, relayMsgID(to, msg), tried)
-	b.mu.Unlock()
-}
-
-func (s *Service) recordQueuedDoubt(to string, msg *relayMsg) {
+func (s *Service) recordQueuedDoubt(to string, msg *relayMsg) (saved bool) {
 	b := &s.relays
 	b.mu.Lock()
 	id := relayMsgID(to, *msg)
-	triedAt := supervisequeue.FirstDoubt(&b.doubted, id, cmp.Or(msg.DoubtedAt, msg.TriedAt))
+	triedAt := b.tries.NoteDoubt(id, cmp.Or(msg.DoubtedAt, msg.TriedAt))
 	if msg.holdsSupervisionTurn() {
 		msg.DoubtedAt = triedAt
-		// Keep the doubt with the durable queue head too. A restart loses b.doubted, and a confirmation may rewrite
+		// Keep the doubt with the durable queue head too. A restart loses b.tries, and a confirmation may rewrite
 		// the head's signals while this send is in flight; neither may turn a late-visible original into a replay (#5732).
 		q := b.st.Queue[to]
 		if i := slices.IndexFunc(q, func(m relayMsg) bool { return relayMsgID(to, m) == id }); i >= 0 {
 			supervisequeue.SaveCheck((*relayMessage)(&q[i]), (*relayMessage)(msg))
-			s.saveRelayBestEffortLocked()
+			saved = s.saveRelayBestEffortLocked() == nil
 		}
 	}
 	b.mu.Unlock()
+	return saved
 }
 
 // tryDirectRelay carries an immediate try's start into the queue if the send ends in doubt.
@@ -302,7 +353,7 @@ func (s *Service) tryDirectRelayWithHold(ctx context.Context, machine, to string
 		return false, nil
 	}
 	msg.DoubtedAt = tried
-	s.noteDoubt(to, *msg, tried)
+	s.delivery().NoteDoubt(relayMsgID(to, *msg), tried)
 	s.deferSupervisionHoldLease(to, res.holdLease, res.Queued)
 	if res.Queued {
 		s.releaseStaleQueuedOwnerTurn(machine, to, msg.TriedAt)
@@ -380,7 +431,7 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	if err != nil && !relayInDoubt(err) {
 		if relayFailureOf(err) == relayFailedSetup && sendNotTaken(err) {
 			previous.clearAttemptState()
-			s.forgetDoubt(to, previous)
+			s.delivery().Settled(relayMsgID(to, previous))
 		}
 		// A refusal does not add any doubt. Retain the earlier try's mark, unless setup proved nothing started.
 		return previous, 0, err
@@ -401,14 +452,22 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 		}
 		return msg, 0, nil
 	}
+	if supervisequeue.QueuedReceiptCompletesSupervision(msg.Tool == superviseTool, res.Queued, res.QueuedDurable, err != nil) {
+		// Save the node's durable acceptance before any subsequent acknowledgment can fail.
+		msg.DeliveryQueued, head.DeliveryQueued = true, true
+		if !s.recordQueuedDoubt(to, &msg) {
+			s.deferSupervisionHoldLease(to, res.holdLease, true)
+			return msg, relayWriteBackoff, nil
+		}
+	}
 	confirmed, wait := s.confirmSupervisionRelay(ctx, machine, to, &msg, res, round, err != nil)
 	if confirmed {
 		return msg, 0, nil
 	}
 	msg.ConfirmPending = !msg.DeliveryQueued && (!previous.TriedAt.IsZero() || !previous.DoubtedAt.IsZero())
-	if supervisequeue.FinishRetry((*relayMessage)(&msg), supervisionConfirmRetryLimit) {
+	if exhausted, _ := supervisequeue.FinishRetry((*relayMessage)(&msg), supervisionConfirmRetryLimit, s.relayTarget(machine, to, msg).hold.receipt); exhausted {
 		_ = s.rollbackSupervisionHold(context.Background(), to, res.holdLease)
-		s.dropPendingSupervisionHold(context.Background(), to, relayMsgID(to, msg))
+		s.dropPendingSupervisionHold(context.Background(), to, res.holdLease)
 		return msg, 0, errSupervisionConfirmExhausted
 	}
 	s.recordQueuedDoubt(to, &msg)
@@ -419,39 +478,17 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	return msg, wait, nil
 }
 
-// relayLanded says whether an earlier try of msg that ended in doubt has gone in since: its line may come after the
-// look (relaySettled), and a node restarted in between no longer knows the once_id. Found, it is noted as delivered.
-func (s *Service) relayLanded(machine, to string, msg relayMsg) bool {
-	b := &s.relays
-	b.mu.Lock()
-	tried, ok := b.doubted[relayMsgID(to, msg)]
-	b.mu.Unlock()
-	if !ok && !msg.DoubtedAt.IsZero() {
-		tried, ok = msg.DoubtedAt, true // the durable head survived a manager restart
+// A withdrawal cancels replay, but an incomplete scan still owns the head.
+func (s *Service) checkWithdrawn(machine, to string, msg *relayMsg) (bool, time.Duration) {
+	tried, _ := s.delivery().Doubted(relayMsgID(to, *msg))
+	msg.TriedAt = cmp.Or(tried, msg.DoubtedAt, msg.TriedAt, msg.At)
+	if msg.TriedAt.IsZero() {
+		return false, 0
 	}
-	if !ok && msg.Withdrawn && !msg.At.IsZero() {
-		// The original send may have landed just before a restart removed the process, after withdrawal but before the
-		// queue head was removed. No doubt was recorded for that acknowledged send; its original timestamp still bounds
-		// the transcript lookup, so an older identical line is not accepted as this delivery.
-		tried, ok = msg.At, true
-	}
-	if !ok {
-		return false
-	}
-	msg.TriedAt = tried
-	landed, err := s.relayArrived(machine, to, msg)
-	if err != nil || !landed || !s.confirmTodoRelay(context.Background(), msg) {
-		return false
-	}
-	s.logf("relay to %s: transcript confirmed an earlier try in doubt; queue retirement pending", short(to))
-	s.relayDelivered(context.Background(), to, msg)
-	s.forgetDoubt(to, msg)
-	return true
+	return s.lookForRelay(machine, to, msg)
 }
 
-func (s *Service) forgetDoubt(to string, msg relayMsg) {
-	b := &s.relays
-	b.mu.Lock()
-	delete(b.doubted, relayMsgID(to, msg))
-	b.mu.Unlock()
+func (s *Service) relayLanded(machine, to string, msg relayMsg) bool {
+	found, _ := s.checkWithdrawn(machine, to, &msg)
+	return found
 }

@@ -27,7 +27,7 @@ Paths are relative to `server/internal/modules/lark`. The prefixes `all/` and `e
 | --- | --- | --- | --- |
 | A-L02 | Command classification | larkgate/gate.go | Adapt the classifier to the node port. Keep shortcut policy and access decisions on the host. |
 | A-L02 | Command classification | extensions/lark/larkgate/gate.go, extensions/lark/larkgate/family.go, extensions/lark/larkgate/rules.go, extensions/lark/larkgate/outbound.go | Classify routes, risk, actor hints, families and outbound actions. Render confirmation cards. |
-| A-L03 | CLI execution | larkcli/runner.go, larkcli/cliwire.go, larkcli/status_cache.go, larkcli/image.go | Bind the executable, arguments and resolved profile on the host. Adapt the result to the host contract. |
+| A-L03 | CLI execution | larkcli/runner.go, larkcli/cliwire.go, larkcli/status_cache.go, larkcli/image.go, larkcli/chat_exchange.go | Bind the executable, arguments and resolved profile on the host. Adapt the result to the host contract. |
 | A-L03 | CLI execution | extensions/lark/larkcli/runner.go, extensions/lark/larkcli/proc_unix.go, extensions/lark/larkcli/proc_windows.go | Bound each host-selected invocation and clean up its process group on timeout or cancellation. |
 | A-L03 | CLI execution | extensions/lark/larkcli/cliwire.go, extensions/lark/larkcli/chat_probe.go, extensions/lark/larkcli/status_cache.go, extensions/lark/larkcli/image.go | Decode output, classify chat/invite/delete/lookup responses, isolate cached reads by profile and remove private downloads on every outcome. |
 | A-L03 | CLI execution | extensions/lark/larkcli/wake.go | Hold new lark-cli starts through the quiet window after a detected sleep and move a running command's deadline past the sleep. |
@@ -113,7 +113,7 @@ Many of these files also serve other channels. The step covers only their Lark p
 | B-L06 | Bot transport | extmgr/channels.go, extmgr/channels_bus.go | Show the bot among the channels and answer the assistant's feishu.* calls through the current client. |
 | A-L04 | Identity and login | extmgr/bots_tokens.go, extmgr/token_providers.go | Choose the app secret or an extension's token provider for each app. Never fall back from one to the other silently. |
 | B-L01 | Inbox visibility | extmgr/inbox_lark_default.go, extmgr/inbox_replay.go | Read the default account from the running gateway extension and replay named messages through the active connector. |
-| B-L02 | Addressed delivery | extmgr/messaging_outbound.go, extmgr/outbound_group_bot.go, extmgr/sent_authored.go, extmgr/sent_ledger.go | Check mentions, the group bot's membership and the sent-as-user ledger before and after an approved send. |
+| B-L02 | Addressed delivery | extmgr/outbound_group_bot.go, extmgr/sent_authored.go, extmgr/sent_ledger.go | Check mentions, the group bot's membership and the sent-as-user ledger before and after an approved send. |
 | B-L03 | Incremental sync | extmgr/source_sync_alerts.go | Report a sync that stopped, from the sync connector's own health. |
 | B-L07 | Interaction receipts | extmgr/bots_document_comment.go, extmgr/bots_read.go, extmgr/todo_confirmations.go | Claim each document comment, group read and confirmation once. |
 | B-L08 | Meeting sessions | extmgr/bots_meeting_join.go | Admit only the signed-in owner's device before the meeting service acts. |
@@ -121,7 +121,7 @@ Many of these files also serve other channels. The step covers only their Lark p
 | B-L11 | Workbench projections | extmgr/bots_nudge.go | Keep the nudge preference and its bounds. |
 | B-L12a | Chat dispatch | extmgr/bots_recall.go | Accept a recall only for the same bot, owner and chat. |
 | B-L12c | Push delivery | extmgr/bots_answer_files.go, extmgr/bots_view_links.go | Send a long answer as a file once and add short-lived view links to the owner's private cards. |
-| A-L03 | CLI execution | extmgr/config.go, extmgr/connectors.go, extmgr/extension_host_cli.go, extmgr/manager.go | Read the CLI settings, build the connector and serve bounded extension calls while the module is on. |
+| A-L03 | CLI execution | extmgr/config.go, extmgr/connectors.go, extmgr/manager.go | Read the CLI settings and build the connector while the module is on. |
 | A-L02 | Command classification | extmgr/assistant_gate_rules.go, extmgr/extension_assistant.go, extmgr/serve.go | Collect the command rules from the running extensions and hand them to the assistant's computer. |
 | B-L13 | Provider activation | extmgr/connectors_migrate.go, extmgr/connectors_list.go, extmgr/extension_api.go, extmgr/extensions.go, extmgr/extension_ui.go, extmgr/inbox_read.go, extmgr/sourcesubs/builtin.go, extmgr/integration_reads.go | Let an extension take over the old ID, and give it back. See [Takeover of the old ID](#takeover-of-the-old-id). |
 | ROOT | Root package direction | extmgr/collab_lark.go, extmgr/collab_lark_consent.go, extmgr/collab_lark_delivery.go | Round tables started from a group. |
@@ -293,6 +293,7 @@ the node's confirmation path for suspected outbound writes.
 | A-L03 | extensions/lark/larkcli/chat_probe.go | CheckEnvelope, ValidChatID, ValidMessageID, ValidAppID, ExtractSentMessageID, HasChatMembersReadScope, HasChatMembersWriteScope, ClassifyBotChatJSON, ParseChatBotOpenIDs, ChatInviteMeta.Name, ChatInviteMeta.ChatMode, DecodeChatInviteMeta, CanOfferBotInvite, BuildBotInvitePayload, ParseBotInviteResponse, ParseConfigInfo, HasControlChar, ParseLoginInfo, ShellQuote, ClassifyMessageLookupFailure, ClassifyDeleteFailure | Validate IDs and envelopes, classify bot chat/invite/delete/lookup responses, and parse non-secret CLI metadata. |
 | A-L03 | extensions/lark/larkcli/status_cache.go | NewStatusCache, NewChatKey, ReadVersion, ReadAuth, ReadChat, ReadMembers, Invalidate, InvalidateChat | Share bounded probes and discard stale writes across account changes. |
 | A-L03 | extensions/lark/larkcli/image.go | DownloadImage | Validate the resource, bound the read and remove the private directory. |
+| A-L03 | larkcli/chat_exchange.go | Runner.VerifiedChatID | Resolve an open chat ID and check its inverse under the same CLI profile. |
 | A-L03 | larkcli/image.go | Runner.DownloadImage | Fetch only the authorized message and image key. |
 | A-L03 | larkcli/status_cache.go | Runner.Version, Runner.AuthStatus, Runner.FreshAuthStatus, Runner.InvalidateChatCache | Share probes and invalidate on login, logout or profile change. |
 | A-L04 | extensions/lark/larkauth/internal/wire/oauth.go | GrantType.Valid, DeviceStatus.Valid, ConfigureIssue.Valid, ErrorKind.Valid, Error.Error | Define typed grants, device and redirect outcomes, user identity and errors. |
@@ -461,7 +462,7 @@ the node's confirmation path for suspected outbound writes.
 | B-L07 | layer.go | Layer.Message, Layer.Action, Layer.CardsWaiting | Handle one admitted message or card response. |
 | B-L12a | layer.go | Layer.Menu, Layer.Owner, Layer.Recalled, Layer.View, Layer.StatusKept, Layer.ForgetStatus, Layer.Unpaired, Layer.LegacyRuns, Layer.Book | Dispatch commands and preserve pairing, recall, status and chat state. |
 | B-L10 | layer.go | Layer.Route, Layer.SetTarget, Layer.RememberThread, Layer.RememberTopicSession, Layer.Send, Layer.TopicAnchor | Resolve targets, topic anchors and remembered sessions before sending. |
-| B-L12a | commands.go | botMessage.Target, botMessage.Route, botMessage.InThread, botMessage.Reply, botMessage.Once, botMessage.Waiting, botMessage.TurnPending, botMessage.Stop, botMessage.Draw | Say where a message goes, stop its turn and draw the bot's cards for the shared commands (`botcard.RunCommand`), which own the rules. |
+| B-L12a | commands.go | botMessage.Target, botMessage.Route, botMessage.Follow, botMessage.InThread, botMessage.Reply, botMessage.Once, botMessage.Waiting, botMessage.TurnPending, botMessage.Stop, botMessage.Draw | Say where a message goes, stop its turn and draw the bot's cards for the shared commands (`botcard.RunCommand`), which own the rules. |
 | B-L11 | layer.go | Layer.CardNudged, Layer.NudgeTick | Schedule nudges against existing card progress. |
 | B-L07 | layer.go | Layer.AskAnnounced, Layer.AskPost, Layer.AskWanted, Layer.AskEnded, Layer.AskDetached, Layer.AskBack, Layer.AsksCatchUp, Layer.AskSessionVerified, Layer.AskCard, Layer.AnsweredCard | Reconcile pending questions by interaction ID, including delayed and detached cards. |
 | B-L12b | core.go | workerGroup.Add, workerGroup.Done, runLive.Abort, runLive.NextTurn | Drain in-flight work and retire the previous live cursor. |

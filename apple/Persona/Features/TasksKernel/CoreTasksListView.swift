@@ -22,7 +22,6 @@ struct CoreTasksListView: View {
     /// The list's search (#24893): kept on this page only, never saved, gone when the page goes.
     @State private var query = ""
     @State private var searchPresented = false
-    @State private var splitSearchOpen = false
     /// Inline quick-add title (aligned with Web `TasksBasicPage.tsx` `tasks-core-quick-add`), regular width only.
     @State private var quickTitle = ""
     @State private var quickBusy = false
@@ -45,6 +44,7 @@ struct CoreTasksListView: View {
     }
 
     private var layout: SecondaryLayout<TaskBoardPlacement> { SecondaryLayout(model.hub) }
+    private var listLayout: SecondaryLayout<TaskListPlacement> { SecondaryLayout(model.hub) }
     private var activeQuery: String {
         if layout.shows(.find) || (layout.choice(.find) == .more && searchPresented) { return query }
         return ""
@@ -95,26 +95,25 @@ struct CoreTasksListView: View {
                 )
             } else {
                 if splitChromeActive {
-                    DuoSplitMasterHeader(surfaceColor: Theme.groupedPage) {
-                        Text(String(localized: "Tasks [Tasks Kernel]"))
-                            .font(Theme.Font.title)
-                            .foregroundStyle(Color.primary)
-                            .lineLimit(1)
-                    } trailing: {
+                    DuoSearchableMasterColumn(
+                        title: String(localized: "Tasks [Tasks Kernel]"),
+                        surfaceColor: Theme.groupedPage,
+                        searchPrompt: String(localized: "Search Tasks [Tasks Kernel]"),
+                        showsSearch: layout.choice(.find) != .hidden,
+                        query: $query
+                    ) { search in
                         if layout.choice(.find) != .hidden {
                             DuoGlassCircleButton(
                                 symbol: Theme.Icon.search,
                                 label: String(localized: "Search Tasks [Tasks Kernel]"),
                                 id: "tasksKernel.core.split.search",
-                                tint: (splitSearchOpen || !query.isEmpty) ? Theme.accent : .primary
+                                tint: search.tint
                             ) {
-                                withAnimation(Theme.Motion.state) {
-                                    splitSearchOpen.toggle()
-                                    if !splitSearchOpen { query = "" }
-                                }
+                                search.toggle()
                             }
                         }
-                        if session.canWriteCore {
+                        if session.canWriteCore,
+                           layout.shows(.create, at: .pinned, native: .pinned) {
                             DuoGlassCircleButton(
                                 symbol: Theme.Icon.add,
                                 label: String(localized: "New Task [Tasks Kernel]"),
@@ -123,21 +122,12 @@ struct CoreTasksListView: View {
                                 showCreate = true
                             }
                         }
+                    } content: {
+                        listBody
                     }
-                    if splitSearchOpen || !query.isEmpty {
-                        DuoColumnSearchField(
-                            prompt: String(localized: "Search Tasks [Tasks Kernel]"),
-                            text: $query
-                        ) {
-                            withAnimation(Theme.Motion.state) { splitSearchOpen = false }
-                        }
-                    }
+                } else {
+                    listBody
                 }
-                CoreTasksFilterStrip(store: store)
-                    .padding(.horizontal, inSplitMaster ? Theme.Space.s : Theme.Space.page)
-                    .padding(.vertical, splitChromeActive ? Theme.Space.xs : Theme.Space.s)
-
-                searchableContent
             }
         }
         .background {
@@ -187,6 +177,15 @@ struct CoreTasksListView: View {
     }
 
     @ViewBuilder
+    private var listBody: some View {
+        CoreTasksFilterStrip(store: store)
+            .padding(.horizontal, inSplitMaster ? Theme.Space.s : Theme.Space.page)
+            .padding(.vertical, splitChromeActive ? Theme.Space.xs : Theme.Space.s)
+
+        searchableContent
+    }
+
+    @ViewBuilder
     private var searchableContent: some View {
         let prompt = String(localized: "Search Tasks [Tasks Kernel]")
         if splitChromeActive {
@@ -205,7 +204,7 @@ struct CoreTasksListView: View {
                         }
                     }
             default:
-                content.pageSearchable(text: $query, placement: TodoListView.searchPlacement, prompt: prompt)
+                content.pageSearchable(text: $query, placement: TodoSearch.searchPlacement, prompt: prompt)
             }
         }
     }
@@ -383,11 +382,14 @@ struct CoreTasksListView: View {
                         let isDone = TasksKernelFormat.isTerminal(row.phase)
                         let writable = session.canWriteCoreTask(at: row.taskAddress)
                         let isRegular = horizontalSizeClass == .regular
+                        let completeVisible = listLayout.isVisible(.complete)
+                        let deleteVisible = listLayout.isVisible(.delete)
+                        let openVisible = listLayout.isVisible(.open)
                         taskRow(row, placement: layout.choice(.openDetail) ?? .pinned)
                             .themedRow()
                             .listRowBackground(isSelected ? Theme.accent.opacity(0.12) : nil)
                             .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                if isRegular && writable {
+                                if isRegular && writable && completeVisible {
                                     Button {
                                         Task { await quickToggleDone(row, done: !isDone) }
                                     } label: {
@@ -398,7 +400,7 @@ struct CoreTasksListView: View {
                                 }
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                if isRegular && writable {
+                                if isRegular && writable && deleteVisible {
                                     Button(role: .destructive) {
                                         deletingRow = row
                                     } label: {
@@ -407,22 +409,24 @@ struct CoreTasksListView: View {
                                 }
                             }
                             .contextMenu {
-                                if isRegular {
+                                if isRegular && openVisible {
                                     Button { openDetail(row.taskAddress) } label: {
                                         Label(String(localized: "Open Task [Tasks Kernel]"), systemImage: Theme.Icon.open)
                                     }
-                                    if writable {
-                                        Button {
-                                            Task { await quickToggleDone(row, done: !isDone) }
-                                        } label: {
-                                            Label(isDone ? String(localized: "Reopen") : String(localized: "Complete"),
-                                                  systemImage: isDone ? Theme.Icon.reload : Theme.Icon.done)
-                                        }
-                                        Button(role: .destructive) {
-                                            deletingRow = row
-                                        } label: {
-                                            Label(String(localized: "Delete"), systemImage: Theme.Icon.delete)
-                                        }
+                                }
+                                if isRegular && writable && completeVisible {
+                                    Button {
+                                        Task { await quickToggleDone(row, done: !isDone) }
+                                    } label: {
+                                        Label(isDone ? String(localized: "Reopen") : String(localized: "Complete"),
+                                              systemImage: isDone ? Theme.Icon.reload : Theme.Icon.done)
+                                    }
+                                }
+                                if isRegular && writable && deleteVisible {
+                                    Button(role: .destructive) {
+                                        deletingRow = row
+                                    } label: {
+                                        Label(String(localized: "Delete"), systemImage: Theme.Icon.delete)
                                     }
                                 }
                             }

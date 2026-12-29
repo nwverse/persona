@@ -21,6 +21,8 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/claudemodels"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -143,7 +145,7 @@ func (n *Node) claudeModelAliasSettings(ctx context.Context, launcher, cwd, sett
 		launchEnv := managedEnv(managed)
 		defaults = managedClaudeModelDefaults(managed, launchEnv)
 		launcherDefault = claudeLauncherDefaultModelFor(managed.Model, launchEnv, disableSuffix)
-		preserveModelClears = managedClaudeUsesDefaultGatewayProfile(managed)
+		preserveModelClears = claudemodels.UsesDefaultProfile(managed)
 	}
 	settingsInherited, previous := claudeSettingsRouteHistory(env, model, launcherDefault)
 	explicit := aliases.Env()
@@ -483,7 +485,7 @@ func (n *Node) pluginWorktreesDir() string {
 	if root == "" {
 		root = identity.DataDir(n.home)
 	}
-	return filepath.Join(root, nodePluginsDir)
+	return filepath.Join(root, program.DirName)
 }
 
 func pluginCheckoutRoot(cwd, plugins string) string {
@@ -669,16 +671,6 @@ func (n *Node) mergeManagedSettings(launcher string, l proto.ManagedLauncher, ou
 	return n.mergeManagedStartSettings(launcher, l, ours, "", configDir...)
 }
 
-// managedClaudeUsesDefaultGatewayProfile identifies custom gateways that leave profile selection to the node or shell.
-func managedClaudeUsesDefaultGatewayProfile(l proto.ManagedLauncher) bool {
-	if l.AgentType() != "claude" || anthropicEndpoint(managedBaseURL(l)) {
-		return false
-	}
-	return !slices.ContainsFunc(launcherEnvVars(l.Env), func(kv [2]string) bool {
-		return kv[0] == "CLAUDE_CONFIG_DIR"
-	})
-}
-
 func (n *Node) maskUserGatewayModelSettings(mine, env map[string]any, configDir ...string) {
 	dir := n.defaultClaudeDir()
 	if len(configDir) > 0 {
@@ -777,7 +769,7 @@ func (n *Node) mergeManagedStartSettings(launcher string, l proto.ManagedLaunche
 		env[k] = ""
 		n.logf("launcher %s: the proxy in Claude's settings.json (%s) does not answer; it runs without it", launcher, k)
 	}
-	if managedClaudeUsesDefaultGatewayProfile(l) {
+	if claudemodels.UsesDefaultProfile(l) {
 		n.maskUserGatewayModelSettings(mine, env, configDir...)
 	}
 	if l.AgentType() == "claude" && !l.Withheld {
@@ -833,19 +825,9 @@ func writeSettings(dir, name string, out []byte) (string, error) {
 // readLauncherSettings reads what a launcher passes as --settings: a file (~ and $HOME are the home, a relative path
 // is from cwd) or, as Claude Code also takes it, the JSON itself.
 func readLauncherSettings(arg, cwd, home string) (map[string]any, error) {
-	s := strings.TrimSpace(arg)
-	var b []byte
-	if strings.HasPrefix(s, "{") {
-		b = []byte(s)
-	} else {
-		path := shellPath(s, home)
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(cwd, path)
-		}
-		var err error
-		if b, err = os.ReadFile(path); err != nil {
-			return nil, err
-		}
+	b, err := launcherSettingsBytes(arg, cwd, home)
+	if err != nil {
+		return nil, err
 	}
 	var v map[string]any
 	if err := json.Unmarshal(b, &v); err != nil {
@@ -855,6 +837,18 @@ func readLauncherSettings(arg, cwd, home string) (map[string]any, error) {
 		v = map[string]any{}
 	}
 	return v, nil
+}
+
+func launcherSettingsBytes(arg, cwd, home string) ([]byte, error) {
+	s := strings.TrimSpace(arg)
+	if strings.HasPrefix(s, "{") {
+		return []byte(s), nil
+	}
+	path := shellPath(s, home)
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(cwd, path)
+	}
+	return os.ReadFile(path)
 }
 
 // shellPath is a path from an alias's words (they come unexpanded) as the shell would read ~ and $HOME in it.

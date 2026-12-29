@@ -1,7 +1,7 @@
 // Settings › Appearance › "Show in sidebar & More": which pages the sidebar and its More list show at all (#27527, #44362).
-// Built-in pages (including the sidebar Settings row) start unchecked (hidden by default) until explicitly opted in;
-// Settings remains reachable via the assistant switcher menu, ⌘,/⌘K, and the mobile tab bar. Extension pages start shown
-// until unchecked. Reset to defaults restores all built-in pages hidden and all extension pages shown, with Undo.
+// All sidebar pages (built-in including the sidebar Settings row, and extension pages) start unchecked (hidden by default)
+// until explicitly opted in; Settings remains reachable via the assistant switcher menu, ⌘,/⌘K, and the mobile tab bar.
+// Reset to defaults restores all sidebar pages hidden, with Undo.
 // A hidden page stays reachable from search and its link. Where shown pages sit (list or More, order, groups) is
 // "Sidebar pages", just above.
 import { useLayoutEffect, useRef, useState } from "react";
@@ -13,11 +13,14 @@ import {
   resetLocalEnabledNavPages,
   restoreHiddenNavPages,
   restoreLocalEnabledNavPages,
-  setLocalEnabledNavPage,
-  toggleNavPageHidden,
 } from "../../lib/sidebar-display";
 import { isBuiltInSidebarPage, isSidebarPageVisible, setPageShown, sidebarPageEnabled, useSidebarPrefs } from "../../lib/sidebar-pages";
-import { patchSidebarEnabled, patchSidebarVisibility, putSidebarVisibility } from "../../lib/start-page";
+import {
+  applySidebarPageVisibility,
+  saveSidebarOmitKeys,
+  sidebarPageVisibilityNeedsAsync,
+} from "../../lib/sidebar-page-pin";
+import { putSidebarVisibility } from "../../lib/sidebar-visibility-write";
 import { Button, cx, toast } from "../../ui/atoms";
 import { CheckMark } from "../../ui/CheckMark";
 import { useNavPages, type NavPage } from "../SidebarParts";
@@ -50,7 +53,19 @@ function PageCheck({ page, shown, pending, onToggle }: { page: NavPage; shown: b
 }
 
 export function SidebarNavVisibilityGroup() {
-  const { all, hiddenNavPages: rawHidden, enabledBuiltInPages: enabledBuiltIns, syncedVisibility, syncedVisibilityV2 } = useNavPages();
+  const {
+    all,
+    hiddenNavPages: rawHidden,
+    enabledBuiltInPages: enabledBuiltIns,
+    rawHiddenNavPages,
+    rawEnabledPages,
+    syncedVisibility,
+    syncedVisibilityV2,
+    legacySidebar: legacySidebarState,
+  } = useNavPages();
+  const legacySidebar = legacySidebarState ?? (syncedVisibility && !syncedVisibilityV2);
+  const storedHidden = rawHiddenNavPages ?? rawHidden;
+  const storedEnabled = rawEnabledPages ?? enabledBuiltIns;
   const scope = feedCacheScope();
   const [renderedScope, setRenderedScope] = useState(scope);
   const [pending, setPending] = useState(false);
@@ -85,90 +100,51 @@ export function SidebarNavVisibilityGroup() {
   const builtIn = all.filter((p) => isBuiltInSidebarPage(p.k));
   const extensions = all.filter((p) => !isBuiltInSidebarPage(p.k));
   const extensionOmitted = [...rawHidden].filter((k) => !isBuiltInSidebarPage(k));
-  const hidden = new Set([...enabledBuiltIns, ...extensionOmitted]);
+  const builtInOmitted = [...rawHidden].filter((k) => isBuiltInSidebarPage(k));
+  const hidden = new Set([...enabledBuiltIns, ...extensionOmitted, ...builtInOmitted]);
 
-  const saveOmitKeys = async (keys: string[], hide: boolean, targetScope: string | null, shouldToast: () => boolean) => {
-    try {
-      for (const key of keys) {
-        if (feedCacheScope() !== targetScope) return false;
-        const result = await patchSidebarVisibility(hide ? "omit_page" : "restore_page", key);
-        if (feedCacheScope() !== targetScope) return false;
-        if (result !== "saved") {
-          if (shouldToast()) toast(t("sidebar-display.save_failed"), "error");
-          return false;
-        }
-      }
-      return true;
-    } catch {
-      if (feedCacheScope() === targetScope && shouldToast()) toast(t("sidebar-display.save_failed"), "error");
-      return false;
-    }
-  };
-
-  const saveEnabledKeys = async (keys: string[], enable: boolean, targetScope: string | null, shouldToast: () => boolean) => {
-    try {
-      for (const key of keys) {
-        if (feedCacheScope() !== targetScope) return false;
-        const result = await patchSidebarEnabled(enable ? "enable_page" : "disable_page", key);
-        if (feedCacheScope() !== targetScope) return false;
-        if (result !== "saved") {
-          if (shouldToast()) toast(t("sidebar-display.save_failed"), "error");
-          return false;
-        }
-      }
-      return true;
-    } catch {
-      if (feedCacheScope() === targetScope && shouldToast()) toast(t("sidebar-display.save_failed"), "error");
-      return false;
-    }
-  };
+  const saveOmitKeys = (keys: string[], hide: boolean, targetScope: string | null, shouldToast: () => boolean) =>
+    saveSidebarOmitKeys(keys, hide, {
+      isSameScope: () => feedCacheScope() === targetScope,
+      shouldToast,
+    });
 
   const renderPage = (page: NavPage) => {
-    const builtInPage = isBuiltInSidebarPage(page.k);
     const eligible = sidebarPageEnabled(page, prefs);
-    const shown = eligible && isSidebarPageVisible(page.k, enabledBuiltIns, rawHidden);
+    const shown = eligible && isSidebarPageVisible(page.k, enabledBuiltIns, rawHidden, legacySidebar);
     const toggle = async () => {
       if (!mountedRef.current || busyRef.current) return;
       const targetScope = feedCacheScope();
       const epoch = scopeEpochRef.current;
-      const isLive = () => mountedRef.current && scopeEpochRef.current === epoch && feedCacheScope() === targetScope;
-      const needsAsync = builtInPage
-        ? syncedVisibilityV2 || (!shown && rawHidden.has(page.k) && syncedVisibility)
-        : (eligible || rawHidden.has(page.k)) && syncedVisibility;
+      const isSameScope = () => feedCacheScope() === targetScope;
+      const isLive = () => mountedRef.current && scopeEpochRef.current === epoch && isSameScope();
+      const nextShown = !shown;
+      const ctx = {
+        enabledPages: enabledBuiltIns,
+        omittedPages: rawHidden,
+        rawOmittedPages: storedHidden,
+        syncedVisibility,
+        syncedVisibilityV2,
+        legacySidebar,
+      };
+      const needsAsync = sidebarPageVisibilityNeedsAsync(page.k, nextShown, ctx);
       if (needsAsync) {
         busyRef.current = true;
         setPending(true);
       }
       try {
-        if (builtInPage) {
-          const nextShown = !shown;
-          if (syncedVisibilityV2) {
-            if (!await saveEnabledKeys([page.k], nextShown, targetScope, isLive) || feedCacheScope() !== targetScope) return;
-            if (nextShown && rawHidden.has(page.k) && syncedVisibility) {
-              if (!await saveOmitKeys([page.k], false, targetScope, isLive) || feedCacheScope() !== targetScope) return;
-            }
-          } else {
-            setLocalEnabledNavPage(page.k, nextShown);
-            if (nextShown && rawHidden.has(page.k)) {
-              if (syncedVisibility) {
-                if (!await saveOmitKeys([page.k], false, targetScope, isLive) || feedCacheScope() !== targetScope) return;
-              } else {
-                toggleNavPageHidden(page.k, true);
-              }
-            }
-          }
-          // When explicitly enabling a built-in page that has no placement choice yet, show it directly in the sidebar list.
-          if (feedCacheScope() === targetScope && nextShown && !prefs.shown.includes(page.k) && !prefs.hidden.includes(page.k) && prefs.assign?.[page.k] === undefined) {
-            setPageShown(page.k, true);
-          }
-          return;
+        const ok = await applySidebarPageVisibility(page.k, nextShown, ctx, {
+          isSameScope,
+          shouldToast: isLive,
+        });
+        if (!ok || !isSameScope()) return;
+        // When explicitly enabling a page that has no placement choice yet, show it directly in the sidebar list.
+        if (
+          nextShown &&
+          (!eligible || (!prefs.shown.includes(page.k) && !prefs.hidden.includes(page.k) && prefs.assign?.[page.k] === undefined))
+        ) {
+          setPageShown(page.k, true);
         }
-        if (eligible || rawHidden.has(page.k)) {
-          if (syncedVisibility) {
-            if (!await saveOmitKeys([page.k], shown, targetScope, isLive) || feedCacheScope() !== targetScope) return;
-          } else toggleNavPageHidden(page.k, !shown);
-        }
-        if (feedCacheScope() === targetScope && !eligible) setPageShown(page.k, true);
       } finally {
         if (needsAsync && mountedRef.current && scopeEpochRef.current === epoch && feedCacheScope() === targetScope) {
           busyRef.current = false;
@@ -184,8 +160,8 @@ export function SidebarNavVisibilityGroup() {
     const targetScope = feedCacheScope();
     const epoch = scopeEpochRef.current;
     const isLive = () => mountedRef.current && scopeEpochRef.current === epoch && feedCacheScope() === targetScope;
-    const beforeEnabled = [...enabledBuiltIns];
-    const before = syncedVisibility ? [...rawHidden] : resetHiddenNavPages();
+    const beforeEnabled = [...storedEnabled];
+    const before = syncedVisibility ? [...storedHidden] : resetHiddenNavPages();
 
     const writeReset = async (keys: string[], restore: boolean, shouldToast: () => boolean) => {
       if (feedCacheScope() !== targetScope) return false;

@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/pageroutine"
@@ -410,8 +411,8 @@ func (s *Service) externalAgentOriginOf(ctx context.Context, canonMachine, sessi
 
 // originEvidence is what the hub still knows about the conversations it started before origins were noted.
 type originEvidence struct {
-	inbox map[string]*InboxItem // the AI twin's conversations, by session id
-	tasks map[string]string     // a task's own conversations → the task's id
+	inbox map[string]*record.InboxItem // the AI twin's conversations, by session id
+	tasks map[string]string            // a task's own conversations → the task's id
 }
 
 // gatherOriginEvidence reads the inbox's agents and the tasks' conversations (their own, and those in the history).
@@ -514,7 +515,7 @@ func (s *Service) backfillOrigins(ctx context.Context, machine string, list []pr
 	main := s.settings(ctx).Main
 	guesses := make([]originGuess, 0, len(todo))
 	for _, c := range todo {
-		by, _ := s.titleOf(c.SessionID)
+		by, _ := s.titles.Of(c.SessionID)
 		origin, ref := guessOrigin(c.SessionID, c.Title, by, ev)
 		if c.SessionID == main {
 			origin, ref = OriginUser, ""
@@ -533,7 +534,10 @@ func (s *Service) backfillOrigins(ctx context.Context, machine string, list []pr
 		guesses = append(guesses, originGuess{c, origin, ref})
 	}
 	offlineSubagents := conversationhistory.FindOfflineSubagents(ctx, main, offlineTodo,
-		func(id string) bool { by, _ := s.titleOf(id); return by != "" },
+		func(id string) bool {
+			by, _ := s.titles.Of(id)
+			return by != ""
+		},
 		func(ctx context.Context, machine, id string) bool {
 			_, subagent, ok := s.firstMessage(ctx, machine, id)
 			return ok && subagent
@@ -637,7 +641,7 @@ func inboxTitles(gs []originGuess, ev originEvidence) []inboxTitle {
 // those nobody named.
 func (s *Service) backfillInboxTitles(list []inboxTitle) {
 	for _, t := range list {
-		if by, _ := s.titleOf(t.id); by != "" {
+		if by, _ := s.titles.Of(t.id); by != "" {
 			continue
 		}
 		s.titleFixed(t.machine, t.id, t.started, titleInbox, t.topic)

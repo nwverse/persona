@@ -62,6 +62,7 @@ var templateExcludedKeys = map[string]bool{
 	WorkflowBudgetSettingToolKey:        true,
 	RelayMaxHopsKey:                     true,
 	"assistant.standing_authorizations": true,
+	OwnerAliasesKey:                     true,
 	"assistant.outbound_identity":       true,
 	OutboundUserConfirmKey:              true,
 	"assistant.outbound_privacy":        true,
@@ -212,7 +213,7 @@ func OwnSettingCardTitle(key, fallbackTitle string, cardTitle func(i18n.Lang) st
 	if cardTitle != nil {
 		return cardTitle(l)
 	}
-	if k, ok := CardTitleKeys[key]; ok {
+	if k := CardTitleKey(key); k != "" {
 		return i18n.T(l, "assistant-settings_tool."+k)
 	}
 	return fallbackTitle

@@ -1234,6 +1234,124 @@ struct AgentSharingTests {
         #expect(!assistantRequests.value)
     }
 
+    @Test(arguments: [AgentShareTargetKind.agent, AgentShareTargetKind.assistant])
+    func sharedHTTPSharingClientsRouteAllEndpointsAndPayloadsConsistently(kind: AgentShareTargetKind) async throws {
+        let hub = FakeHub(url: "https://hub.example.com")
+        let scope = LockedFlag(true)
+        let machineID = "mac/1"
+        let sessionID = "sess 1"
+        let convPath = kind == .agent
+            ? "/api/v1/sessions/mac%2F1/sess%201"
+            : "/api/v1/assistant-shares/conversations/mac%2F1/sess%201"
+        let sharesBase = kind == .agent ? "/api/v1/agent-shares" : "/api/v1/assistant-shares"
+        let share = makeShare(shareID: "sh/1", revision: 2)
+        let catalog = makeCatalog(canIncludeFuture: true)
+        let preview = makePreview(requiresInsecureTransport: false)
+
+        hub.on("GET", "\(convPath)/share-catalog") { req in
+            #expect(req.headers[APIClient.managerHeader] == "mgr-1")
+            #expect(req.query["snapshot_id"] == "snap-1")
+            #expect(req.query["cursor"] == "cur-1")
+            #expect(req.query["limit"] == "25")
+            return try JSON.encoder.encode(catalog)
+        }
+        hub.on("POST", "\(convPath)/share-preview") { req in
+            #expect(req.query["limit"] == "25")
+            #expect(req.query["order"] == "desc")
+            let body = try JSON.decoder.decode([String: JSONValue].self, from: #require(req.body))
+            let op = body["operation"]?.string
+            #expect(op == "create" || op == "update")
+            if op == "update" {
+                #expect(body["share_id"] == .string("sh/1"))
+                #expect(body["expected_revision"] == .number(2))
+            }
+            return try JSON.encoder.encode(preview)
+        }
+        hub.on("GET", "\(convPath)/share-preview/pv%2F1") { req in
+            #expect(req.query["cursor"] == "p-cur")
+            #expect(req.query["order"] == "desc")
+            return try JSON.encoder.encode(preview)
+        }
+        hub.on("POST", sharesBase) { req in
+            let body = try JSON.decoder.decode([String: JSONValue].self, from: #require(req.body))
+            #expect(body["client_request_id"] == .string("req-1"))
+            #expect(body["machine"] == .string(machineID))
+            #expect(body["session_id"] == .string(sessionID))
+            return try JSON.encoder.encode(AgentShareCreateResponse(share: share, publicURL: Self.validHTTPSURL))
+        }
+        hub.on("GET", sharesBase) { req in
+            #expect(req.query["machine"] == machineID)
+            #expect(req.query["session_id"] == sessionID)
+            return try JSON.encoder.encode(AgentShareListResponse(shares: [share]))
+        }
+        hub.on("GET", "\(sharesBase)/sh%2F1") { _ in
+            try JSON.encoder.encode(AgentShareDetailResponse(
+                share: share, canWiden: true, reason: nil, requiresInsecureTransportAck: false, transportWarning: nil
+            ))
+        }
+        hub.on("GET", "\(sharesBase)/sh%2F1/messages") { req in
+            #expect(req.query["cursor"] == "m-cur")
+            #expect(req.query["limit"] == "25")
+            return try JSON.encoder.encode(AgentShareMessagePage(revision: 2, contentVersion: 1, messages: [], nextCursor: nil))
+        }
+        hub.on("PATCH", "\(sharesBase)/sh%2F1") { req in
+            let body = try JSON.decoder.decode([String: JSONValue].self, from: #require(req.body))
+            #expect(body["expected_revision"] == .number(2))
+            #expect(body["show_tools"] == .bool(true))
+            return try JSON.encoder.encode(AgentShareUpdateResponse(share: share))
+        }
+        hub.on("POST", "\(sharesBase)/sh%2F1/link") { req in
+            #expect(req.body == Data("{}".utf8))
+            return try JSON.encoder.encode(AgentShareIssueLinkResponse(share: share, publicURL: Self.validHTTPSURL, preservedPrevious: true))
+        }
+        hub.on("DELETE", "\(sharesBase)/sh%2F1") { req in
+            let body = try JSON.decoder.decode([String: JSONValue].self, from: #require(req.body))
+            #expect(body["expected_revision"] == .number(2))
+            return try JSON.encoder.encode(AgentShareRevokeResponse(shareID: "sh/1", revision: 3, status: .revoked))
+        }
+
+        let client: any AgentSharingTransport = switch kind {
+        case .agent:
+            HTTPAgentSharingClient(api: hub.client, manager: "mgr-1", machineID: machineID, sessionID: sessionID, scopeValid: { scope.value })
+        case .assistant:
+            HTTPAssistantSharingClient(api: hub.client, manager: "mgr-1", machineID: machineID, sessionID: sessionID, scopeValid: { scope.value })
+        }
+
+        #expect(client.isScopeValid())
+        scope.value = false
+        #expect(!client.isScopeValid())
+        scope.value = true
+
+        let createPolicy = AgentShareCreatePolicy(
+            snapshotID: "snap-1",
+            snapshotVersion: "v1",
+            selection: .all,
+            includeFuture: false,
+            showTools: true,
+            openAt: .start,
+            expiresInDays: .sevenDays
+        )
+        let updatePolicy = AgentShareUpdatePolicy(expectedRevision: 2, showTools: true)
+
+        #expect(try await client.catalog(snapshotID: "snap-1", cursor: "cur-1") == catalog)
+        #expect(try await client.previewCreate(createPolicy) == preview)
+        #expect(try await client.previewUpdate(updatePolicy, shareID: "sh/1") == preview)
+        #expect(try await client.previewPage(previewID: "pv/1", cursor: "p-cur") == preview)
+        #expect(try await client.create(createPolicy, acknowledgement: nil, clientRequestID: "req-1").share == share)
+        #expect(try await client.list().shares == [share])
+        #expect(try await client.get(shareID: "sh/1").share == share)
+        #expect(try await client.messages(shareID: "sh/1", cursor: "m-cur").revision == 2)
+        #expect(try await client.update(shareID: "sh/1", policy: updatePolicy, acknowledgement: nil).share == share)
+        #expect(try await client.issueLink(shareID: "sh/1").preservedPrevious == true)
+        #expect(try await client.revoke(shareID: "sh/1", expectedRevision: 2).status == .revoked)
+
+        if kind == .assistant {
+            await #expect(throws: AgentShareError(code: "source_unsupported", status: nil)) {
+                _ = try await client.claimConfirm()
+            }
+        }
+    }
+
     @Test func candidateConfirmsOwnershipInOneButtonAndProceedsToCreateShare() async throws {
         let clock = FixedClock("2026-12-06T12:00:00Z")
         let transport = MockSharingTransport()
@@ -1651,12 +1769,17 @@ struct AgentSharingTests {
             contentsOf: Self.repoRoot.appending(path: "apple/Persona/Views/Chat/ChatView.swift"),
             encoding: .utf8
         )
-        #expect(!chatViewSource.contains("chat.share"))
-        #expect(!chatViewSource.contains("chat.compactShare"))
+        let chatModalSource = try String(
+            contentsOf: Self.repoRoot.appending(path: "apple/Persona/Views/Chat/ChatModalPresenter.swift"),
+            encoding: .utf8
+        )
+        let combinedChatSource = chatViewSource + "\n" + chatModalSource
+        #expect(!combinedChatSource.contains("chat.share"))
+        #expect(!combinedChatSource.contains("chat.compactShare"))
         #expect(chatViewSource.contains("agent-share"))
         #expect(chatViewSource.contains("case .share:"))
-        #expect(chatViewSource.contains("if let s = session, !s.assistant"))
-        #expect(chatViewSource.contains("AgentSharingSheet(session: s)"))
+        #expect(chatModalSource.contains("if let s = session, !s.assistant"))
+        #expect(chatModalSource.contains("AgentSharingSheet(session: s)"))
 
         let agentMenuSource = try String(
             contentsOf: Self.repoRoot.appending(path: "apple/Persona/Views/Chats/AgentActionMenu.swift"),
@@ -2625,6 +2748,128 @@ struct AgentSharingTests {
         #expect(model.speaker("assistant", label: model.preview?.agentLabel) == "Nova")
     }
 
+    @Test func morePreviewRetriesSameCursorAfterNetworkFailureAndCancellationWithoutInvalidatingPreview() async throws {
+        let clock = FixedClock("2026-12-06T12:00:00Z")
+        let transport = MockSharingTransport()
+        transport.siteResponse = try JSON.decoder.decode(AgentSharingSite.self, from: Data(Self.defaultSiteJSON.utf8))
+        transport.catalogResponse = makeCatalog(canIncludeFuture: true)
+        transport.previewResponse = AgentSharePreview(
+            previewID: "pv-retry", expiresAt: "2026-12-06T12:15:00Z", policyVersion: 1, selectedCount: 2, omittedCount: 0,
+            messages: [AgentSharePublicMessage(messageID: "m-2", role: "assistant", text: "Newer", execution: nil)],
+            nextCursor: "cur-older"
+        )
+        transport.previewPageResponse = AgentSharePreview(
+            previewID: "pv-retry", expiresAt: "2026-12-06T12:15:00Z", policyVersion: 1, selectedCount: 2, omittedCount: 0,
+            messages: [AgentSharePublicMessage(messageID: "m-1", role: "user", text: "Older", execution: nil)],
+            nextCursor: nil
+        )
+        let model = AgentSharingModel()
+        model.configure(transport: transport, isAssistant: true, now: { clock.now }, openAtDefaults: isolatedDefaults())
+        await model.list()
+        await model.loadPreview()
+        #expect(model.preview?.messages.map(\.messageID) == ["m-2"])
+
+        // 1. Transient network error must not poison the cursor or invalidate preview.
+        transport.previewPageError = URLError(.timedOut)
+        await model.morePreview()
+        #expect(model.errorCode == "failure")
+        #expect(model.preview != nil)
+        #expect(model.preview?.messages.map(\.messageID) == ["m-2"])
+        #expect(model.loadingOlderPreview == false)
+
+        // 2. CancellationError must also leave the cursor unvisited and preview intact.
+        transport.previewPageError = CancellationError()
+        await model.morePreview()
+        #expect(model.errorCode == nil)
+        #expect(model.preview != nil)
+        #expect(model.preview?.messages.map(\.messageID) == ["m-2"])
+        #expect(model.loadingOlderPreview == false)
+
+        // 3. Retrying the same cursor succeeds and prepends the older messages.
+        transport.previewPageError = nil
+        await model.morePreview()
+        #expect(model.errorCode == nil)
+        #expect(model.preview != nil)
+        #expect(model.preview?.messages.map(\.messageID) == ["m-1", "m-2"])
+        #expect(transport.previewPageCursors == ["cur-older", "cur-older", "cur-older"])
+    }
+
+    @Test func moreCatalogAndMoreSealedRetrySameCursorAfterFailureAndCancellationAndStillBlockCycles() async throws {
+        let clock = FixedClock("2026-12-06T12:00:00Z")
+        let transport = MockSharingTransport()
+        transport.siteResponse = try JSON.decoder.decode(AgentSharingSite.self, from: Data(Self.defaultSiteJSON.utf8))
+        let firstCatalog = AgentShareCatalog(
+            canShare: true, snapshotID: "snap-retry", snapshotVersion: "ver-1", expiresAt: "2026-12-06T12:15:00Z", complete: true,
+            totalMessages: 2,
+            messages: [AgentShareCatalogMessage(messageID: "m-2", role: "assistant", text: "Newer", selectable: true)],
+            nextCursor: "cur-2"
+        )
+        transport.catalogResponse = firstCatalog
+        let model = AgentSharingModel()
+        model.configure(transport: transport, isAssistant: true, now: { clock.now }, openAtDefaults: isolatedDefaults())
+        await model.list()
+        #expect(model.catalog?.messages.map(\.messageID) == ["m-2"])
+
+        // Catalog: transient error then CancellationError leave "cur-2" retryable.
+        transport.catalogPageError = URLError(.notConnectedToInternet)
+        await model.moreCatalog()
+        #expect(model.errorCode == "failure")
+        #expect(model.catalog?.messages.map(\.messageID) == ["m-2"])
+
+        transport.catalogPageError = CancellationError()
+        await model.moreCatalog()
+        #expect(model.errorCode == nil)
+        #expect(model.catalog?.messages.map(\.messageID) == ["m-2"])
+
+        // Retrying "cur-2" succeeds; returning "cur-2" again simulates a 1-cycle from the server.
+        transport.catalogPageError = nil
+        var secondCatalog = firstCatalog
+        secondCatalog.messages = [AgentShareCatalogMessage(messageID: "m-1", role: "user", text: "Older", selectable: true)]
+        secondCatalog.nextCursor = "cur-2"
+        transport.catalogResponse = secondCatalog
+        await model.moreCatalog()
+        #expect(model.errorCode == nil)
+        #expect(model.catalog?.messages.map(\.messageID) == ["m-2", "m-1"])
+
+        // Now that "cur-2" succeeded once, repeating it is rejected as a cycle before calling transport.
+        let callsBeforeCycle = transport.catalogCursors.count
+        await model.moreCatalog()
+        #expect(model.errorCode == "source_limit")
+        #expect(transport.catalogCursors.count == callsBeforeCycle)
+
+        // Sealed messages: transient error then CancellationError also leave the cursor retryable.
+        let share = makeShare(shareID: "share-retry", revision: 1, contentVersion: 1)
+        transport.detailResponse = AgentShareDetailResponse(share: share, canWiden: false, reason: nil)
+        transport.messagesResponse = AgentShareMessagePage(
+            revision: 1, contentVersion: 1,
+            messages: [AgentSharePublicMessage(messageID: "s-1", role: "user", text: "Page 1", execution: nil)],
+            nextCursor: "sealed-2"
+        )
+        await model.edit(shareID: "share-retry")
+        #expect(model.sealed?.messages.map(\.messageID) == ["s-1"])
+
+        transport.messagesPageError = URLError(.timedOut)
+        await model.moreSealed()
+        #expect(model.errorCode == "failure")
+        #expect(model.sealed?.messages.map(\.messageID) == ["s-1"])
+
+        transport.messagesPageError = CancellationError()
+        await model.moreSealed()
+        #expect(model.errorCode == nil)
+        #expect(model.sealed?.messages.map(\.messageID) == ["s-1"])
+
+        transport.messagesPageError = nil
+        transport.messagesResponse = AgentShareMessagePage(
+            revision: 1, contentVersion: 1,
+            messages: [AgentSharePublicMessage(messageID: "s-2", role: "assistant", text: "Page 2", execution: nil)],
+            nextCursor: nil
+        )
+        await model.moreSealed()
+        #expect(model.errorCode == nil)
+        #expect(model.sealed?.messages.map(\.messageID) == ["s-1", "s-2"])
+        #expect(transport.messagesCursors == [nil, "sealed-2", "sealed-2", "sealed-2"])
+    }
+
     // MARK: - Helpers
 
     private func isolatedDefaults() -> UserDefaults {
@@ -2752,6 +2997,7 @@ private final class MockSharingTransport: AgentSharingTransport, @unchecked Send
     var listError: AgentShareError?
     var catalogResponse: AgentShareCatalog?
     var catalogError: AgentShareError?
+    var catalogPageError: Error?
     var siteResponse: AgentSharingSite?
     var siteLoadError: Error?
     var siteUpdateError: Error?
@@ -2762,10 +3008,12 @@ private final class MockSharingTransport: AgentSharingTransport, @unchecked Send
     var claimConfirmError: Error?
     var previewResponse: AgentSharePreview?
     var previewPageResponse: AgentSharePreview?
+    var previewPageError: Error?
     var createResponse: AgentShareCreateResponse?
     var createError: Error?
     var detailResponse: AgentShareDetailResponse?
     var messagesResponse: AgentShareMessagePage?
+    var messagesPageError: Error?
     var updateResponse: AgentShareUpdateResponse?
     var issueLinkResponse: AgentShareIssueLinkResponse?
     var issueLinkError: Error?
@@ -2779,6 +3027,9 @@ private final class MockSharingTransport: AgentSharingTransport, @unchecked Send
     private(set) var issueLinkCalls: [String] = []
     private(set) var claimConfirmCount = 0
     private(set) var siteUpdates: [String] = []
+    private(set) var catalogCursors: [String?] = []
+    private(set) var previewPageCursors: [String] = []
+    private(set) var messagesCursors: [String?] = []
 
     func isScopeValid() -> Bool { scopeValid }
     func site() async throws -> AgentSharingSite {
@@ -2796,6 +3047,8 @@ private final class MockSharingTransport: AgentSharingTransport, @unchecked Send
         return siteResponse
     }
     func catalog(snapshotID: String?, cursor: String?) async throws -> AgentShareCatalog {
+        catalogCursors.append(cursor)
+        if cursor != nil, let catalogPageError { throw catalogPageError }
         if let catalogError { throw catalogError }
         guard let catalogResponse else { throw AgentShareError(code: "failure") }
         return catalogResponse
@@ -2815,6 +3068,8 @@ private final class MockSharingTransport: AgentSharingTransport, @unchecked Send
         return previewResponse
     }
     func previewPage(previewID: String, cursor: String) async throws -> AgentSharePreview {
+        previewPageCursors.append(cursor)
+        if let previewPageError { throw previewPageError }
         if let previewPageResponse { return previewPageResponse }
         guard let previewResponse else { throw AgentShareError(code: "failure") }
         return previewResponse
@@ -2834,6 +3089,8 @@ private final class MockSharingTransport: AgentSharingTransport, @unchecked Send
         return detailResponse
     }
     func messages(shareID: String, cursor: String?) async throws -> AgentShareMessagePage {
+        messagesCursors.append(cursor)
+        if cursor != nil, let messagesPageError { throw messagesPageError }
         guard let messagesResponse else { throw AgentShareError(code: "not_found") }
         return messagesResponse
     }

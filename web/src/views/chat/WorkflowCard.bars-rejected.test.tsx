@@ -54,9 +54,9 @@ vi.mock("../../lib/chunk-recovery", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../lib/chunk-recovery")>();
   return {
     ...actual,
-    reloadForStaleChunk: (error: unknown, _reload?: () => void, match?: (e: unknown) => boolean) => {
+    reloadIfStaleBuild: (error: unknown, _reload?: () => void, match?: (e: unknown) => boolean, onSkip?: () => void) => {
       gate.recoveryCalls += 1;
-      return actual.reloadForStaleChunk(error, () => void (gate.reloads += 1), match);
+      return actual.reloadIfStaleBuild(error, () => void (gate.reloads += 1), match, onSkip);
     },
   };
 });
@@ -122,6 +122,7 @@ beforeEach(() => {
   });
 });
 afterEach(async () => {
+  vi.unstubAllGlobals();
   await act(async () => root.unmount());
   host.remove();
   reset();
@@ -214,6 +215,7 @@ it("a rejected bars import leaves the chat and the card in place, their progress
 
 it("control: the counter sees PageBoundary's own call, and a chunk error thrown while drawing reloads once", async () => {
   const chunkError = new TypeError("Failed to fetch dynamically imported module: /assets/control-r19.js");
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 404 }))); // a redeploy: chunk recovery asks first
   function Throws(): never {
     throw chunkError;
   }
@@ -226,6 +228,7 @@ it("control: the counter sees PageBoundary's own call, and a chunk error thrown 
     );
   });
   expect(isChunkError(chunkError)).toBe(true);
+  await vi.waitFor(() => expect(gate.reloads).toBe(1));
   // PageBoundary consulted recovery once and started one reload (so it does not report this first chunk failure)
   expect({ recoveryCalls: gate.recoveryCalls, reloads: gate.reloads, reports: gate.reports.length }).toEqual({ recoveryCalls: 1, reloads: 1, reports: 0 });
   expect({ alert: q('[role="alert"]') !== null, sibling: q("[data-chat-sibling]") !== null }).toEqual({ alert: true, sibling: false });

@@ -16,7 +16,7 @@ import (
 // replyPolicyDenied accepts either schema's typed refusal as well as the send path's sentinel error.
 // A generic suggestion rejection does not match: the refusal must still be specifically attributable to reply policy.
 func replyPolicyDenied(err error) bool {
-	if errors.Is(err, errReplyPolicyDenied) || errors.Is(err, errReplyPolicyBlocked) {
+	if errors.Is(err, record.ErrReplyPolicyDenied) || errors.Is(err, record.ErrReplyPolicyBlocked) {
 		return true
 	}
 	var refusal errSuggestion
@@ -25,7 +25,7 @@ func replyPolicyDenied(err error) bool {
 
 const replyPolicyIndependentReviewPrompt = independentReplyPolicyReviewPrompt
 
-func checkReplyPolicyReleased(t *testing.T, it *InboxItem, lang i18n.Lang) {
+func checkReplyPolicyReleased(t *testing.T, it *record.InboxItem, lang i18n.Lang) {
 	t.Helper()
 	if it == nil {
 		t.Fatal("released item is missing")
@@ -34,13 +34,13 @@ func checkReplyPolicyReleased(t *testing.T, it *InboxItem, lang i18n.Lang) {
 	if want == "" || want == "assistant-inbox_agent.reply_policy_blocked" {
 		t.Fatal("the reply-policy release reason is missing from the catalog")
 	}
-	if !it.Open() || it.Handled() || it.Section() != it.Tier || it.Handling == nil || it.Handling.State != HandlingDone || it.Handling.Error != "" {
+	if !it.Open() || it.Handled() || it.Section() != it.Tier || it.Handling == nil || it.Handling.State != record.HandlingDone || it.Handling.Error != "" {
 		t.Fatalf("item was not returned to its tier: tier=%s status=%s handling=%+v", it.Tier, it.Section(), it.Handling)
 	}
-	if a := it.Agent; a == nil || a.State != AgentSkipped || a.SessionID != "" || a.Error != "" || len(a.Pending) != 0 || a.Wake || a.Back != "" || a.RetryAfter != nil {
+	if a := it.Agent; a == nil || a.State != record.AgentSkipped || a.SessionID != "" || a.Error != "" || len(a.Pending) != 0 || a.Wake || a.Back != "" || a.RetryAfter != nil {
 		t.Fatalf("released item kept queued work: %+v", a)
 	}
-	if len(it.Chain) == 0 || it.Chain[len(it.Chain)-1].Kind != ChainConcluded || it.Chain[len(it.Chain)-1].Text != want {
+	if len(it.Chain) == 0 || it.Chain[len(it.Chain)-1].Kind != record.ChainConcluded || it.Chain[len(it.Chain)-1].Text != want {
 		t.Fatalf("missing policy explanation: %+v", it.Chain)
 	}
 }
@@ -69,31 +69,31 @@ func replyPolicyOrdinaryDraftModel(t *testing.T, h *inboxHub, text string) {
 	h.in.models[purposeDraft] = fakeModel(t, text)
 }
 
-func replyPolicyTestSnapshot(v any) *InboxReplyPolicySnapshot {
+func replyPolicyTestSnapshot(v any) *record.InboxReplyPolicySnapshot {
 	switch x := v.(type) {
-	case *InboxItem:
+	case *record.InboxItem:
 		return x.ReplyPolicy
-	case InboxItem:
+	case record.InboxItem:
 		return x.ReplyPolicy
-	case *InboxSuggestion:
+	case *record.InboxSuggestion:
 		return x.ReplyPolicy
-	case InboxSuggestion:
+	case record.InboxSuggestion:
 		return x.ReplyPolicy
 	default:
 		return nil
 	}
 }
 
-func replyPolicyTestEnsureSnapshot(v any) *InboxReplyPolicySnapshot {
+func replyPolicyTestEnsureSnapshot(v any) *record.InboxReplyPolicySnapshot {
 	snap := replyPolicyTestSnapshot(v)
 	if snap != nil {
 		return snap
 	}
-	snap = &InboxReplyPolicySnapshot{}
+	snap = &record.InboxReplyPolicySnapshot{}
 	switch x := v.(type) {
-	case *InboxItem:
+	case *record.InboxItem:
 		x.ReplyPolicy = snap
-	case *InboxSuggestion:
+	case *record.InboxSuggestion:
 		x.ReplyPolicy = snap
 	}
 	return snap
@@ -143,13 +143,13 @@ func replyPolicyTestSetPolicyRevision(v any, value string) {
 	if value != "" {
 		cfg := replyPolicyTestConfig()
 		cfg.Revision = strings.Split(value, "@")[0]
-		value = compileReplyPolicy(cfg).revision
+		value = record.CompileReplyPolicy(cfg).Revision()
 	}
 	replyPolicyTestEnsureSnapshot(v).PolicyRevision = value
 }
 
 // replyPolicyTestClassify classifies it as its content stands now: category and route, under policy revision revision.
-func replyPolicyTestClassify(it *InboxItem, category, route, revision string) {
+func replyPolicyTestClassify(it *record.InboxItem, category, route, revision string) {
 	replyPolicyTestSetCategory(it, category)
 	replyPolicyTestSetRoute(it, route)
 	replyPolicyTestSetContentVersion(it, record.ReplyPolicyContentVersion(it))
@@ -162,12 +162,13 @@ func replyPolicyTestSetReviewed(v any, value bool) {
 // replyPolicyTestClassifierSystem renders the configured prompt exactly as the production classifier does. Keeping
 // language, owner, category names and rules here avoids turning an upstream renderer improvement into a false red.
 func replyPolicyTestClassifierSystem(h *inboxHub, cfg any) string {
-	policy := compileReplyPolicy(cfg)
+	policy := record.CompileReplyPolicy(cfg)
+	categories, rules := policy.Offered()
 	hello := h.Service.hello(context.Background())
 	return prompts.RenderJSONOnly(prompts.RenderInboxReplyPolicy(prompts.InboxReplyPolicy{
 		Language:   answerLanguage(hello.Locale),
 		Owner:      inboxPromptOwner(hello),
-		Categories: policy.names,
-		Rules:      policy.rules,
+		Categories: categories,
+		Rules:      rules,
 	}))
 }
