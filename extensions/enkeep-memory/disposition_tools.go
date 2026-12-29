@@ -463,13 +463,10 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 					return false, errors.New("confirmation failed")
 				}
 			} else if d.Action == "route" {
-				oldText, oldUser := r.Text, supervisorPriorUser(r)
-				oldHard := r.Status == ledger.StatusHard
-				r.Scope = d.Destination + ":" + strings.TrimSpace(d.Target)
-				if !ls.DemoteRule(r.ID, day) {
+				scope := d.Destination + ":" + strings.TrimSpace(d.Target)
+				if !ls.RouteRule(r.ID, scope, day) {
 					return false, errors.New("route failed")
 				}
-				applySupervisorConfirmation(r, oldText, oldUser, oldHard, day)
 			}
 			r = ls.Resolve(r.ID)
 			for _, cid := range d.CorrectionIDs {

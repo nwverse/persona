@@ -1683,6 +1683,23 @@ func (s *State) ConfirmSupervisorRule(id string, hard bool, at string) bool {
 	return true
 }
 
+// RouteRule records an external destination and demotes the rule through the
+// same authority transition as other supervisor decisions.
+func (s *State) RouteRule(id, scope, at string) bool {
+	r := s.Resolve(id)
+	if r == nil || r.Status == StatusRetired {
+		return false
+	}
+	oldText, oldUser := r.Text, supervisorPriorUser(r)
+	oldHard := r.Status == StatusHard
+	r.Scope = scope
+	if !s.DemoteRule(id, at) {
+		return false
+	}
+	applySupervisorConfirmation(r, oldText, oldUser, oldHard, at)
+	return true
+}
+
 func isSupervisorOwned(r *LedgerRule) bool {
 	return r != nil && r.ConfirmedBy == ConfirmedBySupervisor
 }
