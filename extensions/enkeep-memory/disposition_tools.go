@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -116,14 +117,20 @@ func (a *app) correctionListTool(raw json.RawMessage) (string, error) {
 	}
 	st, ls := a.dispositionSnapshot(), a.ledgerSnapshot()
 	if len(in.RuleIDs) > 0 {
+		corrEvents, _, _ := store.LoadApplicabilityCorrections(a.c.St.Dir)
 		var rules []map[string]any
 		for _, id := range in.RuleIDs {
 			r := ls.Rules[correctionEntryID(id)]
 			if r != nil {
-				rules = append(rules, map[string]any{"id": r.ID, "text": r.Text, "compact_text": r.CompactText,
+				item := map[string]any{"id": r.ID, "text": r.Text, "compact_text": r.CompactText,
 					"status": r.Status, "confirmed_by": r.ConfirmedBy, "confirmed_at": r.ConfirmedAt,
 					"hard_reason": r.HardReason, "revision": r.Revision, "user_edited": r.UserEdited,
-					"user_confirmed_text": r.UserConfirmedText, "scope": r.Scope})
+					"user_confirmed_text": r.UserConfirmedText, "scope": r.Scope}
+				corrs := settle.SelectClaimsCorrections(corrEvents, r.ID, settle.DefaultCorrectionGroupID)
+				if executors, ok := settle.SupervisorExecutors(corrs); ok {
+					item["who"] = map[string]any{"mode": "limited", "executors": executors}
+				}
+				rules = append(rules, item)
 			}
 		}
 		total := len(rules)
@@ -188,9 +195,6 @@ func (a *app) validateDispositions(ls *ledger.State, st *store.State, ds []dispo
 	}
 	seenCorrections := map[string]bool{}
 	for _, d := range ds {
-		if d.Action == "who" {
-			return errors.New("who dispositions are not enabled in this build; whole batch rejected")
-		}
 		if len([]rune(strings.TrimSpace(d.Reason))) > 300 {
 			return errors.New("reason must be at most 300 characters")
 		}
@@ -272,6 +276,17 @@ func (a *app) validateDispositions(ls *ledger.State, st *store.State, ds []dispo
 			if len(d.CorrectionIDs) == 0 || strings.TrimSpace(d.Reason) == "" {
 				return errors.New("discard requires correction_ids and reason")
 			}
+		case "who":
+			if rid == "" || len(d.Executors) == 0 || len(d.Executors) > 4 {
+				return errors.New("who requires rule_id and 1..4 executors")
+			}
+			for _, role := range d.Executors {
+				switch role {
+				case "main", "leader", "worker", "background":
+				default:
+					return fmt.Errorf("unknown executor %q", role)
+				}
+			}
 		default:
 			return fmt.Errorf("unknown action %q", d.Action)
 		}
@@ -307,7 +322,7 @@ func attachCorrectionsToTarget(ls *ledger.State, st *store.State, r *ledger.Ledg
 			return fmt.Errorf("correction %s belongs to other rule %s; name it in drop_ids or retry without correction_ids", e.ID, linked.ID)
 		}
 		if linked == nil {
-			ledger.AccountEntryToRuleWithPolicy(ls, st, e, "reinforce", ledger.DefaultPolicy(), r.ID)
+			ledger.AccountEntryToRuleWithPolicy(ls, st, e, "reinforce", day, ledger.DefaultPolicy(), r.ID)
 		}
 	}
 	return nil
@@ -358,6 +373,7 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 	now, day := a.localNow().Format(time.RFC3339Nano), a.localDay()
 	op := ledger.RetirementOperation{ID: ledger.NewLocalRetirementOpID(0), At: now}
 	results := []map[string]any{}
+	var whoEvents []settle.ApplicabilityLogEvent
 	err := h.Update(func(ls *ledger.State) (bool, error) {
 		for _, d := range in.Decisions {
 			rid := d.RuleID
@@ -418,12 +434,30 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 					return false, errors.New("route failed")
 				}
 				r.ConfirmedBy, r.HardReason, r.ConfirmedAt = ledger.ConfirmedBySupervisor, "", day
+			} else if d.Action == "who" {
+				r.Revision++
+				r.ConfirmedBy = ledger.ConfirmedBySupervisor
+				if r.Status == ledger.StatusHard {
+					r.HardReason = ledger.HardSupervisorConfirmed
+				}
+				for _, role := range []string{"main", "leader", "worker", "background"} {
+					typ := settle.ApplicabilityNotHere
+					if slices.Contains(d.Executors, role) {
+						typ = settle.ApplicabilityHereToo
+					}
+					whoEvents = append(whoEvents, settle.FinalizeApplicabilityLogEvent(settle.ApplicabilityLogEvent{
+						V: 1, At: now, Type: typ, Group: r.ID, Dimension: settle.CorrectionDimensionWho,
+						Actor: settle.ActorRole(role), By: settle.ApplicabilityBySupervisor,
+						Basis: settle.ApplicabilityBasis{Kind: settle.BasisSupervisorDecision, Ref: op.ID, Day: day},
+					}))
+				}
 			}
 			r = ls.Resolve(r.ID)
 			results = append(results, map[string]any{"action": d.Action, "rule_id": r.ID, "revision": r.Revision, "confirmed_by": r.ConfirmedBy})
 		}
 		op.TargetRuleID = resultsFirstRule(results)
 		ls.FinishDisposition(&op, before, allCorrectionIDs(in.Decisions))
+		op.Disposition.Events = append(op.Disposition.Events, whoEvents...)
 		return true, nil
 	})
 	if err != nil {
@@ -434,11 +468,16 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 			return "", fmt.Errorf("ledger op %s committed but correction registration did not run: %w", op.ID, err)
 		}
 	}
+	if len(whoEvents) > 0 {
+		if _, _, err := store.AppendApplicabilityCorrections(a.c.St.Dir, whoEvents); err != nil {
+			return "", fmt.Errorf("ledger op %s committed but who events were not written: %w", op.ID, err)
+		}
+	}
 	for _, d := range in.Decisions {
 		rec := &entry.DispositionRecord{OpID: op.ID, Action: d.Action, Destination: d.Destination, Target: d.Target,
 			Reason: strings.TrimSpace(d.Reason), Landed: strings.TrimSpace(d.Landed), At: now}
 		for _, cid := range d.CorrectionIDs {
-			e := st.MutateEntry(correctionEntryID(cid))
+			e := a.c.St.MutateEntry(correctionEntryID(cid))
 			if e == nil {
 				return "", fmt.Errorf("ledger op %s committed but correction %s is unavailable", op.ID, cid)
 			}
@@ -465,6 +504,23 @@ func resultsFirstRule(results []map[string]any) string {
 	return ""
 }
 
+func (a *app) revokeDispositionEvents(opID string, events []settle.ApplicabilityLogEvent) error {
+	var revokes []settle.ApplicabilityLogEvent
+	for _, ev := range events {
+		revokes = append(revokes, settle.FinalizeApplicabilityLogEvent(settle.ApplicabilityLogEvent{
+			V: 1, At: a.localNow().Format(time.RFC3339Nano), Type: settle.ApplicabilityRevoke,
+			Group: ev.Group, Dimension: ev.Dimension, Actor: ev.Actor, Revokes: ev.ID,
+			By:    settle.ApplicabilityBySupervisor,
+			Basis: settle.ApplicabilityBasis{Kind: settle.BasisSupervisorDecision, Ref: opID, Day: a.localDay()},
+		}))
+	}
+	if len(revokes) == 0 {
+		return nil
+	}
+	_, _, err := store.AppendApplicabilityCorrections(a.c.St.Dir, revokes)
+	return err
+}
+
 func (a *app) undoDispositionLocked(h *ledger.Holder, id string) (string, error) {
 	op, ok := h.Snapshot().DispositionOperation(id)
 	if !ok {
@@ -472,7 +528,7 @@ func (a *app) undoDispositionLocked(h *ledger.Holder, id string) (string, error)
 	}
 	if op.UndoneAt == "" {
 		st := a.c.St.S
-		if _, err := h.Update(func(ls *ledger.State) (bool, error) {
+		if err := h.Update(func(ls *ledger.State) (bool, error) {
 			_, err := ls.UndoDisposition(id, a.localNow().Format(time.RFC3339Nano), st)
 			return err == nil, err
 		}); err != nil {
@@ -480,9 +536,11 @@ func (a *app) undoDispositionLocked(h *ledger.Holder, id string) (string, error)
 		}
 		op, _ = h.Snapshot().DispositionOperation(id)
 	}
-	st := a.c.St.S
+	if err := a.revokeDispositionEvents(id, op.Disposition.Events); err != nil {
+		return "", err
+	}
 	for _, cid := range op.Disposition.CorrectionIDs {
-		e := st.MutateEntry(cid)
+		e := a.c.St.MutateEntry(cid)
 		if e == nil {
 			continue
 		}

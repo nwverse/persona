@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -25,8 +26,9 @@ type DispositionRule struct {
 
 // DispositionState is carried by an existing RetirementOperation.
 type DispositionState struct {
-	Rules         []DispositionRule `json:"rules,omitempty"`
-	CorrectionIDs []string          `json:"correction_ids,omitempty"`
+	Rules         []DispositionRule              `json:"rules,omitempty"`
+	CorrectionIDs []string                       `json:"correction_ids,omitempty"`
+	Events        []settle.ApplicabilityLogEvent `json:"events,omitempty"`
 }
 
 func cloneDispositionRule(r *LedgerRule) *LedgerRule {
@@ -43,7 +45,7 @@ func cloneDispositionState(in *DispositionState) *DispositionState {
 	if in == nil {
 		return nil
 	}
-	out := &DispositionState{CorrectionIDs: append([]string(nil), in.CorrectionIDs...)}
+	out := &DispositionState{CorrectionIDs: append([]string(nil), in.CorrectionIDs...), Events: append([]string(nil), in.Events...)}
 	for _, r := range in.Rules {
 		out.Rules = append(out.Rules, DispositionRule{ID: r.ID, Before: cloneDispositionRule(r.Before), After: cloneDispositionRule(r.After)})
 	}
@@ -231,6 +233,6 @@ func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error
 	}
 	op.LedgerUndoneAt = at
 	op.UndoneAt = at
-	op.UndoResult = &UndoSummary{OperationID: op.ID, LedgerUndoneAt: at, UndoneAt: at, RestoredRules: restored}
+	op.UndoResult = &UndoSummary{OperationID: op.ID, UndoneAt: at, RestoredRules: restored}
 	return restored, nil
 }

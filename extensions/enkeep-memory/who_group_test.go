@@ -14,9 +14,9 @@ func TestWhoGroupFollowsRuleIDNotWording(t *testing.T) {
 	s := dispLedgerStateForToolTest(r1, r2)
 	events := []settle.ApplicabilityLogEvent{{
 		Group: r1.ID, By: settle.ApplicabilityByReading, Type: settle.ApplicabilityNotHere,
-		Dimension: settle.CorrectionDimensionWho, Actor: settle.ActorWorker,
+		Dimension: settle.CorrectionDimensionActor, Actor: settle.ActorWorker,
 	}}
-	before := settle.SelectClaimsCorrections(events, r1.ID, settle.DefaultCorrectionGroupID)
+	before, _ := settle.SelectClaimsCorrections(events, r1.ID, settle.DefaultCorrectionGroupID)
 	if len(before) != 1 {
 		t.Fatalf("before rewrite corrections=%d", len(before))
 	}
@@ -26,11 +26,11 @@ func TestWhoGroupFollowsRuleIDNotWording(t *testing.T) {
 	if r1.ID != "rule-who-a" {
 		t.Fatal("rule ID changed")
 	}
-	after := settle.SelectClaimsCorrections(events, r1.ID, settle.DefaultCorrectionGroupID)
+	after, _ := settle.SelectClaimsCorrections(events, r1.ID, settle.DefaultCorrectionGroupID)
 	if len(after) != 1 || after[0].Event.Actor != settle.ActorWorker {
 		t.Fatalf("who scope lost after rewrite: %+v", after)
 	}
-	if other := settle.SelectClaimsCorrections(events, r2.ID, settle.DefaultCorrectionGroupID); len(other) != 0 {
+	if other, _ := settle.SelectClaimsCorrections(events, r2.ID, settle.DefaultCorrectionGroupID); len(other) != 0 {
 		t.Fatalf("same-text sibling inherited %d corrections", len(other))
 	}
 }

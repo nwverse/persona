@@ -69,6 +69,10 @@ const (
 	// line has no effect here: it is rejected on append and skipped (and
 	// counted) on selection.
 	ApplicabilityByPeriodic ApplicabilityLogBy = "periodic"
+	// ApplicabilityBySupervisor is a reviewed whole-entry disposition. It is
+	// not user evidence and never widens a source group; after ordinary group
+	// folding it may only narrow the entry's actor set.
+	ApplicabilityBySupervisor ApplicabilityLogBy = "supervisor"
 )
 
 // Basis kinds. Each grade accepts only its own kinds, so a "user" line can
@@ -81,6 +85,7 @@ const (
 	BasisSupervisorRelayed  = "supervisor_relayed"
 	BasisDraftRuling        = "draft_ruling"
 	BasisPeriodicSuggestion = "periodic_suggestion"
+	BasisSupervisorDecision = "supervisor_decision"
 )
 
 // OriginImport marks a correction log event written through applicability-import
@@ -214,18 +219,18 @@ func ApplicabilityBasisKindAllowed(by ApplicabilityLogBy, kind string) bool {
 	switch by {
 	case ApplicabilityByUser:
 		return kind == BasisUserSaid || kind == BasisPhoneConfirmed || kind == BasisSupervisorRelayed
-	case ApplicabilityByReading:
-		return kind == BasisDraftRuling
+	case ApplicabilityByReading, ApplicabilityBySupervisor:
+		return kind == BasisDraftRuling || kind == BasisSupervisorDecision
 	case ApplicabilityByPeriodic:
 		return kind == BasisPeriodicSuggestion
 	}
 	return false
 }
 
-// ValidApplicabilityLogBy reports whether by is one of the three grades.
+// ValidApplicabilityLogBy reports whether by is one of the four grades.
 func ValidApplicabilityLogBy(by ApplicabilityLogBy) bool {
 	switch by {
-	case ApplicabilityByUser, ApplicabilityByReading, ApplicabilityByPeriodic:
+	case ApplicabilityByUser, ApplicabilityByReading, ApplicabilityByPeriodic, ApplicabilityBySupervisor:
 		return true
 	}
 	return false
@@ -536,8 +541,8 @@ func SelectApplicabilityCorrections(events []ApplicabilityLogEvent, entryID stri
 		case ApplicabilityByPeriodic:
 			stats.Periodic++
 			continue
-		case ApplicabilityByReading:
-			if ev.Type == ApplicabilityRevoke && byID[strings.TrimSpace(ev.Revokes)] == ApplicabilityByUser {
+		case ApplicabilityByReading, ApplicabilityBySupervisor:
+			if ev.By == ApplicabilityByReading && ev.Type == ApplicabilityRevoke && byID[strings.TrimSpace(ev.Revokes)] == ApplicabilityByUser {
 				stats.ReadingRevokesUser++
 				continue
 			}
@@ -581,12 +586,12 @@ func SelectClaimsCorrections(events []ApplicabilityLogEvent, entryID string, gro
 		case ApplicabilityByPeriodic:
 			stats.Periodic++
 			continue
-		case ApplicabilityByReading:
-			if ev.Type == ApplicabilityRevoke && byID[strings.TrimSpace(ev.Revokes)] == ApplicabilityByUser {
+		case ApplicabilityByReading, ApplicabilityBySupervisor:
+			if ev.By == ApplicabilityByReading && ev.Type == ApplicabilityRevoke && byID[strings.TrimSpace(ev.Revokes)] == ApplicabilityByUser {
 				stats.ReadingRevokesUser++
 				continue
 			}
-			out = append(out, ClaimsCorrection{Event: toApplicabilityCorrection(ev), Reading: true})
+			out = append(out, ClaimsCorrection{Event: toApplicabilityCorrection(ev), Reading: true, Supervisor: ev.By == ApplicabilityBySupervisor})
 		case ApplicabilityByUser:
 			out = append(out, ClaimsCorrection{Event: toApplicabilityCorrection(ev), Reading: false})
 		}
@@ -664,11 +669,11 @@ func NewApplicabilityCorrectionIndex(events []ApplicabilityLogEvent) *Applicabil
 		switch ev.By {
 		case ApplicabilityByPeriodic:
 			continue
-		case ApplicabilityByReading:
-			if ev.Type == ApplicabilityRevoke && byID[strings.TrimSpace(ev.Revokes)] == ApplicabilityByUser {
+		case ApplicabilityByReading, ApplicabilityBySupervisor:
+			if ev.By == ApplicabilityByReading && ev.Type == ApplicabilityRevoke && byID[strings.TrimSpace(ev.Revokes)] == ApplicabilityByUser {
 				continue
 			}
-			cc = ClaimsCorrection{Event: toApplicabilityCorrection(ev), Reading: true}
+			cc = ClaimsCorrection{Event: toApplicabilityCorrection(ev), Reading: true, Supervisor: ev.By == ApplicabilityBySupervisor}
 		case ApplicabilityByUser:
 			cc = ClaimsCorrection{Event: toApplicabilityCorrection(ev), Reading: false}
 		default:
