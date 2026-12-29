@@ -389,6 +389,11 @@ func TestA2APingPongHopAndRoundTripLimitsPreventWakeLoops(t *testing.T) {
 		if !res.IsError || !strings.Contains(resultText(res), fmt.Sprintf("hop %d", relayMaxHops+1)) {
 			t.Fatalf("hop 4 was not cut: %q (err=%v)", resultText(res), res.IsError)
 		}
+		setSettings(t, s, func(profile *Settings) { profile.RelayMaxHops = 4 })
+		if hop, _, err := s.a2aCheckHop(ctx, caller.Ref, side); err != nil || hop != 4 {
+			t.Fatalf("updated peer limit: hop %d, %v", hop, err)
+		}
+		setSettings(t, s, func(profile *Settings) { profile.RelayMaxHops = 0 })
 		s.userSpoke(caller.Ref.Session)
 		if res := s.a2aTool(ctx, caller.Ref, "a2a_send", rawArgs); res.IsError {
 			t.Fatalf("send after userSpoke was still refused: %s", resultText(res))

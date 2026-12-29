@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -135,7 +136,7 @@ func TestInboxPostSharedDatabaseCannotCommitAfterDeletion(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				blue.inbox.loaded.Store(false)
+				blue.inbox.look().SetLoaded(false)
 				if err := blue.inboxReady(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -170,13 +171,13 @@ func TestInboxPostSharedDatabaseCannotCommitAfterDeletion(t *testing.T) {
 			if err := database.QueryRow(ctx, `SELECT count(*) FROM inbox_items WHERE data::text LIKE '%' || $1 || '%'`, private).Scan(&leaked); err != nil || leaked != 0 {
 				t.Errorf("deleted conversation reached the real Inbox table: rows=%d error=%v", leaked, err)
 			}
-			blue.inbox.mu.Lock()
-			for _, item := range blue.inbox.items {
+			blue.inbox.Hold()
+			for _, item := range blue.inbox.look().Items() {
 				if strings.Contains(item.Title+item.Summary, private) {
 					t.Error("failed post remained in the manager's published Inbox")
 				}
 			}
-			blue.inbox.mu.Unlock()
+			blue.inbox.Release()
 			if saved {
 				var raw []byte
 				if err := database.QueryRow(ctx, `SELECT data FROM inbox_items WHERE id=$1`, prior.id).Scan(&raw); err != nil || !strings.Contains(string(raw), "saved before deletion") {
@@ -201,7 +202,7 @@ func TestInboxPostSharedDatabaseDoesNotExposePendingPost(t *testing.T) {
 				if _, err := green.postToInbox(ctx, "server", "work-0000-0000", inboxPostArgs{Title: "Saved result", Summary: "previous derived result", Reason: "owner asked"}, time.Now()); err != nil {
 					t.Fatal(err)
 				}
-				blue.inbox.loaded.Store(false)
+				blue.inbox.look().SetLoaded(false)
 				if err := blue.inboxReady(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -215,7 +216,7 @@ func TestInboxPostSharedDatabaseDoesNotExposePendingPost(t *testing.T) {
 			if before.Code != 200 {
 				t.Fatalf("Inbox control: %d %s", before.Code, before.Body.String())
 			}
-			var original struct{ Items []InboxItem }
+			var original struct{ Items []record.InboxItem }
 			if err := json.Unmarshal(before.Body.Bytes(), &original); err != nil || saved && len(original.Items) == 0 {
 				t.Fatalf("missing saved-row control: %s %v", before.Body.String(), err)
 			}
@@ -246,7 +247,7 @@ func TestInboxPostSharedDatabaseDoesNotExposePendingPost(t *testing.T) {
 			}
 			select {
 			case pending := <-read():
-				var visible struct{ Items []InboxItem }
+				var visible struct{ Items []record.InboxItem }
 				err := json.Unmarshal(pending.Body.Bytes(), &visible)
 				if pending.Code != 200 || err != nil || strings.Contains(pending.Body.String(), private) || !reflect.DeepEqual(original.Items, visible.Items) {
 					t.Errorf("GET exposed an uncommitted post after deletion acknowledged: %d %s %v", pending.Code, pending.Body.String(), err)
@@ -261,9 +262,9 @@ func TestInboxPostSharedDatabaseDoesNotExposePendingPost(t *testing.T) {
 				go func() { done <- serve(blue, "POST", "/api/v1/inbox/"+id+"/done", `{"done":true}`) }()
 				filed = done
 				waitFor(t, "the concurrent owner's filing while the post is pending", func() bool {
-					blue.inbox.mu.Lock()
-					defer blue.inbox.mu.Unlock()
-					return blue.inbox.items[id].DoneAt != nil
+					blue.inbox.Hold()
+					defer blue.inbox.Release()
+					return blue.inbox.look().Items()[id].DoneAt != nil
 				})
 			}
 			resumeSave()
@@ -303,7 +304,7 @@ func TestInboxPostDetachedCommitPreservesConcurrentReadAndNotes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			blue.inbox.loaded.Store(false)
+			blue.inbox.look().SetLoaded(false)
 			if err := blue.inboxReady(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -334,18 +335,18 @@ func TestInboxPostDetachedCommitPreservesConcurrentReadAndNotes(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
-			blue.inbox.mu.Lock()
-			live := blue.inbox.items[prior.id]
+			blue.inbox.Hold()
+			live := blue.inbox.look().Items()[prior.id]
 			if live == nil {
-				blue.inbox.mu.Unlock()
+				blue.inbox.Release()
 				t.Fatal("missing existing derived row")
 			}
 			live.Read = true
-			blue.inbox.chainAdd(live, InboxChainEntry{Kind: ChainInstructed, Text: "concurrent owner note", Via: ViaUser})
-			blue.inbox.touched(live.ID)
-			blue.inbox.mu.Unlock()
+			blue.inbox.ChainAdd(live, record.InboxChainEntry{Kind: ChainInstructed, Text: "concurrent owner note", Via: ViaUser})
+			blue.inbox.Touched(live.ID)
+			blue.inbox.Release()
 			saved := make(chan map[string]bool, 1)
-			go func() { saved <- blue.saveInbox(ctx, []*InboxItem{live}) }()
+			go func() { saved <- blue.inbox.Save(ctx, []*record.InboxItem{live}) }()
 			resumeSave()
 			select {
 			case err := <-posted:
@@ -367,7 +368,7 @@ func TestInboxPostDetachedCommitPreservesConcurrentReadAndNotes(t *testing.T) {
 			if err := database.QueryRow(ctx, `SELECT data FROM inbox_items WHERE id=$1`, prior.id).Scan(&raw); err != nil {
 				t.Fatal(err)
 			}
-			var final InboxItem
+			var final record.InboxItem
 			if err := json.Unmarshal(raw, &final); err != nil || !final.Read || !strings.Contains(string(raw), "concurrent owner note") || strings.Contains(string(raw), "next-result-body") == deleted {
 				t.Errorf("post lost a concurrent read/note or persisted rejected words: %s %v", raw, err)
 			}

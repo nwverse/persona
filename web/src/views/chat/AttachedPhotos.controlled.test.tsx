@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
   fileThumbURL: vi.fn(),
   fileDownloadURL: vi.fn(),
 }));
-vi.mock("../../lib/store", () => ({ getSession: mocks.getSession }));
+vi.mock("../../lib/store", () => ({ getSession: mocks.getSession, subscribe: () => () => {}, getState: () => ({ conn: "online", machines: [] }) }));
 vi.mock("../../lib/api", () => ({ fileThumbURL: mocks.fileThumbURL, fileDownloadURL: mocks.fileDownloadURL, onCredentialChange: vi.fn() }));
 vi.mock("../../ui/icons", () => ({ Icon: ({ name }: { name: string }) => <span data-icon={name} /> }));
 vi.mock("./ImageViewer", () => ({
@@ -101,15 +101,22 @@ describe("AttachedPhotos with controlled resources", () => {
     fail();
     expect(images()).toEqual([`download:${paths[0]}:inline`]);
     expect(resolveDownloadURL).toHaveBeenCalledWith(paths[0], { inline: true });
-    loadImage(900, 300);
-    expect(gridStyle().width).toBe("320px");
     fail();
+    await act(async () => {});
     expect(images()).toEqual([]);
     expect(host.querySelector('[data-icon="image"]')).not.toBeNull();
     expect(gridStyle().width).toBe("200px");
     expect(mocks.getSession).not.toHaveBeenCalled();
     expect(mocks.fileThumbURL).not.toHaveBeenCalled();
     expect(mocks.fileDownloadURL).not.toHaveBeenCalled();
+  });
+
+  it("sizes a single photo from its original when the thumbnail did not come", async () => {
+    await mount({ paths: [paths[0]], ...controlled() });
+    act(() => host.querySelector("img")!.dispatchEvent(new Event("error")));
+    expect(images()).toEqual([`download:${paths[0]}:inline`]);
+    loadImage(900, 300);
+    expect(gridStyle().width).toBe("320px");
   });
 
   it("opens the lazy ImageViewer at the selected photo with controlled originals", async () => {
@@ -132,6 +139,33 @@ describe("AttachedPhotos with controlled resources", () => {
     expect(mocks.getSession).not.toHaveBeenCalled();
     expect(mocks.fileThumbURL).not.toHaveBeenCalled();
     expect(mocks.fileDownloadURL).not.toHaveBeenCalled();
+  });
+
+  it("prefers preserved original paths in ImageViewer while keeping fast thumbnails and fallbackSrc", async () => {
+    await mount({ ...controlled(), originals: { 0: "/uploads/full-one.png" } });
+    // Bubble thumbnails still use the model/thumb path, never the full-resolution original.
+    expect(images()).toEqual(paths.map((path) => `thumb:${path}:512`));
+    const photo = [...host.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.getAttribute("aria-label") === t("chat-attachedphotos.photo", { n: 1 }));
+    await act(async () => {
+      photo!.click();
+      await import("./ImageViewer");
+      await vi.dynamicImportSettled();
+    });
+    const viewer = host.querySelector("[data-image-viewer]");
+    expect(JSON.parse(viewer?.getAttribute("data-images") ?? "null")).toEqual([
+      {
+        id: "/photos/one.png",
+        src: "download:/uploads/full-one.png:inline",
+        fallbackSrc: "download:/photos/one.png:inline",
+        name: "full-one.png",
+        fallbackName: "one.png",
+      },
+      {
+        id: "/photos/two.png",
+        src: "download:/photos/two.png:inline",
+      },
+    ]);
   });
 
   it("uses an explicit cwd with the default URL builders without reading the session", async () => {

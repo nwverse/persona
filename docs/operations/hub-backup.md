@@ -116,8 +116,8 @@ The configuration (`~/.config/persona-backup/config.json`, or `--config`, or `PE
 | `extra_paths` | none | More directories to back up with the files |
 
 The timers: `persona-backup.timer` hourly (`run`); `persona-backup-daily.timer` at 03:30 (`daily`: `dr-daily`, `prune`,
-`copy-offsite`); `persona-backup-check.timer` weekly (`check`); `persona-backup-drill.timer` monthly
-(`drill --dr-verify --record-drill`). The timers use the machine's clock; move the daily one to a quiet local hour with
+`copy-offsite`); `persona-backup-check.timer` weekly (`check`, of both repositories); `persona-backup-drill.timer`
+monthly (`drill --dr-verify --record-drill`). The timers use the machine's clock; move the daily one to a quiet local hour with
 `systemctl --user edit persona-backup-daily.timer`. All commands take one lock, so they never run against the
 repository at the same time; each service runs with `Nice=19`, idle I/O priority and `UMask=0077`.
 
@@ -141,11 +141,15 @@ chunking parameters, so copies deduplicate the same way. The data is encrypted b
 delete rights for the retention; where the service offers object locking or versioning, it protects the copy from a
 compromised hub.
 
+The weekly `check` reads back the off-site copy too (`check-offsite` in the status file; `check --offsite` checks only
+the copy). restic then also finds packs that went missing in the bucket, for example to a lifecycle rule that matches
+the prefix, so keep the copy's prefix out of any expiry rule. `drill --offsite` restores from the copy.
+
 ## Status
 
 `persona_backup.py status` prints each command's last result, and `status --json` the whole status file. It exits 1
-when the hourly backup has not succeeded for `stale_after_hours` or a command failed twice in a row, so a monitor can
-run it. The journal has each run's counts: `journalctl --user -u persona-backup`.
+when the hourly backup has not succeeded for `stale_after_hours`, a command failed twice in a row, or the last `check`,
+`check-offsite` or `drill` failed even once (lost or damaged data cannot wait for a retry), so a monitor can run it. The journal has each run's counts: `journalctl --user -u persona-backup`.
 
 ## Restore
 
@@ -167,12 +171,14 @@ Stop the hub and the built-in manager before replacing anything they write:
 - **A new machine.** Install the same Persona version (programs are not in the backup), Postgres and restic; restore
   the files into the runtime home; restore the databases as above; point the hub's address at the new machine. Clients
   keep their pairing when the hub's identity files and TLS setup are the same. A replaced primary that comes back
-  fences itself once the new one has been promoted.
+  fences itself once the new one has been promoted. If its system or CPU is another one, an extension the marketplace
+  publishes per platform has no program for it: upgrade it to a newer version, or uninstall it with `--keep-data` and
+  install it again (its secrets are entered again).
 
 ## Drill
 
 `persona_backup.py drill` restores the latest snapshots into scratch space (`--scratch`, default under the state
-directory) and checks them:
+directory) from the primary repository, or with `--offsite` from the off-site copy, and checks them:
 
 - both database dumps stream through `pg_restore` in full;
 - the files restore with `restic restore --verify`, after a free-space check;

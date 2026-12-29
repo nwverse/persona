@@ -173,7 +173,7 @@ class PathTests(unittest.TestCase):
         self.assertTrue(all(paths.select_lanes([], all_platforms=True).values()))
 
     def test_unrelated_client_screens_do_not_start_server(self):
-        for filename in ("android/feature/settings/Screen.kt", "android/app/build.gradle.kts", "apple/Mac/Screen.swift"):
+        for filename in ("android/feature/settings/Screen.kt", "android/app/build.gradle.kts", "apple/Vision/Screen.swift"):
             self.assertFalse(paths.select([filename])["server"], filename)
         for filename in ("android/core/contracts/Message.kt", "apple/Shared/Models.swift", "apple/Persona/Views/Interactions/InteractionViews.swift"):
             self.assertTrue(paths.select([filename])["server"], filename)
@@ -325,7 +325,8 @@ class PullRequestBaseTests(unittest.TestCase):
                     self.assertIn(path, result.stdout)
                 else:
                     self.assertIn("::notice::core-change-check: this PR changes Persona Core", result.stdout)
-                    self.assertIn("does not need a label to merge", result.stdout)
+                    self.assertIn("Managed review requires the `core-change` label", result.stdout)
+                    self.assertNotIn("does not need a label to merge", result.stdout)
                     self.assertIn(path, result.stdout)
 
         # Single source of truth (#33297): if the base core-change-check.py evaluate() returns ok=False,
@@ -441,6 +442,39 @@ class ManualWorkflowTests(unittest.TestCase):
             ]}},
             # #27133: every PR, so the check can be required; PRs without Android changes skip the compile job.
             'android-release-compile.yml': {'pull_request': ''},
+            # #35566: the formal upgrade proof is path-gated to the controlled cutover sources.
+            'upgrade-formal.yml': {'pull_request': {'paths': [
+                'server/internal/upgrade/**',
+                'server/internal/update/**',
+                'server/internal/hub/selfupdate*.go',
+                'server/internal/hub/updateprogram/**',
+                'server/internal/hubcli/**',
+                'server/internal/managerupdate/**',
+                'server/go.mod',
+                'server/go.sum',
+                'scripts/ci/upgrade_formal.sh',
+                '.github/workflows/upgrade-formal.yml',
+            ]}},
+            'extensions-ci.yml': {'pull_request': {'paths': [
+                'extensions/**',
+                'pluginkit/**',
+                'tools/**',
+                'catalog/**',
+                'scripts/extensions/**',
+                'schema/extension/author.schema.json',
+                'sdk/go/**',
+                'sdk/ts/**',
+                '.github/workflows/extensions-ci.yml',
+                '.github/workflows/extensions-publish.yml',
+            ]}},
+            # #40557: extensions are published from this repository when their sources change on main.
+            'extensions-publish.yml': {'push': {'branches': ['main'], 'paths': [
+                'extensions/**',
+                'pluginkit/**',
+                'catalog/l10n.json',
+                'scripts/extensions/**',
+                '.github/workflows/extensions-publish.yml',
+            ]}},
         }
         for workflow in workflows:
             with self.subTest(workflow=workflow.name):
@@ -625,11 +659,39 @@ class ManualWorkflowTests(unittest.TestCase):
         go_setup = next(step for step in jobs['static']['steps'] if step.get('uses') == 'actions/setup-go@v5')
         self.assertEqual(go_setup['with'], {'go-version-file': 'server/go.mod'})
         self.assertEqual(jobs['archguard-checks']['needs'], 'static')
+        # TestStandardExtensionsArePortable runs the recording extension's tests, one of which skips without this fixture.
+        checkout = jobs['archguard-checks']['steps'][0]['with']
+        self.assertIn('spec/fixtures/meeting-echo', checkout['sparse-checkout'].splitlines())
         self.assertIn("needs.static.outputs.archguard == 'true'", jobs['archguard-checks']['if'])
         self.assertIn(
             'AGY turnfsm JSONL trace cross-check',
             [step.get('name', '') for step in jobs['archguard-checks']['steps']],
         )
+        # The three checker-bootstrap steps must always run the BASE copy: no HEAD/worktree fallback that a
+        # PR could use to weaken its own gate, and a read failure must fail the step (round-3 review).
+        workflow_text = path.read_text()
+        ext_step = next(
+            step for step in jobs['archguard-checks']['steps']
+            if step.get('name') == 'Extension name references only fall'
+        )
+        self.assertIn('show "$BASE:scripts/ci/extension_name_ratchet.py"', ext_step['run'])
+        self.assertIn('show "$BASE:scripts/ci/ratchet_base.py"', ext_step['run'])
+        self.assertNotIn('source=HEAD', ext_step['run'])
+        self.assertNotIn('cp scripts/ci/ratchet_base.py', ext_step['run'])
+        isolation_step = next(
+            step for step in jobs['static']['steps']
+            if step.get('name') == 'Check extension import isolation'
+        )
+        self.assertIn('show "$BASE:$helper"', isolation_step['run'])
+        self.assertIn('helper=scripts/extensions/check-isolation.py', isolation_step['run'])
+        self.assertNotIn('source=HEAD', isolation_step['run'])
+        cross_step = next(
+            step for step in jobs['cross-cutting-guards']['steps']
+            if step.get('name') == 'Compare failing cross-cutting guards with the first parent'
+        )
+        self.assertIn('helper=scripts/ci/archguard_delta.py', cross_step['run'])
+        self.assertIn('show "$BASE:$helper"', cross_step['run'])
+        self.assertNotIn('source=HEAD', cross_step['run'])
         self.assertEqual(jobs['cross-cutting-guards']['needs'], 'static')
         self.assertIn("needs.static.outputs.cross_cutting == 'true'", jobs['cross-cutting-guards']['if'])
         cross_checkout = next(
@@ -715,6 +777,7 @@ class ManualWorkflowTests(unittest.TestCase):
             git(base_dir, 'init', '-q', str(clone))
             git(clone, 'remote', 'add', 'origin', origin.as_uri())
             git(clone, 'config', 'core.sparseCheckout', 'true')
+            (clone / '.git/info').mkdir(parents=True, exist_ok=True)
             (clone / '.git/info/sparse-checkout').write_text('/scripts/privacy_check.py\n', encoding='utf-8')
             git(clone, 'fetch', '-q', '--no-tags', '--filter=blob:none', '--depth=2',
                 'origin', '+refs/pull/1/merge:refs/remotes/pull/1/merge')
@@ -1080,9 +1143,9 @@ if [ "$1" = run ]; then exit "$FIXTURE_RUN_STATUS"; fi
 
 class ServerShardBudgetTests(unittest.TestCase):
     def test_isolated_lanes_initialize_ordinary_and_core_budgets(self):
-        cases = [(lane, lane.removeprefix("core-"), "3300" if "managers" in lane else "600", lane.startswith("core-"))
-                 for lane in ("node", "managers", "other", "core-node", "core-managers", "core-other")]
-        for lane, shard, seconds, core in cases:
+        cases = [(core + shard, shard, bool(core)) for core in ("", "core-")
+                 for shard in ("node", "managers", "managers-large", "other")]
+        for lane, shard, core in cases:
             with self.subTest(lane=lane), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 fixtures = root / "fixtures"
@@ -1106,7 +1169,7 @@ class ServerShardBudgetTests(unittest.TestCase):
                 label = f"Server {shard} tests with Postgres" + (", core only" if core else "")
                 steps = [line.split("|", 2) for line in log.read_text().splitlines()]
                 flags = "-mod=readonly -trimpath " + DWARF_OFF + (" -tags=persona_core_only" if core else "")
-                self.assertEqual([step for step in steps if step[0] == label], [[label, seconds, flags]])
+                self.assertEqual([step for step in steps if step[0] == label], [[label, "3300", flags]])
 
 
 def copy_go_trimpath(root):
@@ -1149,7 +1212,8 @@ class ServerTestGoFlagsTests(unittest.TestCase):
     TAG_STEPS = {"Core-only and module-less builds", "Builds without the recording module",
                  "Builds without the speech modules", "Builds without the Lark module",
                  "Builds without the connector modules"}
-    SHARD_STEPS = {f"Server {shard} tests with Postgres" for shard in ("node", "managers", "other")}
+    SHARDS = ("node", "managers", "managers-large", "other")
+    SHARD_STEPS = {f"Server {shard} tests with Postgres" for shard in SHARDS}
     CORE_SHARD_STEPS = {label + ", core only" for label in SHARD_STEPS}
     # The patterns that reach the assistant root package: ./internal/assistant, ./internal/assistant/ and
     # ./internal/assistant/... (it includes the root; only ./internal/assistant/<sub>/... leaves it out), the import
@@ -1181,9 +1245,9 @@ class ServerTestGoFlagsTests(unittest.TestCase):
         fixtures = self.root / "fixtures"
         fixtures.mkdir()
         # The module and standard-extension directories the optional steps look for.
-        for module in ("recording", "voice", "lark"):
+        for module in ("voice", "lark"):
             (self.root / "server/internal/modules" / module).mkdir(parents=True)
-        for extension in ("github", "imessage"):
+        for extension in ("recording", "github", "imessage"):
             (self.root / "server/extensions" / extension).mkdir(parents=True)
         self.environment = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
                                 TMPDIR=str(fixtures), FIXTURE_STEPS=str(self.steps), GOFLAGS="-mod=readonly")
@@ -1212,7 +1276,7 @@ class ServerTestGoFlagsTests(unittest.TestCase):
             if label in self.SHARD_STEPS:
                 self.assertEqual(command.split()[-1], "--vetted")
                 self.assertNotIn("-tags", goflags)
-        for lane in ("node", "managers", "other", "core-node", "core-managers", "core-other", "build"):
+        for lane in (*self.SHARDS, *("core-" + shard for shard in self.SHARDS), "build"):
             with self.subTest(lane=lane):
                 self.assertFalse([label for label, _, command in self.trace(lane) if "--vetted" in command])
                 # scripts/ci/full.sh sets PERSONA_CI_SERVER_VETTED=0 when its server-build lane is not in the run, and
@@ -1222,7 +1286,7 @@ class ServerTestGoFlagsTests(unittest.TestCase):
                                       if "--vetted" in command], value)
                 vetted = [label for label, _, command in self.trace(lane, PERSONA_CI_SERVER_VETTED="1")
                           if "--vetted" in command.split()]
-                self.assertEqual(vetted, [f"Server {lane} tests with Postgres"] if lane in ("node", "managers", "other")
+                self.assertEqual(vetted, [f"Server {lane} tests with Postgres"] if lane in self.SHARDS
                                  else [])
 
     def test_only_the_test_binary_steps_leave_dwarf_out(self):
@@ -1283,8 +1347,8 @@ ci_run_step() {
         result, rows = self.trace("compile")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([row[0] for row in rows],
-                         ["Go formatting", "Server vet", "Server build", "Windows node build and vet"])
-        self.assertEqual([row[1] for row in rows], ["120", "600", "600", "600"])
+                         ["Server vet", "Server build", "Windows node build and vet", "Go formatting"])
+        self.assertEqual([row[1] for row in rows], ["600", "600", "600", "120"])
         self.assertFalse(any("Postgres" in row[0] or "tests with Postgres" in row[0] for row in rows))
 
     def test_build_uses_the_same_four_commands_and_keeps_every_later_step(self):

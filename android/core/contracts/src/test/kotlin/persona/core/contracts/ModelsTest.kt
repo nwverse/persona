@@ -527,4 +527,53 @@ class ModelsTest {
         val legacy = JsonCodec.decodeFromString<persona.core.contracts.api.AgentModel>("""{"id":"claude-opus-5-5","name":"Opus 5.5"}""")
         assertTrue(legacy.serviceTiers.isEmpty())
     }
+
+    @Test fun sessionBotDecodesRoundTripsAndTreatsUnknownOrMalformedAsNone() {
+        val homeChat = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"laptop","session_id":"s-home","title":"Review Bot","state":"working","bot":{"id":"bot-1","name":"Review Bot","home":true,"future":42}}""",
+        )
+        assertEquals(SessionBot(id = "bot-1", name = "Review Bot", home = true), homeChat.bot)
+        val homeWire = JsonCodec.encodeToString(homeChat)
+        assertTrue(homeWire, homeWire.contains(""""bot":{"id":"bot-1","name":"Review Bot","home":true}"""))
+        assertEquals(homeChat, JsonCodec.decodeFromString<Session>(homeWire))
+
+        val sideChat = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"laptop","session_id":"s-side","title":"Follow-up","bot":{"id":" bot-1 ","name":" Review Bot ","home":false}}""",
+        )
+        assertEquals(SessionBot(id = "bot-1", name = "Review Bot", home = false), sideChat.bot)
+        assertEquals(sideChat, JsonCodec.decodeFromString<Session>(JsonCodec.encodeToString(sideChat)))
+
+        val omittedHome = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"laptop","session_id":"s-no-home","bot":{"id":"bot-1","name":"Review Bot"}}""",
+        )
+        assertEquals(SessionBot(id = "bot-1", name = "Review Bot", home = false), omittedHome.bot)
+
+        // Malformed home drops only home (D5), preserving bot identity and sibling session fields.
+        val badHome = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"laptop","session_id":"s-bad-home","title":"Kept","bot":{"id":"bot-1","name":"Review Bot","home":"yes"}}""",
+        )
+        assertEquals(SessionBot(id = "bot-1", name = "Review Bot", home = false), badHome.bot)
+        assertEquals("Kept", badHome.title)
+
+        // Absent, null, non-object, empty, unknown-only, home-only or blank bot payloads decode to none without dropping the session.
+        for (rawBot in listOf(
+            null,
+            "null",
+            """"bot-1"""",
+            "123",
+            "[]",
+            "{}",
+            """{"unknown":1}""",
+            """{"home":true}""",
+            """{"id":"   ","name":""}""",
+        )) {
+            val suffix = if (rawBot == null) "" else ""","bot":$rawBot"""
+            val decoded = JsonCodec.decodeFromString<Session>("""{"machine_id":"laptop","session_id":"s","title":"Ordinary","state":"idle"$suffix}""")
+            assertNull("raw=$rawBot", decoded.bot)
+            assertEquals("Ordinary", decoded.title)
+            assertEquals("idle", decoded.state)
+        }
+        val plainWire = JsonCodec.encodeToString(Session("laptop", "s-plain", title = "Ordinary"))
+        assertFalse(plainWire, plainWire.contains(""""bot""""))
+    }
 }

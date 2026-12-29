@@ -1,3 +1,4 @@
+import { SelectiveBackgroundUnreadRow } from './PhoneAgentSettingsPage';
 import { PhoneTextSizePreference, phoneTextSize } from '../platform/PhoneTextSizePreference';
 import { ClientModel } from '../models/ClientModel';
 import { DeviceLook } from '../models/DeviceLook';
@@ -626,20 +627,22 @@ export struct PhoneAppearanceSettings {
           .backgroundColor(this.environment.dark ? this.look.palette(this.model.style).dark.userBubble : this.look.palette(this.model.style).light.userBubble)
           .animation(Motion.state(this.environment.reduceMotion))
       }.width('100%')
-      Column({space:4}) {
-        Text(tr('phone_look_sample_reply'))
-          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('secondary'))
-          .maxFontScale(Tokens.typeMaxScale('secondary'))
-          .fontColor(Colors.ink)
-        Text(tr('phone_look_sample_link'))
-          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('secondary'))
-          .maxFontScale(Tokens.typeMaxScale('secondary'))
-          .fontColor(Colors.link)
-      }.width('100%').alignItems(HorizontalAlign.Start).padding(12).backgroundColor(Colors.card(true))
+      Stack({ alignContent: Alignment.Top }) {
+        Column({space:4}) {
+          Text(tr('phone_look_sample_reply'))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.ink)
+          Text(tr('phone_look_sample_link'))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.link)
+        }.width('100%').alignItems(HorizontalAlign.Start).padding(12)
+        this.sampleCardSpecularTopRim()
+      }.width('100%').backgroundColor(Colors.card(true))
         .background(this.sampleCardDualShadowUnderlay)
-        .overlay(this.sampleCardSpecularTopRim(), { align: Alignment.Top })
         .borderRadius(14)
         .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:14})
         .shadow(PhoneStyle.cardElevation(this.environment.dark))
@@ -940,6 +943,7 @@ export struct PhoneAppearanceSettings {
             if (this.model.agentsDisplaySupported) this.herdrTabSwitch()
             if (this.model.keepSeenUnreadSupported) this.keepSeenUnreadSwitch()
             if (this.model.hideAgentIntroducedUnreadSupported) this.quietAgentIntroducedSwitch()
+            if (this.model.hideBackgroundUnreadSupported) SelectiveBackgroundUnreadRow({ model: this.model, active: this.active, identity: 'settings.appearance.hide_background_unread' })
             this.settingsCopyRow()
           }
           else if (page==='phone_look_color') { this.colors(); this.caption('phone_look_color_footer'); }
@@ -962,6 +966,7 @@ export struct PhoneAppearanceSettings {
             if (page==='phone_look_layout' && this.model.agentsDisplaySupported) this.herdrTabSwitch()
             if (page==='phone_look_layout' && this.model.keepSeenUnreadSupported) this.keepSeenUnreadSwitch()
             if (page==='phone_look_layout' && this.model.hideAgentIntroducedUnreadSupported) this.quietAgentIntroducedSwitch()
+            if (page==='phone_look_layout' && this.model.hideBackgroundUnreadSupported) SelectiveBackgroundUnreadRow({ model: this.model, active: this.active, identity: 'settings.appearance.hide_background_unread' })
             if (page==='phone_look_scheme' || page==='phone_look_navigation') this.caption(page+'_footer')
           }
         }.width('100%').alignItems(HorizontalAlign.Start).padding({left:16,right:16,top:page==='appearance' || page==='phone_look_layout' ? 0 : 35,bottom:40})

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -32,9 +34,7 @@ func resumeTest(t *testing.T) (*cliFixture, string) {
 	t.Helper()
 	f := cliTest(t)
 	real := os.Getenv("HOME")
-	if err := os.WriteFile(filepath.Join(real, "bin", "claude"), []byte("#!/bin/sh\n"+resumeCLI), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	replaceFakeClaude(t, resumeCLI)
 	link := filepath.Join(shortTempDir(t), "home") // short: the data directory below holds the runner's sockets
 	if err := os.Symlink(real, link); err != nil {
 		t.Fatal(err)
@@ -47,15 +47,6 @@ func resumeTest(t *testing.T) (*cliFixture, string) {
 	f.n.cdirs = newClaudeDirs()
 	f.n.cdirs.scan = func() map[int]procEnv { return nil }
 	return f, real
-}
-
-func lookupEnv(env []string, key string) (string, bool) {
-	for _, kv := range env {
-		if k, v, ok := strings.Cut(kv, "="); ok && k == key {
-			return v, true
-		}
-	}
-	return "", false
 }
 
 func writeProfileTranscript(t *testing.T, profile, cwd, id string) {

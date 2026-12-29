@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,6 +9,17 @@ import { DatabaseSync } from "node:sqlite";
 import { startFakeNode, until as waitUntil } from "../../runtime-sdk/testing/fake-node.js";
 import { createAgyRuntime } from "../lib/runtime.js";
 import { createSummaryStateStore, isAgentIntroducedHead, isScheduledHead, summaryMetaOf } from "../lib/summary-db.js";
+
+function tempHome(t, prefix) {
+  const home = mkdtempSync(join(tmpdir(), prefix));
+  let runtime;
+  t.after(async () => {
+    try { await runtime?.stop(); } finally {
+      await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+  return { home, ownRuntime: (rt) => { runtime = rt; } };
+}
 
 test("the scheduler fallback only accepts a structured first explicit request", () => {
   const header = "[SCHEDULED_JOB] id=sample-4 stage=test batch=2";
@@ -52,8 +64,7 @@ test("isAgentIntroducedHead and summary-db hierarchy columns with legacy fallbac
 });
 
 test("agy built-in subagents in assistant dir emit is_subagent+parent_session_id, stay out of assistant lists/history, and preserve coding agents", async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "agy-asst-subagent-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const { home, ownRuntime } = tempHome(t, "agy-asst-subagent-");
   const agyDir = join(home, "agy");
   const asstDir = join(home, ".persona", "assistant");
   const repoDir = join(home, "repo");
@@ -151,7 +162,8 @@ test("agy built-in subagents in assistant dir emit is_subagent+parent_session_id
   )`);
   const ins = db.prepare("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?)");
   ins.run(parentId, "CASCADE_RUN_STATUS_IDLE", 0, 0, 2, "Guide", asstUri, iso, "", 0, "");
-  ins.run(subImgId, "CASCADE_RUN_STATUS_IDLE", 0, 0, 2, "", asstUri, iso, parentId, 1, "image-generator");
+  // An idle summary can still carry a working flag after its native worker exits.
+  ins.run(subImgId, "CASCADE_RUN_STATUS_IDLE", 1, 0, 2, "", asstUri, iso, parentId, 1, "image-generator");
   ins.run(oldSubImgId, "CASCADE_RUN_STATUS_IDLE", 0, 0, 2, "", asstUri, oldIso, parentId, 1, "image-generator");
   ins.run(legacyAsstId, "CASCADE_RUN_STATUS_IDLE", 0, 0, 2, "Legacy chat", asstUri, oldIso, "", 0, "");
   ins.run(codingParentId, "CASCADE_RUN_STATUS_IDLE", 0, 0, 2, "Fix bug", repoUri, iso, "", 0, "");
@@ -168,15 +180,20 @@ test("agy built-in subagents in assistant dir emit is_subagent+parent_session_id
   db.close();
 
   const node = await startFakeNode(t);
+  const logsOut = [];
+  const assertNoStackOverflow = () => assert.doesNotMatch(logsOut.join("\n"), /Maximum call stack size exceeded/);
   const runtime = createAgyRuntime({
-    home, agyDir, socketPath: node.path, log: () => {},
+    home, agyDir, socketPath: node.path, log: (line) => logsOut.push(line),
     runtime: "agy2", launcher: "agy2", prefix: "agy2-", listDays: 7,
   });
-  t.after(async () => { await runtime.stop(); });
+  ownRuntime(runtime);
   runtime.start();
   await node.ready;
   // 8 rows expected: oldSubImgId (30d old, not pinned) is pruned; legacyAsstId (30d old, pinned as assistant) stays.
-  await waitUntil("sessions published", () => (node.last("runtime.sessions")?.sessions?.length ?? 0) === 8);
+  await waitUntil("sessions published", () => {
+    assertNoStackOverflow();
+    return node.last("runtime.sessions")?.sessions?.length === 8;
+  });
 
   const liveById = Object.fromEntries(node.last("runtime.sessions").sessions.map((r) => [r.session_id, r]));
 
@@ -229,6 +246,7 @@ test("agy built-in subagents in assistant dir emit is_subagent+parent_session_id
     until: new Date(now.getTime() + 60_000).toISOString(),
     limit: 50,
   });
+  assertNoStackOverflow();
   const histById = Object.fromEntries(hist.rows.map((r) => [r.session_id, r]));
   assert.equal(histById["agy2-" + parentId]?.assistant, true);
   assert.equal(histById["agy2-" + legacyAsstId]?.assistant, true);
@@ -265,8 +283,7 @@ test("agy built-in subagents in assistant dir emit is_subagent+parent_session_id
 });
 
 test("agy legacy summary DB without hierarchy columns still flags assistant-dir SYSTEM_MESSAGE subagent via subHead", async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "agy-asst-subhead-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const { home, ownRuntime } = tempHome(t, "agy-asst-subhead-");
   const agyDir = join(home, "agy");
   const asstDir = join(home, ".persona", "assistant");
   mkdirSync(agyDir, { recursive: true });
@@ -299,7 +316,7 @@ test("agy legacy summary DB without hierarchy columns still flags assistant-dir 
     home, agyDir, socketPath: node.path, log: () => {},
     runtime: "agy", launcher: "agy", prefix: "agy-",
   });
-  t.after(async () => { await runtime.stop(); });
+  ownRuntime(runtime);
   runtime.start();
   await node.ready;
   await waitUntil("subhead session published", () => (node.last("runtime.sessions")?.sessions?.length ?? 0) === 1);
@@ -365,8 +382,7 @@ test("summaryMetaOf and store.lineage parse raw_summary parent/root/mode and sha
 });
 
 test("workflow/subagent runs without parent_conversation_id or SYSTEM_MESSAGE head stay out of assistant lists while standalone agy chats stay", async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "agy-workflow-subagent-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const { home, ownRuntime } = tempHome(t, "agy-workflow-subagent-");
   const agyDir = join(home, "agy");
   const asstDir = join(home, ".persona", "assistant");
   const repoDir = join(home, "repo");
@@ -446,7 +462,7 @@ test("workflow/subagent runs without parent_conversation_id or SYSTEM_MESSAGE he
     home, agyDir, socketPath: node.path, log: () => {},
     runtime: "agy", launcher: "agy", prefix: "agy-",
   });
-  t.after(async () => { await runtime.stop(); });
+  ownRuntime(runtime);
   runtime.start();
   await node.ready;
   // 4 rows expected: workflowSubRunningId (NON_INTERACTIVE) is filtered out even while running.
@@ -486,8 +502,7 @@ test("workflow/subagent runs without parent_conversation_id or SYSTEM_MESSAGE he
 });
 
 test("parallel invoke_subagent children are classified in the same listSessions pass from parent receipts without breaking parent background tracking", async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "agy-parallel-invoke-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const { home, ownRuntime } = tempHome(t, "agy-parallel-invoke-");
   const agyDir = join(home, "agy");
   const asstDir = join(home, ".persona", "assistant");
   mkdirSync(agyDir, { recursive: true });
@@ -560,7 +575,7 @@ test("parallel invoke_subagent children are classified in the same listSessions 
     home, agyDir, socketPath: node.path, log: () => {},
     runtime: "agy", launcher: "agy", prefix: "agy-",
   });
-  t.after(async () => { await runtime.stop(); });
+  ownRuntime(runtime);
   runtime.start();
   await node.ready;
   await waitUntil("parent and parallel children published", () => (node.last("runtime.sessions")?.sessions?.length ?? 0) === 3);
@@ -578,8 +593,7 @@ test("parallel invoke_subagent children are classified in the same listSessions 
 });
 
 test("cold-start rescan without parent conversation still classifies disk-persisted subagents in listSessions and listHistory", async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "agy-cold-orphan-subagent-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const { home, ownRuntime } = tempHome(t, "agy-cold-orphan-subagent-");
   const agyDir = join(home, "agy");
   const asstDir = join(home, ".persona", "assistant");
   mkdirSync(agyDir, { recursive: true });
@@ -626,7 +640,7 @@ test("cold-start rescan without parent conversation still classifies disk-persis
     home, agyDir, socketPath: node.path, log: () => {},
     runtime: "agy", launcher: "agy", prefix: "agy-",
   });
-  t.after(async () => { await runtime.stop(); });
+  ownRuntime(runtime);
   runtime.start();
   await node.ready;
   await waitUntil("cold subagents published", () => (node.last("runtime.sessions")?.sessions?.length ?? 0) === 2);
@@ -651,8 +665,7 @@ test("cold-start rescan without parent conversation still classifies disk-persis
 });
 
 test("running coding invoke_subagent children emit is_subagent and parent_session_id in same pass (#14817)", async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "agy-coding-subagent-running-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const { home, ownRuntime } = tempHome(t, "agy-coding-subagent-running-");
   const agyDir = join(home, "agy");
   const repoDir = join(home, "repo");
   mkdirSync(agyDir, { recursive: true });
@@ -706,7 +719,7 @@ test("running coding invoke_subagent children emit is_subagent and parent_sessio
     home, agyDir, socketPath: node.path, log: () => {},
     runtime: "agy", launcher: "agy", prefix: "agy-",
   });
-  t.after(async () => { await runtime.stop(); });
+  ownRuntime(runtime);
   runtime.start();
   await node.ready;
   await waitUntil("coding parent and running child published", () => (node.last("runtime.sessions")?.sessions?.length ?? 0) === 2);

@@ -17,12 +17,13 @@ import {
   AgentIconStyleRows,
   ChatWidthRows,
   ConversationTopicsBarRow,
-  DirectionsCountRow,
+  MessageReactionsRow,
   DirectionsOrderRow,
   FontRows,
   NavRailSideRow,
   PhoneNavRow,
   RecentChatsRow,
+  ReplyHighlightRow,
   SidebarConversationTreeRow,
   SidebarIconsRow,
   SidebarTimeSortRow,
@@ -36,8 +37,7 @@ import {
 } from "../settings/LookSettings";
 import { ConversationPreview } from "../settings/AppearanceVisualPreviews";
 import { CompactRowHints, Group, Row, Switch } from "../settings/SettingsParts";
-import { SidebarNavVisibilityGroup } from "../settings/SidebarNavVisibility";
-import { SidebarPagesGroup } from "../settings/SidebarPages";
+import { SidebarPagesGroup } from "./AppearancePagesCard";
 import { SettledFeatureSetting } from "../settings/SettledFeatureSetting";
 import { PreferenceScopeControls } from "../settings/PreferenceScopeControls";
 import { UsageSettingsRow } from "../settings/UsageSettingsRow";
@@ -72,6 +72,7 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
         </div>
         <ToneRow />
         <ThemeColorPicker />
+        <ReplyHighlightRow />
         <ExtensionThemePicker />
         <SurfaceStyleRow />
         <WebShellPicker />
@@ -99,12 +100,10 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
       )}
 
       <SidebarPagesGroup />
-      <SidebarNavVisibilityGroup />
 
-      <Group title={t("ui-look.icons_and_nav")} anchor="icons-nav">
+      <Group title={t("ui-look.icons_and_nav")} anchor="icons-nav" collapsible>
         <AgentIconStyleRows />
         <SidebarIconsRow />
-        <DirectionsCountRow />
         <DirectionsOrderRow />
         <RecentChatsRow />
         <SidebarTimeSortRow />
@@ -116,6 +115,7 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
         <div>
           <CompactRowHints.Provider value={false}>
             <ConversationTopicsBarRow />
+            <MessageReactionsRow />
             <NavRailSideRow />
           </CompactRowHints.Provider>
           <ConversationPreview />
@@ -134,7 +134,7 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
         </Row>
       </Group>
 
-      <Group title={t("ui-look.turn_loading")} anchor="turn-loading">
+      <Group title={t("ui-look.turn_loading")} anchor="turn-loading" collapsible>
         <TurnLoadingStyleRows />
       </Group>
 

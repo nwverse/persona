@@ -13,14 +13,14 @@ export interface UIPlace {
   extension_name?: string;
   id: string;
   title: string;
-  placement: "plugin_page" | "launcher_section" | "nav_page" | "overview_card" | "machine_section" | "inbox_item" | "side_panel" | string;
+  placement: "plugin_page" | "launcher_section" | "nav_page" | "overview_card" | "machine_section" | "inbox_item" | "side_panel" | "meetings_section" | string;
   /** compact (a card) or full (a page, a section). */
   size?: "compact" | "full" | string;
   /** A nav_page's icon, from UI_ICONS (the row icons). */
   icon?: string;
   /** The page (nav_page or plugin_page of the same extension) an overview_card opens. */
   opens?: string;
-  /** On a nav_page's entry; updated by the plugin_ui event. */
+  /** On a nav_page's entry; updated by the extension_ui event. */
   badge?: UIBadge | null;
   /** The connector whose inbox items an inbox_item draws (the items' `source`). */
   connector?: string;
@@ -63,14 +63,11 @@ export function uiPlaces(placement: string, launcher?: string, machine?: string,
   }).then((r) => (Array.isArray(r.ui) ? r.ui.map(placeOf) : []));
 }
 
-/** A place as either kind of hub lists it: the extension's id and name under the new keys (an older hub says plugin,
- *  plugin_name). Strips any legacy full-color `icon_url` field so navigation chrome never renders it (#18267). */
-export function placeOf(u: UIPlace & { plugin?: string; plugin_name?: string; icon_url?: unknown }): UIPlace {
-  const out: UIPlace & { plugin?: string; plugin_name?: string; icon_url?: unknown } = { ...u };
-  const ext = out.extension ?? out.plugin ?? "";
-  const extName = out.extension_name ?? out.plugin_name;
-  delete out.plugin;
-  delete out.plugin_name;
+/** A place as the hub lists it. Strips any legacy full-color `icon_url` field so navigation chrome never renders it (#18267). */
+export function placeOf(u: UIPlace & { icon_url?: unknown }): UIPlace {
+  const out: UIPlace & { icon_url?: unknown } = { ...u };
+  const ext = out.extension ?? "";
+  const extName = out.extension_name;
   delete out.icon_url;
   if (typeof out.nav_icon_url !== "string") delete out.nav_icon_url;
   return { ...out, extension: ext, ...(extName ? { extension_name: extName } : {}) };
@@ -105,8 +102,9 @@ export type UIIcon = (typeof UI_ICONS)[number];
 export const uiIcon = (name?: string): UIIcon => ((UI_ICONS as readonly string[]).includes(name ?? "") ? (name as UIIcon) : "extension");
 
 /** The slots the web draws, besides an extension's own pages in its settings. `side_panel`: a page opened in the
- *  right-hand panel beside any page (docs/extensions/extensions.md "Side panel pages"), kept open across pages. */
-export const SLOTS = ["nav_page", "overview_card", "machine_section", "inbox_item", "side_panel"] as const;
+ *  right-hand panel beside any page (docs/extensions/extensions.md "Side panel pages"), kept open across pages.
+ *  `meetings_section`: a section on the Meetings page (docs/extensions/extensions.md "UI slots"). */
+export const SLOTS = ["nav_page", "overview_card", "machine_section", "inbox_item", "side_panel", "meetings_section"] as const;
 export type SlotName = (typeof SLOTS)[number];
 
 /** The places of one placement, in the hub's order; a placement the web does not know is never asked for. */
@@ -119,7 +117,7 @@ export const placesOf = (list: readonly UIPlace[], placement: SlotName) => list.
 export const inboxItemPlace = (list: readonly UIPlace[], source?: string): UIPlace | undefined =>
   source ? list.find((u) => u.placement === "inbox_item" && !!u.connector && u.connector === source) : undefined;
 
-/** The plugin_ui event: a nav_page's badge changed (null clears it). */
+/** The extension_ui event: a nav_page's badge changed (null clears it). */
 export interface BadgeEvent {
   extension: string;
   id: string;

@@ -112,7 +112,7 @@ const (
 	InboxCollect = "inbox.collect"
 	// InboxKick: {} → {}: a round soon (the triage got through a round with more to sort).
 	InboxKick = "inbox.kick"
-	// InboxConfigMethod: {} → InboxConfig.
+	// InboxConfigMethod: InboxConfigParams → InboxConfig. Both flags are optional.
 	InboxConfigMethod = "inbox.config"
 	// InboxMessagePolicy: {} → {sender_identity: true}. Preflight before using a
 	// sender override, so an older extension manager cannot silently ignore it.
@@ -126,9 +126,6 @@ const (
 	// InboxThreadPage: InboxThreadPageParams → connectorwire.ThreadPage: the newest messages of an enabled
 	// connector's thread, read-only and without media, for a follow-up that waits for a reply in a chat.
 	InboxThreadPage = "inbox.thread_page"
-	// InboxOutboundPrepare: InboxOutboundPrepareParams → InboxOutboundPrepareResult:
-	// concurrent read-only preflight across enabled connectors declaring CapOutboundSend.
-	InboxOutboundPrepare = "inbox.outbound_prepare"
 	// InboxOutboundSend: InboxOutboundSendParams → InboxOutboundSendResult:
 	// dispatch an approved outbound send to a single explicitly chosen connector and option.
 	InboxOutboundSend = "inbox.outbound_send"
@@ -260,6 +257,9 @@ type InboxThreadPageParams struct {
 // sender options across enabled CapOutboundSend connectors before showing an
 // outbound approval card or sender picker.
 type InboxOutboundPrepareParams struct {
+	// IncludeGroupBot opts message_send into the paired bot when the CLI connector is absent.
+	// Inbox replies and other callers keep their own sender sets.
+	IncludeGroupBot bool                            `json:"include_group_bot,omitempty"`
 	Connector       string                          `json:"connector,omitempty"`
 	Channel         string                          `json:"channel"`
 	Target          string                          `json:"target"`
@@ -272,10 +272,13 @@ type InboxOutboundPrepareParams struct {
 }
 
 // InboxOutboundOption is one connector-qualified, sanitized sender option
-// returned by InboxOutboundPrepare. DispatchTarget is server-internal metadata
+// returned by the local sender preparation. DispatchTarget is server-internal metadata
 // binding the option to the exact target that prepared it (either the original
 // target or a phase-2 canonical_target) and must never be trusted from clients.
 type InboxOutboundOption struct {
+	// These local preparation results never enter the client or plugin protocol.
+	InlineTags        bool                            `json:"-"`
+	PlainMentions     []connectorwire.OutboundMention `json:"-"`
 	Key               proto.SenderKey                 `json:"key"`
 	Connector         string                          `json:"connector"`
 	OptionKey         string                          `json:"option_key"`
@@ -587,6 +590,12 @@ type InboxMailMessage struct {
 	Text    string        `json:"text"`
 }
 
+// InboxConfigParams controls whether the read can use cached settings and whether it includes mail translation targets.
+type InboxConfigParams struct {
+	Cached    bool `json:"cached"`
+	Translate bool `json:"translate,omitempty"`
+}
+
 // InboxConfig is what the inbox goes by of the extension manager's (manager.json's inbox section, its settings, the
 // devices' mail languages it gets from the hub): asked for when it is needed, kept a few seconds.
 type InboxConfig struct {
@@ -602,6 +611,7 @@ type InboxConfig struct {
 	// Feishu extension's default (GET accounts of its messaging source), else hub.json's lark.account (#5098).
 	LarkAccount int `json:"lark_account,omitempty"`
 	// Translate are the languages some device wants mail translated into (Settings › Translation).
+	// The extension manager supplies them on request (translate: true) when Mail is available. Older peers may always supply them.
 	Translate []string `json:"translate,omitempty"`
 	// Extensions are the connectors a plugin provides (installed, or hub.json's), whether or not a round read them:
 	// their items have no fallback tier (a model sorts them, or they wait), from the manager's start on.

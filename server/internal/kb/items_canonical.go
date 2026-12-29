@@ -220,8 +220,8 @@ func linkToken(raw string) string {
 // alias or link token). old keeps its ID, its owner (Source) and its tagging; Sources gains its sources (an item
 // stored before items had sources first gets one for its owner). Its title, link, time, body and keys replace old's
 // only when its revision is newer (larksyncwire.Decide: higher, or the same revision with another body) or old had
-// no body yet; an older revision, arrived late, adds only its sources. The item is tagged again only when its title
-// or body changed.
+// no body yet; an older revision, arrived late, adds only its sources. The item is tagged again when its title or body
+// changes, or when a strong owner signal is added.
 //
 // It returns the item as stored now (old when nothing changed).
 func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
@@ -248,6 +248,9 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 		signals := kbwire.CanonicalSignals(append(slices.Clone(old.Signals), it.Signals...))
 		if !slices.Equal(kbwire.CanonicalSignals(old.Signals), signals) {
 			next.Signals, changed = signals, true
+			if taggingSignalUpgrade(signals, old.Signals) {
+				next.TaggedAt = time.Time{}
+			}
 		}
 	}
 	statusOnly := old.Content == "" && it.Content == "" && it.BodyState != ""
@@ -273,6 +276,9 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 		if !it.At.IsZero() {
 			next.At = it.At
 		}
+		if !it.EndAt.IsZero() {
+			next.EndAt = it.EndAt
+		}
 		if owner == source && it.Where != "" {
 			// Where it was seen is the owner's to say: another source's chat would hand the item to that source's
 			// chat (itemSource).
@@ -289,9 +295,17 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 			next.TaggedAt = time.Time{}
 		}
 		changed = true
-	} else if aliases := mergeAliases(old.ID, old.Aliases, append([]string{it.ID}, it.Aliases...)); len(aliases) != len(old.Aliases) {
-		// The other names it is known by are kept whatever the revision: a later item must find it by them.
-		next.Aliases, changed = aliases, true
+	} else {
+		if aliases := mergeAliases(old.ID, old.Aliases, append([]string{it.ID}, it.Aliases...)); len(aliases) != len(old.Aliases) {
+			// The other names it is known by are kept whatever the revision: a later item must find it by them.
+			next.Aliases, changed = aliases, true
+		}
+		if next.CanonicalKey == "" && it.CanonicalKey != "" {
+			next.CanonicalKey, changed = it.CanonicalKey, true
+		}
+		if decision == larksyncwire.DecideSame && next.BodyHash == "" && it.BodyHash != "" && it.Content != "" && it.Content == old.Content {
+			next.BodyHash, changed = it.BodyHash, true
+		}
 	}
 	if mergeItemSensitivity(&next, it) {
 		changed = true
@@ -315,8 +329,19 @@ func keepCanonical(it, old *Item) {
 	}
 	it.CanonicalKey, it.Aliases, it.Sources = old.CanonicalKey, mergeAliases(it.ID, old.Aliases, it.Aliases), old.Sources
 	it.Revision = max(it.Revision, old.Revision)
-	if it.Content == "" && it.BodyHash == "" && it.BodyState == "" {
+	if len(old.Signals) > 0 {
+		it.Signals = kbwire.CanonicalSignals(append(slices.Clone(old.Signals), it.Signals...))
+	}
+	if it.Content == "" && old.Content != "" {
+		modified := it.ModifiedAt
 		it.Content, it.BodyHash = old.Content, old.BodyHash
+		it.copyBody(old)
+		if modified.After(it.ModifiedAt) {
+			it.ModifiedAt = modified
+		}
+	}
+	if it.EndAt.IsZero() && !old.EndAt.IsZero() {
+		it.EndAt = old.EndAt
 	}
 }
 

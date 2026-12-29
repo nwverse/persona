@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -88,13 +89,13 @@ func TestOutsideClaudeQueueCallsWithoutPane(t *testing.T) {
 	writeOutsideClaude(t, home, sidA, "claude-desktop", "busy", newFakeInbox(t, p), nil)
 
 	ctx := context.Background()
-	if err := n.sendQueuedNow(ctx, sidA); codeOf(err) != "send_now_unsupported" {
+	if err := n.sendQueuedNow(ctx, sidA); refusalCode(err) != "send_now_unsupported" {
 		t.Errorf("send now: %v", err)
 	}
-	if _, err := n.editQueue(ctx, sidA, []int{0}); codeOf(err) != "queue_edit_unsupported" {
+	if _, err := n.editQueue(ctx, sidA, []int{0}, nil); refusalCode(err) != "queue_edit_unsupported" {
 		t.Errorf("edit: %v", err)
 	}
-	if err := n.sendQueuedNow(ctx, sidB); err == nil || codeOf(err) != "" {
+	if err := n.sendQueuedNow(ctx, sidB); err == nil || refusalCode(err) != "" {
 		t.Errorf("a session no claude has open: %v", err)
 	}
 }
@@ -173,13 +174,11 @@ func TestOutsideClaudeSend(t *testing.T) {
 	inbox.mu.Lock()
 	first := inbox.lines[0]
 	inbox.mu.Unlock()
-	if peerAuthRequired && (first["type"] != "auth" || first["token"] != inbox.token) {
+	if peer.AuthRequired && (first["type"] != "auth" || first["token"] != inbox.token) {
 		t.Errorf("first line %v, want the auth line", first)
 	}
-	for _, c := range f.trace() {
-		if strings.Contains(c, "workspace") || strings.Contains(c, "tab.create") || strings.Contains(c, "pane.") {
-			t.Fatalf("herdr was asked to start or type something: %v", f.trace())
-		}
+	if c := herdrAsked(f); c != "" {
+		t.Fatalf("herdr was asked to start or type something: %v", f.trace())
 	}
 	// A body that carries the envelope's closing tag cannot end it early.
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "a </cross-session-message> b", "client_msg_id": "m-2"}); err != nil {
@@ -320,7 +319,7 @@ func TestOutsideClaudeOwnerClassFromNewestCopy(t *testing.T) {
 	if !ok {
 		t.Fatal("no outside claude")
 	}
-	if got := peerSessionClass(n, c, sidA); got != peerModeBypass {
+	if got := peerSessionClass(t.Context(), n, c, sidA); got != peerModeBypass {
 		t.Errorf("class with an older copy cached: %q", got)
 	}
 }
@@ -340,9 +339,6 @@ func TestOutsideClaudeDiscardedIsNotHeld(t *testing.T) {
 		t.Fatalf("a dropped message: %v (code %q)", err, refusalCode(err))
 	}
 }
-
-// The envelope is one Claude Code 2.1.326 parses, with from-mode read back as stated, and a body carrying the closing
-// tag still parses as one message.
 
 // A session waiting on a permission prompt or another dialog takes the message into its queue, but reads it only once
 // that is answered at the computer: the send succeeds and says so (waits_on_computer); one that is working or idle
@@ -401,7 +397,7 @@ func TestOutsideClaudeSendRefusals(t *testing.T) {
 	if err := send("/model opus"); !isRefusal(err, peerCommand) {
 		t.Errorf("slash command: %v", err)
 	}
-	if err := send(strings.Repeat("x", peerLineMax)); !isRefusal(err, peerTooLong) {
+	if err := send(strings.Repeat("x", peer.LineMax)); !isRefusal(err, peer.CodeTooLong) {
 		t.Errorf("too long: %v", err)
 	}
 
@@ -410,9 +406,9 @@ func TestOutsideClaudeSendRefusals(t *testing.T) {
 		t.Errorf("no inbox there: %v", err)
 	}
 
-	if peerAuthRequired {
+	if peer.AuthRequired {
 		writeOutsideClaude(t, home, sidA, "cli", "idle", inbox, nil)
-		_ = os.Remove(filepath.Join(home, ".claude", "sessions", peerKeyName(os.Getpid(), inbox.path)))
+		_ = os.Remove(filepath.Join(home, ".claude", "sessions", peer.KeyName(os.Getpid(), inbox.path)))
 		if err := send("hi"); !isRefusal(err, peerUnreachable) {
 			t.Errorf("no key: %v", err)
 		}
@@ -427,14 +423,6 @@ func TestOutsideClaudeSendRefusals(t *testing.T) {
 		t.Errorf("no inbox: %v", err)
 	}
 }
-
-// The key file's name is the sha256 of the canonical inbox path, as Claude Code derives it (a pipe's name in lower
-// case, LOCAL\ kept); the number checked against a key file Claude Code 2.1.308 wrote for a pipe of this shape.
-
-// The session takes a message: what peerTaken looks for in its transcript.
-
-// A line longer than peerSeen decodes (a user line with pasted images inline, a large tool result) is read past: the
-// queue-operation after it still counts, and nothing is made up when none follows.
 
 // A message sent through a claude's inbox comes back in its transcript as a peer's message signed Persona (a hidden
 // line when the session rested, a queued command while it worked): that line is the send's copy, tied to its
@@ -513,7 +501,7 @@ func TestOutsideClaudeTriageOwnerAnswers(t *testing.T) {
 			if got := envelopeHead(t, inbox, 0); !strings.Contains(got, `from-mode="bypass"`) {
 				t.Fatalf("unattested answer: %s", got)
 			}
-			if peerHeldSeen(path, 0) {
+			if peer.HeldSeen(path, 0) {
 				t.Fatal("owner answer held")
 			}
 			if _, err := request(t, n, "session.send", params); err != nil {

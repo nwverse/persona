@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/link"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Each Manager normally uses the same package source as the Hub.
@@ -24,14 +24,14 @@ var managerPackageSource = func(h *Hub, _ string) (string, string) { return h.no
 // only to the carrier.
 func (h *Hub) devicesConfigFor(id string) devicewire.Config {
 	out := devicewire.Config{Machines: []json.RawMessage{}, HubID: h.hubID(), HubName: h.hubName(), HubVersion: h.version}
-	if h.cfg != nil && h.publicShareBuildExists() {
-		out.SharePublicOrigin = h.sharingOrigin()
+	if h.cfg != nil && h.sharing().PublicShareBuildExists() {
+		out.SharePublicOrigin = h.sharing().SharingOrigin()
 	}
 	out.ShareAuthorities = map[string]devicewire.ShareAuthority{}
 	// Authority follows the trusted roster, including machines a recorded keeper
 	// holds out of hub.json. The actual machine-list handover below is unchanged.
 	for _, mc := range h.knownEntries() {
-		if h.entryOwner(mc.ID) != id {
+		if h.entryOwner(mc.ID) != id || h.isMachineRevoked(wireids.MachineID(mc.ID), "") {
 			continue
 		}
 		if store := h.shareRoutingStore(); store != nil {
@@ -54,7 +54,7 @@ func (h *Hub) devicesConfigFor(id string) devicewire.Config {
 			}
 		}
 	}
-	out.AutoUpdateNodes = h.upd.nodesEnabled() && h.upd.isConfirmed() && !h.drQuarantined()
+	out.AutoUpdateNodes = h.upd.nodesEnabled() && h.upd.IsConfirmed() && !h.drQuarantined()
 	for _, mc := range h.cfgEntries() {
 		if h.entryOwner(mc.ID) != id {
 			continue
@@ -71,7 +71,7 @@ func (h *Hub) devicesConfigFor(id string) devicewire.Config {
 	}
 	out.NodePackagesURL, out.NodePackagesProxy = managerPackageSource(h, id)
 	if h.upd != nil {
-		target, hold := h.upd.confirmedDevelopment()
+		target, hold := h.upd.ConfirmedDevelopment()
 		if id != assistantwire.AssistantID {
 			var err error
 			out.ManagerFromGeneration, err = managerPredecessor()
@@ -83,7 +83,7 @@ func (h *Hub) devicesConfigFor(id string) devicewire.Config {
 			}
 		}
 		if !hold && h.managerCan(id, devicewire.PublishedPackagesCapability) {
-			out.PublishedTarget = h.upd.publishedBuild()
+			out.PublishedTarget = h.upd.PublishedBuild()
 		}
 		if target != nil && id != assistantwire.AssistantID {
 			if h.managerCan(id, devicewire.DevelopmentPackagesCapability) {
@@ -127,6 +127,7 @@ func (h *Hub) devicesConfigFor(id string) devicewire.Config {
 			out.Pending = append(out.Pending, mid)
 		}
 	}
+	out.RevokedMachines, out.RevokedNodeUIDs = h.trust.revocations.Snapshot()
 	return out
 }
 
@@ -161,38 +162,31 @@ func (h *Hub) nodePackages() (url, proxy string) {
 
 // devicesMesh is the mesh as the manager needs it (nil without one).
 func (h *Hub) devicesMesh() *devicewire.Mesh {
-	ms := &h.mesh
-	ms.mu.Lock()
-	running := ms.running
-	var settle time.Time
-	if running && len(ms.peers) > 0 && len(ms.links) == 0 {
-		settle = ms.started.Add(meshSettle)
-	}
-	ms.mu.Unlock()
+	running, settle := h.peerComponent().SettleStatus(meshSettle)
 	if !running {
 		if h.drQuarantined() {
 			return &devicewire.Mesh{Member: true, Hubs: map[string]devicewire.MeshHub{}}
 		}
 		return nil
 	}
-	out := &devicewire.Mesh{Member: h.isMember() || h.drQuarantined(), SettleUntil: settle, Hubs: map[string]devicewire.MeshHub{}}
+	out := &devicewire.Mesh{Member: h.peerComponent().IsMember() || h.drQuarantined(), SettleUntil: settle, Hubs: map[string]devicewire.MeshHub{}}
 	if h.cfg != nil {
 		out.PathSwitchMS = h.cfg.Mesh.pathSwitch().Milliseconds()
 	}
 	if out.Member {
-		out.CenterName = h.hubNameOf(h.centerID())
+		out.CenterName = h.hubNameOf(h.peerComponent().CenterID())
 	}
-	v := h.meshView()
+	v := h.topologyView()
 	if v != nil {
-		for id, vh := range v.hubs {
+		for id, vh := range v.AllHubs {
 			if id == h.hubID() {
 				continue
 			}
-			out.Hubs[id] = devicewire.MeshHub{Name: h.hubNameOf(id), Reachable: vh.reachable, RTTMS: v.rttTo(id)}
+			out.Hubs[id] = devicewire.MeshHub{Name: h.hubNameOf(id), Reachable: vh.Reachable, RTTMS: v.RTTTo(id)}
 		}
 	}
 	if !out.Member {
-		for _, r := range h.memberRecords() {
+		for _, r := range h.peerComponent().MemberRecords() {
 			mr := devicewire.MemberRecord{HubID: r.HubID}
 			for _, rm := range r.Machines {
 				cfg, _ := json.Marshal(rm.Cfg)
@@ -226,16 +220,18 @@ func (h *Hub) devicesPushLock(id string) *sync.Mutex {
 }
 
 // pushDevicesConfigNow hands every connected manager the latest config synchronously when it changed.
-func (h *Hub) pushDevicesConfigNow() {
+func (h *Hub) pushDevicesConfigNow()   { h.pushDevicesConfigAll(false) }
+func (h *Hub) pushDevicesConfigForce() { h.pushDevicesConfigAll(true) }
+
+func (h *Hub) pushDevicesConfigAll(force bool) {
 	for _, p := range h.busRoster() {
-		if p.Role != bus.RoleManager {
-			continue
+		if p.Role == bus.RoleManager {
+			h.pushDevicesConfigFor(p.ID, force)
 		}
-		h.pushDevicesConfigFor(p.ID)
 	}
 }
 
-func (h *Hub) pushDevicesConfigFor(id string) {
+func (h *Hub) pushDevicesConfigFor(id string, force bool) {
 	mu := h.devicesPushLock(id)
 	mu.Lock()
 	defer mu.Unlock()
@@ -250,7 +246,10 @@ func (h *Hub) pushDevicesConfigFor(id string) {
 	}
 	d := &h.devices
 	d.mu.Lock()
-	same := d.sentConn[id] == c && bytes.Equal(b, d.sent[id])
+	if force {
+		delete(d.sent, id)
+	}
+	same := !force && d.sentConn[id] == c && bytes.Equal(b, d.sent[id])
 	d.mu.Unlock()
 	if same {
 		return
@@ -293,7 +292,7 @@ func (h *Hub) queueDevicesConfig(checkNodes bool) {
 		d.nodeUpdateDue = false
 		d.mu.Unlock()
 		h.pushDevicesConfigNow()
-		if checkNodes && h.upd.nodesEnabled() && h.upd.isConfirmed() && !h.drQuarantined() {
+		if checkNodes && h.upd.nodesEnabled() && h.upd.IsConfirmed() && !h.drQuarantined() {
 			h.updateNodes(context.Background())
 		}
 	})
@@ -385,7 +384,7 @@ func (h *Hub) addMachineLive(mc MachineConfig) {
 	h.setLeaving(mc.ID, false) // added again after a reject (machine_trust.go)
 	h.logf("[%s] added (%s): the manager connects it", mc.ID, kindOf(mc))
 	h.devicesConfigChanged()
-	h.meshTouch()
+	h.peerComponent().MeshTouch()
 }
 
 // removeMachineLive takes a hub.json entry out of what the manager connects: it lets the computer go now. A hub that
@@ -411,7 +410,7 @@ func (h *Hub) removeMachineLive(id string) {
 	h.forgetMachineOwner(context.Background(), id) // added again, it starts at the carrier
 	h.forgetMachineEntry(id)
 	h.devicesConfigChanged()
-	h.meshTouch()
+	h.peerComponent().MeshTouch()
 }
 
 // addedLive is the entries added while the hub runs (pendingRestart).
@@ -466,28 +465,4 @@ func (h *Hub) linkPingTimes() (every, timeout time.Duration, set bool) {
 		}
 	}
 	return link.PingEvery, link.PingTimeout, false
-}
-
-// memberRecords are the records of the hubs whose computers the center reaches through them: the other hubs that
-// take this hub for their center, not seen for too long excluded.
-func (h *Hub) memberRecords() []*hubRecord {
-	self := h.hubID()
-	ms := &h.mesh
-	ms.mu.Lock()
-	defer ms.mu.Unlock()
-	if !ms.running {
-		return nil
-	}
-	var out []*hubRecord
-	for id, r := range ms.records {
-		if id == self || r.Center != self || time.Since(ms.seenAt[id]) > meshRecordKeep {
-			continue
-		}
-		if _, paired := ms.peers[id]; !paired && !h.meshView().reachable(id) {
-			continue // left the group (no longer paired with anyone here)
-		}
-		out = append(out, r)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].HubID < out[j].HubID })
-	return out
 }

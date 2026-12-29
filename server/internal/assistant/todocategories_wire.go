@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/todo/categories"
 	"github.com/nwverse/persona/server/internal/assistant/todocategory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -112,7 +113,7 @@ func (s *Service) todoCategorySignals(ctx context.Context, t Todo) (todocategory
 		}
 		if ok && item.Source == "github" {
 			source = "github"
-			if inboxItemNumber(&item) != 0 {
+			if inboxlink.Number(&item) != 0 {
 				repo, _, _ := strings.Cut(item.Connector.Thread, "#")
 				identity, err := repository.ParseReference("https://github.com/" + strings.TrimSpace(repo))
 				if err == nil {
@@ -152,7 +153,8 @@ func (s *Service) decorateTodoCategories(ctx context.Context, rows []listedTodo)
 	return ok
 }
 
-func (s *Service) decorateTodoCategory(ctx context.Context, todo *Todo) {
-	assignments, _ := s.todoCategories().Projection(ctx, []string{todo.ID})
+func (s *Service) decorateTodoCategory(ctx context.Context, todo *Todo) bool {
+	assignments, ok := s.todoCategories().Projection(ctx, []string{todo.ID})
 	todo.TodoCategoryAssignment = assignments[todo.ID]
+	return ok
 }

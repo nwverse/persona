@@ -131,12 +131,15 @@ export interface MeetingsUpcoming {
 }
 
 /**
- * POST /api/v1/meetings/calendar-grant: start (or join) the one-tap authorization that lets the hub read the owner's
- * calendar at provider. Send it only when the owner taps Allow while that provider's calendar is needs_grant without
- * grant_pending.
+ * POST /api/v1/meetings/calendar-grant: start (or join) the authorization that lets the hub read the owner's calendar
+ * at provider (device flow, or browser OAuth when tokens come from an extension). Send it only when the owner taps
+ * Allow while that provider's calendar is needs_grant without grant_pending. redirect_uri is optional: the web
+ * client's OAuth return URL when browser authorization runs (omitted by native clients; the hub derives public_url +
+ * return path).
  */
 export interface MeetingCalendarGrantRequest {
   provider: MeetingProviderID;
+  redirect_uri?: string;
 }
 
 /**
@@ -455,4 +458,24 @@ export function parseMeetingsErrorCode(raw: string): MeetingsErrorCode | Unknown
 export interface MeetingsError {
   error: string;
   code: MeetingsErrorCode;
+  /**
+   * True only on a 503 calendar_grant_unavailable refusal when the provider could not register the OAuth redirect
+   * automatically: the owner must add redirect_uri to the app's allowed redirect URLs in console_url before opening
+   * authorize_url. Absent on every other refusal.
+   */
+  manual?: boolean;
+  /**
+   * The OAuth callback URL the owner must register in the provider console when manual is true. Absent otherwise.
+   */
+  redirect_uri?: string;
+  /**
+   * The provider developer-console page where redirect_uri is added when manual is true. Absent when the hub knows no
+   * console URL.
+   */
+  console_url?: string;
+  /**
+   * The browser OAuth URL the owner opens after registering redirect_uri when manual is true; it carries a one-time
+   * OAuth state, and the hub never logs it. Absent otherwise.
+   */
+  authorize_url?: string;
 }

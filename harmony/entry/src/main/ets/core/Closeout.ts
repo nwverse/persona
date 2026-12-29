@@ -116,14 +116,42 @@ export function parseCloseoutData(raw: Object | undefined): CloseoutData | undef
   };
 }
 
+function isValidArtifactTcpPort(port: string): boolean {
+  if (!/^\d{1,5}$/.test(port)) return false;
+  const num = Number(port);
+  return Number.isInteger(num) && num >= 1 && num <= 65535;
+}
+
+function isValidArtifactAuthority(authority: string): boolean {
+  if (!authority || authority.includes('@') || authority.includes('\\')) return false;
+  if (authority.startsWith('[')) {
+    const close = authority.indexOf(']');
+    if (close <= 1) return false;
+    const inner = authority.slice(1, close);
+    if (!inner.includes(':') || !/^[0-9a-fA-F:.]+$/.test(inner)) return false;
+    const tail = authority.slice(close + 1);
+    if (tail && (!tail.startsWith(':') || !isValidArtifactTcpPort(tail.slice(1)))) return false;
+    return true;
+  }
+  if (authority.includes('[') || authority.includes(']')) return false;
+  const colonIdx = authority.indexOf(':');
+  let host = authority;
+  if (colonIdx >= 0) {
+    if (authority.indexOf(':', colonIdx + 1) >= 0) return false;
+    if (!isValidArtifactTcpPort(authority.slice(colonIdx + 1))) return false;
+    host = authority.slice(0, colonIdx);
+  }
+  return host.length > 0 && !host.startsWith('.') && !host.endsWith('.') && !host.includes('..') &&
+    /^[A-Za-z0-9.-]+$/.test(host);
+}
+
 export function workArtifactLink(ref: string): string | undefined {
   const trimmed = (ref || '').trim();
-  if (!trimmed || /[\u0000-\u0020\u007f]/.test(trimmed)) return undefined;
+  if (!trimmed || /[\u0000-\u0020\u007f\s\\]/.test(trimmed)) return undefined;
   if (!/^https?:\/\//i.test(trimmed)) return undefined;
   const afterScheme = trimmed.replace(/^https?:\/\//i, '');
   const authority = afterScheme.split(/[/?#]/, 1)[0];
-  if (!authority || authority.includes('@')) return undefined;
-  if (authority.startsWith(':') || authority.startsWith('.') || authority.endsWith('.')) return undefined;
+  if (!isValidArtifactAuthority(authority)) return undefined;
   return trimmed;
 }
 
@@ -233,22 +261,27 @@ export function shownSessionCloseout(
 
 const REPORT_REGEX =
   /(?:^|\n)(### Persona (?:work report|工作报告|作業報告)\r?\n(?:\r?\n)?- Status: (?:done|not_done|blocked)\r?\n- Merged: (?:yes|no|n\/a)\r?\n- Deployed: (?:yes|no|n\/a)\r?\n(?:- (?:Did|Artifact|Delivery|Unblock|Verified|Missing|Waiting|Next): [^\r\n]+\r?\n)*(?:\r?\n)?---)(?=[\t \r\n]*(?:\n<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>[\t \r\n]*)?$)/;
-const REPORT_FENCE_REGEX = /^[\t ]*(`{3,}|~{3,})([^\r\n]*)/gm;
+const REPORT_FENCE_LINE_REGEX = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const XML_CLOSEOUT_REGEX = /<closeout\b[^>]*>[\s\S]*?<\/closeout>/g;
-const FENCE_OPEN_TAIL_REGEX = /(^|\n)[ \t]*(`{3,}|~{3,})[^\n`]*\n[ \t]*$/;
-const FENCE_CLOSE_HEAD_REGEX = /^[ \t]*\n[ \t]*(`{3,}|~{3,})[ \t]*(?=\n|$)/;
+const FENCE_OPEN_TAIL_REGEX = /(^|\r?\n) {0,3}(`{3,}|~{3,})([^\r\n]*)\r?\n[ \t]*$/;
+const FENCE_CLOSE_HEAD_REGEX = /^[ \t]*\r?\n {0,3}(`{3,}|~{3,})[ \t]*(?=\r?\n|$)/;
 
 function insideReportFence(text: string, endIndex: number): boolean {
   const prefix = text.slice(0, endIndex);
-  const regex = new RegExp(REPORT_FENCE_REGEX.source, 'gm');
+  const lines = prefix.split('\n');
   let open = '';
-  let m: RegExpExecArray | null;
-  while ((m = regex.exec(prefix)) !== null) {
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    const m = REPORT_FENCE_LINE_REGEX.exec(line);
+    if (!m) continue;
     const fence = m[1];
-    const info = (m[2] || '').trim();
+    const info = m[2];
     if (!open) {
-      open = fence;
-    } else if (fence.startsWith(open) && info.length === 0) {
+      if (fence[0] !== '`' || !info.includes('`')) {
+        open = fence;
+      }
+    } else if (fence.startsWith(open) && /^[ \t]*$/.test(info)) {
       open = '';
     }
   }
@@ -298,7 +331,7 @@ export function stripCloseoutBlock(text: string, complete: boolean = true): stri
   let after = text.slice(lastMatch.index + lastMatch[0].length);
   const open = FENCE_OPEN_TAIL_REGEX.exec(before);
   const close = FENCE_CLOSE_HEAD_REGEX.exec(after);
-  if (open && close && open[2] === close[1]) {
+  if (open && close && !(open[2][0] === '`' && open[3].includes('`')) && close[1].startsWith(open[2])) {
     before = before.slice(0, open.index);
     after = after.slice(close.index + close[0].length);
   }

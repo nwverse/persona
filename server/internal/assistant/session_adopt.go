@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -55,45 +57,39 @@ func (s *Service) knownTodoSessionIDs(ctx context.Context, machine string) (map[
 	return out, true
 }
 
-// sessionMatchesTaskDir reports whether sess runs in cwd on the target machine,
-// folding symlinked home spellings through dirKey.
-func sessionMatchesTaskDir(dirKey func(string) string, sess proto.Session, cwd string) bool {
-	if cwd == "" {
-		return false
-	}
-	want := dirKey(cwd)
-	if want == "" {
-		return false
-	}
-	if sess.Cwd != "" && dirKey(sess.Cwd) == want {
-		return true
-	}
-	return sess.WorkspaceCwd != "" && dirKey(sess.WorkspaceCwd) == want
+// knownBefore supplies the manager's snapshots to both visitor attestation and answer checks.
+func (s *Service) knownBefore(ctx context.Context, machine, prebound string) (func(string) (bool, error), error) {
+	m, at, cfg := s.canonical(machine), time.Now(), s.settings(ctx)
+	todos, read := s.knownTodoSessionIDs(ctx, m)
+	origins, noted := s.conversationOrigins()
+	return larkxComponent(s).KnownBefore(todos, read, noted, func() ([]proto.Session, bool, bool) {
+		return nodeSessionsSnapshot(s, m, nil, false)
+	}, func(id string) (bool, error) {
+		_, known := origins[id]
+		known = known && !(prebound == id && s.origins.holds.Fresh(id))
+		known = known || id == cfg.Main || id == cfg.BackgroundSupervisor || s.isRoom(id)
+		if st := s.custodyStore(); st != nil {
+			r, err := st.Custody(ctx, m, id)
+			return known || r != nil && r.UpdatedAt.Before(at), err
+		}
+		return known, nil
+	})
 }
 
 // adoptStartedSession finds the session an unanswered start created.
 //
-// First choice is expectID, the session id the hub itself put on this session.start: only the session that start
-// created can carry this random id, so it is an exact match with no other condition — a session the owner started by
-// hand and two workspace-none tasks in one directory can never be mistaken for each other. A node too old to honor
-// session_id simply never lists it, and the call falls back to the heuristic below.
-//
-// The heuristic takes a session not in the pre-start snapshot (knownIDs), hub-started, a non-assistant agent of the
-// same launcher and directory, with a fresh sign of life, that no open todo has linked yet; newest wins. It lists
-// twice, since the hub's held sessions can lag the node by a changed event. nil knownIDs (the pre-start list failed)
-// disables only this heuristic: the exact expectID above still needs no snapshot and must keep running (#7772).
-//
-// Limits of the fallback (only reachable on a node too old to honor session_id): two unanswered starts in the same
-// directory and launcher at the same instant cannot be told apart, so one could adopt the other's session (a
-// mislabeled card, never a duplicate agent); newest-wins is the best guess and the neutral fallback stays safe
-// otherwise. A session the owner started by hand is indistinguishable from a hub-started one once it is on no open
-// todo (both carry StartedByPersona), so such a session can still be adopted — the exact-id path on an up-to-date
-// node is what closes that risk. A session already on an open todo is never taken, so a task can never steal another
-// task's agent; and an unreadable todo book fails closed instead of guessing.
+// Match the assigned id first. A visitor's session can only be adopted this way.
+// For an owner on a node that assigns its own id, try two listings for one new,
+// unlinked Persona Agent matching the launcher and directory. Both snapshots
+// must be complete. An owner starting the same launcher in that directory by
+// hand is indistinguishable from a lost answer on older nodes (#7772).
 func (s *Service) adoptStartedSession(ctx context.Context, m Device, launcher, cwd, expectID string, knownIDs map[string]bool, todoID ...string) (proto.Session, bool) {
 	wantTodo := ""
 	if len(todoID) > 0 {
 		wantTodo = todoID[0]
+	}
+	if larkxComponent(s).AdoptsOnlyByID(ctx, expectID) || s.visitorTodo(ctx, wantTodo) != "" {
+		knownIDs = nil // never guess a visitor's thread from a directory, even if the answer was lost
 	}
 	if knownIDs == nil && expectID == "" {
 		return proto.Session{}, false
@@ -112,7 +108,7 @@ func (s *Service) adoptStartedSession(ctx context.Context, m Device, launcher, c
 	// Use m's home directly without extra devices.list RPCs, and only resolve
 	// wantAgent lazily when matching a managed Antigravity launcher whose
 	// companion row reports launcher="agy".
-	dirKey := func(dir string) string { return homeDirKey(dir, m.Home, m.HomeReal) }
+	dirKey := func(dir string) string { return managedworkspace.HomeDirKey(dir, m.Home, m.HomeReal) }
 	wantAgentResolved := false
 	wantAgent := ""
 	for attempt := 0; attempt < 2; attempt++ {
@@ -162,7 +158,7 @@ func (s *Service) adoptStartedSession(ctx context.Context, m Device, launcher, c
 				launcherMatch = wantAgent == "agy"
 			}
 			if knownIDs[sess.SessionID] || !sess.StartedByPersona || sess.Assistant || !launcherMatch ||
-				!sessionMatchesTaskDir(dirKey, sess, cwd) || sess.UpdatedAt.IsZero() || startfailure.SessionBelongsToOtherTodo(sess, wantTodo, linked) {
+				!taskapp.SessionInDir(dirKey, sess, cwd) || sess.UpdatedAt.IsZero() || startfailure.SessionBelongsToOtherTodo(sess, wantTodo, linked) {
 				continue
 			}
 			if time.Since(sess.UpdatedAt) > agentStartAdoptWindow || found && !sess.UpdatedAt.After(best.UpdatedAt) {

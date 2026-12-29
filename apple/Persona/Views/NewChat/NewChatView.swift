@@ -90,7 +90,7 @@ struct NewChatView: View {
     var onFirstMessage: ((Session, PendingMessage?) -> Void)? = nil
     var onStarted: (Session) -> Void
 
-    @AppStorage("newChat.machine") private var machineID = ""
+    @StoredValue(.newChatMachine) private var machineID
     @State private var cwd = ""
     /// The folder was picked on this sheet (a row, the browser, a card, a workspace), not filled in from the last start: a
     /// start in Claude's desktop app with none goes to the app's scratch folder (`desktopScratch`, #5480).
@@ -810,7 +810,7 @@ struct NewChatView: View {
             // `-openLauncherPicker YES`: the launcher list open once this computer's launchers are in, for screenshots.
             .navigationDestination(isPresented: $debugLaunchers) { launcherPicker }
             .onChange(of: defaultsFor) { _, now in
-                if !now.isEmpty, UserDefaults.standard.bool(forKey: "openLauncherPicker") { debugLaunchers = true }
+                if !now.isEmpty, UserDefaults.standard.pref(.debugOpenLauncherPicker) { debugLaunchers = true }
             }
             #endif
             // The Claude quota under ultracode's row (#1307).
@@ -885,7 +885,7 @@ struct NewChatView: View {
             // `-openNewAgentAttachments photo,build.log`: once this computer's launchers are in, the made-up photo
             // attached and a made-up 3 MB file uploading for every other name, for screenshots and UI tests (#2321).
             .onChange(of: defaultsFor) { _, now in
-                guard !now.isEmpty, !debugAttached, let list = UserDefaults.standard.string(forKey: "openNewAgentAttachments") else { return }
+                guard !now.isEmpty, !debugAttached, let list = UserDefaults.standard.pref(.debugOpenNewAgentAttachments) else { return }
                 debugAttached = true
                 for name in list.split(separator: ",").map(String.init) {
                     if name == "photo" {
@@ -900,7 +900,7 @@ struct NewChatView: View {
             // `-showNewAgentPrompt YES`: once this computer's launchers are in, First Message scrolled into view and
             // focused, for screenshots of its hint (#4961).
             .onChange(of: defaultsFor) { _, now in
-                if !now.isEmpty, UserDefaults.standard.bool(forKey: "showNewAgentPrompt") { promptRequests += 1 }
+                if !now.isEmpty, UserDefaults.standard.pref(.debugShowNewAgentPrompt) { promptRequests += 1 }
             }
             #endif
             .interactiveDismissDisabled(starting)
@@ -1211,19 +1211,39 @@ struct NewChatView: View {
             recent = dirs.recent ?? []
             let firstLoad = defaultsFor != machineID
             if firstLoad {
+                let folderKey = PrefKey.newChatCwdOptional(machine: id)
+                let savedFolder = UserDefaults.standard.pref(folderKey)
+                let sessions = model.sessionsByMachine[ref] ?? []
+                var unavailable = Set<String>()
+                var historyUnavailable = false
+                if targetPreset == nil, !cwdPicked, pendingFill == nil {
+                    // The node has already checked the recent directories. A
+                    // saved choice and session history have no such guarantee.
+                    let remembered = NewAgentStart.usableProjectFolder(savedFolder)
+                    let history = NewAgentStart.recentDirFolder(recent) == nil
+                        ? NewAgentStart.recentSessionFolder(sessions, machine: ref) : nil
+                    let candidates = Set([remembered, history].compactMap { $0 }).subtracting(recent.map(\.path))
+                    unavailable = await api.unavailableStartFolders(machine: ref.id, paths: Array(candidates))
+                    guard current(), defaultsFor != id else { return }
+                    if let history { historyUnavailable = unavailable.contains(history) }
+                    if let savedFolder, let remembered, unavailable.contains(remembered),
+                       UserDefaults.standard.pref(folderKey) == savedFolder {
+                        UserDefaults.standard.removePref(folderKey)
+                    }
+                }
                 defaultsFor = machineID
-                let saved = UserDefaults.standard.string(forKey: "launcher.\(machineID)")
-                mode = UserDefaults.standard.string(forKey: "mode.\(machineID)") ?? ""
-                effort = UserDefaults.standard.string(forKey: "effort.\(machineID)") ?? ""
+                let saved = UserDefaults.standard.pref(.newChatLauncherOptional(machine: machineID))
+                mode = UserDefaults.standard.pref(.newChatMode(machine: machineID))
+                effort = UserDefaults.standard.pref(.newChatEffort(machine: machineID))
                 if unifiedModels { launcher = ""; effort = ""; orchestrator = nil }
                 else { launcher = LauncherChoices.initial(saved: saved, in: ls) }
                 if let preset = targetPreset {
                     cwd = preset.cwd
-                } else if projectFolder?.machine.path != id || !cwdPicked {
+                } else if !cwdPicked {
                     cwd = NewAgentStart.defaultFolder(
-                        saved: UserDefaults.standard.string(forKey: "cwd.\(machineID)"),
+                        saved: savedFolder.flatMap { unavailable.contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) ? nil : $0 },
                         recent: recent,
-                        sessions: model.sessionsByMachine[ref] ?? [],
+                        sessions: historyUnavailable ? [] : sessions,
                         machine: ref,
                         machineHome: machine?.home,
                         dirsPath: dirs.path
@@ -1345,7 +1365,7 @@ struct NewChatView: View {
         HStack {
             ThemedIcon(Theme.Icon.ai).foregroundStyle(Theme.accent)
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                Text(title).font(Theme.Font.heading).lineLimit(1)
+                Text(title).font(Theme.Font.heading).foregroundStyle(Color.primary).lineLimit(1)
                 if let detail {
                     Text(detail).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
                 }
@@ -1434,6 +1454,7 @@ struct NewChatView: View {
         starting = true
         error = nil
         defer { starting = false }
+        let startMachine = machineID
         let setup = recentSetup(agent: codex ? "codex" : startAgent)
         // In a worktree of its own (#6115): made first; a failure says why, and nothing starts.
         var dir = desktopScratch ? "" : cwd // the desktop app's scratch folder, which the computer picks (#5480)
@@ -1462,8 +1483,8 @@ struct NewChatView: View {
                                                       workspaceID: targetPreset?.workspaceID, host: targetPreset?.host,
                                                       model: sentModel, tabName: name.isEmpty ? nil : name,
                                                       nameHint: nameHint ?? (p.isEmpty ? nil : p), todoID: todoID))
-                    UserDefaults.standard.set(launcher, forKey: "launcher.\(machineID)")
-                    UserDefaults.standard.set(cwd, forKey: "cwd.\(machineID)")
+                    UserDefaults.standard.setPref(launcher, for: .newChatLauncher(machine: machineID))
+                    UserDefaults.standard.setPref(cwd, for: .newChatCwd(machine: machineID))
                     record(setup)
                     Haptics.success()
                     model.adopt(s)
@@ -1485,8 +1506,8 @@ struct NewChatView: View {
                                                   model: sentModel, tabName: name.isEmpty ? nil : name,
                                                   nameHint: nameHint ?? (p.isEmpty ? nil : p), todoID: todoID,
                                                   orchestrator: sentOrchestrator))
-                UserDefaults.standard.set(launcher, forKey: "launcher.\(machineID)")
-                UserDefaults.standard.set(cwd, forKey: "cwd.\(machineID)")
+                UserDefaults.standard.setPref(launcher, for: .newChatLauncher(machine: machineID))
+                UserDefaults.standard.setPref(cwd, for: .newChatCwd(machine: machineID))
                 record(setup)
                 Haptics.success()
                 model.adopt(s)
@@ -1506,13 +1527,13 @@ struct NewChatView: View {
                                               ultracode: sendsUltracode ? true : nil,
                                               orchestrator: sentOrchestrator))
             if !unifiedModels {
-                UserDefaults.standard.set(launcher, forKey: "launcher.\(machineID)")
+                UserDefaults.standard.setPref(launcher, for: .newChatLauncher(machine: machineID))
                 // The remembered effort is Claude Code's: a provider-scoped launcher's start leaves it as it was (#8261).
-                if !usesProviderEffort { UserDefaults.standard.set(effort, forKey: "effort.\(machineID)") }
+                if !usesProviderEffort { UserDefaults.standard.setPref(effort, for: .newChatEffort(machine: machineID)) }
             }
             // The remembered mode is Claude Code's: a limited launcher's start leaves it as it was.
-            if !limitedModes { UserDefaults.standard.set(mode, forKey: "mode.\(machineID)") }
-            UserDefaults.standard.set(cwd, forKey: "cwd.\(machineID)")
+            if !limitedModes { UserDefaults.standard.setPref(mode, for: .newChatMode(machine: machineID)) }
+            UserDefaults.standard.setPref(cwd, for: .newChatCwd(machine: machineID))
             record(setup)
             Haptics.success()
             model.adopt(s)
@@ -1533,6 +1554,21 @@ struct NewChatView: View {
             }
             onStarted(s)
         } catch {
+            // A folder can disappear after the sheet opens. Keep the draft
+            // and require a new choice instead of resubmitting the same path.
+            if (error as? APIError)?.code == "directory_missing", preset == nil,
+               machineID == startMachine, cwd == dir, !dir.isEmpty {
+                let key = PrefKey.newChatCwdOptional(machine: startMachine)
+                if UserDefaults.standard.pref(key) == dir {
+                    UserDefaults.standard.removePref(key)
+                }
+                pickedWorkspace = nil
+                pickedRecent = nil
+                recent.removeAll { $0.path == dir }
+                cwd = ""
+                cwdPicked = true
+                inWorktree = false
+            }
             if sendsUltracode, Ultracode.refused(error) {
                 // The hub won't start it with ultracode here (an old node, a CLI or engine that can't take it): asking
                 // again would get the same answer, so the switch goes off and Start Chat starts it without.
@@ -1757,7 +1793,7 @@ struct LauncherPicker: View {
         }
         #if DEBUG
         .task { // `-showLauncherHelp <name>`: that launcher's help open, for screenshots
-            if let name = UserDefaults.standard.string(forKey: "showLauncherHelp"), let l = launchers.first(where: { $0.name == name && $0.block != nil }) {
+            if let name = UserDefaults.standard.pref(.debugShowLauncherHelp), let l = launchers.first(where: { $0.name == name && $0.block != nil }) {
                 try? await Task.sleep(for: .seconds(1))
                 help = l
             }

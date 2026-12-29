@@ -203,13 +203,30 @@ func isShownFormOf(name, base string) bool {
 	return false
 }
 
+// liveTarget follows p's merge chain to the live project it stands for, guarding against cycles.
+func (l *ProjectLookup) liveTarget(p *Project) *Project {
+	seen := map[string]bool{}
+	for p != nil && !p.Live() && p.MergedInto != "" && !seen[p.Slug] {
+		seen[p.Slug] = true
+		next, ok := l.Project(p.MergedInto)
+		if !ok {
+			return nil
+		}
+		p = next
+	}
+	if p == nil || !p.Live() {
+		return nil
+	}
+	return p
+}
+
 func (l *ProjectLookup) find(name string) *Project {
 	n := normName(name)
 	if n == "" {
 		return nil
 	}
 	slug := Slug(name)
-	var byName, byAlias, merged *Project
+	var byName, byAlias, mergedByName, mergedByAlias *Project
 	for _, lp := range l.projects {
 		p := lp.p
 		exact := lp.name == n || p.Slug == slug
@@ -218,7 +235,14 @@ func (l *ProjectLookup) find(name string) *Project {
 		}
 		switch {
 		case !p.Live():
-			merged = preferProject(merged, p)
+			if l.liveTarget(p) == nil {
+				continue
+			}
+			if exact {
+				mergedByName = preferProject(mergedByName, p)
+			} else {
+				mergedByAlias = preferProject(mergedByAlias, p)
+			}
 		case exact:
 			byName = preferProject(byName, p)
 		default:
@@ -231,10 +255,11 @@ func (l *ProjectLookup) find(name string) *Project {
 	if byAlias != nil {
 		return byAlias
 	}
-	if merged != nil && merged.MergedInto != "" {
-		if p, ok := l.Project(merged.MergedInto); ok && p.Live() {
-			return p
-		}
+	if mergedByName != nil {
+		return l.liveTarget(mergedByName)
+	}
+	if mergedByAlias != nil {
+		return l.liveTarget(mergedByAlias)
 	}
 	return nil
 }
@@ -376,8 +401,44 @@ func (e *Engine) PruneProjectAliases() int {
 	return removed
 }
 
-// knownProjects are the projects the models may name: not done or ignored.
-func (e *Engine) knownProjects() []prompts.KnownProject {
+// foldText is text as promptAliases looks for names in it: lowercase letters and digits only, so a name is found however
+// it is spaced or punctuated (as normName compares two names).
+func foldText(text string) string { return slugRe.ReplaceAllString(strings.ToLower(text), "") }
+
+// promptAliases are the aliases of p that a prompt about a text (folded: its foldText) lists, in p's order (#39846).
+// The names of the projects merged into p stay aliases beyond maxProjectAliases, so a project merged many times has far
+// more than a prompt needs. Every alias the text mentions is listed, then the ones added last until there are
+// maxProjectAliases; when an alias was last used is not recorded. The others are left out of the prompt only: a name the
+// model writes is looked up among all of them (FindProject).
+func promptAliases(p *Project, folded string) []string {
+	if len(p.Aliases) <= maxProjectAliases {
+		return p.Aliases
+	}
+	listed, n := make([]bool, len(p.Aliases)), 0
+	for i, a := range p.Aliases {
+		if a = foldText(a); a != "" && strings.Contains(folded, a) {
+			listed[i] = true
+			n++
+		}
+	}
+	for i := len(p.Aliases) - 1; i >= 0 && n < maxProjectAliases; i-- {
+		if !listed[i] {
+			listed[i] = true
+			n++
+		}
+	}
+	out := make([]string, 0, n)
+	for i, a := range p.Aliases {
+		if listed[i] {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// knownProjects are the projects the models may name in a prompt about text: not done or ignored.
+func (e *Engine) knownProjects(text string) []prompts.KnownProject {
+	text = foldText(text)
 	var out []prompts.KnownProject
 	for _, p := range e.Store.Projects() {
 		if p.Status == "done" || p.Status == "ignored" || !p.Live() {
@@ -385,7 +446,7 @@ func (e *Engine) knownProjects() []prompts.KnownProject {
 		}
 		// With its one line: names alone made the model start a second project for the same work under the name
 		// of the group it was reading (2026-11-01, two work groups about the same project).
-		known := prompts.KnownProject{Name: p.Name, Aliases: p.Aliases}
+		known := prompts.KnownProject{Name: p.Name, Aliases: promptAliases(p, text)}
 		if !p.referenceOnly() {
 			known.OneLine, known.Pinned = p.OneLine, p.Pinned
 		}
@@ -394,15 +455,22 @@ func (e *Engine) knownProjects() []prompts.KnownProject {
 	return out
 }
 
-// evolveProject merges a mention into its project (creating it), links the chat and its people when link says so, and
-// logs the update.
-func (e *Engine) evolveProject(name, kind string, aliases []string, myRole string, c *Chat, link bool, update string, now time.Time) string {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return ""
-	}
+// evolveProject merges a mention into its project (creating it at now), links the chat and its people when link says
+// so, and logs the update dated at, when the messages it tells of were written (timelineAt).
+func (e *Engine) evolveProject(name, kind string, aliases []string, myRole string, c *Chat, link bool, update string, at, now time.Time) string {
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
+	slug, _ := e.evolveProjectLocked(name, kind, aliases, myRole, c, link, update, at, now)
+	return slug
+}
+
+// evolveProjectLocked is evolveProject's body; the caller holds Store.applyMu. It also returns the people whose
+// project link changed, for derived-score invalidation.
+func (e *Engine) evolveProjectLocked(name, kind string, aliases []string, myRole string, c *Chat, link bool, update string, at, now time.Time) (string, []string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", nil
+	}
 	p := e.FindProject(name)
 	if p == nil {
 		for _, a := range aliases {
@@ -415,19 +483,19 @@ func (e *Engine) evolveProject(name, kind string, aliases []string, myRole strin
 		p = e.findRepoParentProject(name)
 	}
 	if p != nil && p.Status == "ignored" {
-		return ""
+		return "", nil
 	}
 	if p == nil {
 		if e.ProjectsExistingOnly != nil && e.ProjectsExistingOnly() {
-			return ""
+			return "", nil
 		}
 		if isCasualChat(c) || isSinglePRorIssueFragment(name) {
-			return ""
+			return "", nil
 		}
 		name = shownName(name) // not 「X（a、b）」 as a new project's name (#5824)
 		slug := Slug(name)
 		if slug == "" {
-			return ""
+			return "", nil
 		}
 		p = &Project{Slug: slug, Name: name, Kind: "short", Status: "active", Created: now}
 	}
@@ -441,7 +509,7 @@ func (e *Engine) evolveProject(name, kind string, aliases []string, myRole strin
 				e.logf("project %s: %v", p.Slug, err)
 			}
 		}
-		return p.Slug
+		return p.Slug, nil
 	}
 	if kind == "short" || kind == "long" {
 		if p.Kind == "" || p.Kind == "short" {
@@ -459,7 +527,7 @@ func (e *Engine) evolveProject(name, kind string, aliases []string, myRole strin
 		p.People = addUnique(p.People, people...)
 	}
 	if strings.TrimSpace(update) != "" {
-		if err := e.Store.AppendLog(p.Slug, now, c.Name, update); err != nil {
+		if err := e.Store.AppendLog(p.Slug, at, LogSourcePart(c.Name), update); err != nil {
 			e.logf("project %s: %v", p.Slug, err)
 		} else {
 			p.markDirty()
@@ -469,8 +537,9 @@ func (e *Engine) evolveProject(name, kind string, aliases []string, myRole strin
 		}
 	}
 	_ = e.Store.PutProject(p)
+	var linkedPeople []string
 	for _, pid := range people {
-		_, _, _ = e.Store.updatePerson(pid, false, nil, func(per *Person) bool {
+		_, written, _ := e.Store.updatePerson(pid, false, nil, func(per *Person) bool {
 			if per.Status == "ignored" || per.Status == "self" {
 				return false
 			}
@@ -478,8 +547,11 @@ func (e *Engine) evolveProject(name, kind string, aliases []string, myRole strin
 			per.Projects = addUnique(per.Projects, p.Slug)
 			return len(per.Projects) != n
 		})
+		if written {
+			linkedPeople = append(linkedPeople, pid)
+		}
 	}
-	return p.Slug
+	return p.Slug, linkedPeople
 }
 
 // chatHasOwnerSpeech reports whether this chat contains an owner-authored message. Legacy metadata may only identify

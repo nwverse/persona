@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -58,9 +59,9 @@ func TestConnectorThingChannelIsKept(t *testing.T) {
 	h := newInboxHub(t)
 	now := time.Now()
 	apply := func(things ...connector.InboxThing) {
-		h.Service.inbox.mu.Lock()
-		defer h.Service.inbox.mu.Unlock()
-		h.Service.inbox.applyConnector("example", "Example", things, now)
+		h.Service.inbox.Hold()
+		defer h.Service.inbox.Release()
+		h.Service.inbox.bare().ApplyConnector("example", "Example", things, now)
 	}
 	apply(
 		channelThing("t1", &connectorwire.ThingChannel{ID: "room-1", Kind: "group", Name: " Release room "}, now.Add(-time.Hour)),
@@ -68,7 +69,7 @@ func TestConnectorThingChannelIsKept(t *testing.T) {
 		channelThing("t3", nil, now.Add(-time.Hour)),
 		channelThing("t4", &connectorwire.ThingChannel{Kind: "group"}, now.Add(-time.Hour)),
 	)
-	byThread := map[string]*InboxItem{}
+	byThread := map[string]*record.InboxItem{}
 	for _, it := range openItems(h) {
 		byThread[it.Connector.Thread] = it
 	}
@@ -106,49 +107,19 @@ func TestConnectorThingChannelIsKept(t *testing.T) {
 	}
 }
 
-func TestInboxScopeMatch(t *testing.T) {
-	match := inboxScopeMatch([]modapi.InboxScopeChannel{{Source: "example", ID: "room-1"}, {Source: "mail"}})
-	item := func(source string, ch *connectorwire.ThingChannel, block bool) *InboxItem {
-		it := &InboxItem{Source: source}
-		if block {
-			it.Connector = &InboxConnector{Channel: ch}
-		}
-		return it
-	}
-	for name, c := range map[string]struct {
-		it   *InboxItem
-		want bool
-	}{
-		"its channel":            {item("example", &connectorwire.ThingChannel{ID: "room-1", Kind: "group"}, true), true},
-		"another channel":        {item("example", &connectorwire.ThingChannel{ID: "room-2", Kind: "group"}, true), false},
-		"no channel":             {item("example", nil, true), false},
-		"same id, other source":  {item("other", &connectorwire.ThingChannel{ID: "room-1", Kind: "group"}, true), false},
-		"a whole source":         {item("mail", nil, false), true},
-		"a whole source's own":   {item("mail", &connectorwire.ThingChannel{ID: "x", Kind: "mail"}, true), true},
-		"a source it never said": {item("lark", nil, false), false},
-	} {
-		if got := match(c.it); got != c.want {
-			t.Errorf("%s: matched %v, want %v", name, got, c.want)
-		}
-	}
-	if inboxScopeMatch(nil)(item("example", nil, true)) {
-		t.Error("a scope that covers nothing matched an item")
-	}
-}
-
 // GET /api/v1/inbox/scopes lists the providers' scopes; ?scope narrows the list on the server and echoes the scope;
 // an unknown scope is 404, a provider that cannot be asked 503 scope_unavailable with no list; the unscoped list is
 // what it was.
 func TestInboxScopedList(t *testing.T) {
 	h := newInboxHub(t)
 	now := time.Now()
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{
+	h.Service.inbox.Hold()
+	h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{
 		channelThing("t1", &connectorwire.ThingChannel{ID: "room-1", Kind: "group", Name: "Release room"}, now.Add(-time.Hour)),
 		channelThing("t2", &connectorwire.ThingChannel{ID: "room-2", Kind: "direct"}, now.Add(-time.Hour)),
 		channelThing("t3", nil, now.Add(-time.Hour)),
 	}, now)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 
 	const id = "ext/agents/agent:reviewer"
 	down, asked := false, 0

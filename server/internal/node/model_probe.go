@@ -6,7 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,7 +25,7 @@ type modelProbeResult struct {
 // launcherModelCheck verifies argument forwarding without contacting a model API.
 // A fixed --model flag must not silently win over the user's purpose-specific choice.
 func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (string, error) {
-	if err := (modelExecution{Model: model}).check(name); err != nil {
+	if err := (modelswitch.Execution{Model: model}).Check(name); err != nil {
 		return "", err
 	}
 	if proto.IsExternalLauncher(name) {
@@ -63,7 +64,7 @@ func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (stri
 		return "", fmt.Errorf("launcher %q probe did not answer; refusing to start a session: %w", name, err)
 	}
 	agent := probe.Agent
-	err = forwardedModel(probe, model)
+	err = modelswitch.ForwardedModel(probe.Agent, probe.Args, model)
 	modelProbeCache.Lock()
 	if len(modelProbeCache.results) > 256 {
 		modelProbeCache.results = map[string]modelProbeResult{}
@@ -73,6 +74,27 @@ func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (stri
 	return agent, err
 }
 
-func forwardedModel(probe Probe, model string) error {
-	return modelswitch.ForwardedModel(probe.Agent, probe.Args, model)
+// launcherOrchestratorCheck queries the runtime that would run this Assistant binding.
+// An absent owner or an older companion leaves the configuration unverified.
+func (n *Node) launcherOrchestratorCheck(ctx context.Context, name, model, sessionID string, roles *proto.OrchestratorConfig) (bool, error) {
+	if err := runtimeextras.ValidateRuntimeOrchestratorModel(model, roles, refusal); err != nil {
+		return false, err
+	}
+	if !assistantLauncherPurpose(ctx) {
+		return false, nil
+	}
+	h := n.assistantRuntime(name)
+	if h == nil || h.agent() != agyAgent {
+		return false, nil
+	}
+	if sessionID != "" && !n.runtimes.owns(h, sessionID) {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	channel, err := n.agyChannelForRuntime(withAgyModelSource(ctx, modelRunSource("models.probe")), h, name)
+	if err != nil {
+		return false, nil
+	}
+	return runtimeextras.CheckAgyOrchestrator(ctx, h.peer, channel, model, sessionID, roles)
 }

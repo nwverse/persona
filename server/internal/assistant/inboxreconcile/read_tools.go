@@ -8,8 +8,10 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -143,13 +145,25 @@ type ReadItem struct {
 	followNext        string
 	parentKind        string
 	parentID          string
+	// mailText and mailBody say whether the preview and body projections come
+	// from a mail segment. They are initialized from the item's own kind and
+	// overridden per field by the ledger when a merged row mixes sources.
+	mailText bool
+	mailBody bool
 }
+
+// mailItemKind is the stored item kind of a mail item. It mirrors record.KindMail,
+// which inboxreconcile cannot import because record depends on this package.
+const mailItemKind = "mail"
 
 // NewReadItem constructs a ReadItem with core identity and display metadata.
 func NewReadItem(id, source, sourceName, kind, title, sender, where, folder, tier, status, now, version string) ReadItem {
+	isMail := strings.EqualFold(strings.TrimSpace(kind), mailItemKind)
 	return ReadItem{
 		id: id, source: source, sourceName: sourceName, kind: kind, title: title,
 		sender: sender, where: where, folder: folder, tier: tier, status: status, now: now, version: version,
+		mailText: isMail,
+		mailBody: isMail,
 	}
 }
 
@@ -189,6 +203,22 @@ func (r ReadItem) WithLinks(followNext, parentKind, parentID string) ReadItem {
 	return r
 }
 
+// WithMailText records whether the current preview is mail. A merged row can
+// keep a different source from its newest received entry. It overrides only
+// the preview judgment; an explicit false wins over the kind default.
+func (r ReadItem) WithMailText(fromMail bool) ReadItem {
+	r.mailText = fromMail
+	return r
+}
+
+// WithMailBody records whether the body text is mail independently of its
+// preview. Merged contexts may contain segments from several sources. It
+// overrides only the body judgment; an explicit false wins over the kind default.
+func (r ReadItem) WithMailBody(fromMail bool) ReadItem {
+	r.mailBody = fromMail
+	return r
+}
+
 func normalizeReadFolder(raw string) string {
 	return assistantwire.NormalizeInboxFolder(raw)
 }
@@ -204,6 +234,144 @@ func clipText(s string, maxRunes int) string {
 	}
 	r := []rune(s)
 	return strings.TrimSpace(string(r[:maxRunes])) + "…"
+}
+
+// CleanMailText hides MIME framing left in historical mail rows. Callers must
+// only pass text whose source is known to be mail.
+func CleanMailText(text string) string {
+	if clean := inboxview.MailPreviewText(text); clean != text {
+		return clean
+	}
+	var lines strings.Builder
+	removedLine := false
+	for _, chunk := range strings.SplitAfter(text, "\n") {
+		line := strings.TrimSuffix(chunk, "\n")
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "--") && inboxview.MailPreviewText(trimmed) != trimmed {
+			removedLine = true
+			continue
+		}
+		lines.WriteString(chunk)
+	}
+	if removedLine {
+		return strings.TrimSpace(lines.String())
+	}
+	// Older stored mail contexts put the MIME snippet after the localized
+	// message header, so MailPreviewText cannot see the boundary at offset 0.
+	for start := 0; start < len(text); {
+		end := strings.IndexByte(text[start:], '\n')
+		if end < 0 {
+			end = len(text)
+		} else {
+			end += start
+		}
+		line := strings.TrimSpace(text[start:end])
+		if strings.HasPrefix(line, "--") {
+			candidate := text[start:]
+			if clean := inboxview.MailPreviewText(candidate); clean != candidate {
+				return strings.TrimSpace(text[:start])
+			}
+		}
+		if end == len(text) {
+			break
+		}
+		start = end + 1
+	}
+	return text
+}
+
+func cleanMailTextPreserveSpace(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return text
+	}
+	clean := CleanMailText(trimmed)
+	leading := len(text) - len(strings.TrimLeftFunc(text, unicode.IsSpace))
+	trailing := len(strings.TrimRightFunc(text, unicode.IsSpace))
+	return text[:leading] + clean + text[trailing:]
+}
+
+// MailContextSegment identifies a stored context segment and its source.
+type MailContextSegment struct {
+	text     string
+	fromMail bool
+}
+
+// NewMailContextSegment records a stored context segment and its source.
+func NewMailContextSegment(text string, fromMail bool) MailContextSegment {
+	return MailContextSegment{text: text, fromMail: fromMail}
+}
+
+// CleanMailContext cleans only source-known mail segments in a merged context.
+// Ambiguous or missing segment boundaries leave the survivor gaps unchanged.
+func CleanMailContext(text string, segments []MailContextSegment, survivorFromMail bool) string {
+	type locatedSegment struct {
+		start, end int
+		text       string
+		fromMail   bool
+	}
+	located := make([]locatedSegment, 0, len(segments))
+	allResolved := true
+	for _, segment := range segments {
+		if segment.text == "" {
+			continue
+		}
+		if strings.Count(text, segment.text) != 1 {
+			allResolved = false
+			continue
+		}
+		start := strings.Index(text, segment.text)
+		end := start + len(segment.text)
+		overlaps := false
+		for _, existing := range located {
+			if start < existing.end && end > existing.start {
+				overlaps = true
+				break
+			}
+		}
+		if overlaps {
+			allResolved = false
+			continue
+		}
+		located = append(located, locatedSegment{start: start, end: end, text: segment.text, fromMail: segment.fromMail})
+	}
+	sort.SliceStable(located, func(i, j int) bool { return located[i].start < located[j].start })
+	cleanSurvivor := allResolved && survivorFromMail
+	var out strings.Builder
+	remaining := 0
+	for _, segment := range located {
+		gap := text[remaining:segment.start]
+		if cleanSurvivor {
+			gap = cleanMailTextPreserveSpace(gap)
+		}
+		out.WriteString(gap)
+		segmentText := segment.text
+		if segment.fromMail {
+			segmentText = cleanMailTextPreserveSpace(segmentText)
+		}
+		out.WriteString(segmentText)
+		remaining = segment.end
+	}
+	gap := text[remaining:]
+	if cleanSurvivor {
+		gap = cleanMailTextPreserveSpace(gap)
+	}
+	out.WriteString(gap)
+	return out.String()
+}
+
+// mailReadText hides MIME framing only when the selected field's own medium
+// is mail. The preview and body judgments are independent; merged contexts set
+// their body projection separately through CleanMailContext.
+func mailReadText(it ReadItem, text string, body bool) string {
+	fromMail := it.mailText
+	if body {
+		fromMail = it.mailBody
+	}
+	if !fromMail {
+		return text
+	}
+	return CleanMailText(text)
 }
 
 func matchesListRequest(it ReadItem, req ListRequest) bool {
@@ -316,7 +484,7 @@ func FormatList(items []ReadItem, req ListRequest) string {
 			fmt.Fprintf(&out, " · %s", it.updatedAt.UTC().Format(time.RFC3339))
 		}
 		out.WriteString("\n")
-		snippet := firstNonEmptyTrimmed(it.recap, it.summary, it.preview)
+		snippet := firstNonEmptyTrimmed(it.recap, it.summary, mailReadText(it, it.preview, false))
 		if snippet != "" {
 			fmt.Fprintf(&out, "  %s\n", clipText(singleLine(snippet), maxReadSnippetRunes))
 		}
@@ -420,9 +588,11 @@ func FormatDetail(it ReadItem) string {
 	writeSection("summary", it.summary)
 	writeSection("recap", it.recap)
 	writeSection("reason", it.reason)
-	writeSection("preview", it.preview)
-	if strings.TrimSpace(it.body) != "" && strings.TrimSpace(it.body) != strings.TrimSpace(it.preview) {
-		writeSection("body", it.body)
+	preview := mailReadText(it, it.preview, false)
+	body := mailReadText(it, it.body, true)
+	writeSection("preview", preview)
+	if strings.TrimSpace(body) != "" && strings.TrimSpace(body) != strings.TrimSpace(preview) {
+		writeSection("body", body)
 	}
 	if it.suggestionKind != "" || it.suggestionSummary != "" || it.suggestionText != "" {
 		var parts []string
@@ -543,7 +713,7 @@ func FormatFolders(autoFiling bool, folders []FolderStat, items []ReadItem, req 
 }
 
 // RunMove validates inbox_move arguments, verifies every id exists, and applies move to each item.
-func RunMove(raw json.RawMessage, ready func() error, withLock func(func(exists func(string) bool)), move func(id string, folder *string) error) (string, error) {
+func RunMove(raw json.RawMessage, ready func() error, existing func(ids []string) map[string]bool, move func(id string, folder *string) error) (string, error) {
 	var a struct {
 		Items  []string `json:"items"`
 		Folder *string  `json:"folder"`
@@ -562,21 +732,17 @@ func RunMove(raw json.RawMessage, ready func() error, withLock func(func(exists 
 		return "", err
 	}
 	var ids, unknown []string
-	seen := map[string]bool{}
-	withLock(func(exists func(string) bool) {
-		for _, id := range a.Items {
-			id = strings.TrimSpace(id)
-			if seen[id] {
-				continue
-			}
-			seen[id] = true
-			if !exists(id) {
-				unknown = append(unknown, id)
-			} else {
-				ids = append(ids, id)
-			}
+	for _, id := range a.Items {
+		if id = strings.TrimSpace(id); !slices.Contains(ids, id) {
+			ids = append(ids, id)
 		}
-	})
+	}
+	found := existing(ids)
+	for _, id := range ids {
+		if !found[id] {
+			unknown = append(unknown, id)
+		}
+	}
 	if len(unknown) > 0 {
 		return "", fmt.Errorf("no inbox item %s (ids come from inbox_folders); nothing was moved", strings.Join(unknown, ", "))
 	}

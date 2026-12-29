@@ -18,7 +18,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,11 +28,16 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/hostpressure"
+	"github.com/nwverse/persona/server/internal/extension/hostpressure/pressurewire"
+	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/supervise/liveness"
+	"github.com/nwverse/persona/server/internal/sysmon"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -86,7 +93,8 @@ type Spec struct {
 	StartEnv func() []string
 	// CleanEnv: the program gets only the basics of the hub's environment (PassEnv), not all of it: the hub's may
 	// hold its own credentials (a database URL). An installed plugin's is clean; the hub's own and hub.json's are not.
-	CleanEnv bool
+	CleanEnv  bool
+	Resources *extension.Resources // declared sandbox quotas, before enforcement defaults
 	// Wrap, when set, is the command line that really runs Command and Args (a sandbox around it), and more environment
 	// for that one start; asked at each start.
 	Wrap func(command string, args []string) (string, []string, []string, error)
@@ -336,6 +344,23 @@ func (p *Proc) Stop() {
 	}
 }
 
+// StopIfGeneration stops the process run gen identifies. It reports false without cancelling a newer or uninitialized
+// run. The generation check and cancellation happen under p.mu, so a supervisor restart cannot slip between them.
+func (p *Proc) StopIfGeneration(gen uint64) bool {
+	p.mu.Lock()
+	if gen == 0 || !p.ready || p.sess == nil || p.generation != gen || p.cancel == nil {
+		p.mu.Unlock()
+		return false
+	}
+	p.cancel()
+	p.mu.Unlock()
+	<-p.done
+	if p.client != nil {
+		p.client.CloseIdleConnections()
+	}
+	return true
+}
+
 type invocationRunKey struct{}
 
 // InvocationRun identifies the trusted transport's exact process attempt, also
@@ -367,6 +392,17 @@ func (p *Proc) BindRun(ctx context.Context) (context.Context, context.CancelFunc
 	return work, func() { stop(); cancel() }, true
 }
 
+// WithGeneration orders local publication with the end of this exact run.
+// The callback must not call back into the process or perform network I/O.
+func (p *Proc) WithGeneration(ctx context.Context, generation uint64, publish func() error) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if ctx.Err() != nil || !p.ready || p.sess == nil || p.sess.lifetime.Err() != nil || generation == 0 || p.generation != generation {
+		return ErrNotRunning
+	}
+	return publish()
+}
+
 // Generation identifies the active initialized process run, never a source claim.
 func (p *Proc) Generation() uint64 {
 	p.mu.Lock()
@@ -375,6 +411,16 @@ func (p *Proc) Generation() uint64 {
 		return 0
 	}
 	return p.generation
+}
+
+// Run is the identity InvocationRun has in the active initialized run's callbacks, "" while none is ready.
+func (p *Proc) Run() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sess == nil || !p.ready {
+		return ""
+	}
+	return p.sess.run
 }
 
 // Spec is what the plugin runs as.
@@ -595,11 +641,23 @@ func (p *Proc) Ready() bool {
 // any other is ErrNotRunning. A call that times out is answered with the timeout code, and the program is
 // restarted after StrikesToKill of them in a row.
 func (p *Proc) Call(ctx context.Context, method string, params, out any) error {
+	return p.callObserved(ctx, 0, method, params, out)
+}
+
+// CallInRun sends a request only to the initialized run whose capabilities the caller read.
+func (p *Proc) CallInRun(ctx context.Context, generation uint64, method string, params, out any) error {
+	if generation == 0 {
+		return p.notRunningErr()
+	}
+	return p.callObserved(ctx, generation, method, params, out)
+}
+
+func (p *Proc) callObserved(ctx context.Context, generation uint64, method string, params, out any) error {
 	if p.spec.Observe == nil {
-		return p.call(ctx, method, params, out)
+		return p.call(ctx, generation, method, params, out)
 	}
 	start := time.Now()
-	err := p.call(ctx, method, params, out)
+	err := p.call(ctx, generation, method, params, out)
 	p.spec.Observe.Call(method, time.Since(start), callCode(ctx, err))
 	return err
 }
@@ -653,12 +711,16 @@ func (p *Proc) Drain(ctx context.Context, params extension.DrainParams) (res ext
 	return res, true, err
 }
 
-func (p *Proc) call(ctx context.Context, method string, params, out any) error {
+func (p *Proc) call(ctx context.Context, generation uint64, method string, params, out any) error {
 	if !p.spec.RPC {
 		return i18n.ErrEnglish("extension-status.no_protocol", i18n.Args{"name": p.spec.Name})
 	}
 	p.mu.Lock()
 	s := p.sess
+	if generation != 0 && (s == nil || !p.ready || p.generation != generation || s.lifetime.Err() != nil) {
+		p.mu.Unlock()
+		return p.notRunningErr()
+	}
 	lazy := p.spec.OnCall
 	starting := p.state == StateStarting
 	p.calls++
@@ -695,13 +757,11 @@ func (p *Proc) call(ctx context.Context, method string, params, out any) error {
 	defer cancel()
 	err := s.peer.Call(cctx, method, params, out)
 	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-		p.strike(method + " timed out")
+		p.strike(s, method+" timed out")
 		return newCallTimeout(p.spec.Name, method, timeout)
 	}
 	if err == nil {
-		p.mu.Lock()
-		p.strikes.Reset()
-		p.mu.Unlock()
+		p.clearStrikes(s)
 	}
 	return err
 }
@@ -717,11 +777,12 @@ func (p *Proc) Notify(event string, params any) error {
 	return s.peer.Notify(event, params)
 }
 
-// strike counts a timeout or a missed ping; enough in a row restart the program.
-func (p *Proc) strike(why string) {
+// strike counts a timeout on session s; enough in a row restart the program. Strikes from a superseded session are
+// ignored so timeouts from a dying run cannot penalize or kill its replacement.
+func (p *Proc) strike(s *session, why string) {
 	p.mu.Lock()
 	kill := p.kill
-	if kill == nil || p.sess == nil {
+	if kill == nil || p.sess == nil || p.sess != s {
 		p.mu.Unlock()
 		return
 	}
@@ -734,6 +795,15 @@ func (p *Proc) strike(why string) {
 		p.note("%s, %d times in a row: restarting it", why, n)
 		kill()
 	}
+}
+
+// clearStrikes resets consecutive timeout strikes only if s is still the active session.
+func (p *Proc) clearStrikes(s *session) {
+	p.mu.Lock()
+	if p.sess == s {
+		p.strikes.Reset()
+	}
+	p.mu.Unlock()
 }
 
 // BeginHTTP is a request about to be relayed to the plugin's HTTP side: a plugin started by requests is started and
@@ -1139,17 +1209,21 @@ func (p *Proc) runOnce(ctx context.Context, onReset func()) (wasUp bool, _ error
 		} else {
 			peer.Limits = p.spec.RPCBounds
 		}
-		if p.spec.Handle != nil {
-			peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
-				call, cancel := context.WithCancel(context.WithValue(ctx, invocationRunKey{}, InvocationRun(runCtx)))
-				stop := context.AfterFunc(runCtx, cancel)
-				defer stop()
-				defer cancel()
-				if err := runCtx.Err(); err != nil {
-					return nil, err
-				}
-				return p.spec.Handle(call, method, params)
+		peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+			if method == pressurewire.Method { // the host's own and open to every extension, like host.busy: a read-only load signal
+				return hostpressure.Current(time.Now()), nil
 			}
+			if p.spec.Handle == nil { // what the peer answers without OnRequest
+				return nil, fmt.Errorf("no handler for %s", method)
+			}
+			call, cancel := context.WithCancel(context.WithValue(ctx, invocationRunKey{}, InvocationRun(runCtx)))
+			stop := context.AfterFunc(runCtx, cancel)
+			defer stop()
+			defer cancel()
+			if err := runCtx.Err(); err != nil {
+				return nil, err
+			}
+			return p.spec.Handle(call, method, params)
 		}
 		peer.OnEvent = func(event string, params json.RawMessage) {
 			if event == extension.EventBusy { // the host's own: the hub's side never sees it
@@ -1533,16 +1607,7 @@ func (p *Proc) spawn(ctx context.Context) (*child, io.Reader, error) {
 	cmd := exec.Command(name, args...)
 	cmd.ExtraFiles = files
 	cmd.Dir = p.spec.Dir
-	base := os.Environ()
-	if p.spec.CleanEnv {
-		base = basics(base)
-	}
-	env := p.spec.Env
-	if p.spec.StartEnv != nil {
-		env = append(slices.Clone(env), p.spec.StartEnv()...)
-	}
-	env = append(slices.Clone(env), wrapEnv...)
-	cmd.Env = identity.Environment(base, env...)
+	cmd.Env = p.spec.launchEnv(os.Environ(), wrapEnv, sysmon.CgroupMemoryLimit)
 	cmd.SysProcAttr = osproc.GroupAttr() // so stopping it takes its children too
 	ch := &child{cmd: cmd, exited: make(chan struct{})}
 	// The log and RPC pipes are ours, not cmd.StderrPipe/StdinPipe/StdoutPipe: Wait closes those once the program
@@ -1782,9 +1847,158 @@ func (p *Proc) note(format string, args ...any) {
 
 // run tells the Observer about a run.
 func (p *Proc) run(event, detail string) {
-	if p.spec.Observe != nil {
-		p.spec.Observe.Run(event, detail)
+	if p.spec.Observe == nil {
+		return
 	}
+	p.mu.Lock()
+	generation := p.generation
+	if event == RunStart && !p.ready {
+		// A child's start event precedes initialization and the generation increment; name the run that is starting.
+		generation++
+	}
+	p.mu.Unlock()
+	if observer, ok := p.spec.Observe.(interface {
+		RunGeneration(event, detail string, generation uint64)
+	}); ok {
+		observer.RunGeneration(event, detail, generation)
+		return
+	}
+	p.spec.Observe.Run(event, detail)
+}
+
+const (
+	containerMemoryEnv = "PERSONA_CONTAINER_MEMORY_LIMIT_BYTES"
+	extensionMemoryEnv = "PERSONA_EXTENSION_MEMORY_LIMIT_BYTES"
+)
+
+func (s *Spec) launchEnv(base, wrapEnv []string, containerLimit func() int64) []string {
+	if s.CleanEnv {
+		base = basics(base)
+	}
+	updates := slices.Clone(s.Env)
+	if s.StartEnv != nil {
+		updates = append(updates, s.StartEnv()...)
+	}
+	sandboxed := false
+	for _, entry := range wrapEnv {
+		if canonicalLaunchEnvName(entry) == sandbox.ExtensionEnv {
+			_, value, _ := strings.Cut(entry, "=")
+			sandboxed = sandboxed || value == "1"
+		}
+	}
+	env := identity.Environment(base, append(updates, wrapEnv...)...)
+	// Reserve both memory names and the sandbox marker even when the value is absent. Filter after alias expansion so
+	// inherited or configured legacy keys cannot supply a canonical value. Only the trusted wrapper's marker survives,
+	// and only as 1; the proxy variables in the same wrapEnv still override the hub's.
+	env = slices.DeleteFunc(env, func(entry string) bool {
+		name := canonicalLaunchEnvName(entry)
+		return name == containerMemoryEnv || name == extensionMemoryEnv || name == sandbox.ExtensionEnv
+	})
+	if sandboxed {
+		env = append(env, sandbox.ExtensionEnv+"=1")
+		// The sandbox has no direct route to hub-machine loopback; its proxy contract keeps both bypass lists empty.
+		env = identity.Environment(env, "NO_PROXY=", "no_proxy=")
+	} else if hasExtensionProxyEnv(env) {
+		env = withExtensionLoopbackNoProxy(env)
+	}
+	if runtime.GOOS == "linux" && (s.Wrap != nil || s.Prepare != nil) {
+		if limit := containerLimit(); limit > 0 {
+			env = append(env, containerMemoryEnv+"="+strconv.FormatInt(limit, 10))
+		}
+		if r := s.Resources; r != nil && r.MemoryMB > 0 {
+			env = append(env, extensionMemoryEnv+"="+strconv.FormatInt(int64(r.MemoryMB)*1024*1024, 10))
+		}
+	}
+	return env
+}
+
+// canonicalLaunchEnvName applies the old-name alias rule to one KEY=VALUE entry.
+func canonicalLaunchEnvName(entry string) string {
+	key, _, _ := strings.Cut(entry, "=")
+	name, _ := compat.EnvNames(key)
+	return name
+}
+
+// hasExtensionProxyEnv reports whether the child ends up with a non-empty proxy setting, in either case spelling.
+func hasExtensionProxyEnv(env []string) bool {
+	for _, entry := range env {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok || strings.TrimSpace(value) == "" {
+			continue
+		}
+		switch key {
+		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy":
+			return true
+		}
+	}
+	return false
+}
+
+// withExtensionLoopbackNoProxy keeps an unsandboxed extension's requests to the hub machine off the host's upstream proxy.
+// It merges both case spellings (so every HTTP client sees the same list), preserves every existing entry, removes
+// case-insensitive duplicates and appends the loopback names that are missing. A standalone "*" entry is a global
+// bypass: both spellings are left alone when both carry it, or aligned to "*" when only one does. A suffix wildcard
+// such as "*.corp.example" is an ordinary entry and still gets the loopback names appended.
+func withExtensionLoopbackNoProxy(env []string) []string {
+	upper := launchEnvValue(env, "NO_PROXY")
+	lower := launchEnvValue(env, "no_proxy")
+	upperWildcard := hasStandaloneNoProxyWildcard(upper)
+	lowerWildcard := hasStandaloneNoProxyWildcard(lower)
+	if upperWildcard || lowerWildcard {
+		if upperWildcard && lowerWildcard {
+			return env
+		}
+		return identity.Environment(env, "NO_PROXY=*", "no_proxy=*")
+	}
+	merged := mergeExtensionNoProxy(upper, lower)
+	return identity.Environment(env, "NO_PROXY="+merged, "no_proxy="+merged)
+}
+
+// hasStandaloneNoProxyWildcard reports whether one comma-separated item is exactly "*".
+func hasStandaloneNoProxyWildcard(value string) bool {
+	for _, item := range strings.Split(value, ",") {
+		if strings.TrimSpace(item) == "*" {
+			return true
+		}
+	}
+	return false
+}
+
+func launchEnvValue(env []string, key string) string {
+	value := ""
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok && k == key {
+			value = v
+		}
+	}
+	return value
+}
+
+func mergeExtensionNoProxy(lists ...string) string {
+	var parts []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			return
+		}
+		key := strings.ToLower(item)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		parts = append(parts, item)
+	}
+	for _, list := range lists {
+		for _, item := range strings.Split(list, ",") {
+			add(item)
+		}
+	}
+	for _, item := range []string{"127.0.0.1", "localhost", "::1"} {
+		add(item)
+	}
+	return strings.Join(parts, ",")
 }
 
 // PassEnv are the variables of the hub's environment a plugin with a clean environment still gets: where things are,

@@ -68,12 +68,13 @@ const runVersion = (bin, env) => new Promise((resolve) => {
 const cliMajors = new Map()
 
 // The CLI's major version, read once per binary file: a replaced or upgraded binary has another size or mtime and
-// is read again. A binary that cannot be found or run reads as 0 (1.x arguments, the behavior before 2.x).
+// is read again. A binary that cannot be found or run reads as 0 (1.x arguments, the behavior before 2.x), and is
+// not cached so a transient --version timeout or error does not poison subsequent 2.x launches.
 export async function opencodeCliMajorOf(bin, env = process.env, run = runVersion) {
   const key = await resolvedBinary(bin, env)
   if (key && cliMajors.has(key)) return cliMajors.get(key)
   const major = opencodeCliMajor(await run(bin, env))
-  if (key) cliMajors.set(key, major)
+  if (key && major > 0) cliMajors.set(key, major)
   return major
 }
 
@@ -82,6 +83,7 @@ export class OpencodeAcpClient extends EventEmitter {
     super()
     this.bin = options.bin || 'opencode'
     this.args = Array.isArray(options.args) ? options.args : ['acp']
+    this.before = options.before || [] // what the node puts in front (rt.visitorRun)
     this.cwd = options.cwd || homedir()
     this.env = options.env || process.env
     this.log = options.log || (() => {})
@@ -134,7 +136,8 @@ export class OpencodeAcpClient extends EventEmitter {
       if (this.stopped || seq !== this.stopSeq) throw new Error('opencode acp stopped')
     }
     const args = acpArgsFor(this.args, this.cwd, major)
-    const child = this._spawn(this.bin, args, {
+    const [program, ...argv] = [...this.before, this.bin, ...args]
+    const child = this._spawn(program, argv, {
       cwd: this.cwd,
       env: this.env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -207,17 +210,18 @@ export class OpencodeAcpClient extends EventEmitter {
   }
 
   _signal(child, signal) {
+    if (!child || !(child.pid > 0)) return false
     // Only assistant clients opt into a new process group. This never targets
     // a user's existing server or the ordinary shared Agent process tree.
     if (this.processGroup && child.pid > 1) {
-      try { process.kill(-child.pid, signal); return } catch {}
+      try { process.kill(-child.pid, signal); return true } catch {}
     }
-    child.kill(signal)
+    return child.kill(signal) !== false
   }
 
   _terminateChild(child) {
-    if (childExited(child)) return
-    try { this._signal(child, 'SIGTERM') } catch {}
+    if (childExited(child) || !(child?.pid > 0)) return
+    try { if (!this._signal(child, 'SIGTERM')) return } catch { return }
     const killTimer = setTimeout(() => {
       if (!childExited(child)) {
         try { this._signal(child, 'SIGKILL') } catch {}
@@ -245,7 +249,8 @@ export class OpencodeAcpClient extends EventEmitter {
 
   _failAll(err) {
     for (const [id, entry] of this.pending) {
-      clearTimeout(entry.timer)
+      if (entry.cleanup) entry.cleanup()
+      else clearTimeout(entry.timer)
       this.pending.delete(id)
       entry.reject(err)
     }
@@ -265,15 +270,21 @@ export class OpencodeAcpClient extends EventEmitter {
         this.log(`opencode acp non-json: ${line.slice(0, 200)}`)
         continue
       }
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+        this.log(`opencode acp non-object json: ${line.slice(0, 200)}`)
+        continue
+      }
       this._handleMessage(msg)
     }
   }
 
   _handleMessage(msg) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return
     if (msg.id !== undefined && msg.method === undefined) {
       const entry = this.pending.get(msg.id)
       if (!entry) return
-      clearTimeout(entry.timer)
+      if (entry.cleanup) entry.cleanup()
+      else clearTimeout(entry.timer)
       this.pending.delete(msg.id)
       if (msg.error) {
         const err = new Error(msg.error.message || JSON.stringify(msg.error))
@@ -353,21 +364,39 @@ export class OpencodeAcpClient extends EventEmitter {
     }
   }
 
-  _callRaw(method, params, timeoutMs = DEFAULT_RPC_TIMEOUT_MS) {
+  _callRaw(method, params, timeoutMs = DEFAULT_RPC_TIMEOUT_MS, signal) {
+    const abortError = () => {
+      const err = new Error('opencode acp call aborted')
+      err.name = 'AbortError'
+      return err
+    }
+    if (signal?.aborted) return Promise.reject(abortError())
     return new Promise((resolve, reject) => {
       const id = this.nextId++
       let timer
+      const onAbort = () => {
+        if (!this.pending.delete(id)) return
+        clearTimeout(timer)
+        reject(abortError())
+      }
+      const cleanup = () => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+      }
       if (timeoutMs > 0) {
         timer = setTimeout(() => {
-          this.pending.delete(id)
+          if (!this.pending.delete(id)) return
+          cleanup()
           reject(new Error(`opencode acp ${method} timed out after ${timeoutMs}ms`))
         }, timeoutMs)
+        timer.unref?.()
       }
-      this.pending.set(id, { resolve, reject, timer })
+      signal?.addEventListener('abort', onAbort, { once: true })
+      this.pending.set(id, { resolve, reject, timer, cleanup })
       try {
         this._write({ jsonrpc: '2.0', id, method, params })
       } catch (err) {
-        clearTimeout(timer)
+        cleanup()
         this.pending.delete(id)
         reject(err)
       }
@@ -375,18 +404,31 @@ export class OpencodeAcpClient extends EventEmitter {
   }
 
   async call(method, params, timeoutMs = DEFAULT_RPC_TIMEOUT_MS, signal) {
-    if (signal?.aborted) {
+    const abortError = () => {
       const err = new Error('opencode acp call aborted')
       err.name = 'AbortError'
-      throw err
+      return err
     }
-    await this.ensureStarted()
-    if (signal?.aborted) {
-      const err = new Error('opencode acp call aborted')
-      err.name = 'AbortError'
-      throw err
+    if (signal?.aborted) throw abortError()
+    if (signal) {
+      let onAbort
+      const aborted = new Promise((_, reject) => {
+        onAbort = () => reject(abortError())
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+      const started = this.ensureStarted()
+      // Avoid unhandled rejection if signal aborts before ensureStarted() rejects.
+      started.catch(() => {})
+      try {
+        await Promise.race([started, aborted])
+      } finally {
+        signal.removeEventListener('abort', onAbort)
+      }
+    } else {
+      await this.ensureStarted()
     }
-    return this._callRaw(method, params, timeoutMs)
+    if (signal?.aborted) throw abortError()
+    return this._callRaw(method, params, timeoutMs, signal)
   }
 
   notify(method, params) {
@@ -450,19 +492,26 @@ export class OpencodeAcpClient extends EventEmitter {
     this._failAll(new Error('opencode acp stopped'))
     if (!child) return
     this._clearProc()
-    if (childExited(child)) return
+    if (childExited(child) || !(child.pid > 0)) return
     await new Promise((resolve) => {
+      let settled = false
+      let killTimer
       const done = () => {
+        if (settled) return
+        settled = true
         clearTimeout(killTimer)
+        child.off?.('exit', done)
+        child.off?.('error', done)
         resolve()
       }
       child.once('exit', done)
-      const killTimer = setTimeout(() => {
+      child.once('error', done)
+      killTimer = setTimeout(() => {
         if (childExited(child)) { done(); return }
-        try { this._signal(child, 'SIGKILL') } catch { done() }
+        try { if (!this._signal(child, 'SIGKILL')) done() } catch { done() }
       }, STOP_GRACE_MS)
       killTimer.unref?.()
-      try { this._signal(child, 'SIGTERM') } catch { done() }
+      try { if (!this._signal(child, 'SIGTERM')) done() } catch { done() }
     })
   }
 

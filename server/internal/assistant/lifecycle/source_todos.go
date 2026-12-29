@@ -2,8 +2,6 @@ package lifecycle
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -17,11 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
-
-type sourceTodoStore interface {
-	SettingsReader
-	CreateSourceTodo(context.Context, string, string, string, db.TodoRow) (db.TodoRow, bool, error)
-}
 
 // SourceTodoScope uses only the role and extension identity authenticated by the hub, not a body-supplied owner.
 func SourceTodoScope(r *http.Request) (string, error) {
@@ -75,29 +68,19 @@ func SourceTodoHandler(store func() SettingsReader, publish func(context.Context
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := ValidateSourceTodo(&in); err != nil {
+		row, created, err := StoreSourceTodo(r.Context(), store(), scope, in)
+		switch {
+		case errors.Is(err, ErrSourceTodoInvalid):
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
-		}
-		st, ok := store().(sourceTodoStore)
-		if !ok {
-			apierr.Write(w, http.StatusServiceUnavailable, errors.New("source to-do store unavailable"))
-			return
-		}
-		var id [16]byte
-		if _, err := rand.Read(id[:]); err != nil {
-			apierr.Write(w, http.StatusInternalServerError, err)
-			return
-		}
-		row := PlannedTodo("todo_"+hex.EncodeToString(id[:]), in.Title, in.Notes, db.TodoEdit{}, time.Now().UTC())
-		row = CreationDefaults(r.Context(), st, row, false)
-		row, created, err := st.CreateSourceTodo(r.Context(), scope, in.Source, in.SourceKey, row)
-		if errors.Is(err, db.ErrTodoNotFound) {
+		case errors.Is(err, db.ErrTodoNotFound):
 			apierr.Write(w, http.StatusGone, errors.New("the source to-do was deleted"))
 			return
-		}
-		if err != nil {
+		case errors.Is(err, ErrSourceTodoStoreUnavailable):
 			apierr.Write(w, http.StatusServiceUnavailable, err)
+			return
+		case err != nil:
+			apierr.Write(w, http.StatusInternalServerError, err)
 			return
 		}
 		if err := publish(r.Context(), row); err != nil {

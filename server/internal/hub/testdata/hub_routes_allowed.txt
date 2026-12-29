@@ -34,9 +34,11 @@ PUT /api/v1/admin/managers/{id}/owner # manager-to-owner sharing binding
 DELETE /api/v1/admin/managers/{id}/owner # manager-to-owner sharing unbind
 DELETE /api/v1/admin/shares/{share_id} # audited administrator share revocation and owner notification
 GET /api/v1/admin/machines
+GET /api/v1/admin/machines/revoked # compromised-node revocation blacklist (admin_machines.go)
 GET /api/v1/admin/managers
 GET /api/v1/admin/mesh
 GET /api/v1/admin/network
+GET /api/v1/admin/nodes/revoked # loopback CLI compromised-node revocation list (admin.go)
 GET /api/v1/admin/overview
 GET /api/v1/admin/peers
 GET /api/v1/admin/routes
@@ -76,6 +78,7 @@ GET /api/v1/interactions
 GET /api/v1/interactions/history
 GET /api/v1/looks
 GET /api/v1/machines
+GET /api/v1/machines/{mid}/agent-clis/install # allowlisted agent CLI install status relay (machine_toolchain.go)
 GET /api/v1/machines/{mid}/agy-settings
 GET /api/v1/machines/{mid}/claude-settings
 GET /api/v1/machines/{mid}/codex-settings
@@ -135,6 +138,7 @@ GET /api/v1/sessions/{mid}/{sid}/items/{iid}/visualization
 GET /api/v1/sessions/{mid}/{sid}/screen
 GET /api/v1/sessions/{mid}/{sid}/swarm
 GET /api/v1/settings/account-language # account-wide assistant/hub language, full credentials only (locale_http.go)
+GET /api/v1/settings/device-prefs # live connected browser/desktop device-local preferences catalog & targets, full owner credentials only (httpauth/device_prefs_handlers.go)
 GET /api/v1/settings/fleet-autonomy # the owner's own switch in the built-in manager's manager.json, owner's signed-in device only (settings_fleet_autonomy.go)
 GET /api/v1/skills
 GET /api/v1/ws
@@ -143,7 +147,7 @@ GET {devicewire.DevelopmentPackagesPath}/{commit}/{version}/{file}
 GET {devicewire.RelayPath}
 GET {link.Path}
 GET {link.StreamPath}
-GET {peerPath}
+GET {federation.PeerPath}
 GET /i/{code}
 GET /i/{code}/docker
 PATCH /api/v1/looks/uploads/{id} # the hub keeps the looks: personas/ is its own directory (look_uploads.go)
@@ -161,8 +165,18 @@ POST /api/v1/admin/machines/ssh/test
 POST /api/v1/admin/machines/{id}/connector
 POST /api/v1/admin/machines/{id}/link-pair
 POST /api/v1/admin/machines/{id}/reconnect
+POST /api/v1/admin/machines/{id}/revoke # compromised-node one-click revocation (admin_machines.go)
+POST /api/v1/admin/machines/{id}/unrevoke # compromised-node unrevoke without resurrecting old credentials (admin_machines.go)
 POST /api/v1/admin/machines/{mid}/link-switch # admin relay to the computer's manager (link_switch.go)
+POST /api/v1/admin/nodes/{id}/revoke # loopback CLI compromised-node revocation (admin.go)
+POST /api/v1/admin/nodes/{id}/unrevoke # loopback CLI compromised-node unrevoke (admin.go)
 POST /api/v1/admin/password
+GET /api/v1/admin/webauthn/credentials
+POST /api/v1/admin/webauthn/register/begin
+POST /api/v1/admin/webauthn/register/finish
+DELETE /api/v1/admin/webauthn/credentials/{id}
+POST /api/v1/admin/webauthn/login/begin
+POST /api/v1/admin/webauthn/login/finish
 POST /api/v1/admin/peers
 POST /api/v1/admin/peers/code
 POST /api/v1/admin/peers/{hub_id}/center
@@ -197,6 +211,8 @@ POST /api/v1/machines/ssh # setup: the carrier probes before the hub registers t
 POST /api/v1/machines/ssh/test
 POST /api/v1/machines/{id}/confirm
 POST /api/v1/machines/{id}/reject
+POST /api/v1/machines/{id}/revoke # full-device compromised-node one-click revocation (machine_remove.go)
+POST /api/v1/machines/{mid}/agent-clis/{cli}/install # allowlisted agent CLI install relay (machine_toolchain.go)
 POST /api/v1/machines/{mid}/doctor/fix
 POST /api/v1/machines/{mid}/files
 POST /api/v1/machines/{mid}/files/chmod
@@ -240,6 +256,7 @@ POST /api/v1/machines/{mid}/worktree/create
 POST /api/v1/machines/{mid}/worktree/delete
 POST /api/v1/machines/{mid}/worktree/prepare
 POST /api/v1/machines/{mid}/worktree/preset
+POST /api/v1/machines/{mid}/worktree/project-groups
 POST /api/v1/machines/{mid}/worktree/remove
 POST /api/v1/machines/{mid}/worktree/rename
 POST /api/v1/machines/{mid}/worktree/source
@@ -258,6 +275,7 @@ POST /api/v1/sessions/{mid}/{sid}/attach
 POST /api/v1/sessions/{mid}/{sid}/clear
 POST /api/v1/sessions/{mid}/{sid}/close
 POST /api/v1/sessions/{mid}/{sid}/continue-in-new-chat # starts a new chat from the computer's handoff, like POST /api/v1/sessions and .../fork (context_handoff.go, #12751)
+POST /api/v1/sessions/{mid}/{sid}/focus
 POST /api/v1/sessions/{mid}/{sid}/fork
 POST /api/v1/sessions/{mid}/{sid}/interrupt
 POST /api/v1/sessions/{mid}/{sid}/keys
@@ -265,13 +283,14 @@ POST /api/v1/sessions/{mid}/{sid}/messages
 POST /api/v1/sessions/{mid}/{sid}/modes
 POST /api/v1/sessions/{mid}/{sid}/queue
 POST /api/v1/sessions/{mid}/{sid}/queue/send-now
+POST /api/v1/sessions/{mid}/{sid}/queue/withdraw
 POST /api/v1/sessions/{mid}/{sid}/rename
 POST /api/v1/sessions/{mid}/{sid}/restore-model # a relay to the node (session.restore_model, #2528)
 POST /api/v1/sessions/{mid}/{sid}/rewind
 POST /api/v1/sessions/{mid}/{sid}/screen/before
 POST /api/v1/sessions/{mid}/{sid}/seen
 POST {bus.JoinPath}
-POST {peerPairPath}
+POST {federation.PeerPairPath}
 PUT /api/v1/admin/hub
 PUT /api/v1/admin/machines/{id}
 PUT /api/v1/admin/network/access
@@ -291,6 +310,7 @@ PUT /api/v1/pins
 PUT /api/v1/push/ln-mode # push grading switch, legacy alias (push_grading.go)
 PUT /api/v1/push/grading # push grading switch, neutral alias of ln-mode (push_grading.go)
 PUT /api/v1/settings/account-language # account-wide assistant/hub language, full credentials only (locale_http.go)
+POST /api/v1/settings/device-prefs # live connected browser/desktop device-local preferences get/set/reset relay, full owner credentials only (httpauth/device_prefs_handlers.go)
 PUT /api/v1/settings/fleet-autonomy # the owner's own switch in the built-in manager's manager.json, audited, owner's signed-in device only (settings_fleet_autonomy.go)
 
 # Phone write delivery receipts (full credentials only).
@@ -385,3 +405,4 @@ PUT /api/v1/sharing/site # the sharing site the hub routes: its own public ingre
 POST /api/v1/admin/artifacts/{id}/revoke
 POST /api/v1/admin/artifacts/{id}/permanent-delete
 GET /api/v1/auth/oauth/callback # fixed OAuth callback boundary, relays to manager
+POST /api/v1/web-boot-errors # rate-limited scrubbed web boot failure log (httpauth/web_boot_errors.go)

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_session
+
 package node
 
 import (
@@ -5,17 +7,17 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-const clearPaneID = "w1:p1"
 
 func checkClearResult(t *testing.T, n *Node, f *fakeHerdr, old, cwd, wantID string) string {
 	t.Helper()
@@ -53,14 +55,26 @@ func TestSessionClearClaude(t *testing.T) {
 	n.state.update(sidA, func(st *sessionState) bool {
 		st.Pane, st.ConfigDir, st.Model, st.ModelEffort, st.AppMode = clearPaneID, filepath.Join(home, ".claude"), "sonnet", "high", proto.ModeBypass
 		st.PendingSwitch = &proto.PendingSwitch{Launcher: "work", At: time.Now()}
-		st.PendingHandoff = &pendingHandoff{Text: "previous context"}
+		st.PendingHandoff = &recordwire.Handoff{Text: "previous context"}
 		st.SideOf = sidB
 		return true
 	})
 	quitsToShell(f, cwd)
 	claudeComesUp(t, f, cwd, func(string) bool { return true })
+	token, bound, ended := "", "", false
+	n.panes.MarkStarting(clearPaneID) // no sweep takes the grant given below
+	f.after(func(c herdrCall) {
+		if c.Method == "pane.process_info" && token == "" && len(drove(f)) > 0 { // it quit, and another session's hook took the pane
+			token = bindReadonlyReport(t, n, clearPaneID, sidC)
+		} else if c.Method == "pane.send_input" && token != "" && bound == "" {
+			bound, ended = boundTo(n, clearPaneID), !n.readonlyReports.Make().Has(token)
+		}
+	})
 
 	id := checkClearResult(t, n, f, sidA, cwd, "")
+	if bound != sidC || !ended {
+		t.Fatalf("clearing took another session's binding (now %q), or left the pane's grant (ended %v)", bound, ended)
+	}
 	st, _ := n.state.get(id)
 	if st.Launcher != "claude" || st.ConfigDir != filepath.Join(home, ".claude") || st.Model != "sonnet" ||
 		st.ModelEffort != "high" || st.AppMode != proto.ModeBypass || st.SideOf != sidB {
@@ -75,29 +89,9 @@ func TestSessionClearClaude(t *testing.T) {
 		t.Fatalf("resume report or transcript continuity is incorrect: %s", resume)
 	}
 	checkClearTitle(t, n, id, "My agent")
-	if _, err := request(t, n, "session.rename", map[string]any{"session_id": id, "title": "New custom title"}); err != nil {
-		t.Fatal(err)
-	}
+	_, err := request(t, n, "session.rename", map[string]any{"session_id": id, "title": "New custom title"})
+	mustNoErr(t, err)
 	checkClearTitle(t, n, id, "New custom title")
-}
-
-func clearCodexNode(t *testing.T) (*Node, *fakeHerdr, string, string) {
-	t.Helper()
-	withCodexWaits(t)
-	withShortCodexWaits(t, time.Second, time.Second)
-	withCodexLaunchers(t, map[string][]string{"codex": {"codex"}})
-	n, f, home, cwd, _ := codexSwitchNode(t)
-	if runtime.GOOS == "windows" {
-		f.reply("pane.process_info", foreground([2]string{"pwsh.exe", "pwsh.exe"}))
-	}
-	withShellLaunchers(t, "codex")
-	n.state.update(sidB, func(st *sessionState) bool {
-		st.Pane, st.Model, st.ModelEffort, st.AppMode = clearPaneID, "gpt-6", "high", proto.ModeBypass
-		return true
-	})
-	f.setScreens(clearPaneID, cxReady, cxReady)
-	quitsOn(f, clearPaneID, sidB, nil, shellPane(clearPaneID, "w1:t1", "w1", cwd, sidB))
-	return n, f, home, cwd
 }
 
 func TestSessionClearCodex(t *testing.T) {
@@ -149,9 +143,8 @@ func TestSessionClearCodexCanBeRenamed(t *testing.T) {
 		return map[string]any{}, true
 	}
 	remote.mu.Unlock()
-	if _, err := request(t, n, "session.rename", map[string]any{"session_id": id, "title": "New custom title"}); err != nil {
-		t.Fatal(err)
-	}
+	_, err := request(t, n, "session.rename", map[string]any{"session_id": id, "title": "New custom title"})
+	mustNoErr(t, err)
 	if got := threadTitle(codexHome, id); got != "New custom title" {
 		t.Fatalf("Codex index title = %q", got)
 	}
@@ -174,7 +167,7 @@ func TestSessionClearCodexLazyThread(t *testing.T) {
 		}
 	})
 	id := checkClearResult(t, n, f, sidB, cwd, "")
-	w := n.codexWaitByID(id)
+	w := n.panes.View().WaitByID(id)
 	if !isCodexWaitID(id) || w == nil {
 		t.Fatalf("expected a waiting row, got %q", id)
 	}
@@ -189,20 +182,6 @@ func TestSessionClearCodexLazyThread(t *testing.T) {
 	if st.InheritedTitle != "My agent" || st.AppMode != proto.ModeBypass || st.Pane != clearPaneID {
 		t.Fatalf("binding lost metadata: %+v", st)
 	}
-}
-
-func clearAgyNode(t *testing.T) (*Node, *fakeHerdr, string, string) {
-	t.Helper()
-	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-	withAgyLauncher(t)
-	id := otherSession(host.Agent{Agent: agyAgent, PaneID: clearPaneID})
-	n.state.put(id, sessionState{Pane: clearPaneID, Launcher: agyAgent, Cwd: cwd, Model: "gemini-4-neon-high", ModelEffort: "high", AppMode: proto.ModePlan})
-	f.reply("session.snapshot", snapshot(nil, nil, []any{agyAgentRow(proto.StatusIdle, clearPaneID, "w1:t1", "w1", cwd, agySwitchConv)}, nil))
-	f.setScreens(clearPaneID, "? for shortcuts\n", "? for shortcuts\n")
-	listSessions(t, n)
-	f.reset()
-	quitsOn(f, clearPaneID, id, nil, shellPane(clearPaneID, "w1:t1", "w1", cwd, id))
-	return n, f, cwd, id
 }
 
 func TestSessionClearAgy(t *testing.T) {
@@ -273,6 +252,20 @@ func TestSessionClearRefusals(t *testing.T) {
 }
 
 func TestSessionClearRollback(t *testing.T) {
+	// secondStart has Codex come up, listed as agent, only for the second start typed in the pane.
+	secondStart := func(f *fakeHerdr, agent any) {
+		f.after(func(c herdrCall) {
+			if c.Method != "pane.send_input" {
+				return
+			}
+			if len(typedStarts(f, clearPaneID)) == 1 {
+				f.setScreen(clearPaneID, "")
+				return
+			}
+			f.setScreen(clearPaneID, cxReady)
+			f.reply("session.snapshot", snapshot(nil, nil, []any{agent}, nil))
+		})
+	}
 	t.Run("Claude", func(t *testing.T) {
 		n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
 		n.claudeStart, n.claudeReady = time.Second, time.Second
@@ -285,21 +278,41 @@ func TestSessionClearRollback(t *testing.T) {
 	})
 	t.Run("Codex", func(t *testing.T) {
 		n, f, _, cwd := clearCodexNode(t)
-		f.after(func(c herdrCall) {
-			if c.Method != "pane.send_input" {
-				return
-			}
-			if len(typedStarts(f, clearPaneID)) == 1 {
-				f.setScreen(clearPaneID, "")
-				return
-			}
-			f.setScreen(clearPaneID, cxReady)
-			f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", sidB, proto.StatusIdle, clearPaneID, "w1:t1", "w1", cwd, "")}, nil))
-		})
+		secondStart(f, agentOf("codex", sidB, proto.StatusIdle, clearPaneID, "w1:t1", "w1", cwd, ""))
 		files := codexComesUp(t, f, "", clearPaneID, false)
 		checkClearRollback(t, n, f, sidB)
 		if starts := files(); len(starts) != 2 || !strings.HasSuffix(strings.Join(starts[1].Argv, " "), "resume "+sidB) || starts[1].Prompt != "" {
 			t.Fatalf("Codex did not resume the original thread: %+v", starts)
+		}
+	})
+	// The row made again has the id of the one before. A look still at that one, which ends only now, leaves it alone.
+	t.Run("Codex before its first message", func(t *testing.T) {
+		n, f, _, cwd := clearCodexNode(t)
+		waiting := agentOf("codex", "", proto.StatusIdle, clearPaneID, "w1:t1", "w1", cwd, "")
+		f.reply("session.snapshot", snapshot(nil, nil, []any{waiting}, nil))
+		n.forgetPane(clearPaneID)
+		id := n.openCodexWait(t.Context(), clearPaneID, cwd, "codex", "", modelExecution{}, time.Now(), "").SessionID
+		old := n.panes.View().WaitByID(id)
+		secondStart(f, waiting)
+		checkClearRollback(t, n, f, id)
+		again, token := n.panes.View().WaitByID(id), bindReadonlyReport(t, n, clearPaneID, id)
+		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+		f.reply("pane.get", map[string]any{"pane": map[string]any{"pane_id": clearPaneID, "agent": nil}})
+		_ = n.refreshHosts(t.Context())
+		for range codexWaitGone {
+			n.lookForCodexThreadsOnce(t.Context(), []*panes.Wait{old}, false)
+		}
+		st, _ := n.state.get(id)
+		if again == nil || again == old || n.panes.View().WaitByID(id) != again || boundTo(n, clearPaneID) != id || !n.readonlyReports.Make().Has(token) || st.Pane != clearPaneID {
+			t.Errorf("row %p, the one before %p: pane bound to %q, granted %v, saved as %q", again, old, boundTo(n, clearPaneID), n.readonlyReports.Make().Has(token), st.Pane)
+		}
+		n.mu.Lock()
+		n.panes = boundPanes(n.state.panes()) // a restart
+		n.mu.Unlock()
+		f.reply("session.snapshot", snapshot(nil, nil, []any{waiting}, nil))
+		listSessions(t, n)
+		if a, ok := n.agent(id); !ok || a.PaneID != clearPaneID || n.panes.View().WaitByID(id) == nil {
+			t.Errorf("the row is not known again after a restart: %+v", a)
 		}
 	})
 	t.Run("Antigravity", func(t *testing.T) {
@@ -322,19 +335,6 @@ func TestSessionClearRollback(t *testing.T) {
 	})
 }
 
-func checkClearRollback(t *testing.T, n *Node, f *fakeHerdr, id string) {
-	t.Helper()
-	_, err := request(t, n, nodeproto.MethodSessionClear, map[string]any{"session_id": id})
-	if refusalCode(err) != proto.CodeClearFailed {
-		t.Fatalf("clear = %v, want successful rollback\n%s", err, strings.Join(drove(f), "\n"))
-	}
-	listSessions(t, n)
-	if a, ok := n.agent(id); !ok || a.PaneID != clearPaneID {
-		t.Fatalf("original Agent was not restored: %+v", a)
-	}
-	closesNothing(t, f)
-}
-
 func TestSessionClearAssistantRefused(t *testing.T) {
 	n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
 	n.processes.Register(sidA, "", &assistantProc{})
@@ -344,19 +344,19 @@ func TestSessionClearAssistantRefused(t *testing.T) {
 	}
 }
 
-func appendRolloutLine(t *testing.T, path, line string) {
-	t.Helper()
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	if _, err := f.WriteString(line + "\n"); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestSessionClearCodexPreservesLiveSettings(t *testing.T) {
+	// cleared are the arguments of the Codex the clear started, whose record has model and effort.
+	cleared := func(t *testing.T, n *Node, f *fakeHerdr, home, cwd, model, effort string) string {
+		t.Helper()
+		files := codexComesUp(t, f, home, clearPaneID, true)
+		id := checkClearResult(t, n, f, sidB, cwd, switchedThread)
+		st, _ := n.state.get(id)
+		got := files()
+		if len(got) != 1 || st.Model != model || st.ModelEffort != effort {
+			t.Fatalf("cleared Codex state = model %q effort %q, want %q / %q; starts %+v", st.Model, st.ModelEffort, model, effort, got)
+		}
+		return strings.Join(got[0].Argv, " ")
+	}
 	t.Run("rollout model and effort override startup", func(t *testing.T) {
 		n, f, home, cwd := clearCodexNode(t)
 		rollout := n.transcriptPath(sidB)
@@ -365,19 +365,9 @@ func TestSessionClearCodexPreservesLiveSettings(t *testing.T) {
 		}
 		// Prime meta cache before appending a fresh live switch to verify cache invalidation.
 		_ = n.metaOf(sidB)
-		appendRolloutLine(t, rollout, cxSettingsLine("gpt-5.4", "low"))
+		appendLine(t, rollout, cxSettingsLine("gpt-5.4", "low"))
 
-		files := codexComesUp(t, f, home, clearPaneID, true)
-		id := checkClearResult(t, n, f, sidB, cwd, switchedThread)
-		st, _ := n.state.get(id)
-		if st.Model != "gpt-5.4" || st.ModelEffort != "low" {
-			t.Fatalf("cleared Codex state = model %q effort %q, want gpt-5.4 / low", st.Model, st.ModelEffort)
-		}
-		got := files()
-		if len(got) != 1 {
-			t.Fatalf("Codex starts = %+v", got)
-		}
-		args := strings.Join(got[0].Argv, " ")
+		args := cleared(t, n, f, home, cwd, "gpt-5.4", "low")
 		if !strings.Contains(args, "gpt-5.4") || !strings.Contains(args, "low") || strings.Contains(args, "gpt-6") || strings.Contains(args, "high") {
 			t.Fatalf("Codex args = %q, want gpt-5.4 and low", args)
 		}
@@ -387,19 +377,9 @@ func TestSessionClearCodexPreservesLiveSettings(t *testing.T) {
 		n, f, home, cwd := clearCodexNode(t)
 		rollout := n.transcriptPath(sidB)
 		writeFile(t, filepath.Join(codexHomeOf(rollout), "models_cache.json"), cxModelsCache)
-		appendRolloutLine(t, rollout, cxSettingsLine("gpt-c", ""))
+		appendLine(t, rollout, cxSettingsLine("gpt-c", ""))
 
-		files := codexComesUp(t, f, home, clearPaneID, true)
-		id := checkClearResult(t, n, f, sidB, cwd, switchedThread)
-		st, _ := n.state.get(id)
-		if st.Model != "gpt-c" || st.ModelEffort != "" {
-			t.Fatalf("cleared Codex state = model %q effort %q, want gpt-c / empty", st.Model, st.ModelEffort)
-		}
-		got := files()
-		if len(got) != 1 {
-			t.Fatalf("Codex starts = %+v", got)
-		}
-		args := strings.Join(got[0].Argv, " ")
+		args := cleared(t, n, f, home, cwd, "gpt-c", "")
 		if !strings.Contains(args, "gpt-c") || strings.Contains(args, "model_reasoning_effort") {
 			t.Fatalf("Codex args = %q, want gpt-c without model_reasoning_effort", args)
 		}
@@ -412,19 +392,9 @@ func TestSessionClearCodexPreservesLiveSettings(t *testing.T) {
 		n.codices.scan = func() []codexProcess { return nil }
 		n.codices.config.LegacyHome = canonicalCodexHome(codexHome, n.home)
 		_, c := connectRemoteFixture(t, n, codexHome, "clear-pending", sidB)
-		n.mergeCodexPending(sidB, c.generation, sidB, "gpt-5.4", "minimal", false)
+		n.mergeCodexPending(sidB, c.generation, sidB, codex.EffortChange("gpt-5.4", "minimal"))
 
-		files := codexComesUp(t, f, home, clearPaneID, true)
-		id := checkClearResult(t, n, f, sidB, cwd, switchedThread)
-		st, _ := n.state.get(id)
-		if st.Model != "gpt-5.4" || st.ModelEffort != "minimal" {
-			t.Fatalf("cleared Codex state = model %q effort %q, want gpt-5.4 / minimal", st.Model, st.ModelEffort)
-		}
-		got := files()
-		if len(got) != 1 {
-			t.Fatalf("Codex starts = %+v", got)
-		}
-		args := strings.Join(got[0].Argv, " ")
+		args := cleared(t, n, f, home, cwd, "gpt-5.4", "minimal")
 		if !strings.Contains(args, "gpt-5.4") || !strings.Contains(args, "minimal") {
 			t.Fatalf("Codex args = %q, want gpt-5.4 and minimal", args)
 		}

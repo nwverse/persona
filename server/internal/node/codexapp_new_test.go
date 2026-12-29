@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -6,14 +8,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -21,16 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// fakeCodexAppSeed stands in for the App's codex starting a chat: it records what it was asked and writes the chat's
-// rollout (as thread/name/set has the app-server do) under the App's home, with the originator Persona's chats carry.
-type fakeCodexAppSeed struct {
-	mu    sync.Mutex
-	seeds []codexAppSeed
-	fail  error
-}
-
-type codexAppSeed struct{ cli, home, dir, title, thread string }
 
 type codexAppFixtureInfo fs.FileMode
 
@@ -94,84 +84,6 @@ func TestCodexAppCLIPrefersBundleThenPATH(t *testing.T) {
 	if got, err := codexAppCLI(); err != nil || got != bundle {
 		t.Fatalf("bundle override: %q, %v", got, err)
 	}
-}
-
-func (f *fakeCodexAppSeed) seeded() []codexAppSeed {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]codexAppSeed(nil), f.seeds...)
-}
-
-func writeCodexAppRollout(t *testing.T, home, thread, originator, cwd string) string {
-	t.Helper()
-	dir := filepath.Join(home, "sessions", "2026", "11", "12")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	p := filepath.Join(dir, "rollout-2026-11-12T09-00-00-"+thread+".jsonl")
-	meta := fmt.Sprintf(`{"timestamp":"2026-11-12T09:00:00Z","type":"session_meta","payload":{"id":%q,"originator":%q,"source":"vscode","cwd":%q}}`, thread, originator, cwd)
-	if err := os.WriteFile(p, []byte(meta+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return p
-}
-
-// codexAppNode is a node whose Codex home has the App's bus (one window owning nothing yet: the App opens a chat at
-// codex://threads/<id> and owns it from then on), with the App's codex and its chat start faked.
-func codexAppNode(t *testing.T) (*Node, *fakeCodexBus, *fakeCodexAppSeed, *[]string) {
-	t.Helper()
-	busHome, bus := startFakeCodexBus(t, "")
-	n, _ := testNode(t)
-	n.dir, n.home = t.TempDir(), filepath.Dir(busHome)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
-	shellLaunchers(t)
-	cli := filepath.Join(t.TempDir(), "codex")
-	if err := os.WriteFile(cli, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	seed := &fakeCodexAppSeed{}
-	opened := &[]string{}
-	oldCLI, oldSeed, oldOpen := codexAppCLI, seedCodexAppChat, openCodexThread
-	codexAppCLI = func() (string, error) { return cli, nil }
-	seedCodexAppChat = func(_ context.Context, cli, home, dir, title string) (string, error) {
-		seed.mu.Lock()
-		defer seed.mu.Unlock()
-		if seed.fail != nil {
-			return "", seed.fail
-		}
-		thread := newUUID()
-		seed.seeds = append(seed.seeds, codexAppSeed{cli, home, dir, title, thread})
-		writeCodexAppRollout(t, home, thread, codexAppClient, dir)
-		bus.later = thread
-		return thread, nil
-	}
-	var mu sync.Mutex
-	openCodexThread = func(thread string) error {
-		mu.Lock()
-		*opened = append(*opened, thread)
-		mu.Unlock()
-		bus.opened.Store(true)
-		return nil
-	}
-	t.Cleanup(func() { codexAppCLI, seedCodexAppChat, openCodexThread = oldCLI, oldSeed, oldOpen })
-	return n, bus, seed, opened
-}
-
-func startCodexApp(t *testing.T, n *Node, params map[string]any) (proto.Session, error) {
-	t.Helper()
-	b, _ := json.Marshal(params)
-	res, err := n.handle(context.Background(), "session.start", b)
-	if err != nil {
-		return proto.Session{}, err
-	}
-	out, _ := json.Marshal(res)
-	var r struct {
-		Session proto.Session `json:"session"`
-	}
-	if err := json.Unmarshal(out, &r); err != nil {
-		t.Fatal(err)
-	}
-	return r.Session, nil
 }
 
 // New Agent with the Codex App's launcher starts the chat with the App's codex (no turn), then the App opens it and
@@ -316,7 +228,7 @@ func TestCodexAppSettingsFailureRetriesOnCreatedSession(t *testing.T) {
 		t.Fatalf("unconfirmed settings were reported as applied: %+v", s)
 	}
 	// The shared creation response and a node restart must keep setup intent on this native ID.
-	_, _ = n.creationResult(s, err, "", "creation", "incarnation")
+	_, _ = n.creationResultWithTodo(s, err, "", "creation", "incarnation", "")
 	var saved sessionState
 	if err := json.Unmarshal(persisted, &saved); err != nil {
 		t.Fatal(err)
@@ -371,6 +283,30 @@ func TestCodexAppSettingsFailureRetriesOnCreatedSession(t *testing.T) {
 	}
 	if pick := n.codexAppPickOf(s.SessionID); pick == nil || pick.model != "gpt-x" || pick.effort != "high" {
 		t.Fatalf("confirmed settings were not exposed: %+v", pick)
+	}
+}
+
+// A confirmation for the pair read before a newer pending selection was recorded must not erase that selection. The
+// driver reads the pair first and applies settings outside the record lock, so a late answer can meet a newer row.
+func TestCodexAppConfirmationKeepsANewerPendingSelection(t *testing.T) {
+	n, _, _, _ := codexAppNode(t)
+	id := newUUID()
+	n.state.put(id, sessionState{Launcher: codexAppLauncher, Cwd: t.TempDir(),
+		DesktopPendingModel: "gpt-y", DesktopPendingEffort: "low"})
+	st := &cdxState{s: n.state}
+
+	// Late confirmation of the previous pair (gpt-x/high).
+	st.ConfirmSettings(id, "gpt-x", "high")
+	got, _ := n.state.get(id)
+	if got.DesktopPendingModel != "gpt-y" || got.DesktopPendingEffort != "low" || got.DesktopSeedRetry != nil {
+		t.Fatalf("stale confirmation erased the newer selection: %+v", got)
+	}
+
+	// The confirmation matching the current pair clears it.
+	st.ConfirmSettings(id, "gpt-y", "low")
+	got, _ = n.state.get(id)
+	if got.DesktopPendingModel != "" || got.DesktopPendingEffort != "" {
+		t.Fatalf("matching confirmation left the pending pair: %+v", got)
 	}
 }
 
@@ -588,19 +524,6 @@ wait
 		t.Fatal("initialize stayed blocked on the wrapper child's stdout")
 	}
 	waitFor(t, "wrapper child to exit", func() bool { return !osproc.Alive(child) })
-}
-
-func TestCodexAppSlugIsTheTitlesASCIIWords(t *testing.T) {
-	for _, c := range []struct{ title, want string }{
-		{"Fix the CSV export!", "fix-the-csv-export"},
-		{"修复 CSV 导出的编码", "csv"},
-		{"整理周报", "chat"},
-		{strings.Repeat("abcdefghij ", 6), "abcdefghij-abcdefghij-abcdefghij"},
-	} {
-		if got := codexAppSlug(c.title); got != c.want {
-			t.Errorf("%q: %q, want %q", c.title, got, c.want)
-		}
-	}
 }
 
 type codexStdioTestInput struct{ bytes.Buffer }

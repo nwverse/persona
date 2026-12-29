@@ -59,7 +59,8 @@ func TestTodoHistoryBatchPrefilterAndCache(t *testing.T) {
 	if h.Index("recent", h.cutoff) || NewTodoHistory(struct{}{}, h.decode) != nil {
 		t.Fatal("unexpected cold row")
 	}
-	for i := range historyLimit + 1 {
+	const many = 300
+	for i := range many {
 		h.Index(fmt.Sprint(i), time.Time{})
 	}
 	for _, id := range []string{"missing", "invalid", "review", "ledger"} {
@@ -84,22 +85,18 @@ func TestTodoHistoryBatchPrefilterAndCache(t *testing.T) {
 	if store.calls != 1 || !slices.Equal(store.last, []string{"ledger"}) || len(first["ledger"].ledger.Criteria) != 1 {
 		t.Fatal("wrong prefilter", store.last)
 	}
-	for i := range 2 {
+	for i := range 3 {
 		got := get(nil, nil)
 		var notes string
 		var v *db.TodoSupervisionRow
-		if store.calls != i+2 || len(got) != historyLimit+2 || !h.Detail("0", got, &notes, &v) || notes != "full 0" || h.Detail("invalid", got, &notes, &v) {
+		if len(got) != many+1 || !h.Detail("0", got, &notes, &v) || notes != "full 0" || h.Detail("invalid", got, &notes, &v) || got["ledger"] != first["ledger"] {
 			t.Fatal("batch failed", len(got), store.calls)
 		}
-		if len(h.cache) != 1 || h.cache["ledger"] != first["ledger"] {
-			t.Fatal("large scan displaced detail")
+		// after the first full list, only what cannot be decoded or is gone is asked for again
+		slices.Sort(store.last)
+		if want := []string{"invalid", "missing", "review"}; store.calls != i+2 || i > 0 && !slices.Equal(store.last, want) {
+			t.Fatal("read again", store.calls, store.last)
 		}
-	}
-	for i := range historyLimit + 1 {
-		get(map[string]bool{fmt.Sprint(i): true}, nil)
-	}
-	if len(h.cache) != historyLimit || h.cache["ledger"] != nil {
-		t.Fatal("unbounded history")
 	}
 	store.err = context.DeadlineExceeded
 	if _, err := h.BatchLocked(t.Context(), &mu, nil, nil); !errors.Is(err, store.err) {
@@ -161,5 +158,30 @@ func TestTodoHistoryIndependentRowWrite(t *testing.T) {
 	}
 	if err := h.WarmLocked(t.Context(), &mu, "ledger", func(_ string, v *db.TodoSupervisionRow, restore bool) bool { return !restore && v != nil }); err != nil || h.Cold("ledger") || store.calls != 1 {
 		t.Fatal("edit lost on promotion", err)
+	}
+}
+
+func TestTodoHistoryRetainsAndClearsColdHandoffs(t *testing.T) {
+	store := &todoDetailStore{}
+	h := newHistory(store)
+	h.Index("parent", time.Time{})
+	rec := &db.TodoSupervisionRow{TodoID: "parent"}
+	h.SetHandoff("parent", rec)
+
+	var seen []string
+	h.VisitHandoffs(func(parentID string, v *db.TodoSupervisionRow) {
+		if v == rec {
+			seen = append(seen, parentID)
+		}
+	})
+	if len(seen) != 1 || seen[0] != "parent" {
+		t.Fatalf("expected retained cold handoff for parent, got %v", seen)
+	}
+
+	h.Promote("parent")
+	seen = nil
+	h.VisitHandoffs(func(parentID string, _ *db.TodoSupervisionRow) { seen = append(seen, parentID) })
+	if len(seen) != 0 {
+		t.Fatalf("expected Promote to clear cold handoff, got %v", seen)
 	}
 }

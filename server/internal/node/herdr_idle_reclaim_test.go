@@ -3,18 +3,15 @@
 package node
 
 import (
-	"context"
-	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/hostproc"
-
-	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,70 +29,6 @@ func withProcs(t *testing.T, n *Node, procs map[int]proc) {
 	hh.SetProcLister(hostProcListerFrom(procs))
 }
 
-func TestHerdrPaneShellAtRest(t *testing.T) {
-	const shell = 4100
-	for _, tc := range []struct {
-		name  string
-		info  map[string]any
-		procs map[int]proc
-		want  bool
-	}{
-		{"shell alone, no shell pid", map[string]any{"foreground_processes": []any{
-			map[string]any{"pid": 1, "name": "zsh", "argv0": "-zsh"}}}, nil, true},
-		{"argv only (herdr 0.9.5+)", map[string]any{"foreground_processes": []any{
-			map[string]any{"pid": 1, "name": "", "argv": []any{"bash"}}}}, nil, true},
-		{"nothing in front", map[string]any{"foreground_processes": []any{}}, nil, false},
-		{"editor in front", map[string]any{"foreground_processes": []any{
-			map[string]any{"pid": 1, "name": "zsh", "argv0": "-zsh"}, map[string]any{"pid": 2, "name": "vim", "argv0": "vim"}}}, nil, false},
-		{"shell running a command", map[string]any{"foreground_processes": []any{
-			map[string]any{"pid": 1, "name": "bash", "argv0": "bash", "argv": []any{"bash", "-c", "make watch"}}}}, nil, false},
-		{"shell running a script", map[string]any{"foreground_processes": []any{
-			map[string]any{"pid": 1, "name": "bash", "argv0": "bash", "argv": []any{"bash", "build.sh"}}}}, nil, false},
-		{"background job behind the shell", map[string]any{"shell_pid": shell, "foreground_processes": []any{
-			map[string]any{"pid": shell, "name": "zsh", "argv0": "-zsh"}}},
-			map[int]proc{shell: {ppid: 1, cmd: "zsh"}, shell + 1: {ppid: shell, cmd: "sleep"}}, false},
-		{"stopped job behind the shell", map[string]any{"shell_pid": shell, "foreground_processes": []any{
-			map[string]any{"pid": shell, "name": "zsh", "argv0": "-zsh"}}},
-			map[int]proc{shell: {ppid: 1, cmd: "zsh"}, shell + 2: {ppid: shell, cmd: "vim"}}, false},
-		{"only a prompt helper behind the shell", map[string]any{"shell_pid": shell, "foreground_processes": []any{
-			map[string]any{"pid": shell, "name": "zsh", "argv0": "-zsh"}}},
-			map[int]proc{shell: {ppid: 1, cmd: "zsh"}, shell + 3: {ppid: shell, cmd: "gitstatusd-linu"}}, true},
-		{"grandchild of another process", map[string]any{"shell_pid": shell, "foreground_processes": []any{
-			map[string]any{"pid": shell, "name": "zsh", "argv0": "-zsh"}}},
-			map[int]proc{shell: {ppid: 1, cmd: "zsh"}, 9000: {ppid: 1, cmd: "node"}}, true},
-		{"shell pid not on this machine", map[string]any{"shell_pid": shell, "foreground_processes": []any{
-			map[string]any{"pid": shell, "name": "zsh", "argv0": "-zsh"}}},
-			map[int]proc{1: {cmd: "init"}}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newFakeHerdr(t)
-			f.reply("pane.process_info", map[string]any{"process_info": tc.info})
-			h := newTestHerdrHost(&herdr.Client{Socket: f.sock}, func(context.Context) (map[int]hostproc.Proc, error) {
-				if tc.procs == nil {
-					t.Error("read the process table without a shell pid")
-				}
-				return hostProcListerFrom(tc.procs)(context.Background())
-			})
-			got, err := h.PaneShellAtRest(t.Context(), host.ParsePane("w1:p1"))
-			if err != nil || got != tc.want {
-				t.Fatalf("PaneShellAtRest = %v, %v; want %v", got, err, tc.want)
-			}
-		})
-	}
-}
-
-// A process table that cannot be read is an error, never "at rest".
-func TestHerdrPaneShellAtRestProcessTableError(t *testing.T) {
-	f := newFakeHerdr(t)
-	zshWithShellPID(f, 4100)
-	h := newTestHerdrHost(&herdr.Client{Socket: f.sock}, func(context.Context) (map[int]hostproc.Proc, error) {
-		return nil, errors.New("no process table")
-	})
-	if got, err := h.PaneShellAtRest(t.Context(), host.ParsePane("w1:p1")); err == nil || got {
-		t.Fatalf("PaneShellAtRest = %v, %v; want an error", got, err)
-	}
-}
-
 // A finished Agent's terminal with a job still running behind its shell (a dev server started with &, a stopped
 // editor) is never reclaimed, however long it sits; once the job ends, it is after a fresh grace period.
 func TestFinishedTerminalKeepsBackgroundJob(t *testing.T) {
@@ -107,16 +40,9 @@ func TestFinishedTerminalKeepsBackgroundJob(t *testing.T) {
 	procs := map[int]proc{shell: {ppid: 1, cmd: "zsh"}, shell + 1: {ppid: shell, cmd: "node"}}
 	withProcs(t, n, procs)
 	t0 := time.Now()
-	for _, got := range rounds(t, n, t0, 0, testGrace, 3*testGrace) {
-		if len(got) != 0 {
-			t.Fatalf("closed a terminal with a background job: %q", got)
-		}
-	}
-	closesNothing(t, f)
+	staysOpen(t, n, f, t0, 0, testGrace, 3*testGrace)
 	delete(procs, shell+1)
-	if got := rounds(t, n, t0, 4*testGrace, 5*testGrace-time.Second); len(got[0]) != 0 || len(got[1]) != 0 {
-		t.Fatalf("closed before a fresh grace period: %q", got)
-	}
+	staysOpen(t, n, f, t0, 4*testGrace, 5*testGrace-time.Second)
 	if got := rounds(t, n, t0, 5*testGrace); !slices.Equal(got[0], []string{"w1:p1"}) {
 		t.Fatalf("after the job ended and the grace period closed %q", got[0])
 	}
@@ -128,14 +54,9 @@ func TestFinishedTerminalTransientErrorKeepsClock(t *testing.T) {
 	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w1:p1", "w1:t1", "w1", cwd, sidA)}))
 	f.setScreen("w1:p1", "done.\n% ")
 	t0 := time.Now()
-	if got := rounds(t, n, t0, 0); len(got[0]) != 0 {
-		t.Fatalf("closed at once: %q", got)
-	}
+	staysOpen(t, n, f, t0, 0)
 	f.reply("pane.process_info", herdrFail{Code: "internal", Message: "engine busy"})
-	if got := rounds(t, n, t0, testGrace/2, testGrace); len(got[0]) != 0 || len(got[1]) != 0 {
-		t.Fatalf("closed without a clean read: %q", got)
-	}
-	closesNothing(t, f)
+	staysOpen(t, n, f, t0, testGrace/2, testGrace)
 	zshInFront(f)
 	if got := rounds(t, n, t0, testGrace+time.Second); !slices.Equal(got[0], []string{"w1:p1"}) {
 		t.Fatalf("the failed reads restarted the grace period: closed %q", got[0])
@@ -169,15 +90,10 @@ func TestFinishedTerminalHerdrTabMarkFallback(t *testing.T) {
 		f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w1:p1", "w1:t1", "w1", cwd, "")}))
 		f.setScreen("w1:p1", "% ")
 		n.mu.Lock()
-		n.panes = map[string]string{}
+		n.panes = boundPanes(nil)
 		n.herdrTabMarks = map[string]herdrTabMark{"w1:p1": {server: "1", id: sidA}}
 		n.mu.Unlock()
-		for _, got := range rounds(t, n, time.Now(), 0, testGrace, 3*testGrace) {
-			if len(got) != 0 {
-				t.Fatalf("closed a pane on a stale mark: %q", got)
-			}
-		}
-		closesNothing(t, f)
+		staysOpen(t, n, f, time.Now(), 0, testGrace, 3*testGrace)
 		n.mu.Lock()
 		_, left := n.herdrTabMarks["w1:p1"]
 		n.mu.Unlock()
@@ -193,14 +109,9 @@ func TestFinishedTerminalUnmarkedShellStays(t *testing.T) {
 	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w1:p1", "w1:t1", "w1", cwd, "")}))
 	f.setScreen("w1:p1", "% ")
 	n.mu.Lock()
-	n.panes = map[string]string{}
+	n.panes = boundPanes(nil)
 	n.mu.Unlock()
-	for _, got := range rounds(t, n, time.Now(), 0, testGrace, 3*testGrace) {
-		if len(got) != 0 {
-			t.Fatalf("closed the user's shell: %q", got)
-		}
-	}
-	closesNothing(t, f)
+	staysOpen(t, n, f, time.Now(), 0, testGrace, 3*testGrace)
 }
 
 // When a session moved on to another pane, its old shell is reclaimed even while a client watches the session (in its
@@ -224,16 +135,21 @@ func TestFinishedTerminalSessionMovedPanes(t *testing.T) {
 	}
 }
 
-// The same session moving to a new pane drops its binding to the old one.
+// The same session moving to a new pane drops its binding to the old one, and a grant ends with the binding it was for.
 func TestBindPaneDropsStaleBinding(t *testing.T) {
 	n, _, _ := herdrNode(t)
+	first, second := bindReadonlyReport(t, n, "w1:p1", sidA), bindReadonlyReport(t, n, "w1:p2", sidB)
 	n.bindPane("w1:p1", sidA)
 	n.bindPane("w1:p2", sidB)
+	if reg := n.readonlyReports.Make(); !reg.Has(first) || !reg.Has(second) {
+		t.Fatal("a repeated hook ended the grant of an unchanged binding")
+	}
 	n.bindPane("w1:p3", sidA)
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if _, ok := n.panes["w1:p1"]; ok || n.panes["w1:p3"] != sidA || n.panes["w1:p2"] != sidB {
-		t.Fatalf("panes = %v", n.panes)
+	if n.panes.View().Session("w1:p1") != "" || n.panes.View().Session("w1:p3") != sidA || n.panes.View().Session("w1:p2") != sidB || n.readonlyReports.Make().Has(first) || !n.readonlyReports.Make().Has(second) {
+		t.Fatalf("panes = %v", maps.Collect(n.panes.View().All()))
+	}
+	if n.bindPane("w1:p2", sidC); n.readonlyReports.Make().Has(second) {
+		t.Fatal("the pane's next session left the previous one's grant")
 	}
 }
 
@@ -323,9 +239,7 @@ func TestRetireAfterExitReportsClosed(t *testing.T) {
 	t.Run("closes", func(t *testing.T) {
 		n, f, cwd := keptAgent(t)
 		n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, Pane: "w1:p1"})
-		n.mu.Lock()
-		delete(n.layouts, host.Herdr) // the pane appeared after the last snapshot
-		n.mu.Unlock()
+		n.panes.AcceptLayout(n.panes.View().Epoch(), host.Herdr, 0, panes.NewLayout(nil, nil, nil, nil, time.Time{})) // the pane appeared after the last snapshot
 		res, err := request(t, n, "session.retire", map[string]any{"session_id": sidA, "close_terminal": true, "after_exit": true})
 		if err != nil || res["closed"] != true {
 			t.Fatalf("retire = %v, %v", res, err)
@@ -350,20 +264,36 @@ func TestRetireAfterExitReportsClosed(t *testing.T) {
 
 // Persona-opened herdr panes are recorded as Persona's (a herdr restart may drop the persona_tab token); a pane
 // adopted with Run Agent Here is not, so it is never taken for one later.
-func TestPutAgentStatePersonaTabOwnership(t *testing.T) {
+func TestStartRecordsPersonaTabOwnership(t *testing.T) {
 	n, _, cwd := keptAgent(t)
 	launch, ok := n.hosts.Get(host.Herdr).(host.Launcher)
 	if !ok {
 		t.Fatal("herdr is no launcher")
 	}
-	n.putAgentState(t.Context(), launch, sidB, sessionState{Launcher: "claude", Cwd: cwd, Pane: "w1:p7"})
+	n.state.startOtherAgent(t.Context(), sidB, n.resolveAlias, startPlaceOf(t.Context(), launch, "w1:p7", sidB), "claude", cwd, "", "", false)
 	if st, _ := n.state.get(sidB); !st.PersonaTab {
 		t.Fatal("a pane Persona opened is not recorded as Persona's")
 	}
 	adopted := withAdoptedPane(t.Context(), &host.Created{}, nil)
-	n.putAgentState(adopted, launch, sidC, sessionState{Launcher: "claude", Cwd: cwd, Pane: "w1:p8"})
+	n.state.startOtherAgent(adopted, sidC, n.resolveAlias, startPlaceOf(adopted, launch, "w1:p8", sidC), "claude", cwd, "", "", false)
 	if st, _ := n.state.get(sidC); st.PersonaTab {
 		t.Fatal("an adopted pane is recorded as Persona's")
+	}
+}
+
+// A start in a pane the user gave turns out to run a session known before: that one keeps its tab's mark and its task's
+// workspace, which a look at the placeholder's record would not find.
+func TestAStartKeepsThePlaceOfTheSessionItRuns(t *testing.T) {
+	n, _, cwd := keptAgent(t)
+	const pane, fallback = "w1:p8", "omp-w1-p8"
+	n.state.put(sidC, sessionState{Launcher: "omp", Cwd: cwd, Pane: pane, PersonaTab: true, TaskID: "task", WorkspaceID: "w1", WorkspaceLabel: "Task"})
+	seedAlias(n, fallback, sidC, pane)
+	ctx, space := withTaskSpace(withAdoptedPane(t.Context(), &host.Created{}, nil), "task", "", "Other")
+	space.adopted = true
+	place := startPlaceOf(ctx, n.hosts.Get(host.Herdr).(host.Launcher), pane, fallback)
+	id := n.state.startOtherAgent(ctx, fallback, n.resolveAlias, place, "omp", cwd, "", "", false)
+	if st, _ := n.state.get(sidC); id != sidC || !st.PersonaTab || st.WorkspaceID != "w1" || st.WorkspaceLabel != "Task" {
+		t.Fatalf("%s: tab marked %v, workspace %q %q", id, st.PersonaTab, st.WorkspaceID, st.WorkspaceLabel)
 	}
 }
 

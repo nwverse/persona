@@ -15,6 +15,45 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+func TestInboxMachineDefaultLauncher(t *testing.T) {
+	component, hub, _ := modelService(t)
+	hub.launcherList = []proto.Launcher{{Name: "claude", Agent: "claude", Source: "builtin"}}
+	if !component.inboxBackupReady(t.Context(), "server") {
+		t.Fatal("default launcher should be available on the backup")
+	}
+}
+
+func TestInboxMachinePhysicalPlacement(t *testing.T) {
+	component, hub, _ := modelService(t)
+	ctx := t.Context()
+	for _, machine := range []string{"source", "missing", "unhealthy", "ready", "later"} {
+		hub.sessions[machine] = nil
+	}
+	hub.launcherList = []proto.Launcher{{Name: "codex", Agent: "codex", Source: "path"}}
+	hub.zshrc = map[string][]proto.Launcher{"missing": {{Name: "other", Source: "path"}}}
+	setModel(t, component, "agent.new", assistantwire.ModelBinding{Provider: "launcher.codex"})
+	component.RecordHealth(ctx, "unhealthy", "codex", HealthResult{Kind: ErrKindAuth, Err: "refused", Source: HealthSourceCheck})
+	link := func(_ context.Context, machine string) (bool, bool, bool) {
+		return machine != "source" && machine != "offline", false, true
+	}
+	backups := []string{"offline", "missing", "unhealthy", "ready", "later"}
+	for _, check := range []struct {
+		explicit, primary, want string
+		order                   []string
+	}{
+		{"source", "server", "ready", backups},
+		{"", "source", "ready", backups},
+		{"server", "source", "server", backups},
+		{"", "server", "server", backups},
+		{"", "source", "source", backups[:3]},
+		{"", "source", "source", nil},
+	} {
+		if got := component.InboxMachine(ctx, check.explicit, check.primary, check.order, link); got != check.want {
+			t.Errorf("%+v: got %q", check, got)
+		}
+	}
+}
+
 func TestInboxAgentModelValidationAndProviderUse(t *testing.T) {
 	s, _, _ := modelService(t)
 	putLaunchers(t, s, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "twin-fast"}})
@@ -279,5 +318,115 @@ func TestValidateModelOfflineUnlistedAndModelCheckDefenseInDepth(t *testing.T) {
 	}
 	if w := modelRequest(s, http.MethodPatch, PurposeAgent, `{"revision":0,"provider":"launcher.my-claude"}`); w.Code != http.StatusOK {
 		t.Fatalf("offline inbox.agent save hub.json my-claude = %d %s, want 200", w.Code, w.Body.String())
+	}
+}
+
+func TestInboxAgentModelGroupSetting(t *testing.T) {
+	s, _, st := modelService(t)
+	ctx := context.Background()
+	key, err := s.SealKey("synthetic-inbox-launcher-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	putLaunchers(t, s,
+		StoredLauncher{KeySealed: key, ManagedLauncher: proto.ManagedLauncher{Name: "codex-coding", Kind: "launcher", Agent: "codex", BaseURL: "https://codex.example.invalid", Model: "gpt-5.4"}},
+		StoredLauncher{KeySealed: key, ManagedLauncher: proto.ManagedLauncher{Name: "twin-fast", Kind: "launcher", Agent: "claude", BaseURL: "https://twin.example.invalid", Model: "twin-default"}},
+		StoredLauncher{KeySealed: key, ManagedLauncher: proto.ManagedLauncher{Name: "omp-gw", Kind: "launcher", Agent: "omp", BaseURL: "https://omp.example.invalid", Model: "omp-model"}},
+		StoredLauncher{KeySealed: key, ManagedLauncher: proto.ManagedLauncher{Name: "api-only", Kind: "api", API: "chat", BaseURL: "https://api.example.invalid", Model: "api-model"}},
+	)
+	agentsBinding := assistantwire.ModelBinding{Provider: "launcher.codex-coding", Model: "gpt-5.4", Effort: "high"}
+	setModel(t, s, "agent.new", agentsBinding)
+	// Dormant legacy record under model_config.inbox.agent must stay inert across get, set, and reset.
+	legacy := ModelRecord{Revision: 19, Binding: assistantwire.ModelBinding{Provider: "launcher.retired", Model: "retired"}}
+	if err := st.PutSetting(ctx, ModelKey(PurposeAgent), legacy); err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Contains(SettingsModelGroupIDs(), PurposeAgent) || !IsConversationModelGroup(PurposeAgent) {
+		t.Fatalf("%s missing from SettingsModelGroupIDs / IsConversationModelGroup", PurposeAgent)
+	}
+	if got := ModelRecordKey(PurposeAgent); got != ModelOverrideKeyPrefix+PurposeAgent {
+		t.Fatalf("ModelRecordKey(%q) = %q, want %q", PurposeAgent, got, ModelOverrideKeyPrefix+PurposeAgent)
+	}
+
+	raw, err := s.ModelGroupSetting(ctx, PurposeAgent)
+	if err != nil {
+		t.Fatalf("ModelGroupSetting(%s): %v", PurposeAgent, err)
+	}
+	var out struct {
+		Key       string          `json:"key"`
+		Purpose   ModelPurpose    `json:"purpose"`
+		Providers []ModelProvider `json:"providers"`
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		t.Fatalf("unmarshal %s: %v", PurposeAgent, err)
+	}
+	if out.Key != ModelKey(PurposeAgent) || out.Purpose.ID != PurposeAgent || out.Purpose.Parent != "agent.new" || out.Purpose.CategoryID != "agent.new" || out.Purpose.Effective != agentsBinding || out.Purpose.Revision != 0 {
+		t.Fatalf("unset inbox.agent view = %+v, want inherited %+v", out.Purpose, agentsBinding)
+	}
+	for _, want := range []string{"launcher.claude", "launcher.twin-fast"} {
+		if !slices.Contains(out.Purpose.ProviderIDs, want) {
+			t.Fatalf("inbox.agent missing compatible provider %s: %v", want, out.Purpose.ProviderIDs)
+		}
+	}
+	for _, forbid := range []string{"launcher.omp-gw", "launcher.api-only"} {
+		if slices.Contains(out.Purpose.ProviderIDs, forbid) {
+			t.Fatalf("inbox.agent offered incompatible provider %s: %v", forbid, out.Purpose.ProviderIDs)
+		}
+	}
+
+	for _, invalid := range []string{
+		`{"provider":"launcher.omp-gw"}`,
+		`{"provider":"launcher.api-only"}`,
+		`{"provider":"launcher.missing"}`,
+		`{"permission_mode":"bypassPermissions"}`,
+		`{"unknown_field":1}`,
+	} {
+		if _, _, err := s.PrepareGroupSetting(ctx, PurposeAgent, json.RawMessage(invalid)); err == nil {
+			t.Fatalf("PrepareGroupSetting(%s, %s) succeeded, want error", PurposeAgent, invalid)
+		}
+	}
+
+	// Override inbox.agent independently of agent.new so AI twin runs do not inherit a coding Agent binding.
+	prep, unchanged, err := s.PrepareGroupSetting(ctx, PurposeAgent, json.RawMessage(`{"provider":"launcher.twin-fast","model":"twin-custom","effort":"low"}`))
+	if err != nil || unchanged != "" {
+		t.Fatalf("prepare inbox.agent override: unchanged=%q err=%v", unchanged, err)
+	}
+	if _, err := s.ApplyModelGroupPatch(ctx, prep); err != nil {
+		t.Fatalf("apply inbox.agent override: %v", err)
+	}
+	if got := resolved(t, s, PurposeAgent); got != (assistantwire.ModelBinding{Provider: "launcher.twin-fast", Model: "twin-custom", Effort: "low"}) {
+		t.Fatalf("inbox.agent override = %+v", got)
+	}
+	if got := resolved(t, s, "agent.new"); got != agentsBinding {
+		t.Fatalf("agent.new changed after inbox.agent write: %+v", got)
+	}
+
+	// A bare provider string switches providers and clears old model/effort fields.
+	strPrep, strUnchanged, err := s.PrepareGroupSetting(ctx, PurposeAgent, json.RawMessage(`"launcher.claude"`))
+	if err != nil || strUnchanged != "" {
+		t.Fatalf("prepare inbox.agent string switch: unchanged=%q err=%v", strUnchanged, err)
+	}
+	if _, err := s.ApplyModelGroupPatch(ctx, strPrep); err != nil {
+		t.Fatalf("apply inbox.agent string switch: %v", err)
+	}
+	if got := resolved(t, s, PurposeAgent); got != (assistantwire.ModelBinding{Provider: "launcher.claude"}) {
+		t.Fatalf("inbox.agent string switch = %+v, want launcher.claude with cleared model/effort", got)
+	}
+
+	// Clearing via null restores inheritance from agent.new without reviving the dormant record.
+	resetPrep, resetUnchanged, err := s.PrepareGroupSetting(ctx, PurposeAgent, json.RawMessage(`null`))
+	if err != nil || resetUnchanged != "" {
+		t.Fatalf("prepare inbox.agent reset: unchanged=%q err=%v", resetUnchanged, err)
+	}
+	if _, err := s.ApplyModelGroupPatch(ctx, resetPrep); err != nil {
+		t.Fatalf("apply inbox.agent reset: %v", err)
+	}
+	if got := resolved(t, s, PurposeAgent); got != agentsBinding {
+		t.Fatalf("inbox.agent after reset = %+v, want %+v", got, agentsBinding)
+	}
+	var untouched ModelRecord
+	if _, err := st.Setting(ctx, ModelKey(PurposeAgent), &untouched); err != nil || untouched.Revision != legacy.Revision || untouched.Binding != legacy.Binding {
+		t.Fatalf("dormant record changed: %+v %v", untouched, err)
 	}
 }

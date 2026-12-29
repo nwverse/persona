@@ -12,8 +12,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -185,18 +187,25 @@ func evictMemoSetting(ctx context.Context, key string) {
 }
 
 func (c *Component) discoveredOptIn(ctx context.Context) discoveredOptInStore {
+	cfg, _ := c.discoveredOptInKnown(ctx)
+	return cfg
+}
+
+// discoveredOptInKnown is discoveredOptIn with whether the setting was read: nothing opted in and an unread setting look
+// the same otherwise.
+func (c *Component) discoveredOptInKnown(ctx context.Context) (discoveredOptInStore, bool) {
 	st := c.host.Store()
 	if st == nil {
-		return defaultDiscoveredOptInStore()
+		return defaultDiscoveredOptInStore(), true
 	}
 	var cfg discoveredOptInStore
 	found, err := MemoSetting(ctx, st, discoveredOptInKey, &cfg)
 	if err != nil {
 		c.host.Logf("execution: read %s: %v", discoveredOptInKey, err)
-		return defaultDiscoveredOptInStore()
+		return defaultDiscoveredOptInStore(), false
 	}
 	if found && (cfg.Version >= discoveredOptInVersion || cfg.Initialized) {
-		return normalizeDiscoveredStore(cfg)
+		return normalizeDiscoveredStore(cfg), true
 	}
 	return c.seedGrandfatheredDiscovered(ctx)
 }
@@ -204,10 +213,10 @@ func (c *Component) discoveredOptIn(ctx context.Context) discoveredOptInStore {
 // seedGrandfatheredDiscovered initializes execution.discovered_opt_in exactly once when the key is absent or
 // uninitialized. Only external launchers actively referenced by model_config.*, model_config.overrides.v1.task.*, or
 // model_profiles are grandfathered with auto_grandfathered=true.
-func (c *Component) seedGrandfatheredDiscovered(ctx context.Context) discoveredOptInStore {
+func (c *Component) seedGrandfatheredDiscovered(ctx context.Context) (discoveredOptInStore, bool) {
 	st := c.host.Store()
 	if st == nil {
-		return defaultDiscoveredOptInStore()
+		return defaultDiscoveredOptInStore(), true
 	}
 	c.models.discoveredMu.Lock()
 	defer c.models.discoveredMu.Unlock()
@@ -216,18 +225,20 @@ func (c *Component) seedGrandfatheredDiscovered(ctx context.Context) discoveredO
 	found, err := st.Setting(ctx, discoveredOptInKey, &existing)
 	if err != nil {
 		c.host.Logf("execution: read %s for seed: %v", discoveredOptInKey, err)
-		return defaultDiscoveredOptInStore()
+		return defaultDiscoveredOptInStore(), false
 	}
 	if found && (existing.Version >= discoveredOptInVersion || existing.Initialized) {
-		return normalizeDiscoveredStore(existing)
+		return normalizeDiscoveredStore(existing), true
 	}
 
-	refs := c.discoveredActiveReferences(ctx)
+	refs, refsKnown := c.discoveredReferencesKnown(ctx)
+	stored, managedKnown := c.StoredLaunchersKnown(ctx)
 	managed := map[string]bool{}
-	for _, m := range c.StoredLaunchers(ctx) {
+	for _, m := range stored {
 		managed[m.Name] = true
 	}
-	seenByMachine := c.discoveredSeenSnapshot(ctx)
+	seenByMachine, seenKnown := c.discoveredSeenKnown(ctx)
+	complete := refsKnown && managedKnown && seenKnown
 
 	now := time.Now().UTC()
 	entries := []discoveredOptInEntry{}
@@ -288,18 +299,28 @@ func (c *Component) seedGrandfatheredDiscovered(ctx context.Context) discoveredO
 
 	out := discoveredOptInStore{
 		Version:     discoveredOptInVersion,
-		Initialized: true,
+		Initialized: complete,
 		Enabled:     entries,
+	}
+	if !complete {
+		return out, false // seeded once and for all: keep readable tools active without saving half of it
 	}
 	if err := st.PutSetting(ctx, discoveredOptInKey, out); err != nil {
 		c.host.Logf("execution: write seeded %s: %v", discoveredOptInKey, err)
+		return out, false // as when the request was cancelled, and what it was made from may not have been read either
 	}
 	evictMemoSetting(ctx, discoveredOptInKey)
-	return out
+	return out, true
 }
 
 // discoveredSeenSnapshot reads every computer's last-seen launcher list without triggering live node scans.
 func (c *Component) discoveredSeenSnapshot(ctx context.Context) map[string][]proto.Launcher {
+	seen, _ := c.discoveredSeenKnown(ctx)
+	return seen
+}
+
+// discoveredSeenKnown is discoveredSeenSnapshot with whether the stored lists were read, when it takes them.
+func (c *Component) discoveredSeenKnown(ctx context.Context) (map[string][]proto.Launcher, bool) {
 	out := map[string][]proto.Launcher{}
 	c.models.ZshrcMu.Lock()
 	for mid, list := range c.models.Zshrc {
@@ -307,23 +328,52 @@ func (c *Component) discoveredSeenSnapshot(ctx context.Context) map[string][]pro
 	}
 	c.models.ZshrcMu.Unlock()
 	if len(out) > 0 {
-		return out
+		return out, true
 	}
 	if st := c.host.Store(); st != nil {
 		var persisted map[string][]proto.Launcher
-		if found, err := st.Setting(ctx, LaunchersZshrcKey, &persisted); err == nil && found {
-			for mid, list := range persisted {
-				out[mid] = slices.Clone(list)
-			}
+		if _, err := st.Setting(ctx, LaunchersZshrcKey, &persisted); err != nil {
+			return out, false
+		}
+		for mid, list := range persisted {
+			out[mid] = slices.Clone(list)
 		}
 	}
-	return out
+	return out, true
+}
+
+// discoveredRules are what says whether a launcher is allowed on a computer, for what removes data of those that are not.
+type discoveredRules struct {
+	managed map[string]bool
+	hidden  []string
+	optIn   discoveredOptInStore
+	seen    map[string][]proto.Launcher
+}
+
+// readDiscoveredRules reports false when a setting could not be read, as when the request was cancelled. It would read as
+// empty, every launcher it allows as disallowed: nothing may be removed then. The hidden launchers are the exception, for
+// an unread list of them only allows more.
+func (c *Component) readDiscoveredRules(ctx context.Context) (discoveredRules, bool) {
+	managed, managedKnown := c.StoredLaunchersKnown(ctx)
+	optIn, optInKnown := c.discoveredOptInKnown(ctx)
+	seen, seenKnown := c.discoveredSeenKnown(ctx)
+	rules := discoveredRules{managed: map[string]bool{}, hidden: c.HiddenLaunchers(ctx), optIn: optIn, seen: seen}
+	for _, m := range managed {
+		rules.managed[m.Name] = true
+	}
+	return rules, managedKnown && optInKnown && seenKnown
 }
 
 // discoveredActiveReferences scans active model_config.*, model_config.overrides.v1.task.* and model_profiles and
 // returns launcher name -> sorted reference labels.
 func (s *Component) discoveredActiveReferences(ctx context.Context) map[string][]string {
-	refs := map[string][]string{}
+	refs, _ := s.discoveredReferencesKnown(ctx)
+	return refs
+}
+
+// discoveredReferencesKnown is discoveredActiveReferences with whether all the settings it takes them from were read.
+func (s *Component) discoveredReferencesKnown(ctx context.Context) (map[string][]string, bool) {
+	refs, known := map[string][]string{}, true
 	addRef := func(launcher, ref string) {
 		launcher = strings.TrimSpace(launcher)
 		if launcher == "" || ref == "" {
@@ -341,69 +391,266 @@ func (s *Component) discoveredActiveReferences(ctx context.Context) map[string][
 
 	st := s.host.Store()
 	if pstore, ok := st.(SettingsPrefixStore); ok && st != nil {
-		if raw, err := pstore.SettingsPrefix(ctx, ModelKeyPrefix); err == nil {
+		if raw, err := pstore.SettingsPrefix(ctx, ModelKeyPrefix); err != nil {
+			known = false
+		} else {
 			for _, key := range slices.Sorted(maps.Keys(raw)) {
 				id, ok := modelRecordKeyID(key)
 				if !ok || key != ModelRecordKey(id) {
 					continue // skip retired dormant keys such as model_config.task.<id>
 				}
-				var rec ModelRecord
-				if err := json.Unmarshal(raw[key], &rec); err != nil {
-					continue
-				}
-				label := "model_config:" + id
-				if taskID, isTask := strings.CutPrefix(id, "task."); isTask {
-					label = "task:" + taskID
-				}
-				addBinding(rec.Binding, label)
+				binding, recOK := decodeModelRecordBinding(raw[key])
+				addBinding(binding, modelRecordRefLabel(id))
+				known = known && recOK
 			}
 		}
 	} else if st != nil {
-		for _, id := range ModelConfigIDs {
-			if rec, err := s.ModelRecord(ctx, id); err == nil {
-				addBinding(rec.Binding, "model_config:"+id)
+		readRecord := func(id, label string) {
+			var raw json.RawMessage
+			found, err := MemoSetting(ctx, st, ModelRecordKey(id), &raw)
+			if err != nil {
+				known = false
+				return
 			}
+			if !found {
+				return
+			}
+			binding, recOK := decodeModelRecordBinding(raw)
+			addBinding(binding, label)
+			known = known && recOK
+		}
+		for _, id := range ModelConfigIDs {
+			readRecord(id, "model_config:"+id)
 		}
 		for _, tv := range s.host.TaskViews(ctx) {
-			if rec, err := s.ModelRecord(ctx, "task."+tv.ID); err == nil {
-				addBinding(rec.Binding, "task:"+tv.ID)
-			}
+			readRecord("task."+tv.ID, "task:"+tv.ID)
 		}
 	}
 
-	if ps, _, err := s.ReadModelProfiles(ctx); err == nil {
+	if ps, found, err := s.ReadModelProfiles(ctx); err != nil {
+		known = false
+		var syntaxErr *json.SyntaxError
+		if found && st != nil && !errors.As(err, &syntaxErr) {
+			var raw json.RawMessage
+			if rawFound, rawErr := MemoSetting(ctx, st, ModelProfilesKey, &raw); rawErr == nil && rawFound {
+				salvageModelProfilesRefs(raw, addRef, addBinding)
+			}
+		}
+	} else {
 		for _, p := range ps.Profiles {
-			pname := cmp.Or(strings.TrimSpace(p.ID), strings.TrimSpace(p.Name))
-			for _, pid := range slices.Sorted(maps.Keys(p.Purposes)) {
-				addBinding(p.Purposes[pid], "profile:"+pname+"."+pid)
-			}
-			for _, tier := range slices.Sorted(maps.Keys(p.Tiers)) {
-				ref := "profile:" + pname + ".tier." + tier
-				for _, c := range p.Tiers[tier].List() {
-					addRef(c.Launcher, ref)
-					if ch := strings.TrimSpace(c.Channel); ch != "" {
-						if name, ok := proto.ShellChannelLauncher(ch); ok && name != "" {
-							addRef(name, ref)
-						} else if rt, ok := proto.NativeChannelRuntime(ch); ok && rt != "" {
-							addRef(rt, ref)
-						}
-					}
-					if rt := strings.TrimSpace(c.Runtime); rt != "" {
-						addRef(rt, ref)
-					}
-				}
-			}
+			addModelProfileRefs(p, addRef, addBinding)
 		}
 	}
 
-	if launcher, ok := s.host.SavedLauncher(ctx); ok && strings.TrimSpace(launcher) != "" {
+	launcher, saved := s.host.SavedLauncher(ctx)
+	if saved {
 		addRef(launcher, "assistant.settings")
+	} else {
+		known = false
+		if st != nil {
+			var raw json.RawMessage
+			if found, err := MemoSetting(ctx, st, settings.ProfileKey, &raw); err == nil && found {
+				addRef(decodeRawStringField(raw, "launcher"), "assistant.settings")
+			}
+		}
 	}
 
 	for name := range refs {
 		sort.Strings(refs[name])
 	}
-	return refs
+	return refs, known
+}
+
+func modelRecordRefLabel(id string) string {
+	if taskID, isTask := strings.CutPrefix(id, "task."); isTask {
+		return "task:" + taskID
+	}
+	return "model_config:" + id
+}
+
+// decodeModelRecordBinding decodes one stored model_config.* record. When full decoding fails, it returns ok=false so
+// seeding is not finalized from a broken record, while still salvaging an intact binding.provider for active tools.
+func decodeModelRecordBinding(raw json.RawMessage) (assistantwire.ModelBinding, bool) {
+	var rec ModelRecord
+	if err := json.Unmarshal(raw, &rec); err == nil {
+		return rec.Binding, true
+	}
+	return salvageModelBinding(raw), false
+}
+
+func salvageModelBinding(raw json.RawMessage) assistantwire.ModelBinding {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return assistantwire.ModelBinding{}
+	}
+	rawBinding, ok := rawObjectField(obj, "binding")
+	if !ok {
+		return assistantwire.ModelBinding{}
+	}
+	return salvageBindingProvider(rawBinding)
+}
+
+func salvageBindingProvider(raw json.RawMessage) assistantwire.ModelBinding {
+	var b assistantwire.ModelBinding
+	if err := json.Unmarshal(raw, &b); err == nil {
+		return b
+	}
+	if provider := decodeRawStringField(raw, "provider"); provider != "" {
+		return assistantwire.ModelBinding{Provider: provider}
+	}
+	return assistantwire.ModelBinding{}
+}
+
+func addTierCandidateRefs(c assistantwire.TierCandidate, ref string, addRef func(launcher, ref string)) {
+	addRef(c.Launcher, ref)
+	if ch := strings.TrimSpace(c.Channel); ch != "" {
+		if name, ok := proto.ShellChannelLauncher(ch); ok && name != "" {
+			addRef(name, ref)
+		} else if rt, ok := proto.NativeChannelRuntime(ch); ok && rt != "" {
+			addRef(rt, ref)
+		}
+	}
+	if rt := strings.TrimSpace(c.Runtime); rt != "" {
+		addRef(rt, ref)
+	}
+}
+
+func addModelProfileRefs(p ModelProfile, addRef func(launcher, ref string), addBinding func(assistantwire.ModelBinding, string)) {
+	pname := cmp.Or(strings.TrimSpace(p.ID), strings.TrimSpace(p.Name))
+	for _, pid := range slices.Sorted(maps.Keys(p.Purposes)) {
+		addBinding(p.Purposes[pid], "profile:"+pname+"."+pid)
+	}
+	for _, tier := range slices.Sorted(maps.Keys(p.Tiers)) {
+		ref := "profile:" + pname + ".tier." + tier
+		for _, c := range p.Tiers[tier].List() {
+			addTierCandidateRefs(c, ref, addRef)
+		}
+	}
+}
+
+// salvageModelProfilesRefs extracts references from any intact profiles, purposes, tiers, or candidates inside a
+// model_profiles setting that failed full decoding, so one broken profile never turns off healthy tools in use.
+func salvageModelProfilesRefs(raw json.RawMessage, addRef func(launcher, ref string), addBinding func(assistantwire.ModelBinding, string)) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil || top == nil {
+		return
+	}
+	rawProfiles, ok := rawObjectField(top, "profiles")
+	if !ok {
+		return
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(rawProfiles, &items); err != nil {
+		return
+	}
+	for _, item := range items {
+		var p ModelProfile
+		if err := json.Unmarshal(item, &p); err == nil {
+			migrateSeededTiers(&p)
+			addModelProfileRefs(p, addRef, addBinding)
+			continue
+		}
+		salvageSingleProfileRefs(item, addRef, addBinding)
+	}
+}
+
+func salvageSingleProfileRefs(raw json.RawMessage, addRef func(launcher, ref string), addBinding func(assistantwire.ModelBinding, string)) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return
+	}
+	pname := cmp.Or(strings.TrimSpace(decodeObjectStringField(obj, "id")), strings.TrimSpace(decodeObjectStringField(obj, "name")))
+	if rawPurposes, ok := rawObjectField(obj, "purposes"); ok {
+		var purposes map[string]json.RawMessage
+		if err := json.Unmarshal(rawPurposes, &purposes); err == nil {
+			for _, pid := range slices.Sorted(maps.Keys(purposes)) {
+				addBinding(salvageBindingProvider(purposes[pid]), "profile:"+pname+"."+pid)
+			}
+		}
+	}
+	if rawTiers, ok := rawObjectField(obj, "tiers"); ok {
+		var tiers map[string]json.RawMessage
+		if err := json.Unmarshal(rawTiers, &tiers); err == nil {
+			for _, tier := range slices.Sorted(maps.Keys(tiers)) {
+				salvageModelTierRefs(tiers[tier], "profile:"+pname+".tier."+tier, addRef)
+			}
+		}
+	}
+}
+
+func salvageModelTierRefs(raw json.RawMessage, ref string, addRef func(launcher, ref string)) {
+	var t assistantwire.ModelTier
+	if err := json.Unmarshal(raw, &t); err == nil {
+		for _, c := range t.List() {
+			addTierCandidateRefs(c, ref, addRef)
+		}
+		return
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return
+	}
+	if rawCands, ok := rawObjectField(obj, "candidates"); ok {
+		var cands []json.RawMessage
+		if err := json.Unmarshal(rawCands, &cands); err == nil {
+			for _, rc := range cands {
+				salvageTierCandidateRefs(rc, ref, addRef)
+			}
+		}
+	}
+	salvageTierCandidateObject(obj, ref, addRef)
+}
+
+func salvageTierCandidateRefs(raw json.RawMessage, ref string, addRef func(launcher, ref string)) {
+	var c assistantwire.TierCandidate
+	if err := json.Unmarshal(raw, &c); err == nil {
+		addTierCandidateRefs(c, ref, addRef)
+		return
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err == nil && obj != nil {
+		salvageTierCandidateObject(obj, ref, addRef)
+	}
+}
+
+func salvageTierCandidateObject(obj map[string]json.RawMessage, ref string, addRef func(launcher, ref string)) {
+	addTierCandidateRefs(assistantwire.TierCandidate{
+		Launcher: decodeObjectStringField(obj, "launcher"),
+		Channel:  decodeObjectStringField(obj, "channel"),
+		Runtime:  decodeObjectStringField(obj, "runtime"),
+	}, ref, addRef)
+}
+
+func rawObjectField(obj map[string]json.RawMessage, name string) (json.RawMessage, bool) {
+	if v, ok := obj[name]; ok {
+		return v, true
+	}
+	for _, k := range slices.Sorted(maps.Keys(obj)) {
+		if strings.EqualFold(k, name) {
+			return obj[k], true
+		}
+	}
+	return nil, false
+}
+
+func decodeObjectStringField(obj map[string]json.RawMessage, name string) string {
+	raw, ok := rawObjectField(obj, name)
+	if !ok {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return ""
+	}
+	return s
+}
+
+func decodeRawStringField(raw json.RawMessage, name string) string {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return ""
+	}
+	return decodeObjectStringField(obj, name)
 }
 
 func (c *Component) matchDiscoveredEntry(machine string, l proto.Launcher, cfg discoveredOptInStore) (discoveredOptInEntry, bool) {
@@ -506,22 +753,20 @@ func (c *Component) IsDiscoveredAllowed(ctx context.Context, machine string, l p
 	return c.isDiscoveredAllowedWith(machine, l, nil, c.discoveredOptIn(ctx))
 }
 
-// pruneDisallowedHealthRecords removes legacy or stale health records whose launchers are discovered external tools
-// that are not currently opted in. It reads settings before taking s.health.mu to avoid lock inversion.
+// pruneDisallowedHealthRecords removes records of discovered tools that are no longer opted in.
+// A hidden launcher can still start by name and needs its recovery state. Read settings before
+// taking the health lock and skip removal if any required setting could not be read.
 func (c *Component) pruneDisallowedHealthRecords(ctx context.Context, machineFilter string) int {
 	if c.discoveredAllowAll {
 		return 0
 	}
-	managed := map[string]bool{}
-	for _, m := range c.StoredLaunchers(ctx) {
-		managed[m.Name] = true
+	rules, known := c.readDiscoveredRules(ctx)
+	if !known {
+		return 0
 	}
-	hidden := c.HiddenLaunchers(ctx)
-	cfg := c.discoveredOptIn(ctx)
-	seen := c.discoveredSeenSnapshot(ctx)
 
 	findSeen := func(machine, name, agent string) proto.Launcher {
-		for _, l := range seen[machine] {
+		for _, l := range rules.seen[machine] {
 			if l.Name == name {
 				return l
 			}
@@ -541,11 +786,11 @@ func (c *Component) pruneDisallowedHealthRecords(ctx context.Context, machineFil
 		if machineFilter != "" && machineFilter != "*" && r.Machine != machineFilter && !c.host.SameMachine(r.Machine, machineFilter) {
 			continue
 		}
-		if managed[r.Launcher] {
+		if rules.managed[r.Launcher] {
 			continue
 		}
 		l := findSeen(r.Machine, r.Launcher, r.Agent)
-		if !c.isDiscoveredAllowedWith(r.Machine, l, hidden, cfg) {
+		if !c.isDiscoveredAllowedWith(r.Machine, l, nil, rules.optIn) {
 			delete(b.Recs, key)
 			delete(b.RecheckAt, key)
 			removed++
@@ -596,10 +841,7 @@ func (c *Component) DiscoveredToolsView(ctx context.Context, machineFilter strin
 	cfg := c.discoveredOptIn(ctx)
 	hidden := c.HiddenLaunchers(ctx)
 	refs := c.discoveredActiveReferences(ctx)
-	managed := map[string]bool{}
-	for _, m := range c.StoredLaunchers(ctx) {
-		managed[m.Name] = true
-	}
+	managed := c.storedOn(ctx)
 
 	_, devByID, seenMap, machineIDs := c.discoveredInventory(ctx)
 
@@ -620,7 +862,7 @@ func (c *Component) DiscoveredToolsView(ctx context.Context, machineFilter strin
 		}
 		dedupe := map[string]bool{}
 		for _, l := range seenMap[mid] {
-			if l.Name == "" || managed[l.Name] || isExternalAdapterLauncher(l) {
+			if l.Name == "" || managed(mid, l.Name) || isExternalAdapterLauncher(l) {
 				continue
 			}
 			if classifyDiscoveredEntry(l) == entryClassCore {
@@ -694,6 +936,9 @@ func (c *Component) DiscoveredToolsView(ctx context.Context, machineFilter strin
 }
 
 var errInvalidDiscoveredRequest = errors.New("invalid discovered opt-in request")
+
+// errOptInUnread: a tool was switched while the settings could not be read. Nothing was changed.
+var errOptInUnread = i18n.Err("assistant-execution.err_opt_in_unread")
 
 // updateDiscoveredOptIn applies PUT /api/v1/execution/discovered idempotently, invalidates the launcher list cache,
 // and prunes health records for newly disabled external tools.
@@ -771,8 +1016,11 @@ func (c *Component) updateDiscoveredOptIn(ctx context.Context, req putDiscovered
 				return proto.DiscoveredToolsResponse{}, fmt.Errorf("%w: each update needs machine and source or launcher", errInvalidDiscoveredRequest)
 			}
 		}
-		// Ensure initial grandfathering runs before mutating a single entry so unrelated active bindings stay intact.
-		_ = c.discoveredOptIn(ctx)
+		// Ensure initial grandfathering runs before mutating a single entry so unrelated active bindings stay intact. Saving
+		// this entry ends it for good, so a list that could not be made up yet is not begun with it.
+		if _, known := c.discoveredOptInKnown(ctx); !known {
+			return proto.DiscoveredToolsResponse{}, errOptInUnread
+		}
 
 		c.models.discoveredMu.Lock()
 		var cur discoveredOptInStore
@@ -806,12 +1054,53 @@ func (c *Component) updateDiscoveredOptIn(ctx context.Context, req putDiscovered
 	evictMemoSetting(ctx, discoveredOptInKey)
 	c.InvalidateLauncherListCache(invalidateMachine)
 	c.pruneDisallowedHealthRecords(ctx, invalidateMachine)
+	c.pruneDisallowedModelPicks(ctx, invalidateMachine)
 	c.host.ProfileChanged(ctx)
 	c.pushCursorHistory(ctx, invalidateMachine) // the computers' Cursor CLI history follows the opt-in
 
 	resp := c.DiscoveredToolsView(ctx, "")
 	resp.OK = true
 	return resp, nil
+}
+
+// pruneDisallowedModelPicks clears persisted conversation picks (and direction pins) pointing to discovered external
+// launchers that are no longer opted in, so disabling a discovered launcher does not leave conversations stuck on
+// launcher_missing. Only launchers seen in the machine's inventory as disallowed discovered tools are pruned; managed
+// and core launchers are untouched, and so are hidden ones that are opted in: hiding only takes a launcher out of the
+// pickers, a conversation that runs it goes on (WithUnhidden). When a setting cannot be read nothing is cleared, and
+// nothing makes up for it but the next switch on the computer: until then such a conversation keeps its pick and is as a
+// rule refused as launcher_missing. Choosing another model ends that.
+func (c *Component) pruneDisallowedModelPicks(ctx context.Context, machineFilter string) int {
+	if c.discoveredAllowAll {
+		return 0
+	}
+	rules, known := c.readDiscoveredRules(ctx)
+	if !known {
+		c.host.Logf("execution: what is allowed could not be read; conversations keep their picks of switched-off tools")
+		return 0
+	}
+	if len(rules.seen) == 0 {
+		return 0
+	}
+	return c.pruneRemovedLauncherPicks(ctx, func(machine, launcher string) bool {
+		if rules.managed[launcher] {
+			return false
+		}
+		if machineFilter != "" && machineFilter != "*" && machine != machineFilter && !c.host.SameMachine(machine, machineFilter) {
+			return false
+		}
+		for mid, list := range rules.seen {
+			if mid != machine && !c.host.SameMachine(mid, machine) {
+				continue
+			}
+			for _, l := range list {
+				if l.Name == launcher {
+					return !c.isDiscoveredAllowedWith(machine, l, nil, rules.optIn)
+				}
+			}
+		}
+		return false
+	})
 }
 
 func applyDiscoveredUpdate(entries []discoveredOptInEntry, u discoveredOptInUpdate, now time.Time) []discoveredOptInEntry {

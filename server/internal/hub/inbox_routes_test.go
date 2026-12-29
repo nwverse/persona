@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 // The hub's part of the inbox, which is the manager's (the assistant's items, the extensions' sources): it relays the
@@ -35,7 +36,7 @@ func TestInboxRoutesWithoutTheManager(t *testing.T) {
 		}
 	}
 	// GET /api/v1/inbox/{id}/senders requires a registered full user device: master token gets 403, phone gets 503 offline.
-	if code, out := call(t, mux, "GET", "/api/v1/inbox/x/senders", h.cfg.Token, ""); code != http.StatusForbidden || out["code"] != codeMessagingWriteNeedsDevice {
+	if code, out := call(t, mux, "GET", "/api/v1/inbox/x/senders", h.cfg.Token, ""); code != http.StatusForbidden || out["code"] != httpauth.CodeMessagingWriteNeedsDevice {
 		t.Fatalf("/api/v1/inbox/x/senders with master token: %d %v", code, out)
 	}
 	if code, out := call(t, mux, "GET", "/api/v1/inbox/x/senders", "synthetic-phone", ""); code != http.StatusServiceUnavailable || out["code"] != "assistant_offline" {
@@ -238,11 +239,7 @@ func newReceiptHub(t *testing.T) (*Hub, *receiptStore, http.Handler) {
 	return h, s, h.routes()
 }
 
-func (s *receiptStore) count() int {
-	s.ops.mu.Lock()
-	defer s.ops.mu.Unlock()
-	return len(s.ops.ops)
-}
+func (s *receiptStore) count() int { s.ops.mu.Lock(); defer s.ops.mu.Unlock(); return len(s.ops.ops) }
 
 func (s *receiptStore) BeginClientOp(ctx context.Context, op db.ClientOp) (*db.ClientOp, bool, error) {
 	return s.ops.BeginClientOp(ctx, op)
@@ -357,22 +354,22 @@ func TestInboxHandoffImagesHubGuards(t *testing.T) {
 	h, _, mux := newReceiptHub(t)
 	fm, _ := connectInboxManager(t, h)
 	asked := fm.setHTTPOK(`{"ok":true}`)
-	paths := []string{"/api/v1/inbox/x/handoff", "/api/v1/inbox/x/handoff/queue"}
+	routes := [][2]string{{"/api/v1/inbox/x/handoff", "inbox_handoff_images_unsupported"}, {"/api/v1/inbox/x/handoff/queue", "inbox_handoff_images_unsupported"}, {"/api/v1/assistant/conversations/main1/aside", "assistant_aside_images_unsupported"}}
 	withImg, big := `{"text":"","images":[{"mime":"image/png","data":"AAAA"}]}`, `{"text":"`+strings.Repeat("a", (1<<20)+1024)+`"}`
-	for i, p := range paths {
-		if code, out := call(t, mux, "POST", p, h.cfg.Token, withImg); code != http.StatusNotImplemented || out["code"] != "inbox_handoff_images_unsupported" || asked.Load() != int32(i) {
-			t.Fatalf("legacy %s with images: %d %v asked=%d", p, code, out, asked.Load())
+	for i, rt := range routes {
+		if code, out := call(t, mux, "POST", rt[0], h.cfg.Token, withImg); code != http.StatusNotImplemented || out["code"] != rt[1] || asked.Load() != int32(i) {
+			t.Fatalf("legacy %s with images: %d %v asked=%d", rt[0], code, out, asked.Load())
 		}
-		if code, _ := call(t, mux, "POST", p, h.cfg.Token, `{"text":"ok","images":[]}`); code != http.StatusOK {
-			t.Fatalf("legacy %s empty images: %d", p, code)
+		if code, _ := call(t, mux, "POST", rt[0], h.cfg.Token, `{"text":"ok","images":[]}`); code != http.StatusOK {
+			t.Fatalf("legacy %s empty images: %d", rt[0], code)
 		}
 	}
 	h.bus.mu.Lock()
-	h.bus.current[assistantwire.AssistantID].presence.Capabilities = append(h.bus.current[assistantwire.AssistantID].presence.Capabilities, assistantwire.CapabilityHandoffImages)
+	h.bus.current[assistantwire.AssistantID].presence.Capabilities = append(h.bus.current[assistantwire.AssistantID].presence.Capabilities, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityAssistantAsideImages)
 	h.bus.mu.Unlock()
-	for _, p := range paths {
-		if code, _ := call(t, mux, "POST", p, h.cfg.Token, withImg); code != http.StatusOK {
-			t.Fatalf("capable %s with images: %d", p, code)
+	for _, rt := range routes {
+		if code, _ := call(t, mux, "POST", rt[0], h.cfg.Token, withImg); code != http.StatusOK {
+			t.Fatalf("capable %s with images: %d", rt[0], code)
 		}
 	}
 	if code, _ := call(t, mux, "POST", "/api/v1/inbox/x/reply", h.cfg.Token, big); code != http.StatusRequestEntityTooLarge {

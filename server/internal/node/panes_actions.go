@@ -12,8 +12,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 )
 
 // What the terminal browser's and the sidebar's context menus change on a computer (docs/integrations/terminal.md "Node menus"):
@@ -30,10 +30,8 @@ func (n *Node) listedPane(ctx context.Context, pane string) (host.Agent, error) 
 	if _, err := n.shellPane(ctx, pane); err != nil {
 		return host.Agent{}, err
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for _, l := range n.layouts {
-		for _, p := range l.panes {
+	for _, l := range n.panes.View().Layouts() {
+		for p := range l.Panes() {
 			if p.PaneID == pane {
 				return p, nil
 			}
@@ -68,9 +66,10 @@ func (n *Node) hostOfKind(kind string) (host.Host, error) {
 // listedTab checks that the host lists the tab (refreshing once when it does not: a tab opened a moment ago).
 func (n *Node) listedTab(ctx context.Context, h host.Host, tab string) error {
 	has := func() bool {
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		_, ok := n.layouts[h.Kind()].slots[tab]
+		l, ok := n.panes.View().LayoutOf(h.Kind())
+		if ok {
+			_, ok = l.Slot(tab)
+		}
 		return ok
 	}
 	if tab == "" {
@@ -145,7 +144,7 @@ func (n *Node) closePane(ctx context.Context, pane string) error {
 		return n.close(ctx, id)
 	}
 	n.mu.Lock()
-	mark := n.personaTabLocked(p)
+	mark := n.personaTabLocked(n.panes.View(), p)
 	n.mu.Unlock()
 	if validID(mark) {
 		release := n.execution().Recovery().Take(mark)
@@ -168,10 +167,8 @@ func (n *Node) closePane(ctx context.Context, pane string) error {
 
 // sessionOfPane is the agent session bound to a pane ("" for a plain shell); the same one every time when two claim it.
 func (n *Node) sessionOfPane(pane string) string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
 	best := ""
-	for id, a := range n.agents {
+	for id, a := range n.panes.View().Agents() {
 		if a.PaneID == pane && (best == "" || id < best) {
 			best = id
 		}
@@ -266,6 +263,9 @@ func (n *Node) runAgentInPane(ctx context.Context, pane, launcher string) (*prot
 	}
 	if _, err := terminalLauncher(launcher, ""); err != nil { // an app's launcher (claudedesktop_new.go)
 		return nil, err
+	}
+	if strings.HasPrefix(launcher, agyProfilePrefix) {
+		return nil, errors.New("agy-profile: managed Antigravity profiles run through the companion, not directly in a terminal pane")
 	}
 	p, err := n.listedPane(ctx, pane)
 	if err != nil {

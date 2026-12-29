@@ -136,8 +136,10 @@ in `docs/protocol/counts.md`; step 6 of the plan, #15512): `{"version": 1, "case
 
 - A case whose `input.needs_you` names a case of `spec/fixtures/needs-you` holds, as `counts.agents_needs_you`, the rows
   `fleetcount` decides for that case on the Agents list: the counted rows in `keys`, the muted and held ones in `held`,
-  each reason as the adapter spells it, and a quiet task's agent in neither. `TestViewSamplesAreFleetcountsRows`
-  (`server/internal/assistant/fleetcount/fleetcountadapt`) checks it, and that `totals` repeats `n`.
+  each reason as the adapter spells it, and a quiet task's agent in neither. When any counted row is a bot's open Home
+  Chat (`bot.home: true`), `bot_homes` reports how many of `n` are bot Home Chats (omitted when 0; #42034).
+  `TestViewSamplesAreFleetcountsRows` (`server/internal/assistant/fleetcount/fleetcountadapt`) checks it, and that
+  `totals` repeats `n`.
 - A case whose `input.todo_counts` also names a case of `spec/fixtures/todo-counts` holds, as `counts.todos_needs_you`,
   that list's `needs_you` with no row listed (all of `n` is `more`), and the same test checks it; a case that names none
   is a view from a manager that has not counted its to-dos yet, without `todos_needs_you`.

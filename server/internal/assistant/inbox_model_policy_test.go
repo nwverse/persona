@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -75,7 +76,7 @@ func requireInboxRefusal(t *testing.T, res proto.ToolResult, name string) {
 func TestInboxModelOutboundToolsDenied(t *testing.T) {
 	h, _, _ := handledHub(t)
 	// Keep the Inbox policy layer independent of the high-sensitivity baseline; pin the legacy folding path (#23568).
-	setSettings(t, h.Service, func(v *Settings) { off := false; v.ToolFolding = &off })
+	setSettings(t, h.Service, func(v *Settings) { v.Tools.Fold(false) })
 	ext := &policyExtensions{read: map[string]bool{
 		"mail_send": false, "github_comment": false, "github_review": false,
 		"lark_image": false, "lark_agent_reply": false, "example_future_write": false, "computer_run": false,
@@ -102,7 +103,11 @@ func TestInboxModelOutboundToolsDenied(t *testing.T) {
 			requireInboxRefusal(t, res, name)
 		})
 	}
-	for _, name := range []string{"phone_notify", "phone_messages_compose", "phone_clipboard_set", "phone_shortcut_run"} {
+	for _, name := range []string{
+		"phone_notify", "phone_messages_compose", "phone_clipboard_set", "phone_shortcut_run",
+		"phone_photos_favorite", "phone_photos_album_create", "phone_photos_album_add",
+		"phone_photos_album_remove", "phone_photos_delete", "phone_photos_review_create",
+	} {
 		t.Run(name, func(t *testing.T) {
 			requireInboxRefusal(t, inboxTool(t, h, "s1", name, `{}`), name)
 		})
@@ -146,7 +151,11 @@ func TestInboxModelReadOnlyInvestigationAndSuggestion(t *testing.T) {
 	if calls := h.f.appParams(assistantwire.AppPhone, assistantwire.PhoneCall); len(calls) != 1 {
 		t.Fatalf("phone read executed %d times, want 1", len(calls))
 	}
-	for _, name := range []string{"agents_list", "task_list", "task_get"} {
+	for _, name := range []string{
+		"agents_list", "task_list", "task_get",
+		"phone_photos_recent", "phone_photo_get", "phone_photos_albums",
+		"phone_photos_contact_sheet", "phone_photos_review_status", "phone_medications",
+	} {
 		if _, refused := h.Service.inboxModelRefusal(t.Context(), "server", "s1", OriginInbox, name); refused {
 			t.Fatalf("read-only %s investigation was refused", name)
 		}
@@ -156,9 +165,9 @@ func TestInboxModelReadOnlyInvestigationAndSuggestion(t *testing.T) {
 	if res := inboxTool(t, h, "s1", "inbox_suggest", args); res.IsError {
 		t.Fatalf("inbox_suggest: %+v", res)
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	suggestion := it.Suggestion
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	if suggestion == nil || suggestion.Text != "Suggested reply" || len(lark.got) != 0 {
 		t.Fatalf("suggestion=%+v, outbound replies=%v", suggestion, lark.got)
 	}
@@ -381,9 +390,9 @@ func TestInboxDeliverNotesReattestsSessionSendOrigin(t *testing.T) {
 	h, _, it := handledHub(t)
 	h.Service.originSet(t.Context(), "server", "s1", OriginInbox, it.ID, "")
 	setModel(t, h.Service, models.PurposeAgent, ModelBinding{Provider: "launcher.claude", PermissionMode: proto.ModeBypass})
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.tell(it, inboxNote{Name: prompts.NoteNewMessages, Text: "A new message"}, true, time.Now())
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	it.Tell(record.InboxNote{Name: prompts.NoteNewMessages, Text: "A new message"}, true, time.Now())
+	h.Service.inbox.Release()
 	h.Service.deliverNotes(t.Context(), it)
 	h.f.mu.Lock()
 	defer h.f.mu.Unlock()
@@ -500,9 +509,9 @@ func TestInboxOwnerConfirmedAgentRuns(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := agentHub(t)
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = true })
-		it := disabledTwinItem(h, "item", HandlingDone, AgentSkipped, "parent-session")
+		it := disabledTwinItem(h, "item", record.HandlingDone, record.AgentSkipped, "parent-session")
 		h.Service.originSet(t.Context(), "server", "parent-session", OriginInbox, it.ID, "")
-		it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the request", At: time.Now(), MachineID: "server", Cwd: "/work"}
+		it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the request", At: time.Now(), MachineID: "server", Cwd: "/work"}
 		if _, err := h.Service.actOnSuggestion(t.Context(), it.ID, suggestionReq{Version: 1, Action: suggestConfirm}, true); err != nil {
 			t.Fatal(err)
 		}
@@ -520,10 +529,10 @@ func TestInboxOwnerConfirmedAgentRuns(t *testing.T) {
 func TestInboxOwnerConfirmedTodoRuns(t *testing.T) {
 	h := muteHub(t)
 	mergeItems(h)
-	it := h.Service.inbox.items["b"]
-	it.Agent = &InboxAgent{State: AgentDrafted, MachineID: "server", SessionID: "s1"}
+	it := h.Service.inbox.look().Items()["b"]
+	it.Agent = &record.InboxAgent{State: record.AgentDrafted, MachineID: "server", SessionID: "s1"}
 	h.Service.originSet(t.Context(), "server", "s1", OriginInbox, it.ID, "")
-	it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: "Send Ana the numbers", At: time.Now()}
+	it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: "Send Ana the numbers", At: time.Now()}
 	out, err := h.Service.actOnSuggestion(t.Context(), it.ID, suggestionReq{Version: 1, Action: suggestConfirm}, true)
 	if err != nil || out.DoneBy != doneByTodo {
 		t.Fatalf("confirmTodo: %v %+v", err, out)
@@ -543,9 +552,9 @@ func TestInboxOwnerConfirmedTodoRuns(t *testing.T) {
 func TestAgyInboxSessionPersonaMCPPolicyEnforcement(t *testing.T) {
 	h, lark, it := handledHub(t)
 	const agySid = "agy-22222222-2222-2222-2222-222222222222"
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	it.Agent.SessionID = agySid
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	ext := &policyExtensions{read: map[string]bool{
 		"lark_messages": true,
 		"message_send":  false,

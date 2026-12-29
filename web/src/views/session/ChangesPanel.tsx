@@ -3,23 +3,28 @@ import { CHANGES_TREE_INDENT, CHANGES_TREE_INDENT_MAX_SHARE, CHANGES_DIFF_MIN, C
 import { TreePaneSplitter, useResizableTreeWidth } from "../../ui/TreePaneSplitter";
 import { errorText } from "../../lib/api";
 import { relativeTo } from "../../lib/comments";
-import { below, toolFile } from "../../lib/files";
+import { normalizePath, toolFile } from "../../lib/files";
+import { below } from "../../lib/file-links";
 import { openPanel, type Panel } from "../../lib/panel";
 import { REVIEW_FEATURE } from "../../lib/session-review";
 import { hubHas, useStore } from "../../lib/store";
 import { changePath, EDIT_TOOLS, turnChanges, type ChangedFile } from "../../lib/turn-changes";
+import { activityTint, fileActivity, type FileActivity } from "../../lib/file-activity";
+import { ActivityDot } from "./activity-dot";
 import { exchangeSteps, segments, type Segment } from "../../lib/turns";
 import { cx, Spinner } from "../../ui/atoms";
 import { HeaderActions, type HeaderAction } from "../../ui/HeaderActions";
 import type { MenuItem } from "../../ui/menu-model";
 import { Icon } from "../../ui/icons";
+import { FileGlyph } from "./files/file-glyph";
 import { PanelHeader } from "../../ui/PanelHeader";
 import { t } from "../../i18n";
 import { useDiffMode } from "../../lib/code-view";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { NARROW, useMedia as useViewportMedia } from "../../lib/viewport";
 import { useMedia } from "../../ui/media-query";
-import { DiffBlocks, diffStats, editDiffs } from "../chat/ActionRow";
+import { diffStats, editDiffs } from "../chat/ActionRow";
+import { DiffBlocks } from "../chat/DiffBlocks";
 import { useSharedTranscript } from "../chat/transcript-share";
 import type { Transcript } from "../chat/useTranscript";
 import {
@@ -43,9 +48,18 @@ type ChangeEdit = {
   diffs: NonNullable<ReturnType<typeof editDiffs>>;
 };
 
-type TreeNode = { dirs: Map<string, TreeNode>; files: ChangedFile[] };
+type TreeRow = {
+  path: string;
+  shown: string;
+  add?: number;
+  del?: number;
+  exact?: boolean;
+  activity?: FileActivity;
+};
 
-function treeOf(files: ChangedFile[]): TreeNode {
+type TreeNode = { dirs: Map<string, TreeNode>; files: TreeRow[] };
+
+function treeOf(files: TreeRow[]): TreeNode {
   const root: TreeNode = { dirs: new Map(), files: [] };
   for (const file of files) {
     const parts = file.shown.split(/[\\/]/).filter(Boolean);
@@ -74,7 +88,6 @@ function FileTree({ root, collapsed, toggle, select, selected }: {
           const closed = collapsed.has(path);
           return (
             <div key={path}>
-              {/* toggles folder node in changed-files tree */}
               <button type="button" aria-expanded={!closed} onClick={() => toggle(path)} className="flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-tree-row font-medium text-ink-2 transition-colors hover:bg-hover [@media(pointer:coarse)]:min-h-11" style={{ paddingLeft: `${8 + depth * CHANGES_TREE_INDENT}px` }}>
                 <Icon name="chevronRight" size={12} className="shrink-0 text-ink-3" style={{ transform: closed ? undefined : "rotate(90deg)" }} />
                 <Icon name="folder" size={14} className="shrink-0 text-ink-3" />
@@ -85,15 +98,15 @@ function FileTree({ root, collapsed, toggle, select, selected }: {
           );
         })}
         {[...node.files].sort((a, b) => a.shown.localeCompare(b.shown)).map((file) => (
-          // selects a changed file in the tree
-          <button key={file.path} type="button" title={file.path} data-change-file={file.path} aria-current={selected === file.path ? "true" : undefined} onClick={() => select(file.path)} className={cx("flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-tree-row text-ink-2 transition-colors hover:bg-hover [@media(pointer:coarse)]:min-h-11", selected === file.path && "bg-hover-2 font-medium text-ink")}>
+          <button key={file.path} type="button" title={file.activity ? `${file.path} · ${t(`session-changes.activity_${activityTint(file.activity)}`)}` : file.path} data-change-file={file.path} data-activity={file.activity ? activityTint(file.activity) : undefined} aria-current={selected === file.path ? "true" : undefined} onClick={() => select(file.path)} className={cx("flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-tree-row text-ink-2 transition-colors hover:bg-hover [@media(pointer:coarse)]:min-h-11", selected === file.path && "bg-hover-2 font-medium text-ink")}>
             <span className="min-w-0 flex-1 overflow-hidden">
               <span className="flex items-center gap-1.5" style={{ paddingLeft: `min(${(depth + 1) * CHANGES_TREE_INDENT}px, ${CHANGES_TREE_INDENT_MAX_SHARE * 100}%)` }}>
-                <Icon name="file" size={14} className="shrink-0 text-ink-3" />
+                <ActivityDot activity={file.activity} />
+                <FileGlyph name={file.path} size={14} />
                 <span className="min-w-0 flex-1 truncate">{file.shown.split(/[\\/]/).pop()}</span>
               </span>
             </span>
-            {file.exact && (
+            {file.exact && typeof file.add === "number" && typeof file.del === "number" && (
               <span className="shrink-0 whitespace-nowrap font-mono text-submeta tabular-nums">
                 <span className="text-diff-add-fg">+{file.add}</span> <span className="text-diff-del-fg">-{file.del}</span>
               </span>
@@ -181,8 +194,24 @@ function ChangesPanelView({ mid, sid, opened, onClose, tr }: ChangesPanelProps &
     }
     return [...map.values()];
   }, [shown, edits, cwd]);
-  const selectedPath = files.some((file) => file.path === opened.at?.path) ? opened.at!.path : files[0]?.path ?? opened.at?.path;
-  const selectedFile = files.find((file) => file.path === selectedPath);
+  // Activity projection over the same visible steps: adds read-only files and the read/write/commit tints.
+  const activity = useMemo(() => fileActivity(shown.flatMap((segment) => exchangeSteps(segment)), cwd), [shown, cwd]);
+  const activityByPath = useMemo(() => new Map(activity.files.map((file) => [normalizePath(file.path), file])), [activity]);
+  const rows = useMemo<TreeRow[]>(() => {
+    const byPath = new Map<string, TreeRow>();
+    for (const file of files) {
+      byPath.set(file.path, { ...file, activity: activityByPath.get(file.path) });
+    }
+    // Files the Agent only read (or committed without an edit diff) are activity rows without +/- counts.
+    for (const item of activity.files) {
+      const key = normalizePath(item.path);
+      if (!byPath.has(key)) byPath.set(key, { path: item.path, shown: item.shown, activity: item });
+    }
+    return [...byPath.values()];
+  }, [files, activityByPath]);
+  const tree = treeOf(rows);
+  const selectedPath = rows.some((file) => file.path === opened.at?.path) ? opened.at!.path : rows[0]?.path ?? opened.at?.path;
+  const selectedFile = rows.find((file) => file.path === selectedPath);
   const selectedEdits = useMemo(() => edits.filter((edit) => edit.path === selectedPath), [edits, selectedPath]);
   const editSignature = edits.map((edit) => edit.id).join("|");
   const scopeKey = scope === "session" ? "session" : turnId ?? "exchange";
@@ -334,6 +363,11 @@ function ChangesPanelView({ mid, sid, opened, onClose, tr }: ChangesPanelProps &
   function selectFile(path: string) {
     pendingLive.current.clear();
     setPending({ count: 0, path: "" });
+    // A file the Agent only read (or a commit without an edit diff) has nothing to diff here: open its preview instead.
+    if (!edits.some((edit) => edit.path === path)) {
+      openPanel({ kind: "file", mid, sid, path, cwd });
+      return;
+    }
     openPanel({ ...opened, turn: turnId, at: { path } }, { replace: true });
   }
 
@@ -351,14 +385,12 @@ function ChangesPanelView({ mid, sid, opened, onClose, tr }: ChangesPanelProps &
         {tr.error && (
           <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-1.5 text-label text-red" role="alert">
             <span className="min-w-0 flex-1 truncate">{tr.error}</span>
-            {/* retries failed transcript load */}
             <button type="button" onClick={tr.reload} className="shrink-0 rounded-control px-2 py-1 hover:bg-hover [@media(pointer:coarse)]:min-h-11">{t("session-changes.retry")}</button>
           </div>
         )}
         {foldError && (
           <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-1.5 text-label text-red" role="alert">
             <span className="min-w-0 flex-1">{foldError}</span>
-            {/* retries failed fold expansion */}
             <button type="button" onClick={retryFolds} className="shrink-0 rounded-control px-2 py-1 hover:bg-hover [@media(pointer:coarse)]:min-h-11">{t("session-changes.retry")}</button>
           </div>
         )}
@@ -369,7 +401,6 @@ function ChangesPanelView({ mid, sid, opened, onClose, tr }: ChangesPanelProps &
     );
   }
 
-  const tree = treeOf(files);
   const action = "touch-hit flex h-7 shrink-0 items-center gap-1 rounded-control px-2 text-label font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink";
   const browserVis = workspacePlacement.visibility[WORKSPACE_BROWSER];
   const reviewVis = workspacePlacement.visibility[WORKSPACE_REVIEW];
@@ -480,7 +511,6 @@ function ChangesPanelView({ mid, sid, opened, onClose, tr }: ChangesPanelProps &
       {tr.error && (
         <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-1.5 text-label text-red" role="alert">
           <span className="min-w-0 flex-1 truncate">{tr.error}</span>
-          {/* retries failed transcript history load */}
           <button type="button" onClick={tr.reload} className="shrink-0 rounded-control px-2 py-1 hover:bg-hover [@media(pointer:coarse)]:min-h-11">{t("session-changes.retry")}</button>
         </div>
       )}
@@ -510,7 +540,6 @@ function ChangesPanelView({ mid, sid, opened, onClose, tr }: ChangesPanelProps &
           {foldError && (
             <div className="flex items-center gap-2 p-2 text-label text-red" role="alert">
               <span className="min-w-0 flex-1">{foldError}</span>
-              {/* retries failed change fold expansion */}
               <button type="button" onClick={retryFolds} className="shrink-0 rounded-control px-2 py-1 hover:bg-hover [@media(pointer:coarse)]:min-h-11">{t("session-changes.retry")}</button>
             </div>
           )}

@@ -30,7 +30,7 @@ func setupEvent(kind string, daysAgo float64, detail map[string]any) db.WorkEven
 }
 
 func setupCounted(ev setupEvidence) map[string]setupNumber {
-	return setupCount(ev, setupNow.Add(-setupWindow), setupNow)
+	return setupCount(context.Background(), ev, setupNow.Add(-setupWindow), setupNow)
 }
 
 // boxScope puts every to-do in /code/app on box.
@@ -242,7 +242,7 @@ func TestSetupSuggestsOnlyWhatIsOffAndCounted(t *testing.T) {
 		under := setupNumber{}
 		switch id {
 		case setupSupervisorTier: // its own number: settled acceptances, with a lower tier known (setup_suggest_tier_test.go)
-			enough = setupNumber{n: setupTierMin, lower: "mid-model"}
+			enough = setupNumber{n: availability.SetupTierMin, lower: "mid-model"}
 			under.lower = enough.lower
 		}
 		if !off.suggests(id, enough) {

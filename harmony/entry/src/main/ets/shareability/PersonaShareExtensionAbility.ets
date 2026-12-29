@@ -4,11 +4,10 @@ import {
   UIExtensionContentSession,
   Want
 } from '@kit.AbilityKit';
-import { systemShare } from '@kit.ShareKit';
-import type { ShareRecordInput } from '../core/SharePayload';
-import { normalizeShareExtensionPayload } from '../core/ShareExtensionFlow';
+import { ShareReceiver } from '../xiaoyi/ShareReceiver';
+import type { ShareExtensionPayload } from '../core/ShareExtensionFlow';
+import { normalizeIncomingShare } from '../core/ShareExtensionFlow';
 import { Strings } from '../design/Strings';
-import { Wire } from '../models/Wire';
 import { ShareLaunchBridge } from '../platform/ShareExtensionPreFill';
 
 /**
@@ -20,16 +19,25 @@ export default class PersonaShareExtensionAbility extends ShareExtensionAbility 
   private destroyed: boolean = false;
   private sessionBridges: Map<UIExtensionContentSession, ShareLaunchBridge> = new Map();
 
+  private bindResources(): void {
+    try {
+      const rm = this.context?.resourceManager;
+      if (rm) {
+        Strings.bind(rm);
+      }
+    } catch (_) {}
+  }
+
   onCreate(_launchParam: AbilityConstant.LaunchParam): void {
     this.destroyed = false;
-    Strings.bind(this.context.resourceManager);
+    this.bindResources();
   }
 
   onSessionCreate(want: Want, session: UIExtensionContentSession): void {
-    Strings.bind(this.context.resourceManager);
-    const params = Wire.record(want?.parameters);
-    const fallbackUri = want?.uri || '';
-    const initialPayload = normalizeShareExtensionPayload([], fallbackUri, params);
+    if (this.destroyed || !session) return;
+    this.bindResources();
+    const initialPayload = normalizeIncomingShare([]);
+    this.onSessionDestroy(session);
 
     const bridge = new ShareLaunchBridge();
     bridge.payloadJson = JSON.stringify(initialPayload);
@@ -39,38 +47,19 @@ export default class PersonaShareExtensionAbility extends ShareExtensionAbility 
     storage.setOrCreate('shareLaunchBridge', bridge);
     storage.setOrCreate('shareSession', session);
     storage.setOrCreate('sharePayloadJson', bridge.payloadJson);
-    session.loadContent('pages/ShareSheetPage', storage);
-
-    let hasSystemShare = false;
     try {
-      hasSystemShare = canIUse('SystemCapability.Collaboration.SystemShare');
+      session.loadContent('pages/ShareSheetPage', storage);
     } catch (_) {
-      hasSystemShare = false;
+      this.onSessionDestroy(session);
+      return;
     }
 
-    if (hasSystemShare && want) {
-      systemShare.getSharedData(want).then((sharedData: systemShare.SharedData): void => {
-        if (this.destroyed || bridge.disposed) return;
-        const rawRecords = sharedData.getRecords();
-        const records: ShareRecordInput[] = [];
-        for (let i = 0; i < rawRecords.length; i++) {
-          const item = rawRecords[i];
-          records.push({
-            utd: item.utd,
-            content: item.content,
-            uri: item.uri,
-            title: item.title,
-            description: item.description
-          });
-        }
-        const resolved = normalizeShareExtensionPayload(records, fallbackUri, params);
-        const resolvedJson = JSON.stringify(resolved);
-        storage.setOrCreate('sharePayloadJson', resolvedJson);
-        bridge.publish(resolvedJson);
-      }).catch((): void => {
-        // Fallback Want parameters/URI already staged above.
-      });
-    }
+    ShareReceiver.readPayload(want).then((payload: ShareExtensionPayload): void => {
+      if (this.destroyed || bridge.disposed || this.sessionBridges.get(session) !== bridge) return;
+      const resolvedJson = JSON.stringify(payload);
+      storage.setOrCreate('sharePayloadJson', resolvedJson);
+      bridge.publish(resolvedJson);
+    }).catch((): void => {});
   }
 
   onSessionDestroy(session: UIExtensionContentSession): void {

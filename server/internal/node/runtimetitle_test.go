@@ -1,3 +1,5 @@
+//go:build !node_shard || node_runtime
+
 package node
 
 import (
@@ -11,7 +13,7 @@ import (
 )
 
 // The pure Paseo prompt-title table moved to
-// agentexec/runtimereg/title_prompt_rules_whitebox_test.go. The Paseo-derived
+// node/agentexec/runtimereg/title_prompt_rules_whitebox_test.go. The Paseo-derived
 // provenance pipeline below stays in the root because it drives transcripts
 // and the runtime.sessions listing.
 

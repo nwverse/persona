@@ -9,6 +9,8 @@ import { Button, Spinner } from "../ui/atoms";
 
 const QRCode = lazy(() => import("./settings/LoginSteps").then((m) => ({ default: m.QRCode })));
 
+export const MAX_BROWSER_LOGIN_AUTO_REBUILDS = 1;
+
 export type BrowserLoginChallenge = { id: string; secret: string; expires_at: string; qr: { rows: string[] } };
 export type BrowserLoginCredential = { state: string; token?: string; id?: string };
 
@@ -73,6 +75,19 @@ function requestState(err: unknown): string {
   return "";
 }
 
+function requestCode(err: unknown): string {
+  if (err instanceof BrowserLoginRequestError) return err.code;
+  if (err && typeof err === "object" && "code" in err && typeof err.code === "string") return err.code;
+  return "";
+}
+
+function isBrowserFlowInvalidated(err: unknown): boolean {
+  const status = requestStatus(err);
+  if (status === 404 || status === 410) return true;
+  const code = requestCode(err);
+  return status !== undefined && status >= 400 && status < 500 && (code === "expired" || code === "flow_expired");
+}
+
 /** Pure presentational view for the browser QR sign-in card. */
 export function BrowserLoginQRView({
   state, error, challenge, number, sending, onNumberChange, onSubmit, onRefresh, renderQRCode,
@@ -80,9 +95,9 @@ export function BrowserLoginQRView({
   const ended = ["expired", "denied", "voided", "failed"].includes(state);
   const endedText = error || t(state === "denied" ? "login.qr_denied" : state === "voided" ? "login.qr_voided" : "login.qr_expired");
   const qrLabel = t("login.qr_title");
-  // The default hint names the phone-side path per platform. Apple's scanner is a one-tap Settings-root row
-  // (login.path_apple_scan_signin, #26595); the Help panel's link-creation steps keep the older Devices path
-  // (login.path_apple_devices), so the two flows deliberately use different keys.
+  // All phone clients (iOS/iPadOS, Android, HarmonyOS) share the same one-tap Settings-root shortcut
+  // (login.path_scan_signin); the Help panel's copy-a-sign-in-link steps keep the per-platform Devices paths
+  // (login.path_*_devices), so the two flows deliberately use different keys.
   const hint = state === "scanned"
     ? t("login.qr_scanned")
     : state === "confirm"
@@ -90,8 +105,7 @@ export function BrowserLoginQRView({
       : state === "retrying"
         ? t("login.qr_retry")
         : tRich("login.qr_hint", {
-            apple: <strong className="font-medium text-ink">{t("login.path_apple_scan_signin")}</strong>,
-            android: <strong className="font-medium text-ink">{t("login.path_android_devices")}</strong>,
+            scan: <strong className="font-medium text-ink">{t("login.path_scan_signin")}</strong>,
           });
   return <section className="rounded-card bg-surface p-4 text-center shadow-card" aria-labelledby="login-qr-title">
     <h2 id="login-qr-title" className="text-card-title font-semibold text-ink">{qrLabel}</h2>
@@ -163,7 +177,10 @@ export function BrowserLoginQR({ onDone, scopeKey, deps }: BrowserLoginQRProps) 
     let timer: ReturnType<typeof setTimeout> | undefined;
     let done = false;
     let replacing = false;
+    let autoRebuilds = 0;
+    let challengeSeq = 0;
     const isStale = () => controller.signal.aborted || activeRunRef.current !== runId;
+    const isChallengeCurrent = (seq: number) => !isStale() && !done && challengeSeq === seq;
     const stopTimer = () => {
       if (timer !== undefined) {
         clearTimeout(timer);
@@ -205,65 +222,18 @@ export function BrowserLoginQR({ onDone, scopeKey, deps }: BrowserLoginQRProps) 
       return false;
     }
 
-    async function poll(c: BrowserLoginChallenge) {
-      if (isStale() || done) return;
-      const visible = depsRef.current?.isVisible ? depsRef.current.isVisible() : document.visibilityState !== "hidden";
-      if (visible) {
-        try {
-          const result = await callPoll({ id: c.id, secret: c.secret });
-          if (isStale() || done) return;
-          if (finish(result)) return;
-          setState(result.state);
-        } catch (err) {
-          if (isStale() || done) return;
-          const status = requestStatus(err);
-          if (err instanceof TypeError || (status !== undefined && (status >= 500 || status === 429))) {
-            setState((s) => (s === "confirm" ? s : "retrying"));
-            timer = setTimeout(() => void poll(c), 3000);
-          } else failed(err);
-          return;
-        }
-      }
-      if (!isStale() && !done) timer = setTimeout(() => void poll(c), 1500);
-    }
-
-    setChallenge(undefined);
-    setState("loading");
-    setError("");
-    setNumber("");
-    setSending(false);
-
-    async function startChallenge(): Promise<BrowserLoginChallenge> {
-      // The credential this browser had before, as pair() sends it: the hub revokes it once the new one is issued.
-      const replaces = depsRef.current?.replacesTokenId
-        ? depsRef.current.replacesTokenId()
-        : (storedCredentials().tokenId || unrevokedTokenId());
-      const name = (depsRef.current?.deviceName ?? deviceName)();
-      if (!replaces) return callStart({ name });
-      try {
-        const c = await callStart({ name, replaces });
-        replacing = true;
-        return c;
-      } catch (err) {
-        if (isStale()) throw err;
-        // A hub from before #10291 refuses the unknown field: sign in without replacing, as before.
-        if (requestStatus(err) === 400) return callStart({ name });
-        throw err;
-      }
-    }
-
-    startChallenge().then((c) => {
-      if (isStale()) return;
+    function activateChallenge(c: BrowserLoginChallenge, seq: number) {
+      if (!isChallengeCurrent(seq)) return;
       confirmRef.current = {
         runId,
         run: async (n) => {
-          if (isStale() || done) return;
+          if (!isChallengeCurrent(seq)) return;
           try {
             const result = await callConfirm({ id: c.id, secret: c.secret, number: n });
-            if (isStale() || done) return;
+            if (!isChallengeCurrent(seq)) return;
             finish(result);
           } catch (err) {
-            if (isStale() || done) return;
+            if (!isChallengeCurrent(seq)) return;
             const status = requestStatus(err);
             if (status === 409) finish({ state: requestState(err) || "voided" });
             else if (status === 410) { done = true; stopTimer(); setState("expired"); }
@@ -274,8 +244,94 @@ export function BrowserLoginQR({ onDone, scopeKey, deps }: BrowserLoginQRProps) 
       };
       setChallenge(c);
       setState("pending");
-      void poll(c);
-    }).catch(failed);
+      setError("");
+      setNumber("");
+      setSending(false);
+      void poll(c, seq);
+    }
+
+    function rebuildChallenge(cause: unknown, seq: number) {
+      if (!isChallengeCurrent(seq)) return;
+      if (autoRebuilds >= MAX_BROWSER_LOGIN_AUTO_REBUILDS) {
+        failed(cause);
+        return;
+      }
+      autoRebuilds += 1;
+      const nextSeq = ++challengeSeq;
+      stopTimer();
+      confirmRef.current = null;
+      pendingConfirmRef.current = null;
+      confirmSeqRef.current += 1;
+      replacing = false;
+      setChallenge(undefined);
+      setState("loading");
+      setError("");
+      setNumber("");
+      setSending(false);
+      startChallenge(nextSeq).then((next) => {
+        if (isChallengeCurrent(nextSeq)) activateChallenge(next, nextSeq);
+      }).catch((err) => {
+        if (isChallengeCurrent(nextSeq)) failed(err);
+      });
+    }
+
+    async function poll(c: BrowserLoginChallenge, seq: number) {
+      if (!isChallengeCurrent(seq)) return;
+      const visible = depsRef.current?.isVisible ? depsRef.current.isVisible() : document.visibilityState !== "hidden";
+      if (visible) {
+        try {
+          const result = await callPoll({ id: c.id, secret: c.secret });
+          if (!isChallengeCurrent(seq)) return;
+          if (finish(result)) return;
+          setState(result.state);
+        } catch (err) {
+          if (!isChallengeCurrent(seq)) return;
+          const status = requestStatus(err);
+          if (err instanceof TypeError || (status !== undefined && (status >= 500 || status === 429))) {
+            setState((s) => (s === "confirm" ? s : "retrying"));
+            timer = setTimeout(() => void poll(c, seq), 3000);
+          } else if (isBrowserFlowInvalidated(err) && autoRebuilds < MAX_BROWSER_LOGIN_AUTO_REBUILDS) {
+            rebuildChallenge(err, seq);
+          } else {
+            failed(err);
+          }
+          return;
+        }
+      }
+      if (isChallengeCurrent(seq)) timer = setTimeout(() => void poll(c, seq), 1500);
+    }
+
+    setChallenge(undefined);
+    setState("loading");
+    setError("");
+    setNumber("");
+    setSending(false);
+
+    async function startChallenge(seq: number): Promise<BrowserLoginChallenge> {
+      // The credential this browser had before, as pair() sends it: the hub revokes it once the new one is issued.
+      const replaces = depsRef.current?.replacesTokenId
+        ? depsRef.current.replacesTokenId()
+        : (storedCredentials().tokenId || unrevokedTokenId());
+      const name = (depsRef.current?.deviceName ?? deviceName)();
+      if (!replaces) return callStart({ name });
+      try {
+        const c = await callStart({ name, replaces });
+        if (isChallengeCurrent(seq)) replacing = true;
+        return c;
+      } catch (err) {
+        if (!isChallengeCurrent(seq)) throw err;
+        // A hub from before #10291 refuses the unknown field: sign in without replacing, as before.
+        if (requestStatus(err) === 400) return callStart({ name });
+        throw err;
+      }
+    }
+
+    const initialSeq = ++challengeSeq;
+    startChallenge(initialSeq).then((c) => {
+      if (isChallengeCurrent(initialSeq)) activateChallenge(c, initialSeq);
+    }).catch((err) => {
+      if (isChallengeCurrent(initialSeq)) failed(err);
+    });
 
     return () => {
       controller.abort();

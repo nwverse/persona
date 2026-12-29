@@ -1,0 +1,198 @@
+{
+  "name": "リアルタイム音声",
+  "description": "アプリで自分のリアルタイム音声サービスを使って Persona と会話できます。通話サービスに（GPT-Live、Codex、OpenAI Realtime、モデルゲートウェイ、Volcengine リアルタイム対話、OpenAI 互換パイプライン）を追加し、アドレスとそのアドレス専用のキーを入力してください。他の拡張のキーは読みません。",
+  "configuration": {
+    "services": {
+      "title": "通話サービス",
+      "description": "1つ以上の音声サービス。各エントリのキーはそのエントリのアドレスにだけ送信され、アドレスを変更すると保存済みキーは消去されます。サービスがなくても拡張は起動しますが、通話時に設定を求められます。",
+      "properties": {
+        "name": {
+          "title": "名前",
+          "description": "複数のサービスがあるとき、モデル名の後に表示されます。"
+        },
+        "kind": {
+          "title": "サービス種類",
+          "choices": {
+            "live": "GPT-Live",
+            "codex": "Codex（gpt-live-1-codex）",
+            "realtime": "OpenAI Realtime（gpt-realtime）",
+            "gateway": "モデルゲートウェイ（/v1/live、Codex プロトコル）",
+            "volc": "Volcengine リアルタイム対話（Seeduplex）",
+            "pipeline": "OpenAI 互換パイプライン（STT + チャットモデル + TTS）",
+            "deepseek": "DeepSeek（固定音声エンドポイント）"
+          },
+          "description": "プロトコルまたはサービス種別を選びます。"
+        },
+        "url": {
+          "title": "サービスアドレス",
+          "description": "リアルタイム系は wss://<host>/v1/live（信頼できる LAN では ws:// 可）。ゲートウェイ種別はゲートウェイのベースアドレス（/v1/live に変換）。パイプラインは http(s)://<host>/v1。Volcengine は wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue を入力します。"
+        },
+        "models": {
+          "title": "モデル",
+          "description": "カンマ区切りのモデル一覧。空欄ならサービス自身の一覧またはプロトコル既定値を使います。"
+        },
+        "default_model": {
+          "title": "既定モデル"
+        },
+        "app_id": {
+          "title": "旧コンソールの App ID（Volcengine のみ）",
+          "description": "旧 Volcengine コンソールの App ID + Access Token を使う場合のみ入力します。リアルタイム対話はこの資格情報を使えないため、入力するとそのエントリは拒否されます。新コンソールの API キーを使ってください。"
+        },
+        "stt": {
+          "title": "認識サービス",
+          "description": "パイプライン通話が使う STT エンドポイント（エントリ名または ID）。空欄の場合、STT 項目が 1 行だけ記入されているときに限り自動選択されます。選択した行が利用できなくても、別の行には切り替わりません。"
+        },
+        "tts": {
+          "title": "合成サービス",
+          "description": "通話が使う TTS エンドポイント（エントリ名または ID）。空欄の場合、TTS 項目が 1 行だけ記入されているときに限り自動選択されます。選択した行が利用できなくても、別の行には切り替わりません。"
+        }
+      }
+    },
+    "input_rate": {
+      "title": "マイクのサンプリングレート",
+      "description": "空欄の場合、GPT-Live は 16000、Codex は 24000 を使います。"
+    },
+    "owner": {
+      "title": "音声での呼び名"
+    },
+    "notes": {
+      "title": "音声アシスタントへの追加指示"
+    },
+    "archive_machine": {
+      "title": "通話を保存するコンピューター",
+      "description": "コンピューターを選ぶと、通話が終了するたびに双方の発話を順番とタイムスタンプ付きで1つの Markdown ファイルとしてそのコンピューターに保存します。Persona サーバーには保存しません。未選択なら保存しません。"
+    },
+    "archive_dir": {
+      "title": "保存ディレクトリ",
+      "description": "そのコンピューター上のディレクトリで、~/ 始まりまたは絶対パス。空欄は ~/PersonaCalls です。"
+    },
+    "stt_services": {
+      "title": "音声認識サービス",
+      "description": "通話が使う音声認識サービス。各エントリのキーはそのアドレスにだけ送信され、アドレス変更で消去されます。",
+      "properties": {
+        "name": {
+          "title": "名前"
+        },
+        "url": {
+          "title": "認識アドレス",
+          "description": "OpenAI 互換の …/v1/audio/transcriptions、または DeepSeek の /v1/tools/asr。"
+        },
+        "model": {
+          "title": "モデル",
+          "description": "モデル名。未指定は whisper-1（DeepSeek 形式では固定）。"
+        },
+        "format": {
+          "title": "インターフェース形式",
+          "choices": {
+            "openai": "OpenAI 互換",
+            "deepseek": "DeepSeek"
+          }
+        }
+      }
+    },
+    "tts_services": {
+      "title": "音声合成サービス",
+      "description": "通話が使うストリーミング音声合成サービス。各エントリのキーはそのアドレスにだけ送信され、アドレス変更で消去されます。",
+      "properties": {
+        "name": {
+          "title": "名前"
+        },
+        "url": {
+          "title": "合成アドレス",
+          "description": "OpenAI 互換の …/v1/audio/speech、または DeepSeek の /v1/tools/tts。"
+        },
+        "model": {
+          "title": "モデル",
+          "description": "モデル名。未指定は whisper-1（DeepSeek 形式では固定）。"
+        },
+        "format": {
+          "title": "インターフェース形式",
+          "choices": {
+            "openai": "OpenAI 互換",
+            "deepseek": "DeepSeek"
+          }
+        },
+        "voice": {
+          "title": "既定の音色"
+        },
+        "sample_rate": {
+          "title": "サンプルレート",
+          "description": "テキスト数値 8000–48000。レスポンスにレートヘッダがないときに使用。"
+        },
+        "send_language": {
+          "title": "言語ヒントを送信",
+          "description": "true/false。既定 true。"
+        }
+      }
+    },
+    "tts_sample_rate": {
+      "title": "TTS サンプルレート",
+      "description": "TTS エンドポイントがサンプルレートヘッダーを返さない場合の省略可能な PCM サンプルレート（8000〜48000 Hz）"
+    },
+    "tts_send_language": {
+      "title": "TTS に返答言語を送信",
+      "description": "オン（既定）にすると、外部 TTS リクエストに任意の返答言語ヒント（ja や zh など）を添え、漢字だけの語句も正しい読み方で発話します。オフにすると送信しません。TTS エンドポイントを設定している場合のみ有効です"
+    },
+    "avatar_url": {
+      "title": "アバターサービス",
+      "description": "省略可能なトーキングヘッドのアバターサービス（http:// または https://）。通話画面で返答を顔付きで話します。空欄なら音声のみです"
+    },
+    "avatar_dialect": {
+      "title": "アバターサービスの種類",
+      "description": "通話がこのサービスでアバターを開始・終了する方法",
+      "choices": {
+        "generic": "LiveKit アバター（汎用）"
+      }
+    },
+    "avatar_id": {
+      "title": "アバター ID",
+      "description": "サービスのどのアバターを使うか。空欄ならサービスの既定のアバターです"
+    },
+    "avatar_room_url": {
+      "title": "LiveKit サーバー",
+      "description": "通話とアバターが合流する LiveKit サーバー（ws:// または wss://）。クラウドのアバターサービスからも接続できる必要があります"
+    },
+    "avatar_video": {
+      "title": "アバターの映像",
+      "description": "サービスに求める映像のサイズとフレームレート。長辺だけなら例: 720@25（既定）、幅x高さ（16 の倍数）なら例: 448x768@25"
+    },
+    "avatar_listen": {
+      "title": "アバターの聞き手の反応",
+      "description": "アバターが画面に出ているあいだ、同じサービスのもう一つのセッションがあなたの話だけを聞き、話し終えた直後、返事が始まる前にアバターを反応させます（うなずき、ほほえみ）。接続時間で課金され、1 回の通話あたり約 70% 増えます。既定ではオフで、下に挙げたモデルでだけ始まります。"
+    },
+    "avatar_listen_models": {
+      "title": "聞き手の反応に使うモデル",
+      "description": "黙って聞くことが確かめられたモデル。モデル名か サービス/モデル名 で書きます。このどれかを使う通話でだけ聞き手の反応が始まります。"
+    },
+    "models": {
+      "title": "モデル（旧版移行用）",
+      "description": "1.3.x から移行された唯一のサービス専用です。このリストはトップレベルに残り、プログラムがそのエントリに取り込みます。新しいサービスは各エントリのモデルに入力してください。1.3.x ユーザーがいなくなったら削除できます。"
+    }
+  },
+  "secrets": {
+    "key": {
+      "title": "サービス API キー",
+      "description": "そのキーを持つサービスエントリのアドレスにだけ送信されます。キーなしのローカルサービスとパイプラインでは省略可。Volcengine リアルタイム対話には新コンソールの API キーが必要で、旧コンソールの App ID/Access Token は拒否されます。"
+    },
+    "stt_key": {
+      "title": "STT API キー",
+      "description": "省略可能な API キー。Authorization: Bearer として上の STT アドレスに送信されます"
+    },
+    "tts_key": {
+      "title": "TTS API キー",
+      "description": "省略可能な API キー。Authorization: Bearer として上の TTS アドレスに送信されます"
+    },
+    "avatar_key": {
+      "title": "アバターサービスのキー",
+      "description": "省略可能なキー。Authorization: Bearer として上のアバターサービスにだけ送信されます"
+    },
+    "avatar_room_api_key": {
+      "title": "LiveKit API キー",
+      "description": "LiveKit サーバーの API キー。このマシンで通話ごとのルームへの入室権を署名するだけで、外部には送信されません"
+    },
+    "avatar_room_api_secret": {
+      "title": "LiveKit API シークレット",
+      "description": "LiveKit サーバーの API シークレット。このマシンで通話ごとのルームへの入室権を署名するだけで、外部には送信されません"
+    }
+  }
+}

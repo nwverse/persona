@@ -11,6 +11,9 @@
  */
 
 import { sha256Hex } from './DraftSha256.ts';
+export { ConversationCausality } from './ConversationTimeline.ts';
+export { ConversationFeedWindow, FeedPageOrder, conversationFeedWindow, forgetConversationFeed, mergeFeedRows } from './ConversationFeedWindow.ts';
+import { compareFeedTimes, wireClearFloor, validFeedTime } from './ConversationClear.ts';
 
 /** Manager-authored routed text, not the localized button caption. Keep the full UTC round; Date truncates nanoseconds. */
 export function decisionRelayEchoId(todo: string, askedAt: string, session: string, relayText: string): string {
@@ -33,6 +36,8 @@ export interface FeedPathOptions {
 }
 
 export interface PagedFeedSnapshot {
+  readonly clearFloorSeq?: number;
+  readonly clearFloorAt: string;
   readonly items: Record<string, Object>[];
   readonly pendingItems: Record<string, Object>[];
   readonly hydratedItems: Record<string, Object>[];
@@ -78,13 +83,6 @@ function copyRecord(source: Record<string, Object>): Record<string, Object> {
 
 function asString(value: Object | undefined): string {
   return typeof value === 'string' ? value : '';
-}
-
-function asTimestampMs(value: Object | undefined): number {
-  const text = asString(value).trim();
-  if (!text) return 0;
-  const parsed = Date.parse(text);
-  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 /** Clamps a requested `tail` count to the server-enforced `[1, 500]` range. */
@@ -179,10 +177,9 @@ export function resolveFeedItemPlan(
 
   if (embedded && indexed) {
     if (!sameConversation) return embedded;
-    const embeddedUpdated = asTimestampMs(embedded['updated_at']);
-    const indexedUpdated = asTimestampMs(indexed['updated_at']);
-    if (indexedUpdated > embeddedUpdated) return indexed;
-    if (indexedUpdated === embeddedUpdated && asString(indexed['state']) && asString(indexed['state']) !== asString(embedded['state'])) {
+    const cmp = compareFeedTimes(indexed['updated_at'], embedded['updated_at']);
+    if (cmp > 0) return indexed;
+    if (cmp === 0 && asString(indexed['state']) && asString(indexed['state']) !== asString(embedded['state'])) {
       return indexed;
     }
     return embedded;
@@ -287,6 +284,8 @@ export function parsePagedFeedSnapshot(
   }
 
   return {
+    clearFloorSeq: wireClearFloor(source),
+    clearFloorAt: validFeedTime(source['clear_floor_at']),
     items,
     pendingItems,
     hydratedItems,
@@ -323,7 +322,12 @@ function mergePlanIndex(
   const keys = Object.keys(incoming);
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
-    next[key] = incoming[key];
+    const prev = next[key];
+    const inc = incoming[key];
+    if (prev && compareFeedTimes(inc['updated_at'], prev['updated_at']) < 0) {
+      continue;
+    }
+    next[key] = inc;
   }
   return next;
 }
@@ -346,13 +350,16 @@ export function advanceTailReadState(
   let olderCursor = state.olderCursor;
   let pendingCursor = state.pendingCursor;
   let watermark = state.watermark;
+  let pendingComplete = state.pendingComplete;
 
   if (lane === 'initial') {
     olderCursor = snapshot.olderCursor;
     pendingCursor = snapshot.pendingCursor;
+    pendingComplete = pendingCursor === '';
     if (snapshot.watermark) watermark = snapshot.watermark;
   } else if (lane === 'pending') {
     pendingCursor = snapshot.pendingCursor;
+    pendingComplete = pendingCursor === '';
   } else if (lane === 'older') {
     olderCursor = snapshot.olderCursor;
   } else if (lane === 'since') {
@@ -366,7 +373,7 @@ export function advanceTailReadState(
     olderCursor,
     pendingCursor,
     watermark,
-    pendingComplete: pendingCursor === '',
+    pendingComplete,
     planIndex
   };
 }
@@ -401,4 +408,16 @@ export function buildNextFeedSyncPath(
   return buildConversationFeedPath(conversation, manager, '', legacySince, {
     plansRef
   });
+}
+
+/** Legacy cursors use the exact wire instant; feed_tail watermarks bypass this fallback. */
+export function latestFeedInstant(items: readonly Record<string, Object>[]): string {
+  let newest = '';
+  for (const item of items) {
+    const body: Record<string, Object> = asRecord(item['body']) || {};
+    for (const value of [item['at'], body['sent_at'], body['filed_at'], body['dismissed_at'], body['dismissal_updated_at']]) {
+      if (typeof value === 'string' && compareFeedTimes(value, newest) > 0) newest = value;
+    }
+  }
+  return newest;
 }

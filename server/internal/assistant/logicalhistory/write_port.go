@@ -8,7 +8,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/modruntime"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -32,7 +31,7 @@ const (
 // WritePort is the write core's dependency surface beyond the frozen read Host. It is deliberately not named Host:
 // the Host-width ratchet counts only the interface literally named Host, which stays at its frozen width. Every
 // signature names only types this package or a lower shared package defines, so the root adapter can implement it
-// without either package importing the other. The root's logicalHistoryHost implements both Host and WritePort.
+// without either package importing the other. The kernel/assembly adapter implements both Host and WritePort.
 type WritePort interface {
 	// DeviceLayer is the assistant's device layer, possibly the LogicalDevices wrapper. It is not named Devices: the
 	// hub storeguard reads an interface method of that name as (*db.DB).Devices, which reads the hub's devices table.
@@ -50,7 +49,9 @@ type WritePort interface {
 	Tool(ctx context.Context, call assistantwire.ToolCall) proto.ToolResult
 	ModuleRuntime() *modruntime.Runtime
 	Models() *models.Component
-	Schedule() *schedule.Component
+	// WakeSchedule wakes the schedule after a cancelled direction clear resumes its deliveries. It is a callback
+	// rather than the schedule component so this package does not depend on the component that sits above it.
+	WakeSchedule()
 	ActiveSupervisor(ctx context.Context, id string) (supervisionstore.Record, bool)
 	SupervisionRoleOf(ctx context.Context, id string) supervisionrole.Role
 	SupervisionRuntimeRefusal(ctx context.Context, machine string) error

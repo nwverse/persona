@@ -1,3 +1,5 @@
+//go:build !node_shard || node_runtime
+
 package node
 
 import (
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -546,8 +549,8 @@ func TestRuntimeUserInputsSingleflightCoalescesIsolatesCancelAndInvalidates(t *t
 			sessionID:  "agy-sf-1",
 			metaOnly:   true,
 			highlights: true,
-			pendingKey: canonicalIDSetKey([]string{"p1", "p2"}),
-			starredKey: canonicalIDSetKey([]string{"a1#0", "x"}),
+			pendingKey: transcriptindex.CanonicalIDSetKey([]string{"p1", "p2"}),
+			starredKey: transcriptindex.CanonicalIDSetKey([]string{"a1#0", "x"}),
 		}
 		for n.runtimeUserInputsFlights.fg.Waiters(key) != 3 {
 			runtime.Gosched()
@@ -709,24 +712,24 @@ func TestRuntimeUserInputsSingleflightCoalescesIsolatesCancelAndInvalidates(t *t
 		}
 
 		// session.send and session.interrupt invalidate in-flight user_inputs flights too.
-		sendStarted := make(chan struct{}, 1)
-		sendRelease := make(chan struct{})
+		sendStarted, sendRelease := make(chan struct{}, 1), make(chan struct{})
 		var sendReadCalls atomic.Int32
 		hSend := newPipeRuntimeConn(t, func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 			if method == "session.send" || method == "session.interrupt" {
 				return map[string]any{"ok": true}, nil
 			}
-			callNum := sendReadCalls.Add(1)
-			if callNum == 1 {
+			if sendReadCalls.Add(1) == 1 {
 				sendStarted <- struct{}{}
 				<-sendRelease
 				return map[string]any{"items": []proto.Item{}, "has_more": false, "history": "pre-send", "user_inputs_compact": true}, nil
 			}
 			return map[string]any{"items": []proto.Item{{ID: "u-new#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "after send"}}, "has_more": false, "history": "post-send", "user_inputs_compact": true}, nil
 		})
-		hSend.hello.Caps.Send = true
-		hSend.hello.Caps.Interrupt = true
+		hSend.hello.Caps.Send, hSend.hello.Caps.Interrupt = true, true
 		nSend := &Node{runtimes: newRuntimeRegistry(), state: newState()}
+		if _, _, err := nSend.runtimes.registerHello(hSend, hSend.hello, nil, nil); err != nil {
+			t.Fatal(err)
+		}
 		navParams := json.RawMessage(`{"session_id":"agy-sf-send","user_inputs":true,"meta_only":true,"highlights":true}`)
 
 		preOut := make(chan proto.UserInputIndex, 1)

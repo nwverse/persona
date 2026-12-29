@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -57,12 +58,12 @@ func TestOwnerPromisePrivateReminderAndActions(t *testing.T) {
 	echo := candidate
 	echo.Last, echo.Thread = "om_example_echo", "owner-promise:echo"
 	collect(makeRound(false, young, echo))
-	id := connectorInboxItemID("larkcli", candidate.Thread, candidate.Last)
-	s.inbox.mu.Lock()
-	if len(s.inbox.items) != 0 {
-		t.Fatalf("an extension, premature, or echoed observation was admitted: %d items", len(s.inbox.items))
+	id := source.ItemID("larkcli", candidate.Thread, candidate.Last)
+	s.inbox.Hold()
+	if len(s.inbox.look().Items()) != 0 {
+		t.Fatalf("an extension, premature, or echoed observation was admitted: %d items", len(s.inbox.look().Items()))
 	}
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 
 	// A to-do in the same topic with different source work must not absorb the promise.
 	unrelated, err := s.createPlainTodo(ctx, "Unrelated work", "", db.TodoEdit{})
@@ -74,13 +75,13 @@ func TestOwnerPromisePrivateReminderAndActions(t *testing.T) {
 	s.todos.mu.Unlock()
 	collect(makeRound(false, candidate))
 	collect(makeRound(false, candidate))
-	s.inbox.mu.Lock()
-	item := s.inbox.items[id]
-	if len(s.inbox.items) != 1 || item == nil || item.status() != StatusAction || item.Connector.CanReply ||
-		item.Suggestion == nil || item.Suggestion.Kind != SuggestTodo || s.inbox.policyTwin(item) != TwinNever {
+	s.inbox.Hold()
+	item := s.inbox.look().Items()[id]
+	if len(s.inbox.look().Items()) != 1 || item == nil || item.Section() != StatusAction || item.Connector.CanReply ||
+		item.Suggestion == nil || item.Suggestion.Kind != SuggestTodo || s.inbox.PolicyTwinLocked(item) != TwinNever {
 		t.Fatalf("wanted one owner-controlled card: %+v", item)
 	}
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 
 	// The task write can succeed just before a restart. The second action
 	// recovers that exact task and can finish filing the reminder.
@@ -93,20 +94,20 @@ func TestOwnerPromisePrivateReminderAndActions(t *testing.T) {
 		t.Fatalf("repeat action created another task: %+v created=%v err=%v", taskAgain, created, err)
 	}
 	collect(makeRound(false, candidate))
-	s.inbox.mu.Lock()
-	if item.open() {
+	s.inbox.Hold()
+	if item.Open() {
 		t.Fatal("a durable task did not retire the reminder")
 	}
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 
 	// Restart loads the closed Inbox receipt. Replaying this observation does
 	// not restore an action or create another row.
 	s = serviceOnStore()
 	h.in.svc = s
 	collect(makeRound(false, candidate))
-	s.inbox.mu.Lock()
-	defer s.inbox.mu.Unlock()
-	if got := s.inbox.items[id]; got == nil || got.open() || len(s.inbox.items) != 1 {
+	s.inbox.Hold()
+	defer s.inbox.Release()
+	if got := s.inbox.look().Items()[id]; got == nil || got.Open() || len(s.inbox.look().Items()) != 1 {
 		t.Fatalf("replay did not preserve the closed card: %+v", got)
 	}
 }
@@ -115,7 +116,7 @@ func TestOwnerPromiseUsesOnlyVerifiedTaskCoverage(t *testing.T) {
 	h := newInboxHub(t)
 	ctx := context.Background()
 	p := &connectorwire.OwnerPromise{ChatID: "oc_example_group", TopicID: "omt_example_topic", RequestID: "om_example_request"}
-	request, err := h.Service.createTodoFrom(ctx, "Handle the request", "", connectorInboxItemID("larkcli",
+	request, err := h.Service.createTodoFrom(ctx, "Handle the request", "", source.ItemID("larkcli",
 		"larkcli:chat:"+string(p.ChatID)+":thread:"+string(p.TopicID), string(p.RequestID)), db.TodoEdit{})
 	if err != nil {
 		t.Fatal(err)
@@ -153,7 +154,7 @@ func TestOwnerPromiseOneClickOnPostgres(t *testing.T) {
 	if err := s.InboxCollected(ctx, round); err != nil {
 		t.Fatal(err)
 	}
-	id := connectorInboxItemID("larkcli", thing.Thread, thing.Last)
+	id := source.ItemID("larkcli", thing.Thread, thing.Last)
 	path := "/api/v1/inbox/" + id + "/suggestion"
 	const body = `{"version":1,"action":"confirm","text":"Check the example import"}`
 	if status, reply := inboxCall(t, s, http.MethodPost, path, body); status != http.StatusOK {
@@ -162,7 +163,7 @@ func TestOwnerPromiseOneClickOnPostgres(t *testing.T) {
 	if status, reply := inboxCall(t, s, http.MethodPost, path, body); status == http.StatusOK {
 		t.Fatalf("the used card could be confirmed again: %v", reply)
 	}
-	ignoredID := connectorInboxItemID("larkcli", ignored.Thread, ignored.Last)
+	ignoredID := source.ItemID("larkcli", ignored.Thread, ignored.Last)
 	if status, reply := inboxCall(t, s, http.MethodPost, "/api/v1/inbox/"+ignoredID+"/suggestion", `{"version":1,"action":"reject"}`); status != http.StatusOK {
 		t.Fatalf("one-click dismissal: status=%d reply=%v", status, reply)
 	}
@@ -175,12 +176,12 @@ func TestOwnerPromiseOneClickOnPostgres(t *testing.T) {
 		!strings.Contains(rows[0].Notes, topicURL) {
 		t.Fatalf("wanted exactly one source-linked to-do after reload: rows=%+v err=%v", rows, err)
 	}
-	s.inbox.mu.Lock()
-	defer s.inbox.mu.Unlock()
-	if it := s.inbox.items[id]; it == nil || it.open() || it.DoneBy != doneByTodo {
+	s.inbox.Hold()
+	defer s.inbox.Release()
+	if it := s.inbox.look().Items()[id]; it == nil || it.Open() || it.DoneBy != doneByTodo {
 		t.Fatalf("replayed a handled reminder: %+v", it)
 	}
-	if it := s.inbox.items[ignoredID]; it == nil || it.open() || it.DoneBy != "dismissed" {
+	if it := s.inbox.look().Items()[ignoredID]; it == nil || it.Open() || it.DoneBy != "dismissed" {
 		t.Fatalf("replayed a dismissed reminder: %+v", it)
 	}
 }
@@ -207,9 +208,9 @@ func TestOwnerPromiseBorderlineClassificationUsesBoundedInput(t *testing.T) {
 		strings.Contains(got[0].User, string(p.ChatID)) || strings.Contains(got[0].User, string(p.RequestID)) {
 		t.Fatalf("wanted one two-snippet call without source metadata: %+v", got)
 	}
-	s.inbox.mu.Lock()
-	defer s.inbox.mu.Unlock()
-	if len(s.inbox.items) != 0 {
+	s.inbox.Hold()
+	defer s.inbox.Release()
+	if len(s.inbox.look().Items()) != 0 {
 		t.Fatal("a rejected candidate made an inbox card")
 	}
 }

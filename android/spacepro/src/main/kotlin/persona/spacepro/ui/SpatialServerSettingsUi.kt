@@ -76,6 +76,10 @@ class ServerSettingsActions(
     val onSaveQuietHours: (enabled: Boolean, start: String, end: String, expectedHubGen: Long) -> QuietHoursValidation,
     val onUpdateQuietHoursDraft: (draft: QuietHoursDraft?, expectedHubGen: Long) -> Unit = { _, _ -> },
     val onUpdateNotificationPrefs: (input: Boolean?, done: DoneNotification?, expectedHubGen: Long) -> Unit,
+    val assistantThreads: AssistantThreadsActions? = null,
+    val assistantRoutines: AssistantRoutinesActions? = null,
+    val assistantModels: AssistantModelsActions? = null,
+    val assistantGovernance: AssistantGovernanceActions? = null,
 )
 
 /**
@@ -93,9 +97,23 @@ fun SpatialServerSettingsSection(
     ) return
     val serverSettings = state.serverSettings
     Column(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(bottom = 84.dp),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
+        actions.assistantThreads?.let { threadsActions ->
+            SpatialAssistantThreadsSection(state = state, actions = threadsActions)
+        }
+        actions.assistantRoutines?.let { routinesActions ->
+            SpatialAssistantRoutinesSection(state = state, actions = routinesActions)
+        }
+        actions.assistantModels?.let { modelsActions ->
+            SpatialAssistantModelsSection(state = state, actions = modelsActions)
+        }
+        actions.assistantGovernance?.let { govActions ->
+            SpatialAssistantGovernanceSection(state = state, actions = govActions)
+        }
         ServerUpdatesCard(serverSettings = serverSettings, actions = actions)
         PairedDevicesCard(serverSettings = serverSettings, actions = actions)
         NotificationsAndQuietHoursCard(serverSettings = serverSettings, actions = actions)
@@ -103,7 +121,7 @@ fun SpatialServerSettingsSection(
 }
 
 @Composable
-private fun CollapsibleSettingsBlock(
+internal fun CollapsibleSettingsBlock(
     title: String,
     summary: String,
     expanded: Boolean,

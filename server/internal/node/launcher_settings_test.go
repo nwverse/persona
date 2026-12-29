@@ -1,3 +1,5 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
@@ -17,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -184,56 +188,6 @@ alias other="ls --settings x"
 	}
 }
 
-// withLauncherSettings is the launcher list's --settings for the test, put back after it.
-func withLauncherSettings(t *testing.T, settings map[string]string) {
-	t.Helper()
-	launcherCache.Lock()
-	old, oldAt := launcherCache.settings, launcherCache.at
-	launcherCache.settings, launcherCache.at = settings, time.Now()
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.settings, launcherCache.at = old, oldAt
-		launcherCache.Unlock()
-	})
-}
-
-func writeFile(t *testing.T, path, body string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func readSettings(t *testing.T, path string) map[string]any {
-	t.Helper()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var v map[string]any
-	if err := json.Unmarshal(b, &v); err != nil {
-		t.Fatal(err)
-	}
-	return v
-}
-
-func hookCommands(t *testing.T, s map[string]any, event string) []string {
-	t.Helper()
-	hooks, _ := s["hooks"].(map[string]any)
-	list, _ := hooks[event].([]any)
-	var out []string
-	for _, m := range list {
-		for _, h := range m.(map[string]any)["hooks"].([]any) {
-			out = append(out, h.(map[string]any)["command"].(string))
-		}
-	}
-	return out
-}
-
 // A claude start of a launcher with its own settings passes one file that is both: the launcher's env (its token)
 // and keys, and Persona's hooks after its own. Claude Code keeps only the last --settings: before, the launcher's
 // was dropped and claude was "Not logged in".
@@ -284,68 +238,6 @@ func TestClaudeSettingsMergesTheLaunchers(t *testing.T) {
 	}
 }
 
-func pluginWorktreeHomeExcludes(t *testing.T, home string) []string {
-	t.Helper()
-	var paths []string
-	for _, h := range homeSpellings(t, home) {
-		paths = append(paths, filepath.Join(h, ".claude", "CLAUDE.md"),
-			filepath.Join(h, ".claude", "AGENTS.md"), filepath.Join(h, ".claude", "rules", "**"))
-	}
-	return paths
-}
-
-func TestPluginWorktreeCwd(t *testing.T) {
-	home := t.TempDir()
-	n := &Node{home: home, dir: filepath.Join(home, "state")}
-	root := filepath.Join(n.dir, nodePluginsDir)
-	cwd := mkdir(t, filepath.Join(root, "plugin", "worktree"))
-	outside := mkdir(t, filepath.Join(home, "project"))
-	outsideChild := mkdir(t, filepath.Join(outside, "child"))
-	escapeChild := filepath.Join(root, "escape-child")
-	links := map[string]string{
-		filepath.Join(root, "escape"): outside,
-		filepath.Join(home, "alias"):  cwd,
-		filepath.Join(home, "root"):   root,
-		escapeChild:                   outsideChild,
-	}
-	for name, target := range links {
-		if err := os.Symlink(target, name); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, tc := range []struct {
-		name, cwd string
-		want      bool
-	}{
-		{"empty", "", false},
-		{"inside", cwd, true},
-		{"root itself", root, false},
-		{"symlink to root itself", filepath.Join(home, "root"), false},
-		{"prefix sibling", filepath.Join(root+"-backup", "plugin"), false},
-		{"ordinary directory", outside, false},
-		{"symlink out of root", filepath.Join(root, "escape"), false},
-		{"parent segment after a symlink", escapeChild + string(filepath.Separator) + filepath.FromSlash("../child"), false},
-		{"symlink into root", filepath.Join(home, "alias"), true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := n.pluginWorktreeCwd(tc.cwd); got != tc.want {
-				t.Errorf("pluginWorktreeCwd(%q) = %v, want %v", tc.cwd, got, tc.want)
-			}
-		})
-	}
-	t.Run("symlinked plugin root and data directory fallback", func(t *testing.T) {
-		state := mkdir(t, filepath.Join(home, "fallback"))
-		t.Setenv("PERSONA_HOME", state)
-		if err := os.Symlink(root, filepath.Join(state, nodePluginsDir)); err != nil {
-			t.Fatal(err)
-		}
-		n := &Node{home: home}
-		if !n.pluginWorktreeCwd(cwd) || n.pluginWorktreeCwd(root) {
-			t.Error("resolved plugin root must contain its descendants and exclude itself")
-		}
-	})
-}
-
 func TestClaudePluginWorktreeSettingsWithoutHooksPlugin(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "home")
 	if err := os.Symlink(t.TempDir(), home); err != nil {
@@ -353,7 +245,7 @@ func TestClaudePluginWorktreeSettingsWithoutHooksPlugin(t *testing.T) {
 	}
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
 	ctx := context.Background()
-	cwd := mkdir(t, filepath.Join(n.dir, nodePluginsDir, "plugin", "worktree"))
+	cwd := mkdir(t, filepath.Join(n.dir, program.DirName, "plugin", "worktree"))
 	repo := mkdir(t, filepath.Join(home, "project"))
 	n.setManaged([]proto.ManagedLauncher{{Name: "gateway", BaseURL: "https://gateway.example.com"}})
 	withLauncherSettings(t, map[string]string{"work": "project-settings.json"})
@@ -410,7 +302,7 @@ func TestClaudePluginWorktreeSettingsWithoutHooksPlugin(t *testing.T) {
 func TestClaudePluginWorktreeSettingsUseLaunchConfigDir(t *testing.T) {
 	home := t.TempDir()
 	n := &Node{home: home, dir: filepath.Join(home, ".persona")}
-	cwd := mkdir(t, filepath.Join(n.dir, nodePluginsDir, "plugin", "worktree"))
+	cwd := mkdir(t, filepath.Join(n.dir, program.DirName, "plugin", "worktree"))
 	repo := mkdir(t, filepath.Join(home, "project"))
 	defaultProfile := mkdir(t, filepath.Join(home, ".claude"))
 	plainProfile := mkdir(t, filepath.Join(home, ".config", "claude-work"))
@@ -486,7 +378,7 @@ func TestClaudePluginWorktreeSettingsUseLaunchConfigDir(t *testing.T) {
 func TestClaudePluginWorktreeSettingsExcludeAncestorInstructions(t *testing.T) {
 	home := t.TempDir()
 	n := &Node{home: home, dir: filepath.Join(home, ".persona")}
-	plugins := filepath.Join(n.dir, nodePluginsDir)
+	plugins := filepath.Join(n.dir, program.DirName)
 	parent := filepath.Join(plugins, "plugin", "checkouts")
 	worktree := filepath.Join(parent, "worktree")
 	subdir := filepath.Join(worktree, "subdir")
@@ -576,7 +468,7 @@ func TestManagedGatewaySettingsMaskInheritedModels(t *testing.T) {
 		"CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_CUSTOM_MODEL_OPTION", "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME",
 		"ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION", "CLAUDE_CODE_MODEL_CAPABILITIES",
 	}
-	userEnv := map[string]string{gatewayDiscoveryVar: "1"}
+	userEnv := map[string]string{modelswitch.GatewayDiscoveryVar: "1"}
 	for _, key := range modelVars {
 		userEnv[key] = "other-gateway-model"
 	}
@@ -646,7 +538,7 @@ func TestManagedGatewaySettingsMaskInheritedModels(t *testing.T) {
 					t.Errorf("modelPicker = %s, want an empty options array (error: %v)", raw, err)
 				}
 			}
-			if _, set := env[gatewayDiscoveryVar]; set {
+			if _, set := env[modelswitch.GatewayDiscoveryVar]; set {
 				t.Error("settings unexpectedly overrode gateway discovery")
 			}
 			if hooks := hookCommands(t, s, "Stop"); !slices.Equal(hooks, []string{"personad hook"}) {

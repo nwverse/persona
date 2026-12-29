@@ -2,6 +2,7 @@
 // reused across ControlFloatBar, RegionEditorBody (Feed & Fullscreen Inspector), and RegionQuickPopover.
 import { t } from "../../../i18n";
 import { uIPlacementSlotID, type UIPlacementVisibility } from "../../../lib/ui-placements-wire";
+import { normalizeComposerSlot } from "../../chat/composer-layout/resolve";
 import type { WorkbenchRegionDef } from "../interface-layout-catalog";
 import type { ComposerDestination, ResolvedWorkbenchItem } from "../interface-layout-model";
 import { visibilityLabelFor, visibilityModesFor } from "./workbenchFormatters";
@@ -19,6 +20,7 @@ const ENTRY_VARIANT_KEYS: Readonly<Record<string, Readonly<Record<string, string
   },
   "core/composer.model": {
     full: "settings-ui-layout.entry_var_model_full",
+    model: "settings-ui-layout.entry_var_model_only",
     compact: "settings-ui-layout.entry_var_model_compact",
   },
   "core/composer.status-quota": {
@@ -85,7 +87,13 @@ export function entryDestinationsFor(entry: ResolvedWorkbenchItem): ComposerDest
     !choices.visibilities || choices.visibilities.includes(vis);
   const destinations: ComposerDestination[] = [];
   if (allowVis("pinned")) {
-    if (choices.slots.includes(uIPlacementSlotID("in-composer"))) destinations.push("in-composer");
+    const hasLeft = choices.slots.includes(uIPlacementSlotID("in-composer-left"));
+    const hasRight = choices.slots.includes(uIPlacementSlotID("in-composer-right"));
+    if (hasLeft) destinations.push("in-composer-left");
+    if (hasRight) destinations.push("in-composer-right");
+    if (!hasLeft && !hasRight && choices.slots.includes(uIPlacementSlotID("in-composer"))) {
+      destinations.push("in-composer");
+    }
     if (choices.slots.includes(uIPlacementSlotID("bottom-bar"))) destinations.push("bottom-bar");
   }
   if (allowVis("more")) destinations.push("more");
@@ -96,11 +104,25 @@ export function entryDestinationsFor(entry: ResolvedWorkbenchItem): ComposerDest
 export function activeDestinationOf(entry: ResolvedWorkbenchItem): ComposerDestination {
   if (entry.visibility === "hidden") return "hidden";
   if (entry.visibility === "more") return "more";
-  return entry.slot === "bottom-bar" ? "bottom-bar" : "in-composer";
+  if (entry.slot === "bottom-bar") return "bottom-bar";
+  const hasLR = Boolean(
+    entry.entryChoices?.slots?.includes(uIPlacementSlotID("in-composer-left")) ||
+    entry.entryChoices?.slots?.includes(uIPlacementSlotID("in-composer-right")),
+  );
+  if (hasLR) {
+    if (entry.slot === "in-composer-left") return "in-composer-left";
+    if (entry.slot === "in-composer-right") return "in-composer-right";
+    return normalizeComposerSlot(entry.item.id, entry.slot);
+  }
+  return "in-composer";
 }
 
 export function destinationLabelFor(dest: ComposerDestination): string {
   switch (dest) {
+    case "in-composer-left":
+      return t("settings-ui-layout.dest_in_composer_left");
+    case "in-composer-right":
+      return t("settings-ui-layout.dest_in_composer_right");
     case "in-composer":
       return t("settings-ui-layout.dest_in_composer");
     case "bottom-bar":
@@ -173,25 +195,43 @@ export function EntryDestinationPicker({
   const destinations = entryDestinationsFor(entry);
   if (!destinations.length) return null;
   const active = activeDestinationOf(entry);
-  const segClass = surface === "float" ? "uil-float-seg uil-float-seg-wrap" : "uil-seg uil-seg-compact uil-seg-wrap";
-  const btnClass = surface === "float" ? "uil-float-seg-btn" : "uil-seg-btn";
+  const ariaLabel = `${t(entry.item.titleKey)} · ${t("settings-ui-layout.entry_dest_label")}`;
+
+  if (surface === "editor" || surface === "popover") {
+    return (
+      <select
+        className="uil-dest-select"
+        disabled={disabled}
+        data-dest-select={surface === "editor" ? entry.item.id : undefined}
+        data-rpop-dest-select={surface === "popover" ? entry.item.id : undefined}
+        aria-label={ariaLabel}
+        value={active}
+        onClick={(e) => e.stopPropagation()}
+        onChange={(e) => onSelect(e.target.value as ComposerDestination)}
+      >
+        {destinations.map((dest) => (
+          <option key={dest} value={dest}>
+            {destinationLabelFor(dest)}
+          </option>
+        ))}
+      </select>
+    );
+  }
 
   return (
     <div
-      className={segClass}
+      className="uil-float-seg"
       data-disabled={disabled ? "true" : undefined}
       role="group"
-      aria-label={`${t(entry.item.titleKey)} · ${t("settings-ui-layout.entry_dest_label")}`}
+      aria-label={ariaLabel}
     >
       {destinations.map((dest) => (
         <button
           key={dest}
           type="button"
-          className={btnClass}
+          className="uil-float-seg-btn"
           disabled={disabled}
-          data-popover-dest={surface === "float" ? dest : undefined}
-          data-dest-btn={surface === "editor" ? `${entry.item.id}:${dest}` : undefined}
-          data-rpop-dest={surface === "popover" ? `${entry.item.id}:${dest}` : undefined}
+          data-popover-dest={dest}
           aria-pressed={active === dest}
           onClick={() => onSelect(dest)}
         >
@@ -217,7 +257,7 @@ export function EntryVisibilityPicker({
 }) {
   const modes = entryVisibilityModesFor(region, entry);
   if (!modes.length) return null;
-  const segClass = surface === "float" ? "uil-float-seg uil-float-seg-wrap" : "uil-seg uil-seg-compact uil-seg-wrap";
+  const segClass = surface === "float" ? "uil-float-seg" : "uil-seg uil-seg-compact";
   const btnClass = surface === "float" ? "uil-float-seg-btn" : "uil-seg-btn";
 
   return (
@@ -237,7 +277,10 @@ export function EntryVisibilityPicker({
           data-vis-btn={surface === "editor" ? `${entry.item.id}:${mode}` : undefined}
           data-rpop-vis={surface === "popover" ? `${entry.item.id}:${mode}` : undefined}
           aria-pressed={entry.visibility === mode}
-          onClick={() => onSelect(mode)}
+          onClick={(e) => {
+            if (surface === "editor") e.stopPropagation();
+            onSelect(mode);
+          }}
         >
           {visibilityLabelFor(region, mode, entry.item.id)}
         </button>
@@ -262,7 +305,7 @@ export function EntryVariantPicker({
   const activeVariant =
     entry.variant && variants.includes(entry.variant) ? entry.variant : variants[0];
   const isContextMeter = entry.item.id === "core/composer.context-meter";
-  const segClass = surface === "float" ? "uil-float-seg uil-float-seg-wrap" : "uil-seg uil-seg-compact uil-seg-wrap";
+  const segClass = surface === "float" ? "uil-float-seg" : "uil-seg uil-seg-compact";
   const btnClass = surface === "float" ? "uil-float-seg-btn uil-entry-var-btn" : "uil-seg-btn uil-entry-var-btn";
 
   return (
@@ -282,7 +325,10 @@ export function EntryVariantPicker({
           data-entry-variant-btn={surface === "editor" ? `${entry.item.id}:${variantId}` : undefined}
           data-rpop-entry-variant={surface === "popover" ? `${entry.item.id}:${variantId}` : undefined}
           aria-pressed={activeVariant === variantId}
-          onClick={() => onSelect(variantId)}
+          onClick={(e) => {
+            if (surface === "editor") e.stopPropagation();
+            onSelect(variantId);
+          }}
         >
           {isContextMeter && <ContextMeterVariantGlyph variantId={variantId} />}
           <span>{entryVariantLabelFor(entry.item.id, variantId)}</span>

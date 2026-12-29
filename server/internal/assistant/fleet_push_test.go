@@ -5,12 +5,12 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -107,7 +107,7 @@ func TestFinishedPushDecidedOnce(t *testing.T) {
 			t.Fatalf("pushed a turn the user looked at: %+v", got)
 		}
 		// The conversation pushed what matters itself.
-		ft.s.noteAsked("s1")
+		ft.s.fleet.done.NoteAsked("s1", time.Now())
 		ft.event("mac", "hook.event", map[string]any{"session_id": "s1", "event": "UserPromptSubmit"})
 		ft.sessions("mac", work)
 		done.UpdatedAt, done.LastText = time.Now().Add(time.Second), "又改了"
@@ -121,13 +121,14 @@ func TestFinishedPushDecidedOnce(t *testing.T) {
 func TestFinishedPushSkipsBackgroundPlaceholder(t *testing.T) {
 	for _, tc := range []struct {
 		name, source, reply, turnError string
-		want                           int
+		quiet, want                    int
 	}{
 		{name: "supervision placeholder", source: proto.SourceSupervision, reply: "No response requested."},
 		{name: "scheduled tools only", source: proto.SourcePatrol},
 		{name: "relay result", source: proto.SourceConversation, reply: "Verification passed.", want: 1},
 		{name: "direct placeholder", reply: "No response requested.", want: 1},
 		{name: "model error", source: proto.SourceSupervision, reply: "No response requested.", turnError: "Model overloaded", want: 1},
+		{name: "nothing to say after an unseen answer", reply: "The import is done.", quiet: 1},
 	} {
 		runFleetBubble(t, tc.name, func(t *testing.T, ft *fleetTest) {
 			fastDone(ft)
@@ -142,6 +143,7 @@ func TestFinishedPushSkipsBackgroundPlaceholder(t *testing.T) {
 			ft.sessions("mac", work)
 			done := work
 			done.Status, done.LastText, done.TurnError = proto.StatusDone, tc.reply, tc.turnError
+			done.SetQuietEnd(tc.quiet > 0, time.Now())
 			ft.sessions("mac", done)
 			if got := ft.pushesOf(assistantwire.NotifyDone, 1, 400*time.Millisecond); len(got) != tc.want {
 				t.Fatalf("finished pushes = %d, want %d", len(got), tc.want)
@@ -266,63 +268,6 @@ func TestFinishedPushSkipsChannelTurns(t *testing.T) {
 		}
 		if got := ft.pushesOf(assistantwire.NotifyDone, 1, 400*time.Millisecond); len(got) != 0 {
 			t.Fatalf("pushed %+v", got)
-		}
-	})
-}
-
-func TestTurnTrackerSeenBackgroundReply(t *testing.T) {
-	start := time.Unix(1000, 0)
-	hold := fleetTimings{}.backgroundHold()
-	busy := proto.Session{Status: proto.StatusDone, Background: []proto.BackgroundTask{{ID: "b1", Kind: "shell"}}}
-	for _, tc := range []struct {
-		name                  string
-		wokeByTask, finalSeen bool
-		want                  donealert.Verdict
-	}{
-		{"short follow-up", false, false, donealert.FinishPush},
-		{"task wake", true, false, donealert.FinishPush},
-		{"seen final reply", true, true, donealert.FinishDrop},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tr := donealert.NewTurns()
-			tr.Working("k", start)
-			// The delayed check is the first snapshot showing the background task.
-			gen := tr.Ended("k", start.Add(10*time.Second), false)
-			v, _ := tr.Settle("k", gen, busy, true, false, false, start.Add(70*time.Second), hold)
-			if v != donealert.FinishHold || !tr.StartOf("k").Equal(start) {
-				t.Fatalf("interim verdict %v, start %v", v, tr.StartOf("k"))
-			}
-
-			// Only the full turn clears the default one-minute threshold.
-			tr.Working("k", start.Add(2*time.Minute))
-			gen = tr.Ended("k", start.Add(140*time.Second), false)
-			done := proto.Session{Status: proto.StatusDone, WokeByTask: tc.wokeByTask, Background: []proto.BackgroundTask{{Kind: "shell", Daemon: true}}}
-			v, took := tr.Settle("k", gen, done, tc.finalSeen, false, false, start.Add(200*time.Second), hold)
-			if v != tc.want || took != 140*time.Second || !tr.StartOf("k").IsZero() {
-				t.Fatalf("final verdict %v, duration %v, remaining start %v", v, took, tr.StartOf("k"))
-			}
-		})
-	}
-
-	t.Run("archived session", func(t *testing.T) {
-		tr := donealert.NewTurns()
-		tr.Working("k", start)
-		gen := tr.Ended("k", start.Add(10*time.Second), true)
-		archived := busy
-		archived.Archived = true
-		v, _ := tr.Settle("k", gen, archived, true, false, false, start.Add(70*time.Second), hold)
-		if v != donealert.FinishDrop || !tr.StartOf("k").IsZero() {
-			t.Fatalf("archived verdict %v, remaining start %v", v, tr.StartOf("k"))
-		}
-	})
-
-	t.Run("expired hold", func(t *testing.T) {
-		tr := donealert.NewTurns()
-		tr.Working("k", start)
-		gen := tr.Ended("k", start.Add(10*time.Second), true)
-		v, _ := tr.Settle("k", gen, busy, true, false, false, start.Add(hold+time.Second), hold)
-		if v != donealert.FinishDrop || !tr.StartOf("k").IsZero() {
-			t.Fatalf("expired verdict %v, remaining start %v", v, tr.StartOf("k"))
 		}
 	})
 }
@@ -516,17 +461,6 @@ func TestQuietTaskFinish(t *testing.T) {
 	}
 }
 
-// A health conversation's finished turn is pushed without its words or title; another's says them as before.
-func TestHealthDonePushHidesContent(t *testing.T) {
-	head, text := doneAlert(i18n.ZhHans, proto.Session{Title: "血压", Cwd: "/home/me/.persona/health", LastText: "这周平均 150/95"})
-	if strings.Contains(head, "血压") || strings.Contains(text, "150") || !strings.Contains(head, "健康") {
-		t.Fatalf("health done: %q %q", head, text)
-	}
-	if head, text := doneAlert(i18n.ZhHans, proto.Session{Title: "周报", Cwd: "/home/me/.persona/assistant", LastText: "写好了"}); head != "周报" || text != "写好了" {
-		t.Fatalf("assistant's done: %q %q", head, text)
-	}
-}
-
 // A scheduled run (morning briefing) or a task notice that the assistant answers quickly is pushed all the same: its finished push
 // asks for no minimum length (LongMS 0), so "Only long-running turns" does not drop it (#3438). The user's next turn there goes by
 // the device's setting again, and so does a turn of the user's during which a run was sent (the run is the next turn).
@@ -550,7 +484,7 @@ func TestReportTurnPushedHoweverShort(t *testing.T) {
 			}
 		}
 
-		ft.s.noteReportTurn("s1")
+		ft.s.fleet.done.NoteReportTurn("s1", time.Now())
 		turn("今天三个会")
 		wantLong(1, 0)
 
@@ -560,8 +494,8 @@ func TestReportTurnPushedHoweverShort(t *testing.T) {
 		// A run sent a minute into a turn of the user's: that turn is not the run's, the next one is.
 		work.UpdatedAt = time.Now()
 		ft.sessions("mac", work)
-		donealert.SetTurnStart(ft.s.turnsBook(), "mac/s1", time.Now().Add(-time.Minute))
-		ft.s.noteReportTurn("s1")
+		donealert.SetTurnStart(&ft.s.fleet.done, "mac/s1", time.Now().Add(-time.Minute))
+		ft.s.fleet.done.NoteReportTurn("s1", time.Now())
 		done.LastText, done.UpdatedAt = "改好了", time.Now()
 		ft.sessions("mac", done)
 		wantLong(3, 60_000)
@@ -570,15 +504,14 @@ func TestReportTurnPushedHoweverShort(t *testing.T) {
 
 		// The run's turn is dropped (it pushed with notify_user): its mark goes with it, the user's quick reply after it
 		// is not pushed as a report (review of #3713).
-		ft.s.noteReportTurn("s1")
-		ft.s.noteAsked("s1")
+		ft.s.fleet.done.NoteReportTurn("s1", time.Now())
+		ft.s.fleet.done.NoteAsked("s1", time.Now())
 		turn("已通知")
 		if got := ft.pushesOf(assistantwire.NotifyDone, 5, 300*time.Millisecond); len(got) != 4 {
 			t.Fatalf("a turn that pushed itself is not pushed again: %+v", got)
 		}
-		ft.s.fleet.mu.Lock()
-		delete(ft.s.fleet.notified, "s1")
-		ft.s.fleet.mu.Unlock()
+		// The three-minute own-push window has passed: the mark is old.
+		ft.s.fleet.done.NoteAsked("s1", time.Now().Add(-4*time.Minute))
 		turn("好的")
 		wantLong(5, 60_000)
 	})
@@ -609,11 +542,11 @@ func TestToldElsewhereTurnDoesNotLendItsStart(t *testing.T) {
 			done.Status, done.LastText = proto.StatusDone, "好了"
 			ft.s.fleetTakeSnapshot(c.elsewhere)
 			ft.sessions("mac", work)
-			donealert.SetTurnStart(ft.s.turnsBook(), "mac/"+c.id, time.Now().Add(-2*time.Hour)) // a long turn, told elsewhere
+			donealert.SetTurnStart(&ft.s.fleet.done, "mac/"+c.id, time.Now().Add(-2*time.Hour)) // a long turn, told elsewhere
 			ft.sessions("mac", done)
-			for deadline := time.Now().Add(2 * time.Second); !ft.s.turnsBook().StartOf("mac/" + c.id).IsZero(); time.Sleep(10 * time.Millisecond) { // sleep-ok: a deadline loop's poll, on the bubble's clock
+			for deadline := time.Now().Add(2 * time.Second); !ft.s.fleet.done.StartOf("mac/" + c.id).IsZero(); time.Sleep(10 * time.Millisecond) { // sleep-ok: a deadline loop's poll, on the bubble's clock
 				if time.Now().After(deadline) {
-					t.Fatalf("%s: the turn told elsewhere is still tracked from %v", c.id, ft.s.turnsBook().StartOf("mac/"+c.id))
+					t.Fatalf("%s: the turn told elsewhere is still tracked from %v", c.id, ft.s.fleet.done.StartOf("mac/"+c.id))
 				}
 			}
 			if got := ft.pushesOf(assistantwire.NotifyDone, i+1, 0); len(got) != i {
@@ -642,10 +575,10 @@ func TestToldElsewhereTurnUsesUpItsReportMark(t *testing.T) {
 		work := proto.Session{SessionID: "c1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, PaneID: "p-c1", UpdatedAt: time.Now()}
 		done := work
 		done.Status, done.LastText = proto.StatusDone, "好了"
-		ft.s.noteReportTurn("c1")
+		ft.s.fleet.done.NoteReportTurn("c1", time.Now())
 		ft.sessions("mac", work)
 		ft.sessions("mac", done)
-		for deadline := time.Now().Add(2 * time.Second); !ft.s.turnsBook().StartOf("mac/c1").IsZero(); time.Sleep(10 * time.Millisecond) { // sleep-ok: a deadline loop's poll, on the bubble's clock
+		for deadline := time.Now().Add(2 * time.Second); !ft.s.fleet.done.StartOf("mac/c1").IsZero(); time.Sleep(10 * time.Millisecond) { // sleep-ok: a deadline loop's poll, on the bubble's clock
 			if time.Now().After(deadline) {
 				t.Fatal("the turn told elsewhere is still tracked")
 			}
@@ -660,17 +593,6 @@ func TestToldElsewhereTurnUsesUpItsReportMark(t *testing.T) {
 			t.Fatalf("the user's turn after it: %+v", got)
 		}
 	})
-}
-
-// The main chat's push for a turn that wrote a long report, called agent_send and closed with a short line: the node
-// puts the turn's answer from the report on in the row's LastText (node assistantAnswer), and the body is that, so the
-// report is what the lock screen shows first.
-func TestDoneAlertBodyStartsWithTheReport(t *testing.T) {
-	row := "今天的进展：第一项已经合并，第二项在等 CI，第三项需要你决定是否上线。 已经发给它了。"
-	_, text := doneAlert(i18n.ZhHans, proto.Session{Title: "主对话", Cwd: "/home/me/.persona/assistant", LastText: row})
-	if !strings.HasPrefix(text, "今天的进展") || !strings.HasSuffix(text, "已经发给它了。") {
-		t.Fatalf("body %q", text)
-	}
 }
 
 func waitInputPush(t *testing.T, ft *fleetTest, before int) Notification {
@@ -730,9 +652,7 @@ func TestPendingReminderKeepsDerivedCardPushLevel(t *testing.T) {
 			ToolInput: json.RawMessage(`{"decision_scope":"internal"}`),
 			ExpiresAt: time.Now().Add(2 * time.Hour).UTC(),
 		}
-		ft.s.fleet.mu.Lock()
-		ft.s.ixMapLocked()[ix.ID] = &pending{ix: ix, told: true}
-		ft.s.fleet.mu.Unlock()
+		pendCard(ft.s, cardbooktest.Card{Ix: ix, Told: true})
 		ft.s.notifyInteraction(ix, "Mac", false)
 		ft.s.armPendingReminder(ix)
 
@@ -757,9 +677,7 @@ func TestDecorateInventoryOriginsAndSpawnFromLineage(t *testing.T) {
 		{SessionID: "sp-cross", SpawnFrom: "td1@box/lead"}, {SessionID: "sp-self", SpawnFrom: "td1@mac/sp-self"},
 		{SessionID: "sp-node", ParentSessionID: "node-p", SpawnFrom: "td1@box/lead"}, {SessionID: "sp-sub", SpawnFrom: "td1@box/wrong"},
 	})
-	ft.s.fleet.subagentsMu.Lock()
-	ft.s.fleet.subagents = map[[2]string]subagentLink{{"mac", "sp-sub"}: {ParentMachine: "hub", ParentSession: "sub-p", Origin: proto.SubagentOriginA2A}}
-	ft.s.fleet.subagentsMu.Unlock()
+	ft.s.fleet.subagents.Put("mac", "sp-sub", "hub", "sub-p", "", proto.SubagentOriginA2A)
 	views := []SessionView{
 		{MachineID: "mac", SessionID: "task-custom", Title: "View title", Origin: OriginTask, OriginRef: "sched-1", OpenedBy: "ext-a"},
 		{SessionID: "ext-empty-mid", Origin: OriginExtension, OriginRef: "ref-2", OpenedBy: "ext-b"},
@@ -774,5 +692,39 @@ func TestDecorateInventoryOriginsAndSpawnFromLineage(t *testing.T) {
 	a, b, c, d, e, x, y := r("sp-same"), r("sp-cross"), r("sp-self"), r("sp-node"), r("sp-sub"), r("task-custom"), r("ext-empty-mid")
 	if got := len(ft.toldOf(assistantwire.EventFleetSessions)); got != n+1 || x.Assistant || x.Title != "Own title" || x.Origin != OriginTask || x.OriginRef != "sched-1" || x.OpenedBy != "ext-a2" || y.Assistant || y.Title != "Ext own" || y.Origin != OriginExtension || y.OriginRef != "ref-2" || y.OpenedBy != "ext-b" || strings.Contains(string(raw), `"origin"`) || strings.Contains(string(raw), `"opened_by"`) || a.ParentSessionID != "lead" || a.ParentMachineID() != "" || a.SpawnFrom != "" || a.Chat != "" || a.Topic != "" || a.Dispatched != nil || b.ParentSessionID != "lead" || b.ParentMachineID() != "box" || b.SpawnFrom != "" || c.ParentSessionID != "" || c.ParentMachineID() != "" || c.SpawnFrom != "" || d.ParentSessionID != "node-p" || d.ParentMachineID() != "" || d.SpawnFrom != "" || e.ParentSessionID != "sub-p" || e.ParentMachineID() != "hub" || e.SpawnFrom != "" {
 		t.Fatalf("lineage mismatch: pub=%d task=%+v ext=%+v empty=%s same=%+v cross=%+v(%q) self=%+v node=%+v sub=%+v(%q)", got-n, x, y, raw, a, b, b.ParentMachineID(), c, d, e, e.ParentMachineID())
+	}
+}
+
+func TestReactionSilentFinishedPush(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		promoted bool
+		want     int
+	}{
+		{"silent", false, 0}, {"promoted", true, 1},
+	} {
+		runFleetBubble(t, tc.name, func(t *testing.T, ft *fleetTest) {
+			fastDone(ft)
+			ft.f.setItems(
+				proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourceReaction, ReactionID: "wake"}},
+				proto.Item{Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolName: "message_react", ToolUseID: "react"},
+				proto.Item{Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "react", Text: `{"disposition":"silent","reaction_id":"wake"}`},
+				proto.Item{Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "Done.", SupervisionUser: tc.promoted},
+				proto.Item{Seq: 5, Kind: "turn_duration"},
+			)
+			work := proto.Session{MachineID: "mac", SessionID: "side", Cwd: "/home/u/.persona/assistant", Title: "Check", Assistant: true, Agent: "codex", Status: proto.StatusWorking, Rev: 1}
+			ft.f.setSessions("mac", work)
+			ft.sessions("mac", work)
+			ft.s.conversationAttention().TrackReaction(t.Context(), "mac", "side")
+			done := work
+			done.Status, done.LastText, done.Rev = proto.StatusDone, "Done.", 2
+			ft.f.setSessions("mac", done)
+			ft.sessions("mac", done)
+			if got := ft.pushesOf(assistantwire.NotifyDone, 1, 450*time.Millisecond); len(got) != tc.want {
+				e, ok := ft.s.conversationAttention().CachedVerdict("mac", "side", done.Rev)
+				row, _ := ft.s.decoratedSession("mac", "side")
+				t.Fatalf("finished pushes = %d, want %d; assistant %v verdict %+v (cached %v)", len(got), tc.want, row.Assistant, e, ok)
+			}
+		})
 	}
 }

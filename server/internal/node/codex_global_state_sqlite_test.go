@@ -14,14 +14,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sqlitecli"
 )
-
-const globalStateSQLiteSchema = `CREATE TABLE settings (
-	scope TEXT NOT NULL,
-	key TEXT NOT NULL,
-	value TEXT NOT NULL,
-	PRIMARY KEY (scope, key)
-) WITHOUT ROWID;`
 
 func writeGlobalStateSQLite(t *testing.T, home string, global map[string]any) string {
 	t.Helper()
@@ -40,7 +34,7 @@ func writeGlobalStateSQLite(t *testing.T, home string, global map[string]any) st
 	}
 	cmd := exec.Command(sqlite3WithJSON(t), p)
 	cmd.Stdin = strings.NewReader(sql.String())
-	hideCodexSQLiteWindow(cmd)
+	sqlitecli.HideWindow(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("sqlite3 global state: %v: %s", err, out)
 	}

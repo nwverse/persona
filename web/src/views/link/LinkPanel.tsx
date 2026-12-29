@@ -10,6 +10,7 @@ import { api, enc, getToken } from "../../lib/api";
 import { fileOpenRoutePath, isHubApiURL, onDownloadLinkClick } from "../../lib/url-sign";
 import { SignedImg } from "../../ui/SignedImg";
 import { BASE } from "../../lib/base";
+import { firstCharacter } from "../../lib/first-character";
 import { ago } from "../../lib/format";
 import { DOC_LABEL, docKind, linkRoute, newContext, type ContextRef } from "../../lib/links";
 import { itemHeaders, LinkManager, useLinkManager } from "../../lib/manager-choice";
@@ -25,10 +26,14 @@ import { DocMarkdown, DocTree } from "./DocContent";
 import { docOutline, hubReader, loadDoc, mediaURL, prepareMarkdown, privateDocAttrs, readInfo, readSummary, type DocContent, type DocInfo, type OutlineItem } from "./feishu-doc";
 import { giveContext, giveEdit, handoffLabel } from "./handoff";
 import { QuoteIcon } from "./QuoteIcon";
+import { DOC_SUMMARY_CARD_CLASS, DocSummaryCardTitleAtom } from "./LinkPanelAtoms";
 import {
   projectWebPreviewToolbar,
   WEB_PREVIEW_COPY_LINK,
   WEB_PREVIEW_OPEN_TAB,
+  WEB_PREVIEW_RELOAD,
+  WEB_PREVIEW_OUTLINE,
+  WEB_PREVIEW_COMMENTS,
   type ProjectedWebPreviewToolbar,
 } from "./web-preview-toolbar-placements";
 import { t } from "../../i18n";
@@ -83,13 +88,14 @@ function MoreMenu({ url, placement, onReload, canOpenTab = true }: {
         // overflow row for projected web-preview open-tab action
         { key: "open-tab", label: t("link-linkpanel.open_tab"), icon: "external", onSelect: () => openTab(url) },
       );
+    } else if (id === WEB_PREVIEW_RELOAD) {
+      if (onReload) {
+        items.push(
+          // reader reload action projected under the Lark reader placement
+          { key: "reload", label: t("link-linkpanel.reload"), icon: "retry" as const, onSelect: onReload },
+        );
+      }
     }
-  }
-  if (onReload) {
-    items.push(
-      // reader-local reload action (pending Lark reader placement)
-      { key: "reload", label: t("link-linkpanel.reload"), icon: "retry" as const, onSelect: onReload },
-    );
   }
   if (items.length === 0) return null;
   return (
@@ -127,6 +133,8 @@ function PinnedLinkActions({ url, placement, includeOpenTab = true }: {
             </span>
           );
         }
+        // Contents and Comments are drawn by the document's own header; any other entry has no button here.
+        if (id !== WEB_PREVIEW_COPY_LINK) return null;
         return (
           <span key={id} data-ui-placement={id} className="inline-flex">
             {/* projected web-preview copy-link action */}
@@ -270,11 +278,17 @@ function DocPanel({ url, title, onClose }: { url: string; title?: string; onClos
         actions={
           <>
             {/* the agent reads the document itself: the whole of it can go along even before (or without) it reading here */}
-            {outline.length > 0 && (
-              /* opens Feishu document outline dialog (pending Lark reader placement) */
-              <IconButton icon="list" label={t("link-linkpanel.outline")} active={showOutline} onClick={() => setShowOutline(true)} />
-            )}
-            {content && content.kind !== "unsupported" && hasComments && <CommentsButton count={openCount} active={showComments} onClick={() => (showComments ? setShowComments(false) : openComments())} />}
+            {!toolbarPlacement.hidden.has(WEB_PREVIEW_OUTLINE) && (outline.length > 0 && (
+              /* opens Feishu document outline dialog under the reader placement */
+              <span data-ui-placement={WEB_PREVIEW_OUTLINE} className="inline-flex">
+                <IconButton icon="list" label={t("link-linkpanel.outline")} active={showOutline} onClick={() => setShowOutline(true)} />
+              </span>
+            ))}
+            {!toolbarPlacement.hidden.has(WEB_PREVIEW_COMMENTS) && (content && content.kind !== "unsupported" && hasComments && (
+              <span data-ui-placement={WEB_PREVIEW_COMMENTS} className="inline-flex">
+                <CommentsButton count={openCount} active={showComments} onClick={() => (showComments ? setShowComments(false) : openComments())} />
+              </span>
+            ))}
             {content?.kind !== "unsupported" && <ContextButton onClick={() => pick("", "context")} />}
             <PinnedLinkActions url={url} placement={toolbarPlacement} />
             <MoreMenu
@@ -345,10 +359,9 @@ function SummaryCard({ text }: { text: string }) {
     if (el) setLong(el.scrollHeight > 104);
   }, [text]);
   return (
-    <section aria-label={t("link-linkpanel.ai_summary")} className="mt-4 rounded-card bg-accent-tint/50 px-3.5 py-3 shadow-hairline">
+    <section aria-label={t("link-linkpanel.ai_summary")} className={DOC_SUMMARY_CARD_CLASS}>
       <div className="flex items-center gap-1.5">
-        <Icon name="sparkles" size={13} className="shrink-0 text-accent-ink" />
-        <span className="flex-1 text-tree-row font-semibold text-ink">{t("link-linkpanel.ai_summary")}</span>
+        <DocSummaryCardTitleAtom title={t("link-linkpanel.ai_summary")} />
         {long && (
           /* expands or collapses the cached AI summary card */
           <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="rounded px-1.5 py-0.5 text-label whitespace-nowrap text-accent-ink hover:bg-accent-tint">
@@ -581,7 +594,7 @@ function MomentsPanel({ id, url, onClose }: { id: string; url: string; onClose: 
           {post ? (
             <Pickable enabled onPick={pick}>
               <div className="flex items-center gap-2.5">
-                <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-field text-meta font-semibold text-ink-2">{(post.userName ?? "?").slice(0, 1)}</span>
+                <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-field text-meta font-semibold text-ink-2">{firstCharacter(post.userName ?? "") || "?"}</span>
                 <div className="min-w-0">
                   <div className="truncate text-[13.5px] font-semibold text-ink">{post.userName}</div>
                   <div className="text-submeta text-ink-3">{when(post.createTime)}</div>

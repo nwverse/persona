@@ -1,15 +1,119 @@
 package outboundvoice
 
 import (
+	"cmp"
+	"context"
+	"encoding/hex"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// Only this host-owned sender participates in group grants. Dispatch also
+// verifies the installed implementation. A manifest cannot extend this policy.
+var hostGroupBot = assistantwire.InboxOutboundOption{
+	Connector: cliwire.ConnectorID, OptionKey: "bot", Identity: connectorwire.OutboundIdentityBot, ChatScope: connectorwire.OutboundChatScopeGroup,
+}
+
+// AuthorizedBotGroup checks the exact route for a standing or composite send.
+func AuthorizedBotGroup(channel, target, identity string) bool {
+	return channel == hostGroupBot.Connector && identity == string(hostGroupBot.Identity) && ValidMessageChat(target)
+}
+
+type approvalKindKey struct{}
+
+// WithApprovalKind carries just the approval kind to the local dispatch check.
+func WithApprovalKind(ctx context.Context, kind string) context.Context {
+	return context.WithValue(ctx, approvalKindKey{}, kind)
+}
+
+// AllowsDispatch checks the current registration after a grant's read-only
+// probe. Installed programs cannot inherit a host sender by replacing it.
+func AllowsDispatch(ctx context.Context, source, option string, proxy bool) bool {
+	kind, _ := ctx.Value(approvalKindKey{}).(string)
+	if kind != "standing_authorization" && kind != KindCompositeOneShot {
+		return true
+	}
+	return !proxy && source == hostGroupBot.Connector && option == hostGroupBot.OptionKey
+}
+
+// GroupBotPrefix keeps the existing grant channel, but binds the prepared sender
+// separately from the CLI's "bot". Never route a stale choice to the other bot.
+const GroupBotPrefix = "bot:builtin:"
+
+func IsGroupBotKey(key proto.SenderKey) bool {
+	binding, ok := strings.CutPrefix(string(key), cliwire.ConnectorID+":"+GroupBotPrefix)
+	if !ok || len(binding) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(binding)
+	return err == nil
+}
+
+// GroupBotRequest is limited to a native group address without an account override.
+func GroupBotRequest(channel, target, account, reply string, thread bool) bool {
+	return ChannelFamily(channel) == "lark" && validGroupRequest(target, account, reply, thread)
+}
+
+func validGroupRequest(target, account, reply string, thread bool) bool {
+	return ValidMessageChat(target) && account == "" &&
+		(reply == "" && !thread || ValidLarkReplyMessageID(reply))
+}
+
+// A reply can omit a redundant destination. An explicit mismatch is
+// never an alias for the group the owner authorized.
+func verifiedGroupRoute(o assistantwire.InboxOutboundOption, target string) bool {
+	return !o.Disabled && AuthorizedBotGroup(o.Connector, target, string(o.Identity)) &&
+		o.ChatScope == hostGroupBot.ChatScope && string(o.Key) == o.Connector+":"+o.OptionKey &&
+		(o.DispatchTarget == "" || o.DispatchTarget == target) && (o.ResolvedTarget == "" || o.ResolvedTarget == target)
+}
+
+// CompositeBotOption admits only the host's verified ordinary group bot.
+func CompositeBotOption(options []assistantwire.InboxOutboundOption, target string) (*assistantwire.InboxOutboundOption, bool) {
+	for i := range options {
+		o := &options[i]
+		if o.Connector == hostGroupBot.Connector && o.OptionKey == hostGroupBot.OptionKey {
+			if !verifiedGroupRoute(*o, target) {
+				return nil, false
+			}
+			return o, true
+		}
+	}
+	return nil, false
+}
+
+// StandingBotOption additionally accepts a single host-prepared paired
+// sender only for an exact grant and two matching destinations.
+func StandingBotOption(options []assistantwire.InboxOutboundOption, target, grantTarget string) *assistantwire.InboxOutboundOption {
+	if grantTarget != "" && grantTarget != target {
+		return nil
+	}
+	if len(options) == 1 && IsGroupBotKey(options[0].Key) {
+		o := &options[0]
+		if grantTarget == target && o.DispatchTarget == target && o.ResolvedTarget == target && verifiedGroupRoute(*o, target) {
+			return o
+		}
+		return nil
+	}
+	o, _ := CompositeBotOption(options, target)
+	return o
+}
+
+// PreparedSendParams copies only the selected, frozen route into the dispatch request.
+func PreparedSendParams(chosen assistantwire.InboxOutboundOption, key, channel, target, text string, mentions []connectorwire.OutboundMention, reply string, thread bool, account string) assistantwire.InboxOutboundSendParams {
+	return assistantwire.InboxOutboundSendParams{
+		Connector: chosen.Connector, OptionKey: chosen.OptionKey, RequestKey: key,
+		Channel: channel, Target: target, ResolvedTarget: chosen.ResolvedTarget,
+		Text: text, Mentions: mentions, ReplyTo: reply, ReplyInThread: thread,
+		AccountScope: account, ChatScope: chosen.ChatScope,
+	}
+}
 
 // ValidMessageChat reports whether target is a valid Feishu/Lark oc_ chat identifier.
 func ValidMessageChat(target string) bool {
@@ -102,61 +206,120 @@ func LarkChatFeed(thread string) (string, bool) {
 	return rest, true
 }
 
-// ChooseDefaultSender selects the initial DefaultSender for an approval card without ever
-// auto-promoting to a personal ("user") identity when the preferred sender is disabled or absent.
-func ChooseDefaultSender(options []assistantwire.InboxOutboundOption, preferredChannel, preferredIdentity string) proto.SenderKey {
-	if len(options) == 0 {
-		return ""
+// IsBotInviteOption reports whether opt requires explicitly inviting the bot
+// into the target chat before sending. Bot-invite options must never be
+// auto-selected as a default sender, offered for standing rules, or approved
+// autonomously.
+func IsBotInviteOption(opt assistantwire.InboxOutboundOption) bool {
+	return strings.EqualFold(strings.TrimSpace(opt.OptionKey), "bot_invite") || proto.IsBotInviteSenderKey(opt.Key)
+}
+
+// AllowsBotInviteDispatch reports whether an approval kind represents an
+// explicit human-reviewed approval that may execute a membership-mutating
+// bot_invite option. Autonomous sends, standing authorizations, composite
+// one-shot grants, and agent_communication delegations are always rejected.
+func AllowsBotInviteDispatch(approvalKind string) bool {
+	switch strings.TrimSpace(approvalKind) {
+	case "card", "user_direct":
+		return true
+	default:
+		return false
 	}
-	for _, opt := range options {
-		if opt.Connector == preferredChannel && opt.OptionKey == preferredIdentity && string(opt.Identity) == preferredIdentity {
-			return opt.Key
-		}
-	}
-	if preferredIdentity == "bot" {
-		for _, opt := range options {
-			if opt.Identity == connectorwire.OutboundIdentityBot {
-				return opt.Key
-			}
-		}
-	}
-	return ""
 }
 
 // ChooseMessageSendDefaultSender selects the initial DefaultSender for a message_send approval card
-// without auto-promoting to personal identity, picking cross-target options, or dropping reply_to.
+// without auto-promoting to personal identity or bot_invite, picking cross-target options, or dropping reply_to.
 func ChooseMessageSendDefaultSender(options []assistantwire.InboxOutboundOption, channel, target, replyTo, sourceAccount, preferredIdentity string) proto.SenderKey {
-	if len(options) == 0 || sourceAccount != "" {
+	return ChooseMessageSendDefaultSenderWithUserFallback(options, channel, target, replyTo, sourceAccount, preferredIdentity, false)
+}
+
+// ChooseMessageSendDefaultSenderWithUserFallback behaves like ChooseMessageSendDefaultSender, and when
+// allowUserFallback is true (for example when the owner opted into autonomous user sends by turning
+// assistant.outbound_user_confirm off) deterministically selects a unique enabled personal ("user") sender
+// when no enabled bot option is available and the choice is unambiguous (never picking bot_invite, never
+// picking across multiple enabled user accounts, never dropping reply_to, and honoring sourceAccount when set).
+func ChooseMessageSendDefaultSenderWithUserFallback(options []assistantwire.InboxOutboundOption, channel, target, replyTo, sourceAccount, preferredIdentity string, allowUserFallback bool) proto.SenderKey {
+	if sourceAccount != "" && !allowUserFallback {
 		return ""
 	}
-	if channel != "larkcli" && !ValidMessageChat(target) {
-		return ""
-	}
-	eligible := func(opt assistantwire.InboxOutboundOption) bool {
-		if opt.DispatchTarget != "" && opt.DispatchTarget != target {
-			return false
-		}
-		if replyTo != "" && !OptionSupportsNativeReply(opt, target, replyTo) {
-			return false
-		}
-		if opt.Disabled && (!ValidMessageChat(target) || opt.Connector != channel) {
-			return false
-		}
-		return true
-	}
+	chat := ValidMessageChat(target)
+	var disabled proto.SenderKey
+	bots := make(map[string][]proto.SenderKey)
+	users := make(map[string][]proto.SenderKey)
 	for _, opt := range options {
-		if eligible(opt) && opt.Connector == channel && opt.OptionKey == preferredIdentity && string(opt.Identity) == preferredIdentity {
-			return opt.Key
+		if IsBotInviteOption(opt) || opt.DispatchTarget != "" && opt.DispatchTarget != target ||
+			replyTo != "" && !OptionSupportsNativeReply(opt, target, replyTo) {
+			continue
 		}
-	}
-	if preferredIdentity == "bot" {
-		for _, opt := range options {
-			if eligible(opt) && opt.Identity == connectorwire.OutboundIdentityBot {
+		// An explicit account scopes both identities to the requested source.
+		if sourceAccount != "" && (!OptionMatchesSourceAccount(opt.OptionKey, sourceAccount) || (channel != "" && opt.Connector != channel)) {
+			continue
+		}
+		if sourceAccount == "" && opt.Connector == channel && opt.OptionKey == preferredIdentity && string(opt.Identity) == preferredIdentity {
+			if !opt.Disabled || chat && !allowUserFallback {
 				return opt.Key
 			}
+			if chat || opt.ResolvedTarget != "" {
+				disabled = opt.Key
+			}
+		}
+		// Only a native chat can retain a disabled bot as its original default.
+		if opt.Disabled && (allowUserFallback || !chat || opt.Connector != channel) {
+			continue
+		}
+		if preferredIdentity == "bot" && opt.Identity == connectorwire.OutboundIdentityBot && (allowUserFallback || len(bots) == 0) {
+			bots[opt.Connector] = append(bots[opt.Connector], opt.Key)
+		}
+		if allowUserFallback && opt.Identity == connectorwire.OutboundIdentityUser {
+			users[opt.Connector] = append(users[opt.Connector], opt.Key)
 		}
 	}
-	return ""
+
+	// Even an unrelated bot prevents falling back to a personal sender.
+	candidates := users
+	if len(bots) > 0 {
+		candidates = bots
+	}
+	keys := candidates[channel]
+	if len(keys) == 0 && len(candidates) == 1 {
+		keys = candidates[ChannelFamily(channel)]
+	}
+	if len(keys) == 1 {
+		return keys[0]
+	}
+	if len(bots) == 0 || !allowUserFallback {
+		return disabled
+	}
+	// Only an unrestricted native chat can use the first of several bots.
+	if len(keys) == 0 || !chat || sourceAccount != "" {
+		return ""
+	}
+	for _, opt := range options {
+		if opt.Connector == channel && opt.Disabled {
+			return ""
+		}
+	}
+	return keys[0]
+}
+
+// ResolveMessageSendAutoSend re-evaluates whether a prepared message_send draft is eligible for
+// cardless autonomous delivery after optional chat-title/reply-preview lookups. If fallback personal
+// sender selection was used initially but the live user-auto policy no longer allows it, it reverts
+// defaultSender to the strict non-fallback selection before reporting eligibility.
+func ResolveMessageSendAutoSend(
+	options []assistantwire.InboxOutboundOption,
+	protoOpts []proto.SenderOption,
+	channel, target, replyTo, sourceAccount, identity string,
+	defaultSender proto.SenderKey,
+	hasGrant, usedUserFallback, allowUserAuto, callerAllowed bool,
+	senderAllows func(identity string, opts []proto.SenderOption, sender proto.SenderKey, allowUser bool) bool,
+) (proto.SenderKey, bool) {
+	if !allowUserAuto && usedUserFallback {
+		defaultSender = ChooseMessageSendDefaultSender(options, channel, target, replyTo, sourceAccount, identity)
+	}
+	eligible := !hasGrant && !IsGroupBotKey(defaultSender) && callerAllowed &&
+		senderAllows(identity, protoOpts, defaultSender, allowUserAuto)
+	return defaultSender, eligible
 }
 
 const maxChatTitleRunes = 120
@@ -200,10 +363,7 @@ func OptionSupportsNativeReply(opt assistantwire.InboxOutboundOption, rawTarget,
 	if opt.DispatchTarget != "" && opt.DispatchTarget != rawTarget {
 		return false
 	}
-	if opt.Connector == "larkcli" {
-		return ValidLarkReplyMessageID(replyTo)
-	}
-	return true
+	return !ValidMessageChat(cmp.Or(opt.ResolvedTarget, rawTarget)) || ValidLarkReplyMessageID(replyTo)
 }
 
 // FirstDisabledReason returns the first sanitized unavailable reason, preferring preferredChannel.
@@ -380,14 +540,14 @@ func SenderDisplay(l i18n.Lang, options []assistantwire.InboxOutboundOption, def
 	return i18n.T(l, "assistant-outbound.sender_choose")
 }
 
-// ChannelFamily maps channel aliases onto their canonical messaging family.
+// ChannelFamily reads the original connector address as the shared channel
+// expected by installed connectors. It conveys no preference or permission.
 func ChannelFamily(channel string) string {
-	switch strings.TrimSpace(channel) {
-	case "larkcli", "lark":
+	channel = strings.TrimSpace(channel)
+	if channel == cliwire.ConnectorID {
 		return "lark"
-	default:
-		return strings.TrimSpace(channel)
 	}
+	return channel
 }
 
 // VisibilityApplies reports whether an InboxVisibilityConfig applies to channel or connectorID.
@@ -428,12 +588,15 @@ func AnyAliasExcludedByChats(cfg *assistantwire.InboxVisibilityConfig, channel, 
 			return true
 		}
 	}
-	for _, ct := range canonicalTargets {
-		if ct == "" {
-			continue
+	familyApplies := false
+	for _, source := range cfg.Sources {
+		if ChannelFamily(source) == ChannelFamily(channel) {
+			familyApplies = true
+			break
 		}
-		applies := channelApplies || anyOptionApplies || (ChannelFamily(channel) == "lark" && VisibilityApplies(cfg, "larkcli", "lark"))
-		if applies && matchesChat(ct) {
+	}
+	for _, ct := range canonicalTargets {
+		if matchesChat(ct) && (channelApplies || anyOptionApplies || familyApplies) {
 			return true
 		}
 	}
@@ -525,37 +688,33 @@ func EnforceCrossChannelThreadGuard(opts []assistantwire.InboxOutboundOption, so
 	}
 }
 
-// ChooseInboxDefaultSender picks an inbox item's default sender without silent auto-promotion.
+// ChooseInboxDefaultSender keeps the source's exact account, or its
+// configured identity. A sole account-specific choice is unambiguous.
+// Missing or disabled preferences never promote a personal identity.
 func ChooseInboxDefaultSender(options []assistantwire.InboxOutboundOption, channel, sourceAccount, ownerIdentity string) proto.SenderKey {
-	if len(options) == 0 {
-		return ""
-	}
-	if channel == "larkcli" {
-		return ChooseDefaultSender(options, "larkcli", ownerIdentity)
-	}
-	var sameConn []assistantwire.InboxOutboundOption
+	var match proto.SenderKey
+	var choices int
 	for _, opt := range options {
-		if opt.Connector == channel {
-			sameConn = append(sameConn, opt)
+		if opt.Connector != channel || !opt.Identity.Valid() || IsBotInviteOption(opt) {
+			continue
 		}
-	}
-	if len(sameConn) == 0 {
-		return ""
-	}
-	if sourceAccount != "" {
-		var matched []assistantwire.InboxOutboundOption
-		for _, opt := range sameConn {
-			if OptionMatchesSourceAccount(opt.OptionKey, sourceAccount) {
-				matched = append(matched, opt)
+		// Identity-only choices already belong to the prepared route.
+		// The account filter applies to account-specific choices.
+		if connectorwire.OutboundIdentity(opt.OptionKey).Valid() {
+			if string(opt.Identity) == ownerIdentity && opt.OptionKey == ownerIdentity {
+				return opt.Key
 			}
+			choices++
+			continue
 		}
-		if len(matched) == 1 {
-			return matched[0].Key
+		if sourceAccount != "" && !OptionMatchesSourceAccount(opt.OptionKey, sourceAccount) {
+			continue
 		}
-		return ""
+		choices++
+		match = opt.Key
 	}
-	if len(sameConn) == 1 {
-		return sameConn[0].Key
+	if choices == 1 {
+		return match
 	}
 	return ""
 }

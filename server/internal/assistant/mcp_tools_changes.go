@@ -44,6 +44,18 @@ func (s *Service) mcpVisibilityDiscoveryFailure(ctx context.Context, decision as
 // running personad mcp discovery watches must rotate their cursor and relist.
 func (s *Service) extensionToolsChanged() { s.mcpChanges.Notify() }
 
+// pageRoutineAccessChanged wakes revision watchers and makes existing node-side tool snapshots reauthorize.
+func (s *Service) pageRoutineAccessChanged(ctx context.Context) {
+	s.mcpChanges.Notify()
+	if err := s.invalidateNodeToolVisibility(context.WithoutCancel(ctx)); err != nil {
+		s.logf("page routine authorization operation=invalidate outcome=unavailable reason=node_invalidate")
+	}
+}
+
+// pageRoutineDiscoveryChanged wakes revision watchers without invalidating the in-flight node request currently
+// computing this fresh decision. originSet and pageRoutineRunRecorded invalidate other snapshots after that reply.
+func (s *Service) pageRoutineDiscoveryChanged() { s.mcpChanges.Notify() }
+
 func (s *Service) mcpDiscoveryContext(ctx context.Context, machine, session string, assistant bool) context.Context {
 	if assistant && machine != "" && session != "" {
 		row, known := s.session(ctx, machine, session)
@@ -116,7 +128,7 @@ func (h *mcpDiscoveryHost) watchTrack(ctx context.Context, machine, session stri
 		view := s.mcpDiscoveryContext(ctx, machine, session, true)
 		// An archive is itself a reason to retract the old tools.
 		now, ok := s.trackEntryOf(view, slug)
-		return ok && now.DirName == e.DirName && !now.policy().HideFromExtensions && h.verifiedTrack(view, machine, session) == slug
+		return ok && now.DirName == e.DirName && !now.policy().HidesFromExtensions() && h.verifiedTrack(view, machine, session) == slug
 	})
 }
 

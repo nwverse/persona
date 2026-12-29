@@ -50,7 +50,7 @@ func (s *Service) cardlessOwnerWaitGuard(ctx context.Context, t Todo, req taskSc
 	if waited < decisionSettle {
 		return false, nil
 	}
-	if a, ok := s.askCopy(t.ID); ok && !acceptAskStale(&a, t) && a.AcceptedAt.IsZero() {
+	if a, ok := s.accept.Ask(t.ID); ok && !a.Stale(taskFacts(t)) && a.AcceptedAt.IsZero() {
 		return false, nil // an open ask already gives the owner something to answer
 	}
 	for _, c := range s.taskAgents(ctx, t) {
@@ -106,7 +106,7 @@ func (s *Service) hasInvestigationFindingScopeBlocker(ctx context.Context, t Tod
 		if d.Done != "" && (s.findingDoneCovered(t, v, f.Next) || d.DoneScoped) {
 			continue
 		}
-		if len(d.followUpIDs()) > 0 && s.investigationActionCovered(ctx, t, f) {
+		if len(d.followUpIDs()) > 0 && s.investigationActionCovered(ctx, t, f, true) {
 			continue
 		}
 		if d.NeedsUser != "" && s.investigationDecisionMatches(ctx, t, f, true) {

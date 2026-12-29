@@ -11,15 +11,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 )
-
-func missingCodexDesktopBus(err error) bool {
-	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)
-}
 
 const codexQueueProbeTimeout = 3 * time.Second
 const codexQueueFailedProbeTTL = 15 * time.Second
@@ -125,7 +122,7 @@ func codexQueueHelp(ctx context.Context, cli, home string) (string, error) {
 
 func codexQueueCommand(ctx context.Context, cli, home string, args ...string) (*exec.Cmd, error) {
 	base := withoutEnv(desktopSeedEnv(os.Environ()), []string{"CODEX_HOME"})
-	program, env, err := codexStartProgram(cli, true, append(base, "CODEX_HOME="+home))
+	program, env, err := codexstart.StartProgram(cli, true, append(base, "CODEX_HOME="+home))
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +150,7 @@ func codexQueueDesktopProcess(pid int, app string) bool {
 				(path == filepath.Join(bundle, "Contents/MacOS/ChatGPT") || path == filepath.Join(bundle, "Contents/MacOS/Codex")) {
 				return true
 			}
-		} else if codexDesktopAppGUI(path) {
+		} else if codexdiscovery.DesktopAppGUI(path) {
 			return true
 		}
 		parent, err := parentPID(pid)

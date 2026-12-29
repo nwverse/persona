@@ -9,14 +9,23 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/sessionexec"
 )
 
 // Methods is a connection's RPC table. Assemble it before serving. The zero value is empty.
 type Methods struct {
 	handlers map[methodName]methodHandler
 	sessions map[methodName]sessionHandler
+	prefixes []prefixHandler
+	// requests holds late-dispatch handlers that run after the shared request
+	// admission chain. Ordinary Dispatch never sees them.
+	requests map[methodName]methodHandler
+}
+
+type prefixHandler struct {
+	prefix string
+	handle func(context.Context, string, json.RawMessage) (any, error)
 }
 
 type methodName string
@@ -41,6 +50,9 @@ func (a Admission) SessionID() string { return a.sessionID }
 func Bind[P, R any](t *Methods, name string, fn func(context.Context, P) (R, error)) {
 	m := methodName(name)
 	m.mustAllow(false, fn != nil)
+	if _, exists := t.requests[m]; exists {
+		m.reject(errRegisteredTwice)
+	}
 	register(&t.handlers, m, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		p, err := methodParams[P](m, raw)
 		if err != nil {
@@ -54,6 +66,9 @@ func Bind[P, R any](t *Methods, name string, fn func(context.Context, P) (R, err
 func BindSession[P, R any](t *Methods, name string, fn func(context.Context, Admission, P) (R, error)) {
 	m := methodName(name)
 	m.mustAllow(true, fn != nil)
+	if _, exists := t.requests[m]; exists {
+		m.reject(errRegisteredTwice)
+	}
 	register(&t.sessions, m, func(ctx context.Context, a Admission, raw json.RawMessage) (any, error) {
 		p, err := methodParams[P](m, raw)
 		if err != nil {
@@ -61,6 +76,27 @@ func BindSession[P, R any](t *Methods, name string, fn func(context.Context, Adm
 		}
 		return fn(ctx, a, p)
 	})
+}
+
+// bindRequest registers a handler the shared admission chain reaches after the
+// session-specific steps. It is private to the node package and never visible
+// to the ordinary Dispatch table.
+func (t *Methods) bindRequest(name string, h methodHandler) {
+	m := methodName(name)
+	m.mustAllow(false, h != nil)
+	if _, exists := t.handlers[m]; exists {
+		m.reject(errRegisteredTwice)
+	}
+	if _, exists := t.sessions[m]; exists {
+		m.reject(errRegisteredTwice)
+	}
+	register(&t.requests, m, h)
+}
+
+// request returns a late-dispatch handler for name.
+func (t *Methods) request(name string) (methodHandler, bool) {
+	h, ok := t.requests[methodName(name)]
+	return h, ok
 }
 
 // Dispatch answers ordinary calls, leaving every protected name to the session layer.
@@ -71,6 +107,41 @@ func (t *Methods) Dispatch(ctx context.Context, name string, raw json.RawMessage
 	}
 	out, err := h(ctx, raw)
 	return out, err, true
+}
+
+// bindPrefix reserves a managed prefix for its dedicated dispatcher. The prefix must be one of
+// reservedMethodPrefixes, non-empty and non-overlapping with a prefix already bound; assembly fails
+// on any conflict. Prefixes are matched in binding order, and overlaps are forbidden, so a name can
+// match at most one.
+func (t *Methods) bindPrefix(prefix string, h func(context.Context, string, json.RawMessage) (any, error)) {
+	m := methodName(prefix)
+	if prefix == "" {
+		m.reject(errUnnamedMethod)
+	}
+	if h == nil {
+		m.reject(errNoHandler)
+	}
+	if !slices.Contains(reservedMethodPrefixes, prefix) {
+		m.reject(errReservedPrefix)
+	}
+	for _, p := range t.prefixes {
+		if strings.HasPrefix(p.prefix, prefix) || strings.HasPrefix(prefix, p.prefix) {
+			m.reject(errPrefixOverlap)
+		}
+	}
+	t.prefixes = append(t.prefixes, prefixHandler{prefix: prefix, handle: h})
+}
+
+// DispatchPrefix answers a name under a bound managed prefix, leaving other names to the rest of
+// handleMethod. Exact ordinary entries keep precedence at the earlier Dispatch call.
+func (t *Methods) DispatchPrefix(ctx context.Context, name string, raw json.RawMessage) (any, error, bool) {
+	for _, p := range t.prefixes {
+		if strings.HasPrefix(name, p.prefix) {
+			out, err := p.handle(ctx, name, raw)
+			return out, err, true
+		}
+	}
+	return nil, nil, false
 }
 
 // methodParams decodes a call of method name's params into P. Fields P does not have are ignored, as the shared
@@ -132,6 +203,7 @@ var (
 	errNoHandler       = errors.New("a method in the table needs a handler")
 	errRegisteredTwice = errors.New("registered twice")
 	errReservedPrefix  = errors.New("reserved for a dedicated dispatcher")
+	errPrefixOverlap   = errors.New("prefix overlaps an existing binding")
 	errDeliveryAlias   = errors.New("delivery aliases cannot be registered")
 	errSessionBound    = errors.New("bound to a session: use BindSession")
 	errNotSessionBound = errors.New("not bound to a session: use Bind")
@@ -169,7 +241,8 @@ var (
 	deliveryAliases = []methodName{nodeproto.SourceSend, nodeproto.OwnerInterrupt, nodeproto.OwnerCardAnswer}
 
 	// reservedMethodPrefixes are the namespaces handleMethod hands to a dispatcher of their own (assistantSegment,
-	// backendGit, handleUpdate, taskWorkspace, handlePlugins), before the table or after it: a table entry under one
-	// would never be reached, or would take the method from its dispatcher.
+	// reservedMethodPrefixes are the namespaces handleMethod hands to a dispatcher of their own (assistantSegment,
+	// backendGit, the node.update Service, taskWorkspace, handlePlugins, or a prefix bound with bindPrefix), before
+	// the table or after it: a table entry under one would never be reached, or would take the method from its dispatcher.
 	reservedMethodPrefixes = []string{"agentbot.", "assistant.segment.", methodGitBackendPrefix, "node.update.", "task.workspace.", "plugin.node."}
 )

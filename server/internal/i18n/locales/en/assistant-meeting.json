@@ -19,6 +19,7 @@
   "asks_full": "This meeting already has {max} questions.",
   "ask_busy": "Two questions are being answered now. Ask again once one is answered.",
   "meeting_ended": "This meeting has ended. Write in its follow-up instead.",
+  "room_send_unavailable": "This meeting room’s recording isn’t ready yet, so the message wasn’t sent. Try again in a moment.",
   "bad_private": "private must be true or false.",
   "bad_title": "A title must be one line of at most 200 characters.",
   "not_meeting": "This recording isn’t a meeting.",
@@ -66,5 +67,10 @@
   "speaker_run_reused": "This speaker timeline run id was already used for a different timeline.",
   "too_many_speaker_turns": "At most {max} speaker turns per import.",
   "bad_attendance": "attendance must be participant or listener.",
+  "bad_live_explainer": "meeting_live_explainer must be true or false.",
+  "bad_explainer_context": "Default context guidance must be a string of at most {max} characters.",
+  "bad_private_ask_enabled": "meeting_private_ask_enabled must be true or false.",
+  "bad_private_ask_mode": "meeting_private_ask_mode must be direct or main_chat.",
+  "private_ask_disabled": "Private questions during meetings are turned off in Settings.",
   "phone_confirm_sent": "Sent to the owner’s phone for confirmation. Continue the meeting without waiting or retrying."
 }

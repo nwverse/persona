@@ -18,13 +18,18 @@
 import { useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
-import { shortDuration } from "../../lib/format";
+import { shortDuration } from "../../lib/format-duration";
 import type { UndeliveredMessage } from "../../lib/types";
-import { deliverySummary, keptBubble, secondsLeft } from "../../lib/undelivered";
+import { deliverySummary, keptBubble } from "../../lib/undelivered";
 import { deleteUndelivered, retryUndelivered, stopBackgroundTasksAndSend } from "../../lib/undelivered-actions";
 import { toast } from "../../ui/atoms";
-import { askConfirm } from "../../ui/confirm";
 import { UserBubble } from "./SegmentView";
+
+/** Whole seconds left until `deadline` (0 once past; undefined without one). */
+export function secondsLeft(deadline: string | undefined, now: number): number | undefined {
+  const at = deadline ? Date.parse(deadline) : NaN;
+  return Number.isNaN(at) ? undefined : Math.max(0, Math.ceil((at - now) / 1000));
+}
 
 /** The clock a countdown draws with: ticks every `every` ms (each second by default) while `on`. */
 function useNow(on: boolean, every = 1000): number {
@@ -123,32 +128,25 @@ export function UndeliveredBubble({ mid, sid, m, compacting, work }: { mid: stri
   const [busy, run] = useOnce();
   const failed = m.state === "failed";
   const backgroundBlocked = isBackgroundBlocked(m);
-  const queued = !failed && (m.reason === "queued" || Boolean(m.queued && !m.reason));
+  const queued = !failed && (m.reason ? m.reason === "queued" || m.reason === "switch_pending" : Boolean(m.queued));
+  const waiting = queued && !backgroundBlocked;
   const expired = m.reason === "receipt_expired";
   // a logical input still on its way goes by itself: nothing to delete until it expires
   const canDelete = !(m.reason && !failed);
   const now = useNow(m.reason === "awaiting_receipt");
   // kept until the current work ends (or behind one that is): what that work is, and Send now where it can be stopped
-  const waitsForWork = queued && !m.reason && !m.computer && !backgroundBlocked && !compacting;
+  const waitsForWork = waiting && !m.reason && !m.computer && !compacting;
   const workNow = useNow(waitsForWork, WAIT_TICK_MS);
   const detail = waitsForWork ? waitDetail(m, work, workNow) : "";
-  const interrupt = waitsForWork ? work?.interrupt : undefined;
-  const sendNow = interrupt && (async () => {
-    const ok = await askConfirm({
-      title: t("chat-undeliveredbubbles.confirm_send_now_title"),
-      message: t("chat-undeliveredbubbles.confirm_send_now_body"),
-      confirmLabel: t("chat-undeliveredbubbles.confirm_send_now_label"),
-    });
-    if (ok) await interrupt();
-  });
+  const sendNow = waitsForWork && work?.interrupt;
   return (
     <div data-undelivered={m.id} data-undelivered-state={m.state} data-undelivered-reason={m.reason} data-undelivered-blocker={m.blocker} data-undelivered-queued={queued ? "" : undefined} data-undelivered-held={m.computer ? "" : undefined} className="flex flex-col gap-1.5">
       <UserBubble msg={keptBubble(m)} mid={mid} sid={sid} sendState={queued ? "sending" : "failed"}
-        dimmed gutterState={failed ? "failed" : queued && !backgroundBlocked ? "waiting" : "inDoubt"}
+        dimmed gutterState={failed ? "failed" : waiting ? "waiting" : "inDoubt"}
         onDelete={canDelete ? () => void run(() => deleteUndelivered(mid, sid, m)) : undefined} />
       <div role={failed ? "alert" : "status"} className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1 pl-[12%] text-submeta">
-        <span className={`min-w-0 break-words ${failed ? "text-red" : backgroundBlocked ? "text-orange" : queued ? "text-ink-2" : "text-orange"}`}>
-          {queued && compacting && !backgroundBlocked ? t("chat-undeliveredbubbles.queued_default") : keptLine(m, failed, now)}
+        <span className={`min-w-0 break-words ${failed ? "text-red" : waiting ? "text-ink-2" : "text-orange"}`}>
+          {waiting && compacting ? t("chat-undeliveredbubbles.queued_default") : keptLine(m, failed, now)}
           {detail ? ` · ${detail}` : ""}
           {m.images ? ` · ${t("chat-undeliveredbubbles.images", { count: m.images })}` : ""}
         </span>

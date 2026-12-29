@@ -21,7 +21,8 @@ const independent = name => /(?:Dialog|Modal|Form)$|^(form|dialog)$/.test(name);
 const controls = new Set(["Button", "IconButton", "button", "MenuItem", "DropdownMenu.Item", "DropdownMenuItem"]);
 const composerProjections = new Set([
   "resolveComposerLayout", "shellPlacements", "orderPlacementGroup", "fixedChatKeys",
-  "projectPinnedComposerSavedPrompts", "projectUIPlacements", "useStatusControls", "wants",
+  "projectPinnedComposerSavedPrompts", "projectComposerDraftTools", "projectUIPlacements",
+  "useStatusControls", "wants",
   "projectConversationChrome", "panelActions", "composerPlacements.trailingActions.has", "toolbar.map",
 ]);
 const branch = node => ts.isBinaryExpression(node) &&
@@ -321,6 +322,7 @@ function scope(body, offers) {
   const values = new Map(), writes = new Map(), returns = [];
   let projected = false;
   function visit(node, guarded) {
+    if (ts.isFunctionDeclaration(node) && node.name && node.body) values.set(node.name.text, node);
     if (functionNode(node) || jsx(node)) return;
     if (ts.isVariableDeclaration(node) && node.initializer) values.set(node.name.text, node.initializer);
     if (ts.isReturnStatement(node)) { returns.push([node.expression, guarded]); return; }
@@ -610,6 +612,41 @@ function* conjuncts(expr) {
   } else yield expr;
 }
 
+// #40706: stopped resumable Agents render the standard Composer and resume on send, so the
+// stopped-line/takeover predicates leave the conversation shell together with StoppedAgentLine.
+// Their conjuncts are removed from condition strings (applied to both snapshots) and the
+// takeover-controller rename is normalized, so a gate retired with the surface is not reported
+// as a newly added conditional control. Any unrelated conjunct still changes the token.
+const CHAT_VIEW_HOST_SUFFIX = "views/shell/chat/ChatView.tsx";
+const RETIRED_CONDITION_TERMS = new Set(["!stoppedline", "!stoppedtakeover"]);
+function canonicalCondition(fileName, text) {
+  if (!text || !fileName.replace(/\\/g, "/").endsWith(CHAT_VIEW_HOST_SUFFIX)) return text;
+  // Split only at top-level && operators; keep parenthesized alternatives intact.
+  const terms = [];
+  let depth = 0, start = 0;
+  for (let i = 0; i < text.length - 1; i++) {
+    const ch = text[i];
+    if (ch === "(" || ch === "[") depth++;
+    else if (ch === ")" || ch === "]") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && ch === "&" && text[i + 1] === "&") {
+      const term = text.slice(start, i).trim();
+      if (term) terms.push(term);
+      i++;
+      start = i + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) terms.push(tail);
+  const kept = terms.filter((term) => {
+    const key = term.replace(/\s+/g, "").toLowerCase();
+    return !RETIRED_CONDITION_TERMS.has(key);
+  }).map((term) => term.replace(/\bfooterTakeover\b/g, "takeoverController")
+    .replace(/\bhasTakeoverController\b/g, "takeoverController"));
+  // Normalize the exact " && " separator the Python condition-subset matcher splits on; the
+  // scanner also strips the trailing "&&" suffix visibility() appends to left conjuncts.
+  return kept.join(" && ");
+}
+
 function visibility(node, bannerGates, split = false) {
   const conditions = [];
   function positive(expr, suffix = "") {
@@ -640,7 +677,7 @@ function visibility(node, bannerGates, split = false) {
       }
     }
   }
-  return conditions.join(" && ");
+  return canonicalCondition(node.getSourceFile().fileName, conditions.join(" && "));
 }
 
 // A row owns its display components, including marks wrapped in plain spans.
@@ -670,6 +707,93 @@ function rowMark(node, rows, condition, claimedPlacements) {
       ["true", "decorative"].includes(ref(fields.decorative));
     placement ??= fields["data-ui-placement"] ?? fields.placementId;
   }
+}
+
+// A row's own title in another state is not a new entry on the row (#36345): `cond ? <Editor title={x} … /> :
+// <span …>{x}</span>`, the editor taking the place of a plain text span that shows `x` and editing that same `x`. The
+// editor must be a component of this file that draws one text <input /> and nothing else, and carry no spread,
+// placement, role or link of its own; the span may carry only styling and a ref. Anything else stays a row mark.
+const TITLE_SPAN_PROPS = new Set(["className", "ref", "style"]);
+const TITLE_EDITOR_REFUSED = new Set(["data-ui-placement", "placementId", "role", "href", "to", "id", "key"]);
+function inPlaceTitleEditor(node, functions) {
+  if (!ts.isJsxSelfClosingElement(node) || !/^[A-Z]/.test(ref(node.tagName))) return false;
+  let child = node, parent = node.parent;
+  while (parent && ts.isParenthesizedExpression(parent)) [child, parent] = [parent, parent.parent];
+  if (!parent || !ts.isConditionalExpression(parent) || parent.condition === child) return false;
+  const span = unwrap(parent.whenTrue === child ? parent.whenFalse : parent.whenTrue);
+  if (!span || !ts.isJsxElement(span) || ref(span.openingElement.tagName) !== "span") return false;
+  if (!span.openingElement.attributes.properties.every(field => ts.isJsxAttribute(field) && TITLE_SPAN_PROPS.has(field.name.getText()))) return false;
+  const text = span.children.filter(item => !(ts.isJsxText(item) && !item.text.trim()));
+  const shown = text.length === 1 && ts.isJsxExpression(text[0]) ? unwrap(text[0].expression) : undefined;
+  if (!shown || !ts.isIdentifier(shown)) return false;
+  const fields = node.attributes.properties;
+  if (fields.some(field => !ts.isJsxAttribute(field) || TITLE_EDITOR_REFUSED.has(field.name.getText()))) return false;
+  const title = fields.find(field => field.name.getText() === "title");
+  if (!title?.initializer || ref(title.initializer) !== shown.text) return false;
+  const editor = functions.get(ref(node.tagName));
+  if (!editor?.body) return false;
+  const drawn = [];
+  (function walk(n) {
+    if (jsx(n) || ts.isJsxFragment(n)) drawn.push(n);
+    ts.forEachChild(n, walk);
+  })(editor.body);
+  if (drawn.length !== 1 || !ts.isJsxSelfClosingElement(drawn[0]) || ref(drawn[0].tagName) !== "input") return false;
+  const type = props(drawn[0]).type;
+  return !type || (ts.isStringLiteralLike(type) && type.text === "text");
+}
+
+// Drawing a registered conversation row again is not a new entry (#39098). The parser reports only the shape of
+// the mount and of the row's file; reused_row() in web_host_guard.py decides, by what the trusted base registers.
+//
+// A call that adds nothing to the component it mounts: self-closing, every prop written out, no handler, menu, action,
+// slot or placement of its own, and no element or inline function handed in.
+const REUSE_REFUSED = /^on[A-Z]|actions?$|menu|^(?:children|leading|trailing|role|href|id|slot|placementId|data-ui-placement)$/i;
+function plainMount(node) {
+  return ts.isJsxSelfClosingElement(node) && node.attributes.properties.every(field =>
+    ts.isJsxAttribute(field) && !REUSE_REFUSED.test(field.name.getText()) && !holds(field, n =>
+      jsx(n) || ts.isJsxFragment(n) || valueFunctionLike(n)));
+}
+function holds(node, test) {
+  return test(node) || Boolean(ts.forEachChild(node, child => holds(child, test) || undefined));
+}
+// The whole content of one list option, repeated over data: `list.map((x) => <div key={x.id} role="option">…</div>)`.
+// The option may follow the pointer to move the selection; any other handler makes it a control of its own.
+function onlyInOption(node, mapInstance) {
+  const option = node.parent;
+  if (!ts.isJsxElement(option) || !/^(?:div|li)$/.test(ref(option.openingElement.tagName))) return false;
+  if (option.children.some(child => child !== node && !(ts.isJsxText(child) && !child.text.trim()))) return false;
+  const attributes = option.openingElement.attributes.properties, fields = props(option);
+  return attributes.every(field => ts.isJsxAttribute(field) &&
+      !/^(?:on(?!MouseMove$)[A-Z]\w*|data-ui-placement|placementId)$/.test(field.name.getText())) &&
+    ref(fields.role) === "option" && Boolean(fields.key) && ts.isPropertyAccessExpression(fields.key) &&
+    Boolean(mapInstance(option, fields)?.stable);
+}
+// A component that is only words: one returned tree of plain <span>s holding text, with no hook, call, handler, role,
+// link or placement. Calls are fine in an attribute (`className={cx(…)}`), not as content, where they could draw anything.
+function textOnly(component) {
+  const body = component.body, only = ts.isBlock(body) ? body.statements : undefined;
+  if (only && !(only.length === 1 && ts.isReturnStatement(only[0]) && only[0].expression)) return false;
+  const drawn = unwrap(only ? only[0].expression : body);
+  if (!drawn || !jsx(drawn)) return false;
+  return !component.parameters.some(parameter => holds(parameter, n => jsx(n) || ts.isJsxFragment(n) || valueFunctionLike(n))) &&
+    !holds(drawn, n => {
+      if (jsx(n)) return ref(opening(n).tagName) !== "span" || !opening(n).attributes.properties.every(field =>
+        ts.isJsxAttribute(field) && /^(?:className|style|title|lang|dir|aria-[\w-]+|data-(?!ui-placement$|badge$)[\w-]+)$/.test(field.name.getText()));
+      if (ts.isJsxFragment(n) || valueFunctionLike(n)) return true;
+      return (ts.isCallExpression(n) || ts.isNewExpression(n) || ts.isTaggedTemplateExpression(n)) &&
+        !ts.findAncestor(n, ts.isJsxAttribute);
+    });
+}
+// For each component of a row's file: the file's own components it mounts, and whether it is only words.
+function rowComponents(functions) {
+  return Object.fromEntries([...functions].filter(([name]) => /^[A-Z]/.test(name)).map(([name, component]) => {
+    const mounts = new Set();
+    holds(component.body, n => {
+      if (jsx(n) && functions.has(ref(opening(n).tagName))) mounts.add(ref(opening(n).tagName));
+      return false;
+    });
+    return [name, { mounts: [...mounts], text: textOnly(component) }];
+  }));
 }
 
 // The page owns the strips above the chat pane, including children supplied to the frame.
@@ -795,6 +919,7 @@ function discover(source, imports, line, offers, config, facts = {}) {
     }
   }
   const rows = config.rowHosts?.[source.fileName], banners = config.bannerHosts?.[source.fileName];
+  let localFunctions;
   const messages = config.messageHosts?.[source.fileName];
   const actions = config.actionHosts?.[source.fileName];
   const displays = config.displayHosts?.[source.fileName];
@@ -909,6 +1034,7 @@ function discover(source, imports, line, offers, config, facts = {}) {
       ? rowMark(node, rows, condition, claimedPlacements) : undefined;
     const entry = { kind, id: id || value, owner: supplier || ref(owner?.name), position, condition, mark, banner, bannerGates,
       target: operation(fields), local, line: line(node) };
+    if (mark && inPlaceTitleEditor(node, localFunctions ??= bindings(source).functions)) entry.inPlaceTitle = true;
     const helper = helperInfo(node);
     if (helper) entry.helper = helper;
     // Cross-file projection correspondence is closed in Python from the parsed
@@ -927,11 +1053,17 @@ function discover(source, imports, line, offers, config, facts = {}) {
     // control. A bare index key or a static duplicate is not credited by the checker.
     const instance = mapInstance(node, fields);
     if (instance) entry.dataInstance = instance;
+    if (kind === "mount" && imports[local] && plainMount(node))
+      entry.reuse = onlyInOption(node, mapInstance) ? "option" : "plain";
     // An <option> without its own operation inside a placement-credentialed <select>
     // is enumeration datum of that one selector control.
     if (local === "option" && !operation(fields)) entry.enumerationOf = selectContainerPlacement(node);
     entries.push(entry);
     if (kind === "button" && fields["data-ui-placement"]) entries.at(-1).preview = previewChoice(node, fields);
+    if (jsx(node)) {
+      const sample = previewZoneSample(node, kind, local, fields);
+      if (sample) entries.at(-1).previewSample = sample;
+    }
   }
   // Find the nearest <select data-ui-placement=…> container of an <option>. Options
   // carry no independent operation here; they are enumeration data of the selector.
@@ -989,6 +1121,135 @@ function discover(source, imports, line, offers, config, facts = {}) {
     if (ts.isStringLiteralLike(key)) return { key: key.text, stable: true };
     return null;
   }
+  // Resolve a string literal directly or through local/module const bindings.
+  function moduleConstValues() {
+    const map = new Map();
+    for (const stmt of source.statements) {
+      if (!ts.isVariableStatement(stmt)) continue;
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.initializer) map.set(decl.name.text, decl.initializer);
+      }
+    }
+    return map;
+  }
+  let topValues;
+  function resolveString(expr, values, depth = 0) {
+    if (!expr || depth > 4) return null;
+    const node = unwrap(expr);
+    if (ts.isStringLiteralLike(node)) return node.text;
+    if (ts.isIdentifier(node)) {
+      const bound = values?.get(node.text) ?? (topValues ??= moduleConstValues()).get(node.text);
+      if (bound) return resolveString(bound, values, depth + 1);
+    }
+    return null;
+  }
+  function hasDisallowedProps(node, allowedHandlers) {
+    return opening(node).attributes.properties.some(
+      p => !p.name?.text || (p.name.text.startsWith("on") && !allowedHandlers.has(p.name.text)),
+    );
+  }
+  function isNoopFunction(expr) {
+    const node = unwrap(expr);
+    if (!node || (!ts.isArrowFunction(node) && !ts.isFunctionExpression(node))) return false;
+    return ts.isBlock(node.body) && node.body.statements.length === 0;
+  }
+  function tracePreviewRegion(expr, values, depth = 0) {
+    if (!expr || depth > 10) return null;
+    const node = unwrap(expr);
+    if (ts.isCallExpression(node)) {
+      const callee = ref(node.expression);
+      if (callee === "regionsById.get" && node.arguments.length >= 1) return resolveString(node.arguments[0], values);
+      if (callee === "visibleForBar" && node.arguments.length >= 1) return tracePreviewRegion(node.arguments[0], values, depth + 1);
+      if (ts.isPropertyAccessExpression(node.expression) &&
+          /^(filter|slice)$/.test(node.expression.name.text)) {
+        return tracePreviewRegion(node.expression.expression, values, depth + 1);
+      }
+      return null;
+    }
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
+      return tracePreviewRegion(node.left, values, depth + 1);
+    }
+    if (ts.isPropertyAccessExpression(node) && /^(exposed|overflow|items)$/.test(node.name.text)) {
+      return tracePreviewRegion(node.expression, values, depth + 1);
+    }
+    if (ts.isIdentifier(node)) {
+      const bound = values?.get(node.text);
+      if (bound) return tracePreviewRegion(bound, values, depth + 1);
+    }
+    return null;
+  }
+  function previewZoneRegion(zoneNode, values) {
+    if (!jsx(zoneNode) || ref(opening(zoneNode).tagName) !== "PreviewZone") return null;
+    if (imports.PreviewZone?.[0] !== "../previewShared" || imports.PreviewZone[1] !== "PreviewZone") return null;
+    const zf = props(zoneNode);
+    if (hasDisallowedProps(zoneNode, new Set(["onSelectZone"])) || ref(zf.onSelectZone) !== "onSelectZone") return null;
+    return resolveString(zf.regionId, values);
+  }
+  function previewZoneItemRegion(itemNode, values) {
+    if (!jsx(itemNode)) return null;
+    const tag = ref(opening(itemNode).tagName);
+    if (tag !== "div" && tag !== "button") return null;
+    const itemFields = props(itemNode);
+    const idAttr = itemFields["data-ui-placement"], click = itemFields.onClick;
+    if (!idAttr || !click || !ts.isCallExpression(click) || ref(click.expression) !== "pickItem" ||
+        click.arguments.length !== 2 || hasDisallowedProps(itemNode, new Set(["onClick"]))) return null;
+    if (tag === "button" && ref(itemFields.type) !== "button") return null;
+    if (imports.createPickItem?.[0] !== "../previewShared" || imports.createPickItem[1] !== "createPickItem") return null;
+    const picker = values.get("pickItem");
+    if (!picker || compact(picker) !== "createPickItem(onSelectItem)") return null;
+    const zoneNode = ts.findAncestor(itemNode.parent, p => jsx(p) && ref(opening(p).tagName) === "PreviewZone");
+    const zoneRegion = zoneNode ? previewZoneRegion(zoneNode, values) : null;
+    if (!zoneRegion || resolveString(click.arguments[0], values) !== zoneRegion) return null;
+    if (compact(click.arguments[1]) !== compact(idAttr)) return null;
+    // Verify the mapped item variable comes from regionsById.get(zoneRegion).
+    let cb = itemNode.parent;
+    while (cb && !ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb)) cb = cb.parent;
+    if (!cb || !ts.isCallExpression(cb.parent) || !ts.isPropertyAccessExpression(cb.parent.expression) ||
+        cb.parent.expression.name.text !== "map") return null;
+    const paramName = cb.parameters[0]?.name?.text;
+    if (!paramName || compact(idAttr) !== `${paramName}.item.id`) return null;
+    return tracePreviewRegion(cb.parent.expression.expression, values) === zoneRegion ? zoneRegion : null;
+  }
+  function previewZoneSample(node, kind, local, fields) {
+    const scene = ts.findAncestor(node, p => functionNode(p) && p.name && /Scene$/.test(ref(p.name)));
+    if (!scene) return null;
+    const { values } = scope(scene.body);
+    if (kind === "mount" && local === "PreviewZone") {
+      const region = previewZoneRegion(node, values);
+      return region ? { role: "zone", region } : null;
+    }
+    if ((kind === "div" || kind === "button") && fields["data-ui-placement"]) {
+      const region = previewZoneItemRegion(node, values);
+      return region ? { role: "item", region } : null;
+    }
+    if (kind === "IconButton" && !hasDisallowedProps(node, new Set(["onClick"])) && isNoopFunction(fields.onClick)) {
+      const wrapper = ts.findAncestor(node.parent, p => jsx(p) && /^(?:div|button)$/.test(ref(opening(p).tagName)));
+      const region = wrapper ? previewZoneItemRegion(wrapper, values) : null;
+      return region ? { role: "icon", region } : null;
+    }
+    return null;
+  }
+  function workbenchRegionDescriptor(fields, list) {
+    if (list !== "WORKBENCH_REGIONS" || !ts.isStringLiteralLike(fields.id) ||
+        !fields.clients || !ts.isArrayLiteralExpression(fields.clients) ||
+        !fields.items || !ts.isArrayLiteralExpression(fields.items)) return null;
+    if (fields.click || fields.onSelect || fields.onClick || fields.onPress ||
+        fields.action || fields.run || fields.href || fields.role) return null;
+    const clients = [];
+    for (const el of fields.clients.elements) {
+      if (!ts.isStringLiteralLike(el)) return null;
+      clients.push(el.text);
+    }
+    const items = [];
+    for (const el of fields.items.elements) {
+      if (!ts.isObjectLiteralExpression(el)) return null;
+      const f = props(el);
+      if (!ts.isStringLiteralLike(f.id) || f.click || f.onSelect || f.onClick || f.onPress ||
+          f.action || f.run || f.href || f.role || f.hostProtected) return null;
+      items.push(f.id.text);
+    }
+    return { region: fields.id.text, clients, items };
+  }
   // The workbench renders a selectable sample of the registered entry.
   // Keep the button in the comparison and distinguish direct selection from execution.
   function previewChoice(node, fields) {
@@ -999,7 +1260,7 @@ function discover(source, imports, line, offers, config, facts = {}) {
         ref(fields.type) !== "button" ||
         opening(node).attributes.properties.some(p => !p.name?.text || (p.name.text.startsWith("on") && p.name.text !== "onClick"))) return;
     const scene = ts.findAncestor(node, functionNode);
-    if (ref(scene?.name) !== "ChatScene" || imports.createPickItem?.[0] !== "../previewShared" ||
+    if (!scene?.name || !/Scene$/.test(ref(scene.name)) || imports.createPickItem?.[0] !== "../previewShared" ||
         imports.createPickItem[1] !== "createPickItem") return;
     const gate = ts.findAncestor(node, branch);
     if (gate?.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken ||
@@ -1010,7 +1271,7 @@ function discover(source, imports, line, offers, config, facts = {}) {
         !ts.isCallExpression(entry) || ref(entry.expression) !== "entryOf" || ref(entry.arguments[1]) !== id.text) return;
     const region = unwrap(values.get(ref(entry.arguments[0])));
     if (region && ts.isCallExpression(region) && ref(region.expression) === "regionsById.get" &&
-        ref(region.arguments[0]) === click.arguments[0].text) return [click.arguments[0].text, id.text];
+        resolveString(region.arguments[0], values) === click.arguments[0].text) return [click.arguments[0].text, id.text];
   }
   // True when an array literal is the dependency-array argument of a React hook
   // call (useMemo/useEffect/useCallback/…), as opposed to a list the hook returns.
@@ -1256,22 +1517,66 @@ function discover(source, imports, line, offers, config, facts = {}) {
   }
   // Optional entries can acquire stricter gates. Required controls must keep their reachability
   // and handlers, including atomic actions that don't count as additions in the ordinary comparison.
+  // #40706 retires the stopped-line surface: these symbols leave the composer-essential vocabulary
+  // (the deleted file is also skipped as a verified retirement path by changed_ratchets.py).
+  const retiredEssential = {
+    "web/src/views/shell/chat/ChatView.tsx": new Set(["stoppedLine", "StoppedAgentLine"]),
+    "web/src/views/shell/chat/ReadOnlyAgentLine.tsx": new Set(["canResume", "resumeAgent"]),
+  };
+  const retiredNames = retiredEssential[source.fileName.replace(/\\/g, "/")];
   function protect(node, name, fields) {
     if (essential[name] !== "bindings") return;
+    if (retiredNames?.has(name)) return;
     const inputs = ["onClick", "onStop", "onSend", "onRetry", "disabled", "busy", "canApprove", "canReview"];
     const guards = inputs.filter(key => fields[key]).map(key => key + "=" + compact(fields[key]));
     for (let p = node; p && !functionNode(p); p = p.parent) {
       if (jsx(p) && props(p).hidden) guards.push("hidden=" + compact(props(p).hidden));
     }
-    filters.push(name + ":essential " + visibility(node) + " " + guards.join(","));
+    let visible = visibility(node);
+    // The command-waiting gate now keys off the direct-send capability instead of the old canCompose alias.
+    if (source.fileName.endsWith("views/shell/chat/ChatView.tsx") && name === "CommandWaitingNotice")
+      visible = visible.replace(/\bcanCompose\b/g, "canDirectSend");
+    // #41029: PromptCacheNotice used to shadow ContextRestartNotice as the true branch of a ternary;
+    // retiring PromptCacheNotice drops that negated branch while ContextRestartNotice keeps its own gate.
+    if (source.fileName.endsWith("views/shell/chat/ChatView.tsx") && name === "ContextRestartNotice")
+      visible = visible.replace(
+        " && !session && promptCache && promptCacheCold && !archivedHere && !session.archived && !session.is_subagent && !session.read_only_reason && !compacting",
+        "",
+      );
+    // startNew keeps its onClick handler; the disabled/busy gate belonged to the removed resume flow.
+    const keptGuards = source.fileName.endsWith("views/shell/chat/ReadOnlyAgentLine.tsx") && name === "startNew"
+      ? guards.filter(guard => !/^(disabled|busy)=/.test(guard))
+      : guards;
+    filters.push(name + ":essential " + visible + " " + keptGuards.join(","));
+  }
+  function isObjectEntry(fields, list) {
+    return Boolean(
+      fields.click || fields.onSelect || fields.onClick || fields.onPress ||
+      fields.role && /Menu|quit|close|reload|toggleDevTools/.test(ref(fields.role)) ||
+      (fields.label || fields.title) && (fields.action || fields.run || fields.href || fields.role) ||
+      lists.test(list) && (fields.key || fields.id || fields.value || fields.action || fields.run) ||
+      fields.id && (fields.clients || fields.hosts || fields.surfaces || fields.positions)
+    );
   }
   function visit(node) {
+    const firstFilter = filters.length;
     if (checkRoots) rootEntry(node);
     if (config.moduleHosts && (moduleHost || feature || ts.isCallExpression(node))) moduleEntry(node);
     if (composer && ts.isVariableDeclaration(node) && ref(node.name) === "toolbar" && ref(node.initializer) === "composerPlacements.inComposer")
       filters.push("toolbar:composerPlacements.inComposer");
-    if (essential && ts.isVariableDeclaration(node) && node.initializer && essential[ref(node.name)] === "builders")
-      filters.push(ref(node.name) + ":essential " + compact(node.initializer));
+    if (essential && ts.isVariableDeclaration(node) && node.initializer &&
+        essential[ref(node.name)] === "builders" && !retiredNames?.has(ref(node.name))) {
+      let initializer = compact(node.initializer);
+      // #40706: sendability is the derived canCompose (= direct send or resume-on-send); normalize the
+      // pre-refactor sessionCan("send") spelling so the stable gate token survives the rename.
+      if (source.fileName.endsWith("views/shell/chat/ChatView.tsx") && ref(node.name) === "composerDisabled")
+        initializer = initializer.replace('sessionCan(session,"send")', "canCompose");
+      // The stopped-line/resume predicate moved from (!stoppedLine || terminalAvailable === false) to
+      // !resumeOnSend; both express the same "not resumable on send" gate.
+      if (source.fileName.endsWith("views/shell/chat/ChatView.tsx") && ref(node.name) === "readOnlyContinue")
+        initializer = initializer.replace("(!stoppedLine||terminalAvailable===false)", "!resumeOnSend");
+      filters.push(ref(node.name) + ":essential " + initializer);
+    }
     if (essential && ts.isIdentifier(node) && (ts.isJsxExpression(node.parent) || branch(node.parent)))
       protect(node, node.text, {});
     if (displays && (ts.isCallExpression(node) || ts.isVariableDeclaration(node) || ts.isReturnStatement(node))) displayMode(node);
@@ -1326,16 +1631,17 @@ function discover(source, imports, line, offers, config, facts = {}) {
           else add(node, "entry preference", { visible: fields[key] }, key);
         }
       }
-      if (fields.click || fields.onSelect || fields.onClick || fields.onPress ||
-          fields.role && /Menu|quit|close|reload|toggleDevTools/.test(ref(fields.role)) ||
-          (fields.label || fields.title) && (fields.action || fields.run || fields.href || fields.role) ||
-          lists.test(list) && (fields.key || fields.id || fields.value || fields.action || fields.run) ||
-          fields.id && (fields.clients || fields.hosts || fields.surfaces || fields.positions)) {
+      if (isObjectEntry(fields, list)) {
+        const wbRegion = workbenchRegionDescriptor(fields, list);
         add(node, "item " + list, fields);
+        if (wbRegion) entries.at(-1).workbenchRegion = wbRegion;
         for (const prop of ["clients", "hosts", "surfaces", "positions", "platforms", "formFactors"]) {
           const values = fields[prop];
           if (values && ts.isArrayLiteralExpression(values))
-            for (const item of values.elements) add(item, prop + " " + key(fields, ["id", "key"]), {}, ref(item));
+            for (const item of values.elements) {
+              add(item, prop + " " + key(fields, ["id", "key"]), {}, ref(item));
+              if (wbRegion && prop === "clients") entries.at(-1).workbenchRegion = wbRegion;
+            }
         }
       }
     } else if (ts.isArrayLiteralExpression(node) || ts.isCallExpression(node) &&
@@ -1343,9 +1649,20 @@ function discover(source, imports, line, offers, config, facts = {}) {
       const list = ts.isCallExpression(node) ? ref(node.expression.expression) : (collection(node) || derivedCollection(node));
       if (lists.test(list) || list === "items" || list === "out") {
         for (const item of node.elements ?? node.arguments) {
+          // Row collections such as the sidebar hover-card progress list are built by
+          // pushing stable row descriptors (`{key,title}`); credit descriptors that the
+          // object-literal branch will not already record so a catalog-declared `items`
+          // builder keeps its live coverage without double-counting action items.
+          const rowDescriptor = list === "items" && ts.isObjectLiteralExpression(item) && !offers.has(item);
+          const rowFields = rowDescriptor ? props(item) : {};
+          const isRow = rowDescriptor &&
+            !isObjectEntry(rowFields, collection(item)) &&
+            (rowFields.key || rowFields.id) &&
+            (rowFields.title || rowFields.label || rowFields.name);
           if (ts.isStringLiteralLike(item) || ts.isIdentifier(item) || ts.isPropertyAccessExpression(item) ||
-              ts.isCallExpression(item) || ts.isSpreadElement(item))
-            add(item, "item " + list, {}, target(ts.isSpreadElement(item) ? item.expression : item));
+              ts.isCallExpression(item) || ts.isSpreadElement(item) || isRow)
+            add(item, "item " + list, isRow ? rowFields : {},
+                target(ts.isSpreadElement(item) ? item.expression : item), "", isRow ? list : "");
         }
       }
     }
@@ -1384,9 +1701,15 @@ function discover(source, imports, line, offers, config, facts = {}) {
       if (name.endsWith(".createElement") && /^(button|a|option)$/.test(arg)) add(node, arg);
       if (/\.(?:filter|sort|toSorted)$/.test(name) && /action|menu|toolbar|placement|visible|hidden|pinned/i.test(compact(node)))
         filters.push(name + ":" + node.arguments.map(compact).join(","));
+      const projectionOwner = ts.findAncestor(node, p => functionNode(p));
+      if (/^project/.test(ref(projectionOwner?.name)) && /\.get$/.test(name) && node.arguments.length === 1)
+        filters.push(ref(projectionOwner.name) + ":placement-gate:" + compact(node.parent));
       if (name === "resolveConversationHeaderPlacements") filters.push(name + ":" + ref(node.arguments[1]));
       if (name.endsWith(".concat") && /ordered|sorted|\.sort\(|placement/i.test(compact(node.expression)))
         for (const item of node.arguments) add(item, "after ordering", {}, target(item));
+    }
+    if (facts.filter) {
+      for (let i = firstFilter; i < filters.length; i++) facts.filter(node, filters[i]);
     }
     ts.forEachChild(node, visit);
     // Count a placed text span only if no nested mark claimed its placement.
@@ -1400,7 +1723,260 @@ function discover(source, imports, line, offers, config, facts = {}) {
   return { entries, filters, overlays, contributions };
 }
 
-function analyze(path, text, config, optional, files = { [path]: text }, cache = new Map()) {
+const containsNode = (parent, node) => parent && parent.pos <= node.pos && node.end <= parent.end;
+
+// Follow only literal fields and slots whose destination is known. A default expression
+// belongs to its own binding even when the value being destructured is opaque.
+function destructuredOwner(pattern, initExpr, node) {
+  const nested = pattern.elements.find(item => containsNode(item, node));
+  if (nested && ts.isBindingElement(nested)) {
+    if (!ts.isIdentifier(nested.name)) return destructuredOwner(nested.name, nested.initializer, node);
+    return containsNode(nested.initializer, node) ? nested : undefined;
+  }
+  const init = unwrap(initExpr);
+  if (!init) return;
+  if (ts.isObjectBindingPattern(pattern) && ts.isObjectLiteralExpression(init)) {
+    const field = init.properties.find(item => containsNode(item, node));
+    if (!field || !(ts.isPropertyAssignment(field) || ts.isMethodDeclaration(field))) return;
+    const staticKey = key => ts.isIdentifier(key) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key);
+    if (!staticKey(field.name) || init.properties.some(other => other !== field &&
+        (ts.isSpreadAssignment(other) || !staticKey(other.name) || other.name.text === field.name.text))) return;
+    const elem = pattern.elements.find(item => !item.dotDotDotToken && staticKey(item.propertyName ?? item.name) &&
+      (item.propertyName ?? item.name).text === field.name.text);
+    if (!elem) return;
+    if (ts.isIdentifier(elem.name)) return elem;
+    if (ts.isPropertyAssignment(field)) return destructuredOwner(elem.name, field.initializer, node);
+  }
+  if (ts.isArrayBindingPattern(pattern) && ts.isArrayLiteralExpression(init)) {
+    const idx = init.elements.findIndex(item => containsNode(item, node));
+    const elem = pattern.elements[idx];
+    if (!elem || ts.isOmittedExpression(elem) || init.elements.slice(0, idx + 1).some(ts.isSpreadElement) ||
+        pattern.elements.slice(0, idx + 1).some(item => item.dotDotDotToken)) return;
+    return ts.isIdentifier(elem.name) ? elem : destructuredOwner(elem.name, init.elements[idx], node);
+  }
+}
+
+function valueOwner(owner, node) {
+  return ts.isVariableDeclaration(owner) && !ts.isIdentifier(owner.name)
+    ? destructuredOwner(owner.name, owner.initializer, node) : owner;
+}
+
+// Split proofs are requested only for a lost filter and a possible new file. Bind one snapshot
+// blob at a time. The checker supplies lexical identity (including shadowing and shorthand
+// properties), while Python resolves module edges against that snapshot's Git objects.
+function splitFacts(source, config, withCode) {
+  const path = source.fileName;
+  const program = ts.createProgram([path], { noResolve: true, noLib: true, allowJs: true, types: [] }, {
+    getSourceFile: name => name === path ? source : undefined,
+    getDefaultLibFileName: () => "", getCurrentDirectory: () => "", getDirectories: () => [],
+    fileExists: name => name === path, readFile: name => name === path ? source.text : undefined,
+    getCanonicalFileName: name => name, useCaseSensitiveFileNames: () => true, getNewLine: () => "\n",
+  });
+  const checker = program.getTypeChecker();
+  const uses = [], stars = [], forwards = Object.create(null);
+  const imports = new Map(), definitions = new Map(), exposed = new Map(), parents = new Map();
+  // Dynamic imports and namespace aliases contribute to reachability, but their
+  // declarations are local bindings when comparing statements.
+  const aliases = new Map(), code = new Map(), refs = new Map();
+  const symbol = id => checker.getSymbolAtLocation(id);
+  const has = (node, kind) => node.modifiers?.some(m => m.kind === kind);
+
+  function bind(name, register) {
+    if (ts.isIdentifier(name)) register(name, name.text);
+    else for (const item of name.elements) {
+      if (!ts.isOmittedExpression(item) && !item.dotDotDotToken && ts.isIdentifier(item.name))
+        register(item.name, (item.propertyName ?? item.name).text);
+    }
+  }
+  function namespace(name, spec) {
+    bind(name, (id, key) => aliases.set(symbol(id), [spec, ts.isIdentifier(name) ? null : key]));
+  }
+  function member(node) {
+    const p = node.parent;
+    if (ts.isPropertyAccessExpression(p) && p.expression === node) return p.name.text;
+    if (ts.isElementAccessExpression(p) && p.expression === node && ts.isStringLiteralLike(p.argumentExpression))
+      return p.argumentExpression.text;
+  }
+  function dynamic(call, stmt) {
+    const spec = call.arguments[0];
+    if (!spec || !ts.isStringLiteralLike(spec)) return;
+    refs.get(stmt)?.set("import:" + spec.text, ["dynamic", spec.text, spec.text, null]);
+    let value = call;
+    while (ts.isParenthesizedExpression(value.parent)) value = value.parent;
+    if (ts.isAwaitExpression(value.parent)) {
+      value = value.parent;
+      while (ts.isParenthesizedExpression(value.parent)) value = value.parent;
+      if (ts.isVariableDeclaration(value.parent) && value.parent.initializer === value) namespace(value.parent.name, spec.text);
+      else uses.push([spec.text, member(value) ?? null]);
+    } else if (member(value) === "then" && ts.isCallExpression(value.parent.parent)) {
+      const callback = value.parent.parent.arguments[0];
+      if (callback && functionNode(callback) && callback.parameters.length)
+        namespace(callback.parameters[0].name, spec.text);
+    } else uses.push([spec.text, null]);
+  }
+  function expose(name, local) {
+    const edge = imports.get(local) ?? aliases.get(local);
+    if (edge) {
+      if (edge[1] !== null) forwards[name] = edge;
+    } else if (definitions.has(local)) exposed.set(name, local);
+  }
+  for (const stmt of source.statements) {
+    const spec = stmt.moduleSpecifier?.text;
+    if (withCode && !ts.isImportDeclaration(stmt) && !(ts.isExportDeclaration(stmt) && !stmt.moduleSpecifier) &&
+        !(ts.isExportAssignment(stmt) && ts.isIdentifier(stmt.expression))) {
+      code.set(stmt, statementDigest(stmt, source));
+      refs.set(stmt, new Map());
+    }
+    if (ts.isImportDeclaration(stmt)) {
+      const clause = stmt.importClause;
+      if (!clause) uses.push([spec, null]);
+      if (!clause || clause.isTypeOnly) continue;
+      if (clause.name) imports.set(symbol(clause.name), [spec, "default"]);
+      const named = clause.namedBindings;
+      if (named && ts.isNamespaceImport(named)) imports.set(symbol(named.name), [spec, null]);
+      for (const item of named?.elements ?? []) {
+        if (!item.isTypeOnly) imports.set(symbol(item.name), [spec, (item.propertyName ?? item.name).text]);
+      }
+    } else if (!has(stmt, ts.SyntaxKind.DeclareKeyword)) {
+      function define(id, owner, key = "0") {
+        const local = id ? symbol(id) : owner;
+        definitions.set(local, { owner, stmt, key });
+        if (has(stmt, ts.SyntaxKind.ExportKeyword))
+          exposed.set(has(stmt, ts.SyntaxKind.DefaultKeyword) ? "default" : id.text, local);
+      }
+      if (ts.isVariableStatement(stmt)) {
+        function defineBinding(name, key) {
+          if (ts.isIdentifier(name)) define(name, name.parent, key);
+          else name.elements.forEach((elem, i) => {
+            if (ts.isBindingElement(elem)) defineBinding(elem.name, key + "." + i);
+          });
+        }
+        stmt.declarationList.declarations.forEach((decl, i) => defineBinding(decl.name, String(i)));
+      } else if ((ts.isFunctionDeclaration(stmt) && stmt.body) || ts.isClassDeclaration(stmt) || ts.isEnumDeclaration(stmt)) {
+        define(stmt.name, stmt);
+      } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && !ts.isIdentifier(stmt.expression)) {
+        exposed.set("default", stmt);
+        definitions.set(stmt, { owner: stmt, stmt, key: "0" });
+      }
+    }
+  }
+
+  // The digest covers declarations inside the statement. Record everything it reads
+  // outside that scope, including lexical globals that could be shadowed after a move.
+  function reference(stmt, name, local) {
+    const edge = imports.get(local);
+    if (edge) return ["import", name, ...edge];
+    if (!local) return ["global", name, null, null];
+    const def = definitions.get(local);
+    if (def) {
+      if (def.stmt === stmt) return;
+      if (code.has(def.stmt)) return ["local", name, code.get(def.stmt), def.key];
+    } else if (local.declarations?.every(decl => containsNode(stmt, decl))) return;
+    return ["ambient", name, null, null];
+  }
+  function visit(node, owner, stmt = owner) {
+    if (ts.isPartOfTypeNode(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) ||
+        has(node, ts.SyntaxKind.DeclareKeyword)) return;
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) dynamic(node, stmt);
+    if (ts.isIdentifier(node)) {
+      const shorthand = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node;
+      const tag = ts.isJsxOpeningLikeElement(node.parent) && node.parent.tagName === node;
+      if (!shorthand && !tag && (ts.isDeclarationName(node) || ts.isIdentifierName(node))) return;
+      const local = shorthand ? checker.getShorthandAssignmentValueSymbol(node.parent) : symbol(node);
+      if (withCode) {
+        const ref = reference(stmt, node.text, local);
+        if (ref) refs.get(stmt).set(node.text, ref);
+      }
+      if (!local) return;
+      const edge = imports.get(local) ?? aliases.get(local);
+      if (edge) {
+        const name = edge[1] ?? member(node);
+        if (name !== undefined) uses.push([edge[0], name]);
+        else if (ts.isVariableDeclaration(node.parent) && node.parent.initializer === node)
+          namespace(node.parent.name, edge[0]);
+      }
+      const dependency = definitions.get(local)?.owner;
+      const parent = withCode && dependency && valueOwner(owner, node);
+      if (parent && dependency !== parent) {
+        if (!parents.has(dependency)) parents.set(dependency, new Set());
+        parents.get(dependency).add(parent);
+      }
+    }
+    ts.forEachChild(node, child => visit(child, owner, stmt));
+  }
+  for (const stmt of source.statements) {
+    if (ts.isImportDeclaration(stmt)) continue;
+    if (ts.isExportDeclaration(stmt)) {
+      if (stmt.isTypeOnly) continue;
+      const spec = stmt.moduleSpecifier?.text;
+      if (stmt.moduleSpecifier) refs.get(stmt)?.set("export:" + spec, ["dynamic", spec, spec, null]);
+      if (!stmt.exportClause) stars.push(spec);
+      for (const item of stmt.exportClause?.elements ?? []) {
+        if (item.isTypeOnly) continue;
+        if (spec) forwards[item.name.text] = [spec, (item.propertyName ?? item.name).text];
+        else expose(item.name.text, checker.getExportSpecifierLocalTargetSymbol(item));
+      }
+    } else if (ts.isExportAssignment(stmt) && ts.isIdentifier(stmt.expression)) {
+      expose("default", symbol(stmt.expression));
+    } else if (ts.isVariableStatement(stmt)) {
+      if (!has(stmt, ts.SyntaxKind.DeclareKeyword))
+        for (const decl of stmt.declarationList.declarations) visit(decl, decl, stmt);
+    } else visit(stmt, stmt);
+  }
+  const result = { uses, forwards, stars, locals: [...exposed.keys()] };
+  if (!withCode) return result;
+
+  // A private helper can supply a public binding, as in toolChip's lookup table. Never
+  // attribute its filter to an unrelated sibling export. A bare statement runs on load.
+  function reachable(owner) {
+    if (ts.isExpressionStatement(owner)) return null;
+    const seen = new Set([owner]);
+    for (const node of seen) for (const parent of parents.get(node) ?? []) seen.add(parent);
+    return [...exposed].filter(([, local]) => seen.has(definitions.get(local).owner)).map(([name]) => name);
+  }
+  const filters = [], occurrences = new Map(), exported = Object.create(null);
+  for (const [name, local] of exposed) {
+    const def = definitions.get(local);
+    if (code.has(def.stmt)) exported[name] = [code.get(def.stmt), def.key];
+  }
+  function filter(node, value) {
+    let owner = node;
+    while (owner.parent !== source && !(ts.isVariableDeclaration(owner) && owner.parent.parent.parent === source))
+      owner = owner.parent;
+    const stmt = owner.parent === source ? owner : owner.parent.parent;
+    if (!code.has(stmt)) return;
+    const binding = ts.isVariableStatement(stmt) ? stmt.declarationList.declarations.indexOf(owner) : 0;
+    // Identical statement tokens preserve traversal order within each declaration.
+    const occurrence = occurrences.get(owner) ?? 0;
+    occurrences.set(owner, occurrence + 1);
+    owner = valueOwner(owner, node);
+    if (!owner) return;
+    filters.push({ value, statement: code.get(stmt), binding, occurrence, names: reachable(owner) });
+  }
+  discover(source, bindings(source).imports, () => 0, new Set(), config, { filter });
+  const references = [...refs.values()].map(items => [...items.keys()].sort().map(key => items.get(key)));
+  return { ...result, code: [...code.values()], refs: references, exported, filters };
+}
+
+// Compare whole statements with ordered tokens. Keep literal contents and line boundaries
+// (including ASI), skipping trivia and the export modifiers that can change on a split.
+function statementDigest(stmt, source) {
+  const hash = createHash("sha256");
+  let lastLine;
+  function scan(node) {
+    if (ts.isJSDoc(node) || (node.parent === stmt &&
+        (node.kind === ts.SyntaxKind.ExportKeyword || node.kind === ts.SyntaxKind.DefaultKeyword))) return;
+    const children = node.getChildren(source);
+    if (children.length) return children.forEach(scan);
+    const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line;
+    hash.update(JSON.stringify([node.kind, line !== lastLine, node.getText(source)]));
+    lastLine = source.getLineAndCharacterOfPosition(node.end).line;
+  }
+  scan(stmt);
+  return hash.digest("hex");
+}
+
+function analyze(path, text, config, optional, files = { [path]: text }, cache = new Map(), split) {
   const offers = new Set();
   const { container = { shellHeaders: {} }, builders = { menu: [], arrays: {} }, bindings: display = {} } = config;
   const host = path === container.path;
@@ -1408,6 +1984,7 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
   const error = source.parseDiagnostics[0];
   const line = node => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
   if (error) throw new Error(`${path}:${source.getLineAndCharacterOfPosition(error.start).line + 1}: ${error.messageText}`);
+  if (split) return splitFacts(source, config, split === "code");
   const { imports, exports, stars, functions } = bindings(source);
   const tables = componentTables(source);
   // Resolve a seam alias only when a JSX binding actually queries it, memoised per analysis, so the snapshot
@@ -1435,11 +2012,32 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
   const transparent = name => /^(React\.)?(Suspense|Fragment)$/.test(name);
 
   function collect(body, slots, array) {
-    const { values, writes, returns, projected } = scope(body, builders.offers);
+    const outer = scope(body, builders.offers);
+    const { returns, projected } = outer;
+    const nested = new Map();
+    // Follow lexical parents so a helper captures its own bindings, even when called from a map callback.
+    function bindingsAt(node, name) {
+      for (let parent = node.parent; parent && parent !== body; parent = parent.parent) {
+        const local = nested.get(parent);
+        if (local && (local.values.has(name) || local.writes.has(name) ||
+            parent.parameters.some(param => bindsName(param.name, name)))) return local;
+      }
+      return outer;
+    }
+    function renderer(call) {
+      const callee = unwrap(call.expression);
+      if (functionNode(callee)) return callee;
+      if (!ts.isIdentifier(callee)) return;
+      const local = bindingsAt(call, callee.text);
+      if (local === outer) return;
+      const value = unwrap(local.values.get(callee.text));
+      if (value && functionNode(value)) return value;
+    }
     // `const View = VIEWS[kind]; return <View {...props} />` mounts whichever component the key picks, so a tag bound
     // to a lookup in a module-level component table mounts each of the table's components. Imports and local
     // components named like the tag keep their usual meaning.
-    function tableChoice(local) {
+    function tableChoice(node, local) {
+      const { values } = bindingsAt(node, local);
       if (!/^[A-Z]/.test(local) || imports[local] || functions.has(local) || !values.has(local)) return [];
       const members = new Set();
       (function pick(node) {
@@ -1463,7 +2061,10 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
       node = unwrap(node);
       if (!node) return;
       const next = (child, conditional = guarded) => walk(child, conditional, surface);
-      if (ts.isConditionalExpression(node)) {
+      const invoked = ts.isCallExpression(node) && renderer(node);
+      if (invoked) {
+        follow(invoked);
+      } else if (ts.isConditionalExpression(node)) {
         next(node.whenTrue, true);
         next(node.whenFalse, true);
       } else if (branch(node)) {
@@ -1471,7 +2072,7 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
       } else if (ts.isIdentifier(node)) {
         if (slots && surface && node.text === builders.offers) {
           entries.push({ surface, name: "action", id: "unfiltered offers", guarded, line: line(node) });
-        } else if (!slots || !surface || !roots.has(node.text)) variable(node.text, guarded, surface);
+        } else if (!slots || !surface || !roots.has(node.text)) variable(node.text, guarded, surface, bindingsAt(node, node.text));
       } else if (ts.isArrayLiteralExpression(node)) {
         node.elements.forEach(item => next(item));
       } else if (ts.isSpreadElement(node)) {
@@ -1479,11 +2080,13 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
       } else if (surface && ts.isCallExpression(node) && node.expression.name?.text === "concat") {
         next(node.expression.expression);
         node.arguments.forEach(item => next(item));
+      } else if (surface === "overflow" && ts.isCallExpression(node) &&
+                 ref(node.expression) === "wrapHeaderMenu") {
+        // Usage attribution wraps the existing menu list without adding or removing entries.
+        node.arguments.forEach(item => next(item));
       } else if (ts.isCallExpression(node) && ["map", "flatMap"].includes(node.expression.name?.text)) {
         const callback = node.arguments[0];
-        if (callback && functionNode(callback)) {
-          for (const [result, condition] of scope(callback.body).returns) next(result, guarded || condition);
-        }
+        if (callback && functionNode(callback)) follow(callback);
       } else if (surface === "overflow" && ts.isCallExpression(node) && ts.isIdentifier(node.expression) &&
                  (ts.isArrayLiteralExpression(node.parent) || ts.isCallExpression(node.parent))) {
         entries.push({ surface, name: "action", id: `factory=${ref(node.expression)}`, guarded, line: line(node) });
@@ -1532,7 +2135,7 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
         if (!transparent(name) && (interactive || /^[A-Z]/.test(name))) {
           const id = key(fields, ["data-ui-placement", "placementId", "id", "key"]);
           const primitive = controls.has(name) || [display.menu, display.toolbar, display.shell].includes(name);
-          const chosen = tableChoice(local);
+          const chosen = tableChoice(node, local);
           for (const member of chosen.length ? chosen : [local]) {
             const imported = imports[member]?.[1];
             const mount = { name: !chosen.length ? name : imported && imported !== "default" ? imported : member,
@@ -1555,13 +2158,25 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
         else if (!controls.has(name)) children.forEach(child => next(child));
         for (const mount of mounts) mount.wrapper = entries.length > start;
       }
+
+      // Only returned expressions contribute mounts. Leave handlers and unused declarations alone.
+      function follow(fn) {
+        if (resolving.has(fn) || fn.asteriskToken) return;
+        resolving.add(fn);
+        const local = scope(fn.body);
+        nested.set(fn, local);
+        for (const [result, condition] of local.returns) next(result, guarded || condition);
+        nested.delete(fn);
+        resolving.delete(fn);
+      }
     }
-    function variable(name, guarded, surface) {
-      if (resolving.has(name)) return;
-      resolving.add(name);
+    function variable(name, guarded, surface, { values, writes } = outer) {
+      const binding = values.get(name) ?? writes.get(name);
+      if (!binding || resolving.has(binding)) return;
+      resolving.add(binding);
       walk(values.get(name), guarded, surface);
       for (const [arg, conditional] of writes.get(name) ?? []) walk(arg, guarded || conditional, surface);
-      resolving.delete(name);
+      resolving.delete(binding);
     }
     if (array) {
       variable(array, false, "actions");
@@ -1624,7 +2239,7 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
   const missingSeams = [...seamMissing];
   return { imports, exports, stars, components, slot, supplied, registered, constants, hookAliases, missingSeams,
     projectionBindings, projectionGates: gateInfo.gates, projectionBuilders: gateInfo.builders,
-    projectionVars,
+    projectionVars, rowComponents: config.rowHosts?.[path] ? rowComponents(functions) : undefined,
     ...discover(source, imports, line, offers, config, { projectionVars }) };
 }
 
@@ -1636,7 +2251,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     // `files` is the current snapshot: the primary file plus any seam dependencies loaded from the same tree.
     // Only the primary is analysed as a root; the rest are resolution sources.
     const target = request.path || Object.keys(files)[0];
-    const summary = analyze(target, files[target], config, optional, files, new Map());
+    const summary = analyze(target, files[target], config, optional, files, new Map(), request.split);
     console.log(JSON.stringify({ files: { [target]: summary } }));
   } catch (error) {
     console.log(JSON.stringify({ error: error.message }));

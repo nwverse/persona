@@ -1,3 +1,5 @@
+//go:build !hub_shard || hub_push
+
 package hub
 
 import (
@@ -9,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,10 +25,6 @@ func withdrawHub(t *testing.T, features ...string) (*Hub, *relayAPNs, func(apns.
 	d.Features = features
 	h.push.register(d)
 	return h, f, func(r apns.Request) map[string]any { return opened(t, priv, r) }
-}
-
-func card(id string) proto.Interaction {
-	return proto.Interaction{ID: id, Kind: proto.IxPermission, MachineID: "m1", SessionID: "s1", Summary: "ls"}
 }
 
 func backgroundPushes(f *relayAPNs) []apns.Request {
@@ -231,7 +230,7 @@ func TestAnAssistantCardsPushIsRememberedForDays(t *testing.T) {
 // interaction's push, and the card's end takes it back the same way.
 func TestWithdrawTakesBackAPushStandingForACard(t *testing.T) {
 	h, f, open := withdrawHub(t, "withdraw")
-	h.notifyDoneUnder("", "assistant", "m1", "笔记本", "s1", "A plan waits for Start", "修登录崩溃", pushWants{}, managerPushCollapseID("", "plan:plan_x"), "",
+	h.notifyDoneUnder("", "assistant", "m1", "笔记本", "s1", "A plan waits for Start", "修登录崩溃", pushWants{}, pushburst.ManagerCollapseID("", "plan:plan_x"), "",
 		pushPolicy{level: "P0", cardID: "plan_x"})
 	got := f.wait(t, 1)
 	if p := open(got[0]); p["interaction_id"] != "plan_x" || p["card_id"] != "plan_x" {
@@ -272,12 +271,7 @@ func TestNotifyInputReportsPushOutcome(t *testing.T) {
 	pend := func(h *Hub) {
 		c := ix
 		c.Manager = assistantwire.AssistantID
-		h.reported.mu.Lock()
-		if h.reported.interactions == nil {
-			h.reported.interactions = map[string]proto.Interaction{}
-		}
-		h.reported.interactions[c.ID] = c
-		h.reported.mu.Unlock()
+		_, _, _ = h.reported.cards.Announce(c)
 	}
 
 	h := newTestHub(t)

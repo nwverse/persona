@@ -386,6 +386,10 @@ test('UrgentCallStateMachine enforces mandatory confirm read-back gate across EN
   assert.equal(confirmed.kind, 'resolved');
   assert.equal(confirmed.resolvedCardId, 'ix_perm_1');
   assert.deepEqual(confirmed.resolution, { allow: true });
+  assert.equal(sm.card.id, 'ix_perm_1');
+  assert.equal(sm.outcome, '', 'do not report an outcome before the Hub receipt');
+  assert.equal(sm.settleTurn(confirmed, 'delivered'), true);
+  assert.equal(sm.settleTurn(confirmed, 'delivered'), false, 'commit each receipt once');
   assert.equal(sm.card, undefined);
 
   const report = sm.end(43000, 'You');
@@ -447,6 +451,26 @@ test('WeeklyReview serializes meeting pick strictly without unknown fields and c
     sources: { todos: true, assistant: false, conversations: true, agents: true, chats: false, knowledge: true },
     call: 'notify'
   });
+});
+
+test('WeeklyReview normalizes typographic punctuation/whitespace in voice commands and trims summary/settings fields', () => {
+  // Typographic apostrophes, ellipses, and extra internal spaces from ASR must still match English commands.
+  assert.equal(classifyWeeklyReviewCommand('That’s enough').kind, 'stop');
+  assert.equal(classifyWeeklyReviewCommand('That’s all…').kind, 'stop');
+  assert.equal(classifyWeeklyReviewCommand('Say that  again…').kind, 'again');
+  assert.equal(classifyWeeklyReviewCommand('go  on…').kind, 'next');
+  assert.equal(classifyWeeklyReviewCommand('hang  up!').kind, 'stop');
+  // Long English questions with curly apostrophes must still be classified as open questions.
+  assert.equal(classifyWeeklyReviewCommand('What’s first up next week for ReleaseDesk?').kind, 'question');
+  // Whitespace-only summary titles must fall back to id, and serialized settings time must trim cleanly.
+  const blankTitle = parseWeeklyReview({ id: '2026-W50', state: 'ready', title: '   ' });
+  assert.equal(blankTitle?.title, '2026-W50');
+  const trimmedSettings = serializeWeeklyReviewSettings({
+    enabled: true, weekday: 5, time: ' 18:30 ',
+    sources: { todos: true, assistant: true, conversations: true, agents: true, chats: true, knowledge: true },
+    call: 'ring'
+  });
+  assert.equal(trimmedSettings['time'], '18:30');
 });
 
 // ---------------------------------------------------------------------------
@@ -621,13 +645,18 @@ test('Wave 28B obeys HarmonyOS SDK rules, ArkUI guardrails, multi-locale unlock,
   const devicePageSrc = readEts('components/DevicePage.ets');
   assert.doesNotMatch(devicePageSrc, /this\.device\.hide\(\)/);
 
-  // Index mounts ShellOverlayHost (CallReturnPill + UrgentCallScreen) and WeeklyReviewCallSheet cleanly
+  // The shell mounts the call overlays and passes the same weekly review state to the sheet host.
   const indexSrc = readEts('pages/Index.ets');
   const overlayHostSrc = readEts('components/ShellOverlayHost.ets');
   assert.match(indexSrc, /ShellOverlayHost\(/);
   assert.match(overlayHostSrc, /CallReturnPill\(/);
   assert.match(overlayHostSrc, /UrgentCallScreen\(\)/);
-  assert.match(indexSrc, /WeeklyReviewCallSheet\(/);
+  assert.match(indexSrc, /this\.sheets\.openWeeklyReviewSheet\(reviewId, callId, false\)/);
+  assert.match(indexSrc, /ShellTransientSheets\(\{\s*sheets: this\.sheets/);
+  const sheets = readEts('components/ShellTransientSheets.ets');
+  assert.match(sheets, /openWeeklyReviewSheet\([^]*?this\.weeklyReviewTargetId = reviewId;\s*this\.weeklyReviewCallId = callId;\s*this\.weeklyReviewAutoWalk = autoWalk;\s*this\.weeklyReviewSheetShown = true/);
+  assert.match(sheets, /\.bindSheet\(\$\$this\.sheets\.weeklyReviewSheetShown, this\.weeklyReviewSheetContent\(\)/);
+  assert.match(sheets, /WeeklyReviewCallSheet\(\{\s*model: this\.model,\s*initialReviewId: this\.sheets\.weeklyReviewTargetId,\s*initialCallId: this\.sheets\.weeklyReviewCallId,\s*autoWalk: this\.sheets\.weeklyReviewAutoWalk/);
 
   // Zero hardcoded hex colors, zero chained .bindSheet, zero .bindMenu({ builder }), zero `any`/`unknown`
   const newComponentFiles = [
@@ -785,4 +814,77 @@ test('Regression #1-#6: confirm gate survives TTS read-back, live_calls end targ
   const entryAbilitySrc = readEts('entryability/EntryAbility.ets');
   assert.match(entryAbilitySrc, /urgentCallCenter\.hangUp\(\)/);
   assert.match(entryAbilitySrc, /nativeVoipCall\.cleanup\(\)/);
+});
+
+test('UrgentCallStateMachine clears stale card/pending across startRinging, attachCard changes, and end', () => {
+  const callInfo = (id) => parseUrgentCallInfo({
+    id, title: 'Urgent ' + id, body: '', why: 'rule', happening: '',
+    machine_id: 'm1', conversation_id: 'c1', interaction_id: 'ix_' + id,
+    state: 'ringing', attempt: 1, created_at: '2026-12-21T10:00:00Z'
+  });
+
+  // 1. startRinging must clear stale card from a previous call
+  const sm = new UrgentCallStateMachine();
+  sm.startRinging(callInfo('c1'));
+  sm.attachCard({
+    id: 'ix_old', kind: 'permission', answerableHere: true,
+    question: '', options: [], summary: 'Old action'
+  });
+  sm.startRinging(callInfo('c2'));
+  assert.equal(sm.card, undefined, 'startRinging must not carry over previous call card');
+
+  // 2. Replacing or clearing the attached card while confirming must drop stale pending decision
+  sm.answer(1000);
+  const cardA = {
+    id: 'ix_a', kind: 'permission', answerableHere: true,
+    question: '', options: [], summary: 'Action A'
+  };
+  const cardB = {
+    id: 'ix_b', kind: 'permission', answerableHere: true,
+    question: '', options: [], summary: 'Action B'
+  };
+  sm.attachCard(cardA);
+  const offered = sm.offerDecision({ kind: 'allow', value: '' }, true);
+  assert.equal(offered.kind, 'confirm_needed');
+  assert.equal(sm.phase, 'confirming');
+  assert.equal(sm.pending?.cardId, 'ix_a');
+
+  // Re-attaching an identical card copy preserves in-flight confirmation
+  sm.attachCard({ ...cardA });
+  assert.equal(sm.phase, 'confirming');
+  assert.equal(sm.pending?.cardId, 'ix_a');
+
+  // Replacing card A with card B invalidates pending and exits confirming
+  sm.attachCard(cardB);
+  assert.equal(sm.pending, undefined, 'replacing attached card must clear pending decision');
+  assert.equal(sm.phase, 'listening', 'replacing attached card must exit confirming phase');
+  const staleConfirm = sm.handleReadBack('', true);
+  assert.equal(staleConfirm.kind, 'noop', 'confirming after card replacement must not resolve old card');
+  assert.equal(sm.card?.id, 'ix_b', 'new card must remain attached after stale confirm noop');
+
+  // Clearing card while confirming also drops pending and exits confirming
+  assert.equal(sm.offerDecision({ kind: 'allow', value: '' }, true).kind, 'confirm_needed');
+  sm.attachCard(undefined);
+  assert.equal(sm.pending, undefined);
+  assert.equal(sm.phase, 'listening');
+
+  // 3. end() clears card, and post-end offerDecision / handleReadBack must not resurrect ended phase
+  sm.attachCard(cardB);
+  assert.equal(sm.offerDecision({ kind: 'allow', value: '' }, true).kind, 'confirm_needed');
+  sm.end(5000);
+  assert.equal(sm.phase, 'ended');
+  assert.equal(sm.card, undefined, 'end() must clear attached card');
+  assert.equal(sm.pending, undefined);
+
+  const postEndOffer = sm.offerDecision({ kind: 'allow', value: '' }, true);
+  assert.equal(postEndOffer.kind, 'noop');
+  assert.equal(sm.phase, 'ended', 'offerDecision after end() must keep phase ended');
+
+  const postEndConfirm = sm.handleReadBack('', true);
+  assert.equal(postEndConfirm.kind, 'noop');
+  assert.equal(sm.phase, 'ended', 'handleReadBack confirm after end() must keep phase ended');
+
+  const postEndCancel = sm.handleReadBack('', false);
+  assert.equal(postEndCancel.kind, 'noop');
+  assert.equal(sm.phase, 'ended', 'handleReadBack cancel after end() must keep phase ended');
 });

@@ -13,6 +13,16 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestReadinessComputerTimeout(t *testing.T) {
+	f := newFakeHubRD1().withMachine()
+	f.devices = []assistantwire.Device{{ID: "server", Name: "Example", StatusTimedOut: true}}
+	r := getReadinessRD1(t, newStorelessServiceRD1(t, f), "", "")
+	c := readinessStepRD1(t, r, StepComputer)
+	if c.State != StepChecking || c.Code != CodeNodeReconnecting || c.Action != nil {
+		t.Fatalf("a timeout must not prompt a wake action: %+v", c)
+	}
+}
+
 // A computer that is not online is named, and said to be asleep rather than the hub unreachable.
 func TestReadinessComputerOffline(t *testing.T) {
 	f := newFakeHubRD1().withMachine()
@@ -60,16 +70,31 @@ func TestReadinessFullButUnverified(t *testing.T) {
 	}
 }
 
-// The node's self-check found no claude for the plain launcher: Claude Code is missing.
+// The node's self-check found no claude for the plain launcher: Claude Code is missing,
+// and connect_model is not offered as an alternative because an API key alone cannot start the main chat without a CLI.
 func TestReadinessClaudeMissing(t *testing.T) {
 	f, s, _ := readyMachineRD1(t)
 	f.doctor["server"] = "读不到 claude 的版本"
 	r := getReadinessRD1(t, s, "", "")
 	cl := readinessStepRD1(t, r, StepClaude)
 	if r.Mode != ReadinessSetup || nextOfRD1(r) != StepClaude || cl.State != StepProblem || cl.Code != proto.CodeClaudeMissing ||
-		cl.Action.ID != "install_claude" || len(cl.AltActions) != 1 || cl.AltActions[0].ID != "connect_model" ||
-		cl.Detail != "server 上还没装 Claude Code。装好它，或者改用 API Key。" {
+		cl.Action.ID != "install_claude" || len(cl.AltActions) != 0 ||
+		cl.Detail != "server 上还没装 Agent CLI，请先安装 Claude Code、Codex 等支持的命令行工具。" {
 		t.Fatalf("claude = %+v (%s)", cl, r.Mode)
+	}
+}
+
+// When plain claude is missing but the machine already has another main-chat-capable launcher (such as Codex),
+// readiness offers switching main chat to it instead of suggesting an API key.
+func TestReadinessClaudeMissingOffersSwitchWhenOtherMainChatLauncherPresent(t *testing.T) {
+	f, s, _ := readyMachineRD1(t)
+	f.doctor["server"] = "读不到 claude 的版本"
+	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "codex", Agent: "codex"}}}
+	r := getReadinessRD1(t, s, "", "")
+	cl := readinessStepRD1(t, r, StepClaude)
+	if cl.Code != proto.CodeClaudeMissing || cl.Action.ID != "install_claude" ||
+		len(cl.AltActions) != 1 || cl.AltActions[0].ID != "main_chat_model" {
+		t.Fatalf("claude = %+v", cl)
 	}
 }
 
@@ -230,9 +255,13 @@ func TestReadinessModelErrorNamesLauncher(t *testing.T) {
 // The service refused one turn with its bare 400 (upstream_invalid_argument), or the runtime cancelled its own steps:
 // nothing about the model's setup, even though the words say 400. The same words without the runtime's code stay as before.
 func TestReadinessIgnoresRuntimeVouchedTurnErrors(t *testing.T) {
-	const bare = "INVALID_ARGUMENT (code 400): Request contains an invalid argument. (not run: run_command)"
+	const (
+		bare          = "INVALID_ARGUMENT (code 400): Request contains an invalid argument. (not run: run_command)"
+		transportBare = "transport error (InvalidArgument, HTTP 400): Request contains an invalid argument. (not run: run_command)"
+	)
 	for _, tc := range []struct{ code, text string }{
 		{proto.TurnErrorUpstreamInvalidArgument, bare},
+		{proto.TurnErrorUpstreamInvalidArgument, transportBare},
 		{proto.TurnErrorRuntimeStepDesync, "agent executor error: expected pending tool step at index 7, got status CORTEX_STEP_STATUS_CANCELED"},
 	} {
 		_, s, _ := readyMachineRD1(t, proto.Session{SessionID: "m1", State: proto.StateIdle, TurnError: tc.text,
@@ -240,6 +269,24 @@ func TestReadinessIgnoresRuntimeVouchedTurnErrors(t *testing.T) {
 		if m := readinessStepRD1(t, getReadinessRD1(t, s, "", "en"), StepModel); m.State == StepProblem || m.Code != "model_unverified" {
 			t.Fatalf("%s: model step = %+v, want it unverified, not a problem", tc.code, m)
 		}
+	}
+}
+
+// An Antigravity foreground left unconfirmed at its deadline is not a model failure (#39600): the model step stays
+// unverified rather than a blocking problem, first_message carries the chat-recovery copy without a model-setup
+// action, and the mode stays full so scheduled runs are not held.
+func TestReadinessForegroundUnconfirmedIsChatRecovery(t *testing.T) {
+	const unconfirmed = "Result unconfirmed. Check the conversation before retrying."
+	_, s, _ := readyMachineRD1(t, proto.Session{SessionID: "m1", State: proto.StateIdle, TurnError: unconfirmed,
+		TurnErrorKind: proto.TurnErrorUser, TurnErrorCode: proto.TurnErrorForegroundUnconfirmed, UpdatedAt: time.Now()})
+	r := getReadinessRD1(t, s, "", "en")
+	m, first := readinessStepRD1(t, r, StepModel), readinessStepRD1(t, r, StepFirstMessage)
+	if r.Mode != ReadinessFull || m.State == StepProblem || m.Code != "model_unverified" || m.Action == nil || m.Action.ID != "test_assistant" {
+		t.Fatalf("model step = %+v, mode = %s, want unverified and full", m, r.Mode)
+	}
+	if first.State != StepProblem || first.Code != proto.TurnErrorForegroundUnconfirmed || first.Action != nil || first.Launcher != "" ||
+		first.Title == "" || strings.Contains(first.Title, "foreground_unconfirmed") || strings.Contains(first.Detail, "foreground_unconfirmed") {
+		t.Fatalf("first message step = %+v, want localized chat-recovery copy without an action", first)
 	}
 }
 
@@ -866,4 +913,22 @@ func TestReadinessAuthStatusOlderNodeCompat(t *testing.T) {
 			t.Fatalf("older node without claude.auth_status asked %d times, want 1", len(calls))
 		}
 	})
+}
+
+// A computer whose Persona is too old for a local launcher is told to update it, not that the launcher is gone (#4406).
+func TestReadinessLocalLauncherOnAnOutdatedComputer(t *testing.T) {
+	f, s, _ := readyMachineRD1(t)
+	if err := s.host.Models().PutSetting(context.Background(), models.LaunchersManagedKey, []models.StoredLauncher{{
+		ManagedLauncher: proto.ManagedLauncher{Name: "mycc", Local: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.hello.Assistant.Launcher = "mycc"
+	f.devLayer = oldNodeRD1{}
+	f.mu.Unlock()
+	r := getReadinessRD1(t, s, "", "")
+	computer, claude := readinessStepRD1(t, r, StepComputer), readinessStepRD1(t, r, StepClaude)
+	if computer.Code != proto.CodeNodeOutdated || computer.State != StepProblem || claude.State != StepUnknown {
+		t.Fatalf("computer %+v, claude %+v", computer, claude)
+	}
 }

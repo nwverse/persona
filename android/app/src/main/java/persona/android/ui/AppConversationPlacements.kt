@@ -22,7 +22,9 @@ import persona.core.moduleapi.SecondaryPlacementRegion
 import persona.core.moduleapi.UIPlacementEntryVariantTarget
 import persona.core.moduleapi.UIPlacementFormFactor
 import persona.core.moduleapi.entryVariantTarget
+import persona.core.moduleapi.globalVisibilityTarget
 import persona.core.moduleapi.moveBefore
+import persona.core.moduleapi.restoreGlobalRegion
 import persona.core.moduleapi.restoreRegion
 import persona.core.moduleapi.visibilityTarget
 import persona.feature.chat.ChatActionPlacement
@@ -48,7 +50,17 @@ internal object AppConversationPlacements : ConversationPlacements {
     override fun header(state: UIPlacementEditorState, form: UIPlacementFormFactor): PlacementSection {
         val layout = remember(state, form) { ConversationShell(state, form) }.header
         val rows = ConversationHeaderAction.entries.map { action ->
-            PlacementRow(action.id, stringResource(action.label), layout.choice(action), layout.target(action))
+            val fixedMenuOnly = action == ConversationHeaderAction.Git ||
+                action == ConversationHeaderAction.BackgroundTasks
+            PlacementRow(
+                action.id, stringResource(action.label), layout.choice(action), layout.target(action),
+                choices = if (fixedMenuOnly) {
+                    listOf(UIPlacementVisibility.More, UIPlacementVisibility.Hidden)
+                } else {
+                    null
+                },
+                fixedPosition = fixedMenuOnly,
+            )
         }
         return PlacementSection(rows, layout.restore())
     }
@@ -93,11 +105,13 @@ internal object AppConversationPlacements : ConversationPlacements {
             id = id,
             title = stringResource(R.string.settings_layout_background_activity),
             choice = choice,
-            target = preview?.visibilityTarget(region, form, id),
+            // The fold toggle is one global product decision bridged to assistant.main_background_folded; its write
+            // and reset must target the global scope, not this window's android:compact/regular override (#36137).
+            target = preview?.globalVisibilityTarget(region, id),
             choices = listOf(UIPlacementVisibility.Hidden, UIPlacementVisibility.Pinned),
             choiceLabels = choiceLabels,
         )
-        return PlacementSection(listOf(row), preview?.restoreRegion(region, form))
+        return PlacementSection(listOf(row), preview?.restoreGlobalRegion(region))
     }
 
     @Composable

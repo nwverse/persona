@@ -1,3 +1,5 @@
+//go:build !node_shard || node_runtime
+
 package node
 
 import (
@@ -8,6 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 )
 
 func TestModelProbeVerifiesForwardingAfterEnvironmentUnset(t *testing.T) {
@@ -39,7 +44,7 @@ fixed_both() { command claude --model requested-model --model fixed-model "$@" }
 		if !ok {
 			t.Fatal("probe did not run")
 		}
-		if err := forwardedModel(probe, "requested-model"); (err == nil) != tc.valid {
+		if err := modelswitch.ForwardedModel(probe.Agent, probe.Args, "requested-model"); (err == nil) != tc.valid {
 			t.Fatalf("%s: %+v %v", tc.name, probe.Args, err)
 		}
 	}
@@ -73,7 +78,7 @@ func TestModelCheckOfALauncherThroughAScript(t *testing.T) {
 	home := scriptLauncherHome(t)
 	n, _ := testNode(t)
 	n.home = home
-	if _, err := n.launcherProbe(context.Background(), "scriptcc"); !errors.Is(err, errProbeUnseen) {
+	if _, err := n.launcherProbe(context.Background(), "scriptcc"); !errors.Is(err, usagequota.ErrProbeUnseen) {
 		t.Fatalf("probe: %v", err)
 	}
 	if agent, err := n.launcherModelCheck(context.Background(), "scriptcc", "m-1"); err == nil || agent != "" || !strings.Contains(err.Error(), "probe did not answer") {

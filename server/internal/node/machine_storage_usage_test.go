@@ -3,14 +3,12 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func storageCall[R any](t *testing.T, n *Node, method string, params any) (R, error) {
@@ -27,15 +25,9 @@ func storageCall[R any](t *testing.T, n *Node, method string, params any) (R, er
 	}
 	return r, nil
 }
-func usageErrCode(err error) string {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		return re.Code
-	}
-	return ""
-}
 
-// The five methods reach the usage map, and refuse what is malformed before touching anything.
+// The five methods reach the usage map through Node RPC dispatch; the full
+// malformed-input validation matrix lives in server/internal/node/machineops/storage_usage_test.go.
 func TestStorageUsageDispatch(t *testing.T) {
 	n, home := writeNode(t)
 	makeFile(t, filepath.Join(home, "proj", "a.txt"), "a")
@@ -45,16 +37,13 @@ func TestStorageUsageDispatch(t *testing.T) {
 		code   string
 	}{
 		{proto.MethodMachineStorageUsage, map[string]any{"path": "relative"}, "bad_request"},
-		{proto.MethodMachineStorageTrash, map[string]any{"paths": []string{}}, "bad_request"},
 		{proto.MethodMachineStorageTrash, map[string]any{"paths": []string{"~/proj/a.txt"}}, proto.CodeConfirmationRequired},
-		{proto.MethodMachineStorageUntrash, map[string]any{"trash_ids": []string{}}, "bad_request"},
 		{proto.MethodMachineStorageUntrash, map[string]any{"trash_ids": []string{"not-an-id"}}, "bad_request"},
 		{proto.MethodMachineStoragePurge, map[string]any{"trash_ids": []string{"x"}}, proto.CodeConfirmationRequired},
 		{proto.MethodMachineStorageCheck, map[string]any{"paths": []string{"~/proj"}, "purpose": "delete"}, "bad_request"},
-		{proto.MethodMachineStorageCheck, map[string]any{"paths": make([]string, proto.StoragePathsMost+1), "purpose": "trash"}, "bad_request"},
 	} {
 		raw, _ := json.Marshal(c.params)
-		if _, err := n.handle(context.Background(), c.method, raw); usageErrCode(err) != c.code {
+		if _, err := n.handle(context.Background(), c.method, raw); refusalCode(err) != c.code {
 			t.Errorf("%s %s: %v, want %s", c.method, raw, err, c.code)
 		}
 	}

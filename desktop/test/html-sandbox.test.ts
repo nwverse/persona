@@ -507,6 +507,7 @@ test("HtmlSandboxController installs guards, preserves SPKI pin across updates, 
 
   // Wire production IPC and open a detached side_panel view.
   const hub = parseHubAddress(hubURL);
+  Object.assign(win.webContents, { ipc: ipcMain });
   const cleanupIPC = installDesktopIPC(win as unknown as BrowserWindow, {
     hub: () => hub,
     notifications: new DesktopNotifications(() => {}),
@@ -553,6 +554,17 @@ test("HtmlSandboxController installs guards, preserves SPKI pin across updates, 
   assert.equal(view.webPreferences.sandbox, true);
   assert.equal(view.webPreferences.webviewTag, false);
   assert.equal(win.contentView.childViews.length, 1);
+
+  controller.setForeground(false);
+  assert.equal(view.visible, false, "background Hub detached views cannot cover the foreground");
+  await updateHandler(authEvent, { id: "card-1", visible: true });
+  assert.equal(view.visible, false, "background updates cannot reveal a detached view");
+  controller.setForeground(true);
+  assert.equal(view.visible, true, "foreground restores requested visibility");
+  await updateHandler(authEvent, { id: "card-1", visible: false });
+  controller.setForeground(false);
+  controller.setForeground(true);
+  assert.equal(view.visible, false, "a page-hidden sandbox stays hidden after a round trip");
 
   // Detached view denies window.open and renderer-initiated navigations.
   assert.deepEqual(view.webContents.windowOpenHandler?.({ url: "https://attacker.invalid" }), { action: "deny" });
@@ -785,4 +797,384 @@ test("prepareDetachedHtmlDocument always injects strict CSP into the real head d
     prepareDetachedHtmlDocument(bomDoc).startsWith(`\uFEFF<!DOCTYPE html><html lang="en"><head>${hostCspNeedle}`),
     "leading BOM + DOCTYPE must still inject CSP into real <head>",
   );
+
+  // Per HTML5 attribute tokenization (§13.2.5.33 -> §13.2.5.40), '/' inside an attribute name
+  // switches to self-closing start tag state, so a following '=' begins a new attribute name
+  // rather than an attribute value and cannot open a quoted value that swallows the real '>'.
+  const headSolidusEquals = `<head a/="><script>eval('1')</script></head><body><!--">`;
+  assert.ok(
+    prepareDetachedHtmlDocument(headSolidusEquals).startsWith(`<head a/=">${hostCspNeedle}`),
+    "solidus before '=\"' in <head> must not skip past '>' into <body>",
+  );
+
+  const headSecondAttrSolidus = `<head a="1" b/="><script>eval('1')</script></head><body><!--">`;
+  assert.ok(
+    prepareDetachedHtmlDocument(headSecondAttrSolidus).startsWith(`<head a="1" b/=">${hostCspNeedle}`),
+    "solidus before '=\"' on a later attribute in <head> must close at the real '>'",
+  );
+
+  const htmlSolidusEquals = `<html a/="><body><script>eval('1')</script><!--">`;
+  assert.ok(
+    prepareDetachedHtmlDocument(htmlSolidusEquals).startsWith(`<html a/="><head>${hostCspNeedle}`),
+    "solidus before '=\"' in <html> must not skip past '>' into <body>",
+  );
+
+  // When a second '=' follows '/=' (attribute name '=', then value delimiter '='), HTML5 DOES
+  // enter a quoted attribute value, so '>' inside quotes stays part of the opening tag.
+  const headSolidusDoubleEquals = `<head a/==">"><title>t</title></head>`;
+  assert.ok(
+    prepareDetachedHtmlDocument(headSolidusDoubleEquals).startsWith(`<head a/==">">${hostCspNeedle}`),
+    "double '=' after solidus still opens a quoted attribute value per HTML5",
+  );
+});
+
+test("isSandboxedFrame fails closed beyond 32 nested levels and isAllowedBridgeOpenURL restricts persona: to safe open links", () => {
+  const main: FrameLike = { parent: null, url: "https://hub.example/", origin: "https://hub.example", frameTreeNodeId: 1 };
+  let current: FrameLike = { parent: main, url: "about:srcdoc", name: `${HTML_SANDBOX_FRAME_MARKER}root`, origin: "null", frameTreeNodeId: 2 };
+  for (let i = 0; i < 35; i++) {
+    current = { parent: current, url: "https://hub.example/embed", name: `nest-${i}`, origin: "https://hub.example", frameTreeNodeId: 100 + i };
+  }
+  assert.equal(isSandboxedFrame(current), true, "deeply nested subframe beyond depth 32 must fail closed as sandboxed");
+  assert.equal(
+    shouldBlockFrameNavigation({ url: "https://attacker.invalid/leak", isMainFrame: false, frame: current, initiator: current }),
+    true,
+  );
+  assert.equal(
+    allowHubSessionRequest({ url: "https://attacker.invalid/leak", resourceType: "xhr", frame: current, initiatorOrigin: "https://hub.example" }, undefined),
+    false,
+  );
+
+  // Bridge open() must allow safe persona://open links and reject pairing or malformed persona: URLs.
+  assert.equal(isAllowedBridgeOpenURL("persona://open/s/m1/s1"), true);
+  assert.equal(isAllowedBridgeOpenURL("persona://open?route=%2Fpersona"), true);
+  assert.equal(isAllowedBridgeOpenURL("persona://pair?url=https%3A%2F%2Fevil.example&token=abc"), false);
+  assert.equal(isAllowedBridgeOpenURL("persona://link?url=https%3A%2F%2Fevil.example&code=abc"), false);
+  assert.equal(isAllowedBridgeOpenURL("persona://open//evil.example"), false);
+  assert.equal(isAllowedBridgeOpenURL("persona://open?route=javascript:alert(1)"), false);
+  assert.equal(isAllowedBridgeOpenURL("persona:arbitrary"), false);
+});
+
+test("shared persona-assistant-html session multiplexes multiple Hub controllers without overwriting guards or leaking one-shot tokens", async t => {
+  const { ipcMain, session, HtmlSandboxController } = await loadSandboxWithStubs(t);
+  const detachedSession = session.fromPartition(HTML_SANDBOX_PARTITION);
+  let beforeRequestInstallCount = 0;
+  let clearedWithNull = false;
+  const origOnBeforeRequest = detachedSession.webRequest.onBeforeRequest;
+  detachedSession.webRequest.onBeforeRequest = handler => {
+    if (handler === null) clearedWithNull = true;
+    else beforeRequestInstallCount++;
+    origOnBeforeRequest(handler);
+  };
+
+  let nextContentsId = 100;
+  function createIdentifiedDetachedView(webPreferences: Electron.WebPreferences, ses: FakeSession, beforeRequestHook?: (url: string, contents: FakeDetachedContents & { id: number }) => Promise<void>) {
+    const view = createFakeDetachedView(webPreferences, ses);
+    const id = nextContentsId++;
+    const contents = Object.assign(view.webContents, { id });
+    contents.loadURL = async (url: string) => {
+      if (beforeRequestHook) await beforeRequestHook(url, contents);
+      let navPrevented = false;
+      contents.emit("will-frame-navigate", {
+        url,
+        isMainFrame: true,
+        frame: contents.mainFrame,
+        initiator: null,
+        preventDefault() { navPrevented = true; },
+      });
+      if (navPrevented) throw new Error("ERR_ABORTED");
+      const allowed = queryBeforeRequest(ses, {
+        url,
+        resourceType: "mainFrame",
+        webContents: contents as unknown as WebContents,
+        webContentsId: id,
+      });
+      if (!allowed) throw new Error("ERR_BLOCKED_BY_CLIENT");
+      contents.mainFrame.url = url;
+      contents.loadedURLs.push(url);
+    };
+    return view;
+  }
+
+  const hub1Win = createFakeMainWindow("https://hub1.example/", createFakeSession(true));
+  const hub2Win = createFakeMainWindow("https://hub2.example/", createFakeSession(true));
+  const hub1Views: FakeDetachedView[] = [];
+  const hub2Views: FakeDetachedView[] = [];
+
+  let holdHub1BeforeRequest: ((url: string, contents: FakeDetachedContents & { id: number }) => Promise<void>) | undefined;
+  const controller1 = new HtmlSandboxController(hub1Win as unknown as BrowserWindow, {
+    getDetachedSession: () => detachedSession as unknown as Session,
+    createView: prefs => {
+      const view = createIdentifiedDetachedView(prefs, detachedSession, async (url, contents) => {
+        if (holdHub1BeforeRequest) await holdHub1BeforeRequest(url, contents);
+      });
+      hub1Views.push(view);
+      return view as unknown as WebContentsView;
+    },
+    ipc: ipcMain as unknown as typeof import("electron").ipcMain,
+  });
+  const controller2 = new HtmlSandboxController(hub2Win as unknown as BrowserWindow, {
+    getDetachedSession: () => detachedSession as unknown as Session,
+    createView: prefs => {
+      const view = createIdentifiedDetachedView(prefs, detachedSession);
+      hub2Views.push(view);
+      return view as unknown as WebContentsView;
+    },
+    ipc: ipcMain as unknown as typeof import("electron").ipcMain,
+  });
+
+  assert.equal(controller1.install().verified, true);
+  assert.equal(controller2.install().verified, true);
+  assert.equal(beforeRequestInstallCount, 1, "shared detached session must install webRequest.onBeforeRequest once");
+
+  // After Hub 2 installs, Hub 1 can still open and update detached views.
+  assert.deepEqual(await controller1.openDetached({
+    id: "h1-card",
+    displayMode: "side_panel",
+    html: "<h1>Hub 1</h1>",
+    nonce: "n1",
+    bounds: { x: 0, y: 0, width: 300, height: 300 },
+  }), { ok: true });
+  assert.deepEqual(await controller1.updateDetached({ id: "h1-card", html: "<h1>Hub 1 updated</h1>" }), { ok: true });
+  assert.deepEqual(await controller2.openDetached({
+    id: "h2-card",
+    displayMode: "side_panel",
+    html: "<h1>Hub 2</h1>",
+    nonce: "n2",
+    bounds: { x: 0, y: 0, width: 300, height: 300 },
+  }), { ok: true });
+
+  // Cross-Hub token isolation: while Hub 1 authorizes a one-shot document URL, Hub 2's WebContents (and unknown IDs)
+  // must NOT be able to consume Hub 1's token, and Hub 1's own load must still succeed.
+  let releaseHub1!: () => void;
+  let hub1Entered!: () => void;
+  const hub1Ready = new Promise<void>(resolve => { hub1Entered = resolve; });
+  const hub1Gate = new Promise<void>(resolve => { releaseHub1 = resolve; });
+  holdHub1BeforeRequest = async () => {
+    hub1Entered();
+    await hub1Gate;
+  };
+  const sharedHtml = "<p>Identical payload</p>";
+  const sharedDocUrl = encodeDetachedHtmlDataURL(sharedHtml);
+  const pendingHub1 = controller1.openDetached({
+    id: "h1-isolated",
+    displayMode: "side_panel",
+    html: sharedHtml,
+    nonce: "n1b",
+    bounds: { x: 0, y: 0, width: 300, height: 300 },
+  });
+  await hub1Ready;
+
+  const hub2Contents = hub2Views[0]!.webContents as FakeDetachedContents & { id: number };
+  assert.equal(
+    queryBeforeRequest(detachedSession, {
+      url: sharedDocUrl,
+      resourceType: "mainFrame",
+      webContents: hub2Contents as unknown as WebContents,
+      webContentsId: hub2Contents.id,
+    }),
+    false,
+    "Hub 2 must not consume Hub 1's one-shot authorized document token",
+  );
+  assert.equal(
+    queryBeforeRequest(detachedSession, {
+      url: sharedDocUrl,
+      resourceType: "mainFrame",
+      webContentsId: 999_999,
+    }),
+    false,
+    "untracked WebContentsId must not consume any controller's token",
+  );
+
+  holdHub1BeforeRequest = undefined;
+  releaseHub1();
+  assert.deepEqual(await pendingHub1, { ok: true }, "Hub 1's own load must still consume its untouched token");
+
+  // Disposing Hub 1 must NOT uninstall the shared guard or break Hub 2.
+  controller1.dispose();
+  assert.equal(clearedWithNull, false, "disposing one controller must never call onBeforeRequest(null)");
+  assert.equal(controller2.status().verified, true);
+  assert.deepEqual(await controller2.updateDetached({ id: "h2-card", html: "<h1>Hub 2 still works</h1>" }), { ok: true });
+
+  // Disposing the last controller keeps the shared session fail-closed (no onBeforeRequest(null)).
+  controller2.dispose();
+  assert.equal(clearedWithNull, false, "disposing last controller must keep fail-closed guard installed");
+  assert.equal(queryBeforeRequest(detachedSession, { url: "about:blank", resourceType: "mainFrame" }), true);
+  assert.equal(queryBeforeRequest(detachedSession, { url: sharedDocUrl, resourceType: "mainFrame" }), false);
+});
+
+test("closing a single Hub view removes all detached sandbox child views from the surviving host window", async t => {
+  const { ipcMain, session, HtmlSandboxController } = await loadSandboxWithStubs(t);
+  const detachedSession = session.fromPartition(HTML_SANDBOX_PARTITION);
+  const hubSession = createFakeSession(true);
+
+  const removedViews: FakeDetachedView[] = [];
+  const childViews: FakeDetachedView[] = [];
+  const host = {
+    destroyed: false,
+    isDestroyed() { return host.destroyed; },
+    contentView: {
+      childViews,
+      addChildView(view: FakeDetachedView) {
+        if (!childViews.includes(view)) childViews.push(view);
+      },
+      removeChildView(view: FakeDetachedView) {
+        removedViews.push(view);
+        const idx = childViews.indexOf(view);
+        if (idx >= 0) childViews.splice(idx, 1);
+      },
+    },
+  };
+
+  // Mirrors hubViewWindow(host, view): destroy() flips viewDestroyed=true BEFORE emitting "closed",
+  // while the underlying BaseWindow host remains alive (host.isDestroyed() === false).
+  const mainFrame = { parent: null, url: "https://hub.example/", origin: "https://hub.example", frameTreeNodeId: 1 };
+  let viewDestroyed = false;
+  let contentsDestroyed = false;
+  const webContents = Object.assign(new EventEmitter(), {
+    mainFrame,
+    session: hubSession,
+    getURL: () => mainFrame.url,
+    isDestroyed: () => contentsDestroyed,
+    send() {},
+  });
+  const adapterWindow = Object.assign(new EventEmitter(), {
+    webContents,
+    contentView: host.contentView,
+    isDestroyed: () => viewDestroyed || host.isDestroyed() || contentsDestroyed,
+    destroy() {
+      if (viewDestroyed) return;
+      viewDestroyed = true;
+      contentsDestroyed = true;
+      adapterWindow.emit("closed");
+      adapterWindow.removeAllListeners();
+    },
+  });
+
+  const createdViews: FakeDetachedView[] = [];
+  const controller = new HtmlSandboxController(adapterWindow as unknown as BrowserWindow, {
+    getDetachedSession: () => detachedSession as unknown as Session,
+    isHostDestroyed: () => host.isDestroyed(),
+    createView: prefs => {
+      const view = createFakeDetachedView(prefs, detachedSession);
+      createdViews.push(view);
+      return view as unknown as WebContentsView;
+    },
+    ipc: ipcMain as unknown as typeof import("electron").ipcMain,
+  });
+
+  assert.equal(controller.install().verified, true);
+  adapterWindow.once("closed", () => { controller.dispose(); });
+
+  assert.deepEqual(await controller.openDetached({
+    id: "overlay-1",
+    displayMode: "side_panel",
+    html: "<p>One</p>",
+    nonce: "n1",
+    bounds: { x: 0, y: 0, width: 320, height: 480 },
+  }), { ok: true });
+  assert.deepEqual(await controller.openDetached({
+    id: "overlay-2",
+    displayMode: "fullscreen",
+    html: "<p>Two</p>",
+    nonce: "n2",
+    bounds: { x: 0, y: 0, width: 800, height: 600 },
+  }), { ok: true });
+  assert.equal(host.contentView.childViews.length, 2);
+
+  // Destroying the single Hub view sets adapterWindow.isDestroyed() === true before "closed" runs controller.dispose().
+  adapterWindow.destroy();
+  assert.equal(adapterWindow.isDestroyed(), true);
+  assert.equal(host.isDestroyed(), false);
+  assert.equal(removedViews.length, 2, "all detached sandbox views must be removed from the surviving host");
+  assert.equal(host.contentView.childViews.length, 0, "no ghost sandbox overlays may remain on host.contentView");
+  assert.equal(createdViews.every(v => v.webContents.isDestroyed()), true);
+});
+
+test("dispose tolerates destroyed BrowserWindow webContents getter, onBridgeMessage rejects null/detached/destroyed frames, and failed addChildView cleans up", async t => {
+  const { ipcMain, session, HtmlSandboxController } = await loadSandboxWithStubs(t);
+  const detachedSession = session.fromPartition(HTML_SANDBOX_PARTITION);
+  const hubSession = createFakeSession(true);
+  const emitted: DesktopHtmlSandboxEvent[] = [];
+
+  const win = createFakeMainWindow("https://hub.example/", hubSession);
+  const realWebContents = win.webContents;
+  Object.defineProperty(win, "webContents", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      if (win.destroyed) throw new TypeError("Object has been destroyed");
+      return realWebContents;
+    },
+  });
+
+  const createdViews: FakeDetachedView[] = [];
+  let failAddChild = false;
+  const origAddChild = win.contentView.addChildView.bind(win.contentView);
+  win.contentView.addChildView = (view: FakeDetachedView) => {
+    if (failAddChild) throw new TypeError("Object has been destroyed");
+    origAddChild(view);
+  };
+
+  const controller = new HtmlSandboxController(win as unknown as BrowserWindow, {
+    getDetachedSession: () => detachedSession as unknown as Session,
+    createView: prefs => {
+      const view = createFakeDetachedView(prefs, detachedSession);
+      createdViews.push(view);
+      return view as unknown as WebContentsView;
+    },
+    onEvent: event => emitted.push(event),
+    ipc: ipcMain as unknown as typeof import("electron").ipcMain,
+  });
+  assert.equal(controller.install().verified, true);
+
+  // 1. If addChildView throws during openDetached, the controller must close and untrack the orphan view.
+  failAddChild = true;
+  const failedOpen = await controller.openDetached({
+    id: "orphan-card",
+    displayMode: "side_panel",
+    html: "<p>fail</p>",
+    nonce: "n-fail",
+    bounds: { x: 0, y: 0, width: 200, height: 200 },
+  });
+  assert.equal(failedOpen.ok, false);
+  assert.equal(createdViews.length, 1);
+  assert.equal(createdViews[0]!.webContents.destroyed, true, "failed addChildView must close the orphan detached WebContents");
+  assert.deepEqual(await controller.updateDetached({ id: "orphan-card", visible: false }), { ok: false, error: "not_found" });
+
+  // 2. Open a live detached view, then verify onBridgeMessage rejects null/detached senderFrame and destroyed sender.
+  failAddChild = false;
+  assert.deepEqual(await controller.openDetached({
+    id: "live-card",
+    displayMode: "side_panel",
+    html: "<p>ok</p>",
+    nonce: "n-live",
+    bounds: { x: 0, y: 0, width: 200, height: 200 },
+  }), { ok: true });
+  const liveView = createdViews[1]!;
+
+  // Simulate both senderFrame and mainFrame being null during frame teardown.
+  const origMainFrame = liveView.webContents.mainFrame;
+  (liveView.webContents as unknown as { mainFrame: unknown }).mainFrame = null;
+  ipcMain.emit("html-sandbox:bridge", { sender: liveView.webContents, senderFrame: null }, { kind: "reply", text: "null-frame" });
+
+  // Simulate detached mainFrame.
+  const detachedFrame = { ...origMainFrame, detached: true };
+  (liveView.webContents as unknown as { mainFrame: unknown }).mainFrame = detachedFrame;
+  ipcMain.emit("html-sandbox:bridge", { sender: liveView.webContents, senderFrame: detachedFrame }, { kind: "reply", text: "detached-frame" });
+
+  // Simulate destroyed sender whose mainFrame getter throws.
+  liveView.webContents.destroyed = true;
+  Object.defineProperty(liveView.webContents, "mainFrame", {
+    configurable: true,
+    get() { throw new TypeError("Object has been destroyed"); },
+  });
+  assert.doesNotThrow(() => {
+    ipcMain.emit("html-sandbox:bridge", { sender: liveView.webContents, senderFrame: origMainFrame }, { kind: "reply", text: "destroyed-sender" });
+  });
+  assert.deepEqual(emitted, [], "null, detached, and destroyed frames must never emit bridge events");
+
+  // 3. Disposing after BrowserWindow is destroyed (where window.webContents throws) must succeed cleanly.
+  win.destroyed = true;
+  assert.doesNotThrow(() => controller.dispose());
+  assert.equal(controller.status().verified, false);
 });

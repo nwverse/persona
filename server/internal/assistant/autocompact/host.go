@@ -1,8 +1,8 @@
-// Package autocompact runs the automatic idle compaction of the main conversation and the direction leads (#14686)
-// for the assistant: it notes the input and turn ends of the conversations it tracks, watches their session lists,
-// schedules and makes the attempts, holds a preemptible relay back while one runs, and says what holds a conversation
-// back from one (its session row, queued relays, a meeting turn, a pending question or interaction). The policy, the
-// transcript-load evaluation and the per-session book are internal/assistant/maincompact's; the root's
+// Package autocompact runs the automatic idle compaction of the main conversation and the direction leads (#14686) for
+// the assistant: it notes the input and turn ends of every conversation (reading nothing), watches the tracked ones'
+// session lists, schedules and makes the attempts, holds a preemptible relay back while one runs, and says what holds a
+// conversation back from one (its session row, queued relays, a meeting turn, a pending question or interaction). The
+// policy, the transcript-load evaluation and the per-session book are internal/assistant/maincompact's; the root's
 // main_auto_compact.go reads the settings for it. It moved out of the root package as one component
 // (docs/server/architecture.md "The assistant root package"): it reaches the rest of the assistant only through its
 // Host, and the book is the Service's, which the root hands to New.
@@ -57,11 +57,19 @@ type Host interface {
 type View struct {
 	policy maincompact.Policy
 	role   func(machine, sid string) string
+	window func(machine, sid string) (int, bool)
 }
 
 // NewView is the settings with policy, and with role telling a conversation's role.
 func NewView(policy maincompact.Policy, role func(machine, sid string) string) View {
 	return View{policy: policy, role: role}
+}
+
+// WithWindow returns a copy that resolves a per-conversation main_compact_window override
+// (when present) before computing the policy threshold.
+func (v View) WithWindow(window func(machine, sid string) (int, bool)) View {
+	v.window = window
+	return v
 }
 
 // Component is automatic compaction on a Host and the Service's book. It holds no state of its own, so the root makes

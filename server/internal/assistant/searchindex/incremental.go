@@ -123,8 +123,11 @@ type verifyState struct {
 	chain          string
 	chainBeforeSeq string
 	lastMatchedSeq int
+	lastMatchedID  string
 	haveMatched    bool
 	rowsCompared   int
+	bytes          int64
+	lastUsed       uint64
 }
 
 func newVerifyState(cur searchCursor, newHistory string) *verifyState {
@@ -134,6 +137,102 @@ func newVerifyState(cur searchCursor, newHistory string) *verifyState {
 		oldSeq:         cur.afterSeq,
 		storedAfterSeq: -1,
 	}
+}
+
+func (st *verifyState) releaseRawPage() {
+	st.rawItems = nil
+	st.rawMore = false
+	st.rawCommit = nil
+	st.srcFetched = false
+}
+
+// compactSearchRows copies remaining rows into a fresh slice so consumed prefixes of a larger
+// backing array cannot stay pinned across yields even when len(rows) == cap(rows).
+func compactSearchRows(rows []db.SearchItemRow) []db.SearchItemRow {
+	if len(rows) == 0 {
+		return nil
+	}
+	out := make([]db.SearchItemRow, len(rows))
+	copy(out, rows)
+	return out
+}
+
+func (st *verifyState) compactBuffers() {
+	st.srcRows = compactSearchRows(st.srcRows)
+	st.stored = compactSearchRows(st.stored)
+}
+
+func searchItemRowBytes(r db.SearchItemRow) int64 {
+	const rowStructBytes = 128
+	return rowStructBytes + int64(len(r.ItemID)+len(r.Role)+len(r.Body)+len(r.Folded)+len(r.Checksum)+len(r.PrefixHash))
+}
+
+func (st *verifyState) estimatedCheckpointBytes() int64 {
+	const stateStructBytes = 256
+	n := int64(stateStructBytes) +
+		int64(len(st.oldHistory)+len(st.newHistory)+len(st.storedAfterID)+len(st.chain)+len(st.chainBeforeSeq)+len(st.lastMatchedID))
+	for _, r := range st.srcRows {
+		n += searchItemRowBytes(r)
+	}
+	for _, r := range st.stored {
+		n += searchItemRowBytes(r)
+	}
+	return n
+}
+
+func (st *verifyState) estimatedBytes() int64 {
+	n := st.estimatedCheckpointBytes()
+	for _, it := range st.rawItems {
+		const rawItemStructBytes = 256
+		n += rawItemStructBytes + int64(len(it.ID)+len(it.Role)+len(it.Kind)+len(it.Text)+len(it.ToolName)+len(it.ToolUseID)+len(it.ToolInput))
+	}
+	return n
+}
+
+// atSeqBoundary reports whether both the stored and source streams are strictly past lastMatchedSeq
+// (or finished), so yielding or dropping row buffers cannot split a single sequence group.
+func (st *verifyState) atSeqBoundary() bool {
+	if !st.haveMatched {
+		return true
+	}
+	storedClear := (len(st.stored) > 0 && st.stored[0].Seq > st.lastMatchedSeq) || (len(st.stored) == 0 && st.storedDone)
+	srcClear := len(st.srcRows) == 0 || st.srcRows[0].Seq > st.lastMatchedSeq
+	return storedClear && srcClear
+}
+
+// dropRowBuffersToCursor releases buffered srcRows and stored pages while keeping a resumable
+// sequence cursor only at a proven complete sequence boundary (never rewinding to an earlier seq).
+// Returns false when no clean boundary exists so the caller can fall back cleanly without livelock.
+func (st *verifyState) dropRowBuffersToCursor() bool {
+	st.releaseRawPage()
+	if len(st.srcRows) == 0 && len(st.stored) == 0 {
+		return true
+	}
+	if !st.haveMatched {
+		if len(st.srcRows) == 0 && st.srcAfter > 0 {
+			st.stored = nil
+			st.storedAfterSeq = -1
+			st.storedAfterID = ""
+			st.storedDone = false
+			return true
+		}
+		return false
+	}
+	if !st.atSeqBoundary() {
+		return false
+	}
+	if len(st.srcRows) > 0 {
+		st.srcRows = nil
+		st.srcAfter = st.lastMatchedSeq
+		st.srcEnded = false
+	}
+	if len(st.stored) > 0 {
+		st.stored = nil
+		st.storedAfterSeq = st.lastMatchedSeq
+		st.storedAfterID = st.lastMatchedID
+		st.storedDone = false
+	}
+	return true
 }
 
 func maxItemSeq(items []proto.Item) int {
@@ -222,6 +321,7 @@ func (s *Component) verifyPrefix(ctx context.Context, st indexStore, machine, se
 	}
 	rowsBudget := searchVerifyRowsStep
 	pagesBudget := searchVerifyPagesStep
+	limit := s.verifyByteLimit()
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, state, err
@@ -254,6 +354,7 @@ func (s *Component) verifyPrefix(ctx context.Context, st indexStore, machine, se
 		}
 		// Source stream.
 		if len(state.srcRows) == 0 {
+			state.releaseRawPage()
 			if state.srcEnded {
 				if len(state.stored) == 0 && !state.storedDone {
 					continue
@@ -262,6 +363,9 @@ func (s *Component) verifyPrefix(ctx context.Context, st indexStore, machine, se
 					return &verifyOutcome{identical: true, history: state.newHistory, chain: state.chain,
 						rawTail: state.srcAfter, rawTailKnown: true}, nil, nil
 				}
+				return divergenceOutcome(state, state.stored[0].Seq), nil, nil
+			}
+			if len(state.stored) > 0 && state.haveMatched && state.stored[0].Seq <= state.lastMatchedSeq {
 				return divergenceOutcome(state, state.stored[0].Seq), nil, nil
 			}
 			if pagesBudget <= 0 {
@@ -291,9 +395,11 @@ func (s *Component) verifyPrefix(ctx context.Context, st indexStore, machine, se
 			state.srcFetched = true
 			state.pagesFetched++
 			if len(state.srcRows) == 0 && !state.srcEnded && state.srcAfter <= before {
+				state.releaseRawPage()
 				return nil, state, errors.New("searchindex: source page made no progress during prefix verification")
 			}
 			if len(state.srcRows) == 0 {
+				state.releaseRawPage()
 				continue
 			}
 		}
@@ -309,7 +415,14 @@ func (s *Component) verifyPrefix(ctx context.Context, st indexStore, machine, se
 			return divergenceOutcome(state, trow.Seq), nil, nil
 		}
 		if rowsBudget <= 0 {
-			return nil, state, errSearchBudget
+			if state.atSeqBoundary() {
+				return nil, state, errSearchBudget
+			}
+			if state.estimatedCheckpointBytes() > limit {
+				// Remaining buffered rows still belong to lastMatchedSeq and exceed the global cap, so
+				// no safe checkpoint can be retained; explicitly convert this conversation to a full rebuild.
+				return &verifyOutcome{divergeSeq: 0, history: state.newHistory}, nil, nil
+			}
 		}
 		srow, trow := state.stored[0], state.srcRows[0]
 		switch c := compareRowKey(srow, trow); {
@@ -324,12 +437,20 @@ func (s *Component) verifyPrefix(ctx context.Context, st indexStore, machine, se
 			if !state.haveMatched || state.lastMatchedSeq != trow.Seq {
 				state.chainBeforeSeq = state.chain
 				state.lastMatchedSeq = trow.Seq
+				state.lastMatchedID = trow.ItemID
 				state.haveMatched = true
+			} else {
+				state.lastMatchedID = trow.ItemID
 			}
 			state.chain = candidate
 			state.lastStoredSeq = max(state.lastStoredSeq, srow.Seq)
+			state.stored[0] = db.SearchItemRow{}
 			state.stored = state.stored[1:]
+			state.srcRows[0] = db.SearchItemRow{}
 			state.srcRows = state.srcRows[1:]
+			if len(state.srcRows) == 0 {
+				state.releaseRawPage()
+			}
 			state.rowsCompared++
 			rowsBudget--
 		case c < 0:
@@ -339,22 +460,107 @@ func (s *Component) verifyPrefix(ctx context.Context, st indexStore, machine, se
 			// The source has an indexed row the stored prefix lacks.
 			return divergenceOutcome(state, trow.Seq), nil, nil
 		}
-		if rowsBudget <= 0 {
-			// A bounded slice of comparisons per call even when the clock has not moved (fast in-memory stores).
+		if rowsBudget <= 0 && state.atSeqBoundary() {
+			// Yield the step budget only at a complete seq boundary so oversized checkpoints never rewind or livelock.
 			return nil, state, errSearchBudget
 		}
 	}
 }
 
-func (s *Component) saveVerifyState(k searchKey, state *verifyState) {
+func (x *searchIndex) verifyByteLimit() int64 {
+	if x.verifyMaxBytes > 0 {
+		return x.verifyMaxBytes
+	}
+	return searchVerifyMaxBytes
+}
+
+func (s *Component) verifyByteLimit() int64 {
+	s.search.mu.Lock()
+	defer s.search.mu.Unlock()
+	return s.search.verifyByteLimit()
+}
+
+func (x *searchIndex) deleteVerifyLocked(k searchKey) {
+	if old, ok := x.verify[k]; ok {
+		if old != nil {
+			x.verifyBytes -= old.bytes
+			if x.verifyBytes < 0 {
+				x.verifyBytes = 0
+			}
+		}
+		delete(x.verify, k)
+	}
+}
+
+func (x *searchIndex) clearVerifyLocked() {
+	x.verify = map[searchKey]*verifyState{}
+	x.verifyBytes = 0
+}
+
+// saveVerifyState stores or clears k's resumable prefix-verification checkpoint within the global
+// byte cap. It returns false when a non-nil checkpoint could not be safely retained under the cap.
+func (s *Component) saveVerifyState(k searchKey, state *verifyState) bool {
 	s.search.mu.Lock()
 	s.search.init()
-	if state == nil {
-		delete(s.search.verify, k)
-	} else {
-		s.search.verify[k] = state
-	}
+	limit := s.search.verifyByteLimit()
+	// Remove any existing checkpoint before mutating state: on the resume path, state can be the
+	// same pointer already stored in verify[k], so overwriting state.bytes first would cause
+	// deleteVerifyLocked to subtract the new estimate instead of the previously accounted bytes.
+	s.search.deleteVerifyLocked(k)
 	s.search.mu.Unlock()
+
+	if state == nil {
+		return true
+	}
+	state.releaseRawPage()
+	newBytes := state.estimatedBytes()
+	if newBytes > limit {
+		if !state.dropRowBuffersToCursor() {
+			return false
+		}
+		newBytes = state.estimatedBytes()
+		if newBytes > limit {
+			return false
+		}
+	} else {
+		state.compactBuffers()
+	}
+
+	s.search.mu.Lock()
+	defer s.search.mu.Unlock()
+	s.search.init()
+	limit = s.search.verifyByteLimit()
+	s.search.deleteVerifyLocked(k)
+	if newBytes > limit {
+		return false
+	}
+	state.bytes = newBytes
+	s.search.verifyTouchSeq++
+	state.lastUsed = s.search.verifyTouchSeq
+	s.search.verify[k] = state
+	s.search.verifyBytes += state.bytes
+	for s.search.verifyBytes > limit && len(s.search.verify) > 0 {
+		var victim searchKey
+		var oldest uint64
+		found := false
+		for ck, cs := range s.search.verify {
+			if ck == k && len(s.search.verify) > 1 {
+				continue
+			}
+			if cs == nil {
+				victim, found = ck, true
+				break
+			}
+			if !found || cs.lastUsed < oldest {
+				victim, oldest, found = ck, cs.lastUsed, true
+			}
+		}
+		if !found {
+			break
+		}
+		s.search.deleteVerifyLocked(victim)
+	}
+	return s.search.verify[k] != nil
 }
 
 func (s *Component) cursorPrefix(k searchKey) string {
@@ -388,9 +594,16 @@ func (s *Component) reconcileHistory(ctx context.Context, st indexStore, c proto
 	k := searchKey{c.MachineID, c.SessionID}
 	s.search.mu.Lock()
 	state := s.search.verify[k]
+	if state != nil {
+		s.search.deleteVerifyLocked(k)
+		if state.oldHistory != cur.history || state.oldSeq != cur.afterSeq || state.newHistory != trigger.History {
+			state = nil
+		}
+	}
 	s.search.mu.Unlock()
-	if state != nil && (state.oldHistory != cur.history || state.oldSeq != cur.afterSeq || state.newHistory != trigger.History) {
-		state = nil
+	// Tried at every step: the logical snapshot may only now have caught up with the new token.
+	if ahead := s.verifyAfterFrozen(ctx, st, k, cur, trigger.History, state, staging); ahead != nil {
+		state = ahead
 	}
 	return s.verifyPrefix(ctx, st, c.MachineID, c.SessionID, cur, trigger, state, staging)
 }
@@ -450,6 +663,10 @@ func chunkItems(items []proto.Item, maxItems int) [][]proto.Item {
 // applyPageChunks writes one fetched page into the index in bounded chunks, advancing its cursor after every chunk
 // so a yield mid-page never loses or duplicates progress. It returns whether the conversation reached its end.
 func (s *Component) applyPageChunks(ctx context.Context, st indexStore, c proto.Session, cur searchCursor, page searchPage, staging bool, backfill bool) (searchCursor, bool, error) {
+	return s.applyPageChunksCursor(ctx, st, c, cur, page, staging, backfill, cur != (searchCursor{}))
+}
+
+func (s *Component) applyPageChunksCursor(ctx context.Context, st indexStore, c proto.Session, cur searchCursor, page searchPage, staging bool, backfill, hasCursor bool) (searchCursor, bool, error) {
 	k := searchKey{c.MachineID, c.SessionID}
 	raw := slices.Clone(page.Items)
 	slices.SortStableFunc(raw, func(a, b proto.Item) int { return cmp.Compare(a.Seq, b.Seq) })
@@ -496,26 +713,31 @@ func (s *Component) applyPageChunks(ctx context.Context, st indexStore, c proto.
 			history = cur.history
 		}
 		after := max(cur.afterSeq, last)
-		fence := s.host.DeletionFence()
-		fence.Lock()
-		err := s.host.ConversationAvailable(ctx, c.MachineID, c.SessionID)
-		if err == nil {
-			writeCtx, cancel := backgroundWriteCtx(ctx)
-			if staging {
-				err = st.PutSearchStagePage(writeCtx, s.currentRebuildGeneration(), c.MachineID, c.SessionID, history, after, chain, rows)
-			} else {
-				err = st.PutSearchPage(writeCtx, c.MachineID, c.SessionID, history, after, chain, rows)
-			}
+		skipWrite := hasCursor && !cur.reconcilePending && len(rows) == 0 && after == cur.afterSeq && history == cur.history
+		if !skipWrite {
+			fence := s.host.DeletionFence()
+			fence.Lock()
+			err := s.host.ConversationAvailable(ctx, c.MachineID, c.SessionID)
 			if err == nil {
-				s.host.OwnerLines(writeCtx, c, rows, chunkFiltered)
+				writeCtx, cancel := backgroundWriteCtx(ctx)
+				if staging {
+					err = st.PutSearchStagePage(writeCtx, s.currentRebuildGeneration(), c.MachineID, c.SessionID, history, after, chain, rows)
+				} else {
+					err = st.PutSearchPage(writeCtx, c.MachineID, c.SessionID, history, after, chain, rows)
+				}
+				if err == nil {
+					s.host.OwnerLines(writeCtx, c, rows, chunkFiltered)
+				}
+				cancel()
 			}
-			cancel()
+			fence.Unlock()
+			if err != nil {
+				return cur, false, err
+			}
+			hasCursor = true
+			cur.reconcilePending = false
 		}
-		fence.Unlock()
-		if err != nil {
-			return cur, false, err
-		}
-		cur = searchCursor{history: history, afterSeq: after}
+		cur = searchCursor{history: history, afterSeq: after, reconcilePending: cur.reconcilePending}
 		s.setCursorPrefix(k, chain)
 		if i+1 < len(chunks) {
 			if err := pace(ctx, s.pacingGap(backfill, staging, 0)); err != nil {
@@ -533,10 +755,15 @@ func (s *Component) applyPageChunks(ctx context.Context, st indexStore, c proto.
 // searchReadIncremental is searchRead on an indexStore: history-token changes verify and prune only the diverged
 // suffix, pages are bounded and paced, and foreground reads / database pressure yield with the cursor persisted.
 func (s *Component) searchReadIncremental(ctx context.Context, st searchStore, ist indexStore, c proto.Session, cur searchCursor, backfill bool) (searchCursor, bool, error) {
+	return s.searchReadIncrementalCursor(ctx, st, ist, c, cur, backfill, cur != (searchCursor{}))
+}
+
+func (s *Component) searchReadIncrementalCursor(ctx context.Context, st searchStore, ist indexStore, c proto.Session, cur searchCursor, backfill, hasCursor bool) (searchCursor, bool, error) {
 	machine, session := c.MachineID, c.SessionID
 	k := searchKey{machine, session}
 	staging := s.staging()
 	start := time.Now()
+	s.noteFrozenPrefix(k, cur.history)
 	var pending *searchPage
 	for pages := 0; pages < searchIncrementalPagesPerRun; pages++ {
 		if err := ctx.Err(); err != nil {
@@ -566,8 +793,17 @@ func (s *Component) searchReadIncremental(ctx context.Context, st searchStore, i
 		if cur.history != "" && page.History != "" && page.History != cur.history {
 			outcome, nextState, err := s.reconcileHistory(ctx, ist, c, cur, &page, staging)
 			if err != nil {
-				if nextState != nil {
-					s.saveVerifyState(k, nextState)
+				if nextState != nil && !s.saveVerifyState(k, nextState) && errors.Is(err, errSearchBudget) {
+					// A budget-stopped verification whose checkpoint cannot fit within the global byte cap
+					// explicitly falls back to a full rebuild of this conversation rather than replaying the same cursor.
+					if pErr := s.pruneTail(ctx, ist, c, nextState.newHistory, 0, "", staging); pErr != nil {
+						s.notePressure(pErr)
+						return cur, false, pErr
+					}
+					cur = searchCursor{history: nextState.newHistory, afterSeq: 0}
+					s.setCursorPrefix(k, "")
+					pending = nil
+					continue
 				}
 				if errors.Is(err, errSearchYielded) || errors.Is(err, errSearchBudget) {
 					return cur, false, err
@@ -577,6 +813,7 @@ func (s *Component) searchReadIncremental(ctx context.Context, st searchStore, i
 			}
 			s.saveVerifyState(k, nil)
 			if outcome.identical {
+				cur.reconcilePending = true // persist the replacement history and any verified raw-tail rewind even when no rows change
 				cur.history = outcome.history
 				s.setCursorPrefix(k, outcome.chain)
 				// The indexed (searchable) prefix is unchanged, but the verified raw source tail can be lower: a
@@ -600,7 +837,7 @@ func (s *Component) searchReadIncremental(ctx context.Context, st searchStore, i
 				continue
 			}
 		}
-		newCur, done, err := s.applyPageChunks(ctx, ist, c, cur, page, staging, backfill)
+		newCur, done, err := s.applyPageChunksCursor(ctx, ist, c, cur, page, staging, backfill, hasCursor)
 		cur = newCur
 		if err != nil {
 			if !errors.Is(err, errSearchYielded) && !errors.Is(err, errSearchBudget) && ctx.Err() == nil {
@@ -611,6 +848,8 @@ func (s *Component) searchReadIncremental(ctx context.Context, st searchStore, i
 			}
 			return cur, false, err
 		}
+		s.noteFrozenPrefix(k, cur.history)
+		hasCursor = true
 		if done {
 			if s.paused(ctx) {
 				return cur, false, errSearchYielded

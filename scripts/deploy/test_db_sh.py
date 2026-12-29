@@ -215,7 +215,12 @@ class DbShTestCase(unittest.TestCase):
         self.assertIn("volume create persona-pgdata", calls)
         self.assertIn("run -d --name persona-postgres", calls)
         self.assertIn("-v persona-pgdata:/var/lib/postgresql", calls)
-        self.assertIn("POSTGRES_DB=persona postgres:18-alpine postgres -c wal_compression=lz4 -c checkpoint_timeout=15min\n", calls)
+        self.assertIn(
+            "POSTGRES_DB=persona postgres:18-alpine postgres -c wal_compression=lz4 -c checkpoint_timeout=15min "
+            "-c checkpoint_completion_target=0.9 -c max_wal_size=1GB -c max_connections=200 "
+            "-c superuser_reserved_connections=5 -c client_connection_check_interval=1s\n",
+            calls,
+        )
         url = json.loads((self.state / "hub.json").read_text())["database_url"]
         self.assertRegex(url, r"^postgres://persona:[0-9a-f]{48}@127\.0\.0\.1:18661/persona\?sslmode=disable$")
         self.assertEqual((self.state / "hub.json").stat().st_mode & 0o777, 0o600)
@@ -315,6 +320,22 @@ class DbShTestCase(unittest.TestCase):
                          "a failed write must not truncate or corrupt existing hub.json")
         self.assertEqual([p.name for p in self.state.iterdir()], ["hub.json"],
                          "a failed write must not leave temporary files behind")
+        calls = self.calls()
+        self.assertIn("rm -f persona-postgres", calls)
+        self.assertIn("volume rm persona-pgdata", calls)
+
+    def test_corrupt_hub_json_during_new_hub_removes_new_container_and_volume(self):
+        hub = self.state / "hub.json"
+        hub.write_text("{corrupt", encoding="utf-8")
+        hub.chmod(0o600)
+        result = self.run_with(None)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(hub.read_text(encoding="utf-8"), "{corrupt")
+        calls = self.calls()
+        self.assertIn("volume create persona-pgdata", calls)
+        self.assertIn("run -d --name persona-postgres", calls)
+        self.assertIn("rm -f persona-postgres", calls)
+        self.assertIn("volume rm persona-pgdata", calls)
 
 
 if __name__ == "__main__":

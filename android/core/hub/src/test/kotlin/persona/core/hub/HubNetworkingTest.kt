@@ -100,7 +100,7 @@ class HubNetworkingTest {
             OkHttpHubConnection(config, HubNetwork("first")).use { connection ->
                 val first = withTimeout(5000) { hellos.receive() }
                 assertEquals("android", (first.getValue("platform").jsonPrimitive.content).zhAny())
-                assertEquals(setOf("endpoints", "ws_notify", "app_ping", "elicitation", "approval_mirrors", AgentMessageHoldFeature, "tool_views", "persona_contracts_v1", CountsViewFeature, SessionLiveFeature, TodoSendStateFeature),
+                assertEquals(setOf("endpoints", "ws_notify", "app_ping", "elicitation", "approval_mirrors", AgentMessageHoldFeature, "tool_views", "persona_contracts_v1", CountsViewFeature, SessionLiveFeature, TodoSendStateFeature, "features_changed"),
                     first.getValue("features").jsonArray.map { it.jsonPrimitive.content }.toSet())
                 assertFalse("device_form_factor" in first)
                 assertEquals(20, first.getValue("heartbeat").jsonObject.getValue("interval").jsonPrimitive.int)

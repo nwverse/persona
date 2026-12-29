@@ -98,7 +98,7 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 		return RecordingWriteResult{}, badRecording("idempotency_key reused with different content")
 	}
 	if same && !restoringTrimmed {
-		return RecordingWriteResult{ID: recordingwire.ID(id), Revision: r.Revision, Unchanged: true, MinutesVersion: r.MinutesVersion}, nil
+		return RecordingWriteResult{ID: recordingwire.ID(id), Revision: r.Revision, Unchanged: true, MinutesVersion: r.MinutesVersion}, st.publishPrivateSummary(KindRecording, id)
 	}
 	if !exists {
 		r = &Recording{ID: recordingwire.ID(id)}
@@ -123,7 +123,10 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 	// was, and spends no model call of the user's.
 	r.MatchedRev, r.SummarizedRev = r.Revision, r.Revision
 	if w.Meeting != nil {
-		it, _ := st.Item(string(w.Meeting.Kind), string(w.Meeting.ID))
+		it, ok := st.Item(string(w.Meeting.Kind), string(w.Meeting.ID))
+		if !ok {
+			return RecordingWriteResult{ID: recordingwire.ID(id)}, badRecording("no %s item %q", w.Meeting.Kind, w.Meeting.ID)
+		}
 		for _, old := range []*recordingwire.MeetingRef{r.Meeting, r.ImportedMeeting} {
 			if old != nil {
 				r.Items = removeStrings(r.Items, []string{string(old.Kind) + "/" + string(old.ID)})
@@ -137,11 +140,17 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 		}
 		r.Items = addUnique(r.Items, it.Kind+"/"+it.ID)
 	}
+	recRef := KindRecording + "/" + id
 	var link []string
 	for _, slug := range w.Projects {
-		if !slices.Contains(r.Excluded["projects"], slug) { // a link the user removed is theirs to make again
-			link = append(link, slug)
+		p, ok := e.placedProject(slug)
+		if !ok {
+			return RecordingWriteResult{ID: recordingwire.ID(id)}, badRecording("no project %q", slug)
 		}
+		if slices.Contains(r.Excluded["projects"], p.Slug) || slices.Contains(p.Excluded["items"], recRef) {
+			continue // a link the user removed on either side is theirs to make again
+		}
+		link = addUnique(link, p.Slug)
 	}
 	r.Projects = addUnique(r.Projects, link...)
 	r.Writer = &recordingwire.RecordingWriter{By: by, KeySum: keySum, Sum: sum, At: now.UTC()}
@@ -159,7 +168,7 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 	if m != nil && r.MinutesState == "" && r.Chars == 0 {
 		r.MinutesState = MinutesReady // minutes without a transcript: they are all there will be
 	}
-	if err := st.commitRecording(r, segs); err != nil {
+	if err := st.saveRecording(r, segs); err != nil {
 		return RecordingWriteResult{ID: recordingwire.ID(id)}, err
 	}
 	if m != nil {
@@ -167,9 +176,12 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 			return RecordingWriteResult{ID: recordingwire.ID(id)}, err
 		}
 	}
+	if err := st.publishPrivateSummary(KindRecording, id); err != nil {
+		return RecordingWriteResult{ID: recordingwire.ID(id)}, err
+	}
 	for _, slug := range link {
-		if p, ok := st.Project(slug); ok && !slices.Contains(p.Items, KindRecording+"/"+id) {
-			p.Items = addUnique(p.Items, KindRecording+"/"+id)
+		if p, ok := st.Project(slug); ok && p.Live() && !slices.Contains(p.Excluded["items"], recRef) && !slices.Contains(p.Items, recRef) {
+			p.Items = addUnique(p.Items, recRef)
 			if err := st.putEntity(KindProject, p.Slug, p, &p.Tagging, false); err != nil {
 				return RecordingWriteResult{ID: recordingwire.ID(id)}, err
 			}
@@ -227,11 +239,9 @@ func (e *Engine) checkRecordingWrite(w *RecordingWrite) ([]RecordingSegment, err
 		return nil, badRecording("at most %d projects", recordingwire.RecordingWriteMaxProjects)
 	}
 	for i, slug := range w.Projects {
-		p, ok := e.Store.Project(slug)
+		p, ok := e.placedProject(slug)
 		if !ok {
-			if p = e.FindProject(slug); p == nil {
-				return nil, badRecording("no project %q", slug)
-			}
+			return nil, badRecording("no project %q", slug)
 		}
 		w.Projects[i] = p.Slug
 	}

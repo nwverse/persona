@@ -1,10 +1,12 @@
 package decisionbrief
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -42,9 +44,13 @@ func isNoSubstanceContext(s string) bool {
 	return isPlaceholder(s)
 }
 
+// noHistory reports whether a prior_decision says there was none, as priorHint tells the model to write it or as
+// assistant-decision_brief.none_recorded, which the scheduled check passes, says it in each language.
 func noHistory(s string) bool {
 	switch normalized(s) {
-	case "none", "无", "未讨论过", "无此前决定": // i18n-ignore: explicit absence of prior decisions
+	case "none", "notpreviouslydiscussed", "nonepreviouslydiscussed", "nopriordecision", "noearlierdecisionrecorded",
+		"无", "未讨论过", "此前未讨论过", "无此前决定", "此前没有决定记录", // i18n-ignore: explicit absence of prior decisions
+		"なし", "特になし", "以前の決定なし", "以前の判断は記録されていません": // i18n-ignore: explicit absence of prior decisions
 		return true
 	}
 	return false
@@ -123,6 +129,40 @@ func AskIntent(ix proto.Interaction) Intent {
 }
 
 func (i Intent) Key() string { return i.matter + i.facts }
+
+type roundKey struct{}
+
+// WithRound marks the decisions raised under ctx as round's, for a raiser that counts its own rounds (a scheduled
+// check's no-progress streak).
+func WithRound(ctx context.Context, round string) context.Context {
+	return context.WithValue(ctx, roundKey{}, round)
+}
+
+type scheduledCheckKey struct{}
+
+// WithScheduledCheck marks the progress check a decision came from. raiseScheduledTodo raises its decision through
+// task_review, whose conclusion keeps the schedule's ID on the ask (acceptance.Ask.Check), so the owner's answer goes to
+// the supervisor (checkDecided).
+func WithScheduledCheck(ctx context.Context, schedule, streak string) context.Context {
+	return context.WithValue(WithRound(ctx, streak), scheduledCheckKey{}, schedule)
+}
+
+// ScheduledCheckOf returns the source schedule of a progress-check decision.
+func ScheduledCheckOf(ctx context.Context) string {
+	id, _ := ctx.Value(scheduledCheckKey{}).(string)
+	return id
+}
+
+// In is i raised in its task's rework round rework and in ctx's round (WithRound). The round is one of the facts: a
+// pending card still holds its matter in every round, but a closed card holds back only a repeat from its own round,
+// so the decision after a rework or in a new no-progress streak is raised although it reads the same.
+func (i Intent) In(ctx context.Context, rework int) Intent {
+	round, _ := ctx.Value(roundKey{}).(string)
+	if i.matter != "" && (rework > 0 || round != "") {
+		i.facts = digest([]string{i.facts, strconv.Itoa(rework), round})
+	}
+	return i
+}
 
 // Previous checks the newest matching review. An empty key denotes a legacy review.
 func (i Intent) Previous(key string, closed, now time.Time) (bool, error) {

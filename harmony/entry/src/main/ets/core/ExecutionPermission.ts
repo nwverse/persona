@@ -3,7 +3,7 @@
  * Reuses generated wire types from models/PlanPermissionsWire.ts (schema/wire/plan-permissions.schema.json).
  */
 
-import type { PlanPermissionReview, TaskPermissionPreview } from '../models/PlanPermissionsWire';
+import type { PlanPermissionReview, PlanUnverifiedCause, TaskPermissionPreview } from '../models/PlanPermissionsWire';
 export type { PlanPermissionReview, TaskPermissionPreview };
 
 export const TASK_PLAN_PERMISSION_PREVIEW_FEATURE = 'permissions.task-plan-preview';
@@ -22,6 +22,7 @@ export interface ExecutionPermissionOffer {
   source: string;
   allowedModes: string[];
   reason: string;
+  unverifiedCause?: string;
   workspace: string;
 }
 
@@ -34,6 +35,7 @@ export interface ExecutionPermissionChoice {
   workspace: string;
   allowedModes: string[];
   reason: string;
+  unverifiedCause?: string;
   revision: string;
   canFallbackToDefault: boolean;
   isBlocked: boolean;
@@ -84,6 +86,14 @@ export function parseTaskPermissionPreview(raw: Object | null | undefined): Task
   };
   const reason = str(obj, 'reason');
   if (reason) preview.reason = reason;
+  // Only omission is a legacy preview. Keep even a malformed cause non-confirmable on round trips, and one a newer
+  // server sends as it came: nothing here tells the causes apart but allowsOwnerCause, which asks for one by name.
+  if (obj && Object.keys(obj).includes('unverified_cause')) {
+    preview.unverified_cause = str(obj, 'unverified_cause') as PlanUnverifiedCause;
+  }
+  const unverifiedDetail = str(obj, 'unverified_detail');
+  if (unverifiedDetail) preview.unverified_detail = unverifiedDetail;
+  if (obj && obj['owner_confirmable'] === true && allowsOwnerCause(preview)) preview.owner_confirmable = true;
   const roleId = str(obj, 'role_id');
   if (roleId) preview.role_id = roleId;
   const role = str(obj, 'role');
@@ -118,7 +128,7 @@ export function parseExecutionPermission(raw: Object | null | undefined): Execut
   const revision = str(obj, 'revision');
   const reason = str(obj, 'reason');
   if (!mode && !revision && !reason) return null;
-  return {
+  const offer: ExecutionPermissionOffer = {
     revision,
     roleHandle: str(obj, 'role_handle'),
     roleLabel: str(obj, 'role_label'),
@@ -132,6 +142,9 @@ export function parseExecutionPermission(raw: Object | null | undefined): Execut
     reason,
     workspace: str(obj, 'workspace')
   };
+  const unverifiedCause = str(obj, 'unverified_cause').trim();
+  if (unverifiedCause) offer.unverifiedCause = unverifiedCause;
+  return offer;
 }
 
 export function formatRuntimeLine(machineName: string, host: string, agent: string, launcher: string): string {
@@ -158,7 +171,7 @@ export function resolveExecutionChoice(
   }
   const canFallback = offer.reason === 'unsupported' && uniqueAllowed.length === 1 && uniqueAllowed[0] === 'default';
   const isBlocked = Boolean(offer.reason) && !(canFallback && cleanOverride === 'default');
-  return {
+  const choice: ExecutionPermissionChoice = {
     effectiveMode: effective,
     selectedMode: selected,
     source: offer.source,
@@ -173,10 +186,12 @@ export function resolveExecutionChoice(
     isAdjusted: Boolean(cleanOverride) && cleanOverride !== effective,
     canAdjust: uniqueAllowed.length > 1
   };
+  if (offer.unverifiedCause) choice.unverifiedCause = offer.unverifiedCause;
+  return choice;
 }
 
 export function previewToOffer(preview: TaskPermissionPreview): ExecutionPermissionOffer {
-  return {
+  const offer: ExecutionPermissionOffer = {
     revision: preview.revision,
     roleHandle: preview.role_id ?? '',
     roleLabel: preview.role ?? '',
@@ -190,12 +205,14 @@ export function previewToOffer(preview: TaskPermissionPreview): ExecutionPermiss
     reason: preview.reason ?? '',
     workspace: preview.workspace
   };
+  if (preview.unverified_cause) offer.unverifiedCause = preview.unverified_cause;
+  return offer;
 }
 
 export function planTaskIsDeferred(task: Object | null | undefined): boolean {
   const obj = asRecord(task);
   if (!obj) return false;
-  return obj['permission_deferred'] === true && !str(obj, 'todo_id').trim();
+  return obj['permission_deferred'] === true;
 }
 
 export function planHasDeferredTasks(plan: Object | null | undefined): boolean {
@@ -315,6 +332,7 @@ export function permissionBlockedReasonKey(reason: string): string {
     case 'readonly': return 'perm_reason_readonly';
     case 'unsupported': return 'perm_reason_unsupported';
     case 'blocked_dependency': return 'perm_reason_blocked_dependency';
+    case 'unverified': return 'perm_reason_unverified';
     default: return '';
   }
 }
@@ -360,9 +378,214 @@ export function previewToWireObject(preview: TaskPermissionPreview): Record<stri
     'agent': preview.agent
   };
   if (preview.reason) out['reason'] = preview.reason;
+  if (preview.unverified_cause !== undefined) out['unverified_cause'] = preview.unverified_cause;
+  if (preview.unverified_detail) out['unverified_detail'] = preview.unverified_detail;
+  if (preview.owner_confirmable === true && allowsOwnerCause(preview)) out['owner_confirmable'] = true;
   if (preview.role_id) out['role_id'] = preview.role_id;
   if (preview.role) out['role'] = preview.role;
   if (preview.host) out['host'] = preview.host;
   if (preview.model) out['model'] = preview.model;
   return out;
+}
+
+export interface PlanStartReadiness {
+  readyCount: number;
+  blockedCount: number;
+  confirmedIndices: number[];
+  allBlocked: boolean;
+}
+
+export interface UnverifiedPlanCopy {
+  why: string;
+  next: string;
+  detail?: string;
+}
+
+export function formatPermissionGuidanceText(template: string, machine: string, launcher: string = ''): string {
+  return template
+    .replace('{name}', () => machine)
+    .replace('{machine}', () => machine)
+    .replace('{launcher}', () => launcher);
+}
+
+export function unverifiedPlanCopy(preview: TaskPermissionPreview): UnverifiedPlanCopy {
+  switch (preview.unverified_cause) {
+    case 'agent_unknown':
+      return { why: preview.launcher ? 'perm_agent_unknown_named' : 'perm_agent_unknown', next: 'perm_agent_unknown_next' };
+    case 'computer_offline':
+      return { why: 'perm_computer_offline', next: 'perm_computer_offline_next' };
+    case 'launch_failed': {
+      const detail = (preview.unverified_detail || '').trim();
+      return detail
+        ? { why: 'perm_launch_failed', next: 'perm_launch_failed_next', detail }
+        : { why: 'perm_launch_failed', next: 'perm_launch_failed_next' };
+    }
+    case 'target_unresolved':
+      return { why: 'perm_target_unresolved', next: 'perm_pick_computer_next' };
+    default:
+      return { why: 'perm_reason_unverified', next: 'perm_pick_computer_next' };
+  }
+}
+
+export function unverifiedOfferCopy(offer: ExecutionPermissionOffer): UnverifiedPlanCopy {
+  switch ((offer.unverifiedCause || '').trim()) {
+    case 'agent_unknown':
+      return {
+        why: offer.launcher ? 'perm_agent_unknown_named' : 'perm_agent_unknown',
+        next: 'perm_offer_agent_unknown_next'
+      };
+    case 'agent_settings':
+      return { why: 'perm_offer_agent_settings', next: 'perm_offer_new_task_next' };
+    case 'computer_offline':
+      return { why: 'perm_computer_offline', next: 'perm_offer_offline_next' };
+    case 'launch_failed':
+      return { why: 'perm_launch_failed', next: 'perm_offer_launch_failed_next' };
+    case 'target_unresolved':
+      return { why: 'perm_target_unresolved', next: 'perm_offer_target_next' };
+    case 'card_outdated':
+      return { why: 'perm_offer_outdated', next: 'perm_offer_outdated_next' };
+    default:
+      return { why: 'perm_reason_unverified', next: 'perm_offer_unverified_next' };
+  }
+}
+
+export interface BlockedOfferGuidanceItem {
+  key: string;
+  why: string;
+  next: string;
+  unverified: boolean;
+}
+
+export function formatOfferBlockedGuidance(
+  offer: ExecutionPermissionOffer | null,
+  choice: ExecutionPermissionChoice | null,
+  machineLabel: string,
+  translate: (key: string) => string
+): UnverifiedPlanCopy | null {
+  if (!offer || !choice || !choice.isBlocked) return null;
+  if (choice.reason === 'unverified') {
+    const copy = unverifiedOfferCopy(offer);
+    return {
+      why: formatPermissionGuidanceText(translate(copy.why), machineLabel || offer.machine, offer.launcher),
+      next: translate(copy.next)
+    };
+  }
+  const key = permissionBlockedReasonKey(choice.reason);
+  return key ? { why: translate(key), next: '' } : null;
+}
+
+export function collectBlockedOfferGuidance(
+  options: Object[],
+  resolveMachineLabel: (machine: string) => string,
+  translate: (key: string) => string
+): BlockedOfferGuidanceItem[] {
+  const items: BlockedOfferGuidanceItem[] = [];
+  for (let i = 0; i < options.length; i++) {
+    const opt = asRecord(options[i]);
+    if (!opt) continue;
+    const offer = parseExecutionPermission(opt['execution_permission']);
+    if (!offer) continue;
+    const label = resolveMachineLabel(offer.machine);
+    const choice = resolveExecutionChoice(offer, label || offer.machine);
+    if (!choice.isBlocked) continue;
+    const guidance = formatOfferBlockedGuidance(offer, choice, label || offer.machine, translate);
+    if (!guidance || !guidance.why) continue;
+    items.push({
+      key: 'exec-note:' + String(i) + ':' + str(opt, 'label'),
+      why: guidance.why,
+      next: guidance.next,
+      unverified: choice.reason === 'unverified'
+    });
+  }
+  return items;
+}
+
+function allowsOwnerCause(preview: TaskPermissionPreview): boolean {
+  return !Object.keys(preview).includes('unverified_cause') || preview.unverified_cause === 'agent_unknown';
+}
+
+export function isOwnerConfirmablePreview(preview: TaskPermissionPreview | null | undefined): boolean {
+  if (!preview) return false;
+  if ((preview.reason || '').trim() !== 'unverified') return false;
+  if (preview.owner_confirmable !== true) return false;
+  // Older servers only supplied owner_confirmable. A new cause must explicitly allow it.
+  if (!allowsOwnerCause(preview)) return false;
+  if (!(preview.revision || '').trim()) return false;
+  const requested = (preview.requested || '').trim();
+  if (!requested || requested === 'plan') return false;
+  return true;
+}
+
+export function ownerConfirmModeForRow(preview: TaskPermissionPreview, overrideMode: string = ''): string {
+  const overrideClean = (overrideMode || '').trim();
+  if (overrideClean) return overrideClean;
+  const requestedClean = (preview.requested || '').trim();
+  if (requestedClean) return requestedClean;
+  const effectiveClean = (preview.effective || '').trim();
+  if (effectiveClean) return effectiveClean;
+  return 'default';
+}
+
+export function normalizeConfirmUnverifiedIndices(indices: number[] | null | undefined): number[] {
+  if (!Array.isArray(indices) || indices.length === 0) return [];
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (const raw of indices) {
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isSafeInteger(raw) || raw < 0) continue;
+    if (!seen.has(raw)) {
+      seen.add(raw);
+      out.push(raw);
+    }
+  }
+  out.sort((a: number, b: number) => a - b);
+  return out;
+}
+
+export function ownerConfirmedRowIndices(
+  review: PlanPermissionReview | null | undefined,
+  confirmedByIndex: Record<string, string> | null | undefined
+): number[] {
+  if (!review || !confirmedByIndex || !Array.isArray(review.permissions)) return [];
+  const out: number[] = [];
+  for (let i = 0; i < review.permissions.length; i++) {
+    const p = review.permissions[i];
+    if (!isOwnerConfirmablePreview(p)) continue;
+    if (confirmedByIndex[String(i)] === p.revision) {
+      out.push(i);
+    }
+  }
+  return normalizeConfirmUnverifiedIndices(out);
+}
+
+export function computePlanStartReadiness(
+  review: PlanPermissionReview | null | undefined,
+  taskCount: number,
+  confirmedByIndex: Record<string, string> | null | undefined
+): PlanStartReadiness {
+  let readyCount = 0;
+  let blockedCount = 0;
+  const confirmedIndices: number[] = [];
+  if (review && Array.isArray(review.permissions)) {
+    const limit = Math.min(Math.max(0, taskCount), review.permissions.length);
+    for (let i = 0; i < limit; i++) {
+      const p = review.permissions[i];
+      if (!p.revision && !p.reason && !p.effective) continue;
+      if ((p.reason || '').trim()) {
+        if (isOwnerConfirmablePreview(p) && confirmedByIndex && confirmedByIndex[String(i)] === p.revision) {
+          readyCount++;
+          confirmedIndices.push(i);
+        } else {
+          blockedCount++;
+        }
+      } else {
+        readyCount++;
+      }
+    }
+  }
+  return {
+    readyCount,
+    blockedCount,
+    confirmedIndices: normalizeConfirmUnverifiedIndices(confirmedIndices),
+    allBlocked: readyCount === 0 && blockedCount > 0
+  };
 }

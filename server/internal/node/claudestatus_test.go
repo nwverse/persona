@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,13 +36,13 @@ func TestRestingClaudeHosts(t *testing.T) {
 }
 
 func TestClaudeStatusLiveHosts(t *testing.T) {
-	n := &Node{hosts: host.NewRegistry(), agents: map[string]host.Agent{}}
+	n := &Node{hosts: host.NewRegistry(), panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil)}
 	for _, kind := range []string{host.Herdr, host.HerdrCore, host.Orca, host.Tmux, host.Botmux} {
 		pane, want := kind+":pane", kind+":pane"
 		if kind == host.Botmux {
 			want = ""
 		}
-		n.agents[sidA] = host.Agent{Agent: "claude", AgentStatus: proto.StatusWorking, PaneID: pane}
+		seedLiveAgent(n, sidA, host.Agent{Agent: "claude", AgentStatus: proto.StatusWorking, PaneID: pane})
 		if got := n.livePane(sidA); got != want {
 			t.Errorf("%s live pane: got %q, want %q", kind, got, want)
 		}
@@ -134,9 +136,9 @@ func TestClaudeStatusSessionListHealsStaleBlocked(t *testing.T) {
 		t.Fatalf("fresh Claude transcript must heal stale blocked: %+v", row)
 	}
 	for _, kind := range []string{host.HerdrCore, host.Tmux, host.Botmux} {
-		a := n.agents[sidA]
+		a := n.panes.View().Agent(sidA)
 		a.PaneID = kind + ":pane"
-		n.agents[sidA] = a
+		seedLiveAgent(n, sidA, a)
 		n.hosts = host.NewRegistry(&screenHost{bareHost: bareHost{kind: kind}, screen: boxed("Working")})
 		want := proto.StatusWorking
 		if kind == host.Botmux {
@@ -349,8 +351,8 @@ func TestWatchLiveClearsRetry(t *testing.T) {
 // Retry support keeps the existing watched-session read: one-second cadence, a three-second read timeout, and 60
 // visible lines. It needs no other screen-reading loop.
 func TestWatchLiveRetryKeepsReadBounds(t *testing.T) {
-	if liveEvery() != time.Second || liveReadTimeout != 3*time.Second || liveLines != 60 {
-		t.Fatalf("live bounds: every %v, timeout %v, lines %d", liveEvery(), liveReadTimeout, liveLines)
+	if liveEvery() != time.Second || claude.LiveReadTimeout != 3*time.Second || claude.LiveLines != 60 {
+		t.Fatalf("live bounds: every %v, timeout %v, lines %d", liveEvery(), claude.LiveReadTimeout, claude.LiveLines)
 	}
 	n, f, pushes := liveNode(t, workingClaude(), boxed("✻ API Error · retrying in 1s · attempt 1/10"))
 	f.reset()

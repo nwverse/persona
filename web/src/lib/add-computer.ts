@@ -6,6 +6,7 @@ import { ApiError, errorText } from "./api";
 import { BUILTIN_MANAGER } from "./manager-choice";
 import type { Machine } from "./types";
 import { isPending } from "./computer-reads";
+import { connectionTimedOut } from "./connection-failure";
 
 export { canAddComputer, canConfirmComputer, isPending, MACHINE_TRUST_FEATURE, MACHINES_ADD_FEATURE, neverConnected, pendingToConfirm } from "./computer-reads";
 
@@ -13,6 +14,32 @@ export { canAddComputer, canConfirmComputer, isPending, MACHINE_TRUST_FEATURE, M
 export type ComputerOS = "mac" | "linux" | "windows";
 
 export const COMPUTER_OSES: readonly ComputerOS[] = ["mac", "linux", "windows"];
+
+/** The hub's longest computer name, in characters (docs/protocol/protocol.md "Computer pairing codes"). */
+export const COMPUTER_NAME_MAX = 40;
+
+/** `name`, trimmed, or the first "name 2", "name 3"… no listed computer already has: the hub gives a pending computer
+ *  that has the same name its earlier code again instead of adding a second one, which takes the first one's code away
+ *  (server/internal/hub/machines_add.go), so a second computer of a system must not submit the same default name.
+ *  Names compare trimmed and case-insensitively; numbering cuts the name (never the number) to stay within
+ *  COMPUTER_NAME_MAX. */
+export function uniqueComputerName(name: string, listed: readonly Pick<Machine, "name">[] = []): string {
+  const base = name.trim();
+  const taken = new Set(listed.map((m) => m.name.trim().toLowerCase()));
+  if (!taken.has(base.toLowerCase())) return base;
+  for (let n = 2; ; n++) {
+    const suffix = ` ${n}`;
+    const kept = [...base].slice(0, Math.max(1, COMPUTER_NAME_MAX - [...suffix].length)).join("").trimEnd();
+    const candidate = kept + suffix;
+    if (!taken.has(candidate.toLowerCase())) return candidate;
+  }
+}
+
+/** Friendly localized default computer name for the selected system, so new users can advance without naming first;
+ *  with the computers the list has, the next free one (uniqueComputerName). */
+export function defaultComputerName(os: ComputerOS, listed: readonly Pick<Machine, "name">[] = []): string {
+  return uniqueComputerName(t(`machines-addcomputer.default_name_${os}`), listed);
+}
 
 /** How to build and install Persona Link on a Mac until there is a download (docs/assistant/onboarding.md decision 1). */
 export const PERSONA_LINK_INSTALL_DOC = "https://github.com/nwverse/persona/blob/main/docs/operations/persona-link-install.md";
@@ -127,8 +154,11 @@ export function confirmStage(m: Machine | undefined): AddStage {
 }
 
 /** A machine's error_code (docs/assistant/onboarding.md 5.3) in words; "" for a code this page does not know. */
-export function machineErrorText(code: string | undefined): string {
+export function machineErrorText(code: string | undefined, machine?: Machine): string {
+  if (machine && connectionTimedOut(machine)) return t("node-health.timeout_title");
   switch (code) {
+    case "timeout":
+      return t("node-health.timeout_title");
     case "node_service_down":
       return t("lib-add-computer.code_node_service_down");
     case "link_offline":

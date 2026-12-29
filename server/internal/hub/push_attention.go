@@ -4,13 +4,14 @@ import (
 	"context"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 )
 
 // Attention modes, as the hub delivers pushes in them (#13503, docs/server/server.md "Attention modes"). The mode is the
 // assistant's to keep: the user sets it through the manager's routes, and the manager reports it in its profile
 // (assistantwire.Profile.Attention), which the hub keeps across a restart like the rest of the profile. The hub only
-// reads it when it filters a push: in a mode other than normal the grading filter runs whatever hub.ln_mode says, and
-// assistantwire.DecideAttention says what the mode does to each level. The hub never writes hub.ln_mode for a mode, so
+// reads it when it filters a push: in a mode other than normal the grading filter runs regardless of the switch, and
+// assistantwire.DecideAttention says what the mode does to each level. A mode never writes the switch, so
 // when the mode ends (the hub reads its end itself, Attention.Effective) the switch is what it was.
 
 // attentionMode is the attention mode in the assistant's last profile (nil: normal).
@@ -26,8 +27,8 @@ func (p *Pusher) attentionNow() assistantwire.Attention {
 	return p.attention().Effective(p.now())
 }
 
-// filteringFor reports whether push grading filtering runs for a push owned by manager: an active owner attention
-// mode, the owner's hub.ln_mode / hub.push_grading config, or an active singleton extension layer belonging to manager.
+// filteringFor checks the active attention mode and the owner's grading switch.
+// Extension layers cannot change the switch.
 func (p *Pusher) filteringFor(manager string) bool {
 	if p == nil {
 		return false
@@ -53,14 +54,7 @@ func (p *Pusher) hushRule(rule quietRule) quietRule {
 	return rule
 }
 
-// attentionPush is what the attention filter knows of policy, at level. The track counts only from the manager that
-// reports the mode (the built-in assistant, whose tracks the focus names): another manager could name the track in
-// focus to slip a push past immersive mode, so its pushes carry none.
+// attentionPush delegates to the pure rule beside the grading evaluator.
 func attentionPush(policy pushPolicy, level string) assistantwire.AttentionPush {
-	track := ""
-	if policy.manager == assistantwire.AssistantID {
-		track = policy.track
-	}
-	return assistantwire.AttentionPush{Level: level, Depth: policy.depth, Track: track, MachineID: policy.machineID,
-		SessionID: policy.sessionID, Done: policy.done, System: policy.system}
+	return pushburst.AttentionPush(gradingPolicyOf(policy), level)
 }

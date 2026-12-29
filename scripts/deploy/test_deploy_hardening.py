@@ -40,6 +40,8 @@ class InstallProgramHardeningTests(unittest.TestCase):
         )
         self.adhoc = extract_function(self.source, "adhoc_identifiers")
         self.install = extract_function(self.source, "install_program")
+        self.install_bin = extract_function(self.source, "install_bin")
+        self.install_helper = extract_function(self.source, "install_sandbox_init")
 
     def _setup_workspace(self, tmp):
         root = Path(tmp)
@@ -193,6 +195,155 @@ class InstallProgramHardeningTests(unittest.TestCase):
                         self.assertIn("does not run there", result.stderr)
                         self.assertEqual(target.read_text(encoding="utf-8"), "#!/bin/sh\necho old\n")
                         self.assertEqual(prev.read_text(encoding="utf-8"), "#!/bin/sh\necho rollback\n")
+
+    def test_install_bin_checks_guard_and_candidate_before_replacing_sandbox_init(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, work, state, _ = self._setup_workspace(tmp)
+            # Only the hub identity lookup and the alias step are needed here; the real script reads machine config.
+            (root / "scripts/persona_identity.py").write_text(
+                "import sys\n"
+                "if '--shell' in sys.argv:\n"
+                "    print('_PERSONA_HUB_BIN=\"$PERSONA_HOME/bin/personad\"')\n",
+                encoding="utf-8",
+            )
+            bindir = work / "bin"
+            bindir.mkdir(exist_ok=True)
+            candidate = bindir / "personad-linux-amd64"
+            candidate.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            candidate.chmod(0o755)
+            helper = bindir / "persona-sandbox-init-linux-amd64"
+            new_helper = "#!/bin/sh\nprintf 'new helper\\n'\n"
+            helper.write_text(new_helper, encoding="utf-8")
+            helper.chmod(0o755)
+            installed = state / "bin/persona-sandbox-init"
+            installed.write_text("old helper", encoding="utf-8")
+            installed.chmod(0o755)
+
+            script = (
+                "set -eu\n"
+                "HUB=hub\n"
+                "PERSONA_HUB_SSH=unused\n"
+                "field() {\n"
+                "  case \"$2\" in\n"
+                "    ssh) printf 'unused\\n' ;;\n"
+                "    via) printf '\\n' ;;\n"
+                "  esac\n"
+                "}\n"
+                "is_here() { return 0; }\n"
+                "state_root() { printf '%s' \"$PERSONA_HOME\"; }\n"
+                "restart_resident() { :; }\n"
+                + self.guard
+                + self.install_helper
+                + self.install_bin
+                + "install_bin hub bin/personad-linux-amd64\n"
+            )
+            env = {"PATH": os.environ["PATH"], "HOME": str(root), "PERSONA_HOME": str(state)}
+
+            def run_install():
+                return subprocess.run(
+                    [BASH, "--noprofile", "--norc", "-c", script],
+                    cwd=work, env=env, capture_output=True, text=True, timeout=30,
+                )
+
+            pending = state / "update/pending.json"
+            pending.parent.mkdir(parents=True)
+            pending.write_text("{}", encoding="utf-8")
+            blocked = run_install()
+            self.assertNotEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
+            self.assertIn("Hub update is still pending", blocked.stderr)
+            self.assertEqual(installed.read_text(encoding="utf-8"), "old helper")
+            self.assertFalse((state / "bin/personad.new").exists())
+
+            pending.unlink()
+            allowed = run_install()
+            self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+            self.assertEqual(installed.read_text(encoding="utf-8"), new_helper)
+            self.assertTrue((state / "bin/personad").is_file())
+
+            # A candidate that fails its version check must leave the previous helper in place too.
+            candidate.write_text("#!/bin/sh\necho cannot-run >&2\nexit 126\n", encoding="utf-8")
+            candidate.chmod(0o755)
+            installed.write_text("before version failure", encoding="utf-8")
+            failed = run_install()
+            self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+            self.assertIn("does not run there", failed.stderr)
+            self.assertEqual(installed.read_text(encoding="utf-8"), "before version failure")
+            self.assertFalse((state / "bin/personad.new").exists())
+
+    def test_remote_hub_install_bin_saves_prev_after_mkdir_and_version_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, work, state, _ = self._setup_workspace(tmp)
+            bindir = work / "bin"
+            bindir.mkdir(exist_ok=True)
+            helper = bindir / "persona-sandbox-init-linux-amd64"
+            helper.write_text("#!/bin/sh\n[ \"$1\" = version ] && exit 0\nexit 2\n", encoding="utf-8")
+            helper.chmod(0o755)
+
+            # Case 1: failed candidate version check must not clobber existing personad.prev.
+            (state / "bin/personad").write_text("#!/bin/sh\necho current\n", encoding="utf-8")
+            (state / "bin/personad").chmod(0o755)
+            (state / "bin/personad.prev").write_text("#!/bin/sh\necho rollback\n", encoding="utf-8")
+            (state / "bin/personad.prev").chmod(0o755)
+            bad_candidate = bindir / "personad-linux-amd64"
+            bad_candidate.write_text("#!/bin/sh\necho cannot-run >&2\nexit 126\n", encoding="utf-8")
+            bad_candidate.chmod(0o755)
+
+            script = (
+                "set -eu\n"
+                "HUB=hub\n"
+                "field() {\n"
+                "  case \"$2\" in\n"
+                "    ssh) printf 'mock-host\\n' ;;\n"
+                "    via) printf '\\n' ;;\n"
+                "  esac\n"
+                "}\n"
+                "is_here() { return 1; }\n"
+                "persona_alias_binaries() { python3 ../scripts/persona_identity.py --alias-binaries \"$1\"; }\n"
+                "export -f persona_alias_binaries\n"
+                "remote_state() { bash -c \"$2\"; }\n"
+                + self.guard
+                + self.install_helper
+                + self.install_bin
+                + "install_bin hub bin/personad-linux-amd64\n"
+            )
+            env = {
+                "PATH": os.environ["PATH"],
+                "HOME": str(root),
+                "PERSONA_HOME": str(state),
+                "_PERSONA_HUB_BIN": str(state / "bin/personad"),
+            }
+            failed = subprocess.run(
+                [BASH, "--noprofile", "--norc", "-c", script],
+                cwd=work, env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+            self.assertEqual((state / "bin/personad").read_text(encoding="utf-8"), "#!/bin/sh\necho current\n")
+            self.assertEqual((state / "bin/personad.prev").read_text(encoding="utf-8"), "#!/bin/sh\necho rollback\n")
+            self.assertFalse((state / "bin/personad.new").exists())
+
+            # Case 2: legacy hub binary outside $PERSONA_HOME/bin before $PERSONA_HOME/bin exists.
+            legacy_bin = root / "legacy-bin/jarvisd"
+            legacy_bin.parent.mkdir(parents=True)
+            legacy_bin.write_text("#!/bin/sh\necho legacy-hub\n", encoding="utf-8")
+            legacy_bin.chmod(0o755)
+            fresh_state = root / "fresh state"
+            fresh_state.mkdir()
+            good_candidate = bindir / "personad-linux-amd64"
+            good_candidate.write_text("#!/bin/sh\n[ \"$1\" = version ] && echo v1.0.0 && exit 0\nexit 2\n", encoding="utf-8")
+            good_candidate.chmod(0o755)
+            env_legacy = {
+                "PATH": os.environ["PATH"],
+                "HOME": str(root),
+                "PERSONA_HOME": str(fresh_state),
+                "_PERSONA_HUB_BIN": str(legacy_bin),
+            }
+            migrated = subprocess.run(
+                [BASH, "--noprofile", "--norc", "-c", script],
+                cwd=work, env=env_legacy, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(migrated.returncode, 0, migrated.stdout + migrated.stderr)
+            self.assertEqual((fresh_state / "bin/personad.prev").read_text(encoding="utf-8"), "#!/bin/sh\necho legacy-hub\n")
+            self.assertIn("echo v1.0.0", (fresh_state / "bin/personad").read_text(encoding="utf-8"))
 
 
 class CheckHubUpgradeClientCompatTests(unittest.TestCase):
@@ -435,7 +586,8 @@ class LocalHubDeployTests(unittest.TestCase):
         nodes = self.state / "bin/nodes"
         nodes.mkdir(parents=True)
         for name in ("personad-windows-amd64.exe", "persona-node-windows-arm64",
-                     "persona-link-darwin-arm64", "persona-manager-linux-arm64"):
+                     "persona-link-darwin-arm64", "persona-manager-linux-arm64",
+                     "persona-sandbox-init-linux-arm64"):
             (nodes / name).write_text("old")
             (nodes / (name + ".version")).write_text("old")
         (nodes / "package-manifest.json").write_text("old")
@@ -443,27 +595,34 @@ class LocalHubDeployTests(unittest.TestCase):
         self.env["PERSONA_DEPLOY_PLATFORMS"] = "darwin-arm64"
         err = self.deploy_platforms("--platforms", "linux-amd64", "local-hub")
         self.assertIn("Redeploy cache contains only", err)
-        self.assertEqual(self.builds(), [["linux", "amd64"]] * 5)
-        packages = {p + "-linux-amd64" for p in ("personad", "persona-node", "persona-link", "persona-manager")}
+        self.assertEqual(self.builds(), [["linux", "amd64"]] * 6)
+        packages = {p + "-linux-amd64" for p in
+                    ("personad", "persona-node", "persona-link", "persona-manager", "persona-sandbox-init")}
         self.assertEqual(set(json.loads((nodes / "package-manifest.json").read_text())), packages)
         self.assertEqual({f.name for f in nodes.iterdir()}, packages | {"package-manifest.json", "unrelated"})
+        self.assertFalse((nodes / "persona-sandbox-init-linux-arm64").exists())
+        self.assertFalse((nodes / "persona-sandbox-init-linux-arm64.version").exists())
+        helper = self.state / "bin/persona-sandbox-init"
+        self.assertTrue(helper.is_file())
+        self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(list((self.state / "bin").glob(".persona-sandbox-init.*")), [])
 
     def test_platform_environment_deduplicates_and_includes_windows(self):
         self.env["PERSONA_DEPLOY_PLATFORMS"] = "linux-amd64,windows-arm64,linux-amd64"
         self.deploy_platforms("local-hub")
         self.assertEqual(self.builds().count(["windows", "arm64"]), 2)
-        self.assertEqual(len(self.builds()), 7)
+        self.assertEqual(len(self.builds()), 8)
         self.assertTrue((self.state / "bin/nodes/personad-windows-arm64.exe").is_file())
 
     def test_host_platform(self):
         self.deploy_platforms("--platforms=host", "local-hub")
-        self.assertEqual(self.builds(), [["linux", "amd64"]] * 5)
+        self.assertEqual(self.builds(), [["linux", "amd64"]] * 6)
 
     def test_auto_skips_unreachable_and_requires_a_reachable_target(self):
         self.assertIn("no reachable targets", self.deploy_platforms("--platforms=auto", "asleep", status=2))
         self.assertFalse(self.builds())
         self.assertIn("asleep: unreachable, skipped", self.deploy_platforms("--platforms=auto"))
-        self.assertEqual(self.builds(), [["linux", "amd64"]] * 5)
+        self.assertEqual(self.builds(), [["linux", "amd64"]] * 6)
 
     def test_auto_uses_each_probed_platform_once(self):
         executable(self.commands / "ssh", f"""#!{BASH}
@@ -475,9 +634,9 @@ esac
 """)
         machines = [{"id": name, "ssh": name} for name in ("first", "second")]
         self.deploy_platforms("--platforms", "auto", "first", "second", "local-hub", extra=machines)
-        self.assertEqual(self.builds().count(["linux", "arm64"]), 4)
-        self.assertEqual(self.builds().count(["linux", "amd64"]), 5)
-        self.assertEqual(len(self.builds()), 9)
+        self.assertEqual(self.builds().count(["linux", "arm64"]), 5)
+        self.assertEqual(self.builds().count(["linux", "amd64"]), 6)
+        self.assertEqual(len(self.builds()), 11)
 
     def test_invalid_or_excluded_platform_stops_before_build_or_install(self):
         for value in ("linux-amd64,bogus", "linux-amd64,", "", "linux-amd64 darwin-arm64"):
@@ -630,7 +789,7 @@ esac
         self.assertEqual(result.returncode, 0, result.stdout + "\n" + result.stderr)
         self.assertNotIn("unexpected ssh call", result.stderr)
 
-        self.assertEqual(len(self.builds()), 21)  # 20 packages plus the hub program
+        self.assertEqual(len(self.builds()), 23)  # 22 packages plus the hub program
         self.assertEqual({tuple(pair) for pair in self.builds()},
                          {(system, arch) for system in ("linux", "darwin", "windows") for arch in ("amd64", "arm64")})
 
@@ -693,7 +852,7 @@ esac
         lines = self.calls.read_text(encoding="utf-8").splitlines()
         self.assertIn("npm: offsets True", lines)
         builds = [line.split()[1:] for line in lines if line.startswith("build:")]
-        self.assertEqual(len(builds), 23)  # the 21 of a full deploy, then the hub platform's personad and manager again
+        self.assertEqual(len(builds), 25)  # the 23 of a full deploy, then the hub platform's personad and manager again
         self.assertEqual(sorted(builds[-2:]), [["darwin", "arm64", "persona-manager-darwin-arm64", "True"],
                                                ["darwin", "arm64", "personad-darwin-arm64", "True"]])
         self.assertEqual({b[3] for b in builds[:-2]}, {"False"})
@@ -903,8 +1062,8 @@ esac
                 self.assertEqual(result.returncode, 0, result.stdout + "\n" + result.stderr)
                 self.assertIn("web: skipped (--skip-web)", result.stdout)
                 self.assertEqual((existing_web / "index.html").read_text(encoding="utf-8"), "existing web kept")
-                self.assertEqual(len(self.builds()), 5)  # 4 host packages plus staged persona-hub
-                for name in ("personad", "persona-hub", "persona-manager"):
+                self.assertEqual(len(self.builds()), 6)  # 5 Linux programs plus staged persona-hub
+                for name in ("personad", "persona-hub", "persona-manager", "persona-sandbox-init"):
                     self.assertTrue((self.state / "bin" / name).is_file(), name)
 
     def test_skip_web_refuses_web_target_and_invalid_env(self):
@@ -927,6 +1086,93 @@ esac
         )
         self.assertEqual(res_env.returncode, 2, res_env.stdout + "\n" + res_env.stderr)
         self.assertIn("PERSONA_DEPLOY_SKIP_WEB", res_env.stderr)
+
+    def _prepare_reused_dist(self):
+        dist = self.repo / "web/dist"
+        (dist / "assets").mkdir(parents=True, exist_ok=True)
+        (dist / "index.html").write_text("prebuilt web", encoding="utf-8")
+        (dist / "assets/app-v1.js").write_text("console.log(1)", encoding="utf-8")
+        # npm must never run when the existing dist is reused.
+        executable(self.commands / "npm", f"#!{BASH}\necho 'npm should not run' >&2\nexit 88\n")
+
+    def test_reuse_dist_flag_uses_existing_dist_without_npm_build(self):
+        self._prepare_reused_dist()
+        result = subprocess.run(
+            [BASH, str(self.repo / "scripts/deploy/deploy.sh"), "web", "--reuse-dist"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=DEPLOY_TIMEOUT,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + "\n" + result.stderr)
+        self.assertIn("reused web/dist", result.stdout)
+        self.assertNotIn("built web", result.stdout)
+        self.assertEqual((self.state / "web/index.html").read_text(encoding="utf-8"), "prebuilt web")
+
+    def test_reuse_dist_env_uses_existing_dist_without_npm_build(self):
+        self._prepare_reused_dist()
+        env = dict(self.env, PERSONA_DEPLOY_REUSE_DIST="1")
+        result = subprocess.run(
+            [BASH, str(self.repo / "scripts/deploy/deploy.sh"), "web"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=DEPLOY_TIMEOUT,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + "\n" + result.stderr)
+        self.assertIn("reused web/dist", result.stdout)
+        self.assertEqual((self.state / "web/index.html").read_text(encoding="utf-8"), "prebuilt web")
+
+    def test_reuse_dist_skips_offset_and_sourcemap_preparation(self):
+        # A hub deploy with --reuse-dist must not pass offsets/sourcemaps to npm and must not relink the manager.
+        self._prepare_reused_dist()
+        config = Path(self.env["PERSONA_CONFIG"])
+        data = json.loads(config.read_text(encoding="utf-8"))
+        data["machines"][0].update(os="linux", arch="amd64")
+        config.write_text(json.dumps(data), encoding="utf-8")
+        result = subprocess.run(
+            [BASH, str(self.repo / "scripts/deploy/deploy.sh"), "--admin-access", "lan",
+             "--platforms=host", "--reuse-dist", "local-hub"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=DEPLOY_TIMEOUT,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + "\n" + result.stderr)
+        self.assertIn("reused web/dist", result.stdout)
+        self.assertNotIn("relinked personad and persona-manager", result.stdout + result.stderr)
+
+    def test_invalid_reuse_dist_env_is_rejected(self):
+        result = subprocess.run(
+            [BASH, str(self.repo / "scripts/deploy/deploy.sh"), "web"],
+            env=dict(self.env, PERSONA_DEPLOY_REUSE_DIST="yes"),
+            capture_output=True,
+            text=True,
+            timeout=DEPLOY_TIMEOUT,
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + "\n" + result.stderr)
+        self.assertIn("PERSONA_DEPLOY_REUSE_DIST must be 0 or 1", result.stderr)
+
+    def test_reuse_dist_without_index_fails_fast(self):
+        result = subprocess.run(
+            [BASH, str(self.repo / "scripts/deploy/deploy.sh"), "web", "--reuse-dist"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=DEPLOY_TIMEOUT,
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + "\n" + result.stderr)
+        self.assertIn("web/dist/index.html", result.stderr)
+        self.assertFalse((self.state / "web").exists())
+
+    def test_help_documents_reuse_dist(self):
+        result = subprocess.run(
+            [BASH, str(self.repo / "scripts/deploy/deploy.sh"), "--help"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--reuse-dist", result.stdout)
+        self.assertIn("PERSONA_DEPLOY_REUSE_DIST=1", result.stdout)
 
     def test_go_jobs_validation_and_serial_mode(self):
         for bad in ("0", "-2", "abc"):
@@ -953,7 +1199,7 @@ esac
             timeout=DEPLOY_TIMEOUT,
         )
         self.assertEqual(res_serial.returncode, 0, res_serial.stdout + "\n" + res_serial.stderr)
-        self.assertEqual(len(self.builds()), 5)
+        self.assertEqual(len(self.builds()), 6)
 
     def test_parallel_go_build_failure_reports_target_and_aborts_before_install(self):
         config = Path(self.env["PERSONA_CONFIG"])

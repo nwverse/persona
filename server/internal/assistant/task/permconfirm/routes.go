@@ -20,6 +20,7 @@ type planStartInput[T any] struct {
 	ScheduleGrant       bool                                  `json:"schedule_grant"`
 	Permissions         []assistantwire.TaskPermissionPreview `json:"permissions"`
 	StartReadyOnly      bool                                  `json:"start_ready_only"`
+	ConfirmUnverified   []int                                 `json:"confirm_unverified"` // rows the owner starts although unverified (OwnerConfirmedSource)
 }
 
 type planPermissionErrorBody struct {
@@ -100,7 +101,7 @@ func HandleStart[T any](
 	if in.ScheduleGrant {
 		ctx = schedule.ScheduleGranting(ctx)
 	}
-	out, err := run(ctx, r.PathValue("id"), in.Tasks, in.Remember, in.SkipIndices, in.AllowOverlapIndices, in.Permissions, in.StartReadyOnly)
+	out, err := run(ctx, r.PathValue("id"), in.Tasks, in.Remember, in.SkipIndices, in.AllowOverlapIndices, MarkOwnerConfirmed(in.Permissions, in.ConfirmUnverified), in.StartReadyOnly)
 	if err != nil {
 		if review, conflict := ConflictReview(err); conflict {
 			writeConflictBody(w, planPermissionErrorBody{
@@ -128,15 +129,4 @@ type planStartResponse struct {
 // NewPlanStartResponse builds the typed plan start HTTP response body.
 func NewPlanStartResponse(plan any, autoCovered bool, message string, warnings []string) any {
 	return planStartResponse{Plan: plan, AutoCovered: autoCovered, Message: message, Warnings: warnings}
-}
-
-// RetrySavePlan retries an optimistic plan merge step up to attempts times.
-func RetrySavePlan(attempts int, step func() (bool, error)) (bool, error) {
-	for range attempts {
-		saved, err := step()
-		if err != nil || saved {
-			return saved, err
-		}
-	}
-	return false, nil
 }

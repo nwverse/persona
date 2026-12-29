@@ -59,7 +59,10 @@ type Component struct {
 	hideAgentIntroAt atomic.Int64
 	localKeepSeen    atomic.Bool
 	keepSeenLoaded   atomic.Bool
-	sharedKeepSeen   atomic.Int32                                     // 0=unset (use local), 1=false, 2=true
+	sharedKeepSeen   atomic.Int32 // 0=unset (use local), 1=false, 2=true
+	localHideDisp    atomic.Bool
+	hideDispLoaded   atomic.Bool
+	sharedHideDisp   atomic.Int32                                     // 0=unset (use local), 1=false, 2=true
 	localPolicy      atomic.Pointer[fleetinventory.UnreadQuietPolicy] // local fallback, warmed on reconnect
 	sharedPolicy     atomic.Pointer[fleetinventory.UnreadQuietPolicy] // nil on the manager that owns display settings
 	backgroundMu     sync.Mutex                                       // serialize startup reads and explicit writes
@@ -69,6 +72,12 @@ type Component struct {
 	promotedRetrying atomic.Bool
 	promotedRetryAt  atomic.Int64 // UnixNano cooldown for retryPromotedLoad
 	promotedFailOpen atomic.Bool  // an unloaded snapshot answered promoted: the list told may change once loaded
+
+	snoozeWriteMu  sync.Mutex
+	snoozeSnap     atomic.Pointer[map[string]snoozeEntry] // nil until loaded when Store() != nil
+	snoozeRetrying atomic.Bool
+	snoozeRetryAt  atomic.Int64 // UnixNano cooldown for retrySnoozeLoad
+	snoozeRev      atomic.Uint64
 
 	deliveryMu sync.Mutex
 	deliveries atomic.Pointer[deliveryVersions]

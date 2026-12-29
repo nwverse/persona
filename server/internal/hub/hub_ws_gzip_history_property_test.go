@@ -31,7 +31,7 @@ import (
 func BenchmarkSocketFrameMeter(b *testing.B) {
 	h := &Hub{logger: log.New(io.Discard, "", 0)}
 	c := &client{hub: h, device: "sample-device", meta: clientMeta{Platform: "iOS-App"}}
-	c.startSocketTraffic()
+	c.startSocketTraffic(false)
 	b.Cleanup(func() { c.rotateSocketTraffic(time.Now(), true); h.flushTraffic(time.Now(), true) })
 	for b.Loop() {
 		if c.meter != nil {
@@ -160,7 +160,7 @@ func TestHubWSHistoryHeartbeat(t *testing.T) {
 func TestHubWSHistoryMeter(t *testing.T) {
 	h := &Hub{logger: log.New(io.Discard, "", 0)}
 	c := &client{hub: h, device: "fixture"}
-	c.startSocketTraffic()
+	c.startSocketTraffic(false)
 	now := time.Now()
 	var workers sync.WaitGroup
 	for i, d := range []*socketFrameDirection{&c.meter.read, &c.meter.written} {
@@ -185,6 +185,9 @@ func TestHubWSHistoryMeter(t *testing.T) {
 	for k, row := range h.traffic.rows {
 		if k.identity != trafficIdentity(c.device) || row.maxBytes > row.bytes || row.count == 0 {
 			t.Fatalf("invalid bucket %+v: %+v", k, row)
+		}
+		if k.event != "websocket_frame" { // the socket's compression row (startSocketTraffic) is no frame
+			continue
 		}
 		i := 0
 		if k.action == "written" {
@@ -523,11 +526,11 @@ func TestHubWSHistoryProxyPorts(t *testing.T) {
 // complete replay and a large pending snapshot before orderly shutdown joins it.
 func TestHubWSHistoryResumeBurstAndShutdown(t *testing.T) {
 	h, srv := bodyHub(t)
-	h.reported.interactions = map[string]proto.Interaction{}
+	seedCards := make([]proto.Interaction, 0, 570)
 	for i := range 570 {
-		id := strconv.Itoa(i)
-		h.reported.interactions[id] = proto.Interaction{ID: id}
+		seedCards = append(seedCards, proto.Interaction{ID: strconv.Itoa(i)})
 	}
+	replacePending(h, "", seedCards)
 	h.events = newEventLog()
 	for range 300 {
 		h.events.add([]byte(`{"type":"notice"}`), false, time.Now())

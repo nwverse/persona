@@ -31,6 +31,7 @@ PACKAGES = {
     "PersonaSSH": {"path": "Packages/PersonaSSH"},
     "PersonaKit": {"path": "Packages/PersonaKit"},
     "PersonaWire": {"path": "Packages/PersonaWire"},
+    "PersonaClientInfo": {"path": "Packages/PersonaClientInfo"},
     "PersonaCore": {"path": "Packages/PersonaCore"},
     "PersonaTerminalVT": {"path": "Packages/PersonaTerminalVT"},
     "PersonaScreenKit": {"path": "Packages/PersonaScreenKit"},
@@ -65,7 +66,8 @@ SOURCES = {
             "Shared/Design/Palette.swift", "Shared/Design/IslandMetrics.swift", "Shared/HubNaming.swift",
             "Shared/ExtensionUIContext.swift", "Shared/ExtensionSystemAPI.swift", "Shared/ExtensionSystemLink.swift",
             "Shared/ExtensionSurfaceStore.swift", "Shared/ExtensionSurfaceClient.swift",
-            "Shared/RequestClientMetadata.swift", "Shared/ExtensionSurfaceEntities.swift",
+            "Shared/ExtensionQuickActionClient.swift",
+            "Shared/ExtensionSurfaceEntities.swift",
             "Shared/ExtensionSurfaceView.swift", "Shared/ExtensionSystemWidget.swift",
             "Shared/Design/ExtensionSurfaceTokens.swift", "Shared/Design/PersonaFace.swift", "Shared/HomeWidgets",
             # The Home Screen and Live Activity recording allowance is part of the real widget target (#15214).
@@ -87,6 +89,7 @@ DEPENDENCIES = {
         {"target": "PersonaShare"},
         {"sdk": "LiveCommunicationKit.framework", "weak": True},
         {"package": "PersonaWire"},
+        {"package": "PersonaClientInfo"},
         {"target": "PersonaWidgets"},
         {"target": "PersonaNotify"},
         *({"package": name} for name in (
@@ -103,6 +106,7 @@ DEPENDENCIES = {
     ],
     "PersonaTests": [
         {"package": "PersonaWire"},
+        {"package": "PersonaClientInfo"},
         {"package": "PersonaModuleAPI"},
         {"package": "PersonaNavigationSchedules"},
         {"package": "PersonaIntegrations"},
@@ -115,7 +119,7 @@ DEPENDENCIES = {
         {"package": "PersonaCore", "product": "PersonaCoreTestSupport"},
         {"package": "PersonaTerminalVT"},
     ],
-    "PersonaWidgets": [{"package": "PersonaWire"}],
+    "PersonaWidgets": [{"package": "PersonaWire"}, {"package": "PersonaClientInfo"}],
     "PersonaNotify": [{"package": "PersonaWire"}],
 }
 OFFLINE_ACTION = {

@@ -18,7 +18,8 @@ test('both sidebar editors and the model sheet expose localized actions, selecti
   const arrows = component('LayoutMoveButtons');
   for (const entry of [settings, component('NavigationOrderSheet')]) assert.match(entry, /SidebarLayoutSettings\(\{/);
   assert.match(sidebar, /this\.pageList\(this\.rows\.omitted, true\)/);
-  assert.match(sidebar, /key === 'settings'[\s\S]+else if \(this\.model\.supportsSidebarVisibility\(\)/);
+  assert.match(sidebar, /this\.model\.supportsSidebarVisibility\(\) && this\.model\.viewerRole === 'full'/);
+  assert.match(sidebar, /\.id\('navigation\.visibility\.reset'\)/);
   assert.match(sidebar, /accessibilityText\(tr\(omitted \? 'navigation_restore_named' : 'navigation_hide_named'\)/);
   assert.match(arrows, /accessibilityText\(tr\(up \? 'navigation_move_up' : 'navigation_move_down'\)/);
   assert.match(settings, /accessibilitySelected\(\(this\.pendingStyle \?\? this\.modelStyle\?\.variant\) === variant\)/);
@@ -79,7 +80,7 @@ test('the compact picker shortens the label but still announces the current mode
   const methods = ['level', 'modelLabel', 'description'].map(name => member(chip, 'private ' + name + '('));
   const Picker = new Function('tr', stripTypeScriptTypes('class Picker {\n' + methods.join('\n') + '\n}') + '\nreturn Picker;')(
     key => key === 'model' ? 'Model' : key);
-  const picker = Object.assign(new Picker(), { modes: {
+  const picker = Object.assign(new Picker(), { queueNote: () => '', modes: {
     modelName: () => 'Sample model', currentEffort: () => 'high', pendingEffort: () => 'medium',
     pendingSwitch: () => undefined, usesAssistantPicker: () => false, usesLauncherDefault: () => false,
   } });
@@ -96,6 +97,8 @@ test('the compact picker shortens the label but still announces the current mode
   picker.compact = true;
   assert.deepEqual(display(), ['Model', '']);
   assert.equal(picker.description(), 'Model Sample model high pending medium');
+  picker.queueNote = () => 'After this reply: Next';
+  assert.equal(picker.description(), 'Model Sample model high pending medium After this reply: Next');
   picker.compact = false;
   picker.modes.modelName = () => '';
   assert.equal(display()[0], '');

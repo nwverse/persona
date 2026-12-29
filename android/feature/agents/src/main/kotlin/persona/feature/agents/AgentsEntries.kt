@@ -35,6 +35,7 @@ import persona.core.navigation.Navigator
 import persona.core.navigation.NewAgentRoute
 import persona.core.navigation.PersonalTodoDetailRoute
 import persona.core.navigation.PersonalTodosRoute
+import persona.core.navigation.PersonalCalendarRoute
 import persona.core.navigation.TodoDetailRoute
 import persona.core.navigation.TodosRoute
 import persona.core.navigation.NewTodoRoute
@@ -132,6 +133,9 @@ fun EntryProviderScope<NavKey>.agentsEntries(
             dependenciesOverride = dependenciesOverride,
         )
     }
+    entry<PersonalCalendarRoute> {
+        TasksKernelPersonalListHost(navigator, dependenciesOverride, openCalendar = true)
+    }
     entry<PersonalTodosRoute> {
         TasksKernelPersonalListHost(navigator = navigator, dependenciesOverride = dependenciesOverride)
     }
@@ -200,15 +204,17 @@ fun AgentsListHost(
         val operations = LocalAgentsOperations.current
         val tasksStore = dependencies.tasks() ?: wiring.tasks
         val assistant = persona.core.designsystem.currentAssistant()
+        val botsShown = persona.core.moduleapi.rememberSecondaryPlacement(persona.core.moduleapi.SecondaryPlacementRegion.AgentsDirectory)
+            .pinned(persona.core.moduleapi.SecondaryAction.DirectoryBots)
         val appBuild = remember(context) {
             runCatching { context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode }.getOrDefault(1L)
         }
         val model = viewModel(viewModelStoreOwner = owner, key = "agents:${wiring.scope}:${operations?.operations?.scope.orEmpty()}") {
             AgentsViewModel(dependencies.sessions(), dependencies.interactions(), dependencies.connection(), dependencies.sender(), dependencies.preferences(), operations, wiring.mainSender,
                 wiring.scope.ifEmpty { operations?.operations?.scope.orEmpty() }, renamer, tasksStore, hubUpdates = dependencies.hubUpdates(), appBuild = appBuild, machineManagement = dependencies.machines(),
-                hubGroups = dependencies.groups(), listContext = kotlinx.coroutines.Dispatchers.Default, archiveService = wiring.archives,
+                hubGroups = dependencies.groups(), listContext = kotlinx.coroutines.Dispatchers.Default, archiveService = wiring.archives, botService = wiring.bots,
                 listAdapter = dependencies.listAdapter(), visibleChat = dependencies.visibleChat(), heldChat = dependencies.heldChat(),
-                finishedChat = dependencies.finishedChat())
+                finishedChat = dependencies.finishedChat(), initialBotsShown = botsShown)
                 .also { it.machine(initialMachine); it.show(assistant) }
         }
         val source = LocalAgentsDraftSource.current

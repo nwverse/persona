@@ -1,3 +1,5 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -76,7 +79,7 @@ func benchNode(t *testing.T, claudes int) (*Node, *fakeHerdr, host.Host, *orcaHo
 	o := orcarttest.New(t)
 	procs := &fakeProcs{}
 	oh := newOrcaHost(&orcart.Client{MetaPath: o.MetaPath})
-	oh.scan = func() (map[string][]orcaProc, error) {
+	oh.scan = func() (map[string][]orca.Proc, error) {
 		time.Sleep(benchOrcaScan)
 		return procs.scan()
 	}
@@ -85,7 +88,7 @@ func benchNode(t *testing.T, claudes int) (*Node, *fakeHerdr, host.Host, *orcaHo
 		handle, tab, pid := fmt.Sprintf("term_%d", i+1), fmt.Sprintf("tab%d", i+1), 4201+i
 		terms = append(terms, orcaTerm(handle, tab, "leaf1", "claude"))
 		rows = append(rows, orcarttest.Agent(tab+":leaf1", "claude", "done"))
-		procs.set(tab+":leaf1", orcaProc{pid: pid, agent: "claude"})
+		procs.set(tab+":leaf1", orca.NewProc(pid, "claude", "", time.Time{}, ""))
 		writeClaudePID(t, home, pid, sid)
 		writeTranscript(t, home, orcaCwd, sid, time.Now().Add(-time.Minute), `{"type":"custom-title","customTitle":"x"}`)
 	}
@@ -109,13 +112,6 @@ func dueLooks(n *Node, kind string) {
 			n.panePIDs[p] = c
 		}
 	}
-}
-
-// staleScan makes Orca's last process scan older than orcaProcsMaxAge: the next lookup scans.
-func staleScan(oh *orcaHost) {
-	oh.mu.Lock()
-	oh.procsAt = time.Now().Add(-time.Minute)
-	oh.mu.Unlock()
 }
 
 // PERSONA_BENCH_ENGINEHOSTS=1 measures what enabling Orca beside herdr costs herdr (#5816), on fakes: first the live

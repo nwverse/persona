@@ -9,6 +9,8 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -40,10 +42,14 @@ func TestGraceEndedReconnectCarriesWithdrawnReason(t *testing.T) {
 	ft := newFleetTest(t)
 	ix := proto.Interaction{ID: "ix_grace_reason", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission,
 		Resumable: true, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour)}
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), graceEnded: true}
-	ft.s.fleet.mu.Lock()
-	ft.s.ixMapLocked()[ix.ID] = p
-	ft.s.fleet.mu.Unlock()
+	// Its grace period ran out, and that end is still being written.
+	ending := make(chan struct{})
+	ft.s.fleet.cards.RegisterOutlasting(cardbook.NewDraft(ix, time.Now()), cardbook.NewGrace(time.Millisecond, func(*cardbook.Card, proto.Interaction) { close(ending) }))
+	select {
+	case <-ending:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the grace period did not end")
+	}
 	r, err := ft.s.waitInteraction(t.Context(), ix)
 	if err != nil || !r.Dismiss || r.Reason != proto.DismissedWithdrawn {
 		t.Fatalf("grace-ended reconnect = %+v, %v; want withdrawn reason", r, err)
@@ -61,8 +67,8 @@ type ownerActionAttributionStore struct {
 // It keeps the plan history and feed conversations production code finds by type assertion, which an ambiguous
 // selector would drop without a compile error.
 var (
-	_ planExecutionHistoryStore = (*ownerActionAttributionStore)(nil)
-	_ feedConversationStore     = (*ownerActionAttributionStore)(nil)
+	_ func(*ownerActionAttributionStore, context.Context, time.Time) ([]db.TaskPlanRow, error) = (*ownerActionAttributionStore).TaskPlansMadeSince
+	_ feedConversationStore                                                                    = (*ownerActionAttributionStore)(nil)
 )
 
 func (st *ownerActionAttributionStore) Setting(ctx context.Context, key string, out any) (bool, error) {
@@ -94,13 +100,13 @@ func TestOwnerActionCompletionKeepsDeviceAttribution(t *testing.T) {
 	batch := createOwnerTestBatch(t, book, `{"body":"device attribution"}`)
 	ix := ownerReplyBatchIX(batch)
 	putOwnerReplyPending(s, ix)
-	allow := true
+	no := false
 	ctx := db.WithEndedBy(context.Background(), db.EndedByDevice)
-	if err := s.resolveApprovedAt(ctx, ix.ID, proto.Resolution{Allow: &allow}, nil, nil); err != nil {
+	if err := s.resolveApprovedAt(ctx, ix.ID, proto.Resolution{Allow: &no, Message: "use another file"}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := st.endedAs(ix.ID); got != db.EndedByDevice {
-		t.Fatalf("owner-action completion recorded ended_by %q, want %q", got, db.EndedByDevice)
+	if _, o, e := st.InteractionOutcome(ctx, ix.ID); st.endedAs(ix.ID) != db.EndedByDevice || e != nil || o == nil || o.Message != "use another file" {
+		t.Fatalf("ended_by=%q outcome=%+v err=%v", st.endedAs(ix.ID), o, e)
 	}
 }
 
@@ -128,9 +134,7 @@ func TestCodexScreenReplacementRecordsCleared(t *testing.T) {
 	if err := ft.st.InsertInteraction(t.Context(), old); err != nil {
 		t.Fatal(err)
 	}
-	ft.s.fleet.mu.Lock()
-	ft.s.ixMapLocked()[old.ID] = &pending{ix: old, done: make(chan proto.Resolution, 1)}
-	ft.s.fleet.mu.Unlock()
+	pendCard(ft.s, cardbooktest.Card{Ix: old})
 	replacement := proto.Interaction{ID: "ix_codex_replacement", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, OutwardWrite: true, CreatedAt: time.Now().UTC()}
 	raw, err := json.Marshal(map[string]any{"interactions": []proto.Interaction{replacement}})
 	if err != nil {
@@ -170,7 +174,7 @@ func TestRecoveredApprovalWithoutLiveCardRecordsCleared(t *testing.T) {
 	entry := putTerminalOccurrenceJournal(t, ft, ix, "cancelled", approvalRestartCancelledText)
 	st := &restoreMem{fleetMem: ft.st}
 	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-	if err := restarted.finishRecoveredApproval(entry); err != nil {
+	if err := restarted.approvals.FinishRecoveredEntry(resolvePortFor(restarted), entry); err != nil {
 		t.Fatal(err)
 	}
 	if got := st.endedAs(ix.ID); got != db.EndedByCleared {
@@ -195,7 +199,7 @@ func TestRecoveredTerminalApprovalKeepsOutcomeAttribution(t *testing.T) {
 			entry := putTerminalOccurrenceJournal(t, ft, ix, tc.status, "The retained terminal outcome is delivered after restart.")
 			st := &restoreMem{fleetMem: ft.st}
 			restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-			if err := restarted.finishRecoveredApproval(entry); err != nil {
+			if err := restarted.approvals.FinishRecoveredEntry(resolvePortFor(restarted), entry); err != nil {
 				t.Fatal(err)
 			}
 			if got := st.endedAs(ix.ID); got != tc.wantBy {
@@ -225,27 +229,23 @@ func TestRecoveredLivePreparedApprovalRecordsCleared(t *testing.T) {
 	preparedTestConversation(ft)
 	ix := detachedTestCard("ix_recovery_live_prepared_attribution")
 	done := startPreparedInteraction(t, ft, ix, approvalops.Operation{})
-	ft.s.fleet.mu.Lock()
-	p := ft.s.fleet.interactions[ix.ID]
-	if p != nil {
-		ix = p.ix
-	}
-	ft.s.fleet.mu.Unlock()
-	if p == nil {
+	live, ok := ft.s.fleet.cards.View(ix.ID)
+	if !ok {
 		t.Fatal("live prepared card was not registered")
 	}
-	if err := ft.s.approvalJournalStarted(context.Background(), ix); err != nil {
+	ix = live.Ix()
+	if err := ft.s.approvals.Started(journalPort(ft.s), context.Background(), ix); err != nil {
 		t.Fatal(err)
 	}
 	// Use the unfinished journal written by the real prepared-card entry point.
 	// Writing a second entry directly to the store after that entry point has
 	// loaded the journal cache would make recovery return "not found" without
 	// exercising either the live card or its terminal history write.
-	entry, found, err := ft.s.approvalJournalRecord(context.Background(), ix)
+	entry, found, err := ft.s.approvals.Record(journalPort(ft.s), context.Background(), ix)
 	if err != nil || !found {
 		t.Fatalf("live prepared journal = found %v, %v", found, err)
 	}
-	if err := ft.s.finishRecoveredApproval(entry); err != nil {
+	if err := ft.s.approvals.FinishRecoveredEntry(resolvePortFor(ft.s), entry); err != nil {
 		t.Fatal(err)
 	}
 	if got := st.endedAs(ix.ID); got != db.EndedByCleared {

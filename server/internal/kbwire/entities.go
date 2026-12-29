@@ -21,8 +21,13 @@ type DayMessage struct {
 	Authored        proto.SentAuthored    `json:"authored,omitempty"`
 	ToneCard        proto.ToneCardID      `json:"tone_card,omitempty"`
 	ToneCardVersion proto.ToneCardVersion `json:"tone_card_version,omitempty"`
-	N               int                   `json:"n"`
-	Text            string                `json:"text"`
+	// AuthorType is the verified author class of the archived record (human, bot, app, agent_on_behalf).
+	// "human" identifies a human account, not necessarily the owner (in shared threads, issues, or PRs it may be
+	// another person). agent_on_behalf is set only when the platform's own sent-as-user ledger recorded the action.
+	// When sent_origin is not "available", owner-account records omit author_type rather than claiming "human". Empty means unknown.
+	AuthorType SourceAuthorType `json:"author_type,omitempty"`
+	N          int              `json:"n"`
+	Text       string           `json:"text"`
 }
 
 // Detail is everything about one entity: its metadata, compressed context, a project's timeline, a chat's latest text.
@@ -37,6 +42,8 @@ type Detail struct {
 	ProjectMode string            `json:"project_mode,omitempty"`
 	Freshness   *ProjectFreshness `json:"freshness,omitempty"`
 	Sources     []ProjectSource   `json:"sources,omitempty"`
+	// SummaryPolicy is omitted when project summaries update automatically.
+	SummaryPolicy string `json:"summary_policy,omitempty"`
 	// Links are the linked projects, chats and people, named and ranked.
 	Links []Entry `json:"links,omitempty"`
 	// Removed: the links the user removed by hand (meta's excluded), named as Links are; automatic organizing leaves
@@ -244,6 +251,7 @@ type Entry struct {
 	Category            string            `json:"category,omitempty"`
 	Sensitive           bool              `json:"sensitive,omitempty"`
 	Extra               string            `json:"extra,omitempty"` // projects: short / long · status; chats: dm / group…
+	ProjectStatus       ProjectStatus     `json:"-"`               // Internal tool filtering only.
 	ProjectMode         string            `json:"project_mode,omitempty"`
 	Freshness           *ProjectFreshness `json:"freshness,omitempty"`
 	Sources             []ProjectSource   `json:"sources,omitempty"`
@@ -258,8 +266,68 @@ type Entry struct {
 	// MeetingID is a recording's imported meeting (#8872): the id of the meetings item it overlaps, as the meetings list
 	// has it, so a Meetings list shows the two as one row. Absent on other kinds, before a match, and from a hub before it.
 	MeetingID string `json:"meeting_id,omitempty"`
+	// StartAt and EndAt carry an event's or recording's clock span when known (omitted for undated entries).
+	StartAt time.Time `json:"start_at,omitzero"`
+	EndAt   time.Time `json:"end_at,omitzero"`
+	// Duration is a recording's length in seconds when known.
+	Duration float64 `json:"duration,omitempty"`
+	// URL is a validated http(s) link for an event list entry (unsafe schemes omitted).
+	URL string `json:"url,omitempty"`
+	// Where is an event's location or calendar origin when known.
+	Where string `json:"where,omitempty"`
+	// MeetingRef is the calendar event or imported meeting a recording matched (r.Meeting, else r.ImportedMeeting).
+	MeetingRef *EntryRef `json:"meeting_ref,omitempty"`
+	// MinutesState is a recording's minutes lifecycle ("pending", "ready", "failed"); absent when not applicable.
+	MinutesState MinutesState `json:"minutes_state,omitempty"`
 	// Paused: as Detail.Paused, on a recording's list entry.
 	Paused string `json:"paused,omitempty"`
+}
+
+// MinutesState is a recording's minutes lifecycle in list entries.
+type MinutesState string
+
+const (
+	MinutesStatePending MinutesState = "pending"
+	MinutesStateReady   MinutesState = "ready"
+	MinutesStateFailed  MinutesState = "failed"
+)
+
+// Valid reports whether s is a known minutes lifecycle state.
+func (s MinutesState) Valid() bool {
+	switch s {
+	case MinutesStatePending, MinutesStateReady, MinutesStateFailed:
+		return true
+	}
+	return false
+}
+
+// EntryRefKind is a referenced knowledge-base entity's kind ("events", "meetings", "recordings").
+type EntryRefKind string
+
+const (
+	EntryRefKindEvents     EntryRefKind = "events"
+	EntryRefKindMeetings   EntryRefKind = "meetings"
+	EntryRefKindRecordings EntryRefKind = "recordings"
+)
+
+// Valid reports whether k is a known referenced entity kind.
+func (k EntryRefKind) Valid() bool {
+	switch k {
+	case EntryRefKindEvents, EntryRefKindMeetings, EntryRefKindRecordings:
+		return true
+	}
+	return false
+}
+
+// EntryRefID is a referenced knowledge-base entity's identifier.
+type EntryRefID string
+
+// EntryRef links one list entry to another knowledge-base entity (for example, a recording to its matched
+// calendar event or imported meeting).
+type EntryRef struct {
+	Kind EntryRefKind `json:"kind"`
+	ID   EntryRefID   `json:"id"`
+	Name string       `json:"name,omitempty"`
 }
 
 // ErrNotFound: the knowledge base has no such entry. ErrReadOnly: it was opened read-only. The knowledge base returns
@@ -276,4 +344,21 @@ func TaggingFieldLocked(t *Tagging, field string) bool {
 		return true
 	}
 	return t.Locked && (field == "importance" || field == "relevance" || field == "tags")
+}
+
+// ToolSearchEvidence carries only the ranked, visible lines and any fallback notices.
+type ToolSearchEvidence struct {
+	Hits             []SearchCitation
+	Fallback, Hybrid bool
+	SkippedExtraDirs int
+}
+
+type SearchCitation struct {
+	Path    string        `json:"path"`
+	Kind    CitationKind  `json:"kind,omitempty"`
+	ID      EntryRefID    `json:"id,omitempty"`
+	Start   int           `json:"start_line"`
+	End     int           `json:"end_line"`
+	Snippet string        `json:"snippet"`
+	Layer   CitationLayer `json:"layer"`
 }

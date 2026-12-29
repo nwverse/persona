@@ -10,10 +10,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec"
-	"github.com/nwverse/persona/server/internal/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -41,7 +42,7 @@ import (
 //
 // Only text goes over: a message with photos is refused (switch_unsupported) and the switch waits, rather than the
 // photos being lost on the way. Effort is the one picked only (the engines' levels differ); the permission mode goes
-// where the other engine has it (plan, and bypassPermissions to Codex).
+// where the other engine has it (plan, and bypassPermissions between Claude Code and Codex).
 
 // engineSwitchBudget bounds a switch to the other engine from the first Ctrl+C on: up to three starts where the
 // launcher switch has two (the parked session, a fresh one, the agent back on its own launcher), each within
@@ -50,7 +51,7 @@ import (
 // apply_switch (switchSendWait, 8 minutes).
 const engineSwitchBudget = switchBudget + 30*time.Second
 
-// engineHistoryKey carries the conversation's earlier stretches into the start a switch makes (withEngineHistory): the
+// engineHistoryKey carries the conversation's earlier stretches into the start a switch makes (modelswitch.WithEngineHistory): the
 // start writes them on the new session's record (control.go, codex_start.go), so the list never shows the session
 // started and the one it continues as two rows.
 type engineHistoryKey struct{}
@@ -327,6 +328,7 @@ func (n *Node) carryOutEngine(ctx context.Context, c *engineCarry) (string, erro
 		}
 	}
 	c.legs = append(slices.Clone(p.legs), proto.EngineLeg{SessionID: legID, Agent: p.from, Until: time.Now().UTC()})
+	n.switches().carrying(c.id, legID)
 	n.logf("session %s: switching from %s (launcher %s) to %s (launcher %s, model %q) in %s", c.id, engineName(p.from), p.own,
 		engineName(p.to), c.ps.Launcher, p.model, a.PaneID)
 	if quit, err := n.quitAgent(ctx, c.id, a.PaneID); err != nil || !quit {
@@ -339,7 +341,7 @@ func (n *Node) carryOutEngine(ctx context.Context, c *engineCarry) (string, erro
 	}
 	n.carryTodo(ctx, h, ref, a)
 	if p.parked != "" {
-		id, err := n.startEngine(ctx, c, &pendingHandoff{Text: c.delta, From: p.from, To: p.to, Model: p.model, Resumed: true}, shells, dir)
+		id, err := n.startEngine(ctx, c, &recordwire.Handoff{Text: c.delta, From: p.from, To: p.to, Model: p.model, Resumed: true}, shells, dir)
 		if err == nil {
 			return id, nil
 		}
@@ -353,13 +355,13 @@ func (n *Node) carryOutEngine(ctx context.Context, c *engineCarry) (string, erro
 				engineName(p.to), err), nil)
 		}
 	}
-	fresh := &pendingHandoff{Text: c.full, From: p.from, To: p.to, Model: p.model}
+	fresh := &recordwire.Handoff{Text: c.full, From: p.from, To: p.to, Model: p.model}
 	id, startErr := n.startEngine(ctx, c, fresh, shells, dir)
 	if startErr == nil {
 		return id, nil
 	}
 	if maybeDelivered(startErr) {
-		return n.unconfirmedSwitch(ctx, c, id, fresh.message(c.text), startErr)
+		return n.unconfirmedSwitch(ctx, c, id, modelswitch.HandoffMessage(fresh.Text, fresh.From, fresh.To, fresh.Model, fresh.Resumed, c.text), startErr)
 	}
 	n.logf("session %s: %s did not come up on launcher %s: %v", c.id, engineName(p.to), c.ps.Launcher, startErr)
 	err = c.backErr
@@ -385,15 +387,15 @@ func (n *Node) carryOutEngine(ctx context.Context, c *engineCarry) (string, erro
 // switch comes back to out; one that may have it (unconfirmedStart) keeps what the start wrote. A claude that came up
 // behind a dialog of its own has its first message held back (firstPrompt): the handoff waits on its record for the
 // next message sent to it (PendingHandoff, send.go), so the words the user sends again do not go without it.
-func (n *Node) startEngine(ctx context.Context, c *engineCarry, h *pendingHandoff, shells []string, dir string) (string, error) {
+func (n *Node) startEngine(ctx context.Context, c *engineCarry, h *recordwire.Handoff, shells []string, dir string) (string, error) {
 	p, ps := c.plan, c.ps
-	prompt := h.message(c.text)
+	prompt := modelswitch.HandoffMessage(h.Text, h.From, h.To, h.Model, h.Resumed, c.text)
 	cwd := p.cwd
 	if h.Resumed {
 		cwd = p.parkedCwd
 	}
 	// The conversation's history goes on the new record (control.go, codex_start.go).
-	sctx, cancel := switchStartCtx(withEngineHistory(ctx, c.legs), p.a, p.h, p.ref, shells, dir, cwd)
+	sctx, cancel := switchStartCtx(modelswitch.WithEngineHistory(ctx, c.legs), p.a, p.h, p.ref, shells, dir, cwd)
 	defer cancel()
 	began := time.Now()
 	id, err := p.parked, error(nil)
@@ -408,7 +410,7 @@ func (n *Node) startEngine(ctx context.Context, c *engineCarry, h *pendingHandof
 		resumeConv := ""
 		exec := fresh
 		if h.Resumed {
-			resumeConv = strings.TrimPrefix(p.parked, agyAgent+"-")
+			resumeConv = modelswitch.AgyResumeConversation(p.parked)
 			exec = p.resume
 		}
 		var s *proto.Session
@@ -428,14 +430,14 @@ func (n *Node) startEngine(ctx context.Context, c *engineCarry, h *pendingHandof
 		id = newUUID()
 		_, err = n.start(sctx, cwd, ps.Launcher, prompt, "", p.a.WorkspaceID, c.mode, ps.Effort, "", id, "claude", fresh)
 		if err != nil && !maybeDelivered(err) {
-			n.state.setEngineHistory(id, nil)
+			n.state.transferEngineHistory(id, nil)
 		}
 	}
 	if err == nil && p.to == "claude" && n.firstPromptHeldBack(id, began) {
 		n.logf("session %s: its first message was held back by a dialog: the handoff waits for the next message", id)
 		held := *h
 		held.At = began.UTC()
-		n.state.update(id, func(v *sessionState) bool { v.PendingHandoff = &held; return true })
+		n.state.holdHandoff(id, held)
 	}
 	return id, err
 }
@@ -552,21 +554,16 @@ var lateCodexWait = 5 * time.Minute
 // watchLateCodex keeps looking, in the background for lateCodexWait at most, for the thread of the fresh Codex a switch
 // started with prompt in its pane but did not see come up. Meanwhile the pane is no longer bound to the session
 // switched away from (its row would show the Codex, and a message to it be typed into it) and no other thread is
-// guessed for it (codexStarting). The thread, once it shows, is bound to the pane and takes the conversation
+// guessed for it (ReleaseForStart). The thread, once it shows, is bound to the pane and takes the conversation
 // (engineSwitched); a pane back at its shell (the Codex exited) ends the look.
 func (n *Node) watchLateCodex(c *engineCarry, prompt string) {
 	p := c.plan
 	pane := p.a.PaneID
 	began := c.legs[len(c.legs)-1].Until // before the start: its thread began after it
-	n.mu.Lock()
-	if n.panes[pane] == c.id {
-		delete(n.panes, pane)
-	}
-	if n.codexStarting == nil {
-		n.codexStarting = map[string]bool{}
-	}
-	n.codexStarting[pane] = true
-	n.mu.Unlock()
+	opening := n.panes.ReleaseForStart(n.paneGrants(), pane, c.id)
+	// The switch is dropped (applyEngineSwitch), yet a thread may still come: listed as waiting, a row of its own if need be.
+	looked := n.switches().looking(proto.Session{SessionID: c.id, Cwd: p.cwd, Launcher: p.own, Agent: p.from, Status: proto.StatusOffline,
+		StartedByPersona: c.had, UpdatedAt: time.Now().UTC(), WorkspaceID: p.a.WorkspaceID, SessionPending: &proto.SessionPending{PendingSwitch: new(c.ps)}}, c.legs[len(c.legs)-1].SessionID)
 	n.state.update(c.id, func(v *sessionState) bool {
 		if v.Pane != pane {
 			return false
@@ -577,12 +574,7 @@ func (n *Node) watchLateCodex(c *engineCarry, prompt string) {
 	n.firstWait.Add(1)
 	go func() {
 		defer n.firstWait.Done()
-		defer func() {
-			n.mu.Lock()
-			delete(n.codexStarting, pane)
-			n.mu.Unlock()
-			n.notifySessions()
-		}()
+		defer func() { n.panes.EndStarting(opening); looked(); n.notifySessions() }()
 		ctx, cancel := context.WithTimeout(context.Background(), lateCodexWait)
 		defer cancel()
 		for ctx.Err() == nil && !n.paneAtShell(ctx, pane) {
@@ -617,7 +609,7 @@ func (n *Node) resumeParkedCodex(ctx context.Context, c *engineCarry, prompt str
 	prev, had := n.state.get(id)
 	argv = codexTaskArgs(argv, codexKeptTaskInstructions(prev))
 	if had {
-		n.state.setEngineHistory(id, c.legs) // before it shows in the pane: one row for the conversation from then on
+		n.state.transferEngineHistory(id, c.legs) // before it shows in the pane: one row for the conversation from then on
 	}
 	err = n.resumeCodex(ctx, launch, id, sessionState{Cwd: p.parkedCwd, Launcher: ps.Launcher, AppMode: c.mode}, argv, prompt, p.a.WorkspaceID, "")
 	if err != nil {
@@ -627,15 +619,7 @@ func (n *Node) resumeParkedCodex(ctx context.Context, c *engineCarry, prompt str
 		return err
 	}
 	codexResumes.Delete(id)
-	st := sessionState{Pane: p.a.PaneID, Launcher: ps.Launcher, Cwd: p.parkedCwd, StartedAt: time.Now().UTC(), Model: p.resume.Model,
-		ModelEffort: p.resume.Effort, EngineHistory: c.legs, DispatchReadonly: c.prev.DispatchReadonly || prev.DispatchReadonly, TaskInstructions: prev.TaskInstructions, TaskInstructionChannel: prev.TaskInstructionChannel}
-	if had && !prev.StartedAt.IsZero() {
-		st.StartedAt = prev.StartedAt
-	}
-	if c.mode == "plan" {
-		st.AppMode = c.mode
-	}
-	n.state.put(id, st)
+	n.state.recordSwitchStart(c, id, p.parkedCwd, p.resume.Model, p.resume.Effort, c.mode, nil, prev, had)
 	return nil
 }
 
@@ -720,39 +704,23 @@ func (n *Node) engineSwitched(ctx context.Context, c *engineCarry, newID string)
 // found after the user took that session up again, watchLateCodex).
 func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID string, old bool) {
 	p := c.plan
-	recorded := n.state.update(newID, func(v *sessionState) bool {
-		v.EngineHistory, v.PendingSwitch, v.DispatchReadonly = slices.Clone(c.legs), nil, v.DispatchReadonly || c.prev.DispatchReadonly
-		if p.to == "codex" && c.ps.Model != "" && v.Model == "" {
-			v.Model = c.ps.Model // what a Resume of it runs (resumeOtherWith)
-		}
-		if p.to == "codex" && v.ModelEffort == "" {
-			v.ModelEffort = p.fresh.Effort
-		}
-		return true
-	})
+	recorded := n.state.settleEngineSwitchTarget(c, newID)
 	if !recorded {
 		// A session Persona has no record of (a parked Codex thread started elsewhere, a late thread): one now, or the
 		// conversation's chain would end at the session switched away from and both be rows.
-		st := sessionState{Pane: p.a.PaneID, Launcher: c.ps.Launcher, Cwd: p.cwd, StartedAt: time.Now().UTC(), EngineHistory: slices.Clone(c.legs), DispatchReadonly: c.prev.DispatchReadonly}
+		cwd := p.cwd
 		if newID == p.parked {
-			st.Cwd = p.parkedCwd
+			cwd = p.parkedCwd
 		}
+		model, effort, mode := "", "", ""
 		if p.to == "codex" {
-			st.Model, st.ModelEffort = c.ps.Model, p.fresh.Effort
-			if c.mode == "plan" {
-				st.AppMode = c.mode
-			}
+			model, effort, mode = c.ps.Model, p.fresh.Effort, c.mode
 		}
-		n.state.put(newID, st)
+		n.state.recordSwitchStart(c, newID, cwd, model, effort, mode,
+			proto.MergeBoundaryConstraints(n.sessionBoundaryConstraints(newID), c.prev.BoundaryConstraints), sessionState{}, false)
 	}
 	if newID != c.id && old {
-		n.state.update(c.id, func(v *sessionState) bool {
-			v.EngineHistory, v.PendingSwitch, v.PendingHandoff = nil, nil, nil
-			if v.Pane == p.a.PaneID {
-				v.Pane = "" // the pane is the new session's: a reload binds it to that one only
-			}
-			return true
-		})
+		n.state.releaseEngineSession(c.id, p.a.PaneID)
 	}
 	if old {
 		n.switches().setPending(c.id, nil)
@@ -762,14 +730,7 @@ func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID strin
 		if p.from == agyAgent && c.agyConv != "" {
 			legID := agyAgent + "-" + c.agyConv
 			if _, exists := n.state.get(legID); !exists {
-				n.state.put(legID, sessionState{
-					Launcher:    p.own,
-					Cwd:         p.cwd,
-					Model:       c.prev.Model,
-					ModelEffort: c.prev.ModelEffort,
-					AppMode:     c.prev.AppMode,
-					StartedAt:   c.prev.StartedAt,
-				})
+				n.state.rememberAgySwitchLeg(c, legID)
 			}
 		}
 	}
@@ -777,7 +738,7 @@ func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID strin
 		n.noteSwitchedModel(newID, c.ps)
 	}
 	n.mu.Lock()
-	mark := n.personaTabLocked(p.a)
+	mark := n.personaTabLocked(n.panes.View(), p.a)
 	n.mu.Unlock()
 	if mark == c.id {
 		if launch, ok := p.h.(host.Launcher); ok {
@@ -785,36 +746,6 @@ func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID strin
 		}
 	}
 	n.notifySessions()
-}
-
-// pendingHandoff is a handoff of a switch to the other engine (sessionState.PendingHandoff when it waits for the next
-// message): its text, the engines, the model it names and whether the session was resumed (handoffMessage).
-type pendingHandoff struct {
-	Text    string `json:"text"`
-	From    string `json:"from"`
-	To      string `json:"to"`
-	Model   string `json:"model,omitempty"`
-	Resumed bool   `json:"resumed,omitempty"`
-	// At is when the start that held its first message back began: a message the session got since (typed at the
-	// computer, or one sent before whose arrival was not confirmed) went without it, or with it, and the handoff is
-	// dropped then rather than put in front again (send.go).
-	At time.Time `json:"at"`
-}
-
-// dropHandoff clears session id's pending handoff (h: only that one; nil: any).
-func (n *Node) dropHandoff(id string, h *pendingHandoff) {
-	n.state.update(id, func(v *sessionState) bool {
-		if v.PendingHandoff == nil || h != nil && v.PendingHandoff != h {
-			return false
-		}
-		v.PendingHandoff = nil
-		return true
-	})
-}
-
-// message is the handoff's block with message after it.
-func (h *pendingHandoff) message(message string) string {
-	return handoffMessage(h.Text, h.From, h.To, h.Model, h.Resumed, message)
 }
 
 // codexMessageMayHaveGone says, after a Codex start or resume in a switch's pane did not answer with its thread,
@@ -895,7 +826,7 @@ const stretchGrace = 2 * time.Minute
 
 // --- modelswitch compatibility aliases ---
 // Compact compatibility aliases for the engine/launcher rule core sunk into
-// agentexec/modelswitch. The node root keeps the shell/process helpers and the
+// node/agentexec/modelswitch. The node root keeps the shell/process helpers and the
 // Node orchestration; these names preserve every existing call site and the
 // white-box test surface without copying the implementations back.
 var (
@@ -907,7 +838,6 @@ var (
 	switchUnderWay    = modelswitch.SwitchUnderWay
 	asSwitchError     = modelswitch.AsSwitchError
 	absConfigDir      = modelswitch.AbsConfigDir
-	parkedRow         = modelswitch.ParkedRow
 	joinStretches     = modelswitch.JoinStretches
 	engineName        = modelswitch.EngineName
 	handoffSpans      = modelswitch.HandoffSpans
@@ -918,12 +848,6 @@ var (
 func unconfirmedStart(err error) error {
 	return modelswitch.UnconfirmedStart(err, deliveredUnknown)
 }
-
-func withEngineHistory(ctx context.Context, legs []proto.EngineLeg) context.Context {
-	return modelswitch.WithEngineHistory(ctx, legs)
-}
-
-func withCdFirst(ctx context.Context) context.Context { return modelswitch.WithCdFirst(ctx) }
 
 // cdThen keeps the root-owned PowerShell/OS shell quoting.
 func cdThen(dir, cmd string, shells ...string) string {
@@ -1059,9 +983,7 @@ func (a *planHostAdapter) AgyPresence(dir, conversation string) (gone, held bool
 		return true, false
 	}
 	root.Close()
-	a.n.mu.Lock()
-	claimed := a.n.agyConversationClaimedElsewhereLocked("", conversation)
-	a.n.mu.Unlock()
+	claimed := a.n.panes.View().AgyClaimedElsewhere("", conversation)
 	return false, claimed || agyPresenceHeld(dir, conversation)
 }
 func (a *planHostAdapter) AgyPaneStartModel(ctx context.Context, launcher, model, effort string) (string, error) {

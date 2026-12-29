@@ -12,16 +12,13 @@ import (
 	"time"
 )
 
-func askUserDecisionClass(whyOwner, ownerAction string) proto.DecisionClass {
-	return cardpolicy.AskUserDecisionClass(whyOwner, ownerAction)
-}
 func questionOwnerSource(ix proto.Interaction) string {
 	return cardpolicy.QuestionOwnerSource(ix)
 }
 
 // internalCard admits only decisions within the supervisor's authority. A source
 func (s *Service) internalCard(ix proto.Interaction) bool {
-	if secretOrForm(ix) || ix.Private || ix.OutwardWrite || ix.DecisionClass.Valid() || ix.OwnerProposal || ix.ApprovalBatchID != "" {
+	if secretOrForm(ix) || ix.Private || ix.OutwardWrite || ix.DecisionClass.Valid() || ix.OwnerProposal || ix.ApprovalBatchID != "" || ix.Reversible != nil && !*ix.Reversible {
 		return false
 	}
 	src := s.inputCardSource(ix, false)
@@ -39,7 +36,7 @@ func (s *Service) internalCard(ix proto.Interaction) bool {
 		// Only the owned-Agent path opts in, after the track boundary was checked.
 		return ix.ToolName == "agent_send"
 	}
-	if ix.Kind == proto.IxScreen && (!supervisedScreen(ix) || userScreen(ix) != "") {
+	if ix.Kind == proto.IxScreen && (!supervisedScreen(ix) || s.userScreenFor(context.Background(), ix) != "") {
 		return false
 	}
 	if ix.Kind == proto.IxPermission && userApproval(ix) != "" {
@@ -232,89 +229,28 @@ func (s *Service) inboxRouteFacts(ctx context.Context, ix proto.Interaction, own
 // backgroundStartCooldown bounds cold starts after failure so a card burst does not start one per card; a var for tests.
 var backgroundStartCooldown = 10 * time.Second
 
-type backgroundStartCall struct {
-	done chan struct{}
-	id   string
-	err  error
-}
-
-// resolveBackgroundReviewer reuses a healthy configured reviewer or starts a replacement; concurrent starts share one flight.
-func (s *Service) resolveBackgroundReviewer(ctx context.Context, sourceID string) (id, machine string, ok bool) {
-	s.background.mu.Lock()
-	cfg := s.settings(ctx)
-	home := s.canonical(cfg.MachineID)
-	oldBG := cfg.BackgroundSupervisor // a replaced reviewer's id: its cards/queues must migrate
-	s.background.mu.Unlock()
-	probeID := cfg.BackgroundSupervisor
-	available := probeID != "" && probeID != sourceID && s.backgroundReviewerAvailable(ctx, cfg, probeID)
-	if err := ctx.Err(); err != nil { // cancellation during the probe wins even if it succeeded
-		return "", home, false
+// Internal cards and ordinary supervision share the same health probe, start and replacement.
+func (s *Service) resolveBackgroundReviewer(ctx context.Context, sourceID string) (string, string, bool) {
+	snapshot := func() (string, func() bool) {
+		cfg := s.settings(ctx)
+		id := cfg.BackgroundSupervisor
+		return id, func() bool { return id != "" && id != sourceID && s.backgroundReviewerAvailable(ctx, cfg, id) }
 	}
-	s.background.mu.Lock()
-	live := s.settings(ctx)
-	if live.BackgroundSupervisor != "" && live.BackgroundSupervisor != sourceID && live.BackgroundSupervisor != oldBG {
-		s.background.mu.Unlock()
-		healthy := s.backgroundReviewerAvailable(ctx, live, live.BackgroundSupervisor)
-		if healthy && ctx.Err() == nil {
-			return live.BackgroundSupervisor, s.canonical(cmp.Or(live.BackgroundSupervisorMachineID, live.MachineID)), true
-		}
-		s.background.mu.Lock()
-	}
-	if err := ctx.Err(); err != nil {
-		s.background.mu.Unlock()
-		return "", home, false
-	}
-	if available && (live.BackgroundSupervisor == probeID || live.BackgroundSupervisor == "" || live.BackgroundSupervisor == sourceID) {
-		s.background.mu.Unlock()
-		return probeID, s.canonical(cmp.Or(cfg.BackgroundSupervisorMachineID, cfg.MachineID)), true
-	}
-	if !s.background.lastStartFail.IsZero() && time.Since(s.background.lastStartFail) < backgroundStartCooldown {
-		s.background.mu.Unlock()
-		return "", home, false
-	}
-	if flight := s.background.startFlight; flight != nil {
-		s.background.mu.Unlock()
-		select {
-		case <-flight.done:
-		case <-ctx.Done():
-			return "", home, false
-		}
-		return s.backgroundReviewerResult(flight, sourceID, home)
-	}
-	flight := &backgroundStartCall{done: make(chan struct{})}
-	s.background.startFlight = flight
-	s.background.mu.Unlock()
-	// Start off the caller ctx but with a detached bounded timeout: a cancelling caller stops waiting, not the shared attempt.
-	go func() {
-		started, err := s.startBackground(context.Background())
-		s.background.mu.Lock()
-		flight.id, flight.err = started, err
-		s.background.startFlight = nil
+	start := func(old string) (string, error) {
+		id, err := s.startBackground(context.Background())
 		if err != nil {
-			s.background.lastStartFail = time.Now()
+			s.logf("supervise: background reviewer start failed, keeping pending work: %v", err)
+		} else if old != "" && old != id && old != s.settings(context.Background()).Main {
+			s.migrateReplacedBackground(context.Background(), old)
 		}
-		s.background.mu.Unlock()
-		// A replacement retires oldBG: migrate its pending cards/queues to Main before waiters observe the new reviewer.
-		if err == nil && oldBG != "" && oldBG != started && oldBG != cfg.Main {
-			s.migrateReplacedBackground(context.Background(), oldBG)
-		}
-		close(flight.done)
-	}()
-	select {
-	case <-flight.done:
-	case <-ctx.Done():
-		return "", home, false
+		return id, err
 	}
-	return s.backgroundReviewerResult(flight, sourceID, home)
-}
-
-// backgroundReviewerResult maps a shared start flight to the result, re-reading the machine after success.
-func (s *Service) backgroundReviewerResult(flight *backgroundStartCall, sourceID, home string) (string, string, bool) {
-	if !cardpolicy.BackgroundStartSucceeded(flight.err, flight.id, sourceID) {
-		return "", home, false
-	}
+	id, err := s.background.ResolveReviewer(ctx, backgroundStartCooldown, snapshot, start)
 	cfg := s.settings(context.Background())
-	return flight.id, s.canonical(cmp.Or(cfg.BackgroundSupervisorMachineID, cfg.MachineID)), true
+	if !cardpolicy.BackgroundStartSucceeded(err, id, sourceID) || cfg.BackgroundSupervisor != id {
+		return "", s.canonical(cfg.MachineID), false
+	}
+	return id, s.canonical(cmp.Or(cfg.BackgroundSupervisorMachineID, cfg.MachineID)), true
 }
 
 // migrateReplacedBackground moves every card/queue still bound to a reviewer that a replacement just retired to Main,
@@ -323,7 +259,7 @@ func (s *Service) migrateReplacedBackground(ctx context.Context, oldBG string) {
 		return
 	}
 	// Concrete retirement evidence for the evidence-only backstop sweep.
-	s.background.markBackgroundRetired(oldBG)
+	s.background.MarkRetired(oldBG)
 	b := &s.supervise
 	b.dedupMu.Lock()
 	defer b.dedupMu.Unlock()
@@ -349,22 +285,17 @@ func (s *Service) reconcileStaleBackgroundRungs(ctx context.Context, cfg Setting
 		}
 		stale[id] = true
 	}
-	for _, id := range s.background.backgroundRetiredIDs() {
+	for _, id := range s.background.RetiredIDs() {
 		add(id)
 	}
-	// An explicit outgrown mark (rounds.outgrown) is retirement evidence too.
-	for _, id := range s.background.backgroundOutgrownIDs() {
+	// An explicit outgrown mark (background.Book.Outgrown) is retirement evidence too.
+	for _, id := range s.background.OutgrownIDs() {
 		add(id)
 	}
 	// The outgrown retirement reservation (relayBook.replacing[id] > 0) is concrete evidence too.
-	r := &s.relays
-	r.mu.Lock()
-	for id, n := range r.replacing {
-		if n > 0 {
-			add(id)
-		}
+	for _, id := range s.relays.replacingRefs().Keys() {
+		add(id)
 	}
-	r.mu.Unlock()
 	for old := range stale {
 		if s.supervisionRoleOf(ctx, old).IsLeader() {
 			continue

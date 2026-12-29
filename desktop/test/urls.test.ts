@@ -2,7 +2,8 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { externalBrowserURL, allowHubPermission, hubRoute, inHub, LINK_TEXT_CARRY_MAX, parseDeepLink, parseHubAddress } from "../src/urls.js";
+import { isHubAdmin } from "../src/hub-links.js";
+import { externalBrowserURL, allowHubPermission, hubRoute, inHub, LINK_TEXT_CARRY_MAX, parseDeepLink, parseHubAddress, TEMPLATE_CARRY_MAX } from "../src/urls.js";
 
 test("hub session permissions scope media, local fonts and clipboard writes to the configured hub main document", () => {
   const rootHub = parseHubAddress("https://hub.example/");
@@ -101,6 +102,42 @@ test("a link's prefilled text goes on only to a Persona conversation's page, bou
   assert.equal(parseDeepLink("persona://open/persona?text=two words"), undefined);
 });
 
+test("template deep links carry a bounded template parameter only to Settings (#16772)", () => {
+  assert.deepEqual(parseDeepLink("persona://template?template=default"), {
+    kind: "open",
+    url: "persona://template?template=default",
+    route: "/settings?tab=general&template=default",
+  });
+  assert.equal(
+    parseDeepLink("persona://template?template=eyJwZXJzb25hX3RlbXBsYXRlIjoxfQ&token=secret")?.route,
+    "/settings?tab=general&template=eyJwZXJzb25hX3RlbXBsYXRlIjoxfQ",
+  );
+  assert.equal(
+    parseDeepLink("persona://open/settings?tab=general&template=default&token=secret")?.route,
+    "/settings?tab=general&template=default",
+  );
+  assert.equal(
+    parseDeepLink("persona://open?route=%2Fsettings%3Ftab%3Dgeneral%26template%3Ddefault")?.route,
+    "/settings?tab=general&template=default",
+  );
+  // Only one template parameter is forwarded; other pages drop it.
+  assert.equal(parseDeepLink("persona://open/settings?tab=general&template=one&template=two")?.route, "/settings?tab=general&template=one");
+  assert.equal(parseDeepLink("persona://open/agents?template=default")?.route, "/agents");
+  assert.equal(parseDeepLink("persona://open/persona?template=default")?.route, "/persona");
+  // Bounded payload length on both forms.
+  assert.equal(
+    parseDeepLink(`persona://open/settings?tab=general&template=${"a".repeat(TEMPLATE_CARRY_MAX)}`)?.route,
+    `/settings?tab=general&template=${"a".repeat(TEMPLATE_CARRY_MAX)}`,
+  );
+  assert.equal(
+    parseDeepLink(`persona://open/settings?tab=general&template=${"a".repeat(TEMPLATE_CARRY_MAX + 1)}`)?.route,
+    "/settings?tab=general",
+  );
+  assert.equal(parseDeepLink(`persona://template?template=${"a".repeat(TEMPLATE_CARRY_MAX + 1)}`), undefined);
+  assert.equal(parseDeepLink("persona://template"), undefined);
+  assert.equal(parseDeepLink("persona://template/extra?template=default"), undefined);
+});
+
 test("hubRoute preserves query strings, parseDeepLink handles slash/query open forms, and inHub rejects credentials", () => {
   const rootHub = parseHubAddress("https://hub.example/");
   const subpathHub = parseHubAddress("https://hub.example/persona");
@@ -144,3 +181,137 @@ test("parseHubAddress supports schemeless host:port, inHub matches slashless sub
   }
 });
 
+test("parseHubAddress and externalBrowserURL reject port 0, bare fragments, and empty userinfo authority", () => {
+  for (const bad of [
+    "https://hub.example:0/",
+    "hub.example:0",
+    "https://hub.example/#",
+    "https://hub.example/persona#",
+    "https://@hub.example/",
+    "@hub.example",
+  ]) {
+    assert.throws(() => parseHubAddress(bad), bad);
+  }
+  assert.equal(externalBrowserURL("https://@example.com/a"), undefined);
+  assert.equal(externalBrowserURL("https://example.com:0/a"), undefined);
+});
+
+test("parseDeepLink accepts mixed-case non-special hosts and rejects bare fragments and empty authority markers", () => {
+  assert.deepEqual(parseDeepLink("persona://OPEN/inbox/i-1?manager=m2"), {
+    kind: "open",
+    url: "persona://OPEN/inbox/i-1?manager=m2",
+    route: "/inbox/i-1?manager=m2",
+  });
+  assert.equal(parseDeepLink("PERSONA://PAIR?token=temporary")?.kind, "pair-app");
+  assert.equal(parseDeepLink("JARVIS://LINK?url=https%3A%2F%2Fhub.example")?.kind, "pair-link");
+  assert.deepEqual(parseDeepLink("persona://TEMPLATE?template=default"), {
+    kind: "open",
+    url: "persona://TEMPLATE?template=default",
+    route: "/settings?tab=general&template=default",
+  });
+
+  for (const bad of [
+    "persona://open/inbox#",
+    "persona://pair?token=abc#",
+    "persona://link?url=https%3A%2F%2Fhub.example#",
+    "persona://@open/inbox",
+    "persona://open:/inbox",
+  ]) {
+    assert.equal(parseDeepLink(bad), undefined, bad);
+  }
+});
+
+test("inHub blocks percent-encoded traversal, backslash escapes, NUL bytes, and malformed encodings behind a subpath prefix", () => {
+  const subpathHub = parseHubAddress("https://corp.example/persona/");
+  const nestedHub = parseHubAddress("https://corp.example/org/persona/");
+  const encodedPrefixHub = parseHubAddress("https://corp.example/my%20persona/");
+
+  for (const escape of [
+    "https://corp.example/persona/%2e%2e/other-app/",
+    "https://corp.example/persona/%2E%2E/other-app/",
+    "https://corp.example/persona/%2e%2e%2fother-app/",
+    "https://corp.example/persona/%2E%2E%2Fother-app/",
+    "https://corp.example/persona/.%2e%2fother-app/",
+    "https://corp.example/persona/%2e.%2fother-app/",
+    "https://corp.example/persona/%2e%2e",
+    "https://corp.example/persona/%2e%2e/",
+    "https://corp.example/persona/%2e%2e%2fpersona2",
+    "https://corp.example/persona/%2e%2e%2fpersona2/",
+    "https://corp.example/persona/foo/%2e%2e%2f..%2fother-app",
+    "https://corp.example/persona/..%2fother-app",
+    "https://corp.example/persona/..%2Fpersona2/settings",
+    "https://corp.example/persona/%252e%252e/other-app/",
+    "https://corp.example/persona/%252E%252E/other-app/",
+    "https://corp.example/persona/%25252e%25252e/other-app/",
+    "https://corp.example/persona/%25%32%65%25%32%65/other-app/",
+    "https://corp.example/persona/..%252fother-app",
+    "https://corp.example/persona/foo/%252e%252e/..%2fother-app",
+    "https://corp.example/persona/100%25-done/%252e%252e/%252e%252e/other-app",
+    "https://corp.example/persona/%5c..%5cother-app",
+    "https://corp.example/persona/..%5cother-app",
+    "https://corp.example/persona/..%5C..%5Cother-app",
+    "https://corp.example/persona/%255c..%255cother-app",
+    "https://corp.example/persona/foo%5c..%5c..%5cother-app",
+    "https://corp.example/persona/%2525252525252525252e%2525252525252525252e/other-app",
+    "https://corp.example/persona/%ZZ",
+    "https://corp.example/persona/%2",
+    "https://corp.example/persona/%c0%af..%c0%afother-app",
+    "https://corp.example/persona/%25c0%25af..%25c0%25afother-app",
+    "https://corp.example/persona/settings%00",
+    "https://corp.example/persona/settings%2500",
+    "https://corp.example//persona/settings",
+    "https://corp.example/persona%2fsettings",
+    "https://corp.example/persona2",
+    "https://corp.example/persona2/settings",
+  ]) {
+    assert.equal(inHub(subpathHub, escape), false, escape);
+    assert.equal(allowHubPermission(subpathHub, "media", true, escape), false, escape);
+  }
+
+  // Deep nested prefix boundaries must also hold.
+  assert.equal(inHub(nestedHub, "https://corp.example/org/persona/%2e%2e%2fother"), false);
+  assert.equal(inHub(nestedHub, "https://corp.example/org/persona/%2e%2e%2fpersona2"), false);
+  assert.equal(inHub(nestedHub, "https://corp.example/org/persona/%252e%252e/%252e%252e/other"), false);
+  assert.equal(inHub(nestedHub, "https://corp.example/org/persona/foo/%2e%2e/admin"), true);
+  assert.equal(inHub(nestedHub, "https://corp.example/org/persona/foo%2f%2e%2e%2fadmin"), true);
+
+  // Encoded characters inside the configured prefix remain supported without allowing traversal out of it.
+  assert.equal(inHub(encodedPrefixHub, "https://corp.example/my%20persona/settings"), true);
+  assert.equal(inHub(encodedPrefixHub, "https://corp.example/my%20persona"), true);
+  assert.equal(inHub(encodedPrefixHub, "https://corp.example/my%20persona/%2e%2e%2fother"), false);
+  assert.equal(inHub(encodedPrefixHub, "https://corp.example/my%20persona/%252e%252e/other"), false);
+
+  // Valid in-prefix URLs and in-prefix normalizations continue to match.
+  for (const valid of [
+    "https://corp.example/persona",
+    "https://corp.example/persona/",
+    "https://corp.example/persona/settings?tab=general",
+    "https://corp.example/persona/foo/%2e%2e/admin",
+    "https://corp.example/persona/foo%2f%2e%2e%2fadmin",
+    "https://corp.example/persona/foo/%2e%2e",
+    "https://corp.example/persona/foo/%2e%2e/",
+    "https://corp.example/persona/%2e",
+    "https://corp.example/persona/foo/%252e%252e/settings",
+    "https://corp.example/persona/files/50%25%20off",
+    "https://corp.example/persona/s/mac-1/0b5c7e2a?at=msg-1",
+  ]) {
+    assert.equal(inHub(subpathHub, valid), true, valid);
+  }
+
+  // Sibling /admin traversal must never be classified as Hub Admin.
+  for (const adminEscape of [
+    "https://corp.example/persona/%2e%2e/admin",
+    "https://corp.example/persona/%2e%2e%2fadmin",
+    "https://corp.example/persona/%2e%2e%2fadmin/machines",
+    "https://corp.example/persona/%252e%252e/admin",
+    "https://corp.example/persona/..%2fadmin",
+    "https://corp.example/persona/%5c..%5cadmin",
+    "https://corp.example/persona/admin%00",
+    "https://corp.example/persona/%ZZ/admin",
+  ]) {
+    assert.equal(isHubAdmin(subpathHub, adminEscape), false, adminEscape);
+  }
+  assert.equal(isHubAdmin(subpathHub, "https://corp.example/persona/foo/%2e%2e/admin"), true);
+  assert.equal(isHubAdmin(subpathHub, "https://corp.example/persona/foo%2f%2e%2e%2fadmin"), true);
+  assert.equal(isHubAdmin(subpathHub, "https://corp.example/persona/admin/machines"), true);
+});

@@ -284,7 +284,7 @@ func TestDeviceTokens(t *testing.T) {
 	if code, _ := call(t, mux, "POST", "/api/v1/interactions/ix_x/resolve", watchTok, `{"allow":true}`); code != http.StatusGone {
 		t.Fatalf("watch answer reaches the handler (410: no such card), got %d", code)
 	}
-	for _, p := range []string{"/api/v1/auth/tokens", "/api/v1/machines/m/reconnect", "/api/v1/sessions"} {
+	for _, p := range []string{"/api/v1/auth/tokens", "/api/v1/machines/m/reconnect", "/api/v1/sessions/m/s/focus", "/api/v1/sessions"} {
 		if code, _ := call(t, mux, "POST", p, watchTok, `{}`); code != http.StatusForbidden {
 			t.Fatalf("watch POST %s: %d", p, code)
 		}
@@ -298,6 +298,11 @@ func TestDeviceTokens(t *testing.T) {
 	// Revoking the phone shuts it out at once; the pairing token and the watch keep working.
 	if code, _ := call(t, mux, "DELETE", "/api/v1/auth/tokens/"+phone["id"].(string), master, ""); code != 200 {
 		t.Fatal(code)
+	}
+	for _, token := range []string{"", phoneTok} {
+		if code, _ := call(t, mux, "POST", "/api/v1/sessions/m/s/focus", token, `{"action":"status"}`); code != http.StatusUnauthorized {
+			t.Fatalf("missing or revoked outbox credential: %d", code)
+		}
 	}
 	if code, _ := call(t, mux, "GET", "/api/v1/interactions", phoneTok, ""); code != http.StatusUnauthorized {
 		t.Fatalf("revoked phone: %d", code)
@@ -317,7 +322,12 @@ func TestDeviceTokens(t *testing.T) {
 			t.Fatalf("watch GET %s: %d", p, code)
 		}
 	}
-	// The Milk Frog's art reaches the watch through the whole chain, auth and the package's own file check (#4869).
+	// Without custom-looks installed, the watch's pet route answers 404.
+	if code, _ := call(t, mux, "GET", "/api/v1/personas/nwverse/pet/pet.json", watchTok, ""); code != http.StatusNotFound {
+		t.Fatalf("watch GET missing frog: %d, want 404", code)
+	}
+	// Once custom-looks is installed, Milk Frog's art reaches the watch through auth and the package's file check (#4869).
+	reportLooks(h, lookReport(t, customLooksDir(), "nwverse"))
 	if code, pet := call(t, mux, "GET", "/api/v1/personas/nwverse/pet/pet.json", watchTok, ""); code != 200 || pet["clips"] == nil {
 		t.Fatalf("watch GET the frog's manifest: %d %v", code, pet)
 	}
@@ -415,7 +425,7 @@ func TestAnswerRoleCannotPickTheFreeTextField(t *testing.T) {
 		reportInteraction(t, h, proto.Interaction{ID: id, MachineID: "box", SessionID: "s1", Kind: proto.IxScreen, Dialog: d})
 	}
 	stillPending := func(id string) bool {
-		_, ok := h.pendingInteraction(id)
+		_, ok := h.reported.cards.Find(id)
 		return ok
 	}
 	relayed := func(code int, body map[string]any) bool {

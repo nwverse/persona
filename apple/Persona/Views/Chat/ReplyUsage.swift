@@ -29,6 +29,7 @@ struct ReplyUsageView: Equatable {
 struct ReplyUsageFooter: View {
     var item: Item
     @Environment(\.replyUsage) private var usage
+    @Environment(\.chatLayout) private var layout
     @Environment(\.replyAnswers) private var answers
     @Environment(\.replyTranslationGroup) private var group
     @Environment(\.rowMemoScope) private var memoScope
@@ -49,7 +50,8 @@ struct ReplyUsageFooter: View {
         let view = usage[item.id]
         if let group, answers.contains(item.id), let text = item.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            case let row = ReplyTranslations.shared.row(RowMemo.renderKey(memoScope, item)),
-           (showsTranslate && ReplyLanguage.offersTranslation(item.textLang, target: ReplyTranslations.target)) || row.translating(text) {
+           (showsTranslate && !layout.reading && !TranslationSwitch.shared.isOff(group)
+            && ReplyLanguage.offersTranslation(item.textLang, target: ReplyTranslations.target)) || row.translating(text) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 ReplyTranslationStatus(row: row, text: text)
                 HStack(spacing: Theme.Space.sm) {
@@ -124,7 +126,7 @@ extension ReplyTranslations {
     func menuAction(for bar: MessageBarInfo, in env: EnvironmentValues?, includesFooter: Bool = false) -> (() -> Void)? {
         guard let env else { return nil }
         return menuAction(for: bar, group: env.replyTranslationGroup, memoScope: env.rowMemoScope,
-                          finished: env.replyAnswers.contains(bar.id), includesFooter: includesFooter)
+                          finished: env.replyAnswers.contains(bar.id), includesFooter: includesFooter || env.chatLayout.reading)
     }
 
     func menuAction(for bar: MessageBarInfo, group: String?, memoScope: String, finished: Bool,
@@ -132,6 +134,7 @@ extension ReplyTranslations {
         guard !bar.isUser, !bar.pending, let item = bar.starItem, let group, finished,
               let text = item.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let key = RowMemo.renderKey(memoScope, item)
+        guard !TranslationSwitch.shared.isOff(group) || row(key).translating(text) else { return nil }
         if !includesFooter {
             guard !ReplyLanguage.offersTranslation(item.textLang, target: Self.target), !row(key).translating(text) else { return nil }
         }
@@ -222,7 +225,8 @@ struct ReplyUsageLoader: ViewModifier {
 
     /// The latest inputs, read when a price is asked and when the lines change. Not called from `body`.
     private func prepare() {
-        box.catalog = catalog
+        box.group = group
+        ReplyPriceBooks.use(group, ask: catalog)
         box.timings = ReplyUsageText.timings(lines)
         box.persona = persona
         box.hide = hideAnswerID
@@ -246,16 +250,40 @@ struct ReplyUsageLoader: ViewModifier {
 
 /// The latest inputs the one price book reads. A trailing closure on `PriceBook` would bind to the clock.
 private final class ReplyUsageBox {
-    var catalog: @MainActor ([String]) async throws -> [String: ModelPrice?] = { _ in throw CancellationError() }
+    /// The chat's hub group, whose prices `book` holds.
+    var group = ""
     var timings: [ReplyTiming] = []
     var persona = false
     var hide: String?
     var durationText = UsageDurationText.english
     var exchanges: [ExchangeUsage] = []
-    lazy var book: PriceBook = PriceBook(ask: { [weak self] ids in
-        guard let self else { throw CancellationError() }
-        return try await self.catalog(ids)
-    })
+    var book: PriceBook { ReplyPriceBooks.book(group) }
+}
+
+/// Each hub group's catalog prices, shared by every chat that shows its replies' usage. A chat page's loader is made
+/// again once or twice as its transcript arrives, its state with it; with a book of its own it cancelled the prices it
+/// had just asked for and asked again (`POST /api/v1/launchers/catalog`, 18 cancelled in a quarter of an hour on a
+/// phone, #36584). Shared, the page made again finds them answered or in flight, and the request runs in a task of its
+/// own, which a page going away does not cancel.
+enum ReplyPriceBooks {
+    private static var books: [String: PriceBook] = [:]
+    private static var asks: [String: @MainActor ([String]) async throws -> [String: ModelPrice?]] = [:]
+
+    /// The group's book, made on first use.
+    static func book(_ group: String) -> PriceBook {
+        if let book = books[group] { return book }
+        let book = PriceBook(ask: { ids in
+            guard let ask = asks[group] else { throw CancellationError() }
+            return try await Task { try await ask(ids) }.value
+        })
+        books[group] = book
+        return book
+    }
+
+    /// How the group's prices are asked for now (the latest chat's `catalog`).
+    static func use(_ group: String, ask: @escaping @MainActor ([String]) async throws -> [String: ModelPrice?]) {
+        asks[group] = ask
+    }
 }
 
 /// The label and the card, from the same strings the web uses.
@@ -272,7 +300,7 @@ enum ReplyUsageText {
         lines.map { line in
             switch line.content {
             case .row(.user): ReplyTiming(isUser: true)
-            case .row(.assistant(let item)): ReplyTiming(replyID: item.id)
+            case .row(let row) where row.isAnswer: ReplyTiming(replyID: row.id)
             case .answerPart(let item, _, let index, let count) where index == count - 1: ReplyTiming(replyID: item.id)
             case .work(_, _, let live, let start, let end): ReplyTiming(live: live, workStart: start, workEnd: end)
             default: ReplyTiming()

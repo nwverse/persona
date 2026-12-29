@@ -1,8 +1,8 @@
 # HarmonyOS client
 
-The [historical preview notice](prototype.html) explains that the earlier four-tab layout is retired. The current native implementation is in [harmony/](../../harmony/README.md), and this guide describes its behavior.
+The [historical preview notice](../archive/harmony/prototype.html) explains that the earlier four-tab layout is retired. The current native implementation is in [harmony/](../../harmony/README.md), and this guide describes its behavior.
 
-Persona's HarmonyOS client uses ArkTS and native ArkUI on HarmonyOS 7 / API 26. It runs on straight phones, conventional foldables and wide foldables; watches are outside this client. The Hub remains the only application backend. Agents run on the user's computers, with their existing runtime and host capabilities. For HarmonyOS 7 XiaoYi integration (On-Device A2A, Intents Kit, API 26 Skills, ShareKit, and the OpenClaw WebSocket bridge), see [docs/harmony/xiaoyi.md](xiaoyi.md).
+Persona's HarmonyOS client uses ArkTS and native ArkUI on HarmonyOS 7 / API 26. It runs on straight phones, conventional foldables and wide foldables; watches are outside this client. Across mobile clients (iOS, Android and HarmonyOS), interactions, layouts, opt-in experiments (such as Chats first) and visual feel unify on iOS as the reference implementation (`docs/design/DESIGN_SYSTEM.md` §1); HarmonyOS retains only documented platform-mandated differences (ArkUI native Navigation and sheets, fold postures and crease avoidance, 48 vp touch targets, HarmonyOS Sans typography, and the 3.2× system font scale). The Hub remains the only application backend. Agents run on the user's computers, with their existing runtime and host capabilities. For HarmonyOS 7 XiaoYi integration (On-Device A2A, Intents Kit, API 26 Skills, ShareKit, and the OpenClaw WebSocket bridge), see [docs/harmony/xiaoyi.md](xiaoyi.md).
 
 ## Product and information architecture
 
@@ -195,7 +195,7 @@ The current Todo contract can contain a Feishu `omt_*` thread binding without a 
 
 Devices (Settings › Devices › Devices & Pairing › Devices, as on iOS, and found by Settings search; the drawer's Machines row opens Computers) lists the credentials signed in to the active Hub (`GET /api/v1/auth/tokens`): this device first, then by latest activity, with signed-out ones in a separate filter and search past ten rows. Each row names its kind, system and browser; Chrome, Firefox and Safari use tinted single-color marks and any other browser a generic glyph. Revoking needs a confirmation captured with the pairing and the row it names; a lost reply is resolved by reading the list again, never by repeating the delete, and revoking this device forgets the Hub. Machines remain a separate Settings page for computers.
 
-**Scan web login code** on the Devices page approves a browser sign-in when the Hub advertises `browser_qr_match`. The system scanner reads `persona://browser-login?hub=…&request=…`; the client never connects to an address taken from the code and rejects a code for another Hub. Allow sends `show_number`, then shows the two-digit number the browser must type until it is confirmed, voided or expired; Deny, Cancel or closing the sheet ends a pending request on the Hub that received it. A scan, request or open sheet belongs to the Hub connection and pairing that started it: a change of Hub, pairing or destination closes it instead of approving elsewhere.
+**Scan to sign in on the web** at the top of Settings (and retained on the Devices page) approves a browser sign-in when the Hub advertises `browser_qr_match`. The system scanner reads `persona://browser-login?hub=…&request=…`; the client never connects to an address taken from the code and rejects a code for another Hub. Allow sends `show_number`, then shows the two-digit number the browser must type until it is confirmed, voided or expired; Deny, Cancel or closing the sheet ends a pending request on the Hub that received it. A scan, request or open sheet belongs to the Hub connection and pairing that started it: a change of Hub, pairing or destination closes it instead of approving elsewhere.
 
 Phone tools request their own platform permission when used. Permission to read is not permission to write; writes require a phone-side confirmation and expire without approval. Unsupported platform data capabilities have an explicit result. Voice uses its negotiated extension protocol and releases audio resources on interruption/background; lack of a configured voice service does not prevent text use.
 
@@ -223,6 +223,19 @@ Scheduled task templates populate an editable draft and do not create a task unt
 On an active page, choose **Upload new version**. The form starts with the current title and summary. Pick an HTML file or a ZIP site, or paste HTML. Review the draft and choose an expiry. **Keep current** leaves the existing expiry unchanged. The inline preview is isolated and does not run scripts. A full preview is available on the configured publishing origin. Publication remains available even if the inline preview cannot load.
 
 The client checks the returned target before offering publication. Going back to edit reuses the pending upload. After publication, check the owner entry in version history at the same link. Restoring a previous version requires confirmation and creates another version. A page that expires or goes offline needs to be republished before it can receive a version or a restore. See the [draft and version contract](../server/web-publishing.md#new-versions-and-update-drafts).
+
+### Native Agent console templates (#40372)
+
+Settings › Agents › **Templates** (also discoverable via Settings search) imports the shared `persona_template: 1` link, base64url payload, or JSON (`harmony/entry/src/main/ets/core/NativeTemplates.ts`, `harmony/entry/src/main/ets/platform/NativeTemplateStore.ets`, and `NativeTemplatesPage` in `harmony/entry/src/main/ets/components/PhoneAgentSettingsPage.ets`). The native preview separates **Will change**, **Already set**, and **Not applied** (hub navigation, extensions, and server assistant-settings parts) and never writes on import or on opening a deep link.
+
+Applying the Agent console template (`browser.main_chat: "plain"`, `browser.agents_view: "active"`, `browser.settings_view: "short"`) persists the choice locally on this device in ArkData preferences; built-in **Default** restores the normal Persona shell. Until a template is explicitly applied, default primary navigation and screens are unchanged.
+
+When enabled, the console renders three native tabs (**Main Chat**, **Agents**, and **Settings**):
+- **Main Chat** keeps owner questions, replies, plans, pending cards waiting on the owner, and live supervision rounds while hiding finished background supervision rounds and `brief`/`today`/`inbox_suggestion` feed lines.
+- **Agents** hosts a **Running / External** segment inside Agents (external conversations stay inside Agents, never a fourth tab); **Running** lists live terminal Agents on online computers grouped by computer.
+- **Settings** groups common categories first with an expandable **More Settings** section while search continues to cover every category.
+
+Shared `persona://template?template=…` and `…/settings?…&template=…` links open the same preview without applying automatically. Checks: `harmony/tests/native-templates.test.mjs` (`scripts/ci/harmony-host.sh`).
 
 ## Architecture
 
@@ -353,17 +366,25 @@ External sends keep the account, recipient and content in their native confirmat
 
 Inbox item writes share synchronous admission across replies, attachments, handoff and Process/Reopen. Preparation before account lookup or journal admission is known unsent; the repository's final admission callback rechecks the captured owner immediately before transport. A disconnect makes known-unsent work retryable and dispatched work uncertain. Attachment reply targets are frozen before asynchronous lookup. Pending/unknown receipts, malformed attachment acknowledgements and replies naming another item retain no-resend protection; Reply, Process/Reopen and handoff receipts require a matching nonempty entry ID before the journal records success; handoffs require the item envelope. A confirmed handoff without a session can read back its navigation target without redispatching the write. Confirmed success does not become a retryable failure when later local cleanup fails. Reply capability controls visibility separately from submission occupancy, so the draft and its status remain readable.
 
-Shared native Select controls retain a 48vp minimum target and leave their height to ArkUI content sizing; a fixed 48vp height would clip 3.2× text. See the [native Select sizing rules](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/ts-basic-components-select).
-
-The Agent quick filter uses the existing native Select when the actual pane cannot fit every shown full localized segment label, counts included. Native text measurement and the explicit segment padding determine fit; a font scale of 1.5× or above also uses Select. Search and filter keep their compact row at ordinary text sizes. This content-filter fallback is independent of the two-icon Persona/Agents peer control. At accessibility sizes a narrow native selector may ellipsize its displayed value; its complete localized value and menu options remain available.
+Use the [shared native Select sizing rules](../design/DESIGN_SYSTEM.md#harmonyos-native-structure)
+for menus such as the machine picker. The [Agent directory](../../harmony/entry/src/main/ets/components/AgentListPage.ets)
+renders `shownQuickFilters` as a horizontal list of buttons when the filters are visible. The list keeps
+All and the selected filter available. Other than All, each button shows its count when known.
+Tapping a partially visible button scrolls it into view.
 
 ## Native data updates
 
-**Conversation pins (#31269).** `ClientModel` refreshes the active manager's `pinned_conversations` on
-`assistant_settings`. Offline snapshots keep the list for display but strip `conversation_pins_supported`.
-Only a live `true` enables Pin, Unpin and conversion. `AllChatActions` keeps making and ending directions
-separate and never retries a failed conversion as an ordinary end. `SidebarNavigation` excludes both profile
-fields from navigation writes.
+**Conversation pins and sidebar tag groups (#31269, unified in #44826 and #45539, #45603, #45617).** `ClientModel`
+refreshes the active manager's `pinned_conversations` and `conversation_groups` on `assistant_settings`. Offline
+snapshots keep the lists for display but strip `conversation_pins_supported` and `conversation_groups_conditional`.
+Only a live `true` enables instant **Pin** / **Unpin** (`POST`/`DELETE /api/v1/assistant/conversations/{id}/pin`, with
+no confirmation dialog) and direct **Pinned ↔ custom group** moves (**New group…** / **Move to group** with no
+unpin-first hold, keeping optimistic pin and group-tag state single-slot); `DirectionMembershipSheet`, legacy
+direction-role dialogs, manual filing menus, inline direction badges, and the All Chats `Directions` filter chip
+were retired in #44850. Pinned conversations and legacy leaders share one top `Pinned` quick group above custom sidebar
+tag groups; active (unarchived) pinned and grouped chats are protected from deletion while archived chats remain exempt
+(#45617), sidebar branch chevrons appear only when tasks exist, and taskless pinned conversations are omitted from
+task-board direction groupings. `SidebarNavigation` excludes profile pin/group fields from navigation writes.
 
 When a different worktree has an unresolved rename, the phone can check its original request and the current host inventory. If the original workspace has been removed and the current workspace is uniquely identified, the rename form offers to close the old local record. Confirming rechecks both identities and preserves the old request. The current name is submitted only when the user confirms the new form.
 

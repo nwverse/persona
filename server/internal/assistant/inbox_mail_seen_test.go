@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -30,11 +31,11 @@ func (h *inboxHub) addMail(msgs ...assistantwire.InboxMailSummary) {
 }
 
 // mailItems are the account's items by their newest UID.
-func (h *inboxHub) mailItems() map[uint32]*InboxItem {
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
-	out := map[uint32]*InboxItem{}
-	for _, it := range h.Service.inbox.items {
+func (h *inboxHub) mailItems() map[uint32]*record.InboxItem {
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
+	out := map[uint32]*record.InboxItem{}
+	for _, it := range h.Service.inbox.look().Items() {
 		if it.Mail != nil && len(it.Mail.UIDs) > 0 {
 			out[it.Mail.UIDs[len(it.Mail.UIDs)-1]] = it
 		}
@@ -45,13 +46,13 @@ func (h *inboxHub) mailItems() map[uint32]*InboxItem {
 // needsYouAndUnread counts what the apps' badges and the hub's Needs you push count: open items in "Needs you", and
 // open unread items.
 func (h *inboxHub) needsYouAndUnread() (needsYou, unread int) {
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
-	for _, it := range h.Service.inbox.items {
-		if it.status() == StatusAction {
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
+	for _, it := range h.Service.inbox.look().Items() {
+		if it.Section() == StatusAction {
 			needsYou++
 		}
-		if it.open() && !it.Read {
+		if it.Open() && !it.Read {
 			unread++
 		}
 	}
@@ -91,9 +92,9 @@ func TestInboxMailReadOnArrivalIsFiled(t *testing.T) {
 	if it == nil || items[3] != nil || len(items) != 2 {
 		t.Fatalf("second round: items for UIDs %v, want the read code's added", keysOf(items))
 	}
-	h.Service.inbox.mu.Lock()
-	open, read, by, tier, status := it.open(), it.Read, it.DoneBy, it.Tier, it.status()
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	open, read, by, tier, status := it.Open(), it.Read, it.DoneBy, it.Tier, it.Section()
+	h.Service.inbox.Release()
 	if open || !read || by != "read" || tier != TierNoise || status == StatusAction || !st.saved(it.ID) {
 		t.Fatalf("the read code: open %v read %v done_by %q tier %q status %q saved %v", open, read, by, tier, status, st.saved(it.ID))
 	}
@@ -103,7 +104,7 @@ func TestInboxMailReadOnArrivalIsFiled(t *testing.T) {
 	if n := len(model.asked()); n != asked {
 		t.Fatalf("%d model call(s) about mail filed on arrival", n-asked)
 	}
-	if kinds := h.chainKinds(it); !slices.Contains(kinds, ChainReceived) || !slices.Contains(kinds, ChainDone) {
+	if kinds := h.chainKinds(it); !slices.Contains(kinds, record.ChainReceived) || !slices.Contains(kinds, record.ChainDone) {
 		t.Fatalf("chain %v", kinds)
 	}
 
@@ -151,8 +152,8 @@ func TestInboxRuleTierIsRetriedAfterAModelError(t *testing.T) {
 		t.Fatal("no item for the mail")
 	}
 	state := func() (tier, reason string, triaged bool, ruleOf string) {
-		h.Service.inbox.mu.Lock()
-		defer h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Hold()
+		defer h.Service.inbox.Release()
 		return it.Tier, it.Reason, it.TriagedAt == it.Last, it.RuleOf
 	}
 	if tier, reason, triaged, ruleOf := state(); tier != TierNoise || reason != "按规则" || triaged || ruleOf != "1" || len(model.asked()) != 1 {
@@ -186,7 +187,7 @@ func TestInboxRuleTierIsRetriedAfterAModelError(t *testing.T) {
 	h.Service.inbox.pace.EndRuledWait()
 	h.collectInbox(context.Background(), roundFull)
 	waitTriage(h)
-	if tier, reason, triaged, ruleOf := state(); tier != TierAction || reason != "示例" || !triaged || ruleOf != "" || len(model.asked()) != 3 {
+	if tier, reason, triaged, ruleOf := state(); tier != record.TierAction || reason != "示例" || !triaged || ruleOf != "" || len(model.asked()) != 3 {
 		t.Fatalf("after the model is back: tier %q reason %q triaged %v rule_of %q, %d call(s)", tier, reason, triaged, ruleOf, len(model.asked()))
 	}
 	at, fails := h.Service.inbox.pace.RuledWait(time.Now())
@@ -195,7 +196,7 @@ func TestInboxRuleTierIsRetriedAfterAModelError(t *testing.T) {
 	}
 }
 
-func keysOf(m map[uint32]*InboxItem) []uint32 {
+func keysOf(m map[uint32]*record.InboxItem) []uint32 {
 	var out []uint32
 	for k := range m {
 		out = append(out, k)

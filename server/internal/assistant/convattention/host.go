@@ -9,14 +9,12 @@
 package convattention
 
 import (
-	"context"
-
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 )
 
 // Host is what the conversation attention takes from the rest of the assistant: the platform's base, the main
 // conversation's row as its node lists it, and what it asks of the other parts, each in its own words
-// (docs/server/architecture.md "The assistant root package"). The root's convattention_wire.go implements it.
+// (docs/server/architecture.md "The assistant root package"). kernel/assembly implements it with narrow root callbacks.
 type Host interface {
 	platform.Base
 	platform.SessionLookup
@@ -27,8 +25,6 @@ type Host interface {
 	// PublishSessions publishes machine's session list to the apps again, so the main conversation's row reads a new
 	// verdict.
 	PublishSessions(machine string)
-	// SettingsMainRoute is the owner's main conversation and the machine its route goes to, as the settings say.
-	SettingsMainRoute(ctx context.Context) (session, machine string)
 }
 
 // Component is the conversation attention on a Host, with the cache the Service held before the move.

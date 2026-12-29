@@ -1,15 +1,18 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -30,9 +33,6 @@ import (
 // it names no conversation, so a to-do no conversation opened is answered too. The hub keeps an operation receipt for
 // it (hub/todo_receipts.go): an answer asked again after its reply was lost gets the first reply back.
 
-// maxTodoAnswerBody bounds an answer's body: words of decisionTextMax runes, each escaped as a surrogate pair at most.
-const maxTodoAnswerBody = 64 << 10
-
 // The ask ids of a to-do's own asks, as todo/projection forms them (spec/fixtures/todo-view/README.md "asks").
 const (
 	askDecisionPrefix = "todo:decision@"
@@ -49,7 +49,6 @@ const (
 )
 
 var (
-	errAskStale         = i18n.ErrEnglish("assistant-tasks.ask_stale")
 	errAnswerInSession  = i18n.ErrEnglish("assistant-tasks.answer_in_session")
 	errNotDeclinable    = i18n.ErrEnglish("assistant-tasks.not_declinable")
 	errAskNotFound      = i18n.ErrEnglish("assistant-tasks.ask_not_found")
@@ -91,15 +90,11 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 		ctx = context.WithValue(withOwnerFindingDrop(ctx), ownerDecisionCardKey{}, true)
 	}
 	if strings.TrimSpace(r.Header.Get(ExtensionHeader)) != "" {
-		ctx = withoutCompositeOneShot(ctx)
+		ctx = approvaldurable.WithoutCompositeOneShot(ctx)
 	}
 	var in assistantwire.TodoAskAnswer
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxTodoAnswerBody)).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
-		writeTypedNothing(w, http.StatusBadRequest, "", err)
-		return
-	}
-	if err := taskapp.CheckTodoAnswer(in, ownerResponses, decisionTextMax); err != nil {
-		writeTypedNothing(w, http.StatusBadRequest, "", err)
+	var ok bool
+	if ctx, ok = taskapp.DecodeTodoAskAnswer(ctx, w, r, &in, ownerResponses, decisionTextMax); !ok {
 		return
 	}
 	id, askID := r.PathValue("id"), r.PathValue("ask")
@@ -120,7 +115,6 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 		writeTypedNothing(w, http.StatusNotFound, "ask_not_found", err)
 		return
 	}
-	var ok bool
 	if ctx, ok = permconfirm.ParseRouteExecution(ctx, in.ExecutionMode, in.ExecutionRevision,
 		in.Option == "" || ask.kind != assistantwire.OwnerAskKindDecision || isAskTodo(ask.todo) || !ownerFindingDropRequest(r),
 		func() { writeTypedNothing(w, http.StatusBadRequest, "", errDecisionOption) }); !ok {
@@ -128,7 +122,7 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.SuccessorRuntime != "" {
 		runtime := strings.ToLower(strings.TrimSpace(in.SuccessorRuntime))
-		if in.Text == "" || ask.kind == assistantwire.OwnerAskKindRetry || !s.collaborationRolesEnabled(ctx) || r.Header.Get(ExtensionHeader) != "" {
+		if (in.Text == "" && len(in.Images) == 0) || ask.kind == assistantwire.OwnerAskKindRetry || !s.collaborationRolesEnabled(ctx) || r.Header.Get(ExtensionHeader) != "" {
 			writeTypedNothing(w, http.StatusBadRequest, "", errors.New("successor_runtime requires a text answer and collaboration roles"))
 			return
 		}
@@ -184,29 +178,26 @@ func (s *Service) ownAskOf(row, id string) (ownAsk, error) {
 
 // expectedDecisionRound pins a batch item to the current decision while its action lock is held.
 // Older callers leave both expectations empty. If both are supplied, both must match.
-func (s *Service) expectedDecisionRound(ctx context.Context, todo, askID, askedAt string) (string, error) {
+func (s *Service) expectedDecisionRound(ctx context.Context, todo, askID, askedAt string) (*acceptance.Ask, error) {
 	ask, err := s.askRound(ctx, todo, askedAt)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if ask == nil || askID != "" && askID != projection.DecisionAskID(ask.AskedAt) {
-		return "", errAskStale
+		return nil, acceptance.ErrRoundOver
 	}
-	return ask.AskedAt.UTC().Format(timeKeyLayout), nil
+	return ask, nil
 }
 
 // answerDecision answers a decision ask (a decision, or a conclusion that says the work cannot be done) with in,
-// filling out's outcome, delivery and receipt. errAskStale when its round no longer waits.
+// filling out's outcome, delivery and receipt. acceptance.ErrRoundOver when its round no longer waits.
 func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwire.TodoAskAnswer, out *assistantwire.TodoAskAnswered) error {
 	if isAskTodo(ask.todo) {
 		return s.answerExpiredQuestionAsk(ctx, ask, in, out)
 	}
-	if in.Option != "" || in.Text != "" {
-		choice := in.Option
-		if choice == "" {
-			choice = in.Text
-		}
-		if result, found, err := s.replayDecisionAnswer(ctx, ask.todo, ask.round, choice); found {
+	if in.Option != "" || in.Text != "" || len(in.Images) > 0 {
+		choice := cmp.Or(in.Option, taskapp.DecisionReplyChoice(in.Text, len(in.Images), decisionTextMax, s.botLang(ctx)))
+		if result, found, err := s.replayDecisionAnswer(ctx, ask.todo, ask.round, choice, in.Text); found {
 			if err != nil {
 				return err
 			}
@@ -234,9 +225,9 @@ func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwi
 		return err
 	}
 	if a == nil {
-		return errAskStale
+		return acceptance.ErrRoundOver
 	}
-	decision := decideAsk(a)
+	decision := a.IsDecision()
 	var result acceptResult
 	switch {
 	case in.Outcome == answerLater: // kept on the device: nothing to write, only the round to check
@@ -253,13 +244,13 @@ func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwi
 			out.Outcome, out.Receipt = assistantwire.TodoAskOutcomeDeclined, review.DismissalID
 		}
 		return nil
-	case !decision && (in.Option != "" || in.Response != "" || in.Text != ""):
+	case !decision && (in.Option != "" || in.Response != "" || in.Text != "" || len(in.Images) > 0):
 		return errAnswerNotForThis // a conclusion that says it cannot be done is acknowledged, or declined
 	case in.Option != "":
 		result, err = s.chooseOption(withOwnerDecisionAnswer(ctx), ask.todo, ask.round, in.Option)
 	case in.Response != "":
 		result.taken, err = s.ownerCannotAnswer(ctx, ask.todo, ask.round, in.Response)
-	case in.Text != "":
+	case in.Text != "" || len(in.Images) > 0:
 		result, err = s.answerDecisionText(withOwnerDecisionAnswer(ctx), ask.todo, ask.round, in.Text)
 	case decision:
 		return errAnswerNeeded // a decision has no one action: its recommendation is an option like the others
@@ -267,7 +258,7 @@ func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwi
 		result, err = s.acceptTryFromApp(ctx, ask.todo, ask.round)
 	}
 	if errors.Is(err, db.ErrTodoCompleted) && writeDelivered(err) == "none" {
-		return errAskStale // the send's guard: the to-do closed, or the round ended, before anything went out
+		return acceptance.ErrRoundOver // the send's guard: the to-do closed, or the round ended, before anything went out
 	}
 	if err != nil {
 		return err
@@ -278,16 +269,16 @@ func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwi
 // answered fills out's delivered from an answer to ask the manager took: pending while its way to the Agent is not
 // settled (with the delivery_ref the hub settles its receipt by: the receipt's key), none when the supervisor has it
 // instead. A refusal by the Agent's computer that typed nothing is the error the route answers such a refusal with,
-// the answer kept (recordedRefusal, #25289). errAskStale when it was not taken.
+// the answer kept (recordedRefusal, #25289). acceptance.ErrRoundOver when it was not taken.
 func (r acceptResult) answered(out *assistantwire.TodoAskAnswered, ask ownAsk) error {
 	at, _ := time.Parse(timeKeyLayout, ask.round) // ownAskOf checked it; so did the conversation route
 	switch {
 	case !r.taken:
-		return errAskStale
+		return acceptance.ErrRoundOver
 	case r.delivery == "blocked" && r.undelivered != nil:
 		return recordedRefusal{r.undelivered}
 	case r.delivery == "pending" || r.delivery == "blocked":
-		out.Delivered, out.DeliveryRef = "pending", decisionAnswerSendKey(ask.todo, at)
+		out.Delivered, out.DeliveryRef = "pending", agentdelivery.SendKey(ask.todo, at)
 	case r.undelivered != nil || r.supervisorHandled:
 		out.Delivered = "none"
 	}
@@ -296,9 +287,9 @@ func (r acceptResult) answered(out *assistantwire.TodoAskAnswered, ask ownAsk) e
 
 // openOwnAsk is task id's own ask while its round asked waits for the owner, as the to-do's view lists it: a decision
 // (askRound) or a conclusion that says the work cannot be done, asked then and still among the asks the view lists
-// (awaitingAcceptance, so whatever leaves one out of the view leaves it out here too); nil otherwise. errAcceptStore
+// (awaitingAcceptance, so whatever leaves one out of the view leaves it out here too); nil otherwise. acceptance.ErrStore
 // when the asks cannot be read.
-func (s *Service) openOwnAsk(ctx context.Context, id, asked string) (*acceptAsk, error) {
+func (s *Service) openOwnAsk(ctx context.Context, id, asked string) (*acceptance.Ask, error) {
 	if a, err := s.askRound(ctx, id, asked); err != nil || a != nil {
 		return a, err
 	}
@@ -307,7 +298,7 @@ func (s *Service) openOwnAsk(ctx context.Context, id, asked string) (*acceptAsk,
 		return nil, nil
 	}
 	for _, w := range s.awaitingAcceptance(ctx) {
-		if w.todo == id && w.ask.Conclusion && w.ask.Outcome == outcomeCannot && w.ask.AskedAt.Equal(at) {
+		if w.todo == id && w.ask.Conclusion && w.ask.Outcome == acceptance.OutcomeCannot && w.ask.AskedAt.Equal(at) {
 			return &w.ask, nil
 		}
 	}
@@ -315,49 +306,49 @@ func (s *Service) openOwnAsk(ctx context.Context, id, asked string) (*acceptAsk,
 }
 
 // dismissOwnAsk is Don't handle on the decision ask names (undo: its Undo, with the receipt the decline answered),
-// checked under the to-do's action lock, which changeDecisionDismissalLocked runs under too, so no answer slips in
-// between. errAskStale when the round or the review moved on (a review written after the ask is a newer question,
+// checked in the to-do's turn, which changeDecisionDismissalLocked runs in too, so no answer slips in
+// between. acceptance.ErrRoundOver when the round or the review moved on (a review written after the ask is a newer question,
 // whose ask is still on its way); errNotDeclinable for an ask with no review waiting on the owner (a conclusion the
 // supervisor already passed).
-func (s *Service) dismissOwnAsk(ctx context.Context, ask ownAsk, receipt string, undo bool) (*decisionReview, error) {
-	s.reviewDismissals.actions.acquire(ask.todo)
-	defer s.reviewDismissals.actions.release(ask.todo)
+func (s *Service) dismissOwnAsk(ctx context.Context, ask ownAsk, receipt string, undo bool) (*projection.DecisionReview, error) {
+	turn := s.accept.BeginTurn(ask.todo)
+	defer turn.End()
 	a, err := s.openOwnAsk(ctx, ask.todo, ask.round)
 	if err != nil {
 		return nil, err
 	}
 	t, ok := s.todoNow(ask.todo)
 	if a == nil || !ok {
-		return nil, errAskStale
+		return nil, acceptance.ErrRoundOver
 	}
 	r := currentDecisionReview(t)
 	if r == nil {
 		return nil, errNotDeclinable
 	}
 	if r.ReviewAt.After(a.AskedAt) {
-		return nil, errAskStale
+		return nil, acceptance.ErrRoundOver
 	}
-	review, err := s.changeDecisionDismissalLocked(ctx, ask.todo, r.ReviewAt, receipt, undo)
-	if errors.Is(err, errDecisionReviewConflict) {
-		return nil, errAskStale
+	review, err := s.changeDecisionDismissalLocked(ctx, turn, ask.todo, r.ReviewAt, receipt, undo)
+	if errors.Is(err, acceptance.ErrReviewChanged) {
+		return nil, acceptance.ErrRoundOver
 	}
 	return review, err
 }
 
-// answerRetry starts a failed start again (no answer) or leaves it for later, filling out's outcome; errAskStale once it
+// answerRetry starts a failed start again (no answer) or leaves it for later, filling out's outcome; acceptance.ErrRoundOver once it
 // is not the failure the id names (started again, failed anew, closed) or another start of it is on its way, so of two
 // retries at once one starts and the other is stale.
 func (s *Service) answerRetry(ctx context.Context, ask ownAsk, in assistantwire.TodoAskAnswer, out *assistantwire.TodoAskAnswered) error {
 	switch {
 	case in.Outcome == answerDecline || in.Outcome == answerUndo:
 		return errNotDeclinable
-	case in.Option != "" || in.Response != "" || in.Text != "":
+	case in.Option != "" || in.Response != "" || in.Text != "" || len(in.Images) > 0:
 		return errAnswerNotForThis
 	}
 	at, _ := time.Parse(timeKeyLayout, ask.round) // ownAskOf checked it
 	t, ok := s.todoNow(ask.todo)
 	if !ok || !t.failedStart() || !t.DoneAt.Equal(at) {
-		return errAskStale
+		return acceptance.ErrRoundOver
 	}
 	if in.Outcome == answerLater {
 		out.Outcome = assistantwire.TodoAskOutcomeLater
@@ -371,7 +362,7 @@ func (s *Service) answerRetry(ctx context.Context, ask ownAsk, in assistantwire.
 	case err != nil:
 		return startNotRetried{err}
 	case !started:
-		return errAskStale
+		return acceptance.ErrRoundOver
 	}
 	return nil
 }
@@ -396,7 +387,7 @@ func (s *Service) writeAnswerError(w http.ResponseWriter, r *http.Request, id st
 	switch {
 	case errors.Is(err, permconfirm.ErrExecutionPermissionChanged):
 		writeTypedNothing(w, http.StatusConflict, "execution_permission_changed", err)
-	case errors.Is(err, errAskStale):
+	case errors.Is(err, acceptance.ErrRoundOver):
 		s.writeAskStale(w, r, id, err)
 	case errors.Is(err, errCloseNotConfirmed):
 		writeTypedNothing(w, http.StatusUnprocessableEntity, "todo_close_not_confirmed", err)
@@ -408,10 +399,12 @@ func (s *Service) writeAnswerError(w http.ResponseWriter, r *http.Request, id st
 		writeTypedNothing(w, http.StatusConflict, "answer_recorded", err)
 	case errors.Is(err, errDecisionOption), errors.Is(err, errAnswerNeeded), errors.Is(err, errAnswerNotForThis):
 		writeTypedNothing(w, http.StatusBadRequest, "", err)
-	case errors.Is(err, errAcceptStore):
+	case errors.Is(err, acceptance.ErrStore):
 		writeTypedNothing(w, http.StatusServiceUnavailable, "", i18n.Err("http-status.unavailable"))
 	case errors.Is(err, db.ErrTodoNotFound):
 		writeTypedNothing(w, http.StatusNotFound, "todo_not_found", err)
+	case errors.As(err, &notRetried) && apierr.WriteStartUnavailable(w, err):
+		return true
 	case errors.As(err, &notRetried) && (errors.Is(err, errTaskNotRetryable) || errors.Is(err, errTaskNotInPlan) ||
 		errors.Is(err, errMachineOffline) || errors.As(err, &refused) || errors.Is(err, errPlanNotFound) || errors.Is(err, errPlanNotOpen)):
 		writeTypedNothing(w, http.StatusConflict, "", err) // a start the retry route refuses too: nothing started

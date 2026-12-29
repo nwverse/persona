@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,6 +29,9 @@ func (s *Service) signalPendingReviewNudge(ctx context.Context, t Todo, agents [
 	if ctx.Err() != nil || v == nil || t.DoneAt != nil || v.state(t) != reviewPending {
 		return
 	}
+	if deliveryverify.SuppressAuthBlockedReviewWake(todoDeliveryVerification(t), func() bool { return s.githubAuthReady(ctx) }) {
+		return
+	}
 	slaHours := s.settings(ctx).todosV2PendingReviewSLAHours()
 	if slaHours <= 0 {
 		return
@@ -42,9 +46,9 @@ func (s *Service) signalPendingReviewNudge(ctx context.Context, t Todo, agents [
 	if age < nudgeAfter || age >= escalateAfter {
 		return
 	}
-	if a, readable, ok := s.askCopyReadable(t.ID); !readable {
+	if a, readable, ok := s.accept.Read(t.ID); !readable {
 		return
-	} else if ok && !acceptAskStale(&a, t) && a.AcceptedAt.IsZero() {
+	} else if ok && !a.Stale(taskFacts(t)) && a.AcceptedAt.IsZero() {
 		return
 	}
 	if !cardlessAgentsReachable(t, lists) || !cardlessWorkersStopped(agents) {

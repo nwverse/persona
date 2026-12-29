@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -21,16 +22,7 @@ import (
 // ---- calls through the manager ----
 
 func deviceBusMethod(method string) buswire.Method[devicewire.NodeCall, json.RawMessage] {
-	switch {
-	case nodeproto.SupportsRetireCancel(method):
-		return devicewire.RetireCallMethod
-	case method == "file.copy" || method == "file.zip":
-		return devicewire.FileCallMethod
-	case devicewire.IsReadCallMethod(method):
-		return devicewire.ReadCallMethod
-	default:
-		return devicewire.CallMethod
-	}
+	return devicewire.BusMethod(method)
 }
 
 // busNode is a machine's node as the hub reaches it: through the manager.
@@ -41,12 +33,18 @@ type busNode struct {
 }
 
 func (b *busNode) Call(ctx context.Context, method string, params, out any) error {
+	if b.h.isRevokedID(b.id) {
+		return rpc.NotSent(&rpc.Error{Code: "machine_revoked", Message: "machine is revoked"})
+	}
 	owner := b.h.machineOwner(b.id)
+	if route, ok := ctx.Value(sendRouteKey{}).(sendRoute); ok && method == "session.send" && route.owner != owner {
+		return rpc.NotSent(b.h.sendOwnerChanged(ctx))
+	}
 	if caller, ok := callerOf(ctx); ok && caller != owner { // a manager's device.call, the machine moved since its check
-		return b.h.otherManagersMachine(b.id, fmt.Sprintf("%s on machine %q: another manager's now", clip(method, 64), clip(b.id, 64)))
+		return rpc.NotSent(b.h.otherManagersMachine(b.id, fmt.Sprintf("%s on machine %q: another manager's now", clip(method, 64), clip(b.id, 64))))
 	}
 	if err := b.h.waitDevicesFor(ctx, owner); err != nil {
-		return fmt.Errorf("%s: %w", b.id, err)
+		return rpc.NotSent(fmt.Errorf("%s: %w", b.id, err))
 	}
 	var streamVersion int
 	if dial, ok := params.(devicewire.PortDial); method == devicewire.MethodPortDial && ok {
@@ -56,9 +54,9 @@ func (b *busNode) Call(ctx context.Context, method string, params, out any) erro
 	}
 	raw, err := json.Marshal(params)
 	if err != nil {
-		return err
+		return rpc.NotSent(err)
 	}
-	p := devicewire.NodeCall{MachineID: b.id, Method: method, Params: raw, StreamVersion: streamVersion}
+	p := devicewire.NodeCall{MachineID: b.id, Method: method, Params: raw, StreamVersion: streamVersion, ContentTaintAttested: contentTaintAttested(ctx)}
 	if method == "session.interrupt" {
 		attachNodeCaller(ctx, &p)
 	}
@@ -72,7 +70,7 @@ func (b *busNode) Call(ctx context.Context, method string, params, out any) erro
 		attachNodeCaller(ctx, &p)
 		if p.Authority == nil && p.Caller != nil && p.Caller.OwnerSubject != "" {
 			if store := b.h.shareRoutingStore(); store != nil {
-				if route, err := store.ShareRouting(ctx, b.h.hubID(), b.id, owner); err == nil {
+				if route, err := store.ShareRouting(db.Send(ctx), b.h.hubID(), b.id, owner); err == nil {
 					p.Authority = &route.Authority
 				}
 			}
@@ -157,17 +155,25 @@ func deviceError(id string, err error) error {
 	case errors.Is(err, errBusDropped):
 		return managerDroppedError{id: id}
 	case errors.Is(err, errBusOffline):
-		return fmt.Errorf("%s: %w", id, errManagerOffline)
+		return rpc.NotSent(fmt.Errorf("%s: %w", id, errManagerOffline))
 	}
 	var re *rpc.Error
 	if !errors.As(err, &re) {
 		return err
 	}
+	if buswire.DeliveredUnknown(err) {
+		return err
+	}
 	switch re.Code {
 	case devicewire.CodeMachineOffline, devicewire.CodeNoDevice:
-		return &nodeError{msg: re.Message, kind: errOffline}
+		return rpc.NotSent(&nodeError{msg: re.Message, kind: errOffline})
 	case devicewire.CodeNodeReconnecting:
-		return &nodeError{msg: re.Message, kind: apierr.ErrReconnecting}
+		return rpc.NotSent(&nodeError{msg: re.Message, kind: apierr.ErrReconnecting})
+	}
+	if buswire.NotDispatched(err) {
+		return rpc.NotSent(err)
+	}
+	switch re.Code {
 	case devicewire.CodeNodeClosed:
 		return &nodeError{msg: re.Message, kind: rpc.ErrDropped}
 	case devicewire.CodeDeadline:

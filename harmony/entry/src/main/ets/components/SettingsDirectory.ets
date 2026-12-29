@@ -32,6 +32,10 @@ import {
   OnboardingChecklist,
   saveOnboardingPersistence
 } from './OnboardingChecklist';
+import { PhoneAgentSettingsPage } from './PhoneAgentSettingsPage';
+import { InboxTwinSettingsPage } from './settings/InboxTwinSettingsPage';
+import { hasExtensionManagerFeature } from '../core/HubModules';
+import { isInboxTwinSettingsRoute, parseInboxTwinRouteManager } from '../core/InboxTwinSettings';
 
 const AGENT_OPTIONS:string[] = ['phone_agent_followup','phone_agent_folders','phone_claude_config','phone_codex_config','phone_agy_config','triage'];
 const LOCAL_SEARCH_ROUTES:string[] = ['phone_agent_folders','launchers','engine','schedules','privacy','ssh','node_update','ledger','diagnostics'];
@@ -68,8 +72,8 @@ function settingIcon(id:string):Resource {
     case 'phone_settings_advanced': return $r('sys.symbol.slider_horizontal_2');
     case 'storage': return $r('sys.symbol.doc_plaintext');
     case 'about': return $r('sys.symbol.info_circle');
-    case 'phone_knowledge_selection':
-    case 'memory': return $r('sys.symbol.book');
+    case 'phone_knowledge_selection': return $r('sys.symbol.book');
+    case 'memory': return $r('sys.symbol.lightbulb');
     case 'phone_meeting_options': return Symbols.calendar;
     case 'phone_agent_folders':
     case 'phone_claude_config':
@@ -77,7 +81,8 @@ function settingIcon(id:string):Resource {
     case 'phone_agy_config':
     case 'phone_agent_options':
     case 'triage': return $r('sys.symbol.slider_horizontal_2');
-    case 'phone_agent_followup': return Symbols.inbox;
+    case 'phone_agent_followup':
+    case 'inbox_twin': return Symbols.inbox;
     case 'phone_agent_layout': return Symbols.spaces;
     case 'launchers': return $r('sys.symbol.play_fill');
     case 'engine': return $r('sys.symbol.computer');
@@ -133,6 +138,7 @@ function settingTint(id:string):ResourceColor {
       return Colors.positive;
     case 'phone_meeting_options':
     case 'schedules':
+    case 'inbox_twin':
     case 'phone_knowledge_selection':
     case 'memory':
     case 'phone_agent_layout':
@@ -172,6 +178,7 @@ function settingLabel(id:string, label:(page:string)=>string):string {
   if (id === 'integrations') return tr('integrations_v2_title');
   if (id === 'standing_authorizations') return tr('standing_auth_title');
   if (id === 'assistant_watches') return tr('assistant_watches_title');
+  if (id === 'inbox_twin') return tr('inbox_twin_title');
   if (id === 'owner_approval') return tr('owner_approval_title');
   if (id === 'saved_prompts') return tr('saved_prompts_title');
   if (id === 'weekly_review') return tr('weekly_review_title');
@@ -331,14 +338,17 @@ export struct SettingsDirectory {
     const words = query.split(/\s+/);
     const listed=phoneSettingsSearchCatalog.filter((id:string) => {
       if (id==='phone_native_alarms' && !canIUse('SystemCapability.Notification.ReminderAgent')) return false;
-      const aliases=tr('phone_search_alias_'+id);
+      if (id==='inbox_twin' && (!this.model || this.model.demo || !this.model.profile.id || !hasExtensionManagerFeature(this.model.features))) return false;
+      const aliasKey = 'phone_search_alias_' + id;
+      const rawAliases = tr(aliasKey);
+      const aliases = rawAliases === aliasKey ? '' : rawAliases;
       const terms = [settingLabel(id,this.label),aliases].join(' ').toLocaleLowerCase();
       return words.every((word:string) => terms.includes(word));
     });
     return listed.concat(LOCAL_SEARCH_ROUTES.filter((id:string)=>!listed.includes(id) && settingLabel(id,this.label).toLocaleLowerCase()===query));
   }
   private rows(group:string):string[] {
-    const screens=this.model.machines.some((machine:ResourceRow):boolean=>{
+    const screens=this.model.screenShareModuleAllowed() && this.model.machines.some((machine:ResourceRow):boolean=>{
       const data=machine.data();
       return ['computer','browser'].some((service:string):boolean=>{
         const capability=Wire.object(data,service);
@@ -460,7 +470,7 @@ export struct SettingsDirectory {
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontWeight(FontWeight.Medium).fontColor(Colors.link).maxLines(1)
-          SymbolGlyph($r('sys.symbol.chevron_down')).fontSize('12vp').fontColor([Colors.tertiary]).accessibilityLevel('no')
+          SymbolGlyph($r('sys.symbol.chevron_down')).fontSize('12vp').fontColor([Colors.secondary]).accessibilityLevel('no')
         }
         .padding(this.environment.fontScale >= 1.3 ? {left:8,right:6,top:4,bottom:4} : {left:10,right:8,top:5,bottom:5})
         .backgroundColor(Colors.control)
@@ -622,6 +632,7 @@ export struct PhoneSettingsOptions {
   @Require @Param page:string;
   @Require @Param label:(page:string)=>string;
   @Event onOpen:(page:string)=>void = () => {};
+  @Event onTemplateApplied:()=>void = () => {};
   private mounted:boolean = false;
 
   @Computed get inlinePickerScale(): number {
@@ -662,7 +673,17 @@ export struct PhoneSettingsOptions {
     }).catch(() => {});
   }
   build() {
-    List() {
+    if (this.page === 'phone_agent_templates') {
+      PhoneAgentSettingsPage({ model: this.model, page: this.page, elevated: this.elevated, onTemplateApplied: () => this.onTemplateApplied(), onOpenPage: (nextPage: string) => this.onOpen(nextPage) })
+    } else if (isInboxTwinSettingsRoute(this.page)) {
+      InboxTwinSettingsPage({
+        model: this.model,
+        manager: parseInboxTwinRouteManager(this.page),
+        active: true,
+        elevated: this.elevated,
+        allowed: !this.model.demo && !!this.model.profile.id && (!this.model.connected || hasExtensionManagerFeature(this.model.features))
+      })
+    } else List() {
       if (this.page === 'phone_agent_options') {
         PhoneDefaultPermissionSection({model:this.model,elevated:this.elevated,emptyInset:17.5})
         ListItem() {

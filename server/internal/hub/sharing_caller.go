@@ -5,19 +5,23 @@ import (
 	"crypto/rand"
 	"net/http"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
-// The clarification/trusted-submission context keys are part of the root
-// delegation protocol: several root files (held_starts.go, fleet_link.go,
-// project_review.go, bus_forward.go, assistant_channels.go) read or write them,
-// and the package-hub white-box tests exercise the helpers directly. SHARE-1
-// moved the full-device admission logic into hub/publicshare; these protocol
-// keys and the node-call envelope assembler stay here.
+// Clarification/trusted-submission context keys and node-call envelope assembly stay in root (SHARE-1).
 
 type trustedSubmissionKey struct{}
 type clarificationRequestProofKey struct{}
 type verifiedClarificationKey struct{}
+type contentTaintAttestedKey struct{}
+
+func contentTaintAttested(ctx context.Context) bool {
+	_, mgr := callerOf(ctx)
+	ok, _ := ctx.Value(contentTaintAttestedKey{}).(bool)
+	return mgr || ok
+}
 
 func withClarificationRequestProof(r *http.Request, token string) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), clarificationRequestProofKey{}, token))
@@ -34,29 +38,49 @@ func withVerifiedClarification(ctx context.Context, text string) context.Context
 	})
 }
 
-// captureHumanSubmission runs the moved admission through the sharing service.
-func (h *Hub) captureHumanSubmission(r *http.Request, text string) *http.Request {
-	return h.sharing().CaptureHumanSubmission(r, text)
+func (h *Hub) humanSubmissionDeps() httpauth.HumanSubmissionDeps {
+	return httpauth.HumanSubmissionDeps{
+		HubID:    h.hubID,
+		IsMember: h.peerComponent().IsMember,
+		HasStore: func() bool { return h.store != nil },
+		Principal: func(ctx context.Context) (string, string, bool) {
+			p, ok := ctx.Value(principalKey{}).(principal)
+			return p.ID, p.Role, ok
+		},
+		DeviceTokenByHash: func(ctx context.Context, hash string) (*db.DeviceToken, error) {
+			return h.store.DeviceTokenByHash(ctx, hash)
+		},
+		OwnerAuth: func() httpauth.ShareOwnerAuthStore {
+			if s := h.ownerAuthStore(); s != nil {
+				return s
+			}
+			return nil
+		},
+		WithSubmission: func(ctx context.Context, s devicewire.Submission) context.Context {
+			return context.WithValue(ctx, trustedSubmissionKey{}, s)
+		},
+		HasSubmission: func(ctx context.Context) bool {
+			_, ok := ctx.Value(trustedSubmissionKey{}).(devicewire.Submission)
+			return ok
+		},
+	}
 }
 
-// captureOwnerAnswer reuses full-device admission, without carrying a human
-// message submission. Owner-only operations also check the enrolled device binding.
+func (h *Hub) captureHumanSubmission(r *http.Request, text string) *http.Request {
+	return httpauth.CaptureHumanSubmission(r, text, h.humanSubmissionDeps())
+}
+
 func (h *Hub) captureOwnerAnswer(r *http.Request) *http.Request {
-	return h.sharing().CaptureOwnerAnswer(r)
+	return httpauth.CaptureOwnerAnswer(r, h.humanSubmissionDeps())
 }
 
 // attachNodeCaller excludes manager-originated device.call, regardless of any
 // principal retained on a tool's transport. Reserved fields live in the envelope.
 func attachNodeCaller(ctx context.Context, p *devicewire.NodeCall) {
-	p.LegacyTodoStart = isLegacyTodoStart(ctx)
-	p.AllowTodoCreationID = isAllowTodoCreationID(ctx)
+	p.LegacyTodoStart, p.AllowTodoCreationID, p.ContentTaintAttested = isLegacyTodoStart(ctx), isAllowTodoCreationID(ctx), contentTaintAttested(ctx)
 	if v, ok := verifiedDelegatedShareOf(ctx); ok && devicewire.IsSessionStart(p.Method) {
-		caller := v.Caller
-		authority := v.Authority
-		p.Caller = &caller
-		p.Authority = &authority
-		p.ShareMode = v.Mode
-		p.Submission = nil
+		caller, authority := v.Caller, v.Authority
+		p.Caller, p.Authority, p.ShareMode, p.Submission = &caller, &authority, v.Mode, nil
 		return
 	}
 	caller := devicewire.Caller{Kind: devicewire.CallerKindSystem}
@@ -66,14 +90,10 @@ func attachNodeCaller(ctx context.Context, p *devicewire.NodeCall) {
 		}
 	}
 	p.Caller = &caller
-	if caller.Kind == devicewire.CallerKindDevice {
-		if submission, ok := ctx.Value(trustedSubmissionKey{}).(devicewire.Submission); ok {
-			p.Submission = &submission
-		}
+	if submission, ok := ctx.Value(trustedSubmissionKey{}).(devicewire.Submission); caller.Kind == devicewire.CallerKindDevice && ok {
+		p.Submission = &submission
 	}
 	if submission, ok := ctx.Value(verifiedClarificationKey{}).(devicewire.Submission); ok {
-		// A manager's call reaches here only after the hub consumed the exact
-		// one-time proof. The manager itself can never attach this Submission.
 		p.Submission = &submission
 	}
 }

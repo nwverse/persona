@@ -34,6 +34,22 @@ func NamedWriteCapability(capability string) bool {
 	return false
 }
 
+// PlanLaunchCapability pairs the initial plan mode with its approved ceiling.
+// Other modes already identify their authority. Copying a stale capability
+// for those modes could override a one-time permission choice.
+func PlanLaunchCapability(readonly bool, permission, capability string) string {
+	if permission != "plan" {
+		return ""
+	}
+	if ReadonlyIntent(readonly, permission, capability) {
+		return "readonly"
+	}
+	if IsPlanCapability(capability) {
+		return "workspace"
+	}
+	return strings.ToLower(strings.TrimSpace(capability))
+}
+
 // CeilingRank orders the three canonical levels. It returns -1 for an unknown level; callers fail closed rather than
 // treating an unreadable record as full.
 func CeilingRank(level string) int {
@@ -175,4 +191,59 @@ func DisplayCapability(capability, deliveredMode string) string {
 		return PlanCapability
 	}
 	return strings.TrimSpace(capability)
+}
+
+// InheritFullAccessOverBareWorkspace returns capability cleared to "" when a bare `capability: "workspace"`
+// argument on a writable dispatch should inherit the owner's configured global Full access tier instead of
+// silently downgrading to `acceptEdits`; otherwise it returns capability unchanged. Callers frequently treat
+// `"workspace"` as the label for ordinary writable work; explicit narrowing still works by naming a lower
+// permission mode (`acceptEdits`, `default`, `auto`, `plan`), using a non-Full-Access global tier, or running
+// under a reduced caller ceiling or restricted context.
+//
+// Fail-closed contract: clears capability only when ALL conditions hold:
+//   - capability is literally `"workspace"` (case-insensitive, trimmed),
+//   - no explicit permission mode was named (`permission == ""`),
+//   - the task is not read-only (`!readonly`),
+//   - the owner's explicitly persisted global tier is Full access (`explicitGlobalTier == TierFullAccess`),
+//   - the caller's verified capability ceiling is `"full"`,
+//   - the caller has no guest, meeting, inbox, outward/external, external-watch-wake, taint, or trust-check restriction,
+//   - no continuation execution grant or read-only scope-change gate binds the task (`!boundContinuation`).
+func InheritFullAccessOverBareWorkspace(capability, permission string, readonly bool, explicitGlobalTier, callerCeiling string, callerRestricted, boundContinuation bool) string {
+	if readonly || boundContinuation || callerRestricted ||
+		!strings.EqualFold(strings.TrimSpace(capability), "workspace") ||
+		strings.TrimSpace(permission) != "" ||
+		!IsFullAccessTier(strings.TrimSpace(explicitGlobalTier)) ||
+		!strings.EqualFold(strings.TrimSpace(callerCeiling), "full") {
+		return capability
+	}
+	return ""
+}
+
+// TodoHasReadonlyHistory reports whether a to-do has any read-only stage, linked launch, or plan assignment.
+// Stage or plan-history lookup errors fail closed (readonly=true); non-missing current-plan errors return err.
+func TodoHasReadonlyHistory(stageReadonly, stageOrigin bool, stageErr error, predNeedsApproval bool,
+	agentCount int, agentReadonly func(int) bool, hasPlanScope bool,
+	currentPlan func() (bool, error), isNotInPlan func(error) bool,
+	historyPlans func() (bool, error),
+) (bool, error) {
+	if stageErr != nil || stageReadonly || stageOrigin || predNeedsApproval {
+		return true, nil
+	}
+	for i := range agentCount {
+		if agentReadonly(i) {
+			return true, nil
+		}
+	}
+	if !hasPlanScope {
+		return false, nil
+	}
+	if ro, err := currentPlan(); err == nil {
+		if ro {
+			return true, nil
+		}
+	} else if !isNotInPlan(err) {
+		return true, err
+	}
+	ro, histErr := historyPlans()
+	return ro || histErr != nil, nil
 }

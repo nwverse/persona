@@ -9,9 +9,9 @@ the same anchor for what changed, and uploads the result in batches. The manager
 by its HealthKit UUID in Postgres and hands consumers an ordered change feed. Nothing is converted on the way: the hub keeps
 what HealthKit gave the phone, and every consumer decides its own units, day boundaries and source preference.
 
-Status: the contract (#18135), its storage (#18136: `server/internal/db/health_archive.go`, the manager migration
-`*_health_archive.sql`) and the HTTP API (#18137: `server/internal/modules/health/health_archive.go`) are in; the iPhone side
-follows them. The hub's hello does not announce the archive yet: a client that finds the routes 404 is on an older hub.
+Status: the contract (#18135) and its legacy storage (`server/internal/db/health_archive.go`, the manager migration
+`*_health_archive.sql`) remain in Core for permanent read-only history and X5-A claim migration; live archive writes
+are now owned by the standalone `extensions/health/` package (`extensions/health/internal/archive/`) via `server/internal/healthhost` compat forwarding.
 
 ## The rules the contract keeps
 

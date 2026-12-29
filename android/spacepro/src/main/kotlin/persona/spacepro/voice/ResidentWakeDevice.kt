@@ -15,6 +15,7 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import persona.core.hub.HubDictationConfig
 import persona.spacepro.voice.greeting.HubGreetingSynthesizer
 import persona.spacepro.voice.greeting.WakeGreetingCache
 import persona.spacepro.voice.greeting.WakeGreetingPlayer

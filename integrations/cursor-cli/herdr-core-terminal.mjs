@@ -12,6 +12,7 @@ const readyTitle = / - (?:✅ )?Ready$/u
 const emptyPrompt = /^→\s+(?:Plan, search, build anything|Add a follow-up(?: — \/plan to review and build)?)$/u
 const composerMode = /^(?:(?:Agent|Ask|Plan|Debug) \(shift\+tab to cycle\)|\? for shortcuts)$/u
 const composerModel = /^(?:Auto|Composer|Claude|GPT|Codex|Gemini|Grok)(?:[\w .+()/-])*(?: · (?:MAX|\d+(?:\.\d+)?%|\d+ files? edited))*$/iu
+const definitiveRefusalKinds = new Set(['blocked', 'status_mismatch', 'not_found', 'finished', 'cancelled'])
 
 function refused(message, code) {
   return new RpcError(message, code, { delivered: 'none' })
@@ -83,16 +84,24 @@ export function cursorHerdrCoreTerminal(socketPath) {
     }
   }
 
-  async function get(address, signal) {
+  async function get(address, signal, { allowGone = false } = {}) {
     try {
       return await call('terminal.get', { terminal: address }, undefined, signal)
-    } catch {
+    } catch (error) {
+      if (allowGone && (error?.data?.kind === 'not_found' || error?.data?.kind === 'finished')) {
+        return null
+      }
       throw refused('Persona could not recheck the Cursor terminal', 'cursor_terminal_unavailable')
     }
   }
 
   async function canCancelSend() {
-    const { methods } = await call('rpc.discover')
+    let methods
+    try {
+      ({ methods } = await call('rpc.discover'))
+    } catch {
+      throw refused('Persona could not check Herdr Core send capabilities', 'cursor_terminal_unavailable')
+    }
     return Array.isArray(methods) && methods.some(method => method.name === 'terminal.send' &&
       method.errors?.some(error => error.data?.kind === 'cancelled'))
   }
@@ -103,7 +112,12 @@ export function cursorHerdrCoreTerminal(socketPath) {
 
   async function inspectComposer(target, current, signal) {
     if (!usesTitle(current)) return false
-    const view = await call('terminal.read', { terminal: target.address, lines: 0 }, undefined, signal)
+    let view
+    try {
+      view = await call('terminal.read', { terminal: target.address, lines: 0 }, undefined, signal)
+    } catch {
+      throw refused('Persona could not inspect the Cursor terminal', 'cursor_terminal_unavailable')
+    }
     if (!hasEmptyComposer(view, current.foreground.cwd)) return false
     const after = await get(target.address, signal)
     return stillOwns(after, target) && usesTitle(after) &&
@@ -134,7 +148,8 @@ export function cursorHerdrCoreTerminal(socketPath) {
       // submitting later. Closing the dedicated socket cancels a queued send.
       await call('terminal.send', { terminal: target.address, text }, 4500, signal)
     } catch (error) {
-      if (!signal.aborted && error.code !== 'timeout') throw error
+      if (definitiveRefusalKinds.has(error?.data?.kind)) throw error
+      if (!signal.aborted && error?.code !== 'timeout') throw error
       // The guard may notice Cursor's own response just after submission.
       // Let the original transcript decide whether it received the message.
     } finally {
@@ -152,14 +167,26 @@ export function cursorHerdrCoreTerminal(socketPath) {
         const [nativeId] = label.split(':', 1)
         const id = cursorSessionId(nativeId)
         if (!id) continue
-        bySession.set(id, bySession.has(id) ? null : { terminal, nativeId })
+        let list = bySession.get(id)
+        if (!list) {
+          list = []
+          bySession.set(id, list)
+        }
+        list.push({ terminal, nativeId })
       }
       let cancellation
-      const checked = await Promise.allSettled([...bySession.entries()].filter(([, value]) => value)
-        .map(async ([id, { terminal, nativeId }]) => {
-          const current = await get(terminal.address)
-          if (current?.address !== terminal.address || current.created_ms !== terminal.created_ms ||
-              !boundTo(current, nativeId)) return null
+      const checked = await Promise.allSettled([...bySession.entries()]
+        .map(async ([id, candidates]) => {
+          const verified = []
+          for (const { terminal, nativeId } of candidates) {
+            const current = await get(terminal.address, undefined, { allowGone: true })
+            if (current?.address === terminal.address && current.created_ms === terminal.created_ms &&
+                boundTo(current, nativeId)) {
+              verified.push({ current, nativeId })
+            }
+          }
+          if (verified.length !== 1) return null
+          const { current, nativeId } = verified[0]
           if (reportsIdle(current)) return [id, 'native']
           if (!usesTitle(current) || !(await (cancellation ??= canCancelSend()))) return null
           const target = { address: current.address, nativeId, createdMs: current.created_ms, pid: current.foreground.pid }
@@ -174,16 +201,21 @@ export function cursorHerdrCoreTerminal(socketPath) {
         const label = terminal.labels?.[cursorCoreLabel]
         return typeof label === 'string' && label.startsWith(`${nativeId}:`)
       })
-      if (matches.length > 1) {
+      if (!matches.length) return undefined
+      const checked = await Promise.all(matches.map(async ({ address, created_ms: createdMs }) => {
+        const current = await get(address, undefined, { allowGone: true })
+        return current?.address === address && current.created_ms === createdMs && boundTo(current, nativeId)
+          ? { address, nativeId, createdMs, pid: current.foreground.pid }
+          : null
+      }))
+      const bound = checked.filter(Boolean)
+      if (bound.length > 1) {
         throw refused('More than one Herdr Core terminal reports this Cursor session', 'cursor_terminal_ambiguous')
       }
-      if (!matches.length) return undefined
-      const { address, created_ms: createdMs } = matches[0]
-      const current = await get(address)
-      if (current?.address !== address || current.created_ms !== createdMs || !boundTo(current, nativeId)) {
+      if (!bound.length) {
         throw refused('This terminal has changed Cursor sessions', 'cursor_terminal_changed')
       }
-      return { address, nativeId, createdMs, pid: current.foreground.pid }
+      return bound[0]
     },
 
     async send(target, text, submitted) {
@@ -208,7 +240,7 @@ export function cursorHerdrCoreTerminal(socketPath) {
           await sendFromComposer(target, current.title, text, submitted)
         }
       } catch (error) {
-        if (['blocked', 'status_mismatch', 'not_found', 'finished'].includes(error.data?.kind)) {
+        if (definitiveRefusalKinds.has(error?.data?.kind)) {
           throw refused('Herdr Core stopped the send because Cursor was no longer ready', 'cursor_terminal_blocked')
         }
         throw error

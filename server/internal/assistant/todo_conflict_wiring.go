@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/conflict"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // planWriteScope is the scope explicitly declared on task_plan and retained on the saved plan.
@@ -205,7 +205,7 @@ func (s *Service) planWriteScopeConflicts(ctx context.Context, planned []PlanTas
 			pairs = append(pairs, pair)
 		}
 	}
-	return formatPlannedWriteScopeConflicts(pairs, labels)
+	return conflict.FormatPairs(pairs, labels)
 }
 
 // recheckWriteConflict reads the two exact execution bindings so a closed task, replacement plan, or changed workspace
@@ -239,7 +239,7 @@ func (s *Service) recheckWriteConflict(ctx context.Context, g superviseSignal) (
 
 func plannedTaskRepoKey(t PlanTask) string {
 	if strings.TrimSpace(t.Repo) != "" {
-		if key := normalizeConflictRepoPathKey(t.Machine, t.Repo); key != "" {
+		if key := taskapp.RepoPathKey(t.Machine, t.Repo); key != "" {
 			return key
 		}
 	}
@@ -248,69 +248,14 @@ func plannedTaskRepoKey(t PlanTask) string {
 		if strings.TrimSpace(machine) == "" {
 			machine = t.Machine
 		}
-		if key := normalizeConflictRepoPathKey(machine, t.WorkspaceResolved.Path); key != "" {
+		if key := taskapp.RepoPathKey(machine, t.WorkspaceResolved.Path); key != "" {
 			return key
 		}
 	}
 	if dir := strings.TrimSpace(taskRunDir(t)); dir != "" {
-		if key := normalizeConflictRepoPathKey(t.Machine, dir); key != "" {
+		if key := taskapp.RepoPathKey(t.Machine, dir); key != "" {
 			return key
 		}
 	}
 	return ""
-}
-
-func normalizeConflictRepoPathKey(machine, dir string) string {
-	dir = strings.TrimSpace(dir)
-	if dir == "" {
-		return ""
-	}
-	cleaned := proto.NodeClean(dir)
-	if cleaned == "" || cleaned == "." {
-		return ""
-	}
-	machine = strings.ToLower(strings.TrimSpace(machine))
-	if machine == "" {
-		return cleaned
-	}
-	return machine + ":" + cleaned
-}
-
-func formatPlannedWriteScopeConflicts(conflicts []conflict.PairConflict, labels map[string]string) string {
-	if len(conflicts) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString("\n\nWrite-scope conflicts (same repository):")
-	for _, c := range conflicts {
-		labelA := c.TodoA
-		if l := labels[c.TodoA]; l != "" {
-			labelA = l
-		}
-		labelB := c.TodoB
-		if l := labels[c.TodoB]; l != "" {
-			labelB = l
-		}
-		var details []string
-		if len(c.StaticOverlaps) > 0 {
-			details = append(details, "static overlaps: "+strings.Join(c.StaticOverlaps, ", "))
-		}
-		if len(c.RuntimeFiles) > 0 {
-			details = append(details, "runtime files: "+strings.Join(c.RuntimeFiles, ", "))
-		}
-		var guidance string
-		switch c.Action {
-		case conflict.ActionWarnOverridden:
-			guidance = "static overlap explicitly allowed via force_parallel"
-		default:
-			if c.Layer == conflict.LayerRuntime || c.Layer == conflict.LayerBoth {
-				guidance = "runtime file intersection detected; downgrade to serial execution/merge (force_parallel does not override runtime intersections)"
-			} else {
-				guidance = "recommend running serially or setting force_parallel=true if write scopes are actually disjoint"
-			}
-		}
-		fmt.Fprintf(&b, "\n- %s <-> %s [repo=%s, layer=%s, action=%s] (%s): %s",
-			labelA, labelB, c.RepoKey, c.Layer, c.Action, strings.Join(details, "; "), guidance)
-	}
-	return b.String()
 }

@@ -30,11 +30,37 @@ describe("the manager the assistant page shows", () => {
     expect(managerHeaderFor("/assistant/conversations")).toBe("m-1");
     expect(managerHeaderFor("/assistant?archived=1")).toBe("m-1");
     expect(managerHeaderFor("/assistant/tasks/t1/run")).toBe("m-1");
-    // the new-chat page's token calendar is the current assistant's computers' (#9506); the island's totals are not
+    // the new-chat page's token calendar, Resources token usage breakdowns, and fleet live throughput are the current
+    // assistant's computers' (#9506, #36157); the island's `/usage`, subscription `/usage/windows*`, and per-machine
+    // path routes stay routed by default/ownership
+    expect(managerHeaderFor("/usage/days")).toBe("m-1");
     expect(managerHeaderFor("/usage/days?days=280")).toBe("m-1");
+    expect(managerHeaderFor("/usage/day")).toBe("m-1");
+    expect(managerHeaderFor("/usage/day?date=2026-11-17")).toBe("m-1");
     expect(managerHeaderFor("/usage/hours")).toBe("m-1");
+    expect(managerHeaderFor("/usage/hours?days=7")).toBe("m-1");
+    expect(managerHeaderFor("/usage/projects")).toBe("m-1");
+    expect(managerHeaderFor("/usage/projects?days=7")).toBe("m-1");
+    expect(managerHeaderFor("/usage/projects/detail")).toBe("m-1");
+    expect(managerHeaderFor("/usage/projects/detail?key=git%3Agithub.com%2Facme%2Fapp")).toBe("m-1");
+    expect(managerHeaderFor("/usage/directions")).toBe("m-1");
+    expect(managerHeaderFor("/usage/directions?days=7")).toBe("m-1");
+    expect(managerHeaderFor("/usage/task-outcomes")).toBe("m-1");
+    expect(managerHeaderFor("/usage/task-outcomes?days=7")).toBe("m-1");
+    expect(managerHeaderFor("/usage/task-outcomes/detail")).toBe("m-1");
+    expect(managerHeaderFor("/usage/task-outcomes/detail?todo_id=t_1&days=7")).toBe("m-1");
+    expect(managerHeaderFor("/usage/coverage-gaps")).toBe("m-1");
+    expect(managerHeaderFor("/usage/coverage-gaps?days=7")).toBe("m-1");
+    expect(managerHeaderFor("/machines/live-rate")).toBe("m-1");
+    expect(managerHeaderFor("/machines/live-rate?window=10m")).toBe("m-1");
+    expect(managerHeaderFor("/machines/mac-a/usage")).toBeUndefined();
     expect(managerHeaderFor("/usage")).toBeUndefined();
+    expect(managerHeaderFor("/usage?days=7")).toBeUndefined();
     expect(managerHeaderFor("/usage/windows")).toBeUndefined();
+    expect(managerHeaderFor("/usage/windows/details")).toBeUndefined();
+    expect(managerHeaderFor("/usage/windows/refresh")).toBeUndefined();
+    expect(managerHeaderFor("/usage/day2")).toBeUndefined();
+    expect(managerHeaderFor("/usage/coverage-gaps2")).toBeUndefined();
     // the health page has no switcher; others go by ownership
     expect(managerHeaderFor("/assistant?space=health")).toBeUndefined();
     expect(managerHeaderFor("/assistant/memory?space=health")).toBeUndefined();
@@ -43,6 +69,14 @@ describe("the manager the assistant page shows", () => {
     expect(managerHeaderFor("/inbox")).toBeUndefined();
     chooseManager("assistant");
     expect(managerHeaderFor("/assistant")).toBeUndefined();
+    expect(managerHeaderFor("/usage/day?date=2026-11-17")).toBeUndefined();
+    expect(managerHeaderFor("/usage/projects")).toBeUndefined();
+    expect(managerHeaderFor("/usage/projects/detail?key=acme")).toBeUndefined();
+    expect(managerHeaderFor("/usage/directions")).toBeUndefined();
+    expect(managerHeaderFor("/usage/task-outcomes?days=7")).toBeUndefined();
+    expect(managerHeaderFor("/usage/task-outcomes/detail?todo_id=t_1")).toBeUndefined();
+    expect(managerHeaderFor("/usage/coverage-gaps?days=7")).toBeUndefined();
+    expect(managerHeaderFor("/machines/live-rate?window=3m")).toBeUndefined();
   });
 
   it("follows a default that moved: picking it sends no header", () => {
@@ -287,11 +321,20 @@ describe("api", () => {
     }) as typeof fetch;
     try {
       await api("/assistant");
+      await api("/machines/live-rate?window=3m");
       chooseManager("m-1");
       await api("/assistant/conversations", { method: "POST", json: {} });
+      await api("/machines/live-rate?window=3m");
       await api("/machines");
       // picking it also reads its page again (lib/store.ts)
-      expect(seen).toEqual(["GET /assistant null", "GET /assistant m-1", "POST /assistant/conversations m-1", "GET /machines null"]);
+      expect(seen).toEqual([
+        "GET /assistant null",
+        "GET /machines/live-rate?window=3m null",
+        "GET /assistant m-1",
+        "POST /assistant/conversations m-1",
+        "GET /machines/live-rate?window=3m m-1",
+        "GET /machines null",
+      ]);
       // the health space's own requests: modules/health/reports.manager.test.ts
     } finally {
       globalThis.fetch = real;

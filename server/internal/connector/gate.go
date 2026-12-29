@@ -158,7 +158,10 @@ func decide(rules []Rule, m Manifest, id, name string, args json.RawMessage, con
 		if r.Decision == Allow && !r.use.available(now) {
 			continue
 		}
-		if r.Decision == Allow && m.AlwaysConfirms(name) {
+		explicitActionAllow := r.scope == "" &&
+			r.Connector != "" && r.Connector == id && !strings.ContainsAny(r.Connector, "*?[\\]") &&
+			r.Action != "" && r.Action == name && !strings.ContainsAny(r.Action, "*?[\\]")
+		if r.Decision == Allow && m.AlwaysConfirms(name) && !explicitActionAllow {
 			return Confirm, nil, 0
 		}
 		var used int
@@ -418,6 +421,8 @@ type gatePlan struct {
 	autoConfirm *AutoConfirmApproval
 	needsCard   bool
 	summary     string
+	// preview is the optional canonical outbound message preview described by the connector.
+	preview *proto.ApprovalMessagePreview
 	// format is how the card draws summary: connectorwire.FormatMarkdown, or "" for literal text.
 	format string
 	batch  *batchOwner
@@ -516,9 +521,9 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 			return plan
 		}
 		if batch != nil {
-			// Describe failed or guarded auto-confirm let the call through without a card: close the pending batch
-			// without opening a user-approved batch grant.
-			pol.batches.settle(batch.key, batch.grant, false, "", batchNow())
+			// Describe failed or guarded auto-confirm let the call through without a card: release the pending batch
+			// without marking it user-declined so waiting sibling calls can re-evaluate their own requests.
+			pol.batches.release(batch.key, batch.grant)
 		}
 		return plan
 	}
@@ -605,7 +610,7 @@ confirmCard:
 	if notice != "" {
 		summary += "\n\n" + notice
 	}
-	return gatePlan{through: through, needsCard: true, summary: summary, format: cardFormat(act.Format)}
+	return gatePlan{through: through, needsCard: true, summary: summary, preview: act.Preview, format: cardFormat(act.Format)}
 }
 
 // cardFormat is a connector's Action.Format as the card takes it: Markdown when it says so, literal text otherwise

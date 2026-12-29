@@ -22,6 +22,7 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ChatRepository
 import persona.core.contracts.api.ChatSnapshot
 import persona.core.contracts.parseTime
+import persona.core.domain.tasks.isPassedUpFrom
 import persona.core.navigation.DecisionSource
 import persona.core.navigation.MessageJumps
 import java.time.Instant
@@ -32,12 +33,18 @@ internal data class ToDecideCard(val request: Interaction, val task: Boolean, va
 
 private val TaskDecisionKinds = setOf("question", "plan", "permission", "screen", "elicitation")
 
-/** Preserve the conversation's own order and use stable oldest-first order for its tasks. */
+/**
+ * Preserve the conversation's own order and use stable oldest-first order for its tasks. The cards passed up to the owner
+ * from the conversations of [passedUpFrom] ([isPassedUpFrom]) come with the tasks': another session asks them too. One
+ * with a display copy among [own] is shown once, as the original, which is the card the tray lists.
+ */
 internal fun toDecideCards(
-    own: List<Interaction>, requests: List<Interaction>, taskKeys: Set<SessionKey>, taskTitle: (Interaction) -> String?,
-): List<ToDecideCard> = (
-    own.filterNot { it.isSupervisorHeld }.map { ToDecideCard(it, task = false) } + requests.asSequence()
-        .filter { !it.isSupervisorHeld && it.sessionKey in taskKeys && it.kind in TaskDecisionKinds }
+    own: List<Interaction>, requests: List<Interaction>, taskKeys: Set<SessionKey>, passedUpFrom: Set<String> = emptySet(),
+    taskTitle: (Interaction) -> String?,
+): List<ToDecideCard> {
+    val passedUp = requests.filter { it.isPassedUpFrom(passedUpFrom) }.mapTo(HashSet()) { it.id }
+    return (own.filterNot { it.isSupervisorHeld || it.mirrorOf in passedUp }.map { ToDecideCard(it, task = false) } + requests.asSequence()
+        .filter { !it.isSupervisorHeld && (it.sessionKey in taskKeys && it.kind in TaskDecisionKinds || it.id in passedUp) }
         // Coarse or unparsed timestamps tie often; stable session then id keys keep oldest-first deterministic.
         .sortedWith(
             compareBy<Interaction> { parseTime(it.createdAt) ?: Instant.MIN }
@@ -47,13 +54,20 @@ internal fun toDecideCards(
         )
         .map { ToDecideCard(it, task = true, title = taskTitle(it)) }
         .toList()
-    ).distinctBy(ToDecideCard::id)
+        ).distinctBy(ToDecideCard::id)
+}
 
 @Stable
-internal class ToDecideState(current: String? = null, index: Int = 0, folded: Set<String> = emptySet()) {
+internal class ToDecideState(
+    current: String? = null,
+    index: Int = 0,
+    folded: Set<String> = emptySet(),
+    initiallyInitialized: Boolean = false,
+) {
     private var current by mutableStateOf(current)
     private var index by mutableIntStateOf(index)
     private var folded by mutableStateOf(folded)
+    private var initialized = initiallyInitialized
 
     fun selected(ids: List<String>): Int? {
         if (ids.isEmpty()) return null
@@ -71,6 +85,12 @@ internal class ToDecideState(current: String? = null, index: Int = 0, folded: Se
             index = 0
             return
         }
+        // The resolved index can belong to the list before auto-show selected a newly arrived ID. Follow the current
+        // ID whenever it is still present instead of restoring that stale numeric slot.
+        if (current != null && current in ids) {
+            index = ids.indexOf(current)
+            return
+        }
         val target = ids.getOrNull(resolved) ?: return
         current = target
         index = resolved
@@ -84,20 +104,70 @@ internal class ToDecideState(current: String? = null, index: Int = 0, folded: Se
 
     fun isCollapsed(ids: List<String>): Boolean = ids.any { it in folded }
     fun newSinceCollapse(ids: List<String>): Int = if (isCollapsed(ids)) ids.count { it !in folded } else 0
-    fun collapse(ids: List<String>) { folded = ids.toSet() }
+    fun collapse(ids: List<String>) {
+        initialized = true
+        folded = ids.toSet()
+    }
+
     fun show(ids: List<String>, id: String? = null) {
+        initialized = true
         folded = emptySet()
         if (id != null) select(ids, ids.indexOf(id))
     }
 
+    /**
+     * Apply the device's auto-show memory when the first non-empty list arrives. A first batch whose cards were all
+     * shown before starts folded; any unseen card opens the dock at that card, including one arriving after the user
+     * folded the stack.
+     *
+     * @return whether [unseen] should be persisted as auto-shown.
+     */
+    fun autoShow(ids: List<String>, unseen: List<String>): Boolean {
+        if (ids.isEmpty()) return false
+        if (!initialized) {
+            initialized = true
+            if (unseen.isEmpty()) {
+                folded = ids.toSet()
+                return false
+            }
+        } else if (unseen.isEmpty()) {
+            return false
+        }
+        folded = emptySet()
+        unseen.firstOrNull()?.let { select(ids, ids.indexOf(it)) }
+        return true
+    }
+
     companion object {
         val Saver: Saver<ToDecideState, Any> = listSaver(
-            save = { listOf(it.current.orEmpty(), it.index, ArrayList(it.folded)) },
+            save = { listOf(it.current.orEmpty(), it.index, ArrayList(it.folded), it.initialized) },
             restore = { saved ->
-                ToDecideState((saved[0] as String).ifEmpty { null }, saved[1] as Int,
-                    (saved[2] as List<*>).filterIsInstance<String>().toSet())
+                ToDecideState(
+                    (saved[0] as String).ifEmpty { null }, saved[1] as Int,
+                    (saved[2] as List<*>).filterIsInstance<String>().toSet(),
+                    // State saved by older builds has no initialization flag; preserve its restored presentation.
+                    initiallyInitialized = saved.getOrNull(3) as? Boolean ?: true,
+                )
             },
         )
+    }
+}
+
+internal interface DecisionShownCache {
+    fun unshown(session: SessionKey, ids: List<String>): List<String>
+    fun markShown(session: SessionKey, ids: List<String>)
+}
+
+/** Bridges the persisted auto-show memory and the page's [ToDecideState]. */
+internal class ToDecideAutoShow(
+    private val session: SessionKey,
+    private val state: ToDecideState,
+    private val shown: DecisionShownCache,
+) {
+    fun onCards(ids: List<String>) {
+        if (ids.isEmpty()) return
+        val unseen = shown.unshown(session, ids)
+        if (state.autoShow(ids, unseen)) shown.markShown(session, unseen)
     }
 }
 

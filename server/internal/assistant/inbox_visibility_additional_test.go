@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -23,15 +24,15 @@ func (e *visibilityProviderExtensions) InboxVisibilityProvider(source string) bo
 	return e.providers[source]
 }
 
-func linkVisibilityTestMerge(h *inboxHub, survivor, member *InboxItem) {
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
+func linkVisibilityTestMerge(h *inboxHub, survivor, member *record.InboxItem) {
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
 	member.MergedInto = survivor.ID
 	survivor.MergedFrom = []InboxMergeRef{{ID: member.ID, Source: member.Source, Title: member.Title}}
-	h.Service.inbox.items[survivor.ID], h.Service.inbox.items[member.ID] = survivor, member
+	h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[member.ID] = survivor, member
 }
 
-func visibilityTestMergeMember(survivor *InboxItem) *InboxItem {
+func visibilityTestMergeMember(survivor *record.InboxItem) *record.InboxItem {
 	member := actionItem("lark:synthetic-private:merged-member", survivor.UpdatedAt.Add(-time.Minute))
 	member.Source = "lark"
 	member.Lark = &InboxLark{FeedID: "synthetic-private"}
@@ -44,19 +45,19 @@ func visibilityTestMergeMember(survivor *InboxItem) *InboxItem {
 func TestInboxVisibilityInitialHandoffFailsClosedSynchronously(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		setup func(*inboxHub, *InboxItem)
+		setup func(*inboxHub, *record.InboxItem)
 	}{
-		{name: "current configuration", setup: func(h *inboxHub, it *InboxItem) {
+		{name: "current configuration", setup: func(h *inboxHub, it *record.InboxItem) {
 			it.Lark.FeedID = "synthetic-private"
 			h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
 		}},
-		{name: "persistent marker", setup: func(_ *inboxHub, it *InboxItem) {
+		{name: "persistent marker", setup: func(_ *inboxHub, it *record.InboxItem) {
 			it.VisibilityExcluded = true
 		}},
-		{name: "historical mixed merge", setup: func(h *inboxHub, it *InboxItem) {
+		{name: "historical mixed merge", setup: func(h *inboxHub, it *record.InboxItem) {
 			linkVisibilityTestMerge(h, it, visibilityTestMergeMember(it))
 		}},
-		{name: "configuration failure", setup: func(h *inboxHub, _ *InboxItem) {
+		{name: "configuration failure", setup: func(h *inboxHub, _ *record.InboxItem) {
 			h.in.mu.Lock()
 			h.in.configErr = errors.New("synthetic configuration outage")
 			h.in.mu.Unlock()
@@ -75,9 +76,9 @@ func TestInboxVisibilityInitialHandoffFailsClosedSynchronously(t *testing.T) {
 			if got := conversationStarts(h.f); len(got) != 0 {
 				t.Fatalf("the denied handoff started %d conversations", len(got))
 			}
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			handoffs := len(it.Handoffs)
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Release()
 			if handoffs != 0 {
 				t.Fatalf("the denied handoff recorded %d sends", handoffs)
 			}
@@ -92,8 +93,8 @@ func TestInboxVisibilityHistoricalMixedMergeBlocksSuggestionLifecycle(t *testing
 		if _, err := suggestTool(t, h, `{"kind":"reply","text":"Synthetic reply through a mixed merge"}`); err == nil {
 			t.Fatal("a survivor containing a quarantined member accepted a new suggestion")
 		}
-		if currentSuggestion(it) != nil || len(lark.got) != 0 {
-			t.Fatalf("denied creation changed suggestion or sender state: %+v, sends=%d", currentSuggestion(it), len(lark.got))
+		if record.CurrentSuggestion(it) != nil || len(lark.got) != 0 {
+			t.Fatalf("denied creation changed suggestion or sender state: %+v, sends=%d", record.CurrentSuggestion(it), len(lark.got))
 		}
 	})
 
@@ -143,7 +144,7 @@ func TestInboxVisibilityLegacyMirroredFinalSend(t *testing.T) {
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"Synthetic old-client mirrored reply"}`); err != nil {
 		t.Fatal(err)
 	}
-	g := mirroredLegacyReply(it)
+	g := record.MirroredLegacyReply(it)
 	if g == nil {
 		t.Fatal("test setup did not expose an old-client mirrored draft")
 	}
@@ -168,7 +169,7 @@ func TestInboxVisibilityGroupingFiltersHistoricalMixedMerge(t *testing.T) {
 	survivor.Title = "SECRET-MIXED-MERGE-GROUP-TITLE"
 	survivor.Group = &InboxGroup{Connector: "lark", Thread: "chat:F1"}
 	linkVisibilityTestMerge(h, survivor, visibilityTestMergeMember(survivor))
-	events := h.Service.groupEventsWithVisibility("lark", "chat:F1", "", nil)
+	events := h.Service.groupEvents("lark", "chat:F1", "", nil)
 	for _, event := range events {
 		if event.ID == survivor.ID || strings.Contains(event.Title, "SECRET-MIXED-MERGE") {
 			t.Fatalf("a quarantined merged member kept its survivor in grouping: %+v", event)
@@ -194,11 +195,11 @@ func TestInboxVisibilityTaskNotificationsFailClosed(t *testing.T) {
 			if !persistent {
 				h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
 			}
-			h.Service.inbox.mu.Lock()
-			h.Service.inbox.items[it.ID] = it
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Hold()
+			h.Service.inbox.look().Items()[it.ID] = it
+			h.Service.inbox.Release()
 
-			s.superviseInbox(t.Context(), []*InboxItem{it}, map[*InboxItem]bool{it: true})
+			s.superviseInbox(t.Context(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
 			if g, ok := pendingInbox(s, todo.ID); ok {
 				t.Fatalf("excluded item raised a task notification: %+v", g.Inbox)
 			}
@@ -225,9 +226,9 @@ func TestInboxVisibilityPendingDeliveryAfterQuarantineRollback(t *testing.T) {
 	it.Source = "lark"
 	it.Lark.FeedID = "synthetic-private"
 	h.Service.originSet(t.Context(), "server", "s1", OriginInbox, it.ID, "")
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.tell(it, inboxNote{Name: prompts.NoteNewMessages, Context: "SECRET-ROLLED-BACK-PENDING-NOTE"}, true, time.Now())
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	it.Tell(record.InboxNote{Name: prompts.NoteNewMessages, Context: "SECRET-ROLLED-BACK-PENDING-NOTE"}, true, time.Now())
+	h.Service.inbox.Release()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
 	h.st.imu.Lock()
 	h.st.down = errors.New("synthetic inbox write outage")
@@ -255,9 +256,9 @@ func TestInboxVisibilityOrdinaryTaskJudgeFailsClosed(t *testing.T) {
 			it.Source = "lark"
 			it.Lark.FeedID = "synthetic-private"
 			it.Context = "SECRET-ORDINARY-TASK-JUDGE-CONTEXT"
-			it.Agent = &InboxAgent{State: AgentQueued}
+			it.Agent = &record.InboxAgent{State: record.AgentQueued}
 			it.VisibilityExcluded = persistent
-			h.Service.inbox.items[it.ID] = it
+			h.Service.inbox.look().Items()[it.ID] = it
 			if !persistent {
 				h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
 			}
@@ -316,31 +317,6 @@ func TestInboxVisibilityTriagePreviewFailsBeforeModel(t *testing.T) {
 	}
 }
 
-func TestInboxVisibilityMailTranslationReadsNoBody(t *testing.T) {
-	for _, persistent := range []bool{false, true} {
-		t.Run(map[bool]string{false: "current configuration", true: "persistent marker"}[persistent], func(t *testing.T) {
-			h, en, _, translated := translateHub(t)
-			en.VisibilityExcluded = persistent
-			if !persistent {
-				h.setConfig(func(c *assistantwire.InboxConfig) {
-					c.Visibility = &assistantwire.InboxVisibilityConfig{Sources: []string{"mail"}, Chats: []string{"synthetic-private"}}
-				})
-			}
-			h.Service.translateInbox(t.Context())
-			h.passOver()
-			h.in.mu.Lock()
-			reads := h.in.mail.reads
-			h.in.mu.Unlock()
-			if reads != 0 || translated() != 0 {
-				t.Fatalf("excluded mail translation read %d bodies and made %d model calls", reads, translated())
-			}
-			if en.Translations != nil {
-				t.Fatalf("excluded mail acquired a translation: %+v", en.Translations)
-			}
-		})
-	}
-}
-
 func TestInboxVisibilityFolderPathsAndCountsExcludeMergedMembers(t *testing.T) {
 	h := newInboxHub(t)
 	model, calls := captureModel(t, `{"folders":{}}`)
@@ -364,7 +340,7 @@ func TestInboxVisibilityFolderPathsAndCountsExcludeMergedMembers(t *testing.T) {
 	ordinary.Source = "lark"
 	ordinary.Lark.FeedID = "synthetic-allowed"
 	ordinary.Folder = "ordinary/folder"
-	h.Service.inbox.items[allowed.ID], h.Service.inbox.items[private.ID], h.Service.inbox.items[ordinary.ID] = allowed, private, ordinary
+	h.Service.inbox.look().Items()[allowed.ID], h.Service.inbox.look().Items()[private.ID], h.Service.inbox.look().Items()[ordinary.ID] = allowed, private, ordinary
 	linkVisibilityTestMerge(h, memberSurvivor, visibilityTestMergeMember(memberSurvivor))
 
 	out, err := h.Service.toolInboxFolders(t.Context(), json.RawMessage(`{}`))
@@ -374,7 +350,7 @@ func TestInboxVisibilityFolderPathsAndCountsExcludeMergedMembers(t *testing.T) {
 	if strings.Contains(out, "SECRET-PRIVATE-FOLDER") || !strings.Contains(out, "ordinary/folder (1, 1 open)") {
 		t.Fatalf("folder paths or counts include excluded items: %s", out)
 	}
-	if err := h.Service.fileBatch(t.Context(), []*InboxItem{allowed}); err != nil {
+	if err := h.Service.fileBatch(t.Context(), []string{allowed.ID}); err != nil {
 		t.Fatal(err)
 	}
 	got := calls()
@@ -401,14 +377,14 @@ func TestInboxVisibilityQuarantineRetainsAuditAcrossReload(t *testing.T) {
 	unsent.Source = "lark"
 	unsent.Lark.FeedID = "synthetic-private"
 	unsent.Context = "SECRET-UNSENT-BODY-RETAINED"
-	unsent.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "Synthetic unsent suggestion retained"}
-	h.Service.inbox.mu.Lock()
+	unsent.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, Text: "Synthetic unsent suggestion retained"}
+	h.Service.inbox.Hold()
 	sent.Source = "lark"
 	sent.Lark.FeedID = "synthetic-private"
 	sent.Context = "SECRET-SENT-BODY-RETAINED"
-	h.Service.inbox.items[unsent.ID] = unsent
-	h.Service.inbox.mu.Unlock()
-	if failed := h.Service.saveInbox(t.Context(), []*InboxItem{sent, unsent}); len(failed) != 0 {
+	h.Service.inbox.look().Items()[unsent.ID] = unsent
+	h.Service.inbox.Release()
+	if failed := h.Service.inbox.Save(t.Context(), []*record.InboxItem{sent, unsent}); len(failed) != 0 {
 		t.Fatalf("test setup could not save retained rows: %+v", failed)
 	}
 	h.Service.quarantineInboxVisibility(t.Context(), visibilityTestConfig())
@@ -420,19 +396,19 @@ func TestInboxVisibilityQuarantineRetainsAuditAcrossReload(t *testing.T) {
 	if err := next.Service.inboxReady(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	next.Service.inbox.mu.Lock()
-	loadedSent, loadedUnsent := next.Service.inbox.items[sent.ID], next.Service.inbox.items[unsent.ID]
-	next.Service.inbox.mu.Unlock()
+	next.Service.inbox.Hold()
+	loadedSent, loadedUnsent := next.Service.inbox.look().Items()[sent.ID], next.Service.inbox.look().Items()[unsent.ID]
+	next.Service.inbox.Release()
 	if loadedSent == nil || loadedUnsent == nil {
 		t.Fatalf("quarantine deleted rows before reload: sent=%v unsent=%v", loadedSent != nil, loadedUnsent != nil)
 	}
 	if !loadedSent.VisibilityExcluded || !loadedUnsent.VisibilityExcluded || loadedSent.Context != sent.Context || loadedUnsent.Context != unsent.Context {
 		t.Fatalf("reload lost quarantine or source bodies: sent=%+v unsent=%+v", loadedSent, loadedUnsent)
 	}
-	if currentSuggestion(loadedUnsent) == nil || currentSuggestion(loadedUnsent).Text != unsent.Suggestion.Text {
+	if record.CurrentSuggestion(loadedUnsent) == nil || record.CurrentSuggestion(loadedUnsent).Text != unsent.Suggestion.Text {
 		t.Fatalf("reload lost the unsent suggestion: %+v", loadedUnsent.Suggestion)
 	}
-	attempt := suggestionAttempt(loadedSent, 1)
+	attempt := record.SuggestionAttempt(loadedSent, 1)
 	if attempt == nil || attempt.Status != suggestionSent || attempt.Text != "Synthetic sent reply retained for audit" {
 		t.Fatalf("reload lost the sent-attempt audit: %+v", loadedSent.SuggestionAttempts)
 	}

@@ -34,6 +34,7 @@ type wireMessage[P any] struct {
 	Event   string    `json:"event,omitempty"`
 	Trace   string    `json:"trace,omitempty"`      // a request's traceparent, before params (trace.go)
 	Lineage LineageID `json:"lineage_id,omitempty"` // causal workflow lineage, before params (trace.go)
+	Epoch   int64     `json:"epoch,omitempty"`      // caller's monotonic manager writer epoch, before params (epoch.go)
 	Params  P         `json:"params,omitempty"`
 	Result  P         `json:"result,omitempty"`
 	Error   *Error    `json:"error,omitempty"`
@@ -162,6 +163,11 @@ type Peer struct {
 	// only on the connection to the program whose trace this one continues; any other peer's trace is ignored.
 	AcceptTrace bool
 
+	// CallEpoch returns the monotonic manager writer epoch (>0) attached to outbound requests and events (epoch.go).
+	CallEpoch func() int64
+	// AcceptEpoch hands an incoming frame's epoch to its handler via CallerEpoch (epoch.go).
+	AcceptEpoch bool
+
 	// ObserveFrame receives metadata for decoded input and successfully written output.
 	// Set it before use. It can run concurrently and must return promptly.
 	ObserveFrame func(FrameObservation)
@@ -178,6 +184,9 @@ type Peer struct {
 	// LineFilter rewrites at dispatch. LineWritten receives the original line after the whole write succeeds.
 	LineFilter  func([]byte) []byte
 	LineWritten func([]byte)
+	// BufferNotify optionally intercepts outbound notifications before writing to the transport
+	// (e.g. during a planned manager handover hold). It calls encode only when buffering is active.
+	BufferNotify func(event string, encode func() ([]byte, error)) bool
 	// OnLanes runs when output switches, including after a late negotiation reply.
 	OnLanes func()
 	// AcceptLanes optionally gates incoming upgrade offers. A nil gate accepts offers when lanes are enabled.
@@ -324,7 +333,7 @@ func (p *Peer) Serve(ctx context.Context, r io.Reader) error {
 				if connection == nil {
 					connection = context.WithValue(ctx, connKey{}, ctx)
 				}
-				p.OnEventContext(p.withCallerTrace(connection, m), m.Event, json.RawMessage(m.Params))
+				p.OnEventContext(p.withCallerEpoch(p.withCallerTrace(connection, m), m), m.Event, json.RawMessage(m.Params))
 			} else if p.OnEvent != nil {
 				p.OnEvent(m.Event, json.RawMessage(m.Params))
 			}
@@ -420,20 +429,21 @@ func (p *Peer) finishRequest(id string, req *incomingRequest) {
 		}
 	}
 	p.mu.Unlock()
-	req.cancel()
 }
 
 func (p *Peer) handle(ctx context.Context, m message) {
 	req, _ := ctx.(*incomingRequest)
+	var writeErr error
 	if p.TrackReplies {
 		hooks := &replyHooks{}
 		ctx = context.WithValue(ctx, replyKey{}, hooks)
-		defer hooks.run()
+		defer func() { hooks.finish(writeErr) }()
 	}
 	if req != nil {
+		defer req.cancel() // after the reply write: context.AfterFunc users read the end as "answered"
 		defer p.finishRequest(string(m.ID), req)
 	}
-	ctx = p.withCallerTrace(ctx, m)
+	ctx = p.withCallerEpoch(p.withCallerTrace(ctx, m), m)
 	var res any
 	var err error
 	if p.OnRequest == nil {
@@ -441,11 +451,15 @@ func (p *Peer) handle(ctx context.Context, m message) {
 	} else {
 		res, err = p.callRequest(ctx, m.Method, json.RawMessage(m.Params))
 	}
+	// The handler has finished: release its concurrency slot before the reply becomes observable.
+	if req != nil {
+		p.finishRequest(string(m.ID), req)
+	}
 	send := func(makeLine func() ([]byte, error)) error {
 		_, writeErr := p.sendPrepared(context.Background(), p.replyRoute(m.Method), frameLabel{kind: FrameReply, name: m.Method}, false, makeLine)
 		return writeErr
 	}
-	writeErr := send(func() ([]byte, error) {
+	writeErr = send(func() ([]byte, error) {
 		reply := message{ID: m.ID}
 		if err == nil {
 			raw, marshalErr := Marshal(res)
@@ -631,12 +645,15 @@ func (e writePanic) Error() string { return fmt.Sprintf("rpc: write callback pan
 // answer that frame as an error and leave the peer (and its process) alive instead of killing it, the way
 // net/http recovers its own handler goroutines (#28744).
 func (p *Peer) callRequest(ctx context.Context, method string, params json.RawMessage) (res any, err error) {
-	defer func() {
-		if v := recover(); v != nil {
-			err = fmt.Errorf("rpc: handler %s panicked: %v", method, v)
-		}
-	}()
+	defer CatchHandlerPanic(method, &err)
 	return p.OnRequest(ctx, method, params)
+}
+
+// CatchHandlerPanic is deferred by a request handler or by its detached owner.
+func CatchHandlerPanic(method string, err *error) {
+	if v := recover(); v != nil {
+		*err = fmt.Errorf("rpc: handler %s panicked: %v", method, v)
+	}
 }
 
 // A callback in a detached worker can only propagate a panic to a caller still waiting for it.
@@ -801,16 +818,32 @@ func (p *Peer) call(ctx context.Context, method string, params, out any, grace t
 	}
 	id, ch, err := p.register(method, detail, false)
 	if err != nil {
-		return err
+		return NotSent(err)
 	}
 	var writing <-chan error
-	defer func() { p.retireAfter(id, writing, nil) }()
+	afterDispatched := afterDispatchedOf(ctx)
+	dispatched := false
+	fireDispatched := func() {
+		if afterDispatched != nil && !dispatched {
+			dispatched = true
+			afterDispatched()
+		}
+	}
+	defer func() {
+		fireDispatched()
+		p.retireAfter(id, writing, nil)
+	}()
 	label := (message{ID: MessageID(id), Method: method}).writeLabel(detail)
 	obs, writeErr := p.sendPrepared(ctx, p.lanes.request(method), label, true, func() ([]byte, error) {
-		return p.prepareCallWithLineage(id, method, traceOf(ctx), lineageOf(ctx), params)
+		body, err := p.prepareCallWithHeader(id, method, traceOf(ctx), lineageOf(ctx), p.outboundEpoch(ctx), params)
+		return body, NotSent(err)
 	})
+	fireDispatched()
 	writing = obs.completion
 	if writeErr != nil {
+		if _, sizeRefused := writeErr.(writeLimitError); sizeRefused || writeErr == errFrameBudget {
+			return NotSent(writeErr) // a local request size refusal, before the transport write
+		}
 		cause := ctx.Err()
 		if cause != nil && errors.Is(writeErr, ErrNotSent) && errors.Is(writeErr, cause) {
 			return taggedCause{writeErr, ErrNotWritten}
@@ -976,6 +1009,9 @@ func (p *Peer) waitCancel(done <-chan error, sent <-chan time.Time, replies <-ch
 
 func decodeReply(m message, out any) error {
 	if m.Error != nil {
+		if isInboundLimitNotDispatched(m.Error) {
+			return NotSent(m.Error)
+		}
 		return m.Error
 	}
 	if out != nil && len(m.Result) > 0 {
@@ -1086,14 +1122,43 @@ func await[T any](ctx context.Context, closed <-chan struct{}, ready <-chan T) (
 }
 
 type replyKey struct{}
+type afterDispatchedKey struct{}
+
+// WithAfterDispatched attaches a callback invoked once immediately after an outbound Call writes its
+// request frame to the peer (or before Call returns on earlier failure), without waiting for the reply.
+// Stacking multiple calls chains them so outer callers' callbacks are never overwritten.
+func WithAfterDispatched(ctx context.Context, fn func()) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	if prev := afterDispatchedOf(ctx); prev != nil {
+		return context.WithValue(ctx, afterDispatchedKey{}, func() { fn(); prev() })
+	}
+	return context.WithValue(ctx, afterDispatchedKey{}, fn)
+}
+
+func afterDispatchedOf(ctx context.Context) func() {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(afterDispatchedKey{}).(func())
+	return fn
+}
+
 type replyHooks struct {
 	mu        sync.Mutex
-	callbacks []func()
+	callbacks []func(error)
 	finished  bool
 }
 
 // AfterReply registers work after the reply write. It returns false for an untracked or completed reply.
 func AfterReply(ctx context.Context, done func()) bool {
+	return AfterReplyErr(ctx, func(error) { done() })
+}
+
+// AfterReplyErr registers work after the reply write, receiving any write error.
+// It returns false for an untracked or completed reply.
+func AfterReplyErr(ctx context.Context, done func(error)) bool {
 	hooks, ok := ctx.Value(replyKey{}).(*replyHooks)
 	if !ok {
 		return false
@@ -1107,14 +1172,16 @@ func AfterReply(ctx context.Context, done func()) bool {
 	return true
 }
 
-func (h *replyHooks) run() {
+func (h *replyHooks) run() { h.finish(nil) }
+
+func (h *replyHooks) finish(err error) {
 	h.mu.Lock()
 	callbacks := h.callbacks
 	h.callbacks = nil
 	h.finished = true
 	h.mu.Unlock()
 	for _, done := range callbacks {
-		done()
+		done(err)
 	}
 }
 
@@ -1131,11 +1198,32 @@ func (p *Peer) setSuspended(suspended bool) {
 	p.mu.Unlock()
 }
 
+// Quiescent checks for an open peer with no calls in either direction. A runtime serving
+// a package request has no session list, but is still using the connection.
+func (p *Peer) Quiescent() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.isClosed() && !p.suspended && p.runningData == 0 && p.runningControl == 0 && len(p.pending) == 0
+}
+
 // Pending is how many of this peer's own calls still wait for their reply.
 func (p *Peer) Pending() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.pending)
+}
+
+// PendingMethods returns the sorted methods of this peer's calls still waiting for their reply.
+// It is a diagnostic snapshot: a drain barrier that cannot finish can name what is holding it.
+func (p *Peer) PendingMethods() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	methods := make([]string, 0, len(p.pending))
+	for _, call := range p.pending {
+		methods = append(methods, call.method)
+	}
+	sort.Strings(methods)
+	return methods
 }
 
 // WaitPending drains registered calls, including physical writes their callers left. The read loop must continue.

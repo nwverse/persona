@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -47,6 +49,10 @@ func TestDecisionButtonReceiptMatchesCard(t *testing.T) {
 				reviewTask(t, s, todo.ID, ryokanDecision())
 			}
 			a := askOf(s, todo.ID)
+			if a == nil || a.Story == nil {
+				t.Fatalf("decision has no shared story snapshot: %+v", a)
+			}
+			wantStory := *a.Story
 			agentAtWork(f, todo)
 			press := botcard.CardAction{}
 			press.Operator.OpenID = "ou_me"
@@ -72,10 +78,7 @@ func TestDecisionButtonReceiptMatchesCard(t *testing.T) {
 				press.Action.Value["opt"] = "Unknown option"
 				wantType = "error"
 			case "empty":
-				s.accept.mu.Lock()
-				s.accept.asks[todo.ID].Recommend = ""
-				s.saveAcceptLocked(ctx)
-				s.accept.mu.Unlock()
+				acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.Recommend = "" })
 				press.Action.Value["opt"] = ""
 				wantType = "info"
 			case "failure":
@@ -115,6 +118,9 @@ func TestDecisionButtonReceiptMatchesCard(t *testing.T) {
 				t.Fatalf("button response: %+v, want type %s (toast %+v)", resp, wantType, resp.Toast)
 			}
 			after := askOf(s, todo.ID)
+			if after.Story == nil || *after.Story != wantStory {
+				t.Fatalf("callback changed the story snapshot: before=%+v after=%+v", wantStory, after.Story)
+			}
 			if wantType != "success" {
 				if !after.AcceptedAt.IsZero() || after.OptionTaken || len(sentToAgent(f)) != before {
 					t.Fatalf("rejected callback took the choice: %+v", after)
@@ -140,14 +146,16 @@ func TestDecisionButtonReceiptMatchesCard(t *testing.T) {
 			mu.Unlock()
 			if len(cards) == 0 || !strings.Contains(cards[len(cards)-1], want) {
 				t.Errorf("refreshed card lacks %q: %v", want, cards)
+			} else if goal := storyFieldsOf(t, &wantStory).Goal; !strings.Contains(cards[len(cards)-1], goal) {
+				t.Errorf("refreshed card lost story goal %q: %v", goal, cards)
 			}
-			s.accept.mu.Lock()
-			s.accept.asks = nil
-			s.accept.loaded = false
-			s.accept.mu.Unlock()
-			restored, ok := s.askCopy(todo.ID)
+			rereadAsks(s)
+			restored, ok := s.accept.Ask(todo.ID)
 			if !ok || acceptedNote(s.botLang(ctx), &restored) != want {
 				t.Errorf("restored receipt differs: %+v", restored)
+			}
+			if restored.Story == nil || *restored.Story != wantStory {
+				t.Errorf("restored story differs: before=%+v after=%+v", wantStory, restored.Story)
 			}
 			sends := len(sentToAgent(f))
 			again := invoke()

@@ -159,6 +159,10 @@ function parseCronField(
       const endToken = base.slice(dashIdx + 1);
       // Reject stepped range ending in 7 to match server sundaySeven() rule.
       if (allowSevenAsZero && slashParts.length === 2 && endToken === '7') return null;
+      if (allowSevenAsZero && slashParts.length === 1 && startToken === '7' && endToken === '7') {
+        out.add(0);
+        continue;
+      }
       const startVal = parseFieldAtom(startToken, min, max, names, false);
       let endVal: number | null = null;
       let wrapsSunday = false;
@@ -210,23 +214,28 @@ interface ParsedCronSpec {
 }
 
 function computeMinimumGap(minutes: number[], hours: Set<number>): number {
+  if (minutes.length === 0 || hours.size === 0) return 0;
   let gap = 24 * 60;
   for (let i = 1; i < minutes.length; i++) {
     const diff = minutes[i] - minutes[i - 1];
     if (diff < gap) gap = diff;
   }
-  let adjacentHours = false;
+  const span = minutes[minutes.length - 1] - minutes[0];
+  let firstHour = -1;
+  let lastHour = -1;
+  let prevHour = -1;
+  let hourDelta = 24;
   for (let h = 0; h < 24; h++) {
-    if (hours.has(h) && hours.has((h + 1) % 24)) {
-      adjacentHours = true;
-      break;
-    }
+    if (!hours.has(h)) continue;
+    if (firstHour < 0) firstHour = h;
+    if (prevHour >= 0 && h - prevHour < hourDelta) hourDelta = h - prevHour;
+    prevHour = h;
+    lastHour = h;
   }
-  if (adjacentHours && minutes.length > 0) {
-    const wrap = 60 - minutes[minutes.length - 1] + minutes[0];
-    if (wrap < gap) gap = wrap;
-  }
-  return gap;
+  const wrapDelta = 24 - lastHour + firstHour;
+  if (wrapDelta < hourDelta) hourDelta = wrapDelta;
+  const acrossHours = hourDelta * 60 - span;
+  return acrossHours < gap ? acrossHours : gap;
 }
 
 function hasReachableCronDate(
@@ -431,53 +440,231 @@ function dayMatchesSpec(spec: ParsedCronSpec, dayOfMonth: number, dayOfWeek: num
   return domMatch && dowMatch;
 }
 
+function localOffsetMs(instantMs: number): number {
+  return -new Date(instantMs).getTimezoneOffset() * 60_000;
+}
+
+function localWallClockUtcMs(instantMs: number): number {
+  const d = new Date(instantMs);
+  return Date.UTC(
+    d.getFullYear(),
+    d.getMonth(),
+    d.getDate(),
+    d.getHours(),
+    d.getMinutes(),
+    d.getSeconds(),
+    d.getMilliseconds()
+  );
+}
+
+function showsLocalWall(d: Date, year: number, month: number, day: number, hour: number, minute: number): boolean {
+  return d.getFullYear() === year &&
+    d.getMonth() === month &&
+    d.getDate() === day &&
+    d.getHours() === hour &&
+    d.getMinutes() === minute;
+}
+
+function localWallInstantMs(wallUtcMs: number): number {
+  const w = new Date(wallUtcMs);
+  const year = w.getUTCFullYear();
+  const month = w.getUTCMonth();
+  const day = w.getUTCDate();
+  const hour = w.getUTCHours();
+  const minute = w.getUTCMinutes();
+  const t = new Date(year, month, day, hour, minute, 0, 0);
+  const beforeOff = localOffsetMs(t.getTime() - 12 * 3600_000);
+  if (!showsLocalWall(t, year, month, day, hour, minute)) {
+    const exactUtc = Date.UTC(year, month, day, hour, minute, 0, 0);
+    return exactUtc - beforeOff;
+  }
+  const off = localOffsetMs(t.getTime());
+  if (beforeOff > off) {
+    const earlier = new Date(t.getTime() - (beforeOff - off));
+    if (showsLocalWall(earlier, year, month, day, hour, minute)) {
+      return earlier.getTime();
+    }
+  }
+  return t.getTime();
+}
+
+function nextWallSpecMatchUtcMs(spec: ParsedCronSpec, afterWallUtcMs: number, maxWallUtcMs: number): number | null {
+  const cursor = new Date(afterWallUtcMs);
+  cursor.setUTCSeconds(0, 0);
+  cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
+  let guard = 0;
+  while (cursor.getTime() <= maxWallUtcMs && guard < 150000) {
+    guard++;
+    const month = cursor.getUTCMonth() + 1;
+    if (!spec.months.has(month)) {
+      cursor.setUTCMonth(cursor.getUTCMonth() + 1, 1);
+      cursor.setUTCHours(0, 0, 0, 0);
+      continue;
+    }
+    const dom = cursor.getUTCDate();
+    const dow = cursor.getUTCDay();
+    if (!dayMatchesSpec(spec, dom, dow)) {
+      cursor.setUTCDate(dom + 1);
+      cursor.setUTCHours(0, 0, 0, 0);
+      continue;
+    }
+    const hour = cursor.getUTCHours();
+    if (!spec.hours.has(hour)) {
+      cursor.setUTCHours(hour + 1, 0, 0, 0);
+      continue;
+    }
+    const minute = cursor.getUTCMinutes();
+    if (!spec.minuteSet.has(minute)) {
+      const nextMin = spec.minutes.find((m: number) => m > minute);
+      if (nextMin !== undefined) {
+        cursor.setUTCMinutes(nextMin, 0, 0);
+      } else {
+        cursor.setUTCHours(hour + 1, 0, 0, 0);
+      }
+      continue;
+    }
+    return cursor.getTime();
+  }
+  return null;
+}
+
+interface SpringForwardTransition {
+  readonly transMs: number;
+  readonly jumpMs: number;
+}
+
+// Reports the spring-forward transition whose spacing window (trans - gap, trans + jump + gap)
+// contains atMs. Mirrors springForwardAround() in server/internal/cronrule/cronrule.go.
+function springForwardAround(atMs: number, gapMs: number): SpringForwardTransition | null {
+  const maxJumpMs = 4 * 3600_000;
+  const start = atMs - gapMs - maxJumpMs;
+  const end = atMs + gapMs;
+  const step = 6 * 3600_000;
+  let prevT = start;
+  let prevOff = localOffsetMs(prevT);
+  while (prevT < end) {
+    const nextT = Math.min(end, prevT + step);
+    const nextOff = localOffsetMs(nextT);
+    if (nextOff > prevOff) {
+      let lo = prevT;
+      let hi = nextT;
+      while (lo + 1 < hi) {
+        const mid = lo + Math.floor((hi - lo) / 2);
+        if (localOffsetMs(mid) > prevOff) {
+          hi = mid;
+        } else {
+          lo = mid;
+        }
+      }
+      const beforeOff = localOffsetMs(hi - 1);
+      const afterOff = localOffsetMs(hi);
+      const jumpMs = afterOff - beforeOff;
+      if (jumpMs > 0 && atMs > hi - gapMs && atMs < hi + jumpMs + gapMs) {
+        return { transMs: hi, jumpMs };
+      }
+    }
+    prevT = nextT;
+    prevOff = nextOff;
+  }
+  return null;
+}
+
+// Returns the deterministic greedily-spaced run instants kept across a spring-forward transition
+// window so sub-daily rules stay at least gapMs apart regardless of where polling starts.
+// Mirrors selectedAcrossTransition() in server/internal/cronrule/cronrule.go.
+function selectedAcrossTransition(
+  spec: ParsedCronSpec,
+  transMs: number,
+  jumpMs: number,
+  gapMs: number
+): number[] {
+  const postWall = localWallClockUtcMs(transMs);
+  const windowStart = postWall - jumpMs - gapMs;
+  const windowEnd = postWall + jumpMs + gapMs;
+  const runs: number[] = [];
+  let w = nextWallSpecMatchUtcMs(spec, windowStart, windowEnd);
+  while (w !== null && w < windowEnd) {
+    const at = localWallInstantMs(w);
+    if (at > transMs - gapMs && at < transMs + jumpMs + gapMs) {
+      runs.push(at);
+    }
+    w = nextWallSpecMatchUtcMs(spec, w, windowEnd);
+  }
+  runs.sort((a: number, b: number) => a - b);
+  const kept: number[] = [];
+  for (let i = 0; i < runs.length; i++) {
+    const at = runs[i];
+    if (kept.length === 0 || at - kept[kept.length - 1] >= gapMs) {
+      kept.push(at);
+    }
+  }
+  return kept;
+}
+
+function nextLocalCronInstantMs(spec: ParsedCronSpec, afterMs: number): number | null {
+  const enforceGap = spec.minGapMinutes > 0 && spec.minGapMinutes < 24 * 60;
+  const gapMs = enforceGap ? spec.minGapMinutes * 60_000 : 0;
+  let wall = localWallClockUtcMs(afterMs);
+  const afterOff = localOffsetMs(afterMs);
+  const prevOff = localOffsetMs(afterMs - 12 * 3600_000);
+  if (afterOff > prevOff) {
+    const jumpMs = afterOff - prevOff;
+    if (localOffsetMs(afterMs - jumpMs) < afterOff) {
+      wall -= jumpMs;
+    }
+  }
+  let selTrans = 0;
+  let selRuns: number[] = [];
+  let haveSel = false;
+  const keep = (at: number): boolean => {
+    if (!enforceGap) return true;
+    const found = springForwardAround(at, gapMs);
+    if (found === null) return true;
+    if (!haveSel || found.transMs !== selTrans) {
+      selRuns = selectedAcrossTransition(spec, found.transMs, found.jumpMs, gapMs);
+      selTrans = found.transMs;
+      haveSel = true;
+    }
+    for (let i = 0; i < selRuns.length; i++) {
+      if (selRuns[i] === at) return true;
+    }
+    return false;
+  };
+  const maxWallUtcMs = wall + 5 * 366 * 24 * 60 * 60 * 1000;
+  let best: number | null = null;
+  let stop = 0;
+  for (let iter = 0; iter < 1000; iter++) {
+    const matched = nextWallSpecMatchUtcMs(spec, wall, maxWallUtcMs);
+    if (matched === null) break;
+    wall = matched;
+    if (best !== null && wall >= stop) break;
+    const at = localWallInstantMs(wall);
+    if (at > afterMs && (best === null || at < best) && keep(at)) {
+      best = at;
+      stop = localWallClockUtcMs(best);
+      if (wall >= stop) break;
+    }
+  }
+  return best;
+}
+
 /**
  * Local fallback calculating up to `count` upcoming ISO-8601 run timestamps
  * when the hub preview endpoint is unreachable or unsupported.
  */
 export function computeLocalNextRuns(expr: string, count: number = 5, nowMs: number = Date.now()): string[] {
   const parsed = parseCronInternal(expr);
-  if (!parsed.spec || count <= 0) return [];
+  if (!parsed.spec || !Number.isFinite(count) || count <= 0) return [];
+  const limit = Math.trunc(count);
+  if (limit <= 0) return [];
   const spec = parsed.spec;
   const results: string[] = [];
-  const cursor = new Date(nowMs);
-  cursor.setSeconds(0, 0);
-  cursor.setMinutes(cursor.getMinutes() + 1);
-
-  const maxLimitMs = nowMs + 4 * 366 * 24 * 60 * 60 * 1000;
-  let guard = 0;
-  while (results.length < count && cursor.getTime() <= maxLimitMs && guard < 150000) {
-    guard++;
-    const month = cursor.getMonth() + 1;
-    if (!spec.months.has(month)) {
-      cursor.setMonth(cursor.getMonth() + 1, 1);
-      cursor.setHours(0, 0, 0, 0);
-      continue;
-    }
-    const dom = cursor.getDate();
-    const dow = cursor.getDay();
-    if (!dayMatchesSpec(spec, dom, dow)) {
-      cursor.setDate(dom + 1);
-      cursor.setHours(0, 0, 0, 0);
-      continue;
-    }
-    const hour = cursor.getHours();
-    if (!spec.hours.has(hour)) {
-      cursor.setHours(hour + 1, 0, 0, 0);
-      continue;
-    }
-    const minute = cursor.getMinutes();
-    if (!spec.minuteSet.has(minute)) {
-      const nextMin = spec.minutes.find((m: number) => m > minute);
-      if (nextMin !== undefined) {
-        cursor.setMinutes(nextMin, 0, 0);
-      } else {
-        cursor.setHours(hour + 1, 0, 0, 0);
-      }
-      continue;
-    }
-    results.push(cursor.toISOString());
-    cursor.setMinutes(minute + 1, 0, 0);
+  let after = Number.isFinite(nowMs) ? nowMs : Date.now();
+  while (results.length < limit) {
+    const next = nextLocalCronInstantMs(spec, after);
+    if (next === null) break;
+    results.push(new Date(next).toISOString());
+    after = next;
   }
   return results;
 }
@@ -500,7 +687,8 @@ export function buildLocalCronPreview(expr: string, nowMs: number = Date.now()):
 }
 
 /**
- * Builds the exact wire JSON payload for POST/PUT /api/v1/assistant/tasks.
+ * Projects a complete form for validation and comparison. ManagementModel
+ * sends only the sparse ScheduleEdit patch when updating a saved task.
  * Strictly omits forbidden fields (`schedule_kind`, `tz`).
  */
 export function buildScheduleTaskPayload(input: SchedulePayloadInput): Record<string, Object> {
@@ -519,9 +707,7 @@ export function buildScheduleTaskPayload(input: SchedulePayloadInput): Record<st
   } else {
     payload['cron'] = '';
   }
-  if (input.id) {
-    payload['id'] = input.id;
-  }
+  // The task ID belongs in the request path and is never an editable field.
   if (input.includePush) {
     payload['push'] = input.push;
   }

@@ -164,12 +164,20 @@ export function utf8ByteLength(text: string): number {
   let total = 0;
   for (let i = 0; i < text.length; i++) {
     let cp = text.charCodeAt(i);
-    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
-        i++;
+    if (cp >= 0xd800 && cp <= 0xdbff) {
+      if (i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+          i++;
+        } else {
+          cp = 0xfffd;
+        }
+      } else {
+        cp = 0xfffd;
       }
+    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+      cp = 0xfffd;
     }
     if (cp < 0x80) total += 1;
     else if (cp < 0x800) total += 2;
@@ -179,16 +187,62 @@ export function utf8ByteLength(text: string): number {
   return total;
 }
 
+// A file.read page is measured in UTF-8 bytes. Validate the next span before publishing any
+// new file metadata. In particular, an old prefix must never inherit a later page's write guard.
+export class TextFilePage {
+  readonly path: string;
+  readonly revision: string;
+  readonly mtime: string;
+  readonly digest: string;
+  readonly size: number;
+  readonly next: number;
+  readonly readOnly: boolean;
+
+  constructor(raw: Record<string, Object>, text: string, path: string, offset: number, previous?: TextFilePage) {
+    this.path = asStr(raw, 'path', path);
+    this.revision = asStr(raw, 'revision');
+    this.mtime = asStr(raw, 'mtime');
+    this.digest = asStr(raw, 'sha256');
+    const end = offset + utf8ByteLength(text);
+    this.size = raw['size'] === undefined && !previous ? end : asNum(raw, 'size', -1);
+    this.next = raw['next'] === undefined ? 0 : asNum(raw, 'next', -1);
+    const start = raw['offset'] === undefined && !previous ? 0 : asNum(raw, 'offset', -1);
+    const more = this.next > 0;
+    const clipped = !previous && !more && raw['truncated'] === true;
+    // Some virtual files report zero bytes until EOF. A page must still advance exactly
+    // by the number of bytes received. A legacy unversioned sequence is preview-only.
+    if (!Number.isSafeInteger(this.size) || this.size < 0 || !Number.isSafeInteger(end) ||
+      start !== offset || this.next < 0 || (!clipped && raw['truncated'] !== undefined && raw['truncated'] !== more) ||
+      (more ? end <= start || this.next !== end || (this.size !== 0 && end >= this.size) : !clipped && end !== this.size)) {
+      throw new Error('file_changed');
+    }
+    if (previous && (previous.next !== offset || previous.path !== this.path ||
+      previous.revision !== this.revision || previous.mtime !== this.mtime || previous.digest !== this.digest ||
+      (previous.size !== this.size && (previous.size !== 0 || more)))) {
+      throw new Error('file_changed');
+    }
+    this.readOnly = clipped || (!!previous && !this.revision);
+  }
+}
+
 function encodeUtf8Bytes(text: string): Uint8Array {
   const bytes: number[] = [];
   for (let i = 0; i < text.length; i++) {
     let cp = text.charCodeAt(i);
-    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
-        i++;
+    if (cp >= 0xd800 && cp <= 0xdbff) {
+      if (i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+          i++;
+        } else {
+          cp = 0xfffd;
+        }
+      } else {
+        cp = 0xfffd;
       }
+    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+      cp = 0xfffd;
     }
     if (cp < 0x80) {
       bytes.push(cp);
@@ -317,7 +371,7 @@ export function normalizeEditText(raw: string): NormalizedEditText {
 }
 
 export function restoreEditText(editedBody: string, meta: NormalizedEditText): string {
-  const ended = meta.crlf ? editedBody.split('\n').join('\r\n') : editedBody;
+  const ended = meta.crlf ? editedBody.replace(/\r?\n/g, '\r\n') : editedBody;
   return (meta.bom ? '\uFEFF' : '') + ended;
 }
 
@@ -340,12 +394,20 @@ function isAbsoluteOrHomePath(p: string): boolean {
 }
 
 function joinDirChild(baseDir: string, child: string): string {
-  const cleanBase = baseDir.trim().replace(/[\\/]+$/, '');
+  const rawBase = baseDir.trim();
   const cleanChild = child.trim().replace(/^[\\/]+/, '');
+  if (!rawBase) return cleanChild;
+  if (/^\/+$/.test(rawBase)) return cleanChild ? '/' + cleanChild : '/';
+  const driveRoot = /^([A-Za-z]:)([\\/])+$/.exec(rawBase);
+  if (driveRoot) {
+    const rootPrefix = driveRoot[1] + driveRoot[2];
+    return cleanChild ? rootPrefix + cleanChild : rootPrefix;
+  }
+  const cleanBase = rawBase.replace(/[\\/]+$/, '');
   if (!cleanBase) return cleanChild;
   if (!cleanChild) return cleanBase;
   const sep = cleanBase.includes('\\') && !cleanBase.includes('/') ? '\\' : '/';
-  return cleanBase === '/' ? '/' + cleanChild : cleanBase + sep + cleanChild;
+  return cleanBase + sep + cleanChild;
 }
 
 /**
@@ -376,7 +438,15 @@ export function splitMkdirTarget(nameOrPath: string, baseDir: string = ''): Mkdi
   let name = '';
   if (sep >= 0) {
     name = clean.slice(sep + 1).trim();
-    const parentRaw = sep === 0 ? '/' : clean.slice(0, sep).trim();
+    const rawParent = clean.slice(0, sep).trim();
+    let parentRaw: string;
+    if (sep === 0 || /^\/+$/.test(rawParent)) {
+      parentRaw = '/';
+    } else if (/^[A-Za-z]:$/.test(rawParent)) {
+      parentRaw = rawParent + clean[sep];
+    } else {
+      parentRaw = rawParent;
+    }
     if (!parentRaw) return null;
     dir = isAbsoluteOrHomePath(parentRaw) || !baseDir.trim()
       ? parentRaw

@@ -8,7 +8,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/aside"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -118,13 +117,8 @@ type asideCallerRef struct{ session, source string }
 
 // asideSourceContext preserves the exact live permission proof and the side where the owner actually requested work.
 func asideSourceContext(ctx context.Context, side, parent, name string, args json.RawMessage) context.Context {
-	proof := devicewire.SourcePermissionFrom(ctx)
-	if proof.Matches(side, name, args) {
-		proof.Session = parent
-	} else {
-		proof.Session = ""
-	}
-	ctx = devicewire.WithSourcePermission(context.WithValue(ctx, toolSetKey{}, ""), proof)
+	ctx = aside.BindSourcePermission(ctx, side, parent, name, args)
+	ctx = context.WithValue(ctx, toolSetKey{}, "")
 	return context.WithValue(ctx, asideCallerKey{}, asideCallerRef{session: side, source: parent})
 }
 
@@ -166,8 +160,9 @@ func (h asideHost) AsideParent(ctx context.Context, machine, id string) (string,
 func (h asideHost) DirectionMachine(ctx context.Context, id string) string {
 	return h.s.directionMachine(ctx, h.s.settings(ctx), id)
 }
-func (h asideHost) GuestOf(ctx context.Context, machine, session string) ([]string, bool, error) {
-	return h.s.guestOf(ctx, machine, session)
+func (h asideHost) GuestOrVisitor(ctx context.Context, machine, id string) (bool, error) {
+	_, guest, err := h.s.guestOf(ctx, machine, id)
+	return guest || h.s.visitor(ctx, machine, id) != "", err
 }
 func (h asideHost) IsBackground(ctx context.Context, id string) bool {
 	return h.s.isBackground(ctx, id)

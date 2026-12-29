@@ -6,44 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestStandingCardPathsPunctuation(t *testing.T) {
-	for _, test := range []struct {
-		name, separator string
-		quotedAllowed   bool
-	}{
-		{"semicolon", ";", false}, {"comma", ",", true}, {"exclamation", "!", true}, {"question", "?", false},
-		{"ideographic_period", "。", true}, {"fullwidth_semicolon", "；", true}, {"fullwidth_comma", "，", true},
-		{"fullwidth_exclamation", "！", true}, {"fullwidth_question", "？", true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			const first, second = "/example/first.txt", "/example/second"
-			got, ok := standingCardPaths(proto.Interaction{Plan: first + test.separator + second})
-			if want := []string{first, second}; !ok || !slices.Equal(got, want) {
-				t.Fatalf("unquoted paths = %q, ok = %v; want %q", got, ok, want)
-			}
-			for _, quote := range []string{"\"", "'", "`"} {
-				path := first + test.separator + "part"
-				got, ok := standingCardPaths(proto.Interaction{Plan: quote + path + quote})
-				if test.quotedAllowed {
-					if want := []string{path}; !ok || !slices.Equal(got, want) {
-						t.Errorf("quoted with %q: paths = %q, ok = %v; want %q", quote, got, ok, want)
-					}
-				} else if ok || len(got) != 0 {
-					t.Errorf("quoted with %q: paths = %q, ok = %v; want rejection", quote, got, ok)
-				}
-			}
-		})
-	}
-}
 
 func TestStandingAuthorizationCards(t *testing.T) {
 	for _, test := range []struct {
@@ -96,8 +66,7 @@ func TestStandingAuthorizationCards(t *testing.T) {
 				ix.Questions[0].Options = []proto.QuestionOption{{Label: "Continue"}, {Label: "Not now"}}
 				ix.ToolInput, _ = json.Marshal(map[string]any{"questions": ix.Questions})
 			}
-			p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-			putPending(e.s, p)
+			p := pendCard(e.s, cardbooktest.Card{Ix: ix})
 			e.s.record(ix)
 			e.s.announce(ix)
 			record, err := database.InteractionRecord(t.Context(), ix.ID)
@@ -105,16 +74,15 @@ func TestStandingAuthorizationCards(t *testing.T) {
 				t.Fatal(err)
 			}
 			if test.approved {
-				select {
-				case answer := <-p.done:
-					if answer.AnsweredBy != proto.AnsweredByAssistant || !strings.Contains(answer.Reason, grant.ID) || !strings.Contains(answer.Reason, grant.Quote) {
-						t.Fatalf("answer lacks authority: %+v", answer)
-					}
-					if ix.Kind == proto.IxPlan && (answer.Approve == nil || !*answer.Approve || answer.Mode != "default") {
-						t.Fatal("plan not approved")
-					}
-				default:
+				answer, heard := cardbooktest.Heard(t, &e.s.fleet.cards, p)
+				if !heard {
 					t.Fatal("hook did not receive automatic answer")
+				}
+				if answer.AnsweredBy != proto.AnsweredByAssistant || !strings.Contains(answer.Reason, grant.ID) || !strings.Contains(answer.Reason, grant.Quote) {
+					t.Fatalf("answer lacks authority: %+v", answer)
+				}
+				if ix.Kind == proto.IxPlan && (answer.Approve == nil || !*answer.Approve || answer.Mode != "default") {
+					t.Fatal("plan not approved")
 				}
 				if record.Status != "resolved" || record.Resolution == nil {
 					t.Fatalf("outcome: %+v", record)
@@ -194,11 +162,11 @@ func TestStandingAuthorizationFailureAndRevocation(t *testing.T) {
 			if test == "no_task" {
 				ix.SessionID = "unlinked"
 			}
-			p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
+			card := cardbooktest.Card{Ix: ix}
 			if test == "local_card" {
-				p.local = func(context.Context, proto.Resolution) error { t.Fatal("local side effect"); return nil }
+				card.Local = func(context.Context, proto.Resolution) error { t.Fatal("local side effect"); return nil }
 			}
-			putPending(e.s, p)
+			p := pendCard(e.s, card)
 			e.s.record(ix)
 			if e.s.approveStandingInteraction(ix) {
 				t.Fatal("unsafe or failed answer approved")
@@ -207,13 +175,11 @@ func TestStandingAuthorizationFailureAndRevocation(t *testing.T) {
 			if test == "task_decision_limit" {
 				expectedDecisions = 1
 			}
-			if p.claimed || len(decisionsOf(t, database, e.todo.ID)) != expectedDecisions {
+			if !e.s.fleet.cards.IsCurrent(p) || cardbooktest.Claimed(&e.s.fleet.cards, ix.ID) || len(decisionsOf(t, database, e.todo.ID)) != expectedDecisions {
 				t.Fatal("failure left claimed card or decision")
 			}
-			select {
-			case <-p.done:
+			if _, heard := cardbooktest.Heard(t, &e.s.fleet.cards, p); heard {
 				t.Fatal("failed approval reached hook")
-			default:
 			}
 		})
 	}
@@ -260,35 +226,6 @@ func TestStandingAuthorizationConditions(t *testing.T) {
 	}
 }
 
-func TestStandingAuthorizationRejectsHiddenInstructions(t *testing.T) {
-	for _, part := range []string{"option_label", "option_description", "header", "summary", "tool_input", "multiple", "secret", "form"} {
-		t.Run(part, func(t *testing.T) {
-			ix := proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "Merge?", Options: []proto.QuestionOption{{Label: "Continue"}, {Label: "Not now"}}}}}
-			switch part {
-			case "option_label":
-				ix.Questions[0].Options[0].Label = "Merge and deploy to production"
-			case "option_description":
-				ix.Questions[0].Options[0].Description = "Delete the branch"
-			case "header":
-				ix.Questions[0].Header = "Send a message after merging"
-			case "summary":
-				ix.Summary = "Merge and spend money"
-			case "tool_input":
-				ix.ToolInput = json.RawMessage(`{"questions":[{"question":"Merge?"}],"command":"danger"}`)
-			case "multiple":
-				ix.Questions = append(ix.Questions, proto.Question{Question: "Spend money?"})
-			case "secret":
-				ix.Secret = true
-			case "form":
-				ix.Fields = []proto.Field{{Key: "confirmation"}}
-			}
-			if _, _, _, ok := standingInteractionAction(ix); ok {
-				t.Fatal("hidden instructions passed confirmation parser")
-			}
-		})
-	}
-}
-
 func TestStandingAuthorizationConcurrentTaskDecision(t *testing.T) {
 	database := taskRecoveryDatabase(t)
 	e := newRouteEnv(t, database, true)
@@ -305,13 +242,12 @@ func TestStandingAuthorizationConcurrentTaskDecision(t *testing.T) {
 	})
 	ix := askQuestion("concurrent-stop", "worker-1")
 	ix.Questions[0] = proto.Question{Question: "Merge?"}
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	putPending(e.s, p)
+	p := pendCard(e.s, cardbooktest.Card{Ix: ix})
 	e.s.record(ix)
 	if e.s.approveStandingInteraction(ix) {
 		t.Fatal("condition read raced past the user's task decision")
 	}
-	if p.claimed {
+	if !e.s.fleet.cards.IsCurrent(p) || cardbooktest.Claimed(&e.s.fleet.cards, ix.ID) {
 		t.Fatal("failed answer kept the card claimed")
 	}
 	record, err := database.InteractionRecord(t.Context(), ix.ID)
@@ -338,10 +274,9 @@ func TestStandingAuthorizationAuditTransactionRollsBack(t *testing.T) {
  CREATE TRIGGER reject_standing_decision BEFORE INSERT ON todo_decisions FOR EACH ROW EXECUTE FUNCTION reject_standing_decision()`)
 	ix := askQuestion("rollback-answer", "worker-1")
 	ix.Questions[0] = proto.Question{Question: "Merge?"}
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	putPending(e.s, p)
+	p := pendCard(e.s, cardbooktest.Card{Ix: ix})
 	e.s.record(ix)
-	if e.s.approveStandingInteraction(ix) || p.claimed {
+	if e.s.approveStandingInteraction(ix) || !e.s.fleet.cards.IsCurrent(p) || cardbooktest.Claimed(&e.s.fleet.cards, ix.ID) {
 		t.Fatal("failed audit was approved")
 	}
 	record, err := database.InteractionRecord(t.Context(), ix.ID)
@@ -351,28 +286,6 @@ func TestStandingAuthorizationAuditTransactionRollsBack(t *testing.T) {
 	counts := e.s.briefConfirmationsAt(t.Context(), time.Now().Add(time.Second), time.UTC)
 	if counts.AutoAuthorized != 0 {
 		t.Fatalf("rolled-back answer counted: %+v", counts)
-	}
-}
-
-func TestStandingAuthorizationTaskProhibitions(t *testing.T) {
-	for _, test := range []struct {
-		text, action string
-		forbids      bool
-	}{
-		{"不发布到线上", "deploy-production", true}, // i18n-ignore: task fixture
-		{"No production deployment.", "deploy-production", true},
-		{"Do not merge; stop at a PR.", "merge", true},
-		{"Merge once there are no merge conflicts.", "merge", false},
-		{"Merge without asking again.", "merge", false},
-		{"Do not deploy. Merge after checks pass.", "merge", false},
-		{"Never delete files.", "delete", true},
-		{"Do not spend money.", "spend", true},
-		{"Do not send messages.", "send", true},
-		{"Read-only investigation.", "push", true},
-	} {
-		if got := standingTaskForbids(test.text, test.action); got != test.forbids {
-			t.Errorf("%q %s: forbids=%v", test.text, test.action, got)
-		}
 	}
 }
 

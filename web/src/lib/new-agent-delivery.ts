@@ -13,6 +13,7 @@ import { href, navigate } from "./router";
 import { getState, putLaunch, upsertSession } from "./store";
 import { ultracodeErrorText, ultracodeRefused } from "./ultracode";
 import type { AgentLaunch } from "./new-agent";
+import { forgetMissingFolder } from "./new-agent-start";
 import type { Session } from "./types";
 
 function launchOpIds() {
@@ -120,32 +121,55 @@ export async function deliverLaunch(id: string, clearDraft?: string) {
     if (!launch.outgoing) {
       update({ phase: "uploading" });
       const paths: string[] = [];
-      const images: { mime: string; data: string }[] = [];
+      const images: { mime: string; data: string; original_path?: string }[] = [];
+      const originalUploads: Promise<void>[] = [];
+      let originalModule: Promise<typeof import("./image-originals")> | undefined;
+      const loadOriginals = () => (originalModule ??= import("./image-originals"));
       // the pictures go scaled down as in a chat's box, held to the hub's limits (#12973); the ones past them, and any
       // the page cannot read, go to the computer as files with the others
       const limits = imageLimitsFor(launch.agentType && agentId(launch.agentType));
       const spilled = { count: 0, bytes: 0 };
-      for (const att of launch.attachments) {
-        let image: { mime: string; data: string } | null = null;
-        if (att.mime.startsWith("image/") && images.length >= limits.per_message) spilled.count++;
-        else if (att.mime.startsWith("image/") && att.file.size <= MAX_PICTURE_SOURCE) {
-          const { fitPicture } = await import("./image-scale");
-          image = await fitPicture(att.file, limits);
-          if (image && pictureRoom(images.map((i) => i.data.length), image.data.length, limits) !== "ok") {
-            image = null;
-            spilled.bytes++;
+      try {
+        for (const att of launch.attachments) {
+          let image: { mime: string; data: string; originalPreserved?: boolean } | null = null;
+          if (att.mime.startsWith("image/") && images.length >= limits.per_message) spilled.count++;
+          else if (att.mime.startsWith("image/") && att.file.size <= MAX_PICTURE_SOURCE) {
+            const { fitPicture } = await import("./image-scale");
+            image = await fitPicture(att.file, limits);
+            if (image && pictureRoom(images.map((i) => i.data.length), image.data.length, limits) !== "ok") {
+              image = null;
+              spilled.bytes++;
+            }
+          }
+          if (image) {
+            const entry: { mime: string; data: string; original_path?: string } = { mime: image.mime, data: image.data };
+            images.push(entry);
+            if (!image.originalPreserved) {
+              // Start each original upload without blocking subsequent images; all settle together before sending.
+              originalUploads.push(
+                loadOriginals()
+                  .then(({ uploadOriginalOnce }) => uploadOriginalOnce(targetMid, att.file, att.name, { signal: controller.signal }))
+                  .then((originalPath) => {
+                    if (originalPath) entry.original_path = originalPath;
+                  })
+                  .catch(() => {
+                    // Keep sending the model image even if preserving the original fails.
+                  }),
+              );
+            }
+          } else {
+            let path = launch.uploaded[att.id];
+            if (!path) {
+              path = await sendFile(targetMid, att.file, { name: att.name, signal: controller.signal });
+              update({ uploaded: { ...launch.uploaded, [att.id]: path } });
+            }
+            paths.push(quotePath(path));
           }
         }
-        if (image) {
-          images.push(image);
-        } else {
-          let path = launch.uploaded[att.id];
-          if (!path) {
-            path = await sendFile(targetMid, att.file, { name: att.name, signal: controller.signal });
-            update({ uploaded: { ...launch.uploaded, [att.id]: path } });
-          }
-          paths.push(quotePath(path));
-        }
+        if (originalUploads.length) await Promise.all(originalUploads);
+      } catch (e) {
+        if (originalUploads.length) controller.abort();
+        throw e;
       }
       if (spilled.count) toast(t("chat-composeroverlays.images_as_files", { max: limits.per_message, count: spilled.count }));
       if (spilled.bytes) toast(t("chat-composeroverlays.images_bytes_as_files", { count: spilled.bytes }));
@@ -188,7 +212,12 @@ export async function deliverLaunch(id: string, clearDraft?: string) {
     // the hub won't start it with ultracode here (an old node, a CLI or engine that can't take it): asking again would
     // get the same answer, so "Retry" starts it without, and the card says so (#3428)
     const noUltracode = creating && launch.ultracode === true && ultracodeRefused(e);
-    update({ phase: "failed", handoffAt: undefined, uncertain, repeatOnly: creating && (gap || launch.workSession === true), ...(gap ? {} : launchOpIds()),
+    const correctFolder = creating && !partial && !gap && !uncertain && e instanceof ApiError
+      && e.body.delivered === "none" && (e.code === "directory_missing" || e.code === "directory_unavailable");
+    if (correctFolder && e.code === "directory_missing") {
+      forgetMissingFolder(launch.machineId, launch.cwd);
+    }
+    update({ phase: "failed", correctFolder, handoffAt: undefined, uncertain, repeatOnly: creating && (gap || launch.workSession === true), ...(gap ? {} : launchOpIds()),
       ...(noUltracode ? { ultracode: undefined } : {}),
       error: noUltracode ? t("lib-new-agent.start_refused", { error: ultracodeErrorText(e) }) : t(creating ? "lib-new-agent.start_failed" : sending ? "lib-new-agent.first_message_failed" : "lib-new-agent.attachments_failed", { error: errorText(e) }),
       clearable: e instanceof ApiError && e.code === "input_draft" && typeof e.body.clearable === "string" ? e.body.clearable : undefined,

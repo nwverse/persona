@@ -13,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -58,7 +57,7 @@ func newSecretRig(t *testing.T, st Store) *secretRig {
 		st = r.mem
 	}
 	r.s = withSettings(t, r.f, New(Options{Hub: r.f, Store: func() Store { return st }, Logf: r.logf, Devices: d}))
-	setSettings(t, r.s, func(v *Settings) { off := false; v.ToolFolding = &off }) // legacy secret_run flow fixture (#23568)
+	setSettings(t, r.s, func(v *Settings) { v.Tools.Fold(false) }) // legacy secret_run flow fixture (#23568)
 	r.s.fleetEnded = func(ix proto.Interaction, res *proto.Resolution) {
 		b, _ := json.Marshal(map[string]any{"ix": ix, "resolution": res})
 		r.mu.Lock()
@@ -422,7 +421,7 @@ func TestSecretRunDismissAfterTheDeadlineIsExpired(t *testing.T) {
 	f.devices = []Device{{ID: "server", Name: "Server", Online: true}, {ID: "mac", Name: "Mac mini", Online: true}}
 	f.answerNode(proto.MethodSecretRun, func(string, json.RawMessage) (any, error) { return map[string]any{"ok": true}, nil })
 	s := newTestService(t, f) // no fleet: the card waits for an answer through Action only
-	setSettings(t, s, func(v *Settings) { off := false; v.ToolFolding = &off })
+	setSettings(t, s, func(v *Settings) { v.Tools.Fold(false) })
 	done := make(chan proto.ToolResult, 1)
 	go func() {
 		done <- s.Tool(context.Background(), ToolCall{Name: "secret_run", MachineID: "server", SessionID: "s1", Arguments: json.RawMessage(secretArgs)})
@@ -704,29 +703,6 @@ func TestOnlyTheToolMakesThePasswordCard(t *testing.T) {
 		if told := ft.toldOf(assistantwire.EventFleetInteraction); len(told) != 0 {
 			t.Fatalf("the phone was told of %d forged %s cards", len(told), name)
 		}
-	}
-}
-
-// The device the hub found may approve a hand-off card reaches the manager's routes in the request's context, from
-// the relayed request's own field only: a header of any name does not put one there.
-func TestHandoffApproverComesFromTheHubOnly(t *testing.T) {
-	var got []string
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		a, ok := assistantwire.HandoffApproverOf(r.Context())
-		got = append(got, fmt.Sprintf("%v %s %s", ok, a.DeviceID, a.DeviceName))
-	})
-	forged := map[string][]string{"X-Persona-Handoff-Approver": {`{"device_id":"d9"}`}, "Handoff_approver": {"d9"}}
-	for _, req := range []assistantwire.HTTPRequest{
-		{Method: "POST", Path: "/api/v1/interactions/ix/resolve", Header: forged},
-		{Method: "POST", Path: "/api/v1/interactions/ix/resolve", HandoffApprover: &assistantwire.HandoffApprover{DeviceID: "d1", DeviceName: "iPhone"}},
-		{Method: "POST", Path: "/api/v1/interactions/ix/resolve", HandoffApprover: &assistantwire.HandoffApprover{}},
-	} {
-		if _, err := serveHTTP(context.Background(), h, req, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if want := []string{"false  ", "true d1 iPhone", "false  "}; !slices.Equal(got, want) {
-		t.Fatalf("approvers %q, want %q", got, want)
 	}
 }
 

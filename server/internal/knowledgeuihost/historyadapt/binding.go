@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"sync"
 
 	"github.com/nwverse/persona/server/extensions/knowledge-history"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -13,16 +14,19 @@ import (
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 )
 
-type binding struct{ *kbhistory.Driver }
+type controls struct{ *kbhistory.Controls }
+type runner struct{ *kbhistory.Driver }
 
-// New binds one shared driver to the manager's existing archive, connector
-// calls and catalogs. No host handle crosses the extension socket.
-func New(h knowledgeuihost.Host) knowledgeuihost.Layer {
-	return binding{kbhistory.NewDriver(source{h}, rand.Text())}
+// New shares the listing call lock with the running import. Only the runner
+// has page, search and media access.
+func New(h knowledgeuihost.Host) (knowledgeuihost.Controls, knowledgeuihost.Runner) {
+	src := source{Host: h, pressure: &pressureTracker{}}
+	c := kbhistory.NewControls(src, rand.Text())
+	return controls{c}, runner{kbhistory.NewDriver(src, c)}
 }
 
 // ChatsProblem says why Chats failed.
-func (binding) ChatsProblem(err error, lang i18n.Lang) (string, string) {
+func (controls) ChatsProblem(err error, lang i18n.Lang) (string, string) {
 	var h *kbhistory.Halt
 	switch {
 	case errors.Is(err, kbhistory.ErrUnavailable):
@@ -33,8 +37,60 @@ func (binding) ChatsProblem(err error, lang i18n.Lang) (string, string) {
 	return "failed", kbhistory.ErrCode(err)
 }
 
+// hostPressureSource is an optional capability on knowledgeuihost.Host reporting
+// live foreground DB pool and foreground request counters.
+type hostPressureSource interface {
+	HostPressure(ctx context.Context) (fgWaiting int64, fgUtil int, saturatedTotal int64, lockNotAvailTotal int64, fgActive int64)
+}
+
+type pressureTracker struct {
+	mu               sync.Mutex
+	seen             bool
+	lastSaturated    int64
+	lastLockNotAvail int64
+}
+
+func (p *pressureTracker) deltas(saturatedTotal, lockNotAvailTotal int64) (satDelta, lockDelta int64) {
+	if p == nil {
+		return 0, 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.seen {
+		p.seen = true
+		p.lastSaturated = saturatedTotal
+		p.lastLockNotAvail = lockNotAvailTotal
+		return 0, 0
+	}
+	if saturatedTotal > p.lastSaturated {
+		satDelta = saturatedTotal - p.lastSaturated
+	}
+	if lockNotAvailTotal > p.lastLockNotAvail {
+		lockDelta = lockNotAvailTotal - p.lastLockNotAvail
+	}
+	p.lastSaturated = saturatedTotal
+	p.lastLockNotAvail = lockNotAvailTotal
+	return satDelta, lockDelta
+}
+
 // source adapts host services without carrying driver state.
-type source struct{ knowledgeuihost.Host }
+type source struct {
+	knowledgeuihost.Host
+	pressure *pressureTracker
+}
+
+func (s source) HostPressureReadings(ctx context.Context) (fgWaiting int64, fgUtil int, saturatedDelta int64, lockContentionDelta int64, fgActive int64, active bool) {
+	if pp, ok := s.Host.(kbhistory.HostPressureProvider); ok {
+		return pp.HostPressureReadings(ctx)
+	}
+	hp, ok := s.Host.(hostPressureSource)
+	if !ok {
+		return 0, 0, 0, 0, 0, false
+	}
+	fgWaiting, fgUtil, satTotal, lockTotal, fgActive := hp.HostPressure(ctx)
+	satDelta, lockDelta := s.pressure.deltas(satTotal, lockTotal)
+	return fgWaiting, fgUtil, satDelta, lockDelta, fgActive, true
+}
 
 func (s source) Assets(ctx context.Context) (kbhistory.Assets, error) {
 	return open(s.HistoryAssets(ctx))
@@ -79,7 +135,7 @@ func (s source) Media(ctx context.Context, id, ref string) (connectorwire.Media,
 }
 
 // JobSnapshots translates the standalone driver's projection at the module boundary.
-func (b binding) JobSnapshots(ctx context.Context) []bgjobwire.JobSnapshot {
+func (b runner) JobSnapshots(ctx context.Context) []bgjobwire.JobSnapshot {
 	raw := b.Driver.JobSnapshots(ctx)
 	if raw == nil {
 		return nil

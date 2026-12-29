@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -52,8 +52,7 @@ func TestAnAllowClaudeDoesNotTakeListsItsDialog(t *testing.T) {
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n) // its answer: allow
 	n.hosts = herdrHosts(f.serve(t))
-	n.panes = map[string]string{}
-	n.agents = map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}}
+	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}})
 
 	raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: id, ToolName: "Bash",
 		ToolInput: hookwire.Payload(`{"command":"rm -f $LAB_SCRATCH/*","description":"Delete all files directly inside the lab scratch directory"}`)})
@@ -92,7 +91,7 @@ func TestAnAllowClaudeTakesChangesNothing(t *testing.T) {
 	f := &fakePane{screens: []string{screenFixture(t, "claude-2.1.312-empty-162.txt")}}
 	n, _ := testNode(t)
 	n.hosts = herdrHosts(f.serve(t))
-	n.agents = map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}}
+	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}})
 	n.watchAllow(id, "w1:p1")
 	waitFor(t, "the watch to end", func() bool {
 		n.allowed.mu.Lock()
@@ -118,7 +117,7 @@ func TestAllowWatchFindsDialogAfterReadFailureAndBlankScreen(t *testing.T) {
 	}}
 	n, _ := testNode(t)
 	n.hosts = herdrHosts(f.serve(t))
-	n.agents = map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}}
+	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}})
 	n.watchAllow(id, "w1:p1")
 	waitSession(t, n, id, proto.StatusBlocked, "Bash command")
 	f.mu.Lock()
@@ -135,7 +134,7 @@ func TestAllowWatchEnds(t *testing.T) {
 	f := &fakePane{screens: []string{screenFixture(t, "claude-2.1.316-danger-rm-120.txt")}} // stays on screen
 	n, _ := testNode(t)
 	n.hosts = herdrHosts(f.serve(t))
-	n.agents = map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}}
+	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}})
 	n.watchAllow(id, "w1:p1")
 	n.watchAllow(id, "w1:p1")
 	waitSession(t, n, id, proto.StatusBlocked, "Bash command")

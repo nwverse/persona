@@ -7,7 +7,10 @@ package nodeproto
 // repositorywire (depguard).
 const (
 	// SessionStartSeconds includes runtime admission and cold startup.
-	SessionStartSeconds           = 5 * 60
+	SessionStartSeconds = 5 * 60
+	// DirectStartSeconds is how long the hub waits for a new session that somebody asks for from an app. A node that
+	// answers later leaves them not knowing whether it started.
+	DirectStartSeconds            = 100
 	TaskWorkspaceGitSeconds       = 2 * 60
 	TaskWorkspaceColdFetchSeconds = 10 * 60
 	TaskWorkspaceRPCSeconds       = 5 * 60

@@ -739,6 +739,7 @@ func (d *DB) ReadDRWatermark(ctx context.Context, part string) (DRWatermark, err
 // bus_identities epochs by +DRPromoteEpochBump, rotates dr.instance_id, drops stale hub.event_log,
 // marks in-flight sent_messages/client_ops/hub_push_sent unknown, activates quarantine, and logs an event.
 func (d *DB) PromoteHubDBTx(ctx context.Context, promoteRef, selfHubID, operator, reason, newInstance string) (DRPromoteHubResult, error) {
+	defer d.hubSettings.invalidate(DRInstanceSettingKey, "hub.event_log")
 	if d.sets&HubSet == 0 {
 		return DRPromoteHubResult{}, errors.New("PromoteHubDBTx requires a hub database")
 	}
@@ -802,15 +803,8 @@ func (d *DB) PromoteHubDBTx(ctx context.Context, promoteRef, selfHubID, operator
 			return err
 		}
 
-		// Follow global settings -> hub_settings lock order (settings.go:syncOlderHub).
-		var hasSharedSettings bool
-		if err := tx.QueryRow(ctx, `SELECT to_regclass('public.settings') IS NOT NULL`).Scan(&hasSharedSettings); err != nil {
+		if err := discardSharedEventLog(ctx, tx); err != nil {
 			return err
-		}
-		if hasSharedSettings {
-			if _, err := tx.Exec(ctx, `DELETE FROM settings WHERE key = 'hub.event_log'`); err != nil {
-				return err
-			}
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO hub_settings (key, value, updated_at) VALUES ($1, to_jsonb($2::text), now())
 			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, DRInstanceSettingKey, newInstance); err != nil {
@@ -916,7 +910,9 @@ func (d *DB) PromoteManagerDBTx(ctx context.Context, promoteRef, operator, reaso
 			VALUES ($1, $2, $3, $4, clock_timestamp(), clock_timestamp(), true, now())
 			ON CONFLICT (lease_key) DO UPDATE SET epoch = GREATEST(`+managerWriterLeasesTable+`.epoch, EXCLUDED.epoch),
 				holder = EXCLUDED.holder, token = EXCLUDED.token, acquired_at = clock_timestamp(),
-				expires_at = clock_timestamp(), released = true, updated_at = now()
+				expires_at = clock_timestamp(), released = true,
+				handover_to = '', takeback_token = '', handover_until = NULL, probation = false,
+				updated_at = now()
 			RETURNING epoch, acquired_at`,
 			ManagerWriterLeaseKey, max(legacyEpoch, curEpoch)+DRPromoteEpochBump, fenceHolder, fenceToken,
 		).Scan(&res.LeaseEpoch, &acquiredAt); err != nil {

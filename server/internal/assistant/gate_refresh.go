@@ -5,7 +5,7 @@ import (
 	"errors"
 
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -21,7 +21,7 @@ func (s *Service) invalidateAssistantLark(ctx context.Context) (buswire.None, er
 }
 
 // commandGateHost is the command gate component's Host (assistant/commandgate): the policy lives in manager.json
-// (readCommandGatePolicy, managerjson_wire.go), and a change reaches the nodes as invalidateAssistantLark above.
+// (ownconfig.ReadCommandGatePolicy), and a change reaches the nodes as invalidateAssistantLark above.
 type commandGateHost struct{ s *Service }
 
 var _ commandgate.Host = commandGateHost{}
@@ -31,8 +31,7 @@ func (s *Service) sotaToolSurfaceOn(ctx context.Context) bool {
 }
 
 func (s *Service) ToolSurfaceStatus(ctx context.Context) assistantwire.ToolSurfaceStatus {
-	v := s.settings(ctx)
-	return settings.ResolveToolSurface(v.ToolSurface, s.commandGate.Features().ToolSurfaceMode(), settings.BoolOn(v.LoadAllTools))
+	return s.ToolSettings(ctx).Surface(s.commandGate.Features().ToolSurfaceMode())
 }
 
 func (s *Service) UpdateToolSurface(ctx context.Context, update assistantwire.ToolSurfaceUpdate) (assistantwire.ToolSurfaceStatus, error) {
@@ -40,11 +39,7 @@ func (s *Service) UpdateToolSurface(ctx context.Context, update assistantwire.To
 		return assistantwire.ToolSurfaceStatus{}, errors.New("no database on this hub")
 	}
 	_, err := s.updateSettings(ctx, func(v *Settings) error {
-		if err := settings.CheckToolSurfaceUpdate(v.ToolSurface, s.commandGate.Features().ToolSurfaceMode(), update); err != nil {
-			return err
-		}
-		v.ToolSurface = update.Mode
-		return nil
+		return v.Tools.UseSurface(s.commandGate.Features().ToolSurfaceMode(), update)
 	})
 	if err == nil && update.Mode != update.ExpectedMode {
 		s.mcpChanges.Notify()
@@ -55,7 +50,7 @@ func (s *Service) UpdateToolSurface(ctx context.Context, update assistantwire.To
 
 func (h commandGateHost) ConfigFile() string { return h.s.repositoryConfig }
 func (h commandGateHost) ReadPolicy(file string) (proto.CommandGatePolicy, error) {
-	return readCommandGatePolicy(file)
+	return ownconfig.ReadCommandGatePolicy(file, maxSupervisionBatchMinutes)
 }
 func (h commandGateHost) InvalidateLark(ctx context.Context) error {
 	_, err := h.s.invalidateAssistantLark(ctx)

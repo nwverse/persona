@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
 import { conversationDeletionScope } from "../../lib/conversation-deleted";
@@ -11,11 +11,11 @@ export function useDirectionClear(mid: string, sid: string, enabled: boolean, hi
   onCleared: (receipt: DirectionClearReceipt) => void, onRefresh: () => void) {
   const key = JSON.stringify([conversationDeletionScope(), mid, sid]);
   const [ready, setReady] = useState<{ scope: string; epoch?: number }>();
-  const [busy, setBusy] = useState<string>();
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [error, setError] = useState<{ scope: string; text: string; id: number }>();
   const [refresh, setRefresh] = useState(0);
   const eligibility = JSON.stringify([key, history, refresh]);
-  const current = useRef({ key, enabled, onCleared, onRefresh });
+  const current = useRef<{ key: string; enabled: boolean; onCleared: typeof onCleared; onRefresh: typeof onRefresh }>(null!);
   current.current = { key, enabled, onCleared, onRefresh };
   useEffect(() => {
     if (!enabled) return;
@@ -29,31 +29,44 @@ export function useDirectionClear(mid: string, sid: string, enabled: boolean, hi
     return () => ctl.abort();
   }, [mid, sid, enabled, eligibility]);
   const epoch = enabled && ready?.scope === eligibility ? ready.epoch : undefined;
-  const dismissError = () => setError((cur) => (cur?.scope === key ? undefined : cur));
+  const dismissError = useCallback(() => setError((cur) => (cur?.scope === key ? undefined : cur)), [key]);
+  const setBusy = useCallback((targetKey: string, active: boolean) => {
+    setBusyKeys((prev) => {
+      if (prev.has(targetKey) === active) return prev;
+      const next = new Set(prev);
+      if (active) next.add(targetKey);
+      else next.delete(targetKey);
+      return next;
+    });
+  }, []);
 
-  const pressing = useRef(false);
-  const clear = async (): Promise<boolean> => {
-    if (epoch === undefined || pressing.current) return false;
-    pressing.current = true;
+  const pressing = useRef(new Set<string>());
+  const clear = useCallback(async (): Promise<boolean> => {
+    if (!epoch || pressing.current.has(key)) return false;
+    pressing.current.add(key);
     try {
       const { runDirectionClear } = await import("./directionClearRun");
-      return await runDirectionClear({ key, mid, sid, epoch, current, setBusy, setRefresh, setError, dismissError, onCleared });
+      return await runDirectionClear({ key, mid, sid, epoch, current, setBusy, setRefresh, setError, dismissError, onCleared: current.current.onCleared });
     } catch (e) {
       if (current.current.key === key && current.current.enabled) {
         setError((prev) => ({ scope: key, text: t("assistant-assistantchat.clear_failed", { error: errorText(e) }), id: (prev?.id ?? 0) + 1 }));
       }
       return false;
     } finally {
-      pressing.current = false;
+      pressing.current.delete(key);
     }
-  };
-  return {
-    available: epoch !== undefined,
-    checking: enabled && ready?.scope !== eligibility,
-    busy: busy === key,
-    error: enabled && error?.scope === key ? error.text : undefined,
-    errorId: enabled && error?.scope === key ? error.id : 0,
-    dismissError,
-    clear,
-  };
+  }, [dismissError, epoch, key, mid, setBusy, sid]);
+  const isBusy = busyKeys.has(key);
+  return useMemo(() => {
+    const currentError = enabled && error?.scope === key ? error : undefined;
+    return {
+      available: !!epoch,
+      checking: enabled && ready?.scope !== eligibility,
+      busy: isBusy,
+      error: currentError?.text,
+      errorId: currentError?.id ?? 0,
+      dismissError,
+      clear,
+    };
+  }, [epoch, enabled, ready, eligibility, isBusy, key, error, dismissError, clear]);
 }

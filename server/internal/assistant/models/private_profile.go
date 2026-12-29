@@ -12,21 +12,41 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+// gatewayManaged says whether name is a launcher Persona runs on a gateway and key of its own, the only kind with a
+// private profile. A local launcher signs in as the computer's own does, and a switch treats it as one.
+func (c *Component) gatewayManaged(ctx context.Context, name string) bool {
+	l, ok := c.ManagedNamed(ctx, name)
+	return ok && !l.Local
+}
+
+// keepsProfile reports whether conversations on launcher name live in a private profile that the computer guards: a
+// gateway's, and a deleted one's that holds a sign-in (launcherRemoved).
+func (c *Component) keepsProfile(ctx context.Context, name string) bool {
+	if c.gatewayManaged(ctx, name) {
+		return true
+	}
+	r, _ := c.launcherRemoved(ctx, name)
+	return r.Profile == "login"
+}
+
 // LeavesPrivateProfile reports whether moving a conversation in place from from to to leaves the managed private profile
 // its transcript lives in (ExecDecl.LeavesPrivateProfile). Such a pick is refused as a pick of another engine is
 // (explicit_switch_required), on a switched conversation's segment and in the pick book alike. External adapters keep
-// their own binding path, and a connection that is not managed (or no longer is) keeps no private profile: asked first,
-// it spares every other conversation the execution catalog.
+// their own binding path. A connection that is not managed keeps no private profile, but for a deleted sign-in's
+// (keepsProfile): asked first, it spares every other conversation the execution catalog.
 func (c *Component) LeavesPrivateProfile(ctx context.Context, from, to ModelPick) bool {
 	if from.Launcher == to.Launcher && from.Runtime == to.Runtime && from.Channel == to.Channel ||
 		proto.IsExternalLauncher(from.Launcher) || proto.IsExternalLauncher(to.Launcher) {
 		return false
 	}
-	if _, managed := c.ManagedNamed(ctx, from.Launcher); !managed {
-		return false
+	if !c.gatewayManaged(ctx, from.Launcher) {
+		return c.keepsProfile(ctx, from.Launcher)
 	}
 	exec := func(p ModelPick) ConversationExecution {
 		return ConversationExecution{Launcher: p.Launcher, Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort}
+	}
+	if c.execDeclStored(ctx).sameManagedChannel(exec(from), exec(to)) {
+		return false // no profile to leave, and no computer to read
 	}
 	return c.ExecDecl(ctx).LeavesPrivateProfile(exec(from), exec(to))
 }
@@ -59,11 +79,11 @@ func (c *Component) privateProfilePickRefusal(ctx context.Context, machine, sid 
 }
 
 // unswitchedRow is conversation sid's session row on machine while it never switched segments (its picks live in the
-// pick book) and runs on a managed connection, the only kind with a private profile to leave.
+// pick book) and runs on a launcher with a private profile to leave (keepsProfile).
 func (c *Component) unswitchedRow(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	row, known := c.host.Session(ctx, machine, sid)
-	if _, managed := c.ManagedNamed(ctx, row.Launcher); !known || !managed {
-		return proto.Session{}, false // only a managed connection keeps a private profile
+	if !known || !c.keepsProfile(ctx, row.Launcher) {
+		return proto.Session{}, false
 	}
 	switched, err := c.host.LogicalPickConversation(ctx, machine, sid)
 	return row, err == nil && switched == nil
@@ -82,6 +102,19 @@ func (c *Component) StalePickRefusal(ctx context.Context, machine, sid string, p
 		i18n.Args{"launcher": pick.Launcher, "previous": row.Launcher})}
 }
 
+// DefaultChangesLauncher reports whether def resolves to a different launcher than current.
+func (c *Component) DefaultChangesLauncher(ctx context.Context, def *Default, current string) bool {
+	if current == "" || def == nil {
+		return false
+	}
+	b, err := def.resolve(ctx)
+	if err != nil {
+		return false
+	}
+	target, ok := strings.CutPrefix(b.Provider, "launcher.")
+	return ok && target != "" && target != current
+}
+
 // DefaultLeavesProfile reports whether following def, a purpose's default, would move a conversation on machine running
 // on current out of current's managed private profile to another Claude Code connection. def is what the message runs
 // on when it follows (def.Apply): the purpose's binding, its execution pool's candidate or a role fallback, resolved
@@ -89,8 +122,8 @@ func (c *Component) StalePickRefusal(ctx context.Context, machine, sid string, p
 // conversation's connection. A default of another kind hands off (the root's followHandoff), and a runtime adapter's
 // waits for an explicit switch (MainDefaultExecution).
 func (c *Component) DefaultLeavesProfile(ctx context.Context, machine string, def *Default, current string) bool {
-	if _, managed := c.ManagedNamed(ctx, current); !managed {
-		return false // only a managed connection keeps a private profile; asks nothing further for the others
+	if !c.keepsProfile(ctx, current) {
+		return false // asks nothing further for the others
 	}
 	b, err := def.resolve(ctx)
 	target, ok := strings.CutPrefix(b.Provider, "launcher.")
@@ -128,7 +161,7 @@ func (c *Component) SignedOutFallback(ctx context.Context, machine, target, ran 
 	if ran == "" || ran == target || proto.IsExternalLauncher(target) || proto.IsExternalLauncher(ran) {
 		return false
 	}
-	if _, managed := c.ManagedNamed(ctx, target); managed || AssistantKind(c.LauncherAgent(ctx, machine, target)) != "claude" ||
+	if c.gatewayManaged(ctx, target) || AssistantKind(c.LauncherAgent(ctx, machine, target)) != "claude" ||
 		AssistantKind(c.LauncherAgent(ctx, machine, ran)) != "claude" || c.ModelPickRefusal(ctx, machine, ran, c.host.Lang(ctx), false) != nil {
 		return false
 	}

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
@@ -8,11 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestCodexUsageLabelPersistsWithoutCredentials(t *testing.T) {
-	useFakeCodexUsageApp(t)
+	codexCLI := useFakeCodexUsageApp(t)
 	home := t.TempDir()
 	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"email":"seat@example.com"}`))
 	auth := `{"tokens":{"account_id":"account-a","id_token":"header.` + payload + `.signature","access_token":"secret-access","refresh_token":"secret-refresh"}}`
@@ -20,12 +23,13 @@ func TestCodexUsageLabelPersistsWithoutCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeCodexUsageReply(t, home, `{"accountId":"account-a","rateLimits":{"planType":"prolite","primary":{"usedPercent":25,"windowDurationMins":300}}}`)
-	cli, err := codexUsageCLI()
+	cli, err := codexCLI()
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := readCodexAppUsage(t.Context(), cli, home)
-	if a.Name != "Codex Prolite" || a.AccountLabel != "seat@example.com" || a.AccountKey != codexUsageKey("account-a") {
+	ctx := t.Context()
+	a := readCodexAppUsageWithEnv(ctx, cli, home, codexUsageProxyEnv(ctx))
+	if a.Name != "Codex Prolite" || a.AccountLabel != "seat@example.com" || a.AccountKey != usagequota.HashKey("account-a") {
 		t.Fatalf("unexpected account: %+v", a)
 	}
 	n, _ := testNode(t)
@@ -33,7 +37,7 @@ func TestCodexUsageLabelPersistsWithoutCredentials(t *testing.T) {
 	if err := n.writeUsageWindowsFile(map[string]proto.UsageNodeAccount{"codex:source": a}); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(n.usageWindowsPath())
+	data, err := os.ReadFile(n.usageWindowsStore().Path)
 	if err != nil {
 		t.Fatal(err)
 	}

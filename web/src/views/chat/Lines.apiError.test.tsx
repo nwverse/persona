@@ -50,6 +50,22 @@ describe("a model error's fix", () => {
     history.replaceState(null, "", "/");
   });
 
+  it("opens the Add Provider wizard when Fix it repairs not_logged_in on built-in claude (#48913)", () => {
+    history.replaceState(null, "", "/");
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const fix = turnErrorFix("not_logged_in", "claude");
+    act(() => root.render(<ErrorBanner line={line("Not logged in · Please run /login")} onDismiss={() => {}} assistant fix={fix} />));
+    expect(host.textContent).toContain("claude ·");
+    const repair = [...host.querySelectorAll("button")].find((b) => b.textContent === "修复")!;
+    act(() => repair.click());
+    expect(location.pathname + location.search).toBe("/settings?tab=models&add=1");
+    act(() => root.unmount());
+    host.remove();
+    history.replaceState(null, "", "/");
+  });
+
   it("keeps the launcher on text-derived fallback fixes", () => {
     for (const kind of ["line", "banner"] as const) {
       history.replaceState(null, "", "/");
@@ -80,14 +96,17 @@ describe("a model error's fix", () => {
     expect(html).not.toContain("修复");
   });
 
-  it("recognizes safeguards as requiring action and offers editing only on a supported agent chat", () => {
-    const text = "API Error: Opus 5.5's safeguards flagged this message. Details: [frontier_llm]";
+  it.each([
+    "API Error: Opus 5.5's safeguards flagged this message. Details: [frontier_llm]",
+    "API Error: 400 Request blocked due to prohibited content guidelines. Please modify your input and retry.",
+  ])("recognizes safeguards as requiring action and offers editing only on a supported agent chat: %s", (text) => {
     const info = parseAPIError(text)!;
     expect(info.code).toBe("safeguards");
     expect(info.transient).toBe(false);
     const html = banner(text, false, { onEditLastMessage: () => {} });
     expect(html).toContain("编辑上一条消息");
     expect(html).toContain("模型的安全检查拦截了这条消息");
+    expect(html).not.toContain("参数或上下文存在异常");
     expect(html).not.toContain(">重试</button>");
     expect(banner(text, false)).not.toContain("编辑上一条消息");
     expect(banner(text, true, { onEditLastMessage: () => {} })).not.toContain("编辑上一条消息");
@@ -137,6 +156,22 @@ describe("a request the model service refused with its bare 400 (upstream_invali
     expect(onPickModel).toHaveBeenCalledTimes(1);
     act(() => buttons.find((b) => b.textContent === "重试")!.click());
     expect(onRetry).toHaveBeenCalledTimes(1);
+    act(() => root.unmount());
+    host.remove();
+  });
+
+  it("omits a fabricated request ID from expanded error details", () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const error = "API Error: transport error (InvalidArgument, HTTP 400): Request contains an invalid argument.: INVALID_ARGUMENT (code 400): Request contains an invalid argument.";
+    act(() => root.render(<ErrorBanner line={line(error)} assistant fix={turnErrorFix("upstream_invalid_argument", "agy")} onRetry={() => {}} onDismiss={() => {}} />));
+    act(() => [...host.querySelectorAll("button")].find((b) => b.textContent === "详情")!.click());
+    const details = host.querySelector("[data-error-details]")!;
+    expect(details.textContent).not.toContain("请求 ID");
+    expect(details.querySelector('[aria-label="复制请求 ID"]')).toBeNull();
+    act(() => [...details.querySelectorAll("button")].find((b) => b.textContent === "原文")!.click());
+    expect(details.querySelector("pre")!.textContent).toBe(error);
     act(() => root.unmount());
     host.remove();
   });

@@ -38,7 +38,7 @@ class CountDeltaTests(unittest.TestCase):
             dict(Action="output", Test=test, OutputType="error-continue", Output="        Verify: go test\n"),
             dict(Action="fail", Test=test), dict(Action="fail"),
         ]
-        with patch.object(delta.subprocess, "run") as run:
+        with patch.object(delta, "run_command") as run:
             run.return_value.returncode = 1
             run.return_value.stdout = "\n".join(json.dumps(dict(event, Package="archguard")) for event in events)
             errors, _ = delta.failures(Path.cwd(), "base")["archguard", test]
@@ -59,8 +59,8 @@ class CountDeltaTests(unittest.TestCase):
         self.assertEqual(0, self.gate([lines(308824)], [lines(308812, 307726)]))
         self.assertEqual(1, self.gate([lines(308824)], [lines(308812, 307728)]))
 
-    def test_hub_and_node_counts(self):
-        for pkg in ("hub", "node"):
+    def test_root_package_counts(self):
+        for pkg in ("hub", "node", "extmgr"):
             with self.subTest(pkg=pkg):
                 test = "TestRootPackageSizeOnlyShrinks/" + pkg
                 old = f"Violated: RULE {pkg}-root internal/{pkg} test_files is 1454, above its limit 1445\n"

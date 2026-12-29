@@ -3,13 +3,13 @@
 // home when it has none; `/tracks/<slug>/new` is its home (what it is, a box to start a conversation, its past
 // conversations, its SPACE.md, its default categories); `/tracks/<slug>/<id>` one of its conversations. The health space
 // keeps its own page (modules/health/Health.tsx).
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { errorText } from "../../lib/api";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { NEW_CONVERSATION, pickedExecutionRoute, pickedEffort, pickedLauncher, pickedModel, pickedServiceTier, pickEffort, pickLauncher, pickServiceTier } from "../../lib/assistant-chat";
 import { ASSISTANT_START_SERVICE_TIER_FEATURE } from "../../lib/assistant-models";
 import { ago } from "../../lib/format";
 import { noteConversation } from "../../lib/manager-choice";
-import { noteSent } from "../../lib/outbox";
+import { noteSent } from "../../lib/outbox-ask";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { spaceMdBody } from "../../lib/space-md";
 import { href, navigate, onLinkClick } from "../../lib/router";
@@ -26,7 +26,8 @@ import { ReadOnlyChatView } from "../chat/ReadOnlyChatView";
 import type { Outgoing } from "../../lib/composer-outgoing";
 import { AssistantModelPill } from "../chat/ModelPill";
 import { conversationTitle } from "../assistant/conversations";
-import { Empty, SectionTitle, Tag } from "../assistant/parts";
+import { SectionTitle, Tag } from "../assistant/parts";
+import { Empty } from "../assistant/empty";
 import { spaceEntry } from "./entry";
 import { useSpaceConversations } from "./conversations";
 import { HEALTH_TRACK, healthReadOnly } from "../../lib/health-archive";
@@ -37,6 +38,7 @@ import { categoryLabel } from "./labels";
 import { SpaceMdEditor } from "./SpaceMdEditor";
 import { SpaceSupervisor } from "./SpaceSupervisor";
 import { SpaceEntriesSection } from "./entries/SpaceEntriesSection";
+import { SPACE_HEADER_CLASS, SpaceHeroAtom, SpaceNotesSectionAtom } from "./SpaceAtoms";
 import {
   PROJECTS_SPACE_ARCHIVE,
   PROJECTS_SPACE_EDIT_README,
@@ -50,6 +52,7 @@ import { t } from "../../i18n";
 const trackIcon = (track?: Track): IconName => track?.slug === HEALTH_TRACK ? "heart" : spaceIcon(track);
 
 export function Space({ slug, sid, fresh, at, onToggleSidebar }: { slug: string; sid?: string; fresh?: boolean; at?: string; onToggleSidebar: () => void }) {
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const readOnly = healthReadOnly(slug);
   const { tracks, supported } = useTracks();
   const track = readOnly ? healthReadOnlyTrack(tracks?.find((x) => x.slug === slug)) : tracks?.find((x) => x.slug === slug);
@@ -57,9 +60,9 @@ export function Space({ slug, sid, fresh, at, onToggleSidebar }: { slug: string;
   // optional API and keeps its built-in archive metadata instead.
   if (!readOnly && tracks && (!track || track.archived) && !sid) return <SpaceGone slug={slug} archived={track?.archived === true} onToggleSidebar={onToggleSidebar} />;
   if (!readOnly && supported === false) return <SpaceGone slug={slug} archived={false} onToggleSidebar={onToggleSidebar} />;
-  if (sid) return <SpaceConversation slug={slug} sid={sid} track={track} readOnly={readOnly} at={at} onToggleSidebar={onToggleSidebar} />;
-  if (fresh) return track ? <SpaceHome track={track} readOnly={readOnly} onToggleSidebar={onToggleSidebar} /> : <Centered />;
-  return <SpaceResume slug={slug} />;
+  if (sid) return <SpaceConversation key={JSON.stringify([owner, slug, sid])} slug={slug} sid={sid} track={track} readOnly={readOnly} at={at} onToggleSidebar={onToggleSidebar} />;
+  if (fresh) return track ? <SpaceHome key={JSON.stringify([owner, track.slug])} owner={owner} track={track} readOnly={readOnly} onToggleSidebar={onToggleSidebar} /> : <Centered />;
+  return <SpaceResume key={JSON.stringify([owner, slug])} slug={slug} />;
 }
 
 function Centered() {
@@ -81,7 +84,7 @@ function SpaceResume({ slug }: { slug: string }) {
 
 function Header({ title, icon, onToggleSidebar, children }: { title: string; icon: IconName; onToggleSidebar: () => void; children?: React.ReactNode }) {
   return (
-    <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
+    <header className={SPACE_HEADER_CLASS}>
       {/* host-owned sidebar navigation toggle */}
       <IconButton icon="sidebar" label={t("spaces.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
       <h1 className="flex min-w-0 flex-1 items-center gap-2 text-card-title font-semibold text-ink">
@@ -186,10 +189,24 @@ function SpaceConversation({ slug, sid, track, readOnly, at, onToggleSidebar }: 
   const { ChatView, ChatHeaderContribution } = useChatSurface();
   const { list, mid, error, reload } = useSpaceConversations(slug);
   const [retrying, setRetrying] = useState(false);
+  const retryingRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      retryingRef.current = false;
+    };
+  }, []);
   if (!mid && error) {
     const retry = () => {
+      if (retryingRef.current || !mountedRef.current) return;
+      retryingRef.current = true;
       setRetrying(true);
-      void reload().finally(() => setRetrying(false));
+      void reload().finally(() => {
+        retryingRef.current = false;
+        if (mountedRef.current) setRetrying(false);
+      });
     };
     return (
       <div className="flex h-full flex-col">
@@ -216,7 +233,7 @@ function SpaceConversation({ slug, sid, track, readOnly, at, onToggleSidebar }: 
   return <ChatView key={sid} mid={mid} sid={sid} assistant placeholder={t("spaces.ask_placeholder", { name: track?.title || slug })} landAt={at} onToggleSidebar={onToggleSidebar} headerActions={<ChatHeaderContribution source="space-actions">{history}</ChatHeaderContribution>} />;
 }
 
-function SpaceHome({ track, readOnly, onToggleSidebar }: { track: Track; readOnly: boolean; onToggleSidebar: () => void }) {
+function SpaceHome({ owner, track, readOnly, onToggleSidebar }: { owner: string; track: Track; readOnly: boolean; onToggleSidebar: () => void }) {
   const { Composer } = useChatSurface();
   const slug = track.slug;
   const assistant = useStore((s) => s.assistant);
@@ -236,10 +253,28 @@ function SpaceHome({ track, readOnly, onToggleSidebar }: { track: Track; readOnl
 
   // one conversation per message: the box empties at once (Composer), so a second send would start a second one
   const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const scopeEpochRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    scopeEpochRef.current += 1;
+    return () => {
+      mountedRef.current = false;
+      startingRef.current = false;
+      scopeEpochRef.current += 1;
+    };
+  }, [owner, slug]);
+
   const start = async (out: Outgoing): Promise<boolean> => {
+    if (startingRef.current || !mountedRef.current || credentialOwner() !== owner) return false;
+    const epoch = scopeEpochRef.current;
+    startingRef.current = true;
     setStarting(true);
     const launcher = pickedLauncher(NEW_CONVERSATION);
     const route = pickedExecutionRoute(NEW_CONVERSATION);
+    const isCurrent = () =>
+      mountedRef.current && epoch === scopeEpochRef.current && credentialOwner() === owner;
     try {
       const r = await startSpaceConversation(slug, {
         ...route,
@@ -250,6 +285,7 @@ function SpaceHome({ track, readOnly, onToggleSidebar }: { track: Track; readOnl
         effort: pickedEffort(NEW_CONVERSATION),
         service_tier: startServiceTier ? pickedServiceTier() : undefined,
       });
+      if (!isCurrent()) return false;
       noteConversation(r.session.session_id, undefined);
       noteSent(r.session.machine_id, r.session.session_id, out);
       if (launcher || route) pickLauncher(NEW_CONVERSATION, undefined);
@@ -258,10 +294,11 @@ function SpaceHome({ track, readOnly, onToggleSidebar }: { track: Track; readOnl
       navigate({ name: "track", slug, sid: r.session.session_id });
       return true;
     } catch (e) {
-      toast(t("spaces.start_failed", { error: errorText(e) }), "error");
+      if (isCurrent()) toast(t("spaces.start_failed", { error: errorText(e) }), "error");
       return false;
     } finally {
-      setStarting(false);
+      if (epoch === scopeEpochRef.current) startingRef.current = false;
+      if (isCurrent()) setStarting(false);
     }
   };
 
@@ -329,13 +366,7 @@ function SpaceHome({ track, readOnly, onToggleSidebar }: { track: Track; readOnl
       )}
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-[760px] px-4 py-6 sm:px-8" style={{ animation: `fade-up 320ms ${EASE} backwards` }}>
-          <div className="mb-5 flex flex-col items-center text-center">
-            <span className="mb-3 flex size-12 items-center justify-center rounded-full bg-inset text-accent-ink shadow-raised">
-              <Icon name={icon} size={22} />
-            </span>
-            <h2 className="text-2xl font-semibold tracking-tight text-ink">{track.title || slug}</h2>
-            {track.description && <p className="mt-1.5 max-w-[520px] text-meta leading-relaxed text-ink-2">{track.description}</p>}
-          </div>
+          <SpaceHeroAtom icon={icon} title={track.title || slug} description={track.description} />
 
           {!readOnly && !track.builtin && <SpaceSupervisor key={slug} track={track} conversations={list} loadError={error} onReload={reload} />}
 
@@ -427,45 +458,69 @@ function SpaceRow({ slug, s, icon }: { slug: string; s: Session; icon: IconName 
 /** What SPACE.md says: the parts the user wrote, drawn as formatted text and folded to a few lines with Show more,
  *  then where things stand (Persona's state block); Persona's other kept blocks stay in the editor. */
 function SpaceMdCard({ slug, title, latest, editable, onEdit }: { slug: string; title: string; latest: SpaceMd | null; editable: boolean; onEdit: () => void }) {
-  const [read, setMd] = useState<SpaceMd | null>(null);
-  const md = latest ?? read;
-  const [failed, setFailed] = useState(false);
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const scopeKey = JSON.stringify([owner, slug]);
+  const [readState, setReadState] = useState<{ scope: string; md: SpaceMd | null; failed: boolean }>(() => ({
+    scope: scopeKey,
+    md: null,
+    failed: false,
+  }));
+  const seqRef = useRef(0);
   useEffect(() => {
     let live = true;
-    readSpaceMd(slug).then((r) => live && setMd(r), () => live && setFailed(true));
+    const seq = ++seqRef.current;
+    setReadState((prev) =>
+      prev.scope === scopeKey && prev.md === null && !prev.failed
+        ? prev
+        : { scope: scopeKey, md: null, failed: false },
+    );
+    readSpaceMd(slug).then(
+      (r) => {
+        if (live && seq === seqRef.current && credentialOwner() === owner) {
+          setReadState({ scope: scopeKey, md: r, failed: false });
+        }
+      },
+      () => {
+        if (live && seq === seqRef.current && credentialOwner() === owner) {
+          setReadState({ scope: scopeKey, md: null, failed: true });
+        }
+      },
+    );
     return () => {
       live = false;
+      seqRef.current += 1;
     };
-  }, [slug]);
+  }, [owner, scopeKey, slug]);
+  const read = readState.scope === scopeKey ? readState.md : null;
+  const failed = readState.scope === scopeKey ? readState.failed : false;
+  const md = latest ?? read;
   const written = useMemo(() => (md ? spaceMdBody(md.content, title) : ""), [md, title]);
   return (
-    <section className="mt-7">
-      <SectionTitle
-        center
-        right={
-          editable && md ? (
-            <span data-ui-placement={PROJECTS_SPACE_EDIT_README} className="inline-flex">
-              {/* projected space-edit-readme action on SPACE.md card */}
-              <Button tone="quiet" size="sm" icon="pencil" onClick={onEdit}>{t("spaces.md_edit")}</Button>
-            </span>
-          ) : undefined
-        }
-      >{t("spaces.md_section")}</SectionTitle>
-      <div className="rounded-card bg-surface p-4 shadow-card">
-        {md ? (
-          <>
-            {written ? <FoldedMarkdown text={written} /> : <p className="text-meta text-ink-3">{t("spaces.md_empty")}</p>}
-            {md.state.trim() && (
-              <p className="mt-3 border-t border-line pt-3 text-label leading-relaxed text-ink-3">
-                <span className="font-medium">{t("spaces.md_state")}</span> {md.state.trim()}
-              </p>
-            )}
-          </>
-        ) : (
-          <p className="text-meta text-ink-3">{failed ? t("spaces.md_unavailable") : t("spaces.md_loading")}</p>
-        )}
-      </div>
-    </section>
+    <SpaceNotesSectionAtom
+      className="mt-7"
+      title={t("spaces.md_section")}
+      right={
+        editable && md ? (
+          <span data-ui-placement={PROJECTS_SPACE_EDIT_README} className="inline-flex">
+            {/* projected space-edit-readme action on SPACE.md card */}
+            <Button tone="quiet" size="sm" icon="pencil" onClick={onEdit}>{t("spaces.md_edit")}</Button>
+          </span>
+        ) : undefined
+      }
+    >
+      {md ? (
+        <>
+          {written ? <FoldedMarkdown text={written} /> : <p className="text-meta text-ink-3">{t("spaces.md_empty")}</p>}
+          {md.state.trim() && (
+            <p className="mt-3 border-t border-line pt-3 text-label leading-relaxed text-ink-3">
+              <span className="font-medium">{t("spaces.md_state")}</span> {md.state.trim()}
+            </p>
+          )}
+        </>
+      ) : (
+        <p className="text-meta text-ink-3">{failed ? t("spaces.md_unavailable") : t("spaces.md_loading")}</p>
+      )}
+    </SpaceNotesSectionAtom>
   );
 }
 
@@ -503,18 +558,43 @@ function FoldedMarkdown({ text }: { text: string }) {
 }
 
 function ArchiveDialog({ open, track, onClose }: { open: boolean; track: Track; onClose: () => void }) {
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const epochRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    epochRef.current += 1;
+    busyRef.current = false;
+    setBusy(false);
+    return () => {
+      mountedRef.current = false;
+      busyRef.current = false;
+      epochRef.current += 1;
+    };
+  }, [open, track.slug, owner]);
+
   const archive = async () => {
+    if (!open || busyRef.current || !mountedRef.current || credentialOwner() !== owner) return;
+    const epoch = epochRef.current;
+    busyRef.current = true;
     setBusy(true);
+    const isCurrent = () =>
+      mountedRef.current && epoch === epochRef.current && credentialOwner() === owner;
     try {
-      noteTrack(await changeTrack(track.slug, { revision: track.revision, archived: true }));
+      const updated = await changeTrack(track.slug, { revision: track.revision, archived: true });
+      if (!isCurrent()) return;
+      noteTrack(updated);
       toast(t("spaces.archived", { name: track.title || track.slug }), "ok");
       onClose();
       navigate({ name: "persona" });
     } catch (e) {
-      toast(t("spaces.archive_failed", { error: errorText(e) }), "error");
+      if (isCurrent()) toast(t("spaces.archive_failed", { error: errorText(e) }), "error");
     } finally {
-      setBusy(false);
+      if (epoch === epochRef.current) busyRef.current = false;
+      if (isCurrent()) setBusy(false);
     }
   };
   return (

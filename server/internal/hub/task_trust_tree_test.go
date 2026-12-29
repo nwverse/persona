@@ -29,9 +29,7 @@ func TestRememberedKindCoversItsFolderTreeOverTheBus(t *testing.T) {
 	}
 	clear()
 	t.Cleanup(clear)
-	old := taskSettleDelay
-	taskSettleDelay = func(NotifyConfig) time.Duration { return 0 }
-	t.Cleanup(func() { taskSettleDelay = old })
+	h.assistant.skipTaskDelay.Store(true)
 	box := connectTaskNode(t, h, "box")
 	m := h.machineByID("box")
 	m.mu.Lock()
@@ -112,7 +110,7 @@ func TestRememberedKindCoversItsFolderTreeOverTheBus(t *testing.T) {
 	}()
 	var ix proto.Interaction // the card as the hub holds it for the apps
 	eventually(t, 10*time.Second, "the setting's card on the hub", func() bool {
-		for _, p := range h.pendingInteractions() {
+		for _, p := range pendingCardsOf(h) {
 			if p.ToolName == "persona_settings" {
 				ix = p
 				return true

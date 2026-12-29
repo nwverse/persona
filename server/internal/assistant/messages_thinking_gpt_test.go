@@ -83,10 +83,9 @@ func (m *memConversationTopicStore) MarkAssistantConversationTopicsStale(context
 
 // TestGPTMessagesDisableThinkingSucceedsForAgentTitleAndConversationTopics verifies that when kb
 // uses a non-Claude model through an Anthropic-compatible Messages gateway:
-//   - with declared low..max catalog efforts, agent.title and conversation topics send output_config.effort=low
-//     and never send thinking.disabled;
-//   - without catalog efforts when the gateway rejects thinking.disabled with HTTP 400, agent.title strips thinking
-//     and retries once, caches the rejection for 1h, and conversation topics omits thinking with zero 400 round-trip;
+//   - with declared low..max efforts and a gateway rejecting thinking.disabled, both fall back to (cached) low;
+//   - without catalog efforts when the gateway rejects thinking.disabled naming supported levels, both fall back to
+//     the lowest listed tier (low) and cache it for 1h with zero second 400 round-trip;
 //   - without catalog efforts when the gateway accepts thinking.disabled, both calls send thinking.type=disabled.
 func TestGPTMessagesDisableThinkingSucceedsForAgentTitleAndConversationTopics(t *testing.T) {
 	const unsupportedNone = `{"type":"error","error":{"type":"invalid_request_error","message":"Unsupported value: 'none' is not supported with the 'gpt-6-astra' model. Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'."}}`
@@ -95,36 +94,34 @@ func TestGPTMessagesDisableThinkingSucceedsForAgentTitleAndConversationTopics(t 
 		name              string
 		model             string
 		models            []proto.ProviderModel
-		rejectThinking    bool
+		rejectBody        string
 		wantRequests      int
 		wantFirstThinking bool
 		wantLaterThinking bool
 		wantEffortSent    string // expected output_config.effort, or "" if omitted
 	}{
 		{
-			name:  "with catalog efforts uses lowest supported effort",
-			model: "gpt-6-astra",
-			models: []proto.ProviderModel{{
-				ID:      "gpt-6-astra",
-				Efforts: []string{"low", "medium", "high", "xhigh", "max"},
-			}},
-			rejectThinking: true,
-			wantRequests:   2,
-			wantEffortSent: "low",
+			name:              "with catalog efforts tries thinking.disabled, then the lowest supported effort once rejected",
+			model:             "gpt-6-astra",
+			models:            []proto.ProviderModel{{ID: "gpt-6-astra", Efforts: []string{"low", "medium", "high", "xhigh", "max"}}},
+			rejectBody:        unsupportedNone,
+			wantRequests:      3, // attempt 1 (thinking.disabled -> 400), retry (low -> 200), call 2 (cached -> low -> 200)
+			wantFirstThinking: true,
+			wantEffortSent:    "low",
 		},
 		{
-			name:              "without catalog efforts retries rejected thinking.disabled and caches for 1h",
+			name:              "without catalog efforts falls back to lowest listed effort and caches for 1h",
 			model:             "gpt-6-astra",
 			models:            nil,
-			rejectThinking:    true,
-			wantRequests:      3, // attempt 1 (thinking.disabled -> 400), retry (stripped -> 200), call 2 (cached -> 200)
+			rejectBody:        unsupportedNone,
+			wantRequests:      3, // attempt 1 (thinking.disabled -> 400), retry (low -> 200), call 2 (cached -> low -> 200)
 			wantFirstThinking: true,
+			wantEffortSent:    "low",
 		},
 		{
 			name:              "without catalog efforts sends thinking.disabled when gateway accepts it",
 			model:             "custom/fast-model",
 			models:            nil,
-			rejectThinking:    false,
 			wantRequests:      2,
 			wantFirstThinking: true,
 			wantLaterThinking: true,
@@ -145,9 +142,9 @@ func TestGPTMessagesDisableThinkingSucceedsForAgentTitleAndConversationTopics(t 
 				bodies = append(bodies, body)
 				text := replyText
 				mu.Unlock()
-				if tc.rejectThinking && body["thinking"] != nil {
+				if tc.rejectBody != "" && body["thinking"] != nil {
 					w.WriteHeader(http.StatusBadRequest)
-					_, _ = fmt.Fprint(w, unsupportedNone)
+					_, _ = fmt.Fprint(w, tc.rejectBody)
 					return
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -227,7 +224,7 @@ func TestGPTMessagesDisableThinkingSucceedsForAgentTitleAndConversationTopics(t 
 					t.Fatalf("request %d unexpectedly sent thinking: %v", i+1, b)
 				}
 				oc, _ := b["output_config"].(map[string]any)
-				if tc.wantEffortSent == "" {
+				if tc.wantEffortSent == "" || wantThinking {
 					if oc != nil {
 						t.Fatalf("request %d unexpectedly sent output_config: %v", i+1, b)
 					}

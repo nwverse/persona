@@ -1,3 +1,5 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
@@ -17,165 +19,6 @@ import (
 )
 
 // Switching a running Claude Code Agent to another launcher with the user's next message (launcher_switch.go, #5035).
-
-// withLoginShellConfigDir makes the login shell answer dir as its $CLAUDE_CONFIG_DIR ("" for none; ok false: the
-// shell did not answer), without running one.
-func withLoginShellConfigDir(t *testing.T, dir string, ok bool) {
-	t.Helper()
-	old := loginShellConfigDir
-	loginShellConfigDir = func(context.Context) (string, bool) { return dir, ok }
-	t.Cleanup(func() { loginShellConfigDir = old })
-}
-
-// finishedTurn is a transcript whose last turn ended an hour ago: an idle agent with nothing in the background.
-func finishedTurn(cwd string) []string {
-	return []string{`{"type":"user","cwd":"` + cwd + `","message":{"role":"user","content":"hi"},"uuid":"u1"}`,
-		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]},"uuid":"a1","parentUuid":"u1"}`,
-		`{"type":"system","subtype":"turn_duration","uuid":"d1","parentUuid":"a1","durationMs":1000}`}
-}
-
-// knownProbes keeps a start from running a login shell to look at launchers it does not know (codexFunctionLauncher).
-func knownProbes(t *testing.T, names ...string) {
-	t.Helper()
-	probeCache.Lock()
-	for _, name := range names {
-		probeCache.at[name], probeCache.got[name] = time.Now(), proto.LauncherDetail{Agent: "claude"}
-	}
-	probeCache.Unlock()
-	t.Cleanup(func() {
-		probeCache.Lock()
-		for _, name := range names {
-			delete(probeCache.at, name)
-			delete(probeCache.got, name)
-		}
-		probeCache.Unlock()
-	})
-}
-
-// switchNode is a node with Claude session sidA in herdr pane w1:p1 with status (Persona started it on plain claude in
-// ~/proj, its transcript in ~/.claude: finishedTurn when transcript is nil), the managed launchers work (a gateway
-// running Claude Code on its own model), bare (one that names no model), cx (Codex) and elsewhere (another Claude
-// profile), no shell launchers, a login shell with no $CLAUDE_CONFIG_DIR and an empty input box on the pane. persisted
-// collects what the record writes through.
-func switchNode(t *testing.T, status string, transcript func(cwd string) []string) (n *Node, f *fakeHerdr, home, cwd string, persisted func() []sessionState) {
-	t.Helper()
-	n, f, home = herdrNode(t)
-	withLoginShellConfigDir(t, "", true)
-	withShellLaunchers(t)
-	cwd = mkdir(t, filepath.Join(home, "proj"))
-	if transcript == nil {
-		transcript = finishedTurn
-	}
-	writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour), transcript(cwd)...)
-	var mu sync.Mutex
-	var puts []sessionState
-	n.state.persist = func(id string, v sessionState) {
-		if id == sidA {
-			mu.Lock()
-			puts = append(puts, v)
-			mu.Unlock()
-		}
-	}
-	n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, StartedAt: time.Now().Add(-2 * time.Hour).UTC()})
-	knownProbes(t, "work", "bare", "elsewhere")
-	n.setManaged([]proto.ManagedLauncher{
-		{Name: "work", BaseURL: "https://gateway.example.com", Model: "glm-5"},
-		{Name: "bare", BaseURL: "https://bare.example.com"},
-		{Name: "cx", Agent: "codex", BaseURL: "https://codex.example.com"},
-		{Name: "elsewhere", BaseURL: "https://gateway.example.com", Model: "glm-5", Env: "CLAUDE_CONFIG_DIR=" + filepath.Join(home, ".claude-work")},
-	})
-	f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(sidA, status, "w1:p1", "w1:t1", "w1", cwd, "")}, nil))
-	f.reply("pane.process_info", map[string]any{"process_info": map[string]any{"foreground_processes": []any{
-		map[string]any{"pid": 1, "name": "zsh", "argv0": "-zsh"}}}})
-	f.setScreens("w1:p1", screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
-	listSessions(t, n)
-	// Persona started it: the refresh gives herdr its resume command in the background, once (backfillResume).
-	waitCalls(t, f, "pane.report_agent_session", 1)
-	f.reset()
-	return n, f, home, cwd, func() []sessionState {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]sessionState(nil), puts...)
-	}
-}
-
-// pick is POST …/modes with params for sidA.
-func pick(t *testing.T, n *Node, params map[string]any) error {
-	t.Helper()
-	p := map[string]any{"session_id": sidA}
-	for k, v := range params {
-		p[k] = v
-	}
-	_, err := request(t, n, "session.modes", p)
-	return err
-}
-
-// tell is the user's message from the chat (apply_switch) to sidA; others false is any other sender's.
-func tell(t *testing.T, n *Node, text string, user bool) error {
-	t.Helper()
-	p := map[string]any{"session_id": sidA, "text": text}
-	if user {
-		p["apply_switch"] = true
-	}
-	_, err := request(t, n, "session.send", p)
-	return err
-}
-
-// rowOf is session id's row in a fresh list.
-func rowOf(t *testing.T, n *Node, id string) proto.Session {
-	t.Helper()
-	for _, s := range listSessions(t, n) {
-		if s.SessionID == id {
-			return s
-		}
-	}
-	t.Fatalf("%s is not listed", id)
-	return proto.Session{}
-}
-
-// typedStarts are the commands starts typed into pane, in order.
-func typedStarts(f *fakeHerdr, pane string) []string {
-	var out []string
-	for _, c := range f.calls() {
-		if c.Method == "pane.send_input" && str(c.Params["pane_id"]) == pane {
-			out = append(out, str(c.Params["text"]))
-		}
-	}
-	return out
-}
-
-// drove is what a test that expects the terminal untouched finds pressed or typed there.
-func drove(f *fakeHerdr) []string {
-	return f.trace("pane.send_keys", "pane.send_input", "pane.send_text", "agent.prompt")
-}
-
-// comesUpWhen makes the claude a start types into pane come up (agent.get names it) only for a typed command up says
-// yes to, so a start of another launcher waits in vain.
-func comesUpWhen(f *fakeHerdr, pane string, up func(typed string) bool) {
-	var mu sync.Mutex
-	ok := false
-	f.after(func(c herdrCall) {
-		if c.Method == "pane.send_input" && str(c.Params["pane_id"]) == pane {
-			mu.Lock()
-			ok = up(str(c.Params["text"]))
-			mu.Unlock()
-		}
-	})
-	f.handle("agent.get", func(map[string]any) any {
-		mu.Lock()
-		defer mu.Unlock()
-		if !ok {
-			return map[string]any{"agent": nil}
-		}
-		return map[string]any{"agent": map[string]any{"agent": "claude", "agent_status": proto.StatusIdle, "pane_id": pane,
-			"tab_id": "w1:t1", "workspace_id": "w1"}}
-	})
-}
-
-// quitsToShell makes the agent leave pane w1:p1 for its shell in dir after two Ctrl+C.
-func quitsToShell(f *fakeHerdr, dir string) {
-	quitsOn(f, "w1:p1", sidA, nil, shellPane("w1:p1", "w1:t1", "w1", dir, sidA))
-}
 
 // Picking another launcher keeps it as the session's pending switch, in the record (persisted) and on its row, and
 // touches nothing in the terminal; a new pick replaces it, and the session's own launcher drops it.
@@ -499,8 +342,8 @@ func TestLauncherSwitchWaitsWhileBusy(t *testing.T) {
 			}
 			// The fake transcript never takes the prompt, so each send would wait out the whole 2 s grace before it
 			// looks at the input box; the subject here is which launcher the message goes on.
-			withSubmitGrace(t, 10*time.Millisecond)
-			n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
+			n.claudeTiming.Grace = 10 * time.Millisecond
+			n.state.queueSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
 			f.reset()
 			if err := tell(t, n, "hello", tc.user); err != nil {
 				t.Fatalf("send: %v", err)
@@ -526,7 +369,7 @@ func TestLauncherSwitchThatNoLongerApplies(t *testing.T) {
 		{Launcher: "claude", At: time.Now()},
 	} {
 		n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-		n.state.setPendingSwitch(sidA, &ps)
+		n.state.queueSwitch(sidA, &ps)
 		if err := tell(t, n, "hello", true); err != nil {
 			t.Fatal(err)
 		}
@@ -546,7 +389,7 @@ func TestLauncherSwitchThatNoLongerApplies(t *testing.T) {
 // with nothing typed, as a refusal of the switch the client keeps the words for.
 func TestLauncherSwitchRefusedWhenTheMessageComes(t *testing.T) {
 	n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-	n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "gone", At: time.Now()})
+	n.state.queueSwitch(sidA, &proto.PendingSwitch{Launcher: "gone", At: time.Now()})
 	err := tell(t, n, "hello", true)
 	if code, data := refusalOf(t, err); code != proto.CodeSwitchLauncherMissing || data["delivered"] != deliveredNone {
 		t.Fatalf("refused with %q (%v)", code, err)
@@ -563,7 +406,7 @@ func TestLauncherSwitchRefusedWhenTheMessageComes(t *testing.T) {
 // any draft does, with nothing pressed, and the switch waits.
 func TestLauncherSwitchLooksAgainBeforeTheQuit(t *testing.T) {
 	n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-	n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", Model: "opus", At: time.Now()})
+	n.state.queueSwitch(sidA, &proto.PendingSwitch{Launcher: "work", Model: "opus", At: time.Now()})
 	f.reset()
 	empty, typed := screenFixture(t, "claude-2.1.312-empty-162.ansi"), screenFixture(t, "claude-2.1.312-typed-162.ansi")
 	var mu sync.Mutex
@@ -710,7 +553,7 @@ func TestLauncherSwitchFailureOfAnUnrecordedSessionKeepsItsLauncher(t *testing.T
 // its folder.
 func TestLauncherSwitchResumesInTheConversationsFolder(t *testing.T) {
 	n, f, home, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-	n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", Model: "opus", At: time.Now()})
+	n.state.queueSwitch(sidA, &proto.PendingSwitch{Launcher: "work", Model: "opus", At: time.Now()})
 	f.reset()
 	quitsToShell(f, mkdir(t, filepath.Join(home, "elsewhere")))
 	comesUpWhen(f, "w1:p1", func(string) bool { return true })
@@ -731,7 +574,7 @@ func TestLauncherSwitchKeepsThePlanMode(t *testing.T) {
 	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
 	n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, StartedAt: time.Now().UTC(), PlanThen: proto.ModeBypass})
 	n.noteModes(sidA, "plan", "")
-	n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", Model: "opus", At: time.Now()})
+	n.state.queueSwitch(sidA, &proto.PendingSwitch{Launcher: "work", Model: "opus", At: time.Now()})
 	f.reset()
 	quitsToShell(f, cwd)
 	comesUpWhen(f, "w1:p1", func(string) bool { return true })
@@ -751,7 +594,7 @@ func TestLauncherSwitchKeepsThePlanMode(t *testing.T) {
 // connection) does not leave the agent quit and not started again.
 func TestLauncherSwitchOutlivesItsCaller(t *testing.T) {
 	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-	n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", Model: "opus", At: time.Now()})
+	n.state.queueSwitch(sidA, &proto.PendingSwitch{Launcher: "work", Model: "opus", At: time.Now()})
 	f.reset()
 	quitsToShell(f, cwd)
 	comesUpWhen(f, "w1:p1", func(string) bool { return true })
@@ -776,7 +619,7 @@ func TestLauncherSwitchOutlivesItsCaller(t *testing.T) {
 func TestLauncherSwitchWhenTheAgentDoesNotQuit(t *testing.T) {
 	withStop(t, 1, 100*time.Millisecond)
 	n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-	n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", Model: "opus", At: time.Now()})
+	n.state.queueSwitch(sidA, &proto.PendingSwitch{Launcher: "work", Model: "opus", At: time.Now()})
 	err := tell(t, n, "hello", true)
 	if code, _ := refusalOf(t, err); code != proto.CodeSwitchNotStopped {
 		t.Fatalf("refused with %q (%v)", code, err)
@@ -793,7 +636,7 @@ func TestLauncherSwitchWhenTheAgentDoesNotQuit(t *testing.T) {
 // (model_switch.go): an id that is no model is refused there, as always.
 func TestLauncherSwitchOwnLauncherWithAModelGoesOn(t *testing.T) {
 	n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-	n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
+	n.state.queueSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
 	err := pick(t, n, map[string]any{"launcher": "claude", "model": "-rf"})
 	if err == nil || !strings.Contains(err.Error(), "invalid model") {
 		t.Fatalf("own launcher with a model: %v", err)
@@ -811,7 +654,7 @@ func TestLauncherSwitchOwnLauncherWithAModelGoesOn(t *testing.T) {
 func TestResumeKeepsAPendingSwitch(t *testing.T) {
 	n, _, _ := keptAgent(t)
 	n.claudeStart, n.claudeReady = 200*time.Millisecond, 200*time.Millisecond // the fake shell never runs claude
-	n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", Model: "opus", At: time.Now()})
+	n.state.queueSwitch(sidA, &proto.PendingSwitch{Launcher: "work", Model: "opus", At: time.Now()})
 	_, _ = request(t, n, "session.start", map[string]any{"resume_session_id": sidA})
 	st, _ := n.state.get(sidA)
 	if st.Launcher != "claude" || st.PendingSwitch == nil || st.PendingSwitch.Launcher != "work" {
@@ -868,7 +711,7 @@ func TestResumeWaitsForASwitch(t *testing.T) {
 // with no switch waiting.
 func TestASwitchOutlivingItsConnectionIsWrittenByTheNextNode(t *testing.T) {
 	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-	n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", Model: "opus", At: time.Now()})
+	n.state.queueSwitch(sidA, &proto.PendingSwitch{Launcher: "work", Model: "opus", At: time.Now()})
 	loaded, _ := n.state.get(sidA) // what the hub has
 
 	next, _ := testNode(t)
@@ -963,11 +806,11 @@ func TestStopRefusedAtOnceDuringASwitch(t *testing.T) {
 // A switch picked over a day ago is not shown as waiting: the next message drops it.
 func TestAnOldSwitchIsNotShownAsWaiting(t *testing.T) {
 	n, _, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-	n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now().Add(-25 * time.Hour)})
+	n.state.queueSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now().Add(-25 * time.Hour)})
 	if ps := rowOf(t, n, sidA).PendingSwitchValue(); ps != nil {
 		t.Errorf("row shows %+v", ps)
 	}
-	n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
+	n.state.queueSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
 	if ps := rowOf(t, n, sidA).PendingSwitchValue(); ps == nil {
 		t.Error("a fresh switch is not shown")
 	}

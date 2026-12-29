@@ -28,12 +28,84 @@ func MaintenanceAllowed(ix Interaction, r Resolution, now time.Time) bool {
 		r.Allow != nil && *r.Allow && !r.Cancel && !r.Dismiss && !r.Late && !r.Remembered
 }
 
+// IsBotInviteSenderKey reports whether key identifies an explicit bot-invite
+// sender option (for example "larkcli:bot_invite"). Bot-invite options mutate
+// chat membership and must always require explicit user confirmation — never
+// autonomous approval.
+func IsBotInviteSenderKey(key SenderKey) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(string(key)))
+	if trimmed == "" {
+		return false
+	}
+	if trimmed == "bot_invite" {
+		return true
+	}
+	parts := strings.Split(trimmed, ":")
+	return len(parts) >= 2 && parts[1] == "bot_invite"
+}
+
+// HasStructuredAuthChallenge reports whether ix represents an explicit structured login,
+// second-factor, or interactive authentication challenge, without scanning free-text
+// summaries or document/message payloads for URL or prose substrings.
+func HasStructuredAuthChallenge(ix Interaction) bool {
+	if ix.Kind == IxElicitation || ix.Elicitation != nil {
+		return true
+	}
+	tool := strings.ToLower(strings.TrimSpace(ix.ToolName))
+	for _, prefix := range []string{"mcp__persona__", "mcp__" + legacyMCPServer + "__", "persona.", legacyMCPServer + "."} {
+		if rest, ok := strings.CutPrefix(tool, prefix); ok {
+			tool = strings.TrimSpace(rest)
+			break
+		}
+	}
+	switch tool {
+	case "auth_relay", "personal_unlock":
+		return true
+	}
+	if len(ix.ToolInput) > 0 {
+		var payload struct {
+			OwnerAction   string `json:"owner_action"`
+			AuthChallenge bool   `json:"auth_challenge"`
+		}
+		if json.Unmarshal(ix.ToolInput, &payload) == nil {
+			if payload.AuthChallenge {
+				return true
+			}
+			switch strings.ToLower(strings.TrimSpace(payload.OwnerAction)) {
+			case "personal_unlock", "login", "second_factor":
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // AutonomousApprovalEligible reports whether ix satisfies hard physical-security and
 // privacy boundaries required before an autonomous manager-attributed Allow may apply.
 func AutonomousApprovalEligible(ix Interaction) bool {
+	return autonomousApprovalEligible(ix, false)
+}
+
+// AutonomousApprovalEligibleWithUserSender mirrors AutonomousApprovalEligible and, when allowUserSender
+// is true (the owner explicitly turned assistant.outbound_user_confirm off), permits a unique enabled
+// personal ("user") SenderOption on message_send while keeping every other hard boundary intact.
+func AutonomousApprovalEligibleWithUserSender(ix Interaction, allowUserSender bool) bool {
+	return autonomousApprovalEligible(ix, allowUserSender)
+}
+
+func autonomousApprovalEligible(ix Interaction, allowUserSender bool) bool {
 	if ix.Kind != IxPermission || ix.Secret || ix.Private || len(ix.Fields) > 0 || ix.Elicitation != nil ||
-		ix.OwnerProposal || ix.DecisionClass == DecisionInPerson || ix.HasVoiceLintHardBlocks() {
+		ix.OwnerProposal || ix.DecisionClass == DecisionInPerson || ix.RequiresReview || ix.HasVoiceLintHardBlocks() {
 		return false
+	}
+	if ix.IsOutwardCard() {
+		p := ix.MessagePreview
+		if p == nil || p.Truncated || strings.TrimSpace(p.Body) == "" || MessagePreviewMentionsEveryone(p) {
+			return false
+		}
+		if strings.TrimSpace(ix.EditableText) != "" && MessagePreviewMentionsEveryone(&ApprovalMessagePreview{Body: ix.EditableText}) {
+			return false
+		}
 	}
 	tool := strings.ToLower(strings.TrimSpace(ix.ToolName))
 	for _, prefix := range []string{"mcp__persona__", "mcp__" + legacyMCPServer + "__", "persona.", legacyMCPServer + "."} {
@@ -59,7 +131,8 @@ func AutonomousApprovalEligible(ix Interaction) bool {
 				matched = &ix.SenderOptions[i]
 			}
 		}
-		if matches != 1 || matched.Disabled || matched.Identity != OutboundIdentityBot {
+		identityOK := matched != nil && (matched.Identity == OutboundIdentityBot || (allowUserSender && matched.Identity == OutboundIdentityUser))
+		if matches != 1 || matched.Disabled || !identityOK || IsBotInviteSenderKey(matched.Key) {
 			return false
 		}
 	}
@@ -71,7 +144,17 @@ func AutonomousApprovalEligible(ix Interaction) bool {
 // waives physical secret forms, elicitations, Private cards, OwnerProposal, or
 // DecisionInPerson, and never alters UserAllowed's owner-only contract.
 func AutonomousAllowed(ix Interaction, r Resolution, now time.Time) bool {
-	if !AutonomousApprovalEligible(ix) {
+	return AutonomousAllowedWithUserSender(ix, r, now, false)
+}
+
+// AutonomousAllowedWithUserSender mirrors AutonomousAllowed and, when allowUserSender is true
+// (the owner explicitly turned assistant.outbound_user_confirm off), allows a verified enabled
+// personal ("user") sender option while preserving every other hard boundary.
+func AutonomousAllowedWithUserSender(ix Interaction, r Resolution, now time.Time, allowUserSender bool) bool {
+	if !autonomousApprovalEligible(ix, allowUserSender) {
+		return false
+	}
+	if IsBotInviteSenderKey(ix.DefaultSender) || IsBotInviteSenderKey(r.SelectedSender) {
 		return false
 	}
 	if !ix.ExpiresAt.IsZero() && !now.Before(ix.ExpiresAt) {

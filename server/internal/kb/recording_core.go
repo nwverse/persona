@@ -155,7 +155,7 @@ func (c recordingCore) CalendarItems(kind recordingwire.CalendarKind) []recordin
 	out := make([]recordingwire.CalendarItem, len(items))
 	for i, it := range items {
 		out[i] = recordingwire.CalendarItem{Kind: recordingwire.CalendarKind(it.Kind), ID: recordingwire.ItemID(it.ID), Title: it.Title, At: it.At,
-			Folded: fold.folds(it.ID)}
+			EndAt: it.EffectiveEndAt(c.e.Store.Zone()), Folded: fold.folds(it.ID)}
 	}
 	return out
 }
@@ -194,6 +194,12 @@ func (c recordingCore) CommitRecording(r *Recording, segs []RecordingSegment) er
 }
 func (c recordingCore) PutMeta(r *Recording) error {
 	return c.e.Store.putEntity(KindRecording, string(r.ID), r, &r.Tagging, false)
+}
+func (c recordingCore) PutMetaChange(r *Recording, what recordingwire.Change) error {
+	if !what.Known() {
+		what = recordingwire.ChangeMetadata
+	}
+	return c.e.Store.putEntityWithWhat(KindRecording, string(r.ID), r, &r.Tagging, false, string(what))
 }
 func (c recordingCore) PutSummary(id recordingwire.ID, text string) error {
 	return c.e.Store.putSummary(KindRecording, string(id), text, false)

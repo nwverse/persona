@@ -24,6 +24,7 @@ import {
 import { Colors } from '../design/Colors';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill, PersonaStatusTone } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
+import { formatCount } from '../core/LocalePluralize';
 import { tr, trError } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
@@ -57,16 +58,58 @@ export struct SettingsCopySheet {
 
   private mounted: boolean = false;
   private previewSeq: number = 0;
+  private applySeq: number = 0;
   private initializedTargets: boolean = false;
+  private boundContextKey: string = '';
+
+  private currentContextKey(): string {
+    return this.model.scope() + '|' + this.effectiveSourceId();
+  }
+
+  private resetContextState(): void {
+    this.previewSeq++;
+    this.applySeq++;
+    this.initializedTargets = false;
+    this.selectedTargets = [];
+    this.sourceValues = {};
+    this.hasSourceValues = false;
+    this.previewResult = undefined;
+    this.previewLoading = false;
+    this.previewError = '';
+    this.previewUnavailable = false;
+    this.applying = false;
+    this.applyError = '';
+    this.needsRefresh = false;
+    this.receipts = undefined;
+  }
 
   aboutToAppear(): void {
     this.mounted = true;
+    this.boundContextKey = this.currentContextKey();
     void this.runPreview(this.selectedKeys, true);
   }
 
   aboutToDisappear(): void {
     this.mounted = false;
     this.previewSeq++;
+    this.applySeq++;
+    this.previewLoading = false;
+    this.applying = false;
+  }
+
+  @Monitor('model', 'model.profile', 'model.connected', 'sourceManagerId')
+  onContextChanged(): void {
+    if (!this.mounted) return;
+    const nextKey = this.currentContextKey();
+    if (nextKey !== this.boundContextKey) {
+      this.boundContextKey = nextKey;
+      this.resetContextState();
+      void this.runPreview(this.selectedKeys, true);
+      return;
+    }
+    if ((this.model.connected || this.model.demo) && !this.previewLoading && !this.applying && !this.previewResult && this.selectedKeys.length > 0) {
+      void this.runPreview(this.selectedKeys, !this.initializedTargets);
+    }
   }
 
   private effectiveSourceId(): string {
@@ -134,19 +177,33 @@ export struct SettingsCopySheet {
   }
 
   private async runPreview(keys: readonly PortableCopyKey[], resetTargetSelection: boolean): Promise<void> {
+    if (!this.mounted) return;
     const sourceId = this.effectiveSourceId();
     const part = this.partitionedTargets();
+    const seq = ++this.previewSeq;
     if (!sourceId || keys.length === 0 || part.targets.length === 0) {
       this.previewResult = undefined;
       this.previewLoading = false;
       this.previewError = '';
       return;
     }
-    const seq = ++this.previewSeq;
     const owner = this.model;
+    if (!owner.connected && !owner.demo) {
+      this.previewResult = undefined;
+      this.previewLoading = false;
+      this.previewError = tr('offline');
+      return;
+    }
     const scope = owner.scope();
     const generation = owner.connectionGeneration();
     const targetIds = part.targets.map((m: SettingsCopyManagerInfo) => m.id);
+    const isCurrent = (): boolean =>
+      this.mounted &&
+      seq === this.previewSeq &&
+      owner === this.model &&
+      owner.owns(generation, scope) &&
+      this.effectiveSourceId() === sourceId &&
+      (owner.connected || owner.demo);
 
     this.previewLoading = true;
     this.previewError = '';
@@ -161,14 +218,14 @@ export struct SettingsCopySheet {
         'POST',
         payload,
         '',
-        undefined,
+        isCurrent,
         false,
         undefined,
         false,
         undefined,
         managerHeader(sourceId)
       );
-      if (!this.mounted || seq !== this.previewSeq || owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!isCurrent()) return;
       const parsed = parseSettingsCopyResult(raw);
       this.previewResult = parsed;
       const nextValues: Record<string, boolean> = {};
@@ -186,19 +243,20 @@ export struct SettingsCopySheet {
         this.selectedTargets = selectDefaultCopyTargets(parsed);
       }
     } catch (error) {
-      if (!this.mounted || seq !== this.previewSeq || owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!this.mounted || seq !== this.previewSeq || owner !== this.model || !owner.owns(generation, scope) || this.effectiveSourceId() !== sourceId) return;
       this.previewResult = undefined;
       this.previewUnavailable = error instanceof HttpFailure &&
         settingsCopyErrorKey(error.status, error.code) === 'settings_copy_unavailable';
       this.previewError = this.errorTextForCopy(error as Error);
     } finally {
-      if (this.mounted && seq === this.previewSeq) {
+      if (seq === this.previewSeq) {
         this.previewLoading = false;
       }
     }
   }
 
   private toggleKey(key: PortableCopyKey): void {
+    if (this.applying || this.previewUnavailable) return;
     Haptics.selection();
     const has = this.selectedKeys.includes(key);
     const next: PortableCopyKey[] = [];
@@ -217,6 +275,7 @@ export struct SettingsCopySheet {
   }
 
   private toggleTarget(managerId: string): void {
+    if (this.applying || this.previewUnavailable) return;
     Haptics.selection();
     if (this.selectedTargets.includes(managerId)) {
       this.selectedTargets = this.selectedTargets.filter((id: string) => id !== managerId);
@@ -228,15 +287,29 @@ export struct SettingsCopySheet {
   }
 
   private async runApply(): Promise<void> {
-    if (!this.previewResult || this.previewLoading || this.applying ||
+    if (!this.mounted || !this.previewResult || this.previewLoading || this.applying ||
       this.selectedKeys.length === 0 || this.selectedTargets.length === 0) {
       return;
     }
     const sourceId = this.effectiveSourceId();
     if (!sourceId) return;
     const owner = this.model;
+    if (!owner.connected && !owner.demo) {
+      this.applyError = tr('offline');
+      return;
+    }
+    const seq = ++this.applySeq;
+    this.previewSeq++;
+    this.previewLoading = false;
     const scope = owner.scope();
     const generation = owner.connectionGeneration();
+    const isCurrent = (): boolean =>
+      this.mounted &&
+      seq === this.applySeq &&
+      owner === this.model &&
+      owner.owns(generation, scope) &&
+      this.effectiveSourceId() === sourceId &&
+      (owner.connected || owner.demo);
     const targetMap = this.previewTargetMap();
     const selections: SettingsCopyApplySelection[] = [];
     for (let i = 0; i < this.selectedTargets.length; i++) {
@@ -261,14 +334,14 @@ export struct SettingsCopySheet {
         'POST',
         payload,
         '',
-        undefined,
+        isCurrent,
         false,
         undefined,
         false,
         undefined,
         managerHeader(sourceId)
       );
-      if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!isCurrent()) return;
       const parsed = parseSettingsCopyResult(raw);
       this.receipts = parsed.targets;
       let hasConflict = false;
@@ -285,13 +358,13 @@ export struct SettingsCopySheet {
       if (okCount > 0) toastCenter.success(msg);
       else toastCenter.info(msg);
     } catch (error) {
-      if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!this.mounted || seq !== this.applySeq || owner !== this.model || !owner.owns(generation, scope) || this.effectiveSourceId() !== sourceId) return;
       this.applyError = this.errorTextForCopy(error as Error);
       if (error instanceof HttpFailure && (error.status === 409 || error.code === 'configuration_conflict')) {
         this.needsRefresh = true;
       }
     } finally {
-      if (this.mounted) {
+      if (seq === this.applySeq) {
         this.applying = false;
       }
     }
@@ -380,7 +453,7 @@ export struct SettingsCopySheet {
     if (this.selectedKeys.includes(key) && this.previewResult && !this.previewLoading) {
       const diffCount = countCopyDiffsByKey(this.previewResult)[key] || 0;
       parts.push(diffCount > 0
-        ? tr('settings_copy_key_diff_count').replace('{count}', String(diffCount))
+        ? formatCount(tr, 'settings_copy_key_diff_count_one', 'settings_copy_key_diff_count', diffCount)
         : tr('settings_copy_key_all_match'));
     }
     return parts.join(', ');
@@ -406,6 +479,7 @@ export struct SettingsCopySheet {
         showDivider: true,
         onClose: () => { this.onClose(); },
         onTrailing: () => {
+          if (this.applying) return;
           this.receipts = undefined;
           void this.runPreview(this.selectedKeys, false);
         }
@@ -478,7 +552,7 @@ export struct SettingsCopySheet {
                       .fontColor(Colors.ink)
                     if (this.selectedKeys.includes(key) && this.previewResult && !this.previewLoading) {
                       Text((countCopyDiffsByKey(this.previewResult)[key] || 0) > 0
-                        ? tr('settings_copy_key_diff_count').replace('{count}', String(countCopyDiffsByKey(this.previewResult)[key] || 0))
+                        ? formatCount(tr, 'settings_copy_key_diff_count_one', 'settings_copy_key_diff_count', countCopyDiffsByKey(this.previewResult)[key] || 0)
                         : tr('settings_copy_key_all_match'))
                         .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                         .minFontScale(Tokens.typeMinScale('caption'))

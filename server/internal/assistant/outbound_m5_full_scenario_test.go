@@ -12,6 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -93,8 +98,8 @@ func TestMessageSendM5DMAndSecretGroupFeedIDApprovalEditAndRecallSettlement(t *t
 			yes := true
 			if _, err := h.Service.Action(context.Background(), Action{
 				Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes}),
-			}); !errors.Is(err, errInvalidSenderSelection) {
-				t.Fatalf("omitted selected_sender on DM = %v, want errInvalidSenderSelection", err)
+			}); !errors.Is(err, cardanswer.ErrInvalidSenderSelection) {
+				t.Fatalf("omitted selected_sender on DM = %v, want cardanswer.ErrInvalidSenderSelection", err)
 			}
 
 			// Explicit sender + edited text succeeds and settles recall metadata.
@@ -102,7 +107,7 @@ func TestMessageSendM5DMAndSecretGroupFeedIDApprovalEditAndRecallSettlement(t *t
 				Op:            "answer",
 				InteractionID: card.ID,
 				Answer: standingJSON(t, proto.Resolution{
-					Allow: &yes, SelectedSender: "extim:acct:1", EditedText: "Quick sync at 4pm?",
+					Allow: &yes, SelectedSender: "extim:acct:1", EditedText: "Quick sync at 4pm?", ApprovedTextSHA256: proto.DraftSHA256("Quick sync at 4pm?"),
 				}),
 			}); err != nil {
 				t.Fatalf("DM approve failed: %v", err)
@@ -411,8 +416,8 @@ func TestMessageSendM5ReplyAndThreadPreviewAndCrossChannelIsolation(t *testing.T
 		if _, err := h.Service.Action(context.Background(), Action{
 			Op: "answer", InteractionID: card2.ID,
 			Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "larkcli:bot"}),
-		}); !errors.Is(err, errInvalidSenderSelection) {
-			t.Fatalf("disabled phase-2 larkcli allow = %v, want errInvalidSenderSelection", err)
+		}); !errors.Is(err, cardanswer.ErrInvalidSenderSelection) {
+			t.Fatalf("disabled phase-2 larkcli allow = %v, want cardanswer.ErrInvalidSenderSelection", err)
 		}
 		if _, err := h.Service.Action(context.Background(), Action{
 			Op: "answer", InteractionID: card2.ID,
@@ -962,18 +967,17 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 			ID: "td_1", Title: "Release follow-up", Origin: "s1",
 		}
 		h.Service.todos.mu.Unlock()
-		now := h.Service.oneShotNow()
-		h.Service.oneShot.mu.Lock()
-		if h.Service.oneShot.grants == nil {
-			h.Service.oneShot.grants = map[string]*compositeOneShotGrant{}
+		msg, err := outboundtext.Prepare(exactText, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		h.Service.oneShot.grants["os_m5_guard"] = &compositeOneShotGrant{
-			ID: "os_m5_guard", TodoID: "td_1", DecisionID: "dec_1", HubMachine: "server", OriginSession: "s1",
-			Channel: "larkcli", Identity: "bot", Target: targetGroup,
-			NormalizedText: normalizeCompositeMessageText(exactText), IssuedAt: now,
-			ExpiresAt: now.Add(compositeOneShotTTL),
+		approved := outboundvoice.CompositePayloadHash("larkcli", targetGroup, "bot", msg)
+		owner := approvaldurable.OutboundApproval{ID: "os_m5_guard", Todo: "td_1", Decision: "dec_1", Machine: "server", Session: "s1"}
+		if err := h.Service.oneShot.Issue(owner, "", assistantwire.CompositeBotMessage{
+			Channel: "larkcli", Identity: "bot", Target: targetGroup, Text: exactText,
+		}); err != nil {
+			t.Fatal(err)
 		}
-		h.Service.oneShot.mu.Unlock()
 
 		blockedPayloads := []map[string]any{
 			{"channel": "larkcli", "target": targetGroup, "text": exactText, "reply_to": "om_example_parent_1", "idempotency_key": "os-rep-1"},
@@ -1000,7 +1004,7 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 			<-done
 		}
 		// Grant MUST still be intact and unconsumed!
-		if _, ok := h.Service.hasCompositeOneShot("server", "s1", "larkcli", "bot", targetGroup, exactText); !ok {
+		if !h.Service.matchCompositeOneShot("server", "s1", "larkcli", "bot", targetGroup, approved, nil) {
 			t.Fatal("composite one-shot was prematurely consumed by non-plain-group request")
 		}
 		if len(botConn.sentList()) != 0 || len(extPlug.sentList()) != 0 {
@@ -1183,9 +1187,9 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		f.answerApp(AppInbox, assistantwire.InboxConfigMethod, func(json.RawMessage) (any, error) {
 			return nil, errors.New("inbox visibility config unavailable")
 		})
-		f.answerApp(AppInbox, assistantwire.InboxOutboundPrepare, func(json.RawMessage) (any, error) {
+		f.prepareOutbound = func(context.Context, assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
 			return assistantwire.InboxOutboundPrepareResult{}, nil
-		})
+		}
 		sends := 0
 		f.answerApp(AppInbox, assistantwire.InboxReply, func(json.RawMessage) (any, error) {
 			sends++
@@ -1194,7 +1198,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		st := &outboundMemoryStore{inboxMemStore: newInboxMemStore()}
 		s := newTestService(t, f)
 		s.setStore(func() Store { return st })
-		if s.inbox.loaded.Load() {
+		if s.inbox.Loaded() {
 			t.Fatal("expected cold-start inbox.loaded == false")
 		}
 		putMessageGrant(t, st, "assistant_message")
@@ -1225,9 +1229,9 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		f.answerApp(AppInbox, assistantwire.InboxConfigMethod, func(json.RawMessage) (any, error) {
 			return assistantwire.InboxConfig{}, nil
 		})
-		f.answerApp(AppInbox, assistantwire.InboxOutboundPrepare, func(json.RawMessage) (any, error) {
-			return nil, errors.New("outbound prepare RPC timeout")
-		})
+		f.prepareOutbound = func(_ context.Context, p assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
+			return assistantwire.InboxOutboundPrepareResult{}, errors.New("outbound prepare timeout")
+		}
 		f.answerApp(AppInbox, assistantwire.InboxMessagePolicy, func(json.RawMessage) (any, error) {
 			return map[string]bool{"sender_identity": true}, nil
 		})
@@ -1652,12 +1656,12 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 				DirectChats: true,
 			}
 		})
-		h3.Service.inbox.mu.Lock()
-		h3.Service.inbox.items["custom:1"] = &InboxItem{
+		h3.Service.inbox.Hold()
+		h3.Service.inbox.look().Items()["custom:1"] = &record.InboxItem{
 			ID: "custom:1", Source: "customim", Last: "msg_secret_1", Summary: "Cached preview that must not refill",
 			Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "msg_secret_1", IsGroup: true},
 		}
-		h3.Service.inbox.mu.Unlock()
+		h3.Service.inbox.Release()
 		h3.in.conns = []connector.Connector{
 			&stubSenderConnector{
 				id: "larkcli", name: "Lark CLI",
@@ -1708,24 +1712,24 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		h, _, _, _ := outboundTestHub(t)
 		tOld := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 		tNew := tOld.Add(time.Minute)
-		h.Service.inbox.mu.Lock()
-		h.Service.inbox.items["other_ch"] = &InboxItem{
+		h.Service.inbox.Hold()
+		h.Service.inbox.look().Items()["other_ch"] = &record.InboxItem{
 			ID: "other_ch", Source: "slack", Last: "m_tie", Summary: "Wrong channel family",
 			UpdatedAt: tNew.Add(time.Hour), Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "m_tie", IsGroup: true},
 		}
-		h.Service.inbox.items["lark_old"] = &InboxItem{
+		h.Service.inbox.look().Items()["lark_old"] = &record.InboxItem{
 			ID: "lark_old", Source: "lark", Last: "m_tie", Summary: "Older preview",
 			UpdatedAt: tOld, Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "m_tie", IsGroup: true},
 		}
-		h.Service.inbox.items["lark_tie_b"] = &InboxItem{
+		h.Service.inbox.look().Items()["lark_tie_b"] = &record.InboxItem{
 			ID: "lark_tie_b", Source: "lark", Last: "m_tie", Summary: "Tie B preview",
 			UpdatedAt: tNew, Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "m_tie", IsGroup: true},
 		}
-		h.Service.inbox.items["lark_tie_a"] = &InboxItem{
+		h.Service.inbox.look().Items()["lark_tie_a"] = &record.InboxItem{
 			ID: "lark_tie_a", Source: "lark", Last: "m_tie", Summary: "Tie A preview",
 			UpdatedAt: tNew, Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "m_tie", IsGroup: true},
 		}
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Release()
 
 		for range 20 {
 			got := h.Service.lookupInboxReplyPreview("larkcli", "741234567890", "m_tie", nil)

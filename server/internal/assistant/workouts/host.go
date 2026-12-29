@@ -19,7 +19,7 @@ import (
 
 // Host is what the workout uploads take from the rest of the assistant: the platform's base and its routes, the
 // Health module's strength calls (HealthWorkoutReceived, HealthWorkoutReport), and the schedule's lock and write
-// (docs/server/architecture.md "The assistant root package"). The root's healthworkouts_wire.go implements it.
+// (docs/server/architecture.md "The assistant root package"). kernel/assembly/workflows.go implements it.
 type Host interface {
 	platform.Base
 	platform.Routes
@@ -37,10 +37,38 @@ type Host interface {
 	SaveLocked(sc *schedule.Schedule, tasks []schedule.Task) error
 }
 
-// Component is the workout uploads. It holds no state of its own, so the root makes one on each use.
-type Component struct {
-	host Host
+// AuthorityPort is the explicit collaborator contract for Health workout write blocking and claimed-plugin receipt
+// coordination. The schedule task remains Manager-owned; the plugin receipt is committed only after that task is
+// durable.
+type AuthorityPort interface {
+	HealthClaimed(context.Context) bool
+	HealthWorkoutsBlocked(context.Context) bool
+	ClaimedWorkoutReceipt(ctx context.Context, workoutID string) (bool, error)
+	// CommitClaimedWorkout reports whether the plugin already had this receipt.
+	CommitClaimedWorkout(ctx context.Context, report []byte, taskID string) (duplicate bool, err error)
 }
 
-// New is the workout uploads on h.
-func New(h Host) *Component { return &Component{host: h} }
+// Option configures explicit collaborator ports on a Component.
+type Option func(*Component)
+
+// WithAuthority wires the Health authority and claimed-receipt collaborator port.
+func WithAuthority(port AuthorityPort) Option {
+	return func(c *Component) { c.authority = port }
+}
+
+// Component is the workout uploads. It holds no state of its own, so the root makes one on each use.
+type Component struct {
+	host      Host
+	authority AuthorityPort
+}
+
+// New is the workout uploads on h with any explicit collaborator options.
+func New(h Host, opts ...Option) *Component {
+	c := &Component{host: h}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}

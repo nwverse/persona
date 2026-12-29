@@ -4,7 +4,9 @@
  * Strictly strips tokens, secrets, passwords, SSH keys, cookies, and credentialed URLs.
  */
 
+import { countdownMs, elapsedSinceMs } from './WidgetSnapshot.ts';
 import { TokenFormat } from './TokenFormat.ts';
+import type { SessionRouteOwner } from './SessionRouteOwner.ts';
 
 export const WIDGET_CARDS_VERSION: number = 1;
 export const WIDGET_MAX_TODOS: number = 6;
@@ -33,6 +35,8 @@ export type WidgetFormName =
   | 'QuickRecordWidget';
 
 export interface WidgetTodoItem {
+  stateRevision?: number;
+  serverUpdatedAt?: string;
   id: string;
   title: string;
   done: boolean;
@@ -42,6 +46,8 @@ export interface WidgetTodoItem {
 }
 
 export interface WidgetTodoSource {
+  stateRevision?: number;
+  serverUpdatedAt?: string;
   id: string;
   title: string;
   done: boolean;
@@ -53,6 +59,7 @@ export interface WidgetTodoSource {
 }
 
 export interface WidgetAgentSource {
+  readonly owner?: SessionRouteOwner;
   machine: string;
   session: string;
   title: string;
@@ -83,6 +90,7 @@ export interface WidgetMeetingPreview {
 }
 
 export interface WidgetSwarmSource {
+  readonly owner?: SessionRouteOwner;
   readonly machine: string;
   readonly session: string;
   readonly swarmId: string;
@@ -113,6 +121,8 @@ export interface WidgetComputerSource {
 }
 
 export interface WidgetPendingTodoToggle {
+  expectedVersion?: number;
+  expectedUpdatedAt?: string;
   todoId: string;
   done: boolean;
   queuedAt: number;
@@ -142,6 +152,9 @@ export interface WidgetCardsSnapshot {
   topAgentState: string;
   topAgentMachine: string;
   topAgentSession: string;
+  // The one tappable Pulse footer shows the Swarm when present, otherwise the leading agent.
+  pulseProfile: string;
+  pulseManager: string;
   todayTokens: string;
   todayTokensRaw: number;
   onlineComputers: number;
@@ -193,7 +206,18 @@ export interface WidgetCardsBuildInput {
   nowMs?: number;
 }
 
+interface WidgetBoundTodo extends WidgetTodoItem {
+  renderId: string;
+}
+
+export interface WidgetTodoIntent {
+  todoId: string;
+  done: boolean;
+  renderId: string;
+}
+
 export interface ParsedWidgetFormEvent {
+  intent?: WidgetTodoIntent;
   op: 'toggle_todo' | 'refresh' | 'unknown';
   todoId: string;
 }
@@ -240,13 +264,13 @@ export function formatWidgetMeetingCountdown(
   endsAtMs: number,
   nowMs: number
 ): string {
-  if (phase === 'none') return '';
+  if (phase === 'none' || !Number.isFinite(nowMs) || nowMs < 0) return '';
   const effectiveEndMs = endsAtMs > 0
     ? endsAtMs
     : (startsAtMs > 0 ? startsAtMs + WIDGET_UNKNOWN_MEETING_DURATION_MS : 0);
   if (effectiveEndMs <= 0 || nowMs >= effectiveEndMs) return '';
   if (startsAtMs > 0) {
-    const deltaMs = startsAtMs - nowMs;
+    const deltaMs = countdownMs(startsAtMs, nowMs);
     if (deltaMs <= 0) return 'LIVE';
     const totalMinutes = Math.floor(deltaMs / 60_000);
     if (totalMinutes < 1) return '<1m';
@@ -315,6 +339,8 @@ function cloneSnapshotWithMeeting(
     topAgentState: snapshot.topAgentState,
     topAgentMachine: snapshot.topAgentMachine,
     topAgentSession: snapshot.topAgentSession,
+    pulseProfile: snapshot.pulseProfile,
+    pulseManager: snapshot.pulseManager,
     todayTokens: snapshot.todayTokens,
     todayTokensRaw: snapshot.todayTokensRaw,
     onlineComputers: snapshot.onlineComputers,
@@ -439,6 +465,8 @@ export function updateWidgetCardsBackgroundMeta(
     topAgentState: reconciled.topAgentState,
     topAgentMachine: reconciled.topAgentMachine,
     topAgentSession: reconciled.topAgentSession,
+    pulseProfile: reconciled.pulseProfile,
+    pulseManager: reconciled.pulseManager,
     todayTokens: reconciled.todayTokens,
     todayTokensRaw: reconciled.todayTokensRaw,
     onlineComputers: reconciled.onlineComputers,
@@ -506,6 +534,64 @@ export function sanitizeWidgetId(raw: Object | string | undefined): string {
   return trimmed;
 }
 
+export const WIDGET_FORM_LIMIT: number = 64;
+
+export function validFormId(id: string): boolean {
+  return /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id) && !['constructor', 'prototype', 'toString'].includes(id);
+}
+
+export function parseFormIds(raw: string): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as Object;
+    if (!Array.isArray(parsed)) return [];
+    const items = parsed as Object[];
+    const ids: string[] = [];
+    for (const item of items) {
+      if (typeof item === 'string' && validFormId(item) && !ids.includes(item)) {
+        ids.push(item);
+        if (ids.length === WIDGET_FORM_LIMIT) break;
+      }
+    }
+    return ids;
+  } catch (_) {
+    return [];
+  }
+}
+
+export function parseFormDims(raw: string): Record<string, string> {
+  const dims: Record<string, string> = {};
+  if (!raw) return dims;
+  try {
+    const parsed = JSON.parse(raw) as Object;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return dims;
+    const rec = parsed as Record<string, Object>;
+    for (const key of Object.keys(rec).slice(0, WIDGET_FORM_LIMIT)) {
+      if (!validFormId(key)) continue;
+      const value = rec[key];
+      if (value === '2*2' || value === '2*4' || value === '4*4') {
+        dims[key] = value as string;
+      }
+    }
+  } catch (_) {}
+  return dims;
+}
+
+export function parseFormNames(raw: string): Record<string, WidgetFormName> {
+  const names: Record<string, WidgetFormName> = {};
+  if (!raw) return names;
+  try {
+    const parsed = JSON.parse(raw) as Object;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return names;
+    const rec = parsed as Record<string, Object>;
+    for (const key of Object.keys(rec).slice(0, WIDGET_FORM_LIMIT)) {
+      if (!validFormId(key)) continue;
+      names[key] = normalizeWidgetFormName(rec[key]);
+    }
+  } catch (_) {}
+  return names;
+}
+
 export function normalizeWidgetFormName(raw: Object | string | undefined): WidgetFormName {
   if (raw === 'TodosInteractiveWidget') return 'TodosInteractiveWidget';
   if (raw === 'AgentsPulseWidget') return 'AgentsPulseWidget';
@@ -559,6 +645,8 @@ export function defaultWidgetCardsSnapshot(): WidgetCardsSnapshot {
     topAgentState: '',
     topAgentMachine: '',
     topAgentSession: '',
+    pulseProfile: '',
+    pulseManager: '',
     todayTokens: '0',
     todayTokensRaw: 0,
     onlineComputers: 0,
@@ -657,6 +745,8 @@ export function buildWidgetCardsSnapshot(input: WidgetCardsBuildInput): WidgetCa
     const dueLabel = resolveDueLabel(raw.dueDate, raw.dueAt, todayKey);
     const urgent = raw.urgent || stateLower === 'needs_you' || dueLabel === 'overdue';
     projectedTodos.push({
+      stateRevision: widgetRevision(raw.stateRevision),
+      serverUpdatedAt: widgetTaskClock(raw.serverUpdatedAt),
       id: id,
       title: title,
       done: done,
@@ -767,6 +857,7 @@ export function buildWidgetCardsSnapshot(input: WidgetCardsBuildInput): WidgetCa
   const singleSwarmMachine = swarmActiveCount === 1 && primarySwarm ? sanitizeWidgetId(primarySwarm.machine) : '';
   const singleSwarmSession = swarmActiveCount === 1 && primarySwarm ? sanitizeWidgetId(primarySwarm.session) : '';
   const hasSingleSwarmRoute = singleSwarmMachine.length > 0 && singleSwarmSession.length > 0;
+  const pulseOwner = swarmActiveCount === 0 ? chosenAgent?.owner : hasSingleSwarmRoute ? primarySwarm?.owner : undefined;
 
   // 5. Next meeting projection (fail-closed privacy + conflicting duplicate canonical ID restriction)
   const srcMeetings = input.meetings || [];
@@ -882,6 +973,8 @@ export function buildWidgetCardsSnapshot(input: WidgetCardsBuildInput): WidgetCa
     topAgentState: topAgentState,
     topAgentMachine: chosenAgent ? sanitizeWidgetId(chosenAgent.machine) : '',
     topAgentSession: chosenAgent ? sanitizeWidgetId(chosenAgent.session) : '',
+    pulseProfile: pulseOwner ? sanitizeWidgetId(pulseOwner.profile) : profileId,
+    pulseManager: pulseOwner ? sanitizeWidgetId(pulseOwner.manager) : managerId,
     todayTokens: formattedTokens,
     todayTokensRaw: rawTokens,
     onlineComputers: onlineComputers,
@@ -911,6 +1004,16 @@ export function buildWidgetCardsSnapshot(input: WidgetCardsBuildInput): WidgetCa
   };
 }
 
+// Keep RFC 3339 sub-millisecond precision for equality with the authoritative ledger row.
+function widgetTaskClock(value: Object | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? value : undefined;
+}
+
+function widgetRevision(value: Object | undefined): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 export function sanitizePendingTodoToggles(
   items: readonly WidgetPendingTodoToggle[]
 ): WidgetPendingTodoToggle[] {
@@ -923,14 +1026,25 @@ export function sanitizePendingTodoToggles(
     const managerId = sanitizeWidgetId(item.managerId);
     const demoMode = item.demoMode === true;
     const dedupKey = `${profileId}\0${managerId}\0${demoMode ? '1' : '0'}\0${todoId}`;
-    byKey.set(dedupKey, {
+    const pending: WidgetPendingTodoToggle = {
       todoId: todoId,
       done: item.done === true,
       queuedAt: clampNonNegativeInt(item.queuedAt, 0),
       profileId: profileId,
       managerId: managerId,
       demoMode: demoMode
-    });
+    };
+    if (item.expectedVersion !== undefined) {
+      const revision = widgetRevision(item.expectedVersion);
+      if (revision === undefined) continue;
+      pending.expectedVersion = revision;
+    }
+    if (item.expectedUpdatedAt !== undefined) {
+      const clock = widgetTaskClock(item.expectedUpdatedAt);
+      if (clock === undefined) continue;
+      pending.expectedUpdatedAt = clock;
+    }
+    byKey.set(dedupKey, pending);
   }
   const out = Array.from(byKey.values());
   out.sort((a: WidgetPendingTodoToggle, b: WidgetPendingTodoToggle) => a.queuedAt - b.queuedAt);
@@ -1022,7 +1136,13 @@ export function parsePendingTodoToggles(raw: string | undefined | null): WidgetP
       const rec = entry as Record<string, Object>;
       const todoId = sanitizeWidgetId(rec['todoId']);
       if (!todoId) continue;
+      const revision = widgetRevision(rec['expectedVersion']);
+      if (rec['expectedVersion'] !== undefined && revision === undefined) continue;
+      const clock = widgetTaskClock(rec['expectedUpdatedAt']);
+      if (rec['expectedUpdatedAt'] !== undefined && clock === undefined) continue;
       collected.push({
+        expectedUpdatedAt: clock,
+        expectedVersion: revision,
         todoId: todoId,
         done: rec['done'] === true,
         queuedAt: clampNonNegativeInt(rec['queuedAt'], 0),
@@ -1064,6 +1184,8 @@ export function parseWidgetCardsSnapshot(raw: string | undefined | null): Widget
         done: t['done'] === true,
         urgent: t['urgent'] === true,
         dueLabel: sanitizeWidgetLabel(t['dueLabel'], 24),
+        stateRevision: widgetRevision(t['stateRevision']),
+        serverUpdatedAt: widgetTaskClock(t['serverUpdatedAt']),
         stage: sanitizeWidgetLabel(t['stage'], 24)
       });
     }
@@ -1156,6 +1278,10 @@ export function parseWidgetCardsSnapshot(raw: string | undefined | null): Widget
       return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
 
+    // Older agent snapshots only included primary-Hub sessions. Older Swarms
+    // were aggregated across Hubs without attribution, so wait for a fresh projection.
+    const legacyLocalAgent = rec['pulseProfile'] === undefined && rec['pulseManager'] === undefined &&
+      clampNonNegativeInt(rec['swarmActiveCount'], 0) === 0;
     return {
       version: clampNonNegativeInt(rec['version'], WIDGET_CARDS_VERSION) || WIDGET_CARDS_VERSION,
       profileId: sanitizeWidgetId(rec['profileId']),
@@ -1171,6 +1297,8 @@ export function parseWidgetCardsSnapshot(raw: string | undefined | null): Widget
       topAgentState: sanitizeWidgetLabel(rec['topAgentState'], 24),
       topAgentMachine: sanitizeWidgetId(rec['topAgentMachine']),
       topAgentSession: sanitizeWidgetId(rec['topAgentSession']),
+      pulseProfile: sanitizeWidgetId(legacyLocalAgent ? rec['profileId'] : rec['pulseProfile']),
+      pulseManager: sanitizeWidgetId(legacyLocalAgent ? rec['managerId'] : rec['pulseManager']),
       todayTokens: todayTokensStr,
       todayTokensRaw: rawTokens,
       onlineComputers: clampNonNegativeInt(rec['onlineComputers'], 0),
@@ -1225,6 +1353,13 @@ export function parseWidgetFormEvent(message: string | undefined | null): Parsed
     if (op === 'toggle_todo') {
       const todoId = sanitizeWidgetId(rec['todoId']);
       if (todoId) {
+        const renderId = rec['renderId'];
+        const done = rec['done'];
+        if (typeof renderId === 'string' && renderId.length > 0 && renderId.length <= 1024 && typeof done === 'boolean') {
+          const intent: WidgetTodoIntent = { todoId: todoId, done: done, renderId: renderId };
+          return { op: 'toggle_todo', todoId: todoId, intent: intent };
+        }
+        // Older forms post only an ID. The extension can refresh them but cannot infer intent.
         return { op: 'toggle_todo', todoId: todoId };
       }
       return { op: 'unknown', todoId: '' };
@@ -1238,50 +1373,37 @@ export function parseWidgetFormEvent(message: string | undefined | null): Parsed
   }
 }
 
-/**
- * Applies an optimistic todo completion toggle inside `PersonaFormAbility.onFormEvent()` and
- * queues the toggle for Hub reconciliation when the app next becomes active.
- */
+// Bind the rendered row to its owner and snapshot, even on older Hubs that
+// omit state_revision. The receiving process compares this opaque value in the WAL transaction.
+function todoRenderId(snapshot: WidgetCardsSnapshot, item: WidgetTodoItem): string {
+  return JSON.stringify([snapshot.profileId, snapshot.managerId, snapshot.demoMode, item.id, item.done,
+    snapshot.updatedAt, item.stateRevision, item.serverUpdatedAt]);
+}
+
+function boundTodo(snapshot: WidgetCardsSnapshot, item: WidgetTodoItem): WidgetBoundTodo {
+  return {
+    id: item.id,
+    title: item.title,
+    done: item.done,
+    urgent: item.urgent,
+    dueLabel: item.dueLabel,
+    stage: item.stage,
+    renderId: todoRenderId(snapshot, item)
+  };
+}
+
+/** A direct, synchronous caller may use a local row ID. Across processes the rendered intent is required. */
 export function applyOptimisticTodoToggle(
   snapshot: WidgetCardsSnapshot,
   existingQueue: readonly WidgetPendingTodoToggle[],
-  todoId: string,
+  input: string | WidgetTodoIntent,
   nowMs: number
 ): TodoToggleApplyResult {
-  const cleanId = sanitizeWidgetId(todoId);
-  if (!cleanId) {
-    return {
-      snapshot: snapshot,
-      pendingToggles: sanitizePendingTodoToggles(existingQueue),
-      changed: false,
-      nextDone: false
-    };
-  }
-  let matched = false;
-  let nextDone = true;
-  const nextTodos: WidgetTodoItem[] = [];
-  let deltaOpen = 0;
-
-  for (let i = 0; i < snapshot.todos.length; i++) {
-    const item = snapshot.todos[i];
-    if (item.id === cleanId) {
-      matched = true;
-      nextDone = !item.done;
-      deltaOpen = nextDone ? -1 : 1;
-      nextTodos.push({
-        id: item.id,
-        title: item.title,
-        done: nextDone,
-        urgent: item.urgent,
-        dueLabel: item.dueLabel,
-        stage: item.stage
-      });
-    } else {
-      nextTodos.push(item);
-    }
-  }
-
-  if (!matched) {
+  const cleanId = sanitizeWidgetId(typeof input === 'string' ? input : input.todoId);
+  const index = snapshot.todos.findIndex((row: WidgetTodoItem): boolean => row.id === cleanId);
+  const item = snapshot.todos[index];
+  if (!cleanId || !item || (typeof input !== 'string' && (!snapshot.profileId ||
+    input.done === item.done || input.renderId !== todoRenderId(snapshot, item)))) {
     return {
       snapshot: snapshot,
       pendingToggles: sanitizePendingTodoToggles(existingQueue),
@@ -1290,10 +1412,25 @@ export function applyOptimisticTodoToggle(
     };
   }
 
+  const nextDone = typeof input === 'string' ? !item.done : input.done;
+  const nextTodos = snapshot.todos.slice();
+  nextTodos[index] = {
+    id: item.id,
+    title: item.title,
+    done: nextDone,
+    stateRevision: item.stateRevision,
+    serverUpdatedAt: item.serverUpdatedAt,
+    urgent: item.urgent,
+    dueLabel: item.dueLabel,
+    stage: item.stage
+  };
+  const deltaOpen = nextDone ? -1 : 1;
   const nextQueue = sanitizePendingTodoToggles(
     existingQueue.concat([{
       todoId: cleanId,
       done: nextDone,
+      expectedVersion: item.stateRevision,
+      expectedUpdatedAt: item.stateRevision === undefined ? item.serverUpdatedAt : undefined,
       queuedAt: clampNonNegativeInt(nowMs, 0),
       profileId: snapshot.profileId,
       managerId: snapshot.managerId,
@@ -1322,6 +1459,8 @@ export function applyOptimisticTodoToggle(
     topAgentState: snapshot.topAgentState,
     topAgentMachine: snapshot.topAgentMachine,
     topAgentSession: snapshot.topAgentSession,
+    pulseProfile: snapshot.pulseProfile,
+    pulseManager: snapshot.pulseManager,
     todayTokens: snapshot.todayTokens,
     todayTokensRaw: snapshot.todayTokensRaw,
     onlineComputers: snapshot.onlineComputers,
@@ -1346,7 +1485,8 @@ export function applyOptimisticTodoToggle(
     nextMeetingStartsAtMs: snapshot.nextMeetingStartsAtMs,
     nextMeetingEndsAtMs: snapshot.nextMeetingEndsAtMs,
     nextMeetingAutoJoin: snapshot.nextMeetingAutoJoin,
-    nextMeetingRedacted: snapshot.nextMeetingRedacted
+    nextMeetingRedacted: snapshot.nextMeetingRedacted,
+    upcomingMeetings: snapshot.upcomingMeetings ? snapshot.upcomingMeetings.slice() : []
   };
 
   return {
@@ -1365,7 +1505,8 @@ export function toCardFormBindingObject(
   formName: WidgetFormName,
   snapshot: WidgetCardsSnapshot,
   dimension: string = '2*4',
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  startedAtEpochMs: number = 0
 ): Record<string, Object> {
   const fresh = reconcileWidgetMeetingAtTime(snapshot, nowMs);
   const nextMeetingCountdown = formatWidgetMeetingCountdown(
@@ -1376,6 +1517,11 @@ export function toCardFormBindingObject(
   );
   const validDim = dimension === '2*2' || dimension === '2*4' || dimension === '4*4' ? dimension : '2*4';
   const result: Record<string, Object> = {};
+  result['profileId'] = fresh.profileId;
+  result['managerId'] = fresh.managerId;
+  result['targetEpochMs'] = fresh.nextMeetingStartsAtMs;
+  result['remainingMs'] = countdownMs(fresh.nextMeetingStartsAtMs, nowMs);
+  result['elapsedMs'] = elapsedSinceMs(fresh.nextMeetingStartsAtMs, nowMs);
   result['version'] = fresh.version;
   result['dimension'] = validDim;
   result['demoMode'] = fresh.demoMode;
@@ -1384,7 +1530,7 @@ export function toCardFormBindingObject(
   result['reconcilePendingCount'] = fresh.reconcilePendingCount;
 
   if (formName === 'TodosInteractiveWidget') {
-    result['todosJson'] = JSON.stringify(fresh.todos);
+    result['todosJson'] = JSON.stringify(fresh.todos.map((item: WidgetTodoItem): WidgetBoundTodo => boundTodo(fresh, item)));
     result['openTodos'] = fresh.openTodos;
     result['pendingToggleCount'] = fresh.pendingToggleCount;
     result['nextMeetingId'] = fresh.nextMeetingId;
@@ -1394,8 +1540,6 @@ export function toCardFormBindingObject(
     result['nextMeetingAutoJoin'] = fresh.nextMeetingAutoJoin;
     result['nextMeetingRedacted'] = fresh.nextMeetingRedacted;
     result['nextMeetingCountdown'] = nextMeetingCountdown;
-    result['profileId'] = fresh.profileId;
-    result['managerId'] = fresh.managerId;
     return result;
   }
 
@@ -1406,18 +1550,22 @@ export function toCardFormBindingObject(
     result['unreadCount'] = fresh.unreadCount;
     result['topAgentTitle'] = fresh.topAgentTitle;
     result['topAgentState'] = fresh.topAgentState;
-    result['topAgentMachine'] = fresh.topAgentMachine;
-    result['topAgentSession'] = fresh.topAgentSession;
-    result['topAgentProfile'] = fresh.profileId;
-    result['topAgentManager'] = fresh.managerId;
+    const canRoute = !!fresh.pulseProfile && (!!fresh.pulseManager ||
+      (fresh.pulseProfile === fresh.profileId && !fresh.managerId));
+    const showAgent = canRoute && fresh.swarmActiveCount === 0;
+    result['topAgentMachine'] = showAgent ? fresh.topAgentMachine : '';
+    result['topAgentSession'] = showAgent ? fresh.topAgentSession : '';
+    result['topAgentProfile'] = canRoute ? fresh.pulseProfile : fresh.profileId;
+    result['topAgentManager'] = canRoute ? fresh.pulseManager : fresh.managerId;
     result['swarmActiveCount'] = fresh.swarmActiveCount;
     result['swarmWorkingCount'] = fresh.swarmWorkingCount;
     result['swarmWaitingCount'] = fresh.swarmWaitingCount;
     result['swarmTotalCount'] = fresh.swarmTotalCount;
     result['swarmProgress'] = fresh.swarmProgress;
     result['swarmTitle'] = fresh.swarmTitle;
-    result['swarmMachine'] = fresh.swarmMachine;
-    result['swarmSession'] = fresh.swarmSession;
+    const showSwarm = canRoute && fresh.swarmActiveCount === 1;
+    result['swarmMachine'] = showSwarm ? fresh.swarmMachine : '';
+    result['swarmSession'] = showSwarm ? fresh.swarmSession : '';
     return result;
   }
 
@@ -1430,6 +1578,8 @@ export function toCardFormBindingObject(
   }
 
   if (formName === 'QuickRecordWidget') {
+    result['startedAtEpochMs'] = startedAtEpochMs;
+    result['recordingElapsedMs'] = elapsedSinceMs(startedAtEpochMs, nowMs);
     result['needsYouCount'] = fresh.needsYouCount;
     result['openTodos'] = fresh.openTodos;
     result['swarmActiveCount'] = fresh.swarmActiveCount;
@@ -1448,8 +1598,6 @@ export function toCardFormBindingObject(
   result['openTodos'] = fresh.openTodos;
   result['onlineComputers'] = fresh.onlineComputers;
   result['totalComputers'] = fresh.totalComputers;
-  result['profileId'] = fresh.profileId;
-  result['managerId'] = fresh.managerId;
   result['swarmActiveCount'] = fresh.swarmActiveCount;
   result['swarmWorkingCount'] = fresh.swarmWorkingCount;
   result['swarmWaitingCount'] = fresh.swarmWaitingCount;

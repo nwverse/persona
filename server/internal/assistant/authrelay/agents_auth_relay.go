@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -47,6 +48,10 @@ const (
 
 // memberKind is the kind the devices give a computer only a member hub has (devices/paths.go).
 const memberKind = "hub"
+
+// ansiCSIRe matches ANSI CSI terminal escape sequences (such as SGR color/underline codes) that PTY-backed
+// command output keeps in tool results.
+var ansiCSIRe = lazyre.New(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 
 // Relay asks the extensions to complete w's link for c. done: authorized and the agent told (w says so, no card).
 // why is the line the card adds when it was tried and left to the user ("" when nothing was tried).
@@ -147,21 +152,27 @@ func commandPrinted(items []proto.Item, link string, full func(id string) (strin
 	}
 	tools := map[string]string{} // tool_use_id → its call's tool
 	for _, it := range items {
-		if it.Kind == proto.KindToolUse {
+		if it.Kind == proto.KindToolUse && it.ToolUseID != "" {
 			tools[it.ToolUseID] = it.ToolName
 		}
 	}
 	for _, it := range items {
-		if it.Kind != proto.KindToolResult || it.IsError || !commandTool(tools[it.ToolUseID]) {
+		if it.Kind != proto.KindToolResult || it.IsError || it.ToolUseID == "" || !commandTool(tools[it.ToolUseID]) {
 			continue
 		}
 		text := it.Text
 		if it.FullSize > 0 {
-			if t, ok := full(it.ID); ok {
-				text = t
+			if full == nil {
+				continue
 			}
+			t, ok := full(it.ID)
+			if !ok {
+				continue
+			}
+			text = t
 		}
-		text = strings.NewReplacer(`\u0026`, "&", `\/`, "/").Replace(text) // a JSON printer's escapes
+		text = strings.NewReplacer(`\u0026`, "&", `\u003c`, "<", `\u003e`, ">", `\/`, "/").Replace(text) // a JSON printer's escapes
+		text = ansiCSIRe.ReplaceAllString(text, "")
 		if containsWhole(text, link) {
 			return true
 		}
@@ -180,26 +191,98 @@ func commandTool(name string) bool {
 	return false
 }
 
-// containsWhole says whether text has link with nothing of a longer link right after it: the end, a space, a quote
-// or bracket, or a sentence's punctuation before one.
+// containsWhole says whether text has link standing on its own: neither embedded inside a surrounding URL/token on
+// the left nor extended by part of a longer URL on the right.
 func containsWhole(text, link string) bool {
 	for i := 0; ; {
 		j := strings.Index(text[i:], link)
 		if j < 0 {
 			return false
 		}
-		rest := text[i+j+len(link):]
-		r, n := utf8.DecodeRuneInString(rest)
-		switch {
-		case rest == "" || unicode.IsSpace(r) || strings.ContainsRune(`"'<>()[]{}\`+"`", r):
+		pos := i + j
+		if hasValidLeftBoundary(text[:pos]) && hasValidRightBoundary(text[pos+len(link):]) {
 			return true
-		case strings.ContainsRune(".,;:!?", r):
-			if r2, _ := utf8.DecodeRuneInString(rest[n:]); rest[n:] == "" || unicode.IsSpace(r2) {
-				return true
-			}
 		}
-		i += j + 1
+		i = pos + 1
 	}
+}
+
+func hasValidLeftBoundary(before string) bool {
+	if isHardLeftDelimiter(before) {
+		return true
+	}
+	r, _ := utf8.DecodeLastRuneInString(before)
+	switch r {
+	case ';':
+		return isOSC8Prefix(before)
+	case '=':
+		k := len(before) - 1
+		for k > 0 && isLogfmtKeyByte(before[k-1]) {
+			k--
+		}
+		return k < len(before)-1 && isHardLeftDelimiter(before[:k])
+	}
+	return false
+}
+
+func isHardLeftDelimiter(before string) bool {
+	if before == "" {
+		return true
+	}
+	r, _ := utf8.DecodeLastRuneInString(before)
+	if unicode.IsSpace(r) || r == '\x07' || strings.HasSuffix(before, "\x1b\\") || strings.ContainsRune(`"'<>()[]{}`+"`", r) {
+		return true
+	}
+	return isEscapedSpaceSuffix(before)
+}
+
+func isEscapedSpaceSuffix(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	switch s[len(s)-1] {
+	case 'n', 'r', 't':
+	default:
+		return false
+	}
+	slashes := 0
+	for i := len(s) - 2; i >= 0 && s[i] == '\\'; i-- {
+		slashes++
+	}
+	return slashes%2 == 1
+}
+
+func isOSC8Prefix(before string) bool {
+	idx := strings.LastIndex(before, "\x1b]8;")
+	if idx < 0 {
+		return false
+	}
+	if len(before) <= idx+len("\x1b]8;") {
+		return false
+	}
+	params := before[idx+len("\x1b]8;") : len(before)-1]
+	return !strings.ContainsAny(params, "\x1b\x07;") && strings.IndexFunc(params, unicode.IsSpace) < 0
+}
+
+func isLogfmtKeyByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '.'
+}
+
+func hasValidRightBoundary(rest string) bool {
+	if rest == "" {
+		return true
+	}
+	r, n := utf8.DecodeRuneInString(rest)
+	switch {
+	case unicode.IsSpace(r) || r == '\x07' || strings.HasPrefix(rest, "\x1b\\") || strings.ContainsRune(`"'<>()[]{}`+"`", r):
+		return true
+	case r == '\\':
+		return len(rest) >= 2 && strings.ContainsRune("\"'nrt", rune(rest[1]))
+	case strings.ContainsRune(".,;:!?", r):
+		r2, _ := utf8.DecodeRuneInString(rest[n:])
+		return rest[n:] == "" || unicode.IsSpace(r2)
+	}
+	return false
 }
 
 // relayWhy is the card's line for why a link was left to the user ("" when there is nothing to explain).

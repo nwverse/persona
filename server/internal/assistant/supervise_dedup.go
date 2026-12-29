@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -61,12 +63,7 @@ func digestFingerprint(e prompts.SuperviseEntry, g superviseSignal) (string, str
 		return string(key), hex.EncodeToString(sum[:])
 	}
 	if g.Kind == sigIdle && g.Handoff {
-		// Each handoff wake carries its own event identity independent of the worker's
-		// last transcript or rendered entry, so ordinary idle turns cannot suppress it
-		// and ackSupervisionDedupLocked resolves the exact same key without re-rendering.
-		key, _ := json.Marshal([]string{g.Todo, g.Kind, "handoff", g.Key})
-		sum := sha256.Sum256(key)
-		return string(key), hex.EncodeToString(sum[:])
+		return supervisequeue.HandoffFingerprint(g.Todo, g.Kind, g.Key)
 	}
 	if g.Kind == sigStaleTodo {
 		// Keep the current stagnation phase in one stable slot without sharing the long durable-wake condition that
@@ -146,40 +143,18 @@ func digestFingerprint(e prompts.SuperviseEntry, g superviseSignal) (string, str
 	if g.matterWake() || g.Kind == sigAllStopped || g.Kind == sigLoopNoop || g.Kind == sigStuckEscalated {
 		fields = []any{g.Key} // reworded triage on the same stopped turn is not a new period of inactivity
 	}
+	if g.Kind == sigIdle && g.stalledShell != "" {
+		fields = []any{"stalled-shell", g.stalledShell, e.Round}
+	}
 	payload, _ := json.Marshal(fields)
 	sum := sha256.Sum256(payload)
 	return string(key), hex.EncodeToString(sum[:])
 }
 
-// keyIsNews: a signal of kind whose key names one event that is not in its agent's words, so a new key is news
-// whatever the agent said last: each park's time, each decision that ended a park, each new Inbox message, each
-// answer the owner gives a decision's round, each recheck or undecidable review of a decision, each start attempt's
-// failure or start (#6027). The other kinds' keys move with every turn or sweep, which is not news while the agent's
-// words stay the same.
-func keyIsNews(kind string) bool {
-	switch kind {
-	case sigAcceptanceRecheck, sigLoopNoop, sigParkedDue, sigParkDecided, sigInbox, sigOwnerCannot, sigRecheck, sigUndecidable, sigDeliveryHold, sigFailed, sigStarted, sigAllStopped, sigDecisionReply, sigHandoffResult, sigAgentSendReplies, sigEstimateDue, sigOverdue, sigTimedOut, sigCardlessWait, sigReviewNudge, sigTodoReady, sigPRMerged, sigParentCloseout, sigCoveredByDone, sigNeedsUserExternalInfo, sigOutageRecovery, sigRecovered, sigOwnerWords, sigBgJobAlert, sigBgJobEscalated, sigBgJobCompleted,
-		sigStuck, sigStuckEscalated, // each stuck stretch and its escalation is news (stuck_watch.go)
-		sigLeaderDown, // each launcher-down stretch (its key names the failed turn/reset) is news (#33594)
-		sigCheck:      // a check's run, or the owner's answer to its decision: an Agent that only runs tools says the same all along
-		return true
-	}
-	return false
-}
+func keyIsNews(kind string) bool { return supervisequeue.IsKeyNewsKind(kind) }
 
-// keptUntilChange: a routine signal whose fingerprint (the agent's last words, its cards, its report, its step) is the
-// whole of what the supervisor needs to know about it. The same fingerprint is not told again while the task is open
-// (#11614): before, it woke the supervisor again every superviseDedupWindow although nothing had changed. A new turn
-// with other words, a new card or a new report changes the fingerprint and is told as before. Signals that wait on a
-// decision keep the short window or their own news key (keyIsNews).
 func keptUntilChange(g superviseSignal) bool {
-	switch g.Kind {
-	case sigReport:
-		return strings.HasPrefix(g.Key, "missing-delivery-pr:") || g.Report != upReportQuestion && g.Report != upReportBlocked
-	case sigIdle, sigUnjudged, sigStalled, sigForegroundStalled, sigNoProgress, sigLoopNoop, sigReview, sigOrphaned, sigInterrupted, sigOverdue, sigTimedOut:
-		return true
-	}
-	return false
+	return supervisequeue.IsKeptUntilChange(g.Kind, g.Report, g.Key)
 }
 
 type supervisionDelivery int
@@ -192,8 +167,8 @@ const (
 
 // reserveSupervision checkpoints deduplication before dispatch. A failed dispatch
 // and queue admission releases the reservation. dedupMu is held by sendDigest.
-func (s *Service) reserveSupervision(ctx context.Context, entries []prompts.SuperviseEntry, signals []superviseSignal, now time.Time) ([]prompts.SuperviseEntry, []superviseSignal, func(), error) {
-	return s.reserveSupervisionDelivery(ctx, entries, signals, now, digestDelivery)
+func (s *Service) reserveSupervision(ctx context.Context, entries []prompts.SuperviseEntry, signals []superviseSignal, now time.Time, dir ...*supervisequeue.DirectionReserveTarget[superviseSignal]) ([]prompts.SuperviseEntry, []superviseSignal, func(), error) {
+	return s.reserveSupervisionDelivery(ctx, entries, signals, now, digestDelivery, dir...)
 }
 
 // A newer incident or reminder replaces the queued job in the same slot.
@@ -208,11 +183,13 @@ func queuedSignalKey(g superviseSignal) [3]string {
 
 // Offline resumes take minutes. Keep their reservations in memory until the send
 // is confirmed so recovery never mistakes an in-flight resume for delivery.
-func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prompts.SuperviseEntry, signals []superviseSignal, now time.Time, delivery supervisionDelivery) ([]prompts.SuperviseEntry, []superviseSignal, func(), error) {
+func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prompts.SuperviseEntry, signals []superviseSignal, now time.Time, delivery supervisionDelivery, dir ...*supervisequeue.DirectionReserveTarget[superviseSignal]) ([]prompts.SuperviseEntry, []superviseSignal, func(), error) {
 	b := &s.supervise
 	history := b.dedup
+	var rev int64
 	if st := s.store(); st != nil {
-		if _, err := st.Setting(ctx, superviseDedupKey, &history); err != nil {
+		var err error
+		if rev, _, err = roundbind.ReadWhole(ctx, st, superviseDedupKey, &history); err != nil {
 			return nil, signals, nil, err
 		}
 	}
@@ -221,13 +198,16 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 	}
 	previous := maps.Clone(history)
 	next := maps.Clone(history)
-	policy := s.supervisionDigestPolicy(ctx)
+	cfg := s.settings(ctx)
+	policy := supervisionDigestPolicyOf(cfg)
 	window := superviseDedupWindow
 	if policy.Enabled {
 		window = policy.DedupWindow
 	}
+	dirWindow := supervisequeue.EffectiveDirectionDenoiseWindow(policy.Enabled, policy.DedupWindow)
+	supervisequeue.PruneDirectionFingerprints(next, now, dirWindow, func(f superviseFingerprint) time.Time { return f.At })
 	for key, seen := range next {
-		if seen.Permanent || seen.Stale || seen.Todo != "" && (!seen.Routine || !policy.Enabled) {
+		if strings.HasPrefix(key, supervisequeue.DirectionDenoiseKeyPrefix) || seen.Permanent || seen.Stale || seen.Todo != "" && (!seen.Routine || !policy.Enabled) {
 			continue
 		}
 		if policy.Enabled && window == 0 || window > 0 && now.Sub(seen.At) >= window {
@@ -236,36 +216,31 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 	}
 	var out []prompts.SuperviseEntry
 	var kept []superviseSignal
+	var outKeys []string
 	// Read the outbox once for the whole batch. Only real delivery or queue admission acknowledges a stretch. An exact
 	// outbox member under the fingerprint's Key may have crashed after reservation. A different Key retries only while
 	// that fingerprint's stretch is still one of its unacknowledged predecessors; a real predecessor ACK removes it.
-	r := &s.relays
-	r.mu.Lock()
-	if !s.relayLocked(ctx) {
-		r.mu.Unlock()
-		return nil, signals, nil, errors.New("load supervision outbox")
-	}
-	pending := maps.Clone(r.st.SupervisePending)
-	queued := make(map[[3]string]bool)
-	for _, messages := range r.st.Queue {
-		for _, msg := range messages {
-			if msg.Tool != superviseTool || msg.Withdrawn {
-				continue
-			}
-			batch, _ := decodeDigestSignals(msg.Signals)
+	var pending map[string]superviseSignal
+	queued, onWay := make(map[[3]string]bool), []superviseSignal{}
+	batchTurn := map[string]superviseFingerprint{}
+	if !s.superviseOutbox().Read(ctx, func(queues map[string][]relayMsg, entries map[string]superviseSignal) {
+		pending = maps.Clone(entries)
+		for msg, batch := range queuedSupervision(queues) {
 			for _, g := range batch {
-				if g.Key != "" {
+				if g.Key != "" && !msg.Withdrawn {
 					queued[queuedSignalKey(g)] = true
+					onWay = append(onWay, g)
 				}
 			}
 		}
+	}) {
+		return nil, signals, nil, errors.New("load supervision outbox")
 	}
-	r.mu.Unlock()
 	var resumingIDs [][2]string
 	resuming := delivery == leaderResumeDelivery
 	for i, entry := range entries {
 		if hasTodoDelivery(signals[i]) {
-			out, kept = append(out, entry), append(kept, signals[i])
+			out, kept, outKeys = append(out, entry), append(kept, signals[i]), append(outKeys, "")
 			continue
 		}
 		if g := signals[i]; queued[queuedSignalKey(g)] {
@@ -276,9 +251,28 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 		} else if owned {
 			continue
 		}
-		key, hash := digestFingerprint(entry, signals[i])
+		scoped, handled := s.turnSignalScoped(ctx, signals[i]) // of its agent: what was told of another one is no sibling of it (#49047)
+		if g := signals[i]; g.Rewound.IsZero() && (handled || scoped.SiblingSaidIn(g.Kind, func(key string) (string, time.Time) { return previous[key].Hash, previous[key].At })) {
+			continue
+		}
 		current, undelivered := pending[signals[i].id()]
+		short := "rewound|" + signals[i].own()
+		if !signals[i].Rewound.IsZero() { // the message that left the fingerprint is gone: this one leaves its key, as it has no words
+			next[short] = superviseFingerprint{Hash: signals[i].Key, At: now.UTC(), Todo: signals[i].Todo}
+			out, kept, outKeys = append(out, entry), append(kept, signals[i]), append(outKeys, "")
+			continue
+		}
+		again := signals[i].Key != "" && next[short].Hash == signals[i].Key && !current.Untold // after that window, still without the words
+		if again && window > 0 && now.Sub(next[short].At) < window {
+			continue
+		}
+		key, hash := digestFingerprint(entry, signals[i])
 		seen, ok := next[key]
+		if ok && isTurnScopedReport(signals[i]) {
+			if directiveAt := scoped.Cutoff(); !directiveAt.IsZero() && signalTurnTime(signals[i]).After(directiveAt) && !seen.At.After(directiveAt) {
+				ok = false
+			}
+		}
 		if !ok && signals[i].Kind == sigReport && strings.HasPrefix(signals[i].Key, "missing-delivery-pr:") {
 			legacy := signals[i]
 			legacy.Key = "" // the old generic fingerprint did not include a report key
@@ -294,7 +288,7 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 			altKey, _ := digestFingerprint(entry, alt)
 			seen, ok = next[altKey]
 		}
-		if ok && seen.Hash == hash && (seen.Permanent || seen.Stale || seen.Todo != "" && (!seen.Routine || !policy.Enabled) || (!policy.Enabled || window > 0) && now.Sub(seen.At) < window) {
+		if ok && seen.Hash == hash && !current.Untold && (seen.Permanent || seen.Stale || seen.Todo != "" && (!seen.Routine || !policy.Enabled) || (!policy.Enabled || window > 0) && now.Sub(seen.At) < window) {
 			if seen.Permanent && seen.Key == "" {
 				continue // a delivered PR head is told once for good; a reserved Key still owes a delivery
 			}
@@ -310,6 +304,23 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 				continue
 			}
 		}
+		other := signals[i]
+		other.Key += "'"
+		otherKey, _ := digestFingerprint(entry, other)
+		news := ok && seen.Hash != hash || !ok && otherKey != key // a kind that remembers each key apart was never told of this one
+		onItsWay := func(q superviseSignal) bool { return !q.Rewound.IsZero() && q.sameAgent(signals[i]) }
+		if again || !news && (current.Untold || slices.ContainsFunc(onWay, onItsWay)) { // the words are, or may be, those of the message that is gone
+			entry, signals[i].Detail, signals[i].Rewound = entry.AfterRewind(), "", now.UTC() // also where it is written anew: in the queue, or put back
+			next[short] = superviseFingerprint{Hash: signals[i].Key, At: now.UTC(), Todo: signals[i].Todo}
+		} else if current.Untold { // news: nothing about it was rewound, also when it is put back or this manager ends
+			signals[i].Untold = false
+			s.updateSupervisePending(func(pending map[string]superviseSignal) {
+				if cur := pending[signals[i].id()]; cur.Key == signals[i].Key {
+					cur.Untold = false
+					pending[cur.id()] = cur
+				}
+			})
+		}
 		id := [2]string{key, hash}
 		if _, ok := b.resuming[id]; ok && delivery != digestDelivery {
 			continue
@@ -323,7 +334,7 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 		}
 		fingerprint := superviseFingerprint{Hash: hash, At: now.UTC(), Key: signals[i].Key, Permanent: signals[i].matterWake() || signals[i].Kind == sigBgJobCompleted || signals[i].Kind == sigAcceptanceRecheck || signals[i].Kind == sigAdmissionWait || signals[i].Kind == sigParkContactDue || signals[i].Kind == sigParkPRReviewDue || signals[i].Kind == sigPRConflict ||
 			signals[i].Kind == sigDraftPR || signals[i].Kind == sigParkedSummary || signals[i].Kind == sigPREvent || signals[i].Kind == sigPRMerged || signals[i].Kind == sigNeedsUserExternalInfo,
-			Routine: policy.Enabled && !signals[i].digestAtOnce(),
+			Routine: policy.Enabled && signals[i].stalledShell == "" && !signals[i].digestAtOnce(),
 			Stale:   signals[i].Kind == sigStaleTodo}
 		if signals[i].Kind == sigParkContactDue || signals[i].Kind == sigParkPRReviewDue || signals[i].Kind == sigAllStopped || signals[i].Kind == sigParkedSummary || signals[i].Kind == sigPREvent || signals[i].Kind == sigPRMerged || signals[i].Kind == sigNeedsUserExternalInfo || signals[i].Kind == sigRecovered || keptUntilChange(signals[i]) || signals[i].Kind == sigStaleTodo {
 			fingerprint.Todo = signals[i].Todo
@@ -333,7 +344,25 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 			fingerprint.Todo = g.Todo
 		}
 		next[key] = fingerprint
-		out, kept = append(out, entry), append(kept, signals[i])
+		if g, turnKey := signals[i], scoped.SiblingKey(); turnKey != "" {
+			prevInBatch, exists := batchTurn[turnKey]
+			turnKind, turnAt := scoped.BatchMark(g.Kind, now, prevInBatch.Hash, prevInBatch.At, exists)
+			fp := superviseFingerprint{Hash: turnKind, At: turnAt, Todo: g.Todo}
+			batchTurn[turnKey], next[turnKey] = fp, fp
+		}
+		out, kept, outKeys = append(out, entry), append(kept, signals[i]), append(outKeys, key)
+	}
+	if len(dir) > 0 && dir[0] != nil && delivery == digestDelivery && len(out) > 0 && cfg.SupervisionDirectionDenoise != nil && *cfg.SupervisionDirectionDenoise &&
+		supervisequeue.ResolveDirectionScope(dir[0].To(), cfg.Main, cfg.BackgroundSupervisor, dir[0].To(), true, s.supervisionRoleOf(ctx, dir[0].To()).IsLeader()) != "" {
+		out, kept, _ = supervisequeue.ApplyDirectionDenoiseFor(dir[0], out, kept, outKeys, now, dirWindow, previous, next,
+			func(f superviseFingerprint) string { return f.Hash }, func(f superviseFingerprint) string { return f.Key }, func(f superviseFingerprint) time.Time { return f.At },
+			func(hash, token string, at time.Time) superviseFingerprint {
+				return superviseFingerprint{Hash: hash, At: at, Key: token}
+			},
+			func(e prompts.SuperviseEntry, g superviseSignal) supervisequeue.DirectionNotice {
+				t, ok := s.todoNow(g.Todo)
+				return supervisequeue.DescribeDirectionNotice(supervisequeue.ResolveDirectionScope(dir[0].To(), cfg.Main, cfg.BackgroundSupervisor, t.DirectionID, ok, true), g.Todo, g.Kind, g.Report, supervisequeue.DirectionEntryContent(e, g.Detail), supervisequeue.DirectionSignalImmediate(g.Key, g.immediate(), g.digestAtOnce(), g.P0, g.Handoff, g.ParkWake, hasTodoDelivery(g), g.TaskResultID != "", g.BgJob != nil, g.supervisorFollowUp(), g.reportedBlock(), g.DeliveryAssociationPR != "", g.stalledShell != "", ok && supervisequeue.IsDirectionHighPriority(t.Priority)), g.At, g.Key)
+			}, supervisequeue.AnnotateDirectionEntry)
 	}
 	if resuming {
 		return out, kept, func() {
@@ -345,20 +374,18 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 	if len(out) == 0 {
 		return nil, nil, func() {}, nil
 	}
-	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, superviseDedupKey, next); err != nil {
+	st := s.store()
+	if st != nil {
+		if err := s.tasks.turns.judging.WriteWhole(ctx, st, superviseDedupKey, &rev, next); err != nil {
 			return nil, signals, nil, err
 		}
 	}
 	b.dedup = next
+	reservedRev := rev
 	return out, kept, func() {
 		b.dedup = previous
-		if st := s.store(); st != nil {
-			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := st.PutSetting(cctx, superviseDedupKey, previous); err != nil {
-				s.logf("supervise: could not release deduplication reservation: %v", err)
-			}
+		if err := s.tasks.turns.judging.RollbackWhole(5*time.Second, st, superviseDedupKey, reservedRev, previous); err != nil && !errors.Is(err, roundbind.ErrStale) && !s.tasks.turns.judging.StoppedErr(err) {
+			s.logf("supervise: could not release deduplication reservation: %v", err)
 		}
 	}, nil
 }
@@ -411,18 +438,14 @@ func (s *Service) ackSupervisionDedupLocked(ctx context.Context, signals []super
 	if !changed {
 		return
 	}
-	if st != nil {
-		if err := st.PutSetting(ctx, superviseDedupKey, next); err != nil {
-			// The message already went out. Keep the in-memory ACK even when its durable copy fails; a later restart may
-			// retry the head, which is safer than rolling back an actual delivery and losing the obligation instead.
-			s.logf("supervise: could not persist delivery acknowledgment: %v", err)
-		}
-	}
+	// The message already went out. Keep the in-memory ACK even when its durable copy fails; a later restart may
+	// retry the head, which is safer than rolling back an actual delivery and losing the obligation instead.
+	s.tasks.turns.judging.LogErr(s.tasks.turns.judging.Put(ctx, st, superviseDedupKey, next), s.logf, "supervise: could not persist delivery acknowledgment: %v")
 	b.dedup = next
 }
 
 func ackStaleSupervisionDedup(next map[string]superviseFingerprint, signals []superviseSignal, rendered []map[[2]string]string) bool {
-	changed := false
+	changed := supervisequeue.AckDirectionSignals(next, signals, func(g superviseSignal) string { return supervisequeue.DirectionReservationToken(g.Todo, g.Key) }, func(f superviseFingerprint) string { return f.Key }, func(f superviseFingerprint) superviseFingerprint { f.Key = ""; return f }, func(f superviseFingerprint) time.Time { return f.At })
 	for _, g := range signals {
 		if g.Kind != sigStaleTodo {
 			continue
@@ -478,11 +501,41 @@ func (s *Service) forgetSupervision(ctx context.Context, signals []superviseSign
 	if len(next) == len(history) {
 		return nil
 	}
+	if err := s.tasks.turns.judging.LogErr(s.tasks.turns.judging.Put(ctx, st, superviseDedupKey, next), s.logf, "supervise: could not release deduplication entries: %v"); err != nil {
+		return err
+	}
+	b.dedup = next
+	return nil
+}
+
+// forgetWithdrawnStops releases what the deduplication history keeps of stops whose accepted copies left a queue
+// before any send of them began (retractSupervisedTurnSignals, supervisequeue.ForgetWithdrawnStops): the agent works
+// again by now, and its stop no longer renders, so the slot is found by the signal's parts of digestFingerprint's key.
+// rest is what such a struck message told besides (supervisequeue.StruckRest), of any task: it is forgotten too.
+func (s *Service) forgetWithdrawnStops(ctx context.Context, stops []superviseSignal, rest ...superviseSignal) error {
+	b := &s.supervise
+	history := b.dedup
+	st := s.store()
 	if st != nil {
-		if err := st.PutSetting(ctx, superviseDedupKey, next); err != nil {
-			s.logf("supervise: could not release deduplication entries: %v", err)
+		if _, err := st.Setting(ctx, superviseDedupKey, &history); err != nil {
 			return err
 		}
+	}
+	var slots []supervisequeue.WithdrawnStop
+	for i, g := range slices.Concat(stops, rest) {
+		if (g.Kind == sigIdle || i >= len(stops)) && !g.Handoff && !g.supervisorFollowUp() && g.BgJob == nil && g.TaskResultID == "" { // else its fingerprint is not the agent's slot
+			slots = append(slots, supervisequeue.NewWithdrawnStop(g.Todo, g.Machine, g.Session, g.Kind, g.Report, g.To, g.Key))
+		}
+	}
+	next := supervisequeue.ForgetWithdrawnStops(history, slots, func(seen superviseFingerprint) string { return seen.Key })
+	for _, g := range rest {
+		supervisequeue.ForgetTurnSiblings(next, g.Todo) // the struck message left it: no sibling of the rest was said
+	}
+	if len(next) == len(history) {
+		return nil
+	}
+	if err := s.tasks.turns.judging.Put(ctx, st, superviseDedupKey, next); err != nil {
+		return err
 	}
 	b.dedup = next
 	return nil
@@ -527,11 +580,8 @@ func (s *Service) pruneAllStoppedDedup(ctx context.Context) {
 	for _, key := range remove {
 		delete(next, key)
 	}
-	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, superviseDedupKey, next); err != nil {
-			s.logf("supervise: cannot prune inactivity fingerprints: %v", err)
-			return
-		}
+	if s.tasks.turns.judging.LogErr(s.tasks.turns.judging.Put(ctx, s.store(), superviseDedupKey, next), s.logf, "supervise: cannot prune inactivity fingerprints: %v") != nil {
+		return
 	}
 	b.dedup = next
 }
@@ -569,19 +619,16 @@ func (s *Service) clearTaskBoundSignalDedup(ctx context.Context, todoID, kind st
 	}
 	next := maps.Clone(history)
 	delete(next, key)
-	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, superviseDedupKey, next); err != nil {
-			s.logf("supervise: cannot clear %s deduplication entry for %s: %v", kind, todoID, err)
-			return
-		}
+	if s.tasks.turns.judging.LogErr(s.tasks.turns.judging.Put(ctx, s.store(), superviseDedupKey, next), s.logf, "supervise: cannot clear %s deduplication entry for %s: %v", kind, todoID) != nil {
+		return
 	}
 	b.dedup = next
 }
 
 // retractSuperviseSignal removes a superseded generation. An empty key looks for a stale pending wake under the
 // same id, such as one restored after a restart or still waiting in durable SupervisePending before restore runs.
-// A completion of the expanded batch can already be pending there.
-func (s *Service) retractSuperviseSignal(g superviseSignal) {
+// A completion of the expanded batch can already be pending there. False: the outbox could not be saved without it.
+func (s *Service) retractSuperviseSignal(g superviseSignal) bool {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -589,17 +636,18 @@ func (s *Service) retractSuperviseSignal(g superviseSignal) {
 	cur, pending := b.pending[id]
 	if g.Key == "" {
 		if pending {
-			if s.agentSendReplyWakeCurrent(cur) {
-				return
+			if _, valid := s.agentSendReplyStillValid(cur, false); valid {
+				return true
 			}
 			g.Key = cur.Key
 		} else {
-			if old, removed, ok := s.retractStaleSupervisePending(id); !ok {
+			old, removed, ok := s.retractStaleSupervisePending(id)
+			if !ok {
 				s.logf("supervise: could not retract superseded %s signal", g.Kind)
 			} else if removed {
 				b.forgetToldLocked(old)
 			}
-			return
+			return ok
 		}
 	}
 	if pending && cur.Key == g.Key {
@@ -607,36 +655,29 @@ func (s *Service) retractSuperviseSignal(g superviseSignal) {
 		clearEmptyBatchBucketLocked(b, cur.batchTo)
 	}
 	b.forgetToldLocked(g)
-	if !s.updateSupervisePending(func(pending map[string]superviseSignal) {
+	saved := s.updateSupervisePending(func(pending map[string]superviseSignal) {
 		ackSupervisePendingLocked(pending, []superviseSignal{g})
-	}) {
+	})
+	if !saved {
 		s.logf("supervise: could not retract superseded %s signal", g.Kind)
 	}
+	return saved
 }
 
-func (s *Service) retractStaleSupervisePending(id string) (superviseSignal, bool, bool) {
-	r := &s.relays
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
+func (s *Service) retractStaleSupervisePending(id string) (stale superviseSignal, removed, ok bool) {
+	err := s.superviseOutbox().Register(context.Background(), func(pending map[string]superviseSignal) bool {
+		cur, waits := pending[id]
+		if _, valid := s.agentSendReplyStillValid(cur, false); !waits || valid {
+			return false
+		}
+		stale, removed = cur, true
+		ackSupervisePendingLocked(pending, []superviseSignal{cur})
+		return true
+	})
+	if err != nil {
 		return superviseSignal{}, false, false
 	}
-	cur, ok := r.st.SupervisePending[id]
-	if !ok || s.agentSendReplyWakeCurrent(cur) {
-		return superviseSignal{}, false, true
-	}
-	previous := maps.Clone(r.st.SupervisePending)
-	next := maps.Clone(previous)
-	ackSupervisePendingLocked(next, []superviseSignal{cur})
-	if len(next) == 0 {
-		next = nil
-	}
-	r.st.SupervisePending = next
-	if err := s.saveRelayLocked(); err != nil {
-		r.st.SupervisePending = previous
-		return superviseSignal{}, false, false
-	}
-	return cur, true, true
+	return stale, removed, true
 }
 
 // restoreDeferred is restoreDigest for signals that cannot go at now, each held (supervisequeue.Hold) for its backoff
@@ -683,16 +724,18 @@ func (s *Service) restoreDigest(signals []superviseSignal, at, prev time.Time) {
 	}
 	for _, g := range signals {
 		b.forgetToldLocked(g) // put back untold: neither the key last told nor one a digest still holds (#17838)
-		if !s.agentSendReplyWakeCurrent(g) {
+		if _, valid := s.agentSendReplyStillValid(g, false); !valid {
 			continue
 		}
 		cur, newer := b.pending[g.id()]
-		if !newer {
+		if cur = cur.over(g); !newer {
 			b.pending[g.id()] = g
 		} else if g.Kind == sigInbox && cur.Key != g.Key {
 			b.pending[g.id()] = joinInbox(g, cur) // the newer item, with the messages of both
 		} else if g.Kind == sigOutageRecovery {
 			b.pending[g.id()] = joinOutageRecovery(g, cur)
+		} else {
+			b.pending[g.id()] = cur
 		}
 		if p := b.pending[g.id()]; newer && p.Key == g.Key {
 			if p.deadlineWake() && g.NotBefore.After(p.NotBefore) {

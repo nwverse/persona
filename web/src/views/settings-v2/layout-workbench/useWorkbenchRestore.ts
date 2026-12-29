@@ -1,7 +1,7 @@
-// History v2 four-source rollback & Restore All controller (#28869 Phase 12-6).
+// History v2 four-source rollback controller (#28869 Phase 12-6).
 // Consumes `buildLayoutRollbackPlan` and `retryFailedLayoutSources` from `interface-layout-history.ts`
 // across four independent storage sources (public, private, sidebar, overview) — never faking cross-source atomicity.
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../../i18n";
 import { getOverviewPrefs } from "../../../lib/overview-cards";
 import { saveOverview } from "../../../lib/overview-card-more";
@@ -10,7 +10,6 @@ import { restoreSidebarPrefs } from "../../../lib/sidebar-page-more";
 import type { UIPlacementScope } from "../../../lib/ui-placements-wire";
 import { toast } from "../../../ui/atoms";
 import { WORKBENCH_REGIONS } from "../interface-layout-catalog";
-import { buildOverviewResetPrefs, buildScopeResetPlan } from "../interface-layout-model";
 import {
   buildLayoutRollbackPlan,
   layoutHistoryStore,
@@ -71,30 +70,49 @@ function plannedSourcesOf(plan: LayoutRollbackPlan): LayoutRollbackSource[] {
   return out;
 }
 
+/** Drop the public operations already committed by a failed multi-batch rollback attempt. */
+function withoutCommittedPublicPrefix(
+  plan: LayoutRollbackPlan,
+  committedPublicOps: number | undefined,
+): LayoutRollbackPlan {
+  if (!committedPublicOps) return plan;
+  return { ...plan, public: plan.public.slice(committedPublicOps) };
+}
+
 export function useWorkbenchRestore(
   layout: WorkbenchLayout,
   persistence: WorkbenchPersistence,
-  { toggleMenu, closeMenu }: WorkbenchNavigation["toolbar"],
+  { closeMenu }: WorkbenchNavigation["toolbar"],
 ) {
   const {
-    snapshot, privateSnapshot, shownManagerId, assistantName, effectiveScope, resolvedRegions, privateResolved,
-    publicWritable, privateWritable, readOnlyReason, privateReadOnlyReason, sidebarNavModified, overviewModified,
+    snapshot, privateSnapshot, shownManagerId, assistantName, effectiveScope,
+    publicWritable, privateWritable, readOnlyReason, privateReadOnlyReason,
   } = layout;
   const {
-    currentPayload, currentPayloadFingerprint, runPlacementPatch, runPrivatePlacementPatch, saving, privateSaving,
+    currentPayload, currentPayloadFingerprint, runPlacementPatch, runPrivatePlacementPatch,
   } = persistence;
   const [restoringHistoryId, setRestoringHistoryId] = useState<string | null>(null);
   const [retryingSource, setRetryingSource] = useState<LayoutRollbackSource | null>(null);
-  const [restoreIncludePrivate, setRestoreIncludePrivate] = useState(false);
-  const [restoreIncludeSidebar, setRestoreIncludeSidebar] = useState(false);
-  const [restoreIncludeOverview, setRestoreIncludeOverview] = useState(false);
-  const [restoringAll, setRestoringAll] = useState(false);
   // Default history rollback touches public + private only; global sidebar/overview stay opt-in (design §6.2).
   const [selectedSources, setSelectedSources] = useState<LayoutRollbackSource[]>(["public", "private"]);
   const [rollbackReport, setRollbackReport] = useState<HistoryRollbackReport | null>(null);
+  const mountedRef = useRef(true);
+  const scopeEpochRef = useRef(0);
+  const restoringRef = useRef(false);
+  const retryingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setRollbackReport(null);
+    return () => {
+      scopeEpochRef.current += 1;
+    };
   }, [effectiveScope, shownManagerId]);
 
   const toggleSource = useCallback((source: LayoutRollbackSource) => {
@@ -105,102 +123,11 @@ export function useWorkbenchRestore(
 
   const dismissRollbackReport = useCallback(() => setRollbackReport(null), []);
 
-  const resetPlan = useMemo(
-    () =>
-      buildScopeResetPlan({
-        regions: resolvedRegions.map((resolved) => resolved.region),
-        publicSnapshot: snapshot,
-        canWritePublic: publicWritable,
-        privateSnapshot,
-        canWritePrivate: privateWritable,
-        privateItemIds: privateResolved.items.map((item) => item.id),
-        scope: effectiveScope,
-        sidebarCustomized: sidebarNavModified,
-        overviewCustomized: overviewModified,
-      }),
-    [
-      effectiveScope,
-      overviewModified,
-      privateResolved.items,
-      privateSnapshot,
-      privateWritable,
-      publicWritable,
-      resolvedRegions,
-      sidebarNavModified,
-      snapshot,
-    ],
-  );
-
-  const openRestoreDialog = useCallback(() => {
-    if (!resetPlan.hasAnyCustomized) return;
-    const onlyExtrasCustomized = resetPlan.publicOps.length === 0;
-    setRestoreIncludePrivate(onlyExtrasCustomized && resetPlan.privateOps.length > 0);
-    setRestoreIncludeSidebar(onlyExtrasCustomized && resetPlan.sidebarCustomized);
-    setRestoreIncludeOverview(onlyExtrasCustomized && resetPlan.overviewCustomized);
-    toggleMenu("restore");
-  }, [resetPlan, toggleMenu]);
-
-  const canConfirmRestoreAll =
-    !restoringAll &&
-    !saving &&
-    !privateSaving &&
-    (resetPlan.publicOps.length > 0 ||
-      (restoreIncludePrivate && resetPlan.privateOps.length > 0) ||
-      (restoreIncludeSidebar && resetPlan.sidebarCustomized) ||
-      (restoreIncludeOverview && resetPlan.overviewCustomized));
-
-  const handleConfirmRestoreAll = useCallback(async () => {
-    const doPublic = resetPlan.publicOps.length > 0;
-    const doPrivate = restoreIncludePrivate && resetPlan.privateOps.length > 0 && privateWritable;
-    const doSidebar = restoreIncludeSidebar && resetPlan.sidebarCustomized;
-    const doOverview = restoreIncludeOverview && resetPlan.overviewCustomized;
-    if (!doPublic && !doPrivate && !doSidebar && !doOverview) return;
-
-    setRestoringAll(true);
-    try {
-      // Seal/capture current state first so the user can undo back with one click from Layout History.
-      layoutHistoryStore.captureBeforeAction(effectiveScope, currentPayload, "before_restore");
-
-      if (doPublic) {
-        const pubResult = await runPlacementPatch(resetPlan.publicOps, { skipHistory: true, skipUndo: true });
-        if (!pubResult || pubResult.status !== "saved") return;
-      }
-
-      if (doPrivate) {
-        const privResult = await runPrivatePlacementPatch(resetPlan.privateOps, { skipHistory: true, skipUndo: true });
-        if (!privResult || privResult.status !== "saved") return;
-      }
-
-      if (doSidebar) {
-        resetSidebarPrefs();
-      }
-      if (doOverview) {
-        saveOverview(buildOverviewResetPrefs(getOverviewPrefs()));
-      }
-
-      closeMenu("restore");
-      toast(t("settings-ui-layout.restore_all_done", { scope: scopeLabelFor(effectiveScope) }), "ok");
-    } finally {
-      setRestoringAll(false);
-    }
-  }, [
-    closeMenu,
-    currentPayload,
-    effectiveScope,
-    privateWritable,
-    resetPlan,
-    restoreIncludeOverview,
-    restoreIncludePrivate,
-    restoreIncludeSidebar,
-    runPlacementPatch,
-    runPrivatePlacementPatch,
-  ]);
-
   const executeSingleSource = useCallback(
     async (
       source: LayoutRollbackSource,
       plan: LayoutRollbackPlan,
-    ): Promise<{ outcome: SourceRollbackOutcome; error?: string }> => {
+    ): Promise<{ outcome: SourceRollbackOutcome; error?: string; committedPublicOps?: number }> => {
       if (source === "public") {
         if (!publicWritable) {
           const msg = t(
@@ -210,8 +137,14 @@ export function useWorkbenchRestore(
           );
           return { outcome: "failed", error: msg };
         }
-        const result = await runPlacementPatch(plan.public, { skipHistory: true, skipUndo: true });
-        if (!result) return { outcome: "failed", error: t("settings-ui-layout.save_failed_reverted") };
+        let committedPublicOps = 0;
+        const result = await runPlacementPatch(plan.public, {
+          skipHistory: true,
+          skipUndo: true,
+          onBatchCommitted: (count) => { committedPublicOps = count; },
+        });
+        const progress = { committedPublicOps };
+        if (!result) return { outcome: "failed", error: t("settings-ui-layout.save_failed_reverted"), ...progress };
         if (result.status === "saved") return { outcome: "succeeded" };
         if (result.status === "conflict") {
           return {
@@ -221,6 +154,7 @@ export function useWorkbenchRestore(
                 ? "settings-ui-layout.save_failed_reverted"
                 : "settings-ui-layout.conflict_refreshed",
             ),
+            ...progress,
           };
         }
         return {
@@ -230,6 +164,7 @@ export function useWorkbenchRestore(
               ? "settings-ui-layout.readonly_offline_short"
               : "settings-ui-layout.readonly_unsupported_short",
           ),
+          ...progress,
         };
       }
 
@@ -319,6 +254,7 @@ export function useWorkbenchRestore(
 
   const handleRollbackSnapshot = useCallback(
     async (entry: LayoutHistoryEntry, sourcesOverride?: readonly LayoutRollbackSource[]) => {
+      if (restoringRef.current || retryingRef.current) return;
       if (entry.fingerprint === currentPayloadFingerprint) {
         toast(t("settings-ui-layout.history_rollback_noop"), "info");
         return;
@@ -355,6 +291,8 @@ export function useWorkbenchRestore(
         return;
       }
 
+      const epoch = scopeEpochRef.current;
+      restoringRef.current = true;
       setRestoringHistoryId(entry.id);
       setRollbackReport(null);
       try {
@@ -363,13 +301,22 @@ export function useWorkbenchRestore(
 
         const outcomes: Partial<Record<LayoutRollbackSource, SourceRollbackOutcome>> = {};
         const errors: Partial<Record<LayoutRollbackSource, string>> = {};
+        let reportPlan = plan;
 
         // Execute each independent storage source separately without pretending cross-source atomicity.
         for (const source of plannedSources) {
-          const { outcome, error } = await executeSingleSource(source, plan);
+          if (scopeEpochRef.current !== epoch) return;
+          const { outcome, error, committedPublicOps } = await executeSingleSource(source, plan);
+          if (scopeEpochRef.current !== epoch) return;
           outcomes[source] = outcome;
           if (error) errors[source] = error;
+          if (source === "public") {
+            reportPlan = outcome === "succeeded"
+              ? { ...reportPlan, public: [] }
+              : withoutCommittedPublicPrefix(reportPlan, committedPublicOps);
+          }
         }
+        if (scopeEpochRef.current !== epoch) return;
 
         const allSucceeded = plannedSources.every((src) => outcomes[src] === "succeeded");
         if (allSucceeded) {
@@ -380,14 +327,15 @@ export function useWorkbenchRestore(
           setRollbackReport({
             entryId: entry.id,
             scope: effectiveScope,
-            plan,
+            plan: reportPlan,
             plannedSources,
             outcomes,
             errors,
           });
         }
       } finally {
-        setRestoringHistoryId(null);
+        restoringRef.current = false;
+        if (mountedRef.current) setRestoringHistoryId(null);
       }
     },
     [
@@ -406,17 +354,28 @@ export function useWorkbenchRestore(
 
   const handleRetryRollbackSource = useCallback(
     async (source: LayoutRollbackSource) => {
-      if (!rollbackReport || rollbackReport.outcomes[source] !== "failed" || retryingSource) return;
+      if (restoringRef.current || retryingRef.current || !rollbackReport || rollbackReport.outcomes[source] !== "failed" || retryingSource) return;
       const retryPlan = retryFailedLayoutSources(rollbackReport.plan, { [source]: "failed" });
       if (!plannedSourcesOf(retryPlan).includes(source)) return;
 
+      const epoch = scopeEpochRef.current;
+      retryingRef.current = true;
       setRetryingSource(source);
       try {
-        const { outcome, error } = await executeSingleSource(source, retryPlan);
+        const { outcome, error, committedPublicOps } = await executeSingleSource(source, retryPlan);
+        if (scopeEpochRef.current !== epoch) return;
         const nextOutcomes = { ...rollbackReport.outcomes, [source]: outcome };
         const nextErrors = { ...rollbackReport.errors };
         if (error) nextErrors[source] = error;
         else delete nextErrors[source];
+        const nextPlan = source === "public"
+          ? {
+              ...rollbackReport.plan,
+              public: outcome === "succeeded"
+                ? []
+                : withoutCommittedPublicPrefix(retryPlan, committedPublicOps).public,
+            }
+          : rollbackReport.plan;
 
         const allSucceeded = rollbackReport.plannedSources.every((src) => nextOutcomes[src] === "succeeded");
         if (allSucceeded) {
@@ -425,12 +384,14 @@ export function useWorkbenchRestore(
         } else {
           setRollbackReport({
             ...rollbackReport,
+            plan: nextPlan,
             outcomes: nextOutcomes,
             errors: nextErrors,
           });
         }
       } finally {
-        setRetryingSource(null);
+        retryingRef.current = false;
+        if (mountedRef.current) setRetryingSource(null);
       }
     },
     [effectiveScope, executeSingleSource, retryingSource, rollbackReport],
@@ -460,9 +421,7 @@ export function useWorkbenchRestore(
   );
 
   return {
-    resetPlan, restoringAll, restoringHistoryId, openRestoreDialog, canConfirmRestoreAll,
-    restoreIncludePrivate, setRestoreIncludePrivate, restoreIncludeSidebar, setRestoreIncludeSidebar,
-    restoreIncludeOverview, setRestoreIncludeOverview, handleConfirmRestoreAll, handleRollbackSnapshot,
+    restoringHistoryId, handleRollbackSnapshot,
     selectedSources, toggleSource, rollbackReport, retryingSource, dismissRollbackReport,
     handleRetryRollbackSource, inspectEntrySources, historyContext,
   };

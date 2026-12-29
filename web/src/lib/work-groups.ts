@@ -337,10 +337,19 @@ export function stepPlan(s: Step): PlanList | undefined {
 /** A plan of two or more items, which draws the header's chip and the pill (cindy draws none for a list of one). */
 export const isPlanOfTwo = (plan: PlanList | undefined): plan is PlanList => !!plan && plan.total >= 2 && plan.todos.length > 0;
 
+/** Locatable DOM anchor in the chat transcript for a plan step with recorded progress. */
+export interface PlanStepAnchor {
+  /** Tool call (`tool_use_id`, DOM `[data-tool-use]`) where this step entered `in_progress` or was updated. */
+  call?: string;
+  /** Plan chip id (`data-plan-id`) fallback when no individual tool call id is available. */
+  planId?: string;
+}
+
 export interface Todo {
   content: string;
   status: "pending" | "in_progress" | "completed";
   activeForm?: string;
+  anchor?: PlanStepAnchor;
 }
 
 export function planTodos(s: ToolStep): Todo[] {
@@ -353,17 +362,6 @@ export function planTodos(s: ToolStep): Todo[] {
     const status = o.status === "completed" || o.status === "in_progress" ? o.status : "pending";
     return content ? [{ content, status, ...(typeof o.activeForm === "string" ? { activeForm: o.activeForm } : {}) }] : [];
   });
-}
-
-/** done / total, the current step (in progress, else the next pending, else the last), and its 1-based number. */
-export function planProgress(todos: Todo[]): { done: number; total: number; current: string; step: number; allDone: boolean } {
-  const done = todos.filter((t) => t.status === "completed").length;
-  const total = todos.length;
-  const active = todos.findIndex((t) => t.status === "in_progress");
-  const pending = todos.findIndex((t) => t.status === "pending");
-  const idx = active >= 0 ? active : pending >= 0 ? pending : Math.max(0, total - 1);
-  const allDone = total > 0 && done >= total;
-  return { done, total, current: todos[idx]?.content ?? "", step: allDone ? total : idx + 1, allDone };
 }
 
 // ── what a group says and shows ──
@@ -458,20 +456,6 @@ export function workDuration(msValue: number, opts: { minimumSeconds?: number; a
   const m = Math.floor(total / 60);
   const s = total % 60;
   return s || opts.alwaysShowRemainder ? t("lib-work-groups.dur_minutes_seconds", { m, s }) : t("lib-work-groups.dur_minutes", { m });
-}
-
-/** A tool call's own elapsed time, from its call timestamp to its result's (#8163). Both are transcript timestamps
- *  rather than provider-recorded timing; null when either is missing or unparseable, or the result predates the call. */
-export function toolDurationMs(s: ToolStep): number | null {
-  const start = tsMs(s.use.ts);
-  const end = tsMs(s.result?.ts);
-  return start !== null && end !== null && end >= start ? end - start : null;
-}
-
-/** Only reliable spans of at least 30 seconds warrant an action-row duration; unfinished calls do not guess. */
-export function toolDurationLabel(s: ToolStep): string | null {
-  const ms = toolDurationMs(s);
-  return ms !== null && ms >= 30_000 ? workDuration(ms) : null;
 }
 
 /** A finished group's title: "Worked for 1m 5s" ("Work details" without its times), and what it read when that is all

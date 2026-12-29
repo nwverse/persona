@@ -4,7 +4,50 @@ import (
 	"context"
 	"encoding/json"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
+
+type codexChecklist struct {
+	plan *proto.PlanInfo
+	at   time.Time
+}
+
+func codexChecklistTurn(turn, active, ended string) bool {
+	return codexdaemon.ChecklistTurn(turn, active, ended)
+}
+
+func (c *codexChecklist) update(params json.RawMessage) bool {
+	at := time.Now().UTC()
+	plan, valid := transcript.CodexLivePlan(params, at)
+	if !valid {
+		return false
+	}
+	if sameCodexChecklist(plan, c.plan) {
+		plan.At = c.plan.At
+	}
+	c.plan, c.at = plan, at
+	return true
+}
+
+func (c codexChecklist) apply(row *proto.Session, rolloutAt time.Time) {
+	if row.Plan != nil && row.Plan.At.After(rolloutAt) {
+		rolloutAt = row.Plan.At
+	}
+	if c.at.After(rolloutAt) {
+		plan := c.plan.Clone()
+		if plan != nil && sameCodexChecklist(plan, row.Plan) && row.Plan.At.Before(plan.At) {
+			plan.At = row.Plan.At
+		}
+		row.Plan = plan
+	}
+}
+
+func sameCodexChecklist(left, right *proto.PlanInfo) bool {
+	return codexdaemon.SameChecklist(left, right)
+}
 
 func (n *Node) notifyCodex() {
 	if n.codices == nil {
@@ -37,27 +80,6 @@ func (n *Node) publishCodex(ctx context.Context) {
 	}
 }
 
-type remoteEventItem struct {
-	Type    string `json:"type"`
-	ID      string `json:"id"`
-	Text    string `json:"text"`
-	Changes []struct {
-		Path string `json:"path"`
-	} `json:"changes"`
-}
-
-func (it *remoteEventItem) UnmarshalJSON(raw []byte) error {
-	type plain remoteEventItem
-	var envelope struct {
-		Payload json.RawMessage `json:"payload"`
-		*plain
-	}
-	envelope.plain = (*plain)(it)
-	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return err
-	}
-	if len(envelope.Payload) > 0 && string(envelope.Payload) != "null" {
-		return json.Unmarshal(envelope.Payload, (*plain)(it))
-	}
-	return nil
-}
+// remoteEventItem keeps the node call-site name; the typed item and its
+// envelope UnmarshalJSON live in codexdaemon.
+type remoteEventItem = codexdaemon.RemoteEventItem

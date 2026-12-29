@@ -7,7 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// MethodDebugTraceQuery queries bounded in-memory causal trace spans from a manager (and optionally its nodes)
+// MethodDebugTraceQuery queries bounded causal trace spans from a manager (and optionally its nodes)
 // over the bus control lane.
 const MethodDebugTraceQuery = "assistant.debug.trace_query"
 
@@ -86,9 +86,12 @@ type TraceSpan struct {
 
 // TraceQuery requests matching or recent spans from a manager (and optionally connected nodes).
 type TraceQuery struct {
-	ID           TraceQueryID `json:"id,omitempty"`
-	Limit        int          `json:"limit,omitempty"`
-	IncludeNodes bool         `json:"include_nodes,omitempty"`
+	Status        string       `json:"status,omitempty"`
+	MinDurationMS int64        `json:"min_duration_ms,omitempty"`
+	IncludeHealth bool         `json:"include_health,omitempty"`
+	ID            TraceQueryID `json:"id,omitempty"`
+	Limit         int          `json:"limit,omitempty"`
+	IncludeNodes  bool         `json:"include_nodes,omitempty"`
 }
 
 // TraceSourceStatus records one process's participation in a causal trace query fanout.
@@ -98,6 +101,9 @@ type TraceSourceStatus struct {
 	Outcome   TraceSourceOutcome `json:"outcome"`
 	SpanCount int                `json:"span_count,omitempty"`
 	Detail    string             `json:"detail,omitempty"`
+	// Process-wide coverage, including exceptional spans retained after wraparound.
+	EarliestRetainedAt *time.Time `json:"earliest_retained_at,omitempty"`
+	EvictedCount       uint64     `json:"evicted_count,omitempty"`
 }
 
 // TraceQueryResult is returned by MethodDebugTraceQuery and GET /api/v1/hub/traces[/{id}].

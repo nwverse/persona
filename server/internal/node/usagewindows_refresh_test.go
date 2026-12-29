@@ -1,3 +1,5 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
@@ -15,9 +17,6 @@ import (
 // usage.windows.refresh runs a polling round before it answers; usage.windows answers what the last round kept.
 func TestUsageWindowsRefreshAnswersANewRound(t *testing.T) {
 	useFakeClaudeUsageCLI(t)
-	prevCodex := codexUsageCLI
-	codexUsageCLI = func() (string, error) { return "", os.ErrNotExist }
-	t.Cleanup(func() { codexUsageCLI = prevCodex })
 
 	home := t.TempDir()
 	defaultDir := filepath.Join(home, ".claude")
@@ -77,8 +76,3 @@ func TestUsageWindowsRefreshAnswersANewRound(t *testing.T) {
 		t.Fatalf("off: %+v %v", snap, err)
 	}
 }
-
-// A newer CLI reading of the same account (resets a few seconds apart) takes an older named drop's place and its name,
-// so the account keeps one row on the manager, which matches reset seconds exactly; when a fresh drop or one at least
-// as new replaces the reading, the named drop keeps its place and its name. A reading that matches the drops
-// of two named accounts cannot say which one it is: both drops stay, and so does the reading.

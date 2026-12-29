@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -15,10 +16,15 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/schedule/scheduletest"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -111,9 +117,7 @@ func briefRunEnvWith(t *testing.T, facts bool, more func(e *briefRunEnv), off ..
 	})
 	f.answerApp(AppFeishu, FeishuUpdateCard, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
 	e.s = withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), ModulesOff: off}))
-	e.s.fleet.interactions = map[string]*pending{}
 	e.s.todos.loaded, e.s.todos.todos, e.s.todos.activeBySession = true, map[string]*Todo{}, map[[2]string]string{}
-	e.s.accept.loaded, e.s.accept.asks = true, map[string]*acceptAsk{}
 	setTasks(e.s, schedule.Task{ID: "morning", Title: "早报", Prompt: "给我今天的早报", Repeat: schedule.RepeatDaily, Time: "09:00", Enabled: true, Facts: facts})
 
 	e.waiting("ix_old", "旧的问题", 90*time.Minute)
@@ -136,14 +140,14 @@ func briefRunEnvWith(t *testing.T, facts bool, more func(e *briefRunEnv), off ..
 func (e *briefRunEnv) waiting(id, question string, age time.Duration) {
 	e.s.fleet.mu.Lock()
 	defer e.s.fleet.mu.Unlock()
-	e.s.fleet.interactions[id] = &pending{ix: proto.Interaction{ID: id, MachineID: "server", SessionID: "ag_" + id, Kind: proto.IxQuestion,
-		Questions: []proto.Question{{Question: question}}, CreatedAt: time.Now().Add(-age)}}
+	pendCard(e.s, cardbooktest.Card{Ix: proto.Interaction{ID: id, MachineID: "server", SessionID: "ag_" + id, Kind: proto.IxQuestion,
+		Questions: []proto.Question{{Question: question}}, CreatedAt: time.Now().Add(-age)}})
 }
 
 func (e *briefRunEnv) verify(id, title, changed string, age time.Duration) {
 	e.s.todos.todos[id] = &Todo{ID: id, Title: title, Origin: "conv1"}
-	e.s.accept.asks[id] = &acceptAsk{MessageID: "om_" + id, Messages: []string{"om_" + id}, AskedAt: time.Now().Add(-age), MachineID: "server",
-		SessionID: "ag_" + id, Changed: changed}
+	acceptancetest.Put(e.s.accept, id, acceptance.Ask{MessageID: "om_" + id, Messages: []string{"om_" + id}, AskedAt: time.Now().Add(-age), MachineID: "server",
+		SessionID: "ag_" + id, Changed: changed})
 }
 
 // features changes what the bot's owner has switched on.
@@ -196,14 +200,10 @@ func (s *Service) briefCard(f *briefFacts, label, answer string) (*botcard.Card,
 
 func initBriefFallbackState(s *Service) {
 	s.fleet.mu.Lock()
-	s.fleet.interactions = map[string]*pending{}
 	s.fleet.mu.Unlock()
 	s.todos.mu.Lock()
 	s.todos.loaded, s.todos.todos, s.todos.activeBySession = true, map[string]*Todo{}, map[[2]string]string{}
 	s.todos.mu.Unlock()
-	s.accept.mu.Lock()
-	s.accept.loaded, s.accept.asks = true, map[string]*acceptAsk{}
-	s.accept.mu.Unlock()
 	s.fleetUp.Store(true)
 }
 
@@ -234,8 +234,8 @@ func briefFollowingTestTitles(rows []prompts.BriefFollow) []string {
 }
 
 // briefFollowingTestCopy copies every field these tests can ask the pure function to read, including pointed-to state.
-func briefFollowingTestCopy(items []InboxItem) []InboxItem {
-	out := append([]InboxItem(nil), items...)
+func briefFollowingTestCopy(items []record.InboxItem) []record.InboxItem {
+	out := append([]record.InboxItem(nil), items...)
 	for i := range out {
 		if items[i].DoneAt != nil {
 			at := *items[i].DoneAt
@@ -359,14 +359,9 @@ func briefRunnerForTest(t *testing.T) *briefingadapt.Runner {
 	return newTestService(t, newFakeHub().withMachine()).backgroundComponents.briefing
 }
 
-func briefFollowing(t *testing.T, items []InboxItem, now time.Time, loc *time.Location) (waiting, due []prompts.BriefFollow) {
+func briefFollowing(t *testing.T, items []record.InboxItem, now time.Time, loc *time.Location) (waiting, due []prompts.BriefFollow) {
 	t.Helper()
 	return briefRunnerForTest(t).Following(toBriefInboxSignals(items), now, loc)
-}
-
-func briefDayBound(t *testing.T, d *prompts.BriefDay) {
-	t.Helper()
-	briefRunnerForTest(t).BoundDay(d)
 }
 
 // briefEnv is a bot and an assistant as the board's tests have them, with helpers for what the briefing lists.
@@ -376,15 +371,14 @@ func newBriefEnv(t *testing.T) *briefEnv {
 	t.Helper()
 	needsBriefingModule(t)
 	e := &briefEnv{newBoardEnv(t)}
-	e.s.accept.loaded, e.s.accept.asks = true, map[string]*acceptAsk{}
 	return e
 }
 
 // verify is a task waiting for the owner to verify it, asked age ago.
 func (e *briefEnv) verify(id, title string, age time.Duration) {
 	e.s.todos.todos[id] = &Todo{ID: id, Title: title, Origin: "conv1"}
-	e.s.accept.asks[id] = &acceptAsk{MessageID: "om_" + id, Messages: []string{"om_" + id}, AskedAt: e.clk.Now().Add(-age),
-		MachineID: "box", SessionID: "ag1", Changed: title + " changed", Link: testWeb + "/todos?id=" + id}
+	acceptancetest.Put(e.s.accept, id, acceptance.Ask{MessageID: "om_" + id, Messages: []string{"om_" + id}, AskedAt: e.clk.Now().Add(-age),
+		MachineID: "box", SessionID: "ag1", Changed: title + " changed", Link: testWeb + "/todos?id=" + id})
 }
 
 // closed is a task closed age ago (startError: it never started).
@@ -398,11 +392,10 @@ func (e *briefEnv) nudge(ix proto.Interaction) {
 	keepChatCard(e.s, ix.ID, &botCard{MessageID: "om_" + ix.ID, Ix: ix, At: ix.CreatedAt, NudgedAt: e.clk.Now()})
 }
 
-var needsHealthModule = platformtest.NeedsHealthModule
-
-type intakeTestStore struct {
-	memStore
-	platformtest.HealthIntakeRows
+func newClaimedHealthExt(s *Service) *platformtest.ClaimedHealthCompatExt {
+	ext := platformtest.NewClaimedHealthCompatExt()
+	s.SetExtensions(ext)
+	return ext
 }
 
 func intakeHTTP(s *Service, method, path, body, role string) *httptest.ResponseRecorder {
@@ -423,16 +416,15 @@ func healthTellService(t *testing.T) (*Service, *fakeHub, *healthTellMemStore) {
 	f := healthHub()
 	f.devices[0].Online = true
 	f.answerNode(DeviceAssistantPrepare, func(_ string, raw json.RawMessage) (any, error) {
-		var p struct {
-			Dir string `json:"dir"`
-		}
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, err
-		}
+		var p struct{ Dir string }
+		_ = json.Unmarshal(raw, &p)
 		return map[string]any{"cwd": "/home/me/" + p.Dir}, nil
 	})
 	st := &healthTellMemStore{}
 	s := newServiceOn(t, f, st)
+	ext := newClaimedHealthExt(s)
+	ext.TellMux = http.NewServeMux()
+	s.healthTell().RoutesOn(platformtest.RoutesMux(ext.TellMux))
 	setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
 	return s, f, st
 }
@@ -673,9 +665,8 @@ func depsTask() schedule.Task {
 		Time: "09:00", Enabled: true, CreatedBy: "assistant"}
 }
 
-// round runs task id the way the scheduler does and gives its conversation the turn that round started: what came
-// before (earlier), the prompt the hub sent, written now, then whatever the agent did (extra), ending with the
-// task_plan call being made. It returns the conversation's machine and id.
+// round runs task id the way the scheduler does and gives its conversation the turn that round started: what came before
+// (earlier), the prompt the hub sent, then whatever the agent did (extra), ending with task_plan. It returns the machine and id.
 func (g *grantFixture) round(id string, earlier []proto.Item, extra ...proto.Item) (string, string) {
 	g.t.Helper()
 	return g.roundAs(id, false, earlier, extra...)
@@ -970,7 +961,7 @@ func assessTodoRun(t *testing.T, s *Service, id string, change func()) (schedule
 // assessTodoBaseline runs task id's first linked check, which only sets the baseline the next one compares with.
 // checkAskedTwice runs todo's progress check until it found no progress twice and so asked the owner, and returns the
 // check and that decision.
-func checkAskedTwice(t *testing.T, s *Service, todo string) (schedule.Task, *acceptAsk) {
+func checkAskedTwice(t *testing.T, s *Service, todo string) (schedule.Task, *acceptance.Ask) {
 	t.Helper()
 	s.todoAskAfter = time.Nanosecond
 	task := todoProgressTask(todo)
@@ -1043,7 +1034,7 @@ func newTaskExecutionWaitService(t *testing.T, f *fakeHub, h Hub, assistantConfi
 		if err := os.WriteFile(file, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		c, err := readOwnConfig(file)
+		c, err := ownconfig.Read(file, maxSupervisionBatchMinutes)
 		if err != nil {
 			t.Fatal(err)
 		}

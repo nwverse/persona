@@ -6,6 +6,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
 
 // samePaneDir reports whether a pane's directory matches the session's recorded directory, allowing symlink spellings
@@ -57,12 +60,12 @@ func (n *Node) closeAfterExit(ctx context.Context, id string, st sessionState, b
 	if err != nil {
 		return false, err
 	}
-	busy := terminalChangedRefusal
+	busy := orca.TerminalChangedRefusal
 	// closeIt closes just this pane (herdr removes its parent tab only if it becomes empty), after quitting the agent in
 	// it when quit. Snapshot checks and close are separate calls, not an atomic engine claim.
 	closeIt := func(quit, saveTail bool) (bool, error) {
 		if saveTail {
-			if err := n.saveFinishedTerminalTail(ctx, hh, ref, id); err != nil {
+			if err := nodekit.SaveTerminalTail(ctx, hh, ref, id, n.dir, writeFileAtomic); err != nil {
 				if herdr.IsPaneNotFound(err) {
 					return n.herdrPaneGone(ctx, id, pane)
 				}
@@ -70,12 +73,12 @@ func (n *Node) closeAfterExit(ctx context.Context, id string, st sessionState, b
 			}
 		}
 		if quit {
-			gone, err := n.quitAgentInPane(ctx, pane, beforeClose)
-			if err != nil {
+			driver := termhost.NewPaneDriver(hh, ref)
+			if err := driver.Quit(ctx, beforeClose); err != nil {
+				if herdr.IsPaneNotFound(err) {
+					return n.herdrPaneGone(ctx, id, pane)
+				}
 				return false, err
-			}
-			if gone {
-				return n.herdrPaneGone(ctx, id, pane)
 			}
 		}
 		if beforeClose != nil {

@@ -1000,10 +1000,10 @@ fun JBadge(count: Int, modifier: Modifier = Modifier, text: String? = null) {
     ) { Text(label, style = PersonaTheme.type.micro.copy(fontWeight = FontWeight.Bold, fontSize = androidx.compose.ui.unit.TextUnit(11f, androidx.compose.ui.unit.TextUnitType.Sp), lineHeight = androidx.compose.ui.unit.TextUnit(14f, androidx.compose.ui.unit.TextUnitType.Sp)), color = palette.needsYou.onDot, maxLines = 1) }
 }
 
-/** A small static label such as "Draft", "Demo", "Read-only". */
+/** A small static label such as "Draft", "Demo", "Read-only", optionally led by a decorative [icon]. */
 @Composable
-fun JTag(text: String, modifier: Modifier = Modifier, status: Status? = null) =
-    JTagColored(text, modifier, status?.let { PersonaTheme.palette.status(it) })
+fun JTag(text: String, modifier: Modifier = Modifier, status: Status? = null, icon: PhIcon? = null) =
+    JTagColored(text, modifier, status?.let { PersonaTheme.palette.status(it) }, icon = icon)
 
 /**
  * A small label in a role colour ([Tone]): an extension's badge ("Valid", "Expiring soon"). [animated]: drawn again with another tone
@@ -1019,7 +1019,13 @@ fun JTag(text: String, hue: JHue, modifier: Modifier = Modifier, animated: Boole
     JTagColored(text, modifier, PersonaTheme.palette.hue(hue), animated)
 
 @Composable
-internal fun JTagColored(text: String, modifier: Modifier, tone: StatusColors?, animated: Boolean = false) {
+internal fun JTagColored(
+    text: String,
+    modifier: Modifier,
+    tone: StatusColors?,
+    animated: Boolean = false,
+    icon: PhIcon? = null,
+) {
     val palette = PersonaTheme.palette
     val shape = RoundedCornerShape(if (PersonaTheme.style == AppStyle.Board) 4.dp else 6.dp.corner)
     val style = PersonaTheme.type.micro.copy(fontWeight = FontWeight.SemiBold)
@@ -1029,7 +1035,23 @@ internal fun JTagColored(text: String, modifier: Modifier, tone: StatusColors?, 
         val spec: AnimationSpec<Color> = if (PersonaTheme.reduceMotion) snap() else tween(PersonaTheme.motion.standard)
         ink = animateColorAsState(ink, spec, label = "tag ink").value
         fill = animateColorAsState(fill, spec, label = "tag fill").value
-        Box(modifier.clip(shape).drawBehind { drawRect(fill) }.padding(TagPadding)) { JChangingText(text, style = style, color = ink) }
+        Row(
+            modifier.clip(shape).drawBehind { drawRect(fill) }.padding(TagPadding),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
+        ) {
+            icon?.let { JIcon(it, null, size = Tokens.Size.markXS, tint = ink, decorative = true) }
+            JChangingText(text, style = style, color = ink)
+        }
+    } else if (icon != null) {
+        Row(
+            modifier.clip(shape).background(fill).padding(TagPadding),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
+        ) {
+            JIcon(icon, null, size = Tokens.Size.markXS, tint = ink, decorative = true)
+            Text(text, style = style, color = ink, maxLines = 1, softWrap = false)
+        }
     } else Text(text, style = style, color = ink, maxLines = 1, modifier = modifier.clip(shape).background(fill).padding(TagPadding))
 }
 

@@ -1,7 +1,8 @@
 // Pure runtime projection for `core/conversation.task-tray` (#28869 Phase 8-2).
 // Projects both visibility and display order across the composer-top assistant task tray capsules.
 import type { PublicPlacements } from "../../lib/ui-placements-client";
-import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import { resolveRegionPlacements, type ReleasedRegionSpec } from "../../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../../lib/ui-placements-registry";
 import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
@@ -16,6 +17,7 @@ export const CONVERSATION_TASK_TRAY_REVIEW = "core/conversation.task-tray-review
 export const CONVERSATION_TASK_TRAY_FINISHED = "core/conversation.task-tray-finished" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_TASK_TRAY_WRAPUP = "core/conversation.task-tray-wrapup" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_TASK_TRAY_SUMMARY = "core/conversation.task-tray-summary" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_DECISION_REPLY_IMAGES = "core/conversation.decision-reply-images" satisfies WebUIPlacementEntryID;
 
 export const conversationTaskTrayPlacementBinding = {
   region: CONVERSATION_TASK_TRAY_REGION,
@@ -24,11 +26,12 @@ export const conversationTaskTrayPlacementBinding = {
     [CONVERSATION_TASK_TRAY_NEEDS]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [CONVERSATION_TASK_TRAY_RUNNING]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [CONVERSATION_TASK_TRAY_VERIFY]: { defaultVisibility: "pinned" as UIPlacementVisibility },
-    [CONVERSATION_TASK_TRAY_PARKED]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [CONVERSATION_TASK_TRAY_PARKED]: { defaultVisibility: "hidden" as UIPlacementVisibility },
     [CONVERSATION_TASK_TRAY_REVIEW]: { defaultVisibility: "pinned" as UIPlacementVisibility },
-    [CONVERSATION_TASK_TRAY_FINISHED]: { defaultVisibility: "pinned" as UIPlacementVisibility },
-    [CONVERSATION_TASK_TRAY_WRAPUP]: { defaultVisibility: "pinned" as UIPlacementVisibility },
-    [CONVERSATION_TASK_TRAY_SUMMARY]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [CONVERSATION_TASK_TRAY_FINISHED]: { defaultVisibility: "hidden" as UIPlacementVisibility },
+    [CONVERSATION_TASK_TRAY_WRAPUP]: { defaultVisibility: "hidden" as UIPlacementVisibility },
+    [CONVERSATION_TASK_TRAY_SUMMARY]: { defaultVisibility: "hidden" as UIPlacementVisibility },
+    [CONVERSATION_DECISION_REPLY_IMAGES]: { defaultVisibility: "hidden" as UIPlacementVisibility },
   },
 } as const;
 
@@ -72,61 +75,78 @@ export interface ProjectedConversationTaskTray {
   showBar: boolean;
   /** Visible task-tray capsules in projected display order (empty when `showBar` is false). */
   capsuleOrder: readonly TaskTrayCapsuleKey[];
+  /** Whether the inline image-picker button on decision custom replies is visible (`core/conversation.decision-reply-images`). */
+  showDecisionReplyImages: boolean;
 }
 
 export const DEFAULT_CONVERSATION_TASK_TRAY: ProjectedConversationTaskTray = {
   showBar: true,
-  capsuleOrder: BUNDLED_CAPSULE_ORDER,
+  capsuleOrder: BUNDLED_CAPSULE_ORDER.filter(
+    (key) => conversationTaskTrayPlacementBinding.entries[CAPSULE_TO_ID[key]].defaultVisibility !== "hidden",
+  ),
+  showDecisionReplyImages: false,
 };
+
+export function releasedConversationTaskTraySpec(): ReleasedRegionSpec<ConversationTaskTrayEntryID> {
+  return {
+    regionId: CONVERSATION_TASK_TRAY_REGION,
+    countRule: "none",
+    entries: (Object.entries(conversationTaskTrayPlacementBinding.entries) as [
+      ConversationTaskTrayEntryID,
+      { readonly defaultVisibility: UIPlacementVisibility },
+    ][]).map(([id, spec]) => ({ id, visibility: spec.defaultVisibility })),
+  };
+}
 
 export function projectConversationTaskTray(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): ProjectedConversationTaskTray {
   if (!placements) return DEFAULT_CONVERSATION_TASK_TRAY;
-  const bucket = projectUIPlacements(
-    placements.layout,
-    placements.recommendation,
-    webUIPlacementScope(formFactor),
-  ).find((item) => item.region_id === CONVERSATION_TASK_TRAY_REGION);
-  if (!bucket?.entries?.length) return DEFAULT_CONVERSATION_TASK_TRAY;
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedConversationTaskTraySpec());
+  if (!resolved.fromServerResolved && !resolved.hasBucket) return DEFAULT_CONVERSATION_TASK_TRAY;
 
   const visById = new Map<string, UIPlacementVisibility>();
   const presentCapsules: TaskTrayCapsuleKey[] = [];
-  for (const entry of bucket.entries) {
-    if (!entry.binding?.hosts.includes("web") || !entry.visibility) continue;
+  for (const entry of resolved.entries) {
     visById.set(entry.id, entry.visibility);
     const capsule = ID_TO_CAPSULE[entry.id];
     if (capsule) presentCapsules.push(capsule);
   }
 
   const showBar = visById.get(CONVERSATION_TASK_TRAY_BAR) !== "hidden";
-  if (!showBar) return { showBar: false, capsuleOrder: [] };
-
   const capsuleOrder: TaskTrayCapsuleKey[] = [];
-  const emitted = new Set<TaskTrayCapsuleKey>();
-  let cursor = 0;
-  for (const key of BUNDLED_CAPSULE_ORDER) {
-    const id = CAPSULE_TO_ID[key];
-    if (visById.has(id)) {
-      while (cursor < presentCapsules.length) {
-        const nextKey = presentCapsules[cursor++]!;
-        if (emitted.has(nextKey)) continue;
-        emitted.add(nextKey);
-        if (visById.get(CAPSULE_TO_ID[nextKey]) !== "hidden") capsuleOrder.push(nextKey);
-        break;
+  if (showBar) {
+    const shown = (key: TaskTrayCapsuleKey) => visById.get(CAPSULE_TO_ID[key]) !== "hidden";
+    const emitted = new Set<TaskTrayCapsuleKey>();
+    let cursor = 0;
+    for (const key of BUNDLED_CAPSULE_ORDER) {
+      const id = CAPSULE_TO_ID[key];
+      if (visById.has(id)) {
+        while (cursor < presentCapsules.length) {
+          const nextKey = presentCapsules[cursor++]!;
+          if (emitted.has(nextKey)) continue;
+          emitted.add(nextKey);
+          if (shown(nextKey)) capsuleOrder.push(nextKey);
+          break;
+        }
+      } else if (!emitted.has(key)) {
+        emitted.add(key);
+        if (conversationTaskTrayPlacementBinding.entries[id].defaultVisibility !== "hidden") capsuleOrder.push(key);
       }
-    } else if (!emitted.has(key)) {
-      emitted.add(key);
-      capsuleOrder.push(key);
     }
-  }
-  for (const nextKey of presentCapsules) {
-    if (!emitted.has(nextKey)) {
-      emitted.add(nextKey);
-      if (visById.get(CAPSULE_TO_ID[nextKey]) !== "hidden") capsuleOrder.push(nextKey);
+    for (const nextKey of presentCapsules) {
+      if (!emitted.has(nextKey)) {
+        emitted.add(nextKey);
+        if (shown(nextKey)) capsuleOrder.push(nextKey);
+      }
     }
   }
 
-  return { showBar: true, capsuleOrder };
+  // The task tray has no More/overflow menu on Web, so region limits never drop capsules.
+  return {
+    showBar,
+    capsuleOrder,
+    showDecisionReplyImages: visById.get(CONVERSATION_DECISION_REPLY_IMAGES) !== "hidden",
+  };
 }

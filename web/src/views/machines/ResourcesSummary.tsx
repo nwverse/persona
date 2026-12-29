@@ -6,10 +6,12 @@
 // offline; a press opens that computer). Subscription quotas: each account's windows left, in their tones, a reset time
 // only on the ones running low (below the alert level). Each card's title goes to its section below. In the Machines page's chunk; its styles are
 // in ResourcesSummary.css (utility classes new to the app would land on every first screen).
-import { useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatNumber, t } from "../../i18n";
+import { connectionTimedOut } from "../../lib/connection-failure";
 import { formatRpm, formatTps, useLiveRate } from "../../lib/live-rate";
 import { level, memPercent, usedOfTotal, type Level } from "../../lib/machine-detail";
+import { useShownManager } from "../../lib/manager-choice";
 import { useUsageAlertAt } from "../../lib/sidebar-usage";
 import { addTokens, formatTokens, hitRate, totalTokens, type UsageTokens } from "../../lib/tokens";
 import type { Machine, MachineMetrics } from "../../lib/types";
@@ -17,7 +19,7 @@ import { fetchUsageHours, type UsageHours } from "../../lib/usage-history";
 import {
   canonicalUsageProvider,
   isBalanceAccount,
-  liveAccounts,
+  displayUsageAccounts,
   protectReserve,
   remainingPercent,
   remainingTone,
@@ -75,16 +77,34 @@ function CardTitle({ title, section, onSection, end }: { title: string; section:
 /** The last week by the hour with today's pace, read when the page opens, when it comes back to the front and each
  *  minute while it is in front (the hub's sums move as the computers report). */
 function useHours(): UsageHours | null {
-  const [hours, setHours] = useState<UsageHours | null>(null);
+  const manager = useShownManager();
+  const [loaded, setLoaded] = useState<{ manager: string; hours: UsageHours } | null>(null);
+  const generation = useRef(0);
   useEffect(() => {
     let live = true;
-    const stop = visiblePoll(() => fetchUsageHours(7).then((h) => live && setHours(h), () => {}), 60_000, documentPage);
+    let activeController: AbortController | null = null;
+    setLoaded((cur) => (cur?.manager === manager ? cur : null));
+    const stop = visiblePoll(() => {
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      const req = ++generation.current;
+      return fetchUsageHours(7, controller.signal).then(
+        (h) => {
+          if (live && !controller.signal.aborted && req === generation.current) {
+            setLoaded({ manager, hours: h });
+          }
+        },
+        () => {},
+      );
+    }, 60_000, documentPage);
     return () => {
       live = false;
+      activeController?.abort();
       stop();
     };
-  }, []);
-  return hours;
+  }, [manager]);
+  return loaded?.manager === manager ? loaded.hours : null;
 }
 
 /** Today's tokens on each computer's card, added up: the count before the hours come (and from a hub without them). */
@@ -336,7 +356,7 @@ interface Exception {
   id: string;
   name: string;
   detail: string;
-  level: Level | "offline";
+  level: Level | "offline" | "timeout";
 }
 
 /** The online computers' CPU (each weighted by its cores) and memory (used of total, together), and the computers to
@@ -350,7 +370,7 @@ export function fleetOf(machines: Machine[], metrics?: MachineMetrics[]) {
   const exceptions: Exception[] = [];
   for (const m of machines) {
     if (!m.online) {
-      exceptions.push({ id: m.id, name: m.name, detail: "", level: "offline" });
+      exceptions.push({ id: m.id, name: m.name, detail: "", level: connectionTimedOut(m) ? "timeout" : "offline" });
       continue;
     }
     const x = metrics?.find((v) => v.machine_id === m.id);
@@ -389,7 +409,7 @@ export function fleetOf(machines: Machine[], metrics?: MachineMetrics[]) {
   };
 }
 const rank = (l: Exception["level"]) => (l === "critical" ? 0 : l === "warning" ? 1 : 2);
-const LEVEL_COLOR: Record<Exception["level"], string> = { critical: "var(--red)", warning: "var(--orange)", offline: "var(--ink-3)", normal: "var(--ink-3)" };
+const LEVEL_COLOR: Record<Exception["level"], string> = { critical: "var(--red)", warning: "var(--orange)", offline: "var(--ink-3)", timeout: "var(--orange)", normal: "var(--ink-3)" };
 
 function ComputersCard({ machines, metrics, onSection, onMachine }: { machines: Machine[]; metrics?: MachineMetrics[]; onSection: (s: ResourcesSection) => void; onMachine: (id: string) => void }) {
   const f = fleetOf(machines, metrics);
@@ -427,7 +447,7 @@ function ComputersCard({ machines, metrics, onSection, onMachine }: { machines: 
               <span className={e.level === "offline" ? "text-ink-3" : "text-ink"}>{e.name}</span>
               {e.detail && <span className="rs-meta rs-flag-detail">{e.detail}</span>}
               <span className="rs-flag-end" style={{ color: LEVEL_COLOR[e.level] }}>
-                {t(e.level === "offline" ? "machines.res_offline" : e.level === "critical" ? "machines.res_busy" : "machines.res_high")}
+                {t(e.level === "timeout" ? "node-health.timeout_title" : e.level === "offline" ? "machines.res_offline" : e.level === "critical" ? "machines.res_busy" : "machines.res_high")}
               </span>
             </button>
           ))}
@@ -450,7 +470,8 @@ function useQuotaAccounts(): UsageAccount[] {
   }, []);
   return useMemo(
     () =>
-      liveAccounts(stored, now)
+      // A quota deadline can wake the store between the regular 30-second ticks.
+      displayUsageAccounts(stored, Math.max(now, Date.now()))
         .filter((a) => a.windows.length > 0 || isBalanceAccount(a) || Boolean(a.headline?.trim() || a.notice?.trim()))
         .sort((a, b) => tightestRemaining(a).headroom - tightestRemaining(b).headroom),
     [stored, now],

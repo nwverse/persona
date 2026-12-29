@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
@@ -52,6 +53,7 @@ const (
 	ReasonUnknown          = "unknown"
 	ReasonBlocked          = "blocked"
 	ReasonStateUnavailable = "state_unavailable"
+	ReasonVisitorSession   = "visitor_switch_unsupported"
 )
 
 // ConversationSwitchItem is one conversation's switch in a batch: its before-image, its target and how it went.
@@ -118,24 +120,37 @@ type ConversationSwitchState struct {
 
 // ConversationSwitchReport is what the tool and the routes answer for a batch or a preview.
 type ConversationSwitchReport struct {
-	BatchID   string                   `json:"batch_id,omitempty"`
-	Preview   bool                     `json:"preview,omitempty"`
-	RestoreOf string                   `json:"restore_of,omitempty"`
-	Settled   bool                     `json:"settled"`
-	Note      string                   `json:"note,omitempty"`
-	Items     []ConversationSwitchItem `json:"items"`
+	BatchID         string                   `json:"batch_id,omitempty"`
+	Preview         bool                     `json:"preview,omitempty"`
+	RestoreOf       string                   `json:"restore_of,omitempty"`
+	Settled         bool                     `json:"settled"`
+	SkippedVisitors int                      `json:"skipped_visitors,omitempty"`
+	Note            string                   `json:"note,omitempty"`
+	Items           []ConversationSwitchItem `json:"items"`
 }
 
 type conversationSwitchBook struct {
-	mu        sync.Mutex
-	writes    uint64
-	starting  map[string]bool
-	scheduled bool
-	idle      bool
+	mu         sync.Mutex
+	writes     uint64
+	commitSeq  uint64
+	appliedSeq uint64
+	starting   map[string]bool
+	pending    map[string]bool
+	warmed     bool
+	scheduled  bool
+	idle       bool
 	// due: when a usage-limit fallback next needs a look though nothing is under way (its restore); zero: none.
 	due                 time.Time
 	autoFresh           segmentrotate.Book
 	machineFallbackRate machineFallbackRateLimiter
+}
+
+func (b *conversationSwitchBook) nextCommitSeq() uint64 {
+	b.mu.Lock()
+	b.commitSeq++
+	seq := b.commitSeq
+	b.mu.Unlock()
+	return seq
 }
 
 // Cover the gap from observing no receipt to starting the operation. A
@@ -165,22 +180,137 @@ func (b *conversationSwitchBook) revision() uint64 {
 	return b.writes
 }
 
-// remember caches only scheduling hints. A slow read cannot put newer work to
-// sleep. Overlapping commits may return out of order, so let the next wake read
-// the durable state if another write finished during this one.
-func (b *conversationSwitchBook) remember(start uint64, state ConversationSwitchState, wrote bool) {
-	idle := conversationSwitchStateIdle(state) && !limitFallbackPending(state)
-	due := limitFallbackDue(state)
+func explicitPendingConversations(state ConversationSwitchState) map[string]bool {
+	var out map[string]bool
+	for _, batch := range state.Batches {
+		if batch.Fallback != nil || batch.MachineFallback != nil || batch.AutoFresh != nil || batch.FirstTurn {
+			continue
+		}
+		for _, item := range batch.Items {
+			if item.FreshSegment || !item.pending() || item.ConversationID == "" {
+				continue
+			}
+			if out == nil {
+				out = make(map[string]bool)
+			}
+			out[item.ConversationID] = true
+		}
+	}
+	return out
+}
+
+func pendingDiffRemoved(prev, next map[string]bool) []string {
+	if len(prev) == 0 {
+		return nil
+	}
+	var removed []string
+	for id := range prev {
+		if !next[id] {
+			removed = append(removed, id)
+		}
+	}
+	return removed
+}
+
+// syncLoadedPending updates the in-memory pending set from a fresh Load snapshot before
+// Advance runs (e.g. cold start after restart), without overwriting any concurrent write.
+func (b *conversationSwitchBook) syncLoadedPending(start uint64, state ConversationSwitchState) []string {
+	pending := explicitPendingConversations(state)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.writes == start {
-		b.idle, b.due = idle, due
-	} else if wrote {
-		b.idle = false
+	if b.writes != start {
+		return nil
 	}
+	removed := pendingDiffRemoved(b.pending, pending)
+	b.pending = pending
+	b.warmed = true
+	return removed
+}
+
+// remember caches only scheduling hints. A slow read cannot put newer work to
+// sleep. Overlapping commits use their monotonic commitSeq (assigned inside
+// store.UpdateSetting) so a delayed older commit never resurrects a settled ID.
+func (b *conversationSwitchBook) remember(start, commitSeq uint64, state ConversationSwitchState, wrote bool) (cleared []string, resync bool) {
+	idle := conversationSwitchStateIdle(state) && !limitFallbackPending(state)
+	due := limitFallbackDue(state)
+	pending := explicitPendingConversations(state)
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if wrote {
+		if commitSeq == 0 || commitSeq > b.appliedSeq {
+			cleared = pendingDiffRemoved(b.pending, pending)
+			b.pending = pending
+			if commitSeq > b.appliedSeq {
+				b.appliedSeq = commitSeq
+			}
+			b.warmed = true
+		} else {
+			resync = true
+		}
+		if b.writes == start {
+			b.idle, b.due = idle, due
+		} else {
+			b.idle = false
+		}
 		b.writes++
+		return cleared, resync
 	}
+	if b.writes == start {
+		cleared = pendingDiffRemoved(b.pending, pending)
+		b.idle, b.due, b.pending, b.warmed = idle, due, pending, true
+	}
+	return cleared, false
+}
+
+func (c *Component) notifyPendingCleared(ctx context.Context, ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	h, ok := c.host.(pendingClearedHost)
+	if !ok {
+		return
+	}
+	for _, id := range ids {
+		h.PendingBatchCleared(ctx, id)
+	}
+}
+
+// Warm loads durable switch batches once at startup so HasPendingBatch reflects
+// pre-existing queued explicit switches before the first supervision or relay drain.
+func (c *Component) Warm(ctx context.Context) {
+	if c == nil {
+		return
+	}
+	book := &c.conversationSwitches
+	start := book.revision()
+	state, _, err := c.Load(ctx)
+	if err != nil {
+		return
+	}
+	book.syncLoadedPending(start, state)
+}
+
+// HasPendingBatch reports whether conversation id currently has an unsettled explicit
+// (non-fallback, non-rotation, non-fresh-segment) switch batch waiting to run.
+func (c *Component) HasPendingBatch(id string) bool {
+	if c == nil || id == "" {
+		return false
+	}
+	b := &c.conversationSwitches
+	b.mu.Lock()
+	ok := b.pending[id]
+	b.mu.Unlock()
+	return ok
+}
+
+// YieldsToPendingBatch reports whether conversation id has an unsettled explicit switch
+// batch and wakes the switch runner so it advances ahead of background relay drains.
+func (c *Component) YieldsToPendingBatch(id string) bool {
+	if !c.HasPendingBatch(id) {
+		return false
+	}
+	c.Wake()
+	return true
 }
 
 // Rotations is the idle fresh_segment rotation's book: its cooldowns and backoffs, its clock and its policy
@@ -399,6 +529,22 @@ func (s *Component) PlanItem(ctx context.Context, state ConversationSwitchState,
 	return s.planItem(ctx, state, s.host.ConversationSwitch(), machine, id, target, freshSegment, require, resolve)
 }
 
+func visitorSwitchNeedsNewSegmentOrLauncher(decl models.ExecDecl, before, target models.ConversationExecution, freshSegment bool) bool {
+	if freshSegment {
+		return true
+	}
+	if target.Machine != "" && before.Machine != "" && target.Machine != before.Machine {
+		return true
+	}
+	if target.Launcher != "" && before.Launcher != "" && target.Launcher != before.Launcher {
+		return true
+	}
+	if target.Launcher != "" && decl.ClassifySwitch(before, decl.NormalExecution(target)) == models.SwitchHandoff {
+		return true
+	}
+	return false
+}
+
 func (s *Component) planItem(ctx context.Context, state ConversationSwitchState, switches ConversationSwitch, machine, id string, target models.ConversationExecution, freshSegment bool, require *models.ConversationExecution, resolve Resolver) ConversationSwitchItem {
 	item := ConversationSwitchItem{Machine: machine, ConversationID: id, Target: target, FreshSegment: freshSegment}
 	refuse := func(reason string) ConversationSwitchItem {
@@ -429,6 +575,10 @@ func (s *Component) planItem(ctx context.Context, state ConversationSwitchState,
 		// advanceLogicalConversation inherits the source permission mode when omitted;
 		// record that same effective mode so restore_batch_id's fence matches the prepared segment.
 		item.Target.PermissionMode = cmp.Or(item.Target.PermissionMode, item.Before.PermissionMode)
+	}
+	if source.Visitor() && visitorSwitchNeedsNewSegmentOrLauncher(s.host.Models().ExecDecl(ctx), item.Before, item.Target, item.FreshSegment) {
+		item.Outcome, item.Code, item.Reason = Refused, ReasonVisitorSession, s.host.Refusal(ctx, ReasonVisitorSession).Error()
+		return item
 	}
 	if source.pending.id != "" {
 		return refuse("another logical switch is still running")
@@ -610,6 +760,16 @@ func ActionableItems(items []ConversationSwitchItem) int {
 	return n
 }
 
+func skippedVisitorCount(items []ConversationSwitchItem) int {
+	n := 0
+	for _, item := range items {
+		if item.Outcome == Refused && item.Code == ReasonVisitorSession {
+			n++
+		}
+	}
+	return n
+}
+
 func conversationSwitchSummary(items []ConversationSwitchItem, a ConversationsSwitchArgs) string {
 	lines := make([]string, 0, len(items))
 	for _, item := range items {
@@ -620,6 +780,9 @@ func conversationSwitchSummary(items []ConversationSwitchItem, a ConversationsSw
 				lines = append(lines, fmt.Sprintf("%s · %s → %s/%s", item.Machine, item.ConversationID, item.Target.Launcher, cmp.Or(item.Target.Model, "launcher default")))
 			}
 		}
+	}
+	if skipped := skippedVisitorCount(items); skipped > 0 {
+		lines = append(lines, fmt.Sprintf("Skipped %d visitor session(s) (visitor sessions cannot switch launchers).", skipped))
 	}
 	if a.RestoreBatchID != "" {
 		return "Restore batch " + a.RestoreBatchID + "\n\n" + strings.Join(lines, "\n")
@@ -820,15 +983,22 @@ func (item ConversationSwitchItem) EpochAfter() int64 {
 	return item.ExpectedEpoch + 1
 }
 
-func conversationSwitchReportNote(batchID string, preview, settled bool, items []ConversationSwitchItem) string {
+func conversationSwitchReportNote(batchID string, preview, settled bool, items []ConversationSwitchItem, skippedVisitors int) string {
 	if preview {
+		if skippedVisitors > 0 {
+			return fmt.Sprintf("Skipped %d visitor session(s) (visitor sessions cannot switch launchers).", skippedVisitors)
+		}
 		return ""
+	}
+	skipSuffix := ""
+	if skippedVisitors > 0 {
+		skipSuffix = fmt.Sprintf(" Skipped %d visitor session(s) (visitor sessions cannot switch launchers).", skippedVisitors)
 	}
 	if !settled {
 		if batchID != "" {
-			return fmt.Sprintf("Switch is still in progress (settled: false). If this conversation is queued, finish this turn. Check batch_id %q for settled: true before confirming completion.", batchID)
+			return fmt.Sprintf("Switch is still in progress (settled: false). If this conversation is queued, finish this turn. Check batch_id %q for settled: true before confirming completion.%s", batchID, skipSuffix)
 		}
-		return "Switch is still in progress (settled: false). Switching or queued items are not complete yet."
+		return "Switch is still in progress (settled: false). Switching or queued items are not complete yet." + skipSuffix
 	}
 	switched, refused := 0, 0
 	for _, item := range items {
@@ -840,8 +1010,15 @@ func conversationSwitchReportNote(batchID string, preview, settled bool, items [
 		}
 	}
 	switch {
+	case refused > 0 && switched == 0 && skippedVisitors > 0:
+		if len(items) == 1 && items[0].Reason != "" {
+			return items[0].Reason
+		}
+		return fmt.Sprintf("Skipped %d visitor session(s); no conversations switched (visitor sessions cannot switch launchers).", skippedVisitors)
 	case refused > 0 && switched == 0:
 		return "Switch settled with no conversations switched; check each item's reason."
+	case refused > 0 && skippedVisitors > 0:
+		return fmt.Sprintf("Switch settled with partial results: skipped %d visitor session(s) (visitor sessions cannot switch launchers); check each item's outcome and reason.", skippedVisitors)
 	case refused > 0:
 		return "Switch settled with partial results; check each item's outcome and reason."
 	default:
@@ -867,13 +1044,15 @@ func newConversationSwitchReport(batchID, restoreOf string, preview bool, items 
 		}
 	}
 	settled := ItemsSettled(out)
+	skippedVisitors := skippedVisitorCount(out)
 	return ConversationSwitchReport{
-		BatchID:   batchID,
-		Preview:   preview,
-		RestoreOf: restoreOf,
-		Settled:   settled,
-		Note:      conversationSwitchReportNote(batchID, preview, settled, out),
-		Items:     out,
+		BatchID:         batchID,
+		Preview:         preview,
+		RestoreOf:       restoreOf,
+		Settled:         settled,
+		SkippedVisitors: skippedVisitors,
+		Note:            conversationSwitchReportNote(batchID, preview, settled, out, skippedVisitors),
+		Items:           out,
 	}
 }
 
@@ -981,7 +1160,11 @@ func (c *Component) executeConversationSwitches(ctx context.Context, a Conversat
 		return ConversationSwitchReport{}, "", err
 	}
 	if err := c.Advance(ctx, &state); err != nil {
-		return ConversationSwitchReport{}, "", err
+		saved := state.batch(batch.ID)
+		if saved == nil {
+			saved = &batch
+		}
+		return makeConversationSwitchReport(*saved, false), "", err
 	}
 	saved := state.batch(batch.ID)
 	if saved == nil {
@@ -1038,8 +1221,12 @@ func writeConversationSwitchError(w http.ResponseWriter, err error) {
 }
 
 // Routes serves a batch's start (POST /api/v1/assistant/conversation-switches) and its status.
-func (c *Component) Routes() {
-	c.host.Handle("POST /api/v1/assistant/conversation-switches", func(w http.ResponseWriter, r *http.Request) {
+func (c *Component) Routes() { c.RoutesOn(c.host) }
+
+// RoutesOn registers the batch routes through r. Production supplies the kernel-backed route port; component tests
+// supply their fake Host.
+func (c *Component) RoutesOn(routes platform.Routes) {
+	routes.Handle("POST /api/v1/assistant/conversation-switches", func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
 			apierr.Write(w, 403, i18n.Err("assistant-model_pick.err_role"))
 			return
@@ -1095,7 +1282,7 @@ func (c *Component) Routes() {
 		}
 		apierr.WriteJSON(w, report)
 	})
-	c.host.Handle("GET /api/v1/assistant/conversation-switches/{batch}", func(w http.ResponseWriter, r *http.Request) {
+	routes.Handle("GET /api/v1/assistant/conversation-switches/{batch}", func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
 			apierr.Write(w, 403, i18n.Err("assistant-model_pick.err_role"))
 			return

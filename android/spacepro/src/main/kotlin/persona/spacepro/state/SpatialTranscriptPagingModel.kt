@@ -246,11 +246,8 @@ object SpatialTranscriptPagingModel {
         return null
     }
 
-    internal fun fullItemUnavailableMessage(languageTag: String): String = when {
-        languageTag.startsWith("zh", ignoreCase = true) -> "暂未能获取完整消息，请重试。"
-        languageTag.startsWith("ja", ignoreCase = true) -> "全文を取得できませんでした。もう一度お試しください。"
-        else -> "Full message is currently unavailable. Please retry."
-    }
+    /** Expand-error marker for a response that is still truncated; the UI shows it from string resources. */
+    internal const val FULL_ITEM_UNAVAILABLE = "full_item_unavailable"
 
     private fun cleanResolvedExpandErrors(
         errors: Map<String, String>,
@@ -301,6 +298,7 @@ internal class SpatialUnreadTailTracker {
     private var trackedSession: SessionKey? = null
     private var lastSeenTailId: String? = null
     private val seenRowIds = HashSet<String>()
+    private var emptyProjection: Boolean = false
     var unreadCount: Int = 0
         private set
 
@@ -308,6 +306,7 @@ internal class SpatialUnreadTailTracker {
         trackedSession = sessionKey
         unreadCount = 0
         seenRowIds.clear()
+        emptyProjection = rows.isEmpty()
         var lastCommittedId: String? = null
         for (row in rows) {
             val isOptimistic = row is TranscriptRow.MessageRow && row.optimisticStatus != null
@@ -329,6 +328,14 @@ internal class SpatialUnreadTailTracker {
             return 0
         }
         if (isPinnedToBottom) {
+            reset(sessionKey, rows)
+            return 0
+        }
+        // Transitioning from an empty initial projection (before first /items load arrived) into
+        // the initial transcript population establishes the baseline anchor without counting the
+        // loaded history as unread; sessions that already displayed optimistic rows still count
+        // the first arriving assistant reply cleanly.
+        if (emptyProjection) {
             reset(sessionKey, rows)
             return 0
         }

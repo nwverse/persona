@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/agentwait"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"strings"
 	"testing"
@@ -21,7 +23,6 @@ func inlineItems(id string, at time.Time) []proto.Item {
 }
 
 func TestAgentWaitFinalRecheckCatchesReplyArrivingAtDeadline(t *testing.T) {
-	shortInlinePoll(t)
 	s, f := newTaskService(t)
 	now := time.Now()
 	const wait = 40 * time.Millisecond
@@ -37,7 +38,7 @@ func TestAgentWaitFinalRecheckCatchesReplyArrivingAtDeadline(t *testing.T) {
 		f.sessions["box"][0].UpdatedAt = now.Add(time.Second)
 		return map[string]any{"items": inlineItems("mine", now)}, nil
 	})
-	got := s.waitAgentReply(context.Background(), "Sent.", "mine", wait, fixedWaitTarget("box", "s1"))
+	got, _ := agentwait.Wait(context.Background(), s, "Sent.", "mine", wait, time.Millisecond, agentwait.FixedTarget("box", "s1"), questionSummary)
 	if !strings.Contains(got, "sample checked") || strings.Contains(got, `"state":"timeout"`) {
 		t.Fatalf("final recheck must return the arrived reply, got: %s", got)
 	}
@@ -47,12 +48,11 @@ func TestAgentWaitFinalRecheckCatchesReplyArrivingAtDeadline(t *testing.T) {
 }
 
 func TestAgentWaitFinalRecheckStillTimesOutWithoutReply(t *testing.T) {
-	shortInlinePoll(t)
 	s, f := newTaskService(t)
 	now := time.Now()
 	f.sessions["box"] = []proto.Session{{SessionID: "s1", Status: proto.StatusWorking, UpdatedAt: now}}
 	f.items = inlineItems("mine", now)[:2]
-	got := s.waitAgentReply(context.Background(), "Sent.", "mine", 20*time.Millisecond, fixedWaitTarget("box", "s1"))
+	got, _ := agentwait.Wait(context.Background(), s, "Sent.", "mine", 20*time.Millisecond, time.Millisecond, agentwait.FixedTarget("box", "s1"), questionSummary)
 	if !strings.Contains(got, `"state":"timeout"`) || strings.Contains(got, "sample checked") {
 		t.Fatalf("a never-completing reply must still time out, got: %s", got)
 	}
@@ -67,7 +67,7 @@ func TestAgentWaitQuestion(t *testing.T) {
 		t.Fatal("interactions.list must never be forwarded to a node")
 		return nil, nil
 	}}
-	got := s.waitAgentReply(context.Background(), "Sent.", "mine", time.Second, fixedWaitTarget("box", "s1"))
+	got, _ := agentwait.Wait(context.Background(), s, "Sent.", "mine", time.Second, agentwait.PollInterval, agentwait.FixedTarget("box", "s1"), questionSummary)
 	if !strings.Contains(got, `"state":"question"`) || !strings.Contains(got, `"interaction_id":"question1"`) || !strings.Contains(got, "Sample A or B?") {
 		t.Fatal(got)
 	}
@@ -91,7 +91,7 @@ func TestAgentWaitTimeoutCancellationAndUnavailable(t *testing.T) {
 				// The failed read decides at once; a deadline that could pass before the first read would make it a timeout.
 				f.itemsFail, wait = 1, time.Minute
 			}
-			got := s.waitAgentReply(ctx, "Queued receipt.", "mine", wait, fixedWaitTarget("box", "s1"))
+			got, _ := agentwait.Wait(ctx, s, "Queued receipt.", "mine", wait, agentwait.PollInterval, agentwait.FixedTarget("box", "s1"), questionSummary)
 			if !strings.HasPrefix(got, "Queued receipt.") || !strings.Contains(got, `"state":"`+state+`"`) || strings.Contains(got, "old answer") {
 				t.Fatal(got)
 			}
@@ -115,7 +115,7 @@ func TestAgentWaitKeepsAReplyReadAtTheDeadline(t *testing.T) {
 		}
 		return map[string]any{"items": inlineItems("mine", now)}, nil
 	})
-	got := s.waitAgentReply(context.Background(), "Sent.", "mine", wait, fixedWaitTarget("box", "s1"))
+	got, _ := agentwait.Wait(context.Background(), s, "Sent.", "mine", wait, agentwait.PollInterval, agentwait.FixedTarget("box", "s1"), questionSummary)
 	if !strings.Contains(got, "sample checked") || strings.Contains(got, `"state":"timeout"`) {
 		t.Fatal(got)
 	}
@@ -160,14 +160,7 @@ func TestAgentStartInlineReply(t *testing.T) {
 	}
 }
 
-func shortInlinePoll(t *testing.T) {
-	t.Helper()
-	old := agentWaitPoll
-	agentWaitPoll = time.Millisecond
-	t.Cleanup(func() { agentWaitPoll = old })
-}
 func TestAgentSendWaitsForItsQueuedInput(t *testing.T) {
-	shortInlinePoll(t)
 	s, f := newTaskService(t)
 	now := time.Now()
 	id := ""
@@ -206,7 +199,6 @@ func TestAgentSendWaitsForItsQueuedInput(t *testing.T) {
 	t.Logf("synthetic delivery feedback=%s; result=%s", delivered.Sub(before), ended.Sub(before))
 }
 func TestTaskPlanSingleInlineAndApprovalReturn(t *testing.T) {
-	shortInlinePoll(t)
 	for _, readonly := range []bool{true, false} {
 		t.Run(map[bool]string{true: "read-only", false: "approval"}[readonly], func(t *testing.T) {
 			s, f := newTaskService(t)
@@ -243,7 +235,6 @@ func TestTaskPlanSingleInlineAndApprovalReturn(t *testing.T) {
 }
 
 func TestAgentWaitRejectsOldAndLaterQuestions(t *testing.T) {
-	shortInlinePoll(t)
 	for _, tc := range []string{"queued input not seen", "old card", "later input", "private"} {
 		t.Run(tc, func(t *testing.T) {
 			s, f := newTaskService(t)
@@ -266,7 +257,7 @@ func TestAgentWaitRejectsOldAndLaterQuestions(t *testing.T) {
 				t.Fatal("interactions.list must never be forwarded to a node")
 				return nil, nil
 			}}
-			got := s.waitAgentReply(context.Background(), "Sent.", "mine", 2*time.Millisecond, fixedWaitTarget("box", "s1"))
+			got, _ := agentwait.Wait(context.Background(), s, "Sent.", "mine", 2*time.Millisecond, time.Millisecond, agentwait.FixedTarget("box", "s1"), questionSummary)
 			if !strings.Contains(got, `"state":"timeout"`) || strings.Contains(got, "Question?") {
 				t.Fatal(got)
 			}
@@ -283,9 +274,8 @@ func TestLocalFleetDeviceCallInteractionsListByMachine(t *testing.T) {
 		{ID: "ix-box", MachineID: "box", SessionID: "s2", Kind: proto.IxQuestion, CreatedAt: now.Add(time.Millisecond)},
 		{ID: "ix-global", SessionID: "s3", Kind: proto.IxPermission, CreatedAt: now.Add(2 * time.Millisecond)},
 	} {
-		putPending(ft.s, &pending{ix: ix, done: make(chan proto.Resolution, 1)})
+		pendCard(ft.s, cardbooktest.Card{Ix: ix})
 	}
-
 	readIDs := func(device string) []string {
 		t.Helper()
 		raw, handled, err := ft.s.localFleetDeviceCall(context.Background(), DeviceCall{Device: device, Method: DeviceInteractionsList})
@@ -320,7 +310,6 @@ func TestLocalFleetDeviceCallInteractionsListByMachine(t *testing.T) {
 }
 
 func TestAgentWaitQuestionUsesFleetLocalHandler(t *testing.T) {
-	shortInlinePoll(t)
 	ft := newFleetTestNoStore(t)
 	now := time.Now().UTC()
 	sess := []proto.Session{{MachineID: "mac", SessionID: "s1", Status: proto.StatusBlocked, UpdatedAt: now}}
@@ -331,14 +320,13 @@ func TestAgentWaitQuestionUsesFleetLocalHandler(t *testing.T) {
 		t.Fatal("interactions.list must never reach the node")
 		return nil, nil
 	}}
-	putPending(ft.s, &pending{
-		ix: proto.Interaction{
+	pendCard(ft.s, cardbooktest.Card{
+		Ix: proto.Interaction{
 			ID: "ix-live-q", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion, CreatedAt: now,
 			Questions: []proto.Question{{Question: "Proceed with option A?"}},
 		},
-		done: make(chan proto.Resolution, 1),
 	})
-	got := ft.s.waitAgentReply(context.Background(), "Sent.", "mine", 50*time.Millisecond, fixedWaitTarget("mac", "s1"))
+	got, _ := agentwait.Wait(context.Background(), ft.s, "Sent.", "mine", 50*time.Millisecond, time.Millisecond, agentwait.FixedTarget("mac", "s1"), questionSummary)
 	if !strings.Contains(got, `"state":"question"`) || !strings.Contains(got, `"interaction_id":"ix-live-q"`) || !strings.Contains(got, "Proceed with option A?") {
 		t.Fatalf("waitAgentReply through fleet local handler = %s", got)
 	}
@@ -399,7 +387,6 @@ func TestAgentResumeInlineCorrelatesItsInput(t *testing.T) {
 }
 
 func TestTaskPlanInlineReportsDispatchFailure(t *testing.T) {
-	shortInlinePoll(t)
 	s, f := newTaskService(t)
 	f.failStart = errors.New("synthetic launch refused")
 	var args map[string]any

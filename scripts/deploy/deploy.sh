@@ -8,6 +8,8 @@
 # --fast-web (or PERSONA_DEPLOY_WEB_SCRIPT=build:development) skips test type checks, Brotli and size budgets.
 # Without it, web and full hub deploys use the release build (npm run build).
 # --skip-web (or PERSONA_DEPLOY_SKIP_WEB=1) skips building and uploading the web client during a hub deploy.
+# --reuse-dist (or PERSONA_DEPLOY_REUSE_DIST=1) reuses an existing web/dist/index.html instead of running npm run build
+# and skips the web offset/source-map preparation; the file must already exist.
 # --go-jobs N or --go-jobs=N (or PERSONA_DEPLOY_GO_JOBS) sets concurrent go build jobs (default: 5; 1 for serial).
 # --allow-client-incompat (or PERSONA_DEPLOY_ALLOW_CLIENT_INCOMPAT=1) passes --allow-client-incompat to the Hub's
 # staged `personad upgrade check` and blue-green `hub switch`: deploy proceeds even when registered phones/apps are
@@ -51,6 +53,7 @@ ALL_PLATFORMS=("${PLATFORMS[@]}" "${WINDOWS_PLATFORMS[@]}")
 platform_filter=${PERSONA_DEPLOY_PLATFORMS:-}
 web_script=${PERSONA_DEPLOY_WEB_SCRIPT:-build}
 skip_web=${PERSONA_DEPLOY_SKIP_WEB:-0}
+reuse_dist=${PERSONA_DEPLOY_REUSE_DIST:-0}
 go_jobs=${PERSONA_DEPLOY_GO_JOBS:-5}
 allow_client_incompat=${PERSONA_DEPLOY_ALLOW_CLIENT_INCOMPAT:-0}
 invalid_platform() {
@@ -62,6 +65,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --fast-web) web_script=build:development ;;
     --skip-web) skip_web=1 ;;
+    --reuse-dist) reuse_dist=1 ;;
     --allow-client-incompat) allow_client_incompat=1 ;;
     --go-jobs)
       [ $# -ge 2 ] || { echo "--go-jobs needs a value" >&2; exit 2; }
@@ -91,6 +95,11 @@ case "$skip_web" in
   "" | 0) skip_web=0 ;;
   1) ;;
   *) echo "PERSONA_DEPLOY_SKIP_WEB must be 0 or 1" >&2; exit 2 ;;
+esac
+case "$reuse_dist" in
+  "" | 0) reuse_dist=0 ;;
+  1) ;;
+  *) echo "PERSONA_DEPLOY_REUSE_DIST must be 0 or 1" >&2; exit 2 ;;
 esac
 case "$allow_client_incompat" in
   "" | 0) allow_client_incompat=0 ;;
@@ -199,6 +208,13 @@ web_deps() {
 # nothing is installed, and its output is printed (the prebuild privacy scan prints its hits on stdout).
 build_web() {
   [ -f ../web/package.json ] || return 0
+  if [ "$reuse_dist" = 1 ]; then
+    if [ ! -f ../web/dist/index.html ]; then
+      echo "deploy: --reuse-dist requires an existing web/dist/index.html; run the web build first (or omit --reuse-dist)" >&2
+      exit 2
+    fi
+    return 0
+  fi
   (cd ../web && web_deps && PERSONA_WEB_OFFSETS="${web_offsets:-}" PERSONA_WEB_SOURCEMAPS="${web_maps:-}" npm run "$web_script")
 }
 
@@ -237,12 +253,12 @@ build_assets() {
   # When this deploy builds both the web client and the hub's programs, the web build writes its script index here
   # for relink_manager.
   web_offsets=
-  if [ -n "${hub_plat:-}" ] && [ "${TARGETS[*]}" != web ] && [ "$skip_web" != 1 ] && [ -f ../web/package.json ]; then
+  if [ "$reuse_dist" != 1 ] && [ -n "${hub_plat:-}" ] && [ "${TARGETS[*]}" != web ] && [ "$skip_web" != 1 ] && [ -f ../web/package.json ]; then
     web_offsets="$build_dir/offsets.json"
   fi
   # and its scripts with their source maps for the backend (upload_web_maps), removed with the build directory
   web_maps=
-  if [ "$skip_web" != 1 ] && [ -f ../web/package.json ]; then web_maps="$build_dir/sourcemaps"; fi
+  if [ "$reuse_dist" != 1 ] && [ "$skip_web" != 1 ] && [ -f ../web/package.json ]; then web_maps="$build_dir/sourcemaps"; fi
   if [ "${TARGETS[*]}" != web ]; then
     build_go "$build_dir/packages" >"$build_dir/go.log" 2>&1 &
     go_pid=$!
@@ -274,7 +290,9 @@ build_assets() {
   upload_web_maps
   rm -rf "$build_dir"
   trap - EXIT
-  if [ "$skip_web" != 1 ] && [ -f ../web/package.json ]; then echo "built web"; fi
+  if [ "$skip_web" != 1 ] && [ -f ../web/package.json ]; then
+    if [ "$reuse_dist" = 1 ]; then echo "reused web/dist"; else echo "built web"; fi
+  fi
 }
 
 # upload_web: the built web client (build_web) replaces the old one within the hub's selected state root, keeping the
@@ -400,6 +418,7 @@ prepare_build_output() {
 prepare_build_outputs() {
   local target prog
   for target in "${PLATFORMS[@]}"; do
+    if [[ "$target" == linux-* ]]; then prepare_build_output "bin/persona-sandbox-init-$target"; fi
     for prog in personad persona-node persona-manager persona-link persona-hub; do
       prepare_build_output "bin/$prog-$target"
     done
@@ -497,10 +516,41 @@ machine_platform() {
   esac
 }
 
+# install_sandbox_init <machine-id> <platform>: verify and place the Linux helper next to personad. install_bin calls
+# it only after the candidate personad passed its own version check (and, for the hub, the recovery guard), so a
+# refused update never replaces the helper either.
+install_sandbox_init() {
+  local id=$1 plat=$2 role=node host via root helper probe relay escaped
+  [ "$id" != "$HUB" ] || role=hub
+  [[ "$plat" == linux-* ]] || return 0
+  host=$(field "$id" ssh); host=${host:-$id}
+  via=$(field "$id" via)
+  helper="bin/persona-sandbox-init-$plat"
+  probe='set -e
+    mkdir -p "$PERSONA_HOME/bin"
+    tmp=$(mktemp "$PERSONA_HOME/bin/.persona-sandbox-init.XXXXXXXX")
+    trap '\''rm -f "$tmp"'\'' EXIT
+    cat > "$tmp"
+    chmod 755 "$tmp"
+    "$tmp" version >/dev/null
+    mv -f "$tmp" "$PERSONA_HOME/bin/persona-sandbox-init"'
+  if is_here "$id"; then
+    root=$(state_root "$role") || return 1
+    PERSONA_HOME="$root" sh -c "$probe" < "$helper" || return 1
+  elif [ -n "$via" ]; then
+    relay=$(field "$via" ssh); relay=${relay:-$via}
+    escaped=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$(state_prefix "$role")
+$probe") || return 1
+    ssh -o ConnectTimeout=10 "$relay" "ssh -o BatchMode=yes -o ConnectTimeout=15 $host $escaped" < "$helper" || return 1
+  else
+    remote_state "$host" "$probe" "$role" < "$helper" || return 1
+  fi
+}
+
 # install_bin <machine-id> <binary>: put the binary in place and check that it runs there before the node restarts
 # onto it: a build of another platform cannot exec, and that was the deploy saying "installed" anyway (#3103).
 install_bin() {
-  local id=$1 bin=$2 host via root command keep out role=node plat
+  local id=$1 bin=$2 host via root command guard= save_prev= out role=node plat
   plat=${bin##*/personad-}
   [ "$id" != "$HUB" ] || role=hub
   host=$(field "$id" ssh); host=${host:-$id}
@@ -526,6 +576,7 @@ install_bin() {
       echo "$id: the $plat build does not run there: $out" >&2
       return 1
     fi
+    install_sandbox_init "$id" "$plat" || { rm -f "$root/bin/personad.new"; return 1; }
     if [ "$role" = hub ] && [ -f "$_PERSONA_HUB_BIN" ]; then
       cp -p "$_PERSONA_HUB_BIN" "$root/bin/personad.prev" || { rm -f "$root/bin/personad.new"; return 1; }
     fi
@@ -533,9 +584,11 @@ install_bin() {
     python3 ../scripts/persona_identity.py --alias-binaries "$root/bin" || return 1
     if [ "$role" != hub ]; then PERSONA_HOME="$root" restart_resident; fi
   else
-    keep=
-    [ "$role" = hub ] && keep="$hub_program_recovery_guard"$'\n''{ [ ! -f "$_PERSONA_HUB_BIN" ] || cp -p "$_PERSONA_HUB_BIN" "$PERSONA_HOME/bin/personad.prev"; } && '
-    command=$keep'mkdir -p "$PERSONA_HOME/bin" && cat > "$PERSONA_HOME/bin/personad.new" && chmod 755 "$PERSONA_HOME/bin/personad.new" && if "$PERSONA_HOME/bin/personad.new" version >/dev/null; then mv "$PERSONA_HOME/bin/personad.new" "$PERSONA_HOME/bin/personad" && persona_alias_binaries "$PERSONA_HOME/bin"; else result=$?; rm -f "$PERSONA_HOME/bin/personad.new"; exit "$result"; fi'
+    if [ "$role" = hub ]; then
+      guard="$hub_program_recovery_guard"$'\n'
+      save_prev='{ [ ! -f "$_PERSONA_HUB_BIN" ] || cp -p "$_PERSONA_HUB_BIN" "$PERSONA_HOME/bin/personad.prev"; } && '
+    fi
+    command="${guard}"'mkdir -p "$PERSONA_HOME/bin" && cat > "$PERSONA_HOME/bin/personad.new" && chmod 755 "$PERSONA_HOME/bin/personad.new" && if "$PERSONA_HOME/bin/personad.new" version >/dev/null; then '"${save_prev}"'mv "$PERSONA_HOME/bin/personad.new" "$PERSONA_HOME/bin/personad" && persona_alias_binaries "$PERSONA_HOME/bin"; else result=$?; rm -f "$PERSONA_HOME/bin/personad.new"; exit "$result"; fi'
     if [ -n "$via" ]; then
       local vh quoted
       vh=$(field "$via" ssh); vh=${vh:-$via}
@@ -550,9 +603,10 @@ $command")
         echo "$id: the $plat build is not installed or does not run there: $out" >&2
         return 1
       fi
-      if [ "$role" != hub ]; then
-        python3 ../scripts/persona_identity.py --service node --prefix ../scripts/deploy/node-launchd.sh | ssh "$host" 'bash -s restart-idle' 2>/dev/null || true
-      fi
+    fi
+    install_sandbox_init "$id" "$plat" || return 1
+    if [ "$role" != hub ] && [ -z "$via" ]; then
+      python3 ../scripts/persona_identity.py --service node --prefix ../scripts/deploy/node-launchd.sh | ssh "$host" 'bash -s restart-idle' 2>/dev/null || true
     fi
   fi
 }
@@ -831,7 +885,7 @@ if [ ${#omitted[@]} -gt 0 ] && [[ " ${TARGETS[*]} " == *" $HUB "* ]]; then
   daemons=$(cd ../scripts && python3 -c 'import persona_identity as i; print(*i.BINARY_NAMES["node"])') || exit 2
   prune_packages="$check_cache
     for target in ${omitted[*]}; do
-      for program in $daemons persona-node persona-manager persona-link; do"'
+      for program in $daemons persona-node persona-manager persona-link persona-sandbox-init; do"'
         for file in "$nodes/$program-$target" "$nodes/$program-$target.exe"; do
           rm -f "$file.version" "$file"
         done
@@ -915,6 +969,13 @@ build_go() {
       GO_BUILD_PKG+=("./cmd/$p")
       PACKAGES+=("$p-$plat")
     done
+    if [[ "$plat" == linux-* ]]; then
+      GO_BUILD_OS+=(linux)
+      GO_BUILD_ARCH+=("${plat#*-}")
+      GO_BUILD_OUT+=("bin/persona-sandbox-init-$plat")
+      GO_BUILD_PKG+=("./cmd/persona-sandbox-init")
+      PACKAGES+=("persona-sandbox-init-$plat")
+    fi
   done
   # The Windows node programs, named with .exe as the release names them (publish.sh): no machine this script installs
   # runs Windows, but the hub keeps them for Redeploy. Without them the hub's version has no Windows build of its own,

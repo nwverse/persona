@@ -14,20 +14,28 @@ import {
   GITHUB_TOKEN_URL, isGitHubMarket, type Catalog, type CatalogItem, type Market, type MarketPreview,
 } from "../../lib/extension-market";
 import {
+  currentHubScope,
   discoverExtensions,
+  dismissStarterPack,
   findCatalogOffer,
+  findStarterPack,
+  hasPreservedMembers,
+  isStarterPackDismissed,
   offerClientTierBadge,
   offerProvenanceBadge,
+  resolvePackMemberStatus,
+  starterPackScopeKey,
   type OfferBadgeTone,
   type TaskOffer,
   type TaskOfferClientTier,
   type TaskOfferProvenance,
 } from "../../lib/extension-discover";
-import { listExtensions, pointText, type ExtensionPermission } from "../../lib/extensions";
+import { listExtensions, pointText } from "../../lib/extensions";
 import { currentAssistant, ownedAssistant, type ScopedAssistantClient } from "../../lib/scoped-assistant-api";
 import { extRoot } from "../../lib/extension-api";
 import { useScopedAssistant } from "../../lib/useScopedAssistant";
-import { PackMemberRow, UninstallDialog, useInstalledNames } from "./integrations/ExtensionPack";
+import { PackMemberRow, UninstallDialog, useInstalledMembers } from "./integrations/ExtensionPack";
+import { StarterPackCard } from "./StarterPackCard";
 import { Button, cx, Dialog, EASE, IconButton, Loading, Spinner, toast, useNow } from "../../ui/atoms";
 import { ExtensionLogo } from "../../ui/ExtensionLogo";
 import { ExtensionDownloads, packageDownloads } from "../../ui/ExtensionDownloads";
@@ -39,6 +47,7 @@ import { askSignIn } from "../../lib/extension-auth";
 import { useStore } from "../../lib/store";
 import { OperationSteps, useOperation } from "./ExtensionOperation";
 import { ExtensionClientSupport } from "./ExtensionClientSupport";
+import { PermissionRow } from "./PermissionRow";
 
 // A paragraph of body text in the market's pages and dialogs, as each writes it.
 const BODY = "text-[12.5px] leading-relaxed text-ink-2";
@@ -166,6 +175,7 @@ export function MarketCatalog({
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [tokenFor, setTokenFor] = useState<Market | null>(null);
+  const [dismissedPackId, setDismissedPackId] = useState("");
   const seq = useRef(0);
   const offerCtrlRef = useRef<AbortController | null>(null);
   const load = (refresh = false) => {
@@ -205,6 +215,12 @@ export function MarketCatalog({
   const unread = market ? !!markets.find((m) => m.id === market)?.error : markets.length > 0 && broken.length === markets.length;
   const hasDiscoverFilters = zeroConfigOnly || tierFilter !== "all";
   const showDiscoverBar = !error && (offers.length > 0 || hasDiscoverFilters);
+  const starterScopeKey = starterPackScopeKey(currentHubScope(), client.managerId);
+  const onOfficialMarket = !market || markets.some((m) => m.id === market && m.official);
+  const starterPack = !error && !updating && !q.trim() && onOfficialMarket && !hasDiscoverFilters
+    ? findStarterPack(data)
+    : null;
+  const showStarterPack = starterPack !== null && dismissedPackId !== starterPack.id && !isStarterPackDismissed(starterScopeKey, starterPack.id);
   const resetDiscoverFilters = () => {
     setZeroConfigOnly(false);
     setTierFilter("all");
@@ -317,10 +333,23 @@ export function MarketCatalog({
         // token a quiet way to the markets page, where it is set
         m.official ? (
           <div key={m.id} className="mb-3">
-            <p title={m.error} className="flex items-start gap-2 px-1 text-[12px] leading-relaxed text-ink-3">
-              <Icon name="info" size={13} className="mt-0.5 shrink-0" />
-              {t("settings-extensionmarket.official_unreachable")}
-            </p>
+            <div className="flex flex-wrap items-center gap-2 px-1">
+              <p title={m.error} className="flex min-w-0 flex-1 items-start gap-2 text-[12px] leading-relaxed text-ink-3">
+                <Icon name="info" size={13} className="mt-0.5 shrink-0" />
+                <span>{t("settings-extensionmarket.official_unreachable")}</span>
+              </p>
+              <Button
+                tone="secondary"
+                size="sm"
+                icon="retry"
+                busy={loading}
+                testId="official-market-retry"
+                onClick={() => load(true)}
+                className="shrink-0 whitespace-nowrap"
+              >
+                {t("settings-extensionmarket.retry")}
+              </Button>
+            </div>
             {wantsGitHubToken(m) && onManageMarkets && (
               <button type="button" onClick={onManageMarkets} className="mt-1 block max-w-full truncate pr-1 pl-[25px] text-[11.5px] text-ink-3 underline underline-offset-2 hover:text-ink-2">
                 {t("settings-extensionmarket.official_token_link")}
@@ -336,6 +365,17 @@ export function MarketCatalog({
             {wantsGitHubToken(m) && <TokenHint onFix={() => setTokenFor(m)} />}
           </div>
         ),
+      )}
+
+      {showStarterPack && (
+        <StarterPackCard
+          pack={starterPack}
+          onPreview={() => onOpen(starterPack)}
+          onDismiss={() => {
+            dismissStarterPack(starterScopeKey, starterPack.id);
+            setDismissedPackId(starterPack.id);
+          }}
+        />
       )}
 
       <Group title={data && !error && !updating ? t("settings-extensionmarket.extension_count", { count: visibleExtensions.length }) : t("settings-extensionmarket.extensions")}>
@@ -799,25 +839,26 @@ export function MarketItem({
   );
 }
 
-function PermissionRow({ p, tone }: { p: ExtensionPermission; tone?: "orange" }) {
-  return (
-    <div className="flex items-start gap-2.5 px-4 py-2.5">
-      <Icon name={permissionIcon(p.key)} size={14} className={cx("mt-0.5 shrink-0", tone === "orange" ? "text-orange" : "text-ink-3")} />
-      <div className="min-w-0">
-        <div className="text-meta text-ink">{p.title}</div>
-        {p.detail && <div className="mt-0.5 text-submeta leading-snug break-words text-ink-3">{p.detail}</div>}
-      </div>
-    </div>
-  );
-}
-
 /** The preview of what installing (or upgrading) does; agreeing installs exactly this (its permissions digest). */
 /** `managerName`: the manager whose copy it installs or upgrades, when another than the default's (said on the
  *  consent, so it is agreed to for that one). */
 export function PreviewDialog({ pv, offer, client, managerName, onClose, onAgree }: { pv: MarketPreview; offer?: TaskOffer | null; client: ScopedAssistantClient; managerName?: string; onClose: () => void; onAgree: () => Promise<void> }) {
   // A pack's members named (#4122): the ones installed with it by their manifests, the ones already here by the installed list.
-  const memberNames = new Map(useInstalledNames(!!pv.manifest.extension_pack?.length, client));
-  for (const { manifest } of pv.bundle ?? []) memberNames.set(manifest.id, manifest.name);
+  const { members: installedMembers, loaded: installedLoaded } = useInstalledMembers(!!pv.manifest.extension_pack?.length, client);
+  const memberNames = new Map<string, string>();
+  for (const [id, info] of installedMembers) memberNames.set(id, info.name);
+  const bundleById = new Map<string, MarketPreview>();
+  for (const entry of pv.bundle ?? []) {
+    memberNames.set(entry.manifest.id, entry.manifest.name);
+    bundleById.set(entry.manifest.id, entry);
+  }
+  const memberStatuses = new Map(
+    (pv.manifest.extension_pack ?? []).map((member) => [
+      member.id,
+      resolvePackMemberStatus(member, installedLoaded ? installedMembers : undefined, bundleById, pv.pack_member_states),
+    ]),
+  );
+  const showPreservedNotice = hasPreservedMembers(memberStatuses.values());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const now = useNow(1000);
@@ -903,7 +944,25 @@ export function PreviewDialog({ pv, offer, client, managerName, onClose, onAgree
           </div>
         </div>
         {!!pv.depends?.length && <Group title={t("settings-extensionmarket.depends")}>{pv.depends.map((d) => <Row key={d.id} label={d.name || d.id} hint={d.version}>{dependencyText(d)}</Row>)}</Group>}
-        {!!m.extension_pack?.length && <Group title={t("settings-extensionmarket.pack_members")}>{m.extension_pack.map((p) => <PackMemberRow key={p.id} member={p} name={memberNames.get(p.id)} />)}</Group>}
+        {!!m.extension_pack?.length && (
+          <>
+            {showPreservedNotice && (
+              <p
+                role="note"
+                data-pack-preserved-notice=""
+                className="flex items-start gap-2 rounded-control bg-inset px-3 py-2 text-label leading-relaxed text-ink-2 shadow-hairline"
+              >
+                <Icon name="info" size={13} className="mt-0.5 shrink-0 text-ink-3" />
+                <span>{t("settings-extensionmarket.pack_preserved_notice")}</span>
+              </p>
+            )}
+            <Group title={t("settings-extensionmarket.pack_members")}>
+              {m.extension_pack.map((p) => (
+                <PackMemberRow key={p.id} member={p} name={memberNames.get(p.id)} status={memberStatuses.get(p.id)} />
+              ))}
+            </Group>
+          </>
+        )}
         {!!pv.bundle?.length && (
           <Group title={t("settings-extensionmarket.bundle")} footer={t("settings-extensionmarket.bundle_footer")}>
             {pv.bundle.map((b) => (
@@ -1313,28 +1372,4 @@ function TokenDialog({ client, market, onClose, onDone }: { client: ScopedAssist
       </form>
     </Dialog>
   );
-}
-
-/** A permission line's icon: what it is about (its program on computers' lines like the hub's). */
-function permissionIcon(key: string) {
-  switch (key) {
-    case "network":
-    case "node_network":
-      return "web";
-    case "secrets":
-    case "launcher_keys":
-    case "node_secrets":
-      return "key";
-    case "hub_api":
-      return "hub";
-    case "runs_code":
-    case "node_runs_code":
-      return "terminal";
-    case "node_files":
-      return "folder";
-    case "tools":
-      return "download";
-    default:
-      return "info";
-  }
 }

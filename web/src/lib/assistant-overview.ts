@@ -1,12 +1,14 @@
 import { t } from "../i18n";
-import { isInternalPrerequisiteHandoff, isNotStartedTask, taskAwaitsDecision, unmetPrerequisiteIds, type RunningItem, type RunningTask } from "./assistant-entries";
-import { backgroundWorkLine } from "./background-work";
+import { isInternalPrerequisiteHandoff, taskAwaitsDecision, unmetPrerequisiteIds, type RunningItem, type RunningTask } from "./assistant-entries";
+import { isNotStartedTask } from "./assistant-entries-tray";
+import { backgroundWorkLine } from "./background-work-line";
 import { startInFlight, type TaskPlan } from "./feed";
 import { activityOf } from "./format";
 import { trayTaskRoots } from "./parked-task-roots";
 import { triage } from "./todo-triage";
 import { waitReason } from "./todo-wait-reason";
-import { isCancelled, makeSessionLookup, mostUrgentAgent, todoStatus, type SessionLookup, type Todo } from "./todos";
+import { failedToStart, isCancelled, makeSessionLookup, mostUrgentAgent, todoStatus, type SessionLookup, type Todo } from "./todos";
+import { queuedStart } from "./todo-lines";
 import type { TodoWaitKind, TodoWaitPRBlocker } from "./todo-wait-wire";
 import type { PlanInfo, PlanStep, PlanStepStatus, Session } from "./types";
 
@@ -49,7 +51,8 @@ export interface OverviewStep {
   todoId: string;
   manager?: string;
   title: string;
-  state: "done" | "working" | "queued" | "waiting" | "needs_you" | "not_started" | "shelved" | "open";
+  /** `interrupted` / `failed`: its Agent stopped before the step was done and nothing moves it on; never drawn turning. */
+  state: "done" | "working" | "interrupted" | "failed" | "queued" | "waiting" | "needs_you" | "not_started" | "shelved" | "open";
   statusText?: string;
   waitingOnTitles: string[];
 }
@@ -61,6 +64,7 @@ export interface RunningTrayInput {
   roots?: ReadonlyMap<string, string>;
   todos: readonly Todo[];
   sessions: readonly Session[];
+  lookup?: SessionLookup;
   plans?: Record<string, TaskPlan>;
   now?: number;
 }
@@ -125,9 +129,13 @@ function liveLeadSession(todo: Todo, lookup: SessionLookup): Session | undefined
 
 function todoHasActiveAgent(todo: Todo, runningItem: Extract<RunningItem, { kind: "task" }> | undefined, lookup: SessionLookup): boolean {
   if (isTodoDone(todo) || isCancelled(todo)) return false;
-  if (todo.view?.reason === "queued") return false;
+  if (queuedStart(todo)) return false;
+  // a stopped task's leftover activity (a background command still listed) does not make it work again
+  if (failedToStart(todo) || stoppedState(runningItem?.status)) return false;
   if (runningItem?.activity) return true;
   if (runningItem?.status === "working") return true;
+  // a Core summary row whose Agents are not at hand: the manager says one works on it (its own background work too)
+  if (todo.agents === undefined && todo.phase === "working" && todo.working?.reason !== "reviewing") return true;
   for (const agent of todo.agents ?? []) {
     if (agent.dismissed_at || agent.released_at || agent.start_error) continue;
     const session = lookup(agent.machine_id, agent.session_id);
@@ -272,7 +280,7 @@ function isExternallyWaitingTodo(
   lookup?: SessionLookup,
   now = Date.now(),
 ): boolean {
-  if (isTodoDone(todo) || isCancelled(todo) || todo.view?.reason === "queued") return false;
+  if (isTodoDone(todo) || isCancelled(todo) || queuedStart(todo)) return false;
   if (hasLegacyExternalAgentBlock(todo, lookup)) return true;
   if (todo.supervision?.state === "parked" || Boolean(todo.supervision?.parked)) return true;
   if (todo.supervision?.state === "pending_review") return true;
@@ -316,9 +324,11 @@ export function isQueuedTodo(todo: Todo, { runningItem, byId, lookup, plans, she
   if (NON_QUEUED_STATUSES.has(status)) return false;
 
   if (hasUnmetPrerequisites(todo, byId)) return true;
-  if (todo.view?.reason === "queued") return true;
+  if (queuedStart(todo)) return true;
   if (planTaskQueue(todo, plans)) return true;
   if (plans && startInFlight(todo, plans)) return false;
+  // its own Agent is up and waits for another one: its row says so, as with the hub's view (#11090)
+  if (status === "waiting" && todo.agents?.some((a) => !a.released_at && !a.dismissed_at && lookup(a.machine_id, a.session_id)?.work?.phase === "blocked")) return false;
   // A concern without a queue signal tracks a matter; it is not waiting for a slot.
   if (todo.kind === "concern") return false;
   // A bare not_started is a to-do nobody dispatched (todo_create, a leader's piece, one made by hand): it says Not
@@ -363,6 +373,8 @@ function stepOrder(state: OverviewStep["state"]): number {
       return 1;
     case "queued":
       return 2;
+    case "interrupted":
+    case "failed":
     case "waiting":
     case "needs_you":
       return 3;
@@ -378,7 +390,7 @@ function stepOrder(state: OverviewStep["state"]): number {
 /**
  * Partitions the top-level In progress rows, preserving order within each group and attaching prerequisite hints.
  */
-export function partitionRunningDetails({ running, shelved = [], todos, sessions, plans, now,
+export function partitionRunningDetails({ running, shelved = [], todos, sessions, lookup: inputLookup, plans, now,
   roots = trayTaskRoots([...running, ...shelved], todos),
 }: RunningTrayInput): RunningDetailsPartition {
   const byId = new Map<string, Todo>();
@@ -390,7 +402,7 @@ export function partitionRunningDetails({ running, shelved = [], todos, sessions
   for (const item of shelved) {
     if (item.kind === "task") shelvedIds.add(item.todo.id);
   }
-  const lookup = makeSessionLookup([...sessions]);
+  const lookup = inputLookup ?? makeSessionLookup([...sessions]);
   const working: RunningItem[] = [];
   const queued: QueuedRunningTask[] = [];
   const notStarted: RunningTask[] = [];
@@ -426,6 +438,15 @@ export interface RowSteps {
   steps: OverviewStep[];
   /** The live checklist of the row's own Agent, when the task has no `part_of` subtasks. */
   planItems?: PlanStep[];
+  /** The row's own Agent was interrupted or failed: its checklist's step under way no longer moves. */
+  stopped?: StoppedState;
+}
+
+/** A task whose Agent stopped before it was done: interrupted, or failed (to start or while running). */
+export type StoppedState = "interrupted" | "failed";
+
+function stoppedState(status: string | undefined): StoppedState | undefined {
+  return status === "interrupted" || status === "failed" ? status : undefined;
 }
 
 interface StepContext {
@@ -441,13 +462,15 @@ interface StepContext {
 function subtaskStep(child: Todo, { byId, runningByTodoId, lookup, plans, shelvedIds, now }: StepContext): OverviewStep {
   const childRunning = runningByTodoId.get(child.id);
   const done = isTodoDone(child);
-  const working = !done && todoHasActiveAgent(child, childRunning, lookup);
-  const waitingOnTitles = done ? [] : unmetPrerequisiteTitles(child, byId);
-  const stepExternal = !done && !working && isExternallyWaitingTodo(child, byId, lookup, now);
-  const stepQueued = !done && !working && !stepExternal && isQueuedTodo(child, { runningItem: childRunning, byId, lookup, plans, shelvedIds, now });
   const status = childRunning?.status ?? todoStatus(child, lookup);
+  const stopped = done || isCancelled(child) ? undefined : stoppedState(status);
+  const working = !done && !stopped && todoHasActiveAgent(child, childRunning, lookup);
+  const waitingOnTitles = done ? [] : unmetPrerequisiteTitles(child, byId);
+  const stepExternal = !done && !working && !stopped && isExternallyWaitingTodo(child, byId, lookup, now);
+  const stepQueued = !done && !working && !stopped && !stepExternal && isQueuedTodo(child, { runningItem: childRunning, byId, lookup, plans, shelvedIds, now });
   let state: OverviewStep["state"] = "open";
   if (done) state = "done";
+  else if (stopped) state = stopped;
   else if (working) state = "working";
   else if (shelvedIds.has(child.id)) state = "shelved";
   else if (status === "needs_you" || child.view?.section === "needs_you" || taskAwaitsDecision(child)) state = "needs_you";
@@ -468,7 +491,7 @@ function subtaskStep(child: Todo, { byId, runningByTodoId, lookup, plans, shelve
  * The steps each root opens onto, including descendants through off-tray tasks. Other trays keep their own rows.
  * A task without subtasks shows its live Agent's checklist.
  */
-export function buildRowSteps({ running, shelved = [], todos, sessions, plans, now,
+export function buildRowSteps({ running, shelved = [], todos, sessions, lookup: inputLookup, plans, now,
   roots = trayTaskRoots([...running, ...shelved], todos),
 }: RunningTrayInput): ReadonlyMap<string, RowSteps> {
   const byId = new Map<string, Todo>();
@@ -485,7 +508,7 @@ export function buildRowSteps({ running, shelved = [], todos, sessions, plans, n
     shelvedIds.add(item.todo.id);
     if (!byId.has(item.todo.id)) byId.set(item.todo.id, item.todo);
   }
-  const lookup = makeSessionLookup([...sessions]);
+  const lookup = inputLookup ?? makeSessionLookup([...sessions]);
   const context: StepContext = { byId, runningByTodoId, lookup, plans, shelvedIds, now };
 
   const childrenOf = new Map<string, Todo[]>();
@@ -521,7 +544,9 @@ export function buildRowSteps({ running, shelved = [], todos, sessions, plans, n
       return timeDiff || a.todoId.localeCompare(b.todoId);
     });
     const planItems = steps.length ? [] : extractPlanItems(liveLeadSession(todo, lookup)?.plan);
-    out.set(id, { steps, ...(planItems.length ? { planItems } : {}) });
+    const stopped = planItems.length && !isTodoDone(todo) && !isCancelled(todo)
+      ? stoppedState(runningByTodoId.get(id)?.status ?? todoStatus(todo, lookup)) : undefined;
+    out.set(id, { steps, ...(planItems.length ? { planItems } : {}), ...(stopped ? { stopped } : {}) });
   }
   return out;
 }

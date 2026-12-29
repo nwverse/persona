@@ -34,6 +34,7 @@ type connector struct {
 	triageRules    string
 	machineName    string
 	life           context.Context
+	drain          ext.DrainGate
 	once           sync.Once
 	wake           chan struct{}
 
@@ -142,6 +143,7 @@ func (c *connector) setAuth(ctx context.Context, p wire.ConnectorAuthSource) (wi
 	}
 	started := c.auth.Source != ""
 	c.acct.Choose(gh.AuthSource{Source: p.Source, Machine: p.Machine})
+	c.clearRateStateLocked()
 	c.auth = wire.ConnectorAuth{Source: p.Source, Machine: p.Machine}
 	c.machineName = p.MachineName
 	c.pending = nil
@@ -203,6 +205,7 @@ func (c *connector) reject(ctx context.Context, a gh.Account) (gh.Account, error
 		return gh.Account{}, gh.ErrAccountChanged
 	}
 	c.acct.Replace("")
+	c.clearRateStateLocked()
 	c.auth.Scopes, c.auth.ScopesKnown = nil, false
 	c.status = wire.ConnectorStatus{State: wire.ConnectorStateNotSignedIn}
 	if a.Source() == gh.SourceDevice {
@@ -217,7 +220,7 @@ func (c *connector) reject(ctx context.Context, a gh.Account) (gh.Account, error
 
 func (c *connector) identify(ctx context.Context, a gh.Account) (gh.Account, error) {
 	var who struct{ Login string }
-	_, h, err := c.roundTrip(ctx, http.MethodGet, "/user", nil, nil, &who, a.Token())
+	_, h, err := c.roundTripFor(ctx, http.MethodGet, "/user", nil, nil, &who, a.Generation(), a.Token())
 	if errors.Is(err, gh.ErrUnauthorized) {
 		return c.reject(ctx, a)
 	}
@@ -242,6 +245,7 @@ func (c *connector) identify(ctx context.Context, a gh.Account) (gh.Account, err
 		}
 	}
 	if switched {
+		c.clearRateStateLocked()
 		c.inbox.Reset(a.Epoch(), true)
 		c.etags.reset(a.Epoch())
 	}
@@ -296,6 +300,7 @@ func (c *connector) login(ctx context.Context, p wire.ConnectorLoginParams) (wir
 		}
 		c.pending = nil
 		c.acct.Replace(saved.Token)
+		c.clearRateStateLocked()
 		c.signal()
 		return wire.ConnectorPrompt{Done: true}, nil
 	}
@@ -325,6 +330,7 @@ func (c *connector) logout(ctx context.Context, _ wire.ConnectorParams) (wire.Em
 	}
 	c.pending = nil
 	c.acct.Replace("")
+	c.clearRateStateLocked()
 	c.status = wire.ConnectorStatus{State: wire.ConnectorStateNotSignedIn}
 	c.auth.Scopes, c.auth.ScopesKnown = nil, false
 	next := c.saved

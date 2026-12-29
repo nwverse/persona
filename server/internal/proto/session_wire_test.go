@@ -6,6 +6,8 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -504,6 +506,108 @@ func TestSessionLineageWireRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSessionListedInAgentsWireRoundTrip(t *testing.T) {
+	plain := Session{SessionID: "conv-plain", Assistant: true}
+	pb, err := json.Marshal(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(pb, []byte(`"listed_in_agents"`)) {
+		t.Fatalf("plain assistant session unexpectedly emitted listed_in_agents: %s", pb)
+	}
+
+	moved := Session{SessionID: "conv-lark", Assistant: true, Origin: "lark_agent"}
+	moved.SetListedInAgents(true)
+	checkWire(t, "listed_in_agents session", moved)
+	b, err := json.Marshal(moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(b, []byte(`"listed_in_agents":true`)) {
+		t.Fatalf("marshaled moved session missing listed_in_agents: %s", b)
+	}
+	var decoded Session
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.IsListedInAgents() || !decoded.Assistant || decoded.Origin != "lark_agent" {
+		t.Fatalf("decoded moved session = %+v (listed=%v)", decoded, decoded.IsListedInAgents())
+	}
+	decoded.SetListedInAgents(false)
+	if decoded.IsListedInAgents() || decoded.Hierarchy != nil {
+		t.Fatalf("clearing listed_in_agents should release empty hierarchy: %+v", decoded.Hierarchy)
+	}
+}
+
+func TestSessionHiddenInAgentsWireRoundTrip(t *testing.T) {
+	plain := Session{SessionID: "agent-plain"}
+	pb, err := json.Marshal(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(pb, []byte(`"hidden_in_agents"`)) {
+		t.Fatalf("plain session unexpectedly emitted hidden_in_agents: %s", pb)
+	}
+
+	hidden := Session{SessionID: "agent-dispatched", StartedByPersona: true}
+	hidden.SetHiddenInAgents(true)
+	checkWire(t, "hidden_in_agents session", hidden)
+	b, err := json.Marshal(hidden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(b, []byte(`"hidden_in_agents":true`)) {
+		t.Fatalf("marshaled dispatched session missing hidden_in_agents: %s", b)
+	}
+	var decoded Session
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.IsHiddenInAgents() || !decoded.StartedByPersona {
+		t.Fatalf("decoded dispatched session = %+v (hidden=%v)", decoded, decoded.IsHiddenInAgents())
+	}
+	decoded.SetHiddenInAgents(false)
+	if decoded.IsHiddenInAgents() || decoded.Hierarchy != nil {
+		t.Fatalf("clearing hidden_in_agents should release empty hierarchy: %+v", decoded.Hierarchy)
+	}
+}
+
+func TestSessionRestartGoneWireRoundTrip(t *testing.T) {
+	plain := Session{SessionID: "s1", Status: StatusInterrupted}
+	pb, err := json.Marshal(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(pb, []byte(`"restart_gone"`)) {
+		t.Fatalf("plain interrupted session unexpectedly emitted restart_gone: %s", pb)
+	}
+
+	settled := plain
+	settled.SetRestartGone(true)
+	if plain.RestartGone() || !settled.RestartGone() {
+		t.Fatal("copy-on-write SetRestartGone mutated base row or failed to set")
+	}
+	checkWire(t, "restart_gone session", settled)
+	b, err := json.Marshal(settled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(b, []byte(`"restart_gone":true`)) {
+		t.Fatalf("marshaled session missing restart_gone: %s", b)
+	}
+	var decoded Session
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.RestartGone() || decoded.Status != StatusInterrupted {
+		t.Fatalf("decoded session = %+v (restart_gone=%v)", decoded, decoded.RestartGone())
+	}
+	decoded.SetRestartGone(false)
+	if decoded.RestartGone() || decoded.Hierarchy != nil {
+		t.Fatalf("clearing restart_gone should release empty hierarchy: %+v", decoded.Hierarchy)
+	}
+}
+
 func TestProjectUnreadQuietMatrix(t *testing.T) {
 	mk := func(intro bool) Session {
 		s := Session{SessionID: "s1", State: StateUnread, Status: StatusDone}
@@ -537,5 +641,170 @@ func TestProjectUnreadQuietMatrix(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestSessionBotWireRoundTrip(t *testing.T) {
+	plain := Session{SessionID: "plain-1"}
+	pb, err := json.Marshal(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(pb, []byte(`"bot"`)) {
+		t.Fatalf("non-bot session unexpectedly emitted bot: %s", pb)
+	}
+	if plain.IsBot() || plain.Bot() != nil {
+		t.Fatalf("non-bot session reported bot: %+v", plain.Bot())
+	}
+
+	home := plain
+	in := &BotRef{ID: "bot-1", Name: "Helper", Home: true}
+	home.SetBot(in)
+	in.Name = "mutated" // caller mutation must not affect the stored copy
+	if plain.IsBot() || plain.Bot() != nil {
+		t.Fatal("copy-on-write SetBot mutated base row")
+	}
+	if !home.IsBot() || !home.Bot().Equal(&BotRef{ID: "bot-1", Name: "Helper", Home: true}) {
+		t.Fatalf("unexpected bot on home row: %+v", home.Bot())
+	}
+	checkWire(t, "bot home session", home)
+	hb, err := json.Marshal(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(hb, []byte(`"bot":{"id":"bot-1","name":"Helper","home":true}`)) {
+		t.Fatalf("home bot wire mismatch: %s", hb)
+	}
+	var decoded Session
+	if err := json.Unmarshal(hb, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.IsBot() || !decoded.Bot().Equal(&BotRef{ID: "bot-1", Name: "Helper", Home: true}) {
+		t.Fatalf("decoded home bot = %+v", decoded.Bot())
+	}
+
+	side := Session{SessionID: "side-1"}
+	side.SetBot(&BotRef{ID: "bot-1", Name: "Helper", Home: false})
+	checkWire(t, "bot side session", side)
+	sb, err := json.Marshal(side)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(sb, []byte(`"bot":{"id":"bot-1","name":"Helper","home":false}`)) {
+		t.Fatalf("side bot wire mismatch: %s", sb)
+	}
+
+	// Older clients ignore "bot" cleanly.
+	var legacy struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(hb, &legacy); err != nil || legacy.SessionID != "plain-1" {
+		t.Fatalf("older reader failed on bot row: %+v, %v", legacy, err)
+	}
+
+	// Malformed empty bot object must not classify an ordinary session as a bot.
+	var emptyBot Session
+	if err := json.Unmarshal([]byte(`{"session_id":"s2","bot":{"id":"","name":"","home":true}}`), &emptyBot); err != nil {
+		t.Fatal(err)
+	}
+	if emptyBot.IsBot() || emptyBot.Bot() != nil {
+		t.Fatalf("empty bot object must not mark session as bot: %+v", emptyBot.Bot())
+	}
+
+	decoded.SetBot(nil)
+	if decoded.IsBot() || decoded.Hierarchy != nil {
+		t.Fatalf("clearing bot should release empty Hierarchy: %+v", decoded.Hierarchy)
+	}
+}
+
+// TestBotSessionsWireFixtures replays spec/fixtures/bot-sessions/cases.json through appendSession and the reflect
+// reference encoder (checkWire), ensuring every bot and non-bot session row encodes bot, state, awaits_reply,
+// unseen_result, and asks identically on the wire.
+func TestBotSessionsWireFixtures(t *testing.T) {
+	path := filepath.Join("..", "..", "..", "spec", "fixtures", "bot-sessions", "cases.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var doc struct {
+		Version int `json:"version"`
+		Cases   []struct {
+			Name  string `json:"name"`
+			Input struct {
+				Row    json.RawMessage `json:"row"`
+				SeenAt string          `json:"seen_at"`
+			} `json:"input"`
+			Expected struct {
+				State        string  `json:"state"`
+				AwaitsReply  bool    `json:"awaits_reply"`
+				UnseenResult bool    `json:"unseen_result"`
+				Asks         string  `json:"asks"`
+				Bot          *BotRef `json:"bot"`
+			} `json:"expected"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal %s: %v", path, err)
+	}
+	if doc.Version != 1 || len(doc.Cases) == 0 {
+		t.Fatalf("unexpected fixture header: version=%d cases=%d", doc.Version, len(doc.Cases))
+	}
+	for _, tc := range doc.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			var s Session
+			if err := json.Unmarshal(tc.Input.Row, &s); err != nil {
+				t.Fatalf("unmarshal input.row: %v", err)
+			}
+			if tc.Input.SeenAt != "" {
+				seenAt, err := time.Parse(time.RFC3339Nano, tc.Input.SeenAt)
+				if err != nil {
+					t.Fatalf("parse seen_at: %v", err)
+				}
+				s.SeenAt = seenAt
+			}
+			s.State = tc.Expected.State
+			s.AwaitsReply = tc.Expected.AwaitsReply
+			s.UnseenResult = tc.Expected.UnseenResult
+			s.Asks = tc.Expected.Asks
+			if tc.Expected.Bot != nil {
+				s.AsksRead = true
+			}
+			checkWire(t, tc.Name, s)
+
+			wireBytes, ok := appendSession(nil, &s)
+			if !ok {
+				t.Fatalf("appendSession fell back to reflect encoder")
+			}
+			var wire map[string]any
+			if err := json.Unmarshal(wireBytes, &wire); err != nil {
+				t.Fatalf("unmarshal wire: %v", err)
+			}
+			if wire["state"] != tc.Expected.State {
+				t.Errorf("wire state = %#v, want %q", wire["state"], tc.Expected.State)
+			}
+			if got, has := wire["awaits_reply"]; has != tc.Expected.AwaitsReply || (has && got != true) {
+				t.Errorf("wire awaits_reply = (%#v, %v), want %v", got, has, tc.Expected.AwaitsReply)
+			}
+			if got, has := wire["unseen_result"]; has != tc.Expected.UnseenResult || (has && got != true) {
+				t.Errorf("wire unseen_result = (%#v, %v), want %v", got, has, tc.Expected.UnseenResult)
+			}
+			if got, has := wire["asks"]; has != (tc.Expected.Asks != "") || (has && got != tc.Expected.Asks) {
+				t.Errorf("wire asks = (%#v, %v), want %q", got, has, tc.Expected.Asks)
+			}
+			rawBot, hasBot := wire["bot"]
+			if tc.Expected.Bot == nil {
+				if hasBot {
+					t.Errorf("wire emitted bot = %#v, want omitted", rawBot)
+				}
+			} else {
+				botObj, ok := rawBot.(map[string]any)
+				if !ok || len(botObj) != 3 ||
+					botObj["id"] != string(tc.Expected.Bot.ID) ||
+					botObj["name"] != tc.Expected.Bot.Name ||
+					botObj["home"] != tc.Expected.Bot.Home {
+					t.Errorf("wire bot = %#v, want %+v", rawBot, tc.Expected.Bot)
+				}
+			}
+		})
 	}
 }

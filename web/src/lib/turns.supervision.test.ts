@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { injectedOf, parseInjected } from "./injected";
 import { lineOfItem } from "./chat-search";
 import { displayLines } from "./feed";
-import { chatLines, mergeItems, segments, stripToolResultTimestampHeaders } from "./turns";
+import { chatLines, mergeItems, segments, stripToolResultTimestampHeaders, withSessionTurnError } from "./turns";
+import { splitBackgroundActivity } from "./quiet-activity";
 import type { Item } from "./types";
 
 // i18n-ignore: the fixed supervision header and marker are protocol data.
@@ -143,7 +144,7 @@ describe("supervision rounds", () => {
       expect(lines[1]).toMatchObject({ activity: true, live });
     }
     // After the owner already had an answer, the queued round keeps the usual rules.
-    const answered = chatLines([owner, answer(2, "The summary is below."), digest, reply], { background: true, main: true });
+    const answered = chatLines([owner, answer(2, "The summary is below."), digest, narration(8)], { background: true, main: true });
     expect(answered[1]).toMatchObject({ kind: "supervision", activity: true });
   });
 
@@ -161,11 +162,9 @@ describe("supervision rounds", () => {
     expect(live.kind === "supervision" && live.lines.at(-1)?.id).toBe("live");
   });
 
-  it("keeps interruption and the last reply inside the complete quiet trace", () => {
+  it("shows an interrupted round, its last words before the interruption (#45094)", () => {
     const stop: Item = { id: "n3#0", seq: 3, role: "system", kind: "notice", text: "已中断" }; // i18n-ignore: transcript interrupt marker
-    const [line] = chatLines([user(1), answer(2), stop]);
-    expect(line.kind).toBe("supervision");
-    expect(line.kind === "supervision" && line.lines.map((l) => l.kind)).toEqual(["segment", "notice"]);
+    expect(chatLines([user(1), narration(2), stop]).map((l) => l.kind)).toEqual(["segment", "notice"]);
   });
 
   it.each(["notify_user", "ask_user", "mcp__persona__notify_user", "mcp__persona__ask_user"])("promotes successful %s but never an error", (name) => {
@@ -247,14 +246,74 @@ describe("supervision rounds", () => {
 
     const malformed = "Created At: yesterday\n" + receipt("user");
     expect(stripToolResultTimestampHeaders(malformed)).toBe(malformed);
-    const malformedLines = chatLines([user(1), finish, result(3, finish, malformed), answer(4)], { main: true });
+    const malformedLines = chatLines([user(1), finish, result(3, finish, malformed), narration(4)], { main: true });
     expect(malformedLines[0]).toMatchObject({ kind: "supervision", activity: true });
   });
 
   it.each(["accepted", "needs_user", "rework", "cancelled"])("keeps successful task_review %s consistent with fold promotion", (verdict) => {
     const use = call(2, "mcp__persona__task_review", { verdict });
-    expect(chatLines([user(1), use, result(3, use)])[0].kind).toBe(verdict === "accepted" || verdict === "needs_user" ? "segment" : "supervision");
+    // Plan A (#36137) mirrors server taskReviewIsOwnerFacing: only needs_user stays owner-visible; a complete
+    // autonomous accepted closeout (no user_check) folds like rework/cancelled without an escalation receipt.
+    expect(chatLines([user(1), use, result(3, use)])[0].kind).toBe(verdict === "needs_user" ? "segment" : "supervision");
     expect(chatLines([user(1), use, result(3, use, "error", true)])[0].kind).toBe("supervision");
+  });
+
+  it("keeps an accepted task_review with user_check visible while a bare autonomous acceptance folds", () => {
+    const ownerUse = call(2, "mcp__persona__task_review", { verdict: "accepted", user_check: true });
+    expect(chatLines([user(1), ownerUse, result(3, ownerUse, '{"background":true}')])[0].kind).toBe("segment");
+    const autonomousUse = call(2, "mcp__persona__task_review", { verdict: "accepted" });
+    expect(chatLines([user(1), autonomousUse, result(3, autonomousUse, "{}")])[0].kind).toBe("supervision");
+  });
+
+  it("keeps an unpaired/truncated task_review on the main triage timeline instead of the legacy activity fold (#36137 rework)", () => {
+    // `user(1)` is the unsourced supervision injection, so triage = opts.main && !round.source is true. roundSignal
+    // returning "owner" only removes foldCategory; the old disposition undefined path still tagged the round
+    // activity:true and splitBackgroundActivity stripped it. supervisionDisposition must return "user" first.
+    const fullFold = { background: true, main: true, pushGrading: true } as const;
+    const noResultUse = call(2, "mcp__persona__task_review", { verdict: "accepted" });
+    const cutResultUse = call(2, "mcp__persona__task_review", { verdict: "accepted" });
+    const cutResult = { ...result(3, cutResultUse, '{"ok":true'), stored: { complete: false } };
+    const fullSizeUse = call(2, "mcp__persona__task_review", { verdict: "accepted" });
+    const fullSizeResult = { ...result(3, fullSizeUse, "{}"), full_size: 123456 };
+    const cutErrorUse = call(2, "mcp__persona__task_review", { verdict: "accepted" });
+    const cutError = { ...result(3, cutErrorUse, "boom", true), stored: { complete: false } };
+    const cutUse = { ...call(2, "mcp__persona__task_review", { verdict: "accepted" }), stored: { complete: false } };
+
+    const cases: { name: string; items: Item[] }[] = [
+      { name: "missing result", items: [user(1), noResultUse] },
+      { name: "truncated result stored.complete=false", items: [user(1), cutResultUse, cutResult] },
+      { name: "full_size result", items: [user(1), fullSizeUse, fullSizeResult] },
+      { name: "truncated error result", items: [user(1), cutErrorUse, cutError] },
+      { name: "truncated use", items: [user(1), cutUse, result(3, cutUse, "{}")] },
+    ];
+    for (const testCase of cases) {
+      const lines = chatLines(testCase.items, fullFold);
+      const split = splitBackgroundActivity(lines, []);
+      expect(split.activity, testCase.name).toEqual([]);
+      expect(split.timeline.length, testCase.name).toBeGreaterThan(0);
+      expect(lines.some((l) => l.kind === "supervision" && (l.activity === true || l.foldCategory !== undefined)), testCase.name).toBe(false);
+    }
+
+    // Control: a complete non-error autonomous acceptance still folds under Plan A in the same triage round.
+    const completeUse = call(2, "mcp__persona__task_review", { verdict: "accepted" });
+    const completeSplit = splitBackgroundActivity(chatLines([user(1), completeUse, result(3, completeUse, "{}")], fullFold), []);
+    expect(completeSplit.activity).toHaveLength(1);
+  });
+
+  it("keeps a zz_persona_clipped task_review input visible in main triage even with a complete receipt (#36137 rework)", () => {
+    // clip_bound.go marks oversized arguments with zz_persona_clipped while leaving stored.complete and full_size
+    // empty, so the incomplete-tool guard does not fire. roundSignal already treats the input as owner-facing;
+    // supervisionDisposition must align at its `if (!input)` check.
+    const fullFold = { background: true, main: true, pushGrading: true } as const;
+    const clippedUse = call(2, "mcp__persona__task_review", {
+      verdict: "accepted",
+      zz_persona_clipped: { note: "Omitted large review payload" },
+    });
+    const lines = chatLines([user(1), clippedUse, result(3, clippedUse, "{}")], fullFold);
+    const split = splitBackgroundActivity(lines, []);
+    expect(split.activity).toEqual([]);
+    expect(split.timeline.length).toBeGreaterThan(0);
+    expect(lines.some((l) => l.kind === "supervision" && (l.activity === true || l.foldCategory !== undefined))).toBe(false);
   });
 
   it("associates a late result with its call rather than the next real user's turn", () => {
@@ -285,5 +344,88 @@ describe("supervision rounds", () => {
     expect(chatLines(page)[0].kind).toBe("segment");
     expect(chatLines(mergeItems([], [user(1), fold()]))[0].kind).toBe("supervision");
     expect(chatLines(page).map((l) => l.id)).toEqual(["seg:u1#0"]);
+  });
+
+  it("folds trailing generation errors after silent supervision_finish instead of rendering an API error card", () => {
+    const fullFold = { background: true, main: true, pushGrading: true } as const;
+    const silent = call(2, "mcp__persona__supervision_finish", { visibility: "silent", summary: "All clear." });
+    const genErr: Item = {
+      id: "e4#0", seq: 4, role: "assistant", kind: "text", ts: "2026-12-21T11:20:09Z",
+      text: "API Error: response encountered a generation error", is_error: true,
+    };
+    const items = [user(1), silent, result(3, silent, receipt("silent")), genErr];
+    const lines = chatLines(items, fullFold);
+    expect(lines.some((l) => l.kind === "apiError")).toBe(false);
+    expect(lines.length).toBe(1);
+    expect(lines[0].kind).toBe("supervision");
+
+    const withErr = withSessionTurnError(lines, {
+      turn_error: "response encountered a generation error",
+      turn_error_kind: "transient",
+    });
+    expect(withErr.some((l) => l.kind === "apiError")).toBe(false);
+  });
+
+  it("preserves generation errors when supervision_finish was promoted to visibility=user", () => {
+    const fullFold = { background: true, main: true, pushGrading: true } as const;
+    const promoted = call(2, "mcp__persona__supervision_finish", { visibility: "silent", summary: "Visible." });
+    const genErr: Item = {
+      id: "e4#0", seq: 4, role: "assistant", kind: "text", ts: "2026-12-21T11:20:09Z",
+      text: "API Error: response encountered a generation error", is_error: true,
+    };
+    const items = [user(1), promoted, result(3, promoted, receipt("user")), genErr];
+    const lines = chatLines(items, fullFold);
+    expect(lines.some((l) => l.kind === "apiError")).toBe(true);
+  });
+
+  it("keeps stream-interrupted errors and real interrupt notices fail-visible after silent supervision_finish", () => {
+    const detachOpts = { background: true, main: true, pushGrading: true, detachBackground: true } as const;
+    const silent = call(2, "mcp__persona__supervision_finish", { visibility: "silent", summary: "All clear." });
+    const streamInterrupted: Item = {
+      id: "e4#0", seq: 4, role: "assistant", kind: "text", ts: "2026-12-21T11:20:09Z",
+      text: "API Error: the stream was interrupted", is_error: true,
+    };
+    const interruptedNotice: Item = {
+      id: "n5#0", seq: 5, role: "system", kind: "notice", ts: "2026-12-21T11:20:10Z",
+      text: "已中断", // i18n-ignore: fixed transcript interrupt notice
+    };
+
+    const errLines = chatLines([user(1), silent, result(3, silent, receipt("silent")), streamInterrupted], detachOpts);
+    expect(errLines.some((l) => l.kind === "apiError")).toBe(true);
+    expect(errLines.some((l) => l.kind === "supervision")).toBe(false);
+
+    const noticeLines = chatLines([user(1), silent, result(3, silent, receipt("silent")), interruptedNotice], detachOpts);
+    expect(noticeLines.some((l) => l.kind === "notice" && l.item.id === interruptedNotice.id)).toBe(true);
+    expect(noticeLines.some((l) => l.kind === "supervision")).toBe(false);
+
+    // A synthetic session turn_error of "the stream was interrupted" must not be swallowed either.
+    const cleanSilent = chatLines([user(1), silent, result(3, silent, receipt("silent"))], detachOpts);
+    const withStreamErr = withSessionTurnError(cleanSilent, {
+      turn_error: "the stream was interrupted",
+      turn_error_kind: "transient",
+    });
+    expect(withStreamErr.some((l) => l.kind === "apiError")).toBe(true);
+  });
+
+  it("keeps generation errors fail-visible when ordinary tool work follows silent supervision_finish", () => {
+    const detachOpts = { background: true, main: true, pushGrading: true, detachBackground: true } as const;
+    const silent = call(2, "mcp__persona__supervision_finish", { visibility: "silent", summary: "All clear." });
+    const laterWork = call(4, "mcp__persona__agent_send", { text: "continue" });
+    const genErr: Item = {
+      id: "e6#0", seq: 6, role: "assistant", kind: "text", ts: "2026-12-21T11:20:11Z",
+      text: "API Error: response encountered a generation error", is_error: true,
+    };
+
+    const items = [user(1), silent, result(3, silent, receipt("silent")), laterWork, result(5, laterWork, '{"ok":true}'), genErr];
+    const lines = chatLines(items, detachOpts);
+    expect(lines.some((l) => l.kind === "apiError")).toBe(true);
+    expect(lines.some((l) => l.kind === "supervision")).toBe(false);
+
+    const withoutErr = chatLines(items.slice(0, -1), detachOpts);
+    const withErr = withSessionTurnError(withoutErr, {
+      turn_error: "response encountered a generation error",
+      turn_error_kind: "transient",
+    });
+    expect(withErr.some((l) => l.kind === "apiError")).toBe(true);
   });
 });

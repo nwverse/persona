@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -12,11 +13,20 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
+// Roots is Materialize's allow-list: the manager's evidence and scratch directories, then the owner's ~/.scratch.
+func Roots(evidence, scratch string) []string {
+	roots := []string{strings.TrimSpace(evidence), strings.TrimSpace(scratch)}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		roots = append(roots, filepath.Join(home, ".scratch"))
+	}
+	return roots
+}
+
 // Materialize reads every local report reference in links (and the optional legacy link),
 // persists its bytes under the task, and replaces the local reference with a hub report page
 // URL. A deterministic read/containment failure returns an error and changes nothing. The same
 // local file referenced twice is stored once. store/base/roots are host-provided; roots is the
-// ordered allow-list and is used as given (the caller may append the conventional ~/.scratch).
+// ordered allow-list and is used as given (Roots).
 func Materialize(ctx context.Context, st Store, base string, roots []string, todoID string, links *[]Link, legacy *string) error {
 	if links == nil {
 		return nil

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 const screen = { foldable: false, region: undefined, failure: false, foldStatus: 0, foldDisplayMode: 0, density: 3.2, listeners: new Map() };
 globalThis.__personaNativeEnvironment = screen;
@@ -14,6 +14,12 @@ registerHooks({
     if (specifier.endsWith('/core/FoldPosture')) return { url: new URL('../core/FoldPosture.ts', context.parentURL).href, shortCircuit: true };
     if (specifier.endsWith('/core/VisualMorphMatrix')) return { url: new URL('../core/VisualMorphMatrix.ts', context.parentURL).href, shortCircuit: true };
     if (specifier.endsWith('/core/RuntimeMemoryBudget')) return { url: new URL('../core/RuntimeMemoryBudget.ts', context.parentURL).href, shortCircuit: true };
+    if ((specifier.startsWith('./') || specifier.startsWith('../')) && !/\.[a-z0-9]+$/i.test(specifier) && context.parentURL?.startsWith('file:')) {
+      for (const ext of ['.ets', '.ts']) {
+        const candidate = new URL(`${specifier}${ext}`, context.parentURL);
+        if (existsSync(candidate)) return { url: candidate.href, shortCircuit: true };
+      }
+    }
     return next(specifier, context);
   },
   load(url, context, next) {
@@ -126,13 +132,16 @@ test('phone form sheets follow the attached portrait window and retain native si
     on: (key, fn) => handlers.set(key, fn), off: key => handlers.delete(key)
   };
   const source = readFileSync(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
-  const first = source.indexOf('  private compactFormHeight()');
-  const last = source.indexOf('  private compactNavigationInset()', first);
-  const end = source.indexOf('\n  }', last);
+  assert.match(source,/this\.phone\.compactFormHeight\(\)/);
+  assert.match(source,/this\.phone\.compactNavigationInset\(\)/);
+  const phone = readFileSync(new URL('../entry/src/main/ets/models/ShellPhoneNavigation.ets', import.meta.url), 'utf8');
+  const first = phone.indexOf('  compactFormHeight()');
+  const last = phone.indexOf('  compactNavigationInset()', first);
+  const end = phone.indexOf('\n  }', last);
   assert.ok(first >= 0 && last > first && end > last);
-  const declaration = source.slice(first, end + 4);
+  const declaration = phone.slice(first, end + 4);
   const Form = new Function('SheetSize', 'Tokens', 'return '+stripTypeScriptTypes('class Form {'+declaration+'}'))({ LARGE:'native' }, { compactStatusInset:62 });
-  const form = Object.assign(new Form(), { environment:env, model:{profile:{id:'paired'}}, getUIContext:() => ({ px2vp:px => px/3 }) });
+  const form = Object.assign(new Form(), { host:{ environment:env, model:{profile:{id:'paired'}}, getUIContext:() => ({ px2vp:px => px/3 }) } });
   env.bindWindow(owner); assert.equal(form.compactFormHeight(), 812); assert.equal(form.compactNavigationInset(), 23);
   inset = 270; handlers.get('avoidAreaChange')({}); assert.equal(form.compactFormHeight(), 776); assert.equal(form.compactNavigationInset(), 0);
   status = 2; handlers.get('windowRectChange')({}); assert.equal(form.compactFormHeight(), 'native');

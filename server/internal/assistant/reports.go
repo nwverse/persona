@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -12,8 +13,13 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/closeout"
@@ -73,17 +79,7 @@ const (
 
 var reportOrder = map[string]int{reportNeeds: 0, reportFailed: 1, reportInterrupted: 2, reportDone: 3, reportClosed: 4}
 
-// Stages of a task, in order (Todo.Stage; the apps draw the same bar).
-var taskStages = []string{"plan", "develop", "review", "merge", "deploy", "verify"}
-
-func stageIndex(s string) int {
-	for i, x := range taskStages {
-		if x == s {
-			return i
-		}
-	}
-	return -1
-}
+func stageIndex(stage string) int { return taskview.StageIndex(stage) }
 
 var (
 	deployWords = lazyre.New(`(?i)\bdeployed\b|\bis live\b|\bwent live\b|已部署|已经部署|完成部署|部署好|部署了|部署完|部署到|部署上线|上线了|已上线|发布了|已发布|发版了`)
@@ -136,7 +132,7 @@ func negatedBefore(pre string) bool {
 // stageOf reads a reply on its own. A structured closeout may name a PR, and unbound legacy tasks can use a single
 // unambiguous PR from prose.
 func stageOf(text string) (stage, pr string) {
-	if deliveryCloseout(text) != "" {
+	if closeout.DeliveryBlock(text) != "" {
 		pr = prLink.FindString(closeoutPRRef(text))
 		return stageFromReply(text, pr != ""), pr
 	}
@@ -186,11 +182,11 @@ func (s *Service) advanceTaskReplyAt(ctx context.Context, t Todo, machine, sessi
 		t.PRURL, t.PRs = cur.PRURL, cur.PRs
 		t.Phase, t.WaitState = cur.Phase, cur.WaitState
 	}
-	brief, _ := s.committedBriefOfTodo(t.ID)
+	brief, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
 	structured := t.hasStructuredDelivery(brief)
 	urls := taskRepositoryReportLinks(text)
 	references := linkroles.ReferenceReportLinks(text, urls)
-	block := deliveryCloseout(text)
+	block := closeout.DeliveryBlock(text)
 	var rows []repository.TaskRepository
 	bindingsRead := true
 	if block == "" && !structured && t.PRURL == "" && len(t.PRs) == 0 && (len(urls) != 0 || strings.Contains(text, "#")) {
@@ -266,7 +262,7 @@ func (s *Service) advanceTaskReplyAt(ctx context.Context, t Todo, machine, sessi
 					return
 				}
 				if s.applyTaskReplyStage(ctx, current, machine, session, text, stage, link, len(accepted) > 0, legacy) {
-					go s.askAcceptance(current, machine, session, text)
+					s.tasks.turns.judging.Go(ctx, t.ID, func(ctx context.Context) { s.askAcceptance(ctx, current, machine, session, text) })
 				}
 			})
 		if err != nil {
@@ -365,14 +361,16 @@ type reportItem struct {
 	tries   int  // sends already attempted for this change (0: the first send is pending)
 	cuts    int  // interrupted turns in a row so far, this one included (interrupted only)
 	cutOff  bool // these cuts make the task stuck: the one reaching reportStuckAfter, or a later one replacing it unsent
+	askOnly bool // report card already went out; retry only its unattempted decision card
 }
 
 type reportBook struct {
+	stageLoading records.InventoryLoad
 	stageWriting sync.Mutex // serialize stage/delivery storage through todo publication
 	mu           sync.Mutex
 	sending      sync.Mutex             // serializes sendReports: a later timer must not take a batch while a post is still in flight
 	pending      map[string]*reportItem // by todo id: the latest change of each
-	timer        *time.Timer
+	timer        taskapp.StoppableTimer
 	stages       map[string]todoStage // by todo id (reportStagesKey)
 	loaded       bool
 	delay        time.Duration  // 0: reportDelay (the tests' is shorter)
@@ -392,16 +390,19 @@ type todoStage struct {
 	ReadonlyAt time.Time `json:"readonly_at,omitzero"`
 	// ReadonlyOrigin marks that this to-do ever started read-only. Unlike Readonly, a writable successor does not
 	// clear it, so later replanning cannot forget the owner-approval history.
-	ReadonlyOrigin bool                   `json:"readonly_origin,omitempty"`
-	Change         bool                   `json:"change,omitempty"`
-	PR             string                 `json:"pr,omitempty"`
-	PRs            []string               `json:"prs,omitempty"`      // the PRs named before PR, newest last, at most stagePRsKept (#6507)
-	Delivery       *TodoDelivery          `json:"delivery,omitempty"` // delivery.go
-	Deploy         *deployWatch           `json:"deploy,omitempty"`   // deploy_check.go: held until the running hub has the work
-	Deployments    map[string]deployWatch `json:"deployments,omitempty"`
-	Verified       bool                   `json:"verified,omitempty"`  // explicit acceptance outranks delivery and reply keywords
-	Check          *TodoCheck             `json:"check,omitempty"`     // task_check.go
-	PRStatus       *TodoPRStatus          `json:"pr_status,omitempty"` // Observed forge facts, not a task state.
+	ReadonlyOrigin bool `json:"readonly_origin,omitempty"`
+	// NoReportChannelSessions lists "<machine>/<session>" keys explicitly confirmed at dispatch to lack a verified
+	// scoped reporting entry (neither MCP nor a verified CLI executable). Omitted or unmarked sessions stay fail-closed.
+	NoReportChannelSessions []string               `json:"no_report_channel_sessions,omitempty"`
+	Change                  bool                   `json:"change,omitempty"`
+	PR                      string                 `json:"pr,omitempty"`
+	PRs                     []string               `json:"prs,omitempty"`      // the PRs named before PR, newest last, at most stagePRsKept (#6507)
+	Delivery                *TodoDelivery          `json:"delivery,omitempty"` // delivery.go
+	Deploy                  *deployWatch           `json:"deploy,omitempty"`   // deploy_check.go: held until the running hub has the work
+	Deployments             map[string]deployWatch `json:"deployments,omitempty"`
+	Verified                bool                   `json:"verified,omitempty"`  // explicit acceptance outranks delivery and reply keywords
+	Check                   *TodoCheck             `json:"check,omitempty"`     // task_check.go
+	PRStatus                *TodoPRStatus          `json:"pr_status,omitempty"` // Observed forge facts, not a task state.
 	// EarlierPRStatus: the same facts for the PRs in PRs, by URL (#7935): work that spans several PRs waits for merge
 	// while any of them is open, not only the last one named.
 	EarlierPRStatus map[string]TodoPRStatus      `json:"prs_status,omitempty"`
@@ -426,9 +427,19 @@ func (st todoStage) otherPRFacts() []TodoPRStatus {
 
 const reportStagesKey = db.TodoStagesKey
 
+// putStages keeps the tasks' stages through the gate of task supervision's writes (roundbind.Judging.Write): none
+// once stopped for good, whatever context the caller has (stopTasks).
+func (s *Service) putStages(ctx context.Context, id string, stages map[string]todoStage) error {
+	st := s.store()
+	if st == nil {
+		return nil
+	}
+	return s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { return records.SaveStage(ctx, st, id, stages, nil) })
+}
+
 // empty: st keeps nothing (its row can go).
 func (st todoStage) empty() bool {
-	return st.Stage == "" && st.Kind == "" && !st.Readonly && !st.ReadonlyOrigin && !st.Change && st.PR == "" && len(st.PRs) == 0 && st.Delivery == nil &&
+	return st.Stage == "" && st.Kind == "" && !st.Readonly && !st.ReadonlyOrigin && len(st.NoReportChannelSessions) == 0 && !st.Change && st.PR == "" && len(st.PRs) == 0 && st.Delivery == nil &&
 		st.Deploy == nil && len(st.Deployments) == 0 && !st.Verified && st.Check == nil && st.PRStatus == nil && len(st.EarlierPRStatus) == 0 && st.CreationRun == nil && !st.hasTaskRuntime()
 }
 
@@ -499,7 +510,7 @@ func (s *Service) forgetTaskPR(ctx context.Context, id, pr, replacement string) 
 		b.mu.Unlock()
 		return nil
 	}
-	cur.Check = clearCheckEvidence(cur.Check)
+	cur.Check = deliveryverify.ClearTaskCheckEvidence(cur.Check)
 	cur.pruneDeployments()
 	if err := s.keepTodoStageLocked(ctx, id, cur); err != nil {
 		b.mu.Unlock()
@@ -585,12 +596,8 @@ func (s *Service) taskReport(t Todo, state, machine string, session [2]string, t
 		delete(b.cuts, t.ID)
 	}
 	b.pending[t.ID] = it
-	if b.timer == nil {
-		d := b.delay
-		if d <= 0 {
-			d = reportDelay
-		}
-		b.timer = time.AfterFunc(d, s.sendReports)
+	if !s.tasks.turns.judging.Stopped() {
+		b.timer.Arm(cmp.Or(b.delay, reportDelay), s.sendReports)
 	}
 }
 
@@ -705,7 +712,8 @@ func (s *Service) writeTaskStage(ctx context.Context, id, stage, pr, kind string
 		t.Delivery = cur.Delivery
 		cur.applyRuntime(t)
 	}
-	s.todos.mu.Unlock()
+	s.todos.unlockMutated(id)
+	s.syncTaskRuntimeWork(ctx, id, cur)
 	s.todosChanged(ctx)
 	return true
 }
@@ -751,33 +759,26 @@ func (st *todoStage) bindPR(pr string) bool {
 // other task's stage, PR and delivery.
 func (s *Service) loadStagesLocked(ctx context.Context) bool {
 	b := &s.reports
-	if b.loaded {
-		return true
-	}
-	stages := map[string]todoStage{}
-	if st := s.store(); st != nil {
-		if _, err := st.Setting(ctx, reportStagesKey, &stages); err != nil {
-			s.logf("todo stages: %v", err)
-			return false
-		}
-		if stages == nil {
-			stages = map[string]todoStage{}
-		}
-	}
-	b.stages, b.loaded = stages, true
-	return true
+	return b.loaded || records.LoadStagesLocked(ctx, &b.stageLoading, &b.mu, &b.loaded, &b.stages, s.store(), s.logf)
 }
 
 // readonlyStage reads one persisted dispatch flag. A failed load must not
 // silently turn a read-only report into an ordinary one.
 func (s *Service) readonlyStage(ctx context.Context, id string) (bool, error) {
+	st, err := s.readonlyReportStage(ctx, id)
+	return st.Readonly, err
+}
+
+func (s *Service) readonlyReportStage(ctx context.Context, id string) (todoStage, error) {
 	b := &s.reports
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.loadStagesLocked(ctx) {
-		return false, fmt.Errorf("could not verify the task mode; retry the report or review")
+		return todoStage{}, fmt.Errorf("could not verify the task mode; retry the report or review")
 	}
-	return b.stages[id].Readonly, nil
+	st := b.stages[id]
+	st.NoReportChannelSessions = slices.Clone(st.NoReportChannelSessions)
+	return st, nil
 }
 
 // todoStages are the kept stages, for the todos as they are read.
@@ -786,13 +787,9 @@ func (s *Service) todoStages(ctx context.Context) map[string]todoStage {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.loadStagesLocked(ctx) {
-		return map[string]todoStage{}
+		return nil
 	}
-	out := make(map[string]todoStage, len(b.stages))
-	for k, v := range b.stages {
-		out[k] = v
-	}
-	return out
+	return maps.Clone(b.stages)
 }
 
 // sendReports sends the changes noted since the last card: one card, the decisions first. Nothing goes out while the
@@ -805,19 +802,29 @@ func (s *Service) sendReports() {
 	b.sending.Lock()
 	defer b.sending.Unlock()
 	b.mu.Lock()
-	items := make([]*reportItem, 0, len(b.pending))
-	for _, it := range b.pending {
-		items = append(items, it)
-	}
-	b.pending, b.timer = nil, nil
+	items := slices.Collect(maps.Values(b.pending))
+	b.pending = nil
 	b.mu.Unlock()
 	if len(items) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := s.tasks.turns.judging.Detach(context.Background(), 60*time.Second) // 60s report-card budget; also ends on stop
 	defer cancel()
+	if ctx.Err() != nil {
+		s.logf("bots: report: stopped before send (%d dropped)", len(items))
+		return
+	}
+	if s.writerLease.Held().Err() != nil {
+		s.requeueReports(items, false) // transient lease lapse: defer without burning retry budget
+		return
+	}
 	f, ready := s.chat().Features(ctx)
 	if !ready || !f.Reports {
+		if !ready && s.writerLease.Held().Err() != nil {
+			s.requeueReports(items, false)
+		} else if !ready && s.tasks.turns.judging.Stopped() {
+			s.logf("bots: report: stopped before send (%d dropped)", len(items))
+		}
 		return
 	}
 	var keep, asks []*reportItem // asks: decisions whose own card goes out without a line in the report (only_conclusions)
@@ -836,17 +843,11 @@ func (s *Service) sendReports() {
 		if t.Quiet && f.Sync && it.state != reportClosed {
 			continue // told in the main conversation, whose turns the chat mirrors (sync); closing is not told there
 		}
-		if quiet {
-			// Low-distraction mode (push_quiet.go): no progress, stuck or conclusion lines in the chat; the briefing and the
-			// board have them. A decision still gets its own answerable card.
+		// Low-distraction mode (push_quiet.go), only_conclusions, and ask-only retries skip the report card; a decision
+		// still gets its own answerable card.
+		if it.askOnly || quiet || f.OnlyConclusions && !reportConclusion(it.state) {
 			if it.state == reportNeeds && it.ix != nil {
 				asks = append(asks, it)
-			}
-			continue
-		}
-		if f.OnlyConclusions && !reportConclusion(it.state) {
-			if it.state == reportNeeds && it.ix != nil {
-				asks = append(asks, it) // the decision itself still reaches the owner
 			}
 			continue
 		}
@@ -860,19 +861,16 @@ func (s *Service) sendReports() {
 		}
 		keep = append(keep, it)
 	}
+	for _, list := range [][]*reportItem{keep, asks} { // pending is a map: a deferred decision's card keeps its place too
+		sort.SliceStable(list, func(i, j int) bool {
+			a, b := list[i], list[j] // identical timestamps stay in a stable, repost-safe order
+			return cmp.Or(cmp.Compare(reportOrder[a.state], reportOrder[b.state]), a.at.Compare(b.at), cmp.Compare(a.todo, b.todo)) < 0
+		})
+	}
 	if len(keep) == 0 {
-		s.postReportAsks(asks)
+		s.requeueReports(s.postReportAsks(asks), false)
 		return
 	}
-	sort.SliceStable(keep, func(i, j int) bool {
-		if a, b := reportOrder[keep[i].state], reportOrder[keep[j].state]; a != b {
-			return a < b
-		}
-		if !keep[i].at.Equal(keep[j].at) {
-			return keep[i].at.Before(keep[j].at)
-		}
-		return keep[i].todo < keep[j].todo // identical timestamps stay in a stable, repost-safe order
-	})
 	var cards []*botcard.Card
 	var fallbacks []string
 	if f.ReportSteps {
@@ -884,31 +882,58 @@ func (s *Service) sendReports() {
 	// A notifications companion takes the report (feishu_companions.go); the decisions' own cards, which answer for
 	// the owner, still go to the chat below.
 	if s.divertNotices(ctx, assistantwire.NoticeReport(), cards, fallbacks) {
-		s.postReportAsks(append(asks, keep...))
+		s.requeueReports(s.postReportAsks(append(asks, keep...)), false)
 		return
 	}
 	// Every card must land: a failure after some went out requeues the whole batch (reposts early ones, retry-capped).
 	for i, c := range cards {
 		if _, err := s.chat().Post(ctx, larkhost.Target{}, "", c, fallbacks[i], ""); err != nil {
-			s.logf("bots: report: %v", err)
-			s.requeueReports(append(keep, asks...)) // the decisions held back from the card are not lost with it
+			if !s.tasks.turns.judging.StoppedErr(err) {
+				if !errors.Is(err, db.ErrWriterLeaseLost) {
+					s.logf("bots: report: %v", err)
+				}
+				s.requeueReports(append(keep, asks...), !errors.Is(err, roundbind.ErrSendNotStarted))
+			} else {
+				s.logf("bots: report: stopped during send (%d dropped)", len(keep)+len(asks))
+			}
 			return
 		}
 	}
-	s.postReportAsks(append(asks, keep...))
+	s.requeueReports(s.postReportAsks(append(asks, keep...)), false)
 }
 
 // postReportAsks: a decision to make gets its own card with the choices, answerable there, unless one is already in the chat.
-func (s *Service) postReportAsks(items []*reportItem) {
-	for _, it := range items {
-		if it.state == reportNeeds && it.ix != nil && !s.botCardOut(it.ix.ID) {
-			// Its card goes out whatever the cards switches say; answering it goes as any card's (the hub checks the
-			// owner pressed it).
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			s.larkModule().AskPost(ctx, *it.ix)
-			cancel()
+// Each card gets its own 30s stop-only context (fenced inside appCall) so a slow report card or earlier timeout never
+// drops later decisions; only unattempted or refused-before-send decisions return askOnly, and stops log any drops.
+func (s *Service) postReportAsks(items []*reportItem) (left []*reportItem) {
+	for i, it := range items {
+		if it.state != reportNeeds || it.ix == nil || s.botCardOut(it.ix.ID) {
+			continue
+		}
+		actx, cancel := s.tasks.turns.judging.Detach(context.Background(), 30*time.Second)
+		stopped, deferNow := actx.Err() != nil, s.writerLease.Held().Err() != nil
+		if !stopped && !deferNow {
+			err := s.larkModule().AskPost(actx, *it.ix)
+			deferNow = errors.Is(err, roundbind.ErrSendNotStarted)
+			stopped = deferNow && s.tasks.turns.judging.StoppedErr(err)
+		}
+		cancel()
+		if stopped || deferNow {
+			for _, r := range items[i:] {
+				if r.state == reportNeeds && r.ix != nil && !s.botCardOut(r.ix.ID) {
+					cp := *r
+					cp.askOnly = true
+					left = append(left, &cp)
+				}
+			}
+			if stopped {
+				s.logf("bots: report: stopped before decision card (%d dropped)", len(left))
+				return nil
+			}
+			return left
 		}
 	}
+	return nil
 }
 
 // stuck: the change says the task's goal is stuck — it did not start, or its turns were cut off reportStuckAfter times in
@@ -989,7 +1014,10 @@ func (s *Service) dropTaskReport(id string) {
 // todo that arrived while the send was in flight replaces the failed one when it is newer; items that have used
 // reportMaxRetries retries are given up (and logged). Whatever is pending afterwards — requeued or newly arrived —
 // gets one timer.
-func (s *Service) requeueReports(items []*reportItem) {
+func (s *Service) requeueReports(items []*reportItem, countTry bool) {
+	if len(items) == 0 {
+		return
+	}
 	b := &s.reports
 	b.mu.Lock()
 	if b.pending == nil {
@@ -1003,22 +1031,17 @@ func (s *Service) requeueReports(items []*reportItem) {
 			}
 			continue // a newer change of this todo arrived meanwhile
 		}
-		if it.tries >= reportMaxRetries {
-			gaveUp = append(gaveUp, it.todo)
-			continue
+		if countTry {
+			if it.tries >= reportMaxRetries {
+				gaveUp = append(gaveUp, it.todo)
+				continue
+			}
+			it.tries++
 		}
-		it.tries++
 		b.pending[it.todo] = it
 	}
-	if len(b.pending) > 0 {
-		if b.timer != nil {
-			b.timer.Stop() // a new change's normal-delay timer: the failed batch gets the short retry delay
-		}
-		d := b.retry
-		if d <= 0 {
-			d = reportRetryDelay
-		}
-		b.timer = time.AfterFunc(d, s.sendReports)
+	if !s.tasks.turns.judging.Stopped() && len(b.pending) > 0 {
+		b.timer.Replace(cmp.Or(b.retry, reportRetryDelay), s.sendReports)
 	}
 	b.mu.Unlock()
 	for _, id := range gaveUp {
@@ -1174,9 +1197,8 @@ func (s *Service) reportItemView(l i18n.Lang, web string, stages map[string]todo
 		md.WriteString(" · " + botcard.EscapeMarkdown(it.machine))
 	}
 	if t.StageKind != "general" {
-		if t.Stage == "" {
-			t.Stage = stages[t.ID].Stage
-		}
+		t.Stage, t.Delivery = cmp.Or(t.Stage, stages[t.ID].Stage), currentDelivery(t)
+		t.Stage = t.displayStage(t.Delivery)
 		md.WriteString("\n" + stageBar(l, t.Stage, stageDone(t)))
 	}
 	if text := strings.TrimSpace(it.text); text != "" {
@@ -1200,34 +1222,7 @@ func (s *Service) reportItemView(l i18n.Lang, web string, stages map[string]todo
 	return md.String(), bs
 }
 
-// stageBar draws the stages with the one reached marked: ✅ before it, 🔵 on it, ⚪ after (none known: all ⚪). done: the
-// work ended there with nothing left to deploy (stageDone): the steps it went through, then Done, all ✅.
-func stageBar(l i18n.Lang, stage string, done bool) string {
-	at := stageIndex(stage)
-	if done && at >= 0 {
-		parts := make([]string, 0, at+2)
-		for _, st := range taskStages[:at+1] {
-			parts = append(parts, "✅"+i18n.T(l, "assistant-reports.stage_"+st))
-		}
-		return strings.Join(append(parts, "✅**"+i18n.T(l, "assistant-reports.stage_done")+"**"), " → ")
-	}
-	parts := make([]string, len(taskStages))
-	for i, st := range taskStages {
-		mark := "⚪"
-		switch {
-		case i < at:
-			mark = "✅"
-		case i == at:
-			mark = "🔵"
-		}
-		name := i18n.T(l, "assistant-reports.stage_"+st)
-		if i == at {
-			name = "**" + name + "**"
-		}
-		parts[i] = mark + name
-	}
-	return strings.Join(parts, " → ")
-}
+func stageBar(l i18n.Lang, stage string, done bool) string { return taskview.StageBar(l, stage, done) }
 
 // taskAsks notes a card of a task's agent (not a quiet one: InteractionRaised notes those) for the next report.
 func (s *Service) taskAsks(ix proto.Interaction) {

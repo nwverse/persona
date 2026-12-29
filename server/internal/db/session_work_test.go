@@ -99,6 +99,38 @@ func TestSessionWorkSettledTurnAtJSON(t *testing.T) {
 	}
 }
 
+func TestSessionWorkOwnerContinuedJSON(t *testing.T) {
+	work := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, Line: "Retrying"}
+	encoded, err := json.Marshal(sessionWorkJSON{WorkState: work, OwnerContinued: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored sessionWorkJSON
+	if err := json.Unmarshal(encoded, &restored); err != nil || !restored.OwnerContinued || !reflect.DeepEqual(restored.WorkState, work) {
+		t.Fatalf("owner_continued not restored: %+v err=%v", restored, err)
+	}
+	var legacy sessionWorkJSON
+	if err := json.Unmarshal([]byte(`{"phase":"blocked","on":"transient"}`), &legacy); err != nil || legacy.OwnerContinued {
+		t.Fatalf("legacy row should default owner_continued=false: %+v err=%v", legacy, err)
+	}
+}
+
+func TestSessionWorkTurn1FailoverDoneJSON(t *testing.T) {
+	work := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, Line: "Retrying"}
+	encoded, err := json.Marshal(sessionWorkJSON{WorkState: work, Turn1FailoverDone: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored sessionWorkJSON
+	if err := json.Unmarshal(encoded, &restored); err != nil || !restored.Turn1FailoverDone || !reflect.DeepEqual(restored.WorkState, work) {
+		t.Fatalf("turn1_failover_done not restored: %+v err=%v", restored, err)
+	}
+	var legacy sessionWorkJSON
+	if err := json.Unmarshal([]byte(`{"phase":"blocked","on":"transient"}`), &legacy); err != nil || legacy.Turn1FailoverDone {
+		t.Fatalf("legacy row should default turn1_failover_done=false: %+v err=%v", legacy, err)
+	}
+}
+
 func TestSessionWorkRestoresOldModelRetry(t *testing.T) {
 	d, ctx := open(t), context.Background()
 	_, _ = d.pool.Exec(ctx, `TRUNCATE session_work, session_work_events`)
@@ -242,5 +274,30 @@ func TestPutSessionWorkIfWakeDueDoesNotRearmAcknowledgedWake(t *testing.T) {
 	rows, err := d.SessionWorks(ctx, turn.Add(-time.Minute))
 	if err != nil || len(rows) != 1 || rows[0].WakeAt != nil {
 		t.Fatalf("after loser attempt: rows=%+v err=%v", rows, err)
+	}
+}
+
+func TestWorkEventBatchOrderedInsert(t *testing.T) {
+	d := open(t)
+	ctx := Background(t.Context())
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	events := []WorkEvent{
+		{At: at, MachineID: "one", SessionID: "first", Kind: "asked"},
+		{At: at, MachineID: "two", SessionID: "second", Kind: "answered", Detail: map[string]any{"key": "value"}},
+	}
+	if err := d.AddWorkEvents(ctx, events); err != nil {
+		t.Fatal(err)
+	}
+	events[0].Detail = map[string]any{}
+	got, err := d.WorkEvents(ctx, at.Add(-time.Second))
+	for i := range got {
+		got[i].At = got[i].At.UTC()
+	}
+	if err != nil || !reflect.DeepEqual(got, events) {
+		t.Fatalf("events=%+v err=%v", got, err)
+	}
+	var commits int
+	if err := d.pool.QueryRow(ctx, "SELECT count(DISTINCT xmin::text) FROM session_work_events").Scan(&commits); err != nil || commits != 1 {
+		t.Fatalf("transactions=%d err=%v", commits, err)
 	}
 }

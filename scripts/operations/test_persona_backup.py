@@ -5,6 +5,7 @@ from __future__ import annotations
 import configparser
 import contextlib
 import datetime
+import fcntl
 import importlib.util
 import io
 import json
@@ -88,14 +89,37 @@ class ClassificationTests(unittest.TestCase):
 
 
 class ExcludePatternTests(unittest.TestCase):
+    def test_snapshot_basename_only(self):
+        home = Path("/h/.persona")
+        patterns = pb.exclude_patterns(home, [])
+        self.assertIn("stage1-snapshot.json.gz", patterns)
+        directory = home / "extensions/demo/checkpoints"
+
+        def excluded(path):
+            return any(item.match(pattern) for item in (path, *path.parents) for pattern in patterns)
+
+        self.assertTrue(excluded(directory / "stage1-snapshot.json.gz"))
+        self.assertFalse(excluded(directory / "state.json"))
+        self.assertFalse(excluded(directory / "stage1-snapshot.json.gz.old"))
+
     def test_patterns_are_anchored_at_their_roots(self):
         home, kb = Path("/h/.persona"), Path("/srv/kb")
         lines = pb.exclude_patterns(home, [kb])
         self.assertIn("/h/.persona/bin", lines)
         self.assertIn("/h/.persona/*.log", lines)
+        self.assertIn("/h/.persona/.heavy-disk-pressure.json*", lines)
+        self.assertIn("/h/.persona/extensions/machine-tools", lines)
+        self.assertIn("/h/.persona/plugins/machine-tools", lines)
+        self.assertIn("/h/.persona/managers/*/extensions/machine-tools", lines)
+        self.assertIn("/h/.persona/managers/*/plugins/machine-tools", lines)
         self.assertIn("/h/.persona/managers/*/cache", lines)
+        for name in ("bin", "run", "*.sock", "node-attach.*", "node-spool.jsonl*", "owner-lines.json*", "report-outbox",
+                     "start-requests", "finished-terminal-tails"):
+            self.assertIn(f"/h/.persona/managers/*/{name}", lines)
         self.assertIn("/srv/kb/.search", lines)
         self.assertIn("/srv/kb/recordings/*/attachments/audio", lines)
+        self.assertIn("/srv/kb/.heavy-disk.lock", lines)
+        self.assertNotIn("/h/.persona/.heavy-disk.lock", lines)
         self.assertNotIn("/h/.persona/.search", lines)
         self.assertEqual(lines[-1], "!/h/.persona/docker/db-password")
         self.assertIn("/h/.persona/docker/*", lines)
@@ -126,6 +150,8 @@ class FakeRestic:
                                   "total_bytes_processed": 20, "total_files_processed": 3}}))
             if sys.argv[1] == "stats":
                 print(json.dumps({{"total_size": 1000, "snapshots_count": 4}}))
+            if "dump" in sys.argv:
+                sys.stdout.write("PGDMP fake dump\\n")
             sys.exit(int(os.environ.get("FAKE_RESTIC_EXIT", "0")))
             """))
 
@@ -226,6 +252,67 @@ class DatabaseTargetTests(TempTest):
     def test_multi_host_urls_are_refused(self):
         with self.assertRaisesRegex(pb.BackupError, "several hosts"):
             pb.postgres_env("postgres://u:p@a:5432,b:5432/db", self.root)
+        with self.assertRaisesRegex(pb.BackupError, "several hosts"):
+            pb.postgres_env("postgres://u:p@/db?host=a,b", self.root)
+
+    def test_query_credentials_are_not_double_unquoted(self):
+        env = pb.postgres_env(
+            "postgres://127.0.0.1:5432/persona?user=ops%2520u&password=sec%2520ret%253A1",
+            self.root,
+        )
+        self.assertEqual(env["PGUSER"], "ops%20u")
+        self.assertEqual(Path(env["PGPASSFILE"]).read_text(), "*:*:*:ops%20u:sec%20ret%3A1\n")
+
+    def test_unix_socket_authority_host_is_decoded_with_case_preserved(self):
+        env = pb.postgres_env("postgres://persona:pw@%2FVar%2FRun%2Fpostgresql:5433/persona", self.root)
+        self.assertEqual((env["PGHOST"], env["PGPORT"], env["PGDATABASE"]), ("/Var/Run/postgresql", "5433", "persona"))
+        ipv6_env = pb.postgres_env("postgres://persona:pw@[::1]:5434/persona", self.root)
+        self.assertEqual((ipv6_env["PGHOST"], ipv6_env["PGPORT"]), ("::1", "5434"))
+        inst = Install(self.root, hub_json={"database_url": "postgres://u:p@%2FVar%2FRun%2Fpg/persona"},
+                       manager_json={"database_url": "postgres://u:p@%2Fvar%2Frun%2Fpg/persona"})
+        self.assertEqual(len(pb.database_targets(inst.home)), 2)
+
+    def test_with_database_and_pgpass_handle_special_database_names(self):
+        derived = pb.with_database(
+            "postgres://persona:pw@127.0.0.1:5432/persona?sslmode=disable&dbname=ignored",
+            "team/mgr 100%#1?x",
+        )
+        self.assertEqual(pb.database_name(derived), "team/mgr 100%#1?x")
+        self.assertIn("sslmode=disable", derived)
+        env = pb.postgres_env(derived, self.root)
+        self.assertEqual(env["PGDATABASE"], "team/mgr 100%#1?x")
+        passfile = Path(env["PGPASSFILE"])
+        self.assertEqual(passfile.parent, self.root)
+        self.assertTrue(passfile.is_file())
+        self.assertEqual(stat.S_IMODE(passfile.stat().st_mode), 0o600)
+        self.assertEqual(passfile.read_text(), "*:*:*:persona:pw\n")
+        other = pb.postgres_env("postgres://persona:pw@127.0.0.1:5432/a_b", self.root)
+        slashed = pb.postgres_env("postgres://persona:pw@127.0.0.1:5432/a%2Fb", self.root)
+        self.assertNotEqual(other["PGPASSFILE"], slashed["PGPASSFILE"])
+
+    def test_empty_database_name_and_normalized_shared_database_are_refused(self):
+        inst = Install(self.root, hub_json={"database_url": "postgres://persona:pw@127.0.0.1:5432/"})
+        with self.assertRaisesRegex(pb.BackupError, "no database name"):
+            pb.database_targets(inst.home)
+        with self.assertRaisesRegex(pb.BackupError, "no database name"):
+            pb.postgres_env("postgres://persona:pw@127.0.0.1:5432/", self.root)
+        for bad_port_url in (
+            "postgres://persona:pw@127.0.0.1:0/persona",
+            "postgres://persona:pw@127.0.0.1/persona?port=abc",
+            "postgres://persona:pw@127.0.0.1/persona?port=70000",
+        ):
+            with self.assertRaisesRegex(pb.BackupError, "invalid port"):
+                pb.postgres_env(bad_port_url, self.root)
+        (inst.home / "hub.json").write_text(
+            json.dumps({"database_url": "postgres://hubuser:pw@DB.Example:5432/persona"}))
+        (inst.home / "managers" / "assistant" / "manager.json").write_text(
+            json.dumps({"database_url": "postgres://mgruser:other@db.example/persona"}))
+        with self.assertRaisesRegex(pb.BackupError, "share one database"):
+            pb.database_targets(inst.home)
+        (inst.home / "managers" / "assistant" / "manager.json").write_text(
+            json.dumps({"database_url": "postgres://mgruser:other@/persona?host=db.example&port=5432"}))
+        with self.assertRaisesRegex(pb.BackupError, "share one database"):
+            pb.database_targets(inst.home)
 
     def test_knowledge_base_follows_kb_dir(self):
         inst = Install(self.root, manager_json={"kb_dir": "kb"})
@@ -340,6 +427,33 @@ class CommandTests(TempTest):
         self.assertEqual(inst.status()["run"]["consecutive_failures"], 0)
         self.assertEqual(inst.main("status"), 0)
 
+    def test_recorded_holds_command_lock_while_writing_status(self):
+        inst = Install(self.root)
+        real_record = pb.record
+        lock_held = []
+
+        def probe_record(cfg, command, started, error, details=None, skipped=False):
+            fd = os.open(cfg.state_dir / "lock", os.O_RDWR)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    lock_held.append((command, True))
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    lock_held.append((command, False))
+            finally:
+                os.close(fd)
+            return real_record(cfg, command, started, error, details, skipped=skipped)
+
+        with mock.patch.object(pb, "record", side_effect=probe_record):
+            self.assertEqual(inst.main("run"), 0)
+            self.assertEqual(inst.main("copy-offsite"), 0)
+            with mock.patch.dict(os.environ, {"FAKE_RESTIC_EXIT": "1"}):
+                self.assertEqual(inst.main("run"), 1)
+
+        self.assertEqual(lock_held, [("run", True), ("copy-offsite", True), ("run", True)])
+
     def test_prune_applies_both_policies(self):
         inst = Install(self.root)
         self.assertEqual(inst.main("prune"), 0)
@@ -392,6 +506,64 @@ class CommandTests(TempTest):
         inst = Install(self.root)
         self.assertEqual(inst.main("drill", "--record-drill"), 1)
 
+    def test_drill_offsite_restores_from_the_copy(self):
+        pg_restore = fake_exe.write(self.root / "pg_restore", fake_exe.PYTHON + "import sys\nsys.stdin.buffer.read()\n")
+        inst = Install(self.root, offsite="S3_ENDPOINT=https://objects.example.com\nS3_BUCKET=b\n"
+                                          "S3_REGION=auto\nAWS_ACCESS_KEY_ID=AKEXAMPLE1\n"
+                                          "AWS_SECRET_ACCESS_KEY=secretexample\n",
+                       config={"pg_restore": str(pg_restore)})
+        self.assertEqual(inst.main("drill", "--offsite", "--no-files"), 0)
+        dumps = [c for c in inst.restic.calls() if "dump" in c["argv"]]
+        self.assertEqual([c["argv"][-1] for c in dumps], ["/hub.pgdump", "/manager.pgdump"])
+        for call in dumps:
+            self.assertEqual(call["argv"][:2], ["-o", "s3.region=auto"])
+            self.assertEqual(call["env"]["RESTIC_REPOSITORY"], "s3:https://objects.example.com/b")
+        details = inst.status()["drill"]["details"]
+        self.assertEqual(details["repository"], "offsite")
+        self.assertEqual(details["hub_dump_bytes"], len("PGDMP fake dump\n"))
+
+    def test_drill_reads_the_primary_repository_by_default(self):
+        pg_restore = fake_exe.write(self.root / "pg_restore", fake_exe.PYTHON + "import sys\nsys.stdin.buffer.read()\n")
+        inst = Install(self.root, config={"pg_restore": str(pg_restore)})
+        self.assertEqual(inst.main("drill", "--no-files"), 0)
+        self.assertEqual({c["env"]["RESTIC_REPOSITORY"] for c in inst.restic.calls() if "dump" in c["argv"]},
+                         {"sftp:backup:/r"})
+        self.assertEqual(inst.status()["drill"]["details"]["repository"], "primary")
+
+    def test_drill_offsite_needs_the_copy_configured(self):
+        inst = Install(self.root, offsite="S3_ENDPOINT=\n")
+        self.assertEqual(inst.main("drill", "--offsite", "--no-files"), 1)
+        self.assertIn("not configured", inst.status()["drill"]["last_error"])
+        self.assertEqual([c for c in inst.restic.calls() if c["argv"] != ["version"]], [])
+
+    OFFSITE = ("S3_ENDPOINT=https://objects.example.com\nS3_BUCKET=b\nS3_REGION=auto\n"
+               "AWS_ACCESS_KEY_ID=AKEXAMPLE1\nAWS_SECRET_ACCESS_KEY=secretexample\n")
+
+    def test_check_reads_the_primary_repository_then_the_copy(self):
+        inst = Install(self.root, offsite=self.OFFSITE)
+        self.assertEqual(inst.main("check"), 0)
+        checks = [c for c in inst.restic.calls() if "check" in c["argv"]]
+        self.assertEqual([c["env"]["RESTIC_REPOSITORY"] for c in checks],
+                         ["sftp:backup:/r", "s3:https://objects.example.com/b"])
+        self.assertTrue(all("--read-data-subset=5%" in c["argv"] for c in checks))
+        status = inst.status()
+        self.assertEqual((status["check"]["last_result"], status["check-offsite"]["last_result"]), ("ok", "ok"))
+
+    def test_check_skips_the_copy_until_configured(self):
+        inst = Install(self.root)
+        self.assertEqual(inst.main("check"), 0)
+        self.assertEqual(len([c for c in inst.restic.calls() if "check" in c["argv"]]), 1)
+        self.assertEqual(inst.status()["check-offsite"]["last_result"], "skipped")
+        self.assertEqual(inst.main("check", "--offsite"), 1)
+
+    def test_one_failed_check_of_the_copy_is_a_problem(self):
+        inst = Install(self.root, offsite=self.OFFSITE)
+        self.assertEqual(inst.main("check", "--offsite"), 0)
+        os.environ["FAKE_RESTIC_EXIT"] = "1"
+        self.assertEqual(inst.main("check", "--offsite"), 1)
+        problems = pb.status_problems(inst.status(), 3, datetime.datetime.now(datetime.timezone.utc))
+        self.assertTrue(any(p.startswith("the last check-offsite failed: ") for p in problems), problems)
+
 
 class StatusTests(unittest.TestCase):
     NOW = datetime.datetime(2026, 12, 20, 12, 0, tzinfo=datetime.timezone.utc)
@@ -402,6 +574,167 @@ class StatusTests(unittest.TestCase):
         self.assertIn("4.0 hours ago", pb.status_problems(stale, 3, self.NOW)[0])
         fresh = {"run": {"last_success": "2026-12-20T11:30:00Z"}}
         self.assertEqual(pb.status_problems(fresh, 3, self.NOW), [])
+
+    def test_one_failure_counts_only_for_checks_and_drills(self):
+        once = {"last_result": "failed", "consecutive_failures": 1, "last_error": "pack 1a2b does not exist"}
+        status = {"run": {"last_success": "2026-12-20T11:30:00Z"}, "prune": dict(once), "drill": dict(once)}
+        self.assertEqual(pb.status_problems(status, 3, self.NOW), ["the last drill failed: pack 1a2b does not exist"])
+        status["prune"]["consecutive_failures"] = 2
+        self.assertIn("prune failed 2 times in a row", pb.status_problems(status, 3, self.NOW))
+
+    def test_malformed_status_fields_do_not_crash_status_problems_or_record(self):
+        corrupt = {
+            "run": {"last_success": "not-a-timestamp", "consecutive_failures": "oops"},
+            "prune": {"last_result": "failed", "consecutive_failures": True},
+        }
+        problems = pb.status_problems(corrupt, 3, self.NOW)
+        self.assertTrue(any("invalid" in p or "never succeeded" in p for p in problems), problems)
+        self.assertFalse(any("prune failed" in p for p in problems), problems)
+
+        non_dict_run = {"run": "corrupt"}
+        self.assertEqual(pb.status_problems(non_dict_run, 3, self.NOW), ["the hourly backup has never succeeded"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            inst = Install(Path(tmp))
+            cfg = pb.load_config(inst.config)
+            cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.state_dir / "status.json").write_text(json.dumps(corrupt))
+            pb.record(cfg, "run", 0.0, "boom")
+            updated = pb.read_status(cfg)
+            self.assertEqual(updated["run"]["consecutive_failures"], 1)
+
+    def test_write_status_cleans_temp_file_on_replace_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inst = Install(Path(tmp))
+            cfg = pb.load_config(inst.config)
+            with mock.patch.object(pb.os, "replace", side_effect=OSError("replace denied")):
+                with self.assertRaises(OSError):
+                    pb.write_status(cfg, {"run": {"last_result": "ok"}})
+            leftovers = [p.name for p in cfg.state_dir.iterdir() if p.name.startswith(".status-")]
+            self.assertEqual(leftovers, [])
+
+    def test_check_dump_terminates_restic_dump_when_pg_restore_fails_to_spawn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inst = Install(Path(tmp))
+            cfg = pb.load_config(inst.config)
+            runner = pb.Runner(cfg)
+
+            class FakeProc:
+                def __init__(self):
+                    self.stdout = mock.MagicMock()
+                    self.terminated = False
+                    self.waited = False
+
+                def poll(self):
+                    return None if not self.waited else -15
+
+                def terminate(self):
+                    self.terminated = True
+
+                def kill(self):
+                    self.terminated = True
+
+                def wait(self, timeout=None):
+                    self.waited = True
+                    return -15
+
+            fake_dump = FakeProc()
+            calls = {"n": 0}
+
+            def fake_popen(*args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return fake_dump
+                raise FileNotFoundError("pg_restore not found")
+
+            with mock.patch.object(pb.subprocess, "Popen", side_effect=fake_popen):
+                with self.assertRaises(pb.BackupError):
+                    pb.check_dump(cfg, runner, "hub")
+
+            self.assertTrue(fake_dump.terminated)
+            self.assertTrue(fake_dump.waited)
+            fake_dump.stdout.close.assert_called()
+
+    def test_cmd_status_handles_non_dict_entries_and_bool_failure_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inst = Install(Path(tmp))
+            cfg = pb.load_config(inst.config)
+            cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.state_dir / "status.json").write_text(json.dumps({
+                "run": "corrupt",
+                "dr-daily": ["unexpected"],
+                "prune": {"last_result": "failed", "consecutive_failures": True},
+            }))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = pb.main(["--config", str(inst.config), "status"])
+            self.assertEqual(rc, 1)
+            out = buf.getvalue()
+            self.assertIn("run: never run", out)
+            self.assertIn("dr-daily: never run", out)
+            self.assertNotIn("True failures in a row", out)
+
+    def test_daily_records_missing_personad_and_still_runs_prune_and_offsite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dr_key = root / "dr.key"
+            dr_key.write_text("secret-key\n")
+            dr_key.chmod(0o600)
+            inst = Install(
+                root,
+                config={"personad": str(root / "missing-personad"), "dr_key_file": str(dr_key)},
+                offsite=CommandTests.OFFSITE,
+            )
+            with mock.patch.dict(os.environ, {"INVOCATION_ID": "unit-scope"}):
+                self.assertEqual(inst.main("daily"), 1)
+            status = inst.status()
+            self.assertEqual(status["dr-daily"]["last_result"], "failed")
+            self.assertIn("cannot run personad", status["dr-daily"]["last_error"])
+            self.assertEqual(status["prune"]["last_result"], "ok")
+            self.assertEqual(status["copy-offsite"]["last_result"], "ok")
+
+    def test_dr_daily_records_missing_archive_from_silent_personad(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dr_key = root / "dr.key"
+            dr_key.write_text("secret-key\n")
+            dr_key.chmod(0o600)
+            noop_personad = fake_exe.write(root / "personad", fake_exe.PYTHON + "import sys\nsys.exit(0)\n")
+            inst = Install(root, config={"personad": str(noop_personad), "dr_key_file": str(dr_key)})
+            self.assertEqual(inst.main("dr-daily"), 1)
+            status = inst.status()
+            self.assertEqual(status["dr-daily"]["last_result"], "failed")
+            self.assertIn("archive", status["dr-daily"]["last_error"])
+
+    def test_drill_dr_verify_records_missing_personad_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dr_key = root / "dr.key"
+            dr_key.write_text("secret-key\n")
+            dr_key.chmod(0o600)
+            pg_restore = fake_exe.write(root / "pg_restore", fake_exe.PYTHON + "import sys\nsys.stdin.buffer.read()\n")
+            inst = Install(root, config={
+                "pg_restore": str(pg_restore),
+                "personad": str(root / "missing-personad"),
+                "dr_key_file": str(dr_key),
+            })
+            with mock.patch.dict(os.environ, {"INVOCATION_ID": "unit-scope"}):
+                self.assertEqual(inst.main("drill", "--no-files", "--dr-verify"), 1)
+            status = inst.status()
+            self.assertEqual(status["drill"]["last_result"], "failed")
+            self.assertIn("cannot run personad", status["drill"]["last_error"])
+
+    def test_runner_run_and_require_private_convert_oserror_to_backup_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inst = Install(root, config={"restic": str(root / "missing-restic")})
+            cfg = pb.load_config(inst.config)
+            with mock.patch.dict(os.environ, {"INVOCATION_ID": "unit-scope"}):
+                with self.assertRaises(pb.BackupError):
+                    pb.Runner(cfg).run("snapshots")
+            with mock.patch.object(Path, "lstat", side_effect=PermissionError("permission denied")):
+                with self.assertRaises(pb.BackupError):
+                    pb.require_private(inst.config, "the configuration")
 
 
 class UnitTests(unittest.TestCase):
@@ -431,6 +764,184 @@ class UnitTests(unittest.TestCase):
                               text=True)
         self.assertEqual(proc.returncode, 0)
         self.assertIn("copy-offsite", proc.stdout)
+
+
+class LowPriorityWrapperTests(unittest.TestCase):
+    """Outside systemd, heavy I/O commands are automatically wrapped with ionice -c3 nice -n 19 when available."""
+
+    def test_wraps_outside_systemd_when_both_tools_exist(self):
+        which_map = {"ionice": "/usr/bin/ionice", "nice": "/usr/bin/nice"}
+        with mock.patch.object(pb.shutil, "which", side_effect=which_map.get):
+            for cmd in (
+                ["pg_dump", "--format=custom"],
+                ["pg_basebackup", "-D", "/tmp/base"],
+                ["tar", "-cf", "out.tar", "data"],
+                ["gzip", "-c", "dump.sql"],
+            ):
+                with self.subTest(cmd=cmd[0]):
+                    self.assertEqual(
+                        pb.wrap_low_priority(cmd, env={}),
+                        ["/usr/bin/ionice", "-c3", "/usr/bin/nice", "-n", "19", *cmd],
+                    )
+
+    def test_skips_wrapping_inside_systemd_scope(self):
+        which_map = {"ionice": "/usr/bin/ionice", "nice": "/usr/bin/nice"}
+        with mock.patch.object(pb.shutil, "which", side_effect=which_map.get):
+            cmd = ["pg_dump", "--format=custom"]
+            self.assertEqual(pb.wrap_low_priority(cmd, env={"INVOCATION_ID": "abc123"}), cmd)
+
+    def test_gracefully_degrades_when_tools_are_missing(self):
+        cmd = ["pg_dump", "--format=custom"]
+        with mock.patch.object(pb.shutil, "which", side_effect={"nice": "/usr/bin/nice"}.get):
+            self.assertEqual(pb.wrap_low_priority(cmd, env={}), ["/usr/bin/nice", "-n", "19", *cmd])
+        with mock.patch.object(pb.shutil, "which", side_effect={"ionice": "/usr/bin/ionice"}.get):
+            self.assertEqual(pb.wrap_low_priority(cmd, env={}), ["/usr/bin/ionice", "-c3", *cmd])
+        with mock.patch.object(pb.shutil, "which", return_value=None):
+            self.assertEqual(pb.wrap_low_priority(cmd, env={}), cmd)
+
+    def test_preserves_existing_ionice_or_nice_wrapper_without_double_wrapping(self):
+        which_map = {"ionice": "/usr/bin/ionice", "nice": "/usr/bin/nice"}
+        with mock.patch.object(pb.shutil, "which", side_effect=which_map.get):
+            for already in (
+                ["ionice", "-c2", "-n7", "pg_dump"],
+                ["/usr/bin/nice", "-n", "10", "gzip"],
+            ):
+                self.assertEqual(pb.wrap_low_priority(already, env={}), already)
+
+    def test_runner_args_applies_low_priority_outside_systemd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inst = Install(Path(tmp))
+            cfg = pb.load_config(inst.config)
+            runner = pb.Runner(cfg)
+            which_map = {"ionice": "/usr/bin/ionice", "nice": "/usr/bin/nice"}
+            with mock.patch.object(pb.shutil, "which", side_effect=which_map.get), \
+                 mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(
+                    runner.args("backup", "--json"),
+                    ["/usr/bin/ionice", "-c3", "/usr/bin/nice", "-n", "19", cfg.restic, "backup", "--json"],
+                )
+            with mock.patch.object(pb.shutil, "which", side_effect=which_map.get), \
+                 mock.patch.dict(os.environ, {"INVOCATION_ID": "unit-scope"}, clear=True):
+                self.assertEqual(runner.args("backup", "--json"), [cfg.restic, "backup", "--json"])
+
+
+class DrillAndEnvIsolationTests(unittest.TestCase):
+    def test_runner_env_strips_inherited_pg_variables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inst = Install(root)
+            cfg = pb.load_config(inst.config)
+            runner = pb.Runner(cfg)
+            pg_extra = pb.postgres_env("postgres://persona:secret@127.0.0.1:5432/persona", root)
+            polluted = {
+                "PGPASSWORD": "wrong-shell-password",
+                "PGUSER": "wrong-user",
+                "PGSSLMODE": "verify-full",
+                "PGSERVICE": "unrelated-service",
+                "PGOPTIONS": "-c statement_timeout=1",
+                "PGPASSFILE": "/tmp/wrong-pgpass",
+            }
+            with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", ""), **polluted}, clear=True):
+                env = runner.env(pg_extra)
+                plain = runner.env()
+            for leaked in ("PGPASSWORD", "PGSSLMODE", "PGSERVICE", "PGOPTIONS"):
+                self.assertNotIn(leaked, env)
+                self.assertNotIn(leaked, plain)
+            self.assertEqual(env["PGUSER"], "persona")
+            self.assertEqual(env["PGPASSFILE"], pg_extra["PGPASSFILE"])
+            self.assertNotIn("PGPASSFILE", plain)
+            self.assertNotIn("PGUSER", plain)
+
+    def test_check_dump_reports_pg_restore_error_on_early_broken_pipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_restic = fake_exe.write(
+                root / "restic-stream",
+                fake_exe.PYTHON
+                + "import sys\n"
+                + "if sys.argv[1:2] == ['version']:\n"
+                + "    print('restic 0.17.3 compiled with go1.23')\n"
+                + "    sys.exit(0)\n"
+                + "try:\n"
+                + "    chunk = b'X' * (1 << 20)\n"
+                + "    for _ in range(16):\n"
+                + "        sys.stdout.buffer.write(chunk)\n"
+                + "        sys.stdout.buffer.flush()\n"
+                + "except BrokenPipeError:\n"
+                + "    sys.stderr.write('write stdout: broken pipe\\n')\n"
+                + "    sys.exit(1)\n",
+            )
+            fake_pg_restore = fake_exe.write(
+                root / "pg_restore-bad",
+                fake_exe.PYTHON
+                + "import sys\n"
+                + "sys.stderr.write('pg_restore: error: input file does not appear to be a valid archive\\n')\n"
+                + "sys.exit(1)\n",
+            )
+            inst = Install(root, config={"restic": str(fake_restic), "pg_restore": str(fake_pg_restore)})
+            cfg = pb.load_config(inst.config)
+            runner = pb.Runner(cfg)
+            with self.assertRaises(pb.BackupError) as ctx:
+                pb.check_dump(cfg, runner, "hub")
+            self.assertIn("pg_restore could not read the hub dump", str(ctx.exception))
+            self.assertIn("does not appear to be a valid archive", str(ctx.exception))
+
+            # When restic dump itself fails before streaming, keep reporting restic dump as the root cause.
+            failing_restic = fake_exe.write(
+                root / "restic-fail",
+                fake_exe.PYTHON
+                + "import sys\n"
+                + "sys.stderr.write('repository is already locked\\n')\n"
+                + "sys.exit(1)\n",
+            )
+            inst_fail = Install(root / "fail", config={"restic": str(failing_restic), "pg_restore": str(fake_pg_restore)})
+            cfg_fail = pb.load_config(inst_fail.config)
+            with self.assertRaises(pb.BackupError) as fail_ctx:
+                pb.check_dump(cfg_fail, pb.Runner(cfg_fail), "hub")
+            self.assertIn("restic dump of the hub database exited 1", str(fail_ctx.exception))
+            self.assertIn("repository is already locked", str(fail_ctx.exception))
+
+    def test_drill_restic_dump_uses_retry_lock_and_redacts_dr_stderr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pg_restore = fake_exe.write(root / "pg_restore", fake_exe.PYTHON + "import sys\nsys.stdin.buffer.read()\n")
+            inst = Install(root, config={"pg_restore": str(pg_restore)})
+            self.assertEqual(inst.main("drill", "--no-files"), 0)
+            dumps = [c for c in inst.restic.calls() if "dump" in c["argv"]]
+            self.assertTrue(dumps)
+            for call in dumps:
+                self.assertIn("--retry-lock", call["argv"])
+                idx = call["argv"].index("--retry-lock")
+                self.assertEqual(call["argv"][idx + 1], "30m")
+
+            failing_restic = fake_exe.write(
+                root / "restic-dr-fail",
+                fake_exe.PYTHON
+                + "import os, sys\n"
+                + "if sys.argv[1:2] == ['version']:\n"
+                + "    print('restic 0.17.3 compiled with go1.23')\n"
+                + "    sys.exit(0)\n"
+                + "if 'dump' in sys.argv and sys.argv[-1].endswith('.pgdump'):\n"
+                + "    sys.stdout.buffer.write(b'PGDMP fake dump\\n')\n"
+                + "    sys.exit(0)\n"
+                + "if 'dump' in sys.argv:\n"
+                + "    assert '--retry-lock' in sys.argv and sys.argv[sys.argv.index('--retry-lock') + 1] == '30m'\n"
+                + "    sys.stderr.write('fatal: auth failed for ' + os.environ.get('AWS_SECRET_ACCESS_KEY', '') + '\\n')\n"
+                + "    sys.exit(1)\n",
+            )
+            dr_key = root / "dr.key"
+            dr_key.write_text("key\n")
+            dr_key.chmod(0o600)
+            inst_dr = Install(
+                root / "dr",
+                offsite="S3_ENDPOINT=https://objects.example.com\nS3_BUCKET=b\nS3_REGION=auto\n"
+                        "AWS_ACCESS_KEY_ID=AKEXAMPLE1\nAWS_SECRET_ACCESS_KEY=supersecret999\n",
+                config={"restic": str(failing_restic), "pg_restore": str(pg_restore), "dr_key_file": str(dr_key)},
+            )
+            self.assertEqual(inst_dr.main("drill", "--offsite", "--no-files", "--dr-verify"), 1)
+            err = inst_dr.status()["drill"]["last_error"]
+            self.assertIn("auth failed for <redacted>", err)
+            self.assertNotIn("supersecret999", err)
 
 
 if __name__ == "__main__":

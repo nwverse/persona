@@ -73,7 +73,7 @@ type StartHost interface {
 	Unlock()
 	LoadState(ctx context.Context)
 	RunSlotsLocked() []*channel.Run
-	AnsweringLocked() map[string]bool
+	Answering(id string) bool
 	// CommitStart publishes the next run slots, detaches the folded live
 	// watchers and persists. It returns the detached watchers as an opaque
 	// handle the root follow step understands.
@@ -97,11 +97,11 @@ func StartRun(ctx context.Context, h StartHost, r *channel.Run, bindingValid fun
 	}
 	h.Lock()
 	h.LoadState(ctx)
-	if !bindingValid() {
+	if bindingValid != nil && !bindingValid() {
 		h.Unlock()
 		return
 	}
-	nextRuns, folded := FoldRuns(r, h.RunSlotsLocked(), h.AnsweringLocked())
+	nextRuns, folded := FoldRuns(r, h.RunSlotsLocked(), h.Answering)
 	gone := h.CommitStart(nextRuns, folded)
 	h.Unlock()
 	h.FollowRun(r, folded, gone)

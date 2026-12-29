@@ -34,6 +34,7 @@ type fakeProvider struct {
 	onCalendar  func(p *fakeProvider) // runs inside a calendar read (p.mu held)
 	blockCal    chan struct{}         // a calendar read waits for it when set
 	inCal       chan struct{}         // closed when a blocked calendar read has begun
+	calAccess   meetingwire.MeetingCalendarAccess
 	joinState   meetingwire.MeetingJoinState
 	joinErr     error // what a join answers instead (after it was taken, when joinTaken)
 	joinTaken   bool
@@ -121,7 +122,14 @@ func (p *fakeProvider) Calendar(_ context.Context, account string, from, to time
 	if p.viewErr != nil {
 		return meetingwire.CalendarRead{}, p.viewErr
 	}
-	out := meetingwire.CalendarRead{Access: meetingwire.MeetingCalendarAccessReady}
+	access := p.calAccess
+	if access == "" {
+		access = meetingwire.MeetingCalendarAccessReady
+	}
+	out := meetingwire.CalendarRead{Access: access}
+	if access != meetingwire.MeetingCalendarAccessReady {
+		return out, nil
+	}
 	for _, o := range p.calendar {
 		if o.End.After(from) && o.Start.Before(to) {
 			out.Occurrences = append(out.Occurrences, o)
@@ -837,6 +845,191 @@ func TestSkipAndCancel(t *testing.T) {
 	}
 }
 
+type blockingJoinProvider struct {
+	*fakeProvider
+	inJoin      chan struct{}
+	releaseJoin chan struct{}
+	once        sync.Once
+}
+
+func (p *blockingJoinProvider) Join(ctx context.Context, order meetingwire.JoinOrder) (meetingwire.MeetingJoin, error) {
+	p.once.Do(func() {
+		close(p.inJoin)
+		<-p.releaseJoin
+	})
+	return p.fakeProvider.Join(ctx, order)
+}
+
+func TestSkipSeriesOccurrenceWhileHoldPending(t *testing.T) {
+	d1 := base.Add(2 * time.Hour)
+	week := 7 * 24 * time.Hour
+
+	t.Run("transient error then skip releases pending hold without retrying join", func(t *testing.T) {
+		r := newRig(t)
+		r.p.set(func(p *fakeProvider) {
+			p.joinState = meetingwire.MeetingJoinStateWaiting
+			p.joinErr = errors.New("temporary provider outage")
+		})
+		r.setCalendar(
+			occ("k_1", "k_0", "Sync", d1, time.Hour, "888888888"),
+			occ("k_2", "k_0", "Sync", d1.Add(week), time.Hour, "888888888"),
+		)
+		b := r.book(t, series(meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "k_1"}))
+
+		// Hand-over starts and fails transiently, leaving a pending hold with RetryAt.
+		r.at(d1.Add(-4 * time.Minute))
+		if h := r.svc.kept().holder; h == nil || h.State != holdPending || h.Inst.Event != "k_1" {
+			t.Fatalf("holder after transient join error = %+v, want holdPending for k_1", h)
+		}
+		if len(r.p.joined()) != 0 {
+			t.Fatalf("joins before skip = %d, want 0", len(r.p.joined()))
+		}
+
+		// Owner skips the occurrence shown while its hand-over is pending.
+		if _, err := r.svc.Skip(t.Context(), b.ID, ""); err != nil {
+			t.Fatalf("Skip: %v", err)
+		}
+		r.p.set(func(p *fakeProvider) { p.joinErr = nil })
+
+		// Even before RetryAt elapses, the next sweep releases the skipped hold instead of blocking.
+		r.at(d1.Add(-3*time.Minute - 30*time.Second))
+		if h := r.svc.kept().holder; h != nil {
+			t.Errorf("holder after skip before RetryAt = %+v, want nil", h)
+		}
+		if joins := r.p.joined(); len(joins) != 0 {
+			t.Errorf("retried join for skipped occurrence before RetryAt: %+v", joins)
+		}
+
+		// After RetryAt passes, the skipped occurrence must still never be joined.
+		r.at(d1.Add(-2 * time.Minute))
+		if joins := r.p.joined(); len(joins) != 0 {
+			t.Fatalf("joined skipped occurrence k_1 after RetryAt: %+v", joins)
+		}
+		if list := r.bookings(t); len(list) != 1 || list[0].Next == nil || list[0].Next.EventID != "k_2" {
+			t.Fatalf("bookings after skip = %+v, want next k_2", list)
+		}
+
+		// The following week's occurrence still joins normally.
+		r.at(d1.Add(week - 4*time.Minute))
+		if joins := r.p.joined(); len(joins) != 1 || joins[0].Event != "k_2" {
+			t.Fatalf("joins at k_2 = %+v, want single join for k_2", joins)
+		}
+	})
+
+	t.Run("skip while provider already accepted wait stops wait and releases hold", func(t *testing.T) {
+		r := newRig(t)
+		r.p.set(func(p *fakeProvider) {
+			p.joinState = meetingwire.MeetingJoinStateWaiting
+			p.joinErr = errors.New("reply cut off")
+			p.joinTaken = true
+			p.slowStops = 1
+		})
+		r.setCalendar(
+			occ("k_1", "k_0", "Sync", d1, time.Hour, "888888888"),
+			occ("k_2", "k_0", "Sync", d1.Add(week), time.Hour, "888888888"),
+		)
+		b := r.book(t, series(meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "k_1"}))
+
+		r.at(d1.Add(-4 * time.Minute))
+		h := r.svc.kept().holder
+		if h == nil || h.State != holdPending {
+			t.Fatalf("holder = %+v, want holdPending", h)
+		}
+		joinID := h.Join
+
+		if _, err := r.svc.Skip(t.Context(), b.ID, "k_1"); err != nil {
+			t.Fatalf("Skip: %v", err)
+		}
+		r.p.set(func(p *fakeProvider) { p.joinErr = nil })
+
+		// Next sweep stops the lingering wait and releases the pending hold without re-asking Join.
+		r.at(d1.Add(-2 * time.Minute))
+		if got := r.p.Holds(t.Context(), joinID); got != meetingwire.HoldNone {
+			t.Fatalf("provider hold after sweep = %v, want HoldNone", got)
+		}
+		if got := r.svc.kept().holder; got != nil {
+			t.Fatalf("holder after sweep = %+v, want nil", got)
+		}
+		if joins := r.p.joined(); len(joins) != 1 {
+			t.Fatalf("joins = %d, want 1 (must not re-ask Join)", len(joins))
+		}
+	})
+
+	t.Run("skip racing in-flight askJoin stops waiting join when settle runs", func(t *testing.T) {
+		r := newRig(t)
+		r.p.set(func(p *fakeProvider) { p.joinState = meetingwire.MeetingJoinStateWaiting })
+		bp := &blockingJoinProvider{
+			fakeProvider: r.p,
+			inJoin:       make(chan struct{}),
+			releaseJoin:  make(chan struct{}),
+		}
+		r.host.mu.Lock()
+		r.host.providers = []meetingwire.Provider{bp}
+		r.host.mu.Unlock()
+		r.setCalendar(
+			occ("k_1", "k_0", "Sync", d1, time.Hour, "888888888"),
+			occ("k_2", "k_0", "Sync", d1.Add(week), time.Hour, "888888888"),
+		)
+		b := r.book(t, series(meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "k_1"}))
+
+		r.clock.set(d1.Add(-4 * time.Minute))
+		sweepDone := make(chan struct{})
+		go func() {
+			defer close(sweepDone)
+			r.svc.Sweep(t.Context())
+		}()
+
+		<-bp.inJoin
+		// Skip runs while askJoin is in flight and before the provider registers the join:
+		// Skip's immediate stopNow sees HoldNone and drops the stop entry.
+		if _, err := r.svc.Skip(t.Context(), b.ID, "k_1"); err != nil {
+			t.Fatalf("Skip during in-flight askJoin: %v", err)
+		}
+		close(bp.releaseJoin)
+		<-sweepDone
+
+		joins := r.p.joined()
+		if len(joins) != 1 {
+			t.Fatalf("joins = %d, want 1", len(joins))
+		}
+		if got := r.p.Holds(t.Context(), joins[0].JoinID); got != meetingwire.HoldNone {
+			t.Fatalf("provider hold after racing skip+settle = %v, want HoldNone (skipped wait must be stopped)", got)
+		}
+		r.at(d1.Add(-3 * time.Minute))
+		if got := r.svc.kept().holder; got != nil {
+			t.Fatalf("holder after follow-up sweep = %+v, want nil", got)
+		}
+	})
+
+	t.Run("skip while pending when provider already joined keeps active meeting", func(t *testing.T) {
+		r := newRig(t)
+		r.p.set(func(p *fakeProvider) {
+			p.joinState = meetingwire.MeetingJoinStateJoined
+			p.joinErr = errors.New("reply cut off")
+			p.joinTaken = true
+		})
+		r.setCalendar(
+			occ("k_1", "k_0", "Sync", d1, time.Hour, "888888888"),
+			occ("k_2", "k_0", "Sync", d1.Add(week), time.Hour, "888888888"),
+		)
+		b := r.book(t, series(meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "k_1"}))
+
+		r.at(d1.Add(-4 * time.Minute))
+		if _, err := r.svc.Skip(t.Context(), b.ID, "k_1"); err != nil {
+			t.Fatalf("Skip: %v", err)
+		}
+		r.p.set(func(p *fakeProvider) { p.joinErr = nil })
+
+		r.at(d1.Add(-2 * time.Minute))
+		if h := r.svc.kept().holder; h == nil || h.State != holdJoined {
+			t.Fatalf("holder = %+v, want holdJoined (meeting already in progress stays)", h)
+		}
+		if joins := r.p.joined(); len(joins) != 1 {
+			t.Fatalf("joins = %d, want 1", len(joins))
+		}
+	})
+}
+
 func TestATypedMeetingIsBookedAtItsStart(t *testing.T) {
 	r := newRig(t)
 	start := base.Add(3 * time.Hour)
@@ -1087,5 +1280,39 @@ func TestExtensionBusyOnlyReadDoesNotShrinkOwnerCalendarCache(t *testing.T) {
 	ownerAfter, err := r.svc.UpcomingDetailed(context.Background(), time.Time{}, 30, false)
 	if err != nil || len(ownerAfter.Events) != 3 || !ownerAfter.Until.Equal(ownerBefore.Until) {
 		t.Fatalf("owner UpcomingDetailed after = %+v, %v; want 3 events until %v", ownerAfter, err, ownerBefore.Until)
+	}
+}
+
+func TestSweepLogsCalendarAccessTransition(t *testing.T) {
+	r := newRig(t)
+	start := base.Add(26 * time.Hour)
+	r.setCalendar(occ("ev-1_0", "", "Weekly", start, time.Hour, "123456789"))
+	_, _ = r.svc.Upcoming(context.Background(), time.Time{}, 14)
+	_ = r.book(t, meetingwire.MeetingBookingRequest{
+		Provider: r.p.ID(),
+		EventID:  "ev-1_0",
+		Repeat:   meetingwire.MeetingBookingRepeatOnce,
+	})
+
+	// Calendar becomes unavailable -> sweep logs once and backs off.
+	r.p.set(func(p *fakeProvider) { p.calAccess = meetingwire.MeetingCalendarAccessUnavailable })
+	r.at(base.Add(refresh + time.Minute))
+	wantUnavail := "meetings: calendar unavailable for fake: backing off 15m0s"
+	if count := strings.Count(r.host.logText(), wantUnavail); count != 1 {
+		t.Fatalf("unavailable sweep log count = %d, want 1; logs:\n%s", count, r.host.logText())
+	}
+
+	// After backoff elapses, still unavailable -> no duplicate log.
+	r.at(base.Add(refresh + time.Minute + grantBackoff + time.Minute))
+	if count := strings.Count(r.host.logText(), wantUnavail); count != 1 {
+		t.Fatalf("repeat unavailable sweep log count = %d, want 1; logs:\n%s", count, r.host.logText())
+	}
+
+	// Transitions to needs_grant -> logs once.
+	r.p.set(func(p *fakeProvider) { p.calAccess = meetingwire.MeetingCalendarAccessNeedsGrant })
+	r.at(base.Add(refresh + time.Minute + 2*grantBackoff + 2*time.Minute))
+	wantNeeds := "meetings: calendar needs_grant for fake: backing off 15m0s"
+	if count := strings.Count(r.host.logText(), wantNeeds); count != 1 {
+		t.Fatalf("needs_grant sweep log count = %d, want 1; logs:\n%s", count, r.host.logText())
 	}
 }

@@ -9,6 +9,25 @@ import (
 	"testing"
 )
 
+// listNames lists dir with a test node and returns the entries and the truncated flag.
+func listNames(t *testing.T, n *Node, dir string) ([]DirEntry, bool) {
+	t.Helper()
+	res, err := n.listDir(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res["entries"].([]DirEntry), res["truncated"].(bool)
+}
+
+func writeEmpty(t *testing.T, dir string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // linkFixture makes a folder with a file, a subfolder and links: relative to the file, absolute to the subfolder, to
 // nothing, a loop, and into ~/.ssh. Returns the folder.
 func linkFixture(t *testing.T, home string) string {

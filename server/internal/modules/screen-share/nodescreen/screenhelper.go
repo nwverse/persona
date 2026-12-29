@@ -68,9 +68,17 @@ type helperResolver struct {
 	path   string // the helper to run
 }
 
+func safeLogf(logf func(string, ...any)) func(string, ...any) {
+	if logf != nil {
+		return logf
+	}
+	return func(string, ...any) {}
+}
+
 // helper is the bundle to start: the signed copy when this Mac signs, else the installed one; "" without a helper.
 // Signing happens at most once per version of the installed helper, and a failure falls back to the installed one.
 func (r *helperResolver) helper(ctx context.Context, logf func(string, ...any)) string {
+	logf = safeLogf(logf)
 	source := screenHelperSource()
 	if source == "" {
 		return ""
@@ -221,8 +229,13 @@ func (c *permissionCache) get(ctx context.Context, helper string) string {
 	if c.helper == helper && time.Since(c.at) < c.ttl && c.value != "" {
 		return c.value
 	}
-	c.helper, c.at, c.value = helper, time.Now(), screenPreflight(ctx, helper)
-	return c.value
+	v := screenPreflight(ctx, helper)
+	if ctx.Err() == nil && v != "" && v != "unknown" {
+		c.helper, c.at, c.value = helper, time.Now(), v
+	} else {
+		c.helper, c.at, c.value = "", time.Time{}, ""
+	}
+	return v
 }
 
 // current is the helper to run, as helper says, and the installed helper's version (its stamp; "" when unreadable).
@@ -263,7 +276,7 @@ func (s *Service) AskPermission(pair string, done func()) {
 		}
 		return
 	}
-	logf := s.logf
+	logf := safeLogf(s.logf)
 	go func() {
 		if done != nil {
 			defer done()
@@ -326,7 +339,7 @@ func screenVideoReport(ctx context.Context, helper, stamp string) *proto.ScreenV
 // x264 (on for this Mac, #8859) the helper gets `--x264 <ffmpeg>` when the user's ffmpeg passes the probe; it decides
 // per route.
 func (s *Service) startScreen(ctx context.Context, id, pair string, keepAwake, link, x264 bool, done func()) (bool, error) {
-	logf := s.logf
+	logf := safeLogf(s.logf)
 	helper := screenHelpers.helper(ctx, logf)
 	if helper == "" {
 		return false, &rpc.Error{Code: "video_unavailable", Message: "Persona Screen isn't installed on this Mac (it comes with Persona Link)"}

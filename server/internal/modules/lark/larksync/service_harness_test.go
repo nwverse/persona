@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/syncread"
+	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -52,32 +54,55 @@ func testPrincipalOf(ctx context.Context) testPrincipal {
 
 // memSettingsStore is an in-memory settings store for tests.
 type memSettingsStore struct {
-	mu   sync.Mutex
-	vals map[string]json.RawMessage
+	mu               sync.Mutex
+	vals             map[string]json.RawMessage
+	checkCtx         bool
+	failPutRemaining int
+	putAttempts      int
+	bindingsReads    int
+	putErr           error
 }
 
 func newMemSettingsStore() *memSettingsStore {
 	return &memSettingsStore{vals: map[string]json.RawMessage{}}
 }
 
-func (s *memSettingsStore) Setting(_ context.Context, key string, out any) (bool, error) {
+func (s *memSettingsStore) Setting(ctx context.Context, key string, out any) (bool, error) {
 	s.mu.Lock()
+	if key == bindingsKey {
+		s.bindingsReads++
+	}
+	checkCtx := s.checkCtx
 	raw, ok := s.vals[key]
 	s.mu.Unlock()
+	if checkCtx && ctx.Err() != nil {
+		return false, ctx.Err()
+	}
 	if !ok {
 		return false, nil
 	}
 	return true, json.Unmarshal(raw, out)
 }
 
-func (s *memSettingsStore) PutSetting(_ context.Context, key string, v any) error {
+func (s *memSettingsStore) PutSetting(ctx context.Context, key string, v any) error {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.putAttempts++
+	if s.checkCtx && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if s.failPutRemaining > 0 {
+		s.failPutRemaining--
+		if s.putErr != nil {
+			return s.putErr
+		}
+		return context.DeadlineExceeded
+	}
 	s.vals[key] = raw
-	s.mu.Unlock()
 	return nil
 }
 
@@ -100,6 +125,8 @@ type memSyncStore struct {
 	seq       int64
 	commits   int
 	commitErr error
+	tenure    larksyncwire.Tenure  // zero: the sync never changed hands
+	written   map[string]time.Time // when each cursor was, by binding|resource
 }
 
 func newMemSyncStore(now func() time.Time) *memSyncStore {
@@ -108,10 +135,37 @@ func newMemSyncStore(now func() time.Time) *memSyncStore {
 		now:              now,
 		cursors:          map[string]map[string]string{},
 		index:            map[string]larksyncwire.IndexRecord{},
+		written:          map[string]time.Time{},
 	}
 }
 
-var _ larksyncwire.Store = (*memSyncStore)(nil)
+var _ larksyncwire.SwitchStore = (*memSyncStore)(nil)
+
+func (s *memSyncStore) LarkSyncTenure(context.Context) (larksyncwire.Tenure, error) {
+	s.lmu.Lock()
+	defer s.lmu.Unlock()
+	return s.tenureLocked(), nil
+}
+
+func (s *memSyncStore) tenureLocked() larksyncwire.Tenure {
+	if s.tenure == (larksyncwire.Tenure{}) {
+		return larksyncwire.FirstTenure()
+	}
+	return s.tenure
+}
+
+func (s *memSyncStore) refuses(held larksyncwire.Tenure) bool {
+	return held != s.tenureLocked() || held.Owner != larksyncwire.OwnerBuiltin
+}
+
+func (s *memSyncStore) changeOwner(to larksyncwire.Owner) {
+	s.lmu.Lock()
+	defer s.lmu.Unlock()
+	s.tenure = larksyncwire.Tenure{Owner: to, Generation: s.tenureLocked().Generation + 1}
+	if to == larksyncwire.OwnerExtension {
+		s.tenure.Extension = standInID
+	}
+}
 
 func (s *memSyncStore) LarkSyncCursors(_ context.Context, binding string) (map[string]string, error) {
 	s.lmu.Lock()
@@ -123,9 +177,12 @@ func (s *memSyncStore) LarkSyncCursors(_ context.Context, binding string) (map[s
 	return out, nil
 }
 
-func (s *memSyncStore) DeleteLarkSyncCursors(_ context.Context, binding string) error {
+func (s *memSyncStore) DeleteLarkSyncCursors(_ context.Context, held larksyncwire.Tenure, binding string) error {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
+	if s.refuses(held) {
+		return larksyncwire.ErrNotOwner
+	}
 	delete(s.cursors, binding)
 	return nil
 }
@@ -142,9 +199,12 @@ func (s *memSyncStore) LarkSyncIndex(_ context.Context, keys []string) (map[stri
 	return out, nil
 }
 
-func (s *memSyncStore) CommitLarkSyncRun(_ context.Context, binding string, cursors map[string]string, recs []larksyncwire.IndexRecord, outbox []larksyncwire.OutboxRow) error {
+func (s *memSyncStore) CommitLarkSyncRun(_ context.Context, held larksyncwire.Tenure, binding string, cursors map[string]string, recs []larksyncwire.IndexRecord, outbox []larksyncwire.OutboxRow) error {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
+	if s.refuses(held) {
+		return larksyncwire.ErrNotOwner
+	}
 	if s.commitErr != nil {
 		return s.commitErr
 	}
@@ -154,6 +214,7 @@ func (s *memSyncStore) CommitLarkSyncRun(_ context.Context, binding string, curs
 	}
 	for k, v := range cursors {
 		s.cursors[binding][k] = v
+		s.written[binding+"|"+k] = s.now()
 	}
 	for _, r := range recs {
 		have, ok := s.index[r.Key]
@@ -163,11 +224,13 @@ func (s *memSyncStore) CommitLarkSyncRun(_ context.Context, binding string, curs
 			}
 			r.Sources = larksyncwire.MergeSources(have.Sources, r.Sources)
 		}
+		r.Updated = s.now()
 		s.index[r.Key] = r
 	}
 	for _, o := range outbox {
 		s.seq++
 		o.Seq, o.CreatedAt = s.seq, s.now()
+		o.Payload = larksyncwire.OutboxPayload(strings.ReplaceAll(string(o.Payload), `\u0000`, "")) // as jsonb needs it
 		s.outbox = append(s.outbox, o)
 	}
 	return nil
@@ -202,12 +265,94 @@ func (s *memSyncStore) LarkSyncDocsSince(_ context.Context, since time.Time) ([]
 	return out, nil
 }
 
-func (s *memSyncStore) PruneLarkSyncOutbox(_ context.Context, before time.Time) (int64, error) {
+func (s *memSyncStore) PruneLarkSyncOutbox(_ context.Context, held larksyncwire.Tenure, before time.Time) (int64, error) {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
+	if s.refuses(held) {
+		return 0, larksyncwire.ErrNotOwner
+	}
 	n := len(s.outbox)
 	s.outbox = slices.DeleteFunc(s.outbox, func(o larksyncwire.OutboxRow) bool { return o.CreatedAt.Before(before) })
 	return int64(n - len(s.outbox)), nil
+}
+
+func (s *memSyncStore) ReadLarkSync(_ context.Context, to larksyncwire.Saved) error {
+	s.lmu.Lock()
+	defer s.lmu.Unlock()
+	return s.readLocked(to)
+}
+
+func (s *memSyncStore) readLocked(to larksyncwire.Saved) error {
+	for binding, cursors := range s.cursors {
+		for resource, value := range cursors {
+			if err := to.Cursor(binding, resource, value, s.written[binding+"|"+resource]); err != nil {
+				return err
+			}
+		}
+	}
+	for _, r := range s.index {
+		if err := to.Index(r); err != nil {
+			return err
+		}
+	}
+	for _, o := range s.outbox {
+		if err := to.Row(o); err != nil {
+			return err
+		}
+	}
+	return to.Seq(s.seq)
+}
+
+func (s *memSyncStore) HandOverLarkSync(_ context.Context, held larksyncwire.Tenure, to larksyncwire.SuccessorExtensionID, check larksyncwire.Saved) (larksyncwire.Tenure, error) {
+	s.lmu.Lock()
+	defer s.lmu.Unlock()
+	if s.refuses(held) {
+		return larksyncwire.Tenure{}, larksyncwire.ErrNotOwner
+	}
+	if err := s.readLocked(check); err != nil {
+		return larksyncwire.Tenure{}, err
+	}
+	s.tenure = larksyncwire.Tenure{Owner: larksyncwire.OwnerExtension, Generation: held.Generation + 1, Extension: to}
+	return s.tenure, nil
+}
+
+func (s *memSyncStore) TakeBackLarkSync(_ context.Context, held larksyncwire.Tenure, fill func(larksyncwire.Saved) error, check larksyncwire.Saved) (larksyncwire.Tenure, error) {
+	s.lmu.Lock()
+	defer s.lmu.Unlock()
+	if held != s.tenureLocked() || held.Owner != larksyncwire.OwnerExtension {
+		return larksyncwire.Tenure{}, larksyncwire.ErrNotOwner
+	}
+	next := newMemSyncStore(s.now)
+	if err := fill(memTables{next}); err != nil {
+		return larksyncwire.Tenure{}, err
+	}
+	if err := next.readLocked(check); err != nil {
+		return larksyncwire.Tenure{}, err
+	}
+	s.cursors, s.written, s.index, s.outbox, s.seq = next.cursors, next.written, next.index, next.outbox, max(s.seq, next.seq)
+	s.tenure = larksyncwire.Tenure{Owner: larksyncwire.OwnerBuiltin, Generation: held.Generation + 1}
+	return s.tenure, nil
+}
+
+// memTables fills the tables of a store nobody else has.
+type memTables struct{ s *memSyncStore }
+
+func (m memTables) Cursor(binding, resource, value string, at time.Time) error {
+	if m.s.cursors[binding] == nil {
+		m.s.cursors[binding] = map[string]string{}
+	}
+	m.s.cursors[binding][resource], m.s.written[binding+"|"+resource] = value, at
+	return nil
+}
+func (m memTables) Index(r larksyncwire.IndexRecord) error { m.s.index[r.Key] = r; return nil }
+func (m memTables) Row(o larksyncwire.OutboxRow) error {
+	m.s.outbox = append(m.s.outbox, o)
+	return nil
+}
+func (m memTables) Seq(last int64) error {
+	slices.SortFunc(m.s.outbox, func(a, b larksyncwire.OutboxRow) int { return int(a.Seq - b.Seq) })
+	m.s.seq = last
+	return nil
 }
 
 func (s *memSyncStore) outboxOf(needle string) []larksyncwire.OutboxRow {
@@ -274,17 +419,22 @@ func (r *fakeRegistrar) lastBegin(t *testing.T) larksyncwire.RegisterOptions {
 
 // fakeUserAuth is the user OAuth fake.
 type fakeUserAuth struct {
-	mu         sync.Mutex
-	now        func() time.Time
-	refreshes  atomic.Int32
-	refresh    func(app larksyncwire.App, refreshToken string) (larksyncwire.Token, error)
-	configure  larksyncwire.RedirectReport
-	configured []string
-	deviceErr  error
-	devicePoll []larksyncwire.DevicePoll
-	exchange   map[string]larksyncwire.Token
-	exchanged  []string
-	authorized []larksyncwire.AuthRequest
+	mu               sync.Mutex
+	now              func() time.Time
+	refreshes        atomic.Int32
+	refresh          func(app larksyncwire.App, refreshToken string) (larksyncwire.Token, error)
+	refreshCtx       func(ctx context.Context, app larksyncwire.App, refreshToken string) (larksyncwire.Token, error)
+	configure        larksyncwire.RedirectReport
+	configured       []string
+	configuredScopes []string
+	scopesListed     atomic.Int32
+	openedScopes     []string
+	scopeListErr     error
+	deviceErr        error
+	devicePoll       []larksyncwire.DevicePoll
+	exchange         map[string]larksyncwire.Token
+	exchanged        []string
+	authorized       []larksyncwire.AuthRequest
 }
 
 func (f *fakeUserAuth) AuthorizeURL(r larksyncwire.AuthRequest) string {
@@ -305,11 +455,15 @@ func (f *fakeUserAuth) Exchange(_ context.Context, _ larksyncwire.App, code, red
 	return tok, nil
 }
 
-func (f *fakeUserAuth) Refresh(_ context.Context, app larksyncwire.App, refreshToken string) (larksyncwire.Token, error) {
+func (f *fakeUserAuth) Refresh(ctx context.Context, app larksyncwire.App, refreshToken string) (larksyncwire.Token, error) {
 	f.refreshes.Add(1)
 	f.mu.Lock()
+	fnCtx := f.refreshCtx
 	fn := f.refresh
 	f.mu.Unlock()
+	if fnCtx != nil {
+		return fnCtx(ctx, app, refreshToken)
+	}
 	if fn != nil {
 		return fn(app, refreshToken)
 	}
@@ -341,31 +495,40 @@ func (f *fakeUserAuth) DevicePoll(_ context.Context, _ larksyncwire.App, deviceC
 	return p, nil
 }
 
-func (f *fakeUserAuth) ConfigureRedirect(_ context.Context, app larksyncwire.App, redirectURI string, _ []string) larksyncwire.RedirectReport {
+func (f *fakeUserAuth) GrantedUserScopes(context.Context, larksyncwire.App) ([]string, error) {
+	f.scopesListed.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.openedScopes, f.scopeListErr
+}
+
+func (f *fakeUserAuth) ConfigureRedirect(_ context.Context, app larksyncwire.App, redirectURI string, scopes []string) larksyncwire.RedirectReport {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.configured = append(f.configured, app.AppID+" "+redirectURI)
+	f.configuredScopes = scopes
 	return f.configure
 }
 
 // fakeSyncer is one binding's reader.
 type fakeSyncer struct{ w *serviceWorld }
 
-func (s *fakeSyncer) Run(ctx context.Context, b larksyncwire.Binding, token func(context.Context) (string, error), cursors map[string]string, idx larksyncwire.Index) (larksyncwire.Result, error) {
+func (s *fakeSyncer) Run(ctx context.Context, b syncread.Binding, token func(context.Context) (string, error), cursors map[string]string, idx syncread.Index) (syncread.Result, error) {
 	s.w.mu.Lock()
 	fn := s.w.runs[b.BotID+"/"+b.AccountID]
 	s.w.ran = append(s.w.ran, b.Key)
 	s.w.mu.Unlock()
 	if fn == nil {
 		if _, err := token(ctx); err != nil {
-			return larksyncwire.Result{}, err
+			return syncread.Result{}, err
 		}
-		return larksyncwire.Result{}, nil
+		return syncread.Result{}, nil
 	}
-	return fn(ctx, b, token, cursors, idx)
+	res, err := fn(ctx, b, token, cursors, idx)
+	return res, readerError(err) // the scripts speak the hub's errors
 }
 
-func (s *fakeSyncer) Media(ctx context.Context, b larksyncwire.Binding, token func(context.Context) (string, error), ref string, _ int64) ([]byte, string, error) {
+func (s *fakeSyncer) Media(ctx context.Context, b syncread.Binding, token func(context.Context) (string, error), ref string, _ int64) ([]byte, string, error) {
 	tok, err := token(ctx)
 	if err != nil {
 		return nil, "", err
@@ -373,23 +536,14 @@ func (s *fakeSyncer) Media(ctx context.Context, b larksyncwire.Binding, token fu
 	return []byte(b.Key + " " + tok + " " + ref), "image/png", nil
 }
 
-func (s *fakeSyncer) ResolveUserNames(ctx context.Context, b larksyncwire.Binding, token func(context.Context) (string, error), openIDs []string) (map[string]string, error) {
-	s.w.mu.Lock()
-	fn := s.w.resolveNames
-	s.w.mu.Unlock()
-	if fn != nil {
-		return fn(ctx, b, token, openIDs)
-	}
-	return nil, nil
-}
-
-func (s *fakeSyncer) ResolveNamesWithFallback(ctx context.Context, b larksyncwire.Binding, token func(context.Context) (string, error), req larksyncwire.NameResolveRequest) (larksyncwire.NameResolveResult, error) {
+func (s *fakeSyncer) ResolveNamesWithFallback(ctx context.Context, b syncread.Binding, token func(context.Context) (string, error), req syncread.NameResolveRequest) (syncread.NameResolveResult, error) {
 	s.w.mu.Lock()
 	fn := s.w.resolveNamesWithFallback
 	legacy := s.w.resolveNames
 	s.w.mu.Unlock()
 	if fn != nil {
-		return fn(ctx, b, token, req)
+		res, err := fn(ctx, b, token, req)
+		return res, readerError(err)
 	}
 	if legacy != nil {
 		rawIDs := make([]string, len(req.OpenIDs))
@@ -397,12 +551,12 @@ func (s *fakeSyncer) ResolveNamesWithFallback(ctx context.Context, b larksyncwir
 			rawIDs[i] = string(id)
 		}
 		names, err := legacy(ctx, b, token, rawIDs)
-		return larksyncwire.NameResolveResult{UserNames: names}, err
+		return syncread.NameResolveResult{UserNames: names}, readerError(err)
 	}
-	return larksyncwire.NameResolveResult{}, nil
+	return syncread.NameResolveResult{}, nil
 }
 
-func (s *fakeSyncer) ExtractDocLinks(text string) []larksyncwire.PendingLinkCandidate {
+func (s *fakeSyncer) ExtractDocLinks(text string) []syncread.PendingLinkCandidate {
 	s.w.mu.Lock()
 	fn := s.w.extractDocLinks
 	s.w.mu.Unlock()
@@ -412,7 +566,7 @@ func (s *fakeSyncer) ExtractDocLinks(text string) []larksyncwire.PendingLinkCand
 	return nil
 }
 
-func (s *fakeSyncer) MergePendingLinks(existingCursor string, add []larksyncwire.PendingLinkCandidate) (string, int) {
+func (s *fakeSyncer) MergePendingLinks(existingCursor string, add []syncread.PendingLinkCandidate) (string, int) {
 	s.w.mu.Lock()
 	fn := s.w.mergePendingLinks
 	s.w.mu.Unlock()
@@ -422,7 +576,7 @@ func (s *fakeSyncer) MergePendingLinks(existingCursor string, add []larksyncwire
 	return existingCursor, 0
 }
 
-type syncRunFn func(ctx context.Context, b larksyncwire.Binding, token func(context.Context) (string, error), cursors map[string]string, idx larksyncwire.Index) (larksyncwire.Result, error)
+type syncRunFn func(ctx context.Context, b syncread.Binding, token func(context.Context) (string, error), cursors map[string]string, idx syncread.Index) (syncread.Result, error)
 
 // fakeHost implements Host for unit testing Service.
 type fakeHost struct {
@@ -549,10 +703,10 @@ type serviceWorld struct {
 	mu                       sync.Mutex
 	clock                    time.Time
 	runs                     map[string]syncRunFn
-	resolveNames             func(ctx context.Context, b larksyncwire.Binding, token func(context.Context) (string, error), openIDs []string) (map[string]string, error)
-	resolveNamesWithFallback func(ctx context.Context, b larksyncwire.Binding, token func(context.Context) (string, error), req larksyncwire.NameResolveRequest) (larksyncwire.NameResolveResult, error)
-	extractDocLinks          func(text string) []larksyncwire.PendingLinkCandidate
-	mergePendingLinks        func(existingCursor string, add []larksyncwire.PendingLinkCandidate) (string, int)
+	resolveNames             func(ctx context.Context, b syncread.Binding, token func(context.Context) (string, error), openIDs []string) (map[string]string, error)
+	resolveNamesWithFallback func(ctx context.Context, b syncread.Binding, token func(context.Context) (string, error), req syncread.NameResolveRequest) (syncread.NameResolveResult, error)
+	extractDocLinks          func(text string) []syncread.PendingLinkCandidate
+	mergePendingLinks        func(existingCursor string, add []syncread.PendingLinkCandidate) (string, int)
 	ran                      []string
 	readers                  int
 }
@@ -579,7 +733,7 @@ func newServiceWorld(t *testing.T) *serviceWorld {
 	svc := NewService(w.host)
 	svc.userAuth = w.ua
 	svc.now = w.now
-	svc.newSyncer = func() larksyncwire.Syncer {
+	svc.newSyncer = func() reader {
 		w.mu.Lock()
 		w.readers++
 		w.mu.Unlock()
@@ -702,3 +856,10 @@ func marshalJSON(t *testing.T, v any) string {
 	}
 	return string(b)
 }
+
+func (w *serviceWorld) tokenFunc(key string) tokenFunc {
+	return func(ctx context.Context) (string, error) { return w.svc.accessToken(ctx, key, "") }
+}
+
+// dueFull says whether the scheduler would start b's full run at now.
+func dueFull(b syncBinding, now time.Time) bool { return b.readable() && syncrun.Due(b.State, now) }

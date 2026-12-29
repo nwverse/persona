@@ -6,12 +6,16 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import traceback
 import unittest
 from unittest import mock
 
-import android_signing_worker as worker
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test"))
+import fake_exe  # noqa: E402
+
+import android_signing_worker as worker  # noqa: E402
 
 CERT = "a" * 64
 
@@ -237,6 +241,95 @@ class SigningWorkerTests(unittest.TestCase):
         commit_cmds = [cmd[-1] for cmd in self.calls if cmd[0] == "ssh" and "os.replace" in cmd[-1]]
         self.assertEqual(len(commit_cmds), 1)
         self.assertNotIn("read_bytes", commit_cmds[0])
+
+    def test_sdk_tool_selects_newest_stable_build_tools_numerically(self):
+        sdk = self.root / "sdk"
+        for version in ("9.0.0", "35.0.2", "35.0.10", "36.0.0-rc2", "36.0.0-rc10", "36.0.0", "VanillaIceCream"):
+            tool_path = sdk / "build-tools" / version / "apksigner"
+            tool_path.parent.mkdir(parents=True, exist_ok=True)
+            fake_exe.write(tool_path, "#!/bin/sh\n")
+        config = dict(self.config, sdk_dir=str(sdk))
+        self.assertEqual(Path(worker.sdk_tool(config, "apksigner")).parent.name, "36.0.0")
+
+        rc_sdk = self.root / "rc-sdk"
+        for version in ("36.0.0-rc2", "36.0.0-rc10"):
+            tool_path = rc_sdk / "build-tools" / version / "apksigner"
+            tool_path.parent.mkdir(parents=True, exist_ok=True)
+            fake_exe.write(tool_path, "#!/bin/sh\n")
+        rc_config = dict(self.config, sdk_dir=str(rc_sdk))
+        self.assertEqual(Path(worker.sdk_tool(rc_config, "apksigner")).parent.name, "36.0.0-rc10")
+
+    def test_three_file_signing_host_deployment_imports_without_repo_siblings(self):
+        deploy_dir = self.root / "signing-host"
+        deploy_dir.mkdir()
+        release_dir = Path(worker.__file__).resolve().parent
+        for filename in ("publish_android_apk.py", "android_signing_worker.py", "android_apk_atomic.py"):
+            shutil.copyfile(release_dir / filename, deploy_dir / filename)
+        sdk = self.root / "isolated-sdk"
+        for version in ("36.0.0-rc1", "36.0.0", "VanillaIceCream"):
+            tool_path = sdk / "build-tools" / version / "apksigner"
+            tool_path.parent.mkdir(parents=True, exist_ok=True)
+            fake_exe.write(tool_path, "#!/bin/sh\n")
+        probe = (
+            "import pathlib, sys; "
+            f"sys.path.insert(0, {str(deploy_dir)!r}); "
+            "import android_signing_worker as w; "
+            f"print(pathlib.Path(w.sdk_tool({{'sdk_dir': {str(sdk)!r}}}, 'apksigner')).parent.name)"
+        )
+        output = subprocess.check_output([sys.executable, "-I", "-c", probe], text=True).strip()
+        self.assertEqual(output, "36.0.0")
+
+    def test_poll_does_not_fail_after_commit_on_cleanup_ssh_failure(self):
+        base_execute = self.fake_execute
+
+        def fail_post_commit_cleanup(command, *, environment=None):
+            if command[0] == "ssh" and command[-1].startswith("rm -f -- "):
+                raise ValueError("transient cleanup ssh failure")
+            return base_execute(command, environment=environment)
+
+        with mock.patch.object(worker, "execute", side_effect=fail_post_commit_cleanup), \
+                mock.patch.object(worker, "sdk_tool", side_effect=lambda config, name: name):
+            self.assertEqual(worker.run(self.config), "signed " + self.request["source_sha"])
+        self.assertTrue((self.queue / "signed.apk").is_file())
+        self.assertTrue((self.queue / "receipt.json").is_file())
+        self.assertEqual(list(self.queue.glob("*.pending-*")), [])
+
+    def test_poll_preserves_primary_error_when_cleanup_ssh_also_fails(self):
+        base_execute = self.fake_execute
+
+        def fail_upload_and_cleanup(command, *, environment=None):
+            if command[0] == "scp" and ".pending-" in command[-1]:
+                raise ValueError("primary upload failure")
+            if command[0] == "ssh" and command[-1].startswith("rm -f -- "):
+                raise ValueError("cleanup ssh failure")
+            return base_execute(command, environment=environment)
+
+        with mock.patch.object(worker, "execute", side_effect=fail_upload_and_cleanup), \
+                mock.patch.object(worker, "sdk_tool", side_effect=lambda config, name: name):
+            with self.assertRaisesRegex(ValueError, "primary upload failure"):
+                worker.run(self.config)
+
+    def test_sign_removes_unverified_output_and_intermediate_aligned_apk(self):
+        work = self.root / "direct-sign"
+        work.mkdir()
+        unsigned = work / "unsigned.apk"
+        output = work / "signed.apk"
+        shutil.copyfile(self.apk, unsigned)
+
+        bad_config = dict(self.config, expected_cert_sha256="c" * 64)
+        with mock.patch.object(worker, "execute", side_effect=self.fake_execute), \
+                mock.patch.object(worker, "sdk_tool", side_effect=lambda config, name: name):
+            with self.assertRaisesRegex(ValueError, "certificate differs"):
+                worker.sign(unsigned, output, bad_config, self.request)
+        self.assertFalse(output.exists(), "unverified signed APK must not remain on disk after failure")
+        self.assertFalse((work / "aligned.apk").exists(), "intermediate aligned.apk must be removed")
+
+        with mock.patch.object(worker, "execute", side_effect=self.fake_execute), \
+                mock.patch.object(worker, "sdk_tool", side_effect=lambda config, name: name):
+            receipt = worker.sign(unsigned, output, self.config, self.request)
+        self.assertTrue(output.is_file())
+        self.assertEqual(receipt["certificate_sha256"], CERT)
+        self.assertFalse((work / "aligned.apk").exists(), "intermediate aligned.apk must be removed after sign")
 
 
 if __name__ == "__main__":

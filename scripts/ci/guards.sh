@@ -1,7 +1,15 @@
 #!/bin/bash
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
-ci_run 'Repository privacy' 180 python3 scripts/privacy_check.py
+# Every guard runs even when another fails, so one failure never hides the next; the script fails if any did.
+failed=()
+ci_run() { ci_run_step "$@" || failed+=("$1"); }
+trap 'exit 130' INT
+# The full-tree scan grows with the tracked tree (60,423 files measured clean in
+# 628s on the 0.25.0-beta.3 source in the Android release lane; ~61.9k by
+# 2026-12-23) and the old 180s cap kills it deterministically (issue #39447).
+# 900s matches the container lane (#38947); the scan rules are unchanged.
+ci_run 'Repository privacy' 900 python3 scripts/privacy_check.py
 if [ -n "${CI_BASE_SHA:-}" ]; then
   ci_run 'Commit and changed-file privacy' 180 python3 scripts/privacy_check.py --range "${CI_BASE_SHA}..HEAD"
 fi
@@ -13,6 +21,9 @@ ci_run 'Frozen migrations' 60 python3 scripts/ci/migration_freeze.py
 ci_run 'Migration expand-only contract DDL' 60 python3 scripts/ci/migration_contract_check.py
 # Fixed time.Sleep calls in Go tests may stay or fall, never rise. A // sleep-ok: <reason> line does not count.
 ci_run 'Fixed sleeps' 60 python3 scripts/ci/sleep_ratchet.py
+# How often non-test Core Go code names an official extension id as a string literal may stay or fall, never rise
+# (#45033). Ids come from extensions/; the merge base and the change are counted with the same ids, no baseline file.
+ci_run 'Core extension name references' 60 python3 scripts/ci/extension_name_ratchet.py
 # Hard-coded px font sizes in web/src may stay or fall, never rise (docs/design/task-cards.md 4.1).
 ci_run 'Web font sizes' 60 python3 scripts/ci/web_font_ratchet.py
 # Hex colors, arbitrary radii, shadows and motion past the web tokens, and sticky beside overflow-hidden, may stay or
@@ -49,3 +60,11 @@ ci_run 'No CallKit in Apple sources and build settings' 120 python3 scripts/test
 # Generated wire types (schema/extension, schema/wire) match their schemas; fixture samples hold to schema/wire; no
 # hand-written copy of a generated type returns (#7891 stage 5).
 ci_run 'Generated wire types' 120 python3 scripts/test/test_wire_schema.py
+# Standalone extensions under extensions/<id>/ may only depend on sdk/go, sdk/ts, and pluginkit —
+# never outer repository directories or sibling extensions.
+ci_run 'Extension import isolation' 60 python3 scripts/extensions/check-isolation.py
+if [ "${#failed[@]}" -gt 0 ]; then
+  printf '\nRepository guards: %d failed\n' "${#failed[@]}"
+  printf '  %s\n' "${failed[@]}"
+  exit 1
+fi

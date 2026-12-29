@@ -51,7 +51,12 @@ func (ps *extensions) secretsCall(ctx context.Context, program *extension.Extens
 	if err != nil {
 		return nil, secretsUnavailable(ctx)
 	}
-	call, cancel := context.WithTimeout(ctx, 5*time.Second)
+	release, err := ps.storageGate.Acquire(ctx, scope.Plugin+"\x00secrets", storage.IsSecretWriteMethod(method))
+	if err != nil {
+		return nil, storeError(ctx, err)
+	}
+	defer release()
+	call, cancel := context.WithTimeout(db.WithRole(ctx, db.PoolExtension), 5*time.Second)
 	defer cancel()
 	var result any
 	err = backend.Transaction(call, func(tx pgx.Tx) error {

@@ -30,6 +30,9 @@ import { loadPages } from "../../lib/lazy-page";
 import { resetSourceConversationsForTest } from "../../lib/messaging-sources";
 import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
 import { getState, reset as resetStore } from "../../lib/store";
+import { NotificationsPage, plainErrorText } from "./NotificationsPage";
+import { Toasts } from "../../ui/atoms";
+import { SettingsAdvancedReveal } from "../settings/SettingsParts";
 import { SettingsV2Shell } from "./SettingsV2Shell";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -48,6 +51,83 @@ const flush = async (times = 10) => {
     });
   }
 };
+
+function soundQuietGroup() {
+  const group = host.querySelector<HTMLElement>('[data-settings-group="notify-sound-quiet"]');
+  expect(group).not.toBeNull();
+  return group!;
+}
+
+function soundQuietToggle() {
+  const toggle = soundQuietGroup().querySelector<HTMLButtonElement>(
+    '[data-group-title] button[aria-expanded]',
+  );
+  expect(toggle).not.toBeNull();
+  return toggle!;
+}
+
+function expectSoundQuietOpen(open: boolean) {
+  expect(soundQuietToggle().getAttribute("aria-expanded")).toBe(String(open));
+  const body = soundQuietGroup().querySelector(".rounded-card");
+  expect(body).not.toBeNull();
+  expect(body!.closest("[inert]") !== null).toBe(!open);
+}
+
+async function expandSoundQuiet() {
+  const toggle = soundQuietToggle();
+  if (toggle.getAttribute("aria-expanded") !== "true") {
+    await act(async () => toggle.click());
+    await flush();
+  }
+  expectSoundQuietOpen(true);
+}
+
+async function settleSoundQuietFold() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  });
+  await flush();
+}
+
+function installNotificationFoldApi(
+  prefs: Record<string, unknown> = {},
+  urgentResponse?: Promise<Response>,
+) {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/devices/") && url.includes("/prefs")) {
+        return json({
+          input: true,
+          done: "long",
+          long_turn_seconds: 30,
+          quiet: { enabled: false, start: "23:00", end: "07:00" },
+          ...prefs,
+        });
+      }
+      if (url.includes("/push/grading")) return json({ enabled: false });
+      if (url.includes("/assistant/urgent-call")) {
+        return urgentResponse ?? json({ can_write: true, settings: { ring_computers: false } });
+      }
+      if (url.includes("/api/v1/messaging")) return json({ sources: [] });
+      return json({});
+    }),
+  );
+}
+
+async function renderNotifications(path = "/settings?tab=notifications") {
+  history.replaceState(null, "", path);
+  await act(async () => {
+    root.render(
+      <Suspense fallback={null}>
+        <SettingsV2Shell onToggleSidebar={() => {}} />
+      </Suspense>,
+    );
+  });
+  await act(async () => vi.dynamicImportSettled());
+  await flush(12);
+}
 
 function installMockObservers(scrollerWidth = 1052) {
   class FakeResizeObserver {
@@ -142,7 +222,7 @@ describe("Settings v2 NotificationsPage", () => {
           }
           return json(prefsBody);
         }
-        if (url.includes("/push/ln-mode")) {
+        if (url.includes("/push/grading")) {
           if (method === "PUT" && body && typeof body === "object" && "enabled" in body) {
             lnEnabled = Boolean((body as { enabled: boolean }).enabled);
           }
@@ -177,23 +257,32 @@ describe("Settings v2 NotificationsPage", () => {
     await act(async () => vi.dynamicImportSettled());
     await flush();
 
-    // Exactly 4 titled cards, zero untitled cards, zero outer footers.
+    // Exactly 5 titled cards, zero untitled cards, zero outer footers.
     const groups = [...host.querySelectorAll<HTMLElement>("[data-group]")];
-    expect(groups).toHaveLength(4);
+    expect(groups).toHaveLength(5);
     const titles = groups.map((g) => g.querySelector("[data-group-title]")?.textContent?.trim());
     expect(titles).toEqual([
       "Browser & Offline",
       "Sound & Quiet Hours",
       "Agent Alerts",
+      "Unread",
       "Message Sources",
     ]);
     expect(host.querySelectorAll("[data-group-footer]")).toHaveLength(0);
 
-    // SSOT right-rail TOC aligns 1:1 with the 4 cards.
+    // SSOT right-rail TOC aligns 1:1 with the 5 cards.
     const rail = host.querySelector('[data-settings-toc="rail"]');
     expect(rail).not.toBeNull();
     const tocItems = [...rail!.querySelectorAll("button")].map((b) => b.textContent?.trim());
     expect(tocItems).toEqual(titles);
+
+    // Everyday Browser and Agent controls stay direct; only the two low-frequency groups have folds.
+    expect(host.querySelector('[data-settings-group="system"] [data-group-title] button[aria-expanded]')).toBeNull();
+    expect(host.querySelector('[data-settings-group="done"] [data-group-title] button[aria-expanded]')).toBeNull();
+    expect(soundQuietGroup().querySelector("[data-settings-group]")).toBeNull();
+    expectSoundQuietOpen(false);
+    expect(host.querySelector('[data-settings-group="messages-sources"] [data-group-title] button[aria-expanded]')?.getAttribute("aria-expanded")).toBe("false");
+    await expandSoundQuiet();
 
     // Card 1: Browser notifications switch enables Always show switch.
     const sysSwitch = host.querySelector<HTMLButtonElement>(
@@ -282,6 +371,386 @@ describe("Settings v2 NotificationsPage", () => {
     expect(feishuSwitch.getAttribute("aria-checked")).toBe("false");
   });
 
+  it("shows a retryable failure for messaging sources instead of the empty state when discovery fails", async () => {
+    let messagingFails = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/devices/") && url.includes("/prefs")) {
+          return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
+        }
+        if (url.includes("/push/grading")) return json({ enabled: false });
+        if (url.includes("/assistant/urgent-call")) {
+          return json({ can_write: true, settings: { ring_computers: false } });
+        }
+        if (url.includes("/api/v1/messaging")) {
+          if (messagingFails) return json({ error: "gateway timeout" }, 502);
+          return json({
+            sources: [{ id: "feishu", name: "Feishu", capabilities: ["read", "send"] }],
+          });
+        }
+        return json({});
+      }),
+    );
+
+    await renderNotifications();
+
+    const messagesGroup = host.querySelector<HTMLElement>('[data-settings-group="messages-sources"]')!;
+    expect(messagesGroup.textContent).toContain(t("settings-messages.sources_load_failed"));
+    expect(messagesGroup.textContent).not.toContain(t("settings-messages.sources_empty"));
+
+    messagingFails = false;
+    const retry = [...messagesGroup.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes(t("settings-messages.sources_retry")),
+    )!;
+    expect(retry).toBeDefined();
+    await act(async () => retry.click());
+    await flush();
+
+    expect(host.querySelector('[data-messaging-source="feishu"]')).not.toBeNull();
+    expect(messagesGroup.textContent).not.toContain(t("settings-messages.sources_load_failed"));
+  });
+
+  it("shows pending feedback and locks retry while message discovery is reloading", async () => {
+    let messagingMode: "fail" | "hold" | "ok" = "fail";
+    let resolveHeld: ((response: Response) => void) | null = null;
+    let messagingCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/devices/") && url.includes("/prefs")) {
+          return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
+        }
+        if (url.includes("/push/grading")) return json({ enabled: false });
+        if (url.includes("/assistant/urgent-call")) {
+          return json({ can_write: true, settings: { ring_computers: false } });
+        }
+        if (url.includes("/api/v1/messaging")) {
+          messagingCalls += 1;
+          if (messagingMode === "fail") return json({ error: "gateway timeout" }, 502);
+          if (messagingMode === "hold") {
+            return new Promise<Response>((resolve) => {
+              resolveHeld = resolve;
+            });
+          }
+          return json({
+            sources: [{ id: "feishu", name: "Feishu", capabilities: ["read", "send"] }],
+          });
+        }
+        return json({});
+      }),
+    );
+
+    await renderNotifications();
+
+    const messagesGroup = host.querySelector<HTMLElement>('[data-settings-group="messages-sources"]')!;
+    expect(messagesGroup.textContent).toContain(t("settings-messages.sources_load_failed"));
+
+    messagingMode = "hold";
+    const findRetry = () =>
+      [...messagesGroup.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+        b.textContent?.includes(t("settings-messages.sources_retry")),
+      );
+    await act(async () => findRetry()!.click());
+
+    // While the slow retry is in flight the control must read as busy/disabled, not idle and clickable.
+    const pendingRetry = findRetry()!;
+    expect(pendingRetry).toBeDefined();
+    expect(pendingRetry.disabled).toBe(true);
+    expect(pendingRetry.getAttribute("aria-busy")).toBe("true");
+    expect(pendingRetry.querySelector("span[aria-hidden]")).not.toBeNull();
+    expect(pendingRetry.textContent).toContain(t("settings-messages.sources_retry"));
+    const callsWhilePending = messagingCalls;
+
+    // A second activation must not start another discovery request (disabled button + inflight dedupe).
+    await act(async () => {
+      pendingRetry.click();
+      await Promise.resolve();
+    });
+    expect(messagingCalls).toBe(callsWhilePending);
+
+    await act(async () => resolveHeld!(json({ sources: [{ id: "feishu", name: "Feishu" }] })));
+    await flush();
+
+    expect(host.querySelector('[data-messaging-source="feishu"]')).not.toBeNull();
+    expect(messagesGroup.textContent).not.toContain(t("settings-messages.sources_load_failed"));
+    expect(messagesGroup.querySelector('[data-testid="messaging-sources-retry"]')).toBeNull();
+  });
+
+  it("rolls back the urgent-computers switch and shows a plain-language error when the save fails", async () => {
+    let resolvePut!: (response: Response) => void;
+    const putResponse = new Promise<Response>((resolve) => {
+      resolvePut = resolve;
+    });
+    const puts: { url: string; body: unknown }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = init?.method ?? "GET";
+        if (url.includes("/devices/") && url.includes("/prefs")) {
+          return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
+        }
+        if (url.includes("/push/grading")) return json({ enabled: false });
+        if (url.includes("/assistant/urgent-call")) {
+          if (method === "PUT") {
+            puts.push({ url, body: typeof init?.body === "string" ? JSON.parse(init.body) : init?.body });
+            return putResponse;
+          }
+          return json({ can_write: true, settings: { ring_computers: false } });
+        }
+        if (url.includes("/api/v1/messaging")) return json({ sources: [] });
+        return json({});
+      }),
+    );
+
+    history.replaceState(null, "", "/settings?tab=notifications");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <>
+            <SettingsV2Shell onToggleSidebar={() => {}} />
+            <Toasts />
+          </>
+        </Suspense>,
+      );
+    });
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    await expandSoundQuiet();
+
+    const urgentSwitch = host.querySelector<HTMLButtonElement>(
+      '[data-settings-row="notify-urgent-computers"] [role="switch"]',
+    )!;
+    expect(urgentSwitch.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => urgentSwitch.click());
+    // Optimistic move while the request is in flight; the control is locked against a second toggle.
+    expect(urgentSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(urgentSwitch.disabled).toBe(true);
+    expect(puts.at(-1)?.body).toEqual(expect.objectContaining({ ring_computers: true }));
+
+    await act(async () => resolvePut(json({ error: "internal" }, 500)));
+    await flush();
+
+    // Failed save rolls the switch back and tells the user in plain language (no HTTP code).
+    expect(urgentSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(urgentSwitch.disabled).toBe(false);
+    expect(document.body.textContent).toContain("Couldn't save");
+    expect(document.body.textContent).not.toContain("HTTP 500");
+  });
+
+  it.each([
+    {
+      case: "Alert sound is enabled",
+      sound: true,
+      quiet: { enabled: false, start: "23:00", end: "07:00" },
+    },
+    {
+      case: "Quiet hours are enabled",
+      sound: false,
+      quiet: { enabled: true, start: "23:00", end: "07:00" },
+    },
+    {
+      case: "Quiet hours have custom times while disabled",
+      sound: false,
+      quiet: { enabled: false, start: "22:30", end: "06:45" },
+    },
+  ])("reveals Sound & Quiet Hours when $case", async ({ sound, quiet }) => {
+    if (sound) localStorage.setItem("persona.attentionSound", "1");
+    installNotificationFoldApi({ quiet });
+    await renderNotifications();
+
+    expectSoundQuietOpen(true);
+    expect(
+      soundQuietGroup().querySelector('[data-settings-row="notify-sound"]')!.closest("[inert]"),
+    ).toBeNull();
+    expect(
+      soundQuietGroup().querySelector('[data-settings-row="notify-quiet"]')!.closest("[inert]"),
+    ).toBeNull();
+    if (quiet.enabled) {
+      const fields = [...soundQuietGroup().querySelectorAll('input[type="time"]')];
+      expect(fields).toHaveLength(2);
+      expect(fields.every((field) => field.closest("[inert]") === null)).toBe(true);
+    }
+  });
+
+  it.each([
+    "notify-sound-quiet",
+    "notify-sound",
+    "notify-quiet",
+    "notify-quiet-start",
+    "notify-quiet-end",
+  ])("reveals Sound & Quiet Hours for a direct #%s link", async (anchor) => {
+    installNotificationFoldApi();
+    await renderNotifications(`/settings?tab=notifications#${anchor}`);
+
+    expectSoundQuietOpen(true);
+    expect(
+      soundQuietGroup().querySelector('[data-settings-row="notify-quiet"]')!.closest("[inert]"),
+    ).toBeNull();
+    if (!["notify-sound-quiet", "notify-quiet-start", "notify-quiet-end"].includes(anchor)) {
+      const row = soundQuietGroup().querySelector(`[data-settings-row="${anchor}"]`);
+      expect(row, anchor).not.toBeNull();
+      expect(row!.closest("[inert]"), anchor).toBeNull();
+    }
+  });
+
+  it("reveals a delayed urgent-calls target from a direct link without undoing a manual fold", async () => {
+    let resolveUrgent!: (response: Response) => void;
+    const urgentResponse = new Promise<Response>((resolve) => {
+      resolveUrgent = resolve;
+    });
+    installNotificationFoldApi({}, urgentResponse);
+    await renderNotifications("/settings?tab=notifications#notify-urgent-computers");
+
+    // The parent has finished its first renders while the urgent-call request is still pending.
+    expectSoundQuietOpen(false);
+    expect(soundQuietGroup().querySelector('[data-settings-row="notify-urgent-computers"]')).toBeNull();
+
+    await act(async () => {
+      resolveUrgent(json({ can_write: true, settings: { ring_computers: false } }));
+      await urgentResponse;
+    });
+    await flush();
+
+    expectSoundQuietOpen(true);
+    const row = soundQuietGroup().querySelector('[data-settings-row="notify-urgent-computers"]');
+    const urgentSwitch = row?.querySelector<HTMLButtonElement>('[role="switch"]');
+    expect(row).not.toBeNull();
+    expect(urgentSwitch).not.toBeNull();
+    expect(urgentSwitch!.closest("[inert]")).toBeNull();
+
+    await act(async () => soundQuietToggle().click());
+    await settleSoundQuietFold();
+    expectSoundQuietOpen(false);
+
+    const radios = [...host.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    expect(radios).toHaveLength(3);
+    await act(async () => radios[2].click());
+    await flush();
+    expectSoundQuietOpen(false);
+  });
+
+  it("reveals a delayed urgent-calls target from a Settings search result", async () => {
+    await initI18n("zh-Hans");
+    let resolveUrgent!: (response: Response) => void;
+    const urgentResponse = new Promise<Response>((resolve) => {
+      resolveUrgent = resolve;
+    });
+    installNotificationFoldApi({}, urgentResponse);
+    await renderNotifications("/settings");
+
+    const search = host.querySelector<HTMLInputElement>("[data-settings-search-input]")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        search,
+        t("settings-notifications.urgent_computers"),
+      );
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    const result = [...host.querySelectorAll<HTMLButtonElement>(".sv2-search-result")].find(
+      (button) => button.textContent?.includes(t("settings-notifications.urgent_computers")),
+    );
+    expect(result).not.toBeUndefined();
+    await act(async () => result!.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+
+    expect(location.search + location.hash).toBe("?tab=notifications#notify-urgent-computers");
+    expect(soundQuietGroup().querySelector('[data-settings-row="notify-urgent-computers"]')).toBeNull();
+    expectSoundQuietOpen(false);
+
+    await act(async () => {
+      resolveUrgent(json({ can_write: true, settings: { ring_computers: true } }));
+      await urgentResponse;
+    });
+    await flush();
+
+    expectSoundQuietOpen(true);
+    const urgentSwitch = soundQuietGroup().querySelector<HTMLButtonElement>(
+      '[data-settings-row="notify-urgent-computers"] [role="switch"]',
+    );
+    expect(urgentSwitch).not.toBeNull();
+    expect(urgentSwitch!.closest("[inert]")).toBeNull();
+  });
+
+  it("reveals Alert sound from a Settings search result", async () => {
+    await initI18n("zh-Hans");
+    installNotificationFoldApi();
+    await renderNotifications("/settings");
+
+    const search = host.querySelector<HTMLInputElement>("[data-settings-search-input]")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        search,
+        t("settings-notifications.sound"),
+      );
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    const result = [...host.querySelectorAll<HTMLButtonElement>(".sv2-search-result")].find(
+      (button) => button.textContent?.includes(t("settings-notifications.sound")),
+    );
+    expect(result).not.toBeUndefined();
+    await act(async () => result!.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+
+    expect(location.search + location.hash).toBe("?tab=notifications#notify-sound");
+    expectSoundQuietOpen(true);
+    expect(
+      soundQuietGroup().querySelector('[data-settings-row="notify-sound"]')!.closest("[inert]"),
+    ).toBeNull();
+  });
+
+  it("reveals Sound & Quiet Hours for the Modified only reveal signal", async () => {
+    installNotificationFoldApi();
+    history.replaceState(null, "", "/settings?tab=notifications");
+    await act(async () => {
+      root.render(
+        <SettingsAdvancedReveal.Provider value={true}>
+          <NotificationsPage />
+        </SettingsAdvancedReveal.Provider>,
+      );
+    });
+    await flush();
+
+    expectSoundQuietOpen(true);
+  });
+
+  it("keeps configured details visible while the Modified only filter is active", async () => {
+    localStorage.setItem("persona.attentionSound", "1");
+    installNotificationFoldApi();
+    await renderNotifications();
+    expectSoundQuietOpen(true);
+
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-modified-filter]")!.click());
+    await flush();
+
+    expect(host.querySelector("[data-settings-modified-filter]")?.getAttribute("aria-pressed")).toBe("true");
+    expectSoundQuietOpen(true);
+  });
+
+  it("respects a manual fold with non-default quiet hours through an unrelated preference save", async () => {
+    installNotificationFoldApi({ quiet: { enabled: true, start: "23:00", end: "07:00" } });
+    await renderNotifications("/settings?tab=notifications#notify-sound");
+    expectSoundQuietOpen(true);
+
+    await act(async () => soundQuietToggle().click());
+    await settleSoundQuietFold();
+    expectSoundQuietOpen(false);
+
+    const radios = [...host.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    expect(radios).toHaveLength(3);
+    await act(async () => radios[2].click());
+    await flush();
+    expectSoundQuietOpen(false);
+  });
+
   it("handles hub prefs load failure with retry and unsupported low-distraction cleanly while keeping Alert sound usable", async () => {
     let prefsCalls = 0;
     vi.stubGlobal(
@@ -293,7 +762,7 @@ describe("Settings v2 NotificationsPage", () => {
           if (prefsCalls === 1) return json({ error: "hub unreachable" }, 500);
           return json({ input: true, done: "off", quiet: { enabled: false, start: "23:00", end: "07:00" } });
         }
-        if (url.includes("/push/ln-mode")) {
+        if (url.includes("/push/grading")) {
           return json({ error: "not found" }, 404);
         }
         if (url.includes("/api/v1/messaging")) {
@@ -314,7 +783,8 @@ describe("Settings v2 NotificationsPage", () => {
     await act(async () => vi.dynamicImportSettled());
     await flush();
 
-    // Alert sound works even when hub prefs failed.
+    // Alert sound works even when hub prefs failed; the load error reveals its group.
+    expectSoundQuietOpen(true);
     const soundSwitch = host.querySelector<HTMLButtonElement>(
       '[data-settings-row="notify-sound"] [role="switch"]',
     )!;
@@ -349,7 +819,7 @@ describe("Settings v2 NotificationsPage", () => {
         if (url.includes("/devices/") && url.includes("/prefs")) {
           return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
         }
-        if (url.includes("/push/ln-mode")) return json({ enabled: false });
+        if (url.includes("/push/grading")) return json({ enabled: false });
         if (url.includes("/api/v1/messaging")) return json({ sources: [] });
         if (url.includes("/settings/collab/lark")) {
           if (method === "PUT" && body) {
@@ -460,7 +930,7 @@ describe("Settings v2 NotificationsPage", () => {
         if (url.includes("/devices/") && url.includes("/prefs")) {
           return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
         }
-        if (url.includes("/push/ln-mode")) return json({ enabled: false });
+        if (url.includes("/push/grading")) return json({ enabled: false });
         if (url.includes("/api/v1/messaging")) return json({ sources: [] });
         return json({});
       }),
@@ -501,7 +971,7 @@ describe("Settings v2 NotificationsPage", () => {
         if (url.includes("/devices/") && url.includes("/prefs")) {
           return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
         }
-        if (url.includes("/push/ln-mode")) return json({ enabled: false });
+        if (url.includes("/push/grading")) return json({ enabled: false });
         if (url.includes("/api/v1/messaging")) return json({ sources: [] });
         if (url.includes("/notification-categories")) {
           return json({ categories });
@@ -544,13 +1014,14 @@ describe("Settings v2 NotificationsPage", () => {
     expect(extGroup).not.toBeNull();
     expect(extGroup.querySelector<HTMLElement>(":scope > .rounded-card")?.style.boxShadow).toContain("var(--accent)");
 
-    // 1:1 right-rail TOC includes Extension alerts alongside the 4 base cards
+    // 1:1 right-rail TOC includes Extension alerts alongside the 5 base cards
     const rail = host.querySelector('[data-settings-toc="rail"]')!;
     const tocItems = [...rail.querySelectorAll("button")].map((b) => b.textContent?.trim());
     expect(tocItems).toEqual([
       t("settings-v2.section_notify_browser"),
       t("settings-v2.section_notify_sound_quiet"),
       t("settings-v2.section_notify_agents"),
+      t("settings-manualread.group"),
       t("settings-notifications.extension_alerts_title"),
       t("settings-v2.section_notify_messages"),
     ]);
@@ -630,7 +1101,7 @@ describe("Settings v2 NotificationsPage", () => {
         if (url.includes("/devices/") && url.includes("/prefs")) {
           return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
         }
-        if (url.includes("/push/ln-mode")) return json({ enabled: false });
+        if (url.includes("/push/grading")) return json({ enabled: false });
         if (url.includes("/api/v1/messaging")) return json({ sources: [] });
         if (url.includes("/assistant/attention")) {
           if (method === "PUT" && body && typeof body === "object" && "decay" in body) {
@@ -679,13 +1150,14 @@ describe("Settings v2 NotificationsPage", () => {
     const decayGroup = host.querySelector<HTMLElement>('[data-settings-group="attention-decay"]')!;
     expect(decayGroup).not.toBeNull();
 
-    // 1:1 right-rail TOC includes Auto-quiet reminders alongside the 4 base cards
+    // 1:1 right-rail TOC includes Auto-quiet reminders alongside the 5 base cards
     const rail = host.querySelector('[data-settings-toc="rail"]')!;
     const tocItems = [...rail.querySelectorAll("button")].map((b) => b.textContent?.trim());
     expect(tocItems).toEqual([
       t("settings-v2.section_notify_browser"),
       t("settings-v2.section_notify_sound_quiet"),
       t("settings-v2.section_notify_agents"),
+      t("settings-manualread.group"),
       t("settings-notifications.decay_title"),
       t("settings-v2.section_notify_messages"),
     ]);
@@ -698,5 +1170,48 @@ describe("Settings v2 NotificationsPage", () => {
     expect(puts).toHaveLength(1);
     expect(puts[0].body).toEqual({ decay: { restore: { source_key: "assistant", kind: "notify_user" } } });
     expect(decayGroup.querySelector('[data-testid="attention-decay-restore-assistant-notify_user"]')).toBeNull();
+  });
+});
+
+describe("plainErrorText", () => {
+  it.each([
+    { locale: "en", key: "lib-api.server_error" },
+    { locale: "zh-Hans", key: "lib-api.server_error" },
+    { locale: "ja", key: "lib-api.hub_unavailable" },
+  ] as const)("strips the localized HTTP status tail from the real $locale template", async ({ locale, key }) => {
+    await initI18n(locale);
+    const raw = t(key, { detail: "HTTP 500" });
+    // The localized template wraps {detail} in ASCII parens (en) or full-width parens (zh-Hans/ja).
+    expect(raw).toMatch(/[（(]\s*HTTP\s*\d{3}[）)]\s*$/);
+    const cleaned = plainErrorText(new Error(raw));
+    expect(cleaned).not.toMatch(/HTTP\s*\d{3}/);
+    expect(raw.startsWith(cleaned)).toBe(true);
+    expect(cleaned.length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    [
+      "The service ran into a problem. Try again later. (HTTP 500)",
+      "The service ran into a problem. Try again later.",
+    ],
+    [
+      "服务出现异常，请稍后重试。（HTTP 500）",
+      "服务出现异常，请稍后重试。",
+    ],
+    [
+      "服务未能完成此次请求，请稍后重试。（HTTP 500，req-1）",
+      "服务未能完成此次请求，请稍后重试。",
+    ],
+    [
+      "サービスで問題が発生しました。（HTTP 502, req-1）",
+      "サービスで問題が発生しました。",
+    ],
+  ])("keeps the Hub sentence and strips the trailing diagnostic for %s", (raw, expected) => {
+    expect(plainErrorText(new Error(raw))).toBe(expected);
+  });
+
+  it("falls back to the original text when the whole message is only the status tail", () => {
+    expect(plainErrorText(new Error("（HTTP 500）"))).toBe("（HTTP 500）");
+    expect(plainErrorText(new Error("(HTTP 500)"))).toBe("(HTTP 500)");
   });
 });

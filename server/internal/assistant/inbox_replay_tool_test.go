@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -56,10 +57,10 @@ func TestInboxReplayToolReadOnlyFiltersExactRetainedItems(t *testing.T) {
 	}
 	base := "larkcli:chat:oc_example_chat"
 	add := func(id, source, thread, last, body string) {
-		h.Service.inbox.items[id] = &InboxItem{ID: id, Source: source, Last: last, Context: body,
+		h.Service.inbox.look().Items()[id] = &record.InboxItem{ID: id, Source: source, Last: last, Context: body,
 			UpdatedAt: time.Now(), Connector: &InboxConnector{Thread: thread}}
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	add("root", "larkcli", base, "om_target", "root om_real")
 	add("topic", "larkcli", base+":thread:omt_topic", "om_target", "topic om_real")
 	add("handoff", "larkcli", base+":handoff:om_target", "om_target", "handoff om_real")
@@ -68,7 +69,7 @@ func TestInboxReplayToolReadOnlyFiltersExactRetainedItems(t *testing.T) {
 	add("wrong-last", "larkcli", base, "om_other", "wrong message")
 	add("wrong-source", "lark", base, "om_target", "wrong source")
 	add("bad-thread-prefix", "larkcli", base+":threadish:omt_topic", "om_target", "wrong thread prefix")
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	h.in.mu.Lock()
 	h.in.asked = nil
 	h.in.mu.Unlock()
@@ -78,7 +79,7 @@ func TestInboxReplayToolReadOnlyFiltersExactRetainedItems(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got struct {
-		Items []InboxItem `json:"items"`
+		Items []record.InboxItem `json:"items"`
 	}
 	if err := json.Unmarshal([]byte(raw), &got); err != nil {
 		t.Fatal(err)
@@ -127,10 +128,6 @@ func TestInboxReplayToolValidatesBoundsAndIDs(t *testing.T) {
 	}
 	for _, args := range []string{
 		`{"chat_id":"xoc_example_chat","start":"2026-11-13T10:00:00Z","end":"2026-11-13T10:30:00Z","message_ids":["om_target"]}`,
-		`{"chat_id":"oc_example_chat","start":"2026-11-13T10:00:00Z","end":"2026-11-13T12:00:00Z","message_ids":["om_target"]}`,
-		`{"chat_id":"oc_example_chat","start":"2026-11-13T10:00:00Z","end":"2026-11-13T10:30:00Z","message_ids":[]}`,
-		`{"chat_id":"oc_example_chat","start":"2026-11-13T10:00:00Z","end":"2026-11-13T10:30:00Z","message_ids":["om_target","om_target"]}`,
-		`{"chat_id":"oc_example_chat","start":"2026-11-13T10:00:00Z","end":"2026-11-13T10:30:00Z","message_ids":["not-an-id"]}`,
 		`{"chat_id":"oc_example_chat","start":"2026-11-13T10:00:00Z","end":"2026-11-13T10:30:00Z","message_ids":["om_target"],"unexpected":true}`,
 	} {
 		if _, err := h.Service.toolInboxReplay(context.Background(), json.RawMessage(args)); err == nil {

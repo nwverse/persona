@@ -22,7 +22,9 @@ import (
 type Hello struct {
 	// UIPlacementsOwner is present only on the manager serving the hub's shared Interface Layout.
 	UIPlacementsOwner UIPlacementOwnerRef `json:"ui_placements_owner,omitzero"`
-	Owner             string              `json:"owner"`
+	// UIPlacementHubScope binds private usage reads to this Manager connection.
+	UIPlacementHubScope string `json:"ui_placement_hub_scope,omitempty"`
+	Owner               string `json:"owner"`
 	// OwnerNotes is manager.json's assistant.notes: what the assistant knows about the user until "About me" is edited.
 	OwnerNotes string `json:"owner_notes"`
 	// AssistantName is what the owner calls this assistant (a custom name, else the chosen look's), which its prompts
@@ -75,6 +77,9 @@ type Hello struct {
 	// Notify is hub.json's notify: the finished push's timings; HookTimeoutMS, how long a hook's card waits by default,
 	// is manager.json's hook_timeout_minutes, over the hello (the interactions and the pushes are the manager's).
 	Notify NotifyTimings `json:"notify,omitzero"`
+	// Todos is manager.json's todos section: optional switches for soft binding, multi-agent reuse, and decision bridge
+	// callbacks (todos_config.go). Omitted / nil keeps all switches off.
+	Todos *TodosConfig `json:"todos,omitempty"`
 	// SecretHandoffGate: the hub lets only a device that may approve a hand-off card say yes to one, and names it in
 	// HTTPRequest.HandoffApprover. An older hub never sends it; a manager then shows no hand-off card at all.
 	SecretHandoffGate bool `json:"secret_handoff_gate,omitempty"`
@@ -84,6 +89,14 @@ type Hello struct {
 	// SessionsPatch: the hub takes incremental machine lists (EventFleetSessionsPatch, #24003). An older hub
 	// omits it, and the manager tells whole lists as before.
 	SessionsPatch bool `json:"sessions_patch,omitempty"`
+	// IncompleteSessions: the hub merges incomplete machine lists (FleetSessions.Incomplete and
+	// FleetArchived.Incomplete) without evicting previously known sessions or dropping muted and space
+	// metadata for retained rows. An older hub omits it, and the manager rejects partial replacement
+	// snapshots and omits Incomplete as before.
+	IncompleteSessions bool `json:"incomplete_sessions,omitempty"`
+	// TodosTold: the hub leaves out of what an extension reads the to-dos a list does not name in TodosTold, and takes a patch of
+	// that field alone without touching the rows. An older hub never sends it; a manager then does not say which may be named.
+	TodosTold bool `json:"todos_told,omitempty"`
 	// ApprovalMirrors: the hub validates deterministic display copies, normalizes their actions to the authoritative
 	// interaction and withdraws them with it. An older hub omits this; the manager then sends only authoritative cards.
 	ApprovalMirrors bool `json:"approval_mirrors,omitempty"`
@@ -99,6 +112,10 @@ type Hello struct {
 	// handed to the owner on a timeout, a P1 escalation and conclusion / progress cards post nothing. An older hub never
 	// sends it: off. A change of the switch sends manager.updated.
 	QuietPush bool `json:"quiet_push,omitempty"`
+	// UnverifiedP0Held: the hub enforces the notify_user unverified_p0 marker and holds such a push even when its
+	// push grading would push the downgraded P1 level. An older hub ignores the marker and could dispatch it; the
+	// manager then holds the notice locally instead of sending it.
+	UnverifiedP0Held bool `json:"unverified_p0_held,omitempty"`
 	// PushGradingCards is the effective cards section of the hub's push grading configuration for this manager when
 	// QuietPush is on. Nil from an older hub or while push grading is off for the manager.
 	PushGradingCards *PushGradingCards `json:"push_grading_cards,omitempty"`
@@ -280,6 +297,8 @@ type Device struct {
 	Online  bool   `json:"online"`
 	// Reachable: a call to it would go out now (its link is up; Online can lag a reconnect).
 	Reachable bool `json:"reachable"`
+	// StatusTimedOut means the last connection check timed out. Older hubs omit it.
+	StatusTimedOut bool `json:"status_timed_out,omitempty"`
 	// Version is its node's build ("" while not reported); ModelConfiguration: that node takes a launcher's model
 	// (--model) and effort, which "Models" needs of the machine a launcher purpose runs on.
 	Version            string `json:"version,omitempty"`
@@ -293,6 +312,8 @@ type Device struct {
 	StartIdempotency bool `json:"start_idempotency,omitempty"`
 	// TodoCreationID: this node accepts todo_creation_id separately from sharing creation receipts.
 	TodoCreationID bool `json:"todo_creation_id,omitempty"`
+	// BoundaryConstraints: this node enforces structured session boundary_constraints locally.
+	BoundaryConstraints bool `json:"boundary_constraints,omitempty"`
 	// ScratchWorkspace: this node supports managed isolated scratch directories (workspace.scratch.prepare).
 	ScratchWorkspace bool `json:"scratch_workspace,omitempty"`
 	// SpaceWorkspace: this node supports managed sibling-isolated Space task directories
@@ -314,8 +335,9 @@ type Device struct {
 // iPadOS) | macos | watchos | visionos | android; never the web, which the hub serves (its version is the hub's).
 type ClientApp struct {
 	Platform       string    `json:"platform"`
-	Version        string    `json:"version"`         // the marketing version (CFBundleShortVersionString, versionName)
-	Build          string    `json:"build,omitempty"` // the build number
+	Channel        string    `json:"channel,omitempty"` // the release channel ("beta"); absent for stable or when the app said none
+	Version        string    `json:"version"`           // the marketing version (CFBundleShortVersionString, versionName)
+	Build          string    `json:"build,omitempty"`   // the build number
 	ClientProtocol int       `json:"client_protocol,omitempty"`
 	MinHubProtocol int       `json:"min_hub_protocol,omitempty"`
 	OS             string    `json:"os,omitempty"` // "iOS 26.1"
@@ -383,11 +405,12 @@ const (
 // assistant's, with their rules and wording.
 const (
 	// InteractionsGet: {interaction_id} → {interaction, ok}, the interaction while it is pending; when it is not (ok
-	// false), status says how it ended (resolved, dismissed, expired, cancelled; "" when there is no such interaction).
+	// false), status says how it ended (resolved, dismissed, expired, cancelled; "" when there is no such interaction) and
+	// reason why (InteractionResolveReason), e.g. unreadable for a terminal's card that is only put away.
 	InteractionsGet = "interactions.get"
 	// InteractionsAnswer: {machine_id, session_id, interaction_id, answers: {question: answer}} → {ok, status}: the
 	// pending question of that session resolved with answers, answered by the assistant; ok false (with status as
-	// InteractionsGet's) when it is no longer pending. An interaction that is not a question, or not that session's,
+	// InteractionsGet's, or unreadable for a card that is put away) when it is no longer pending. An interaction that is not a question, or not that session's,
 	// is an error.
 	InteractionsAnswer = "interactions.answer"
 )
@@ -430,6 +453,8 @@ type NotifyResult struct {
 	Devices      *int   `json:"devices,omitempty"`
 	Kept         int    `json:"kept,omitempty"`
 	Queued       bool   `json:"-"`
+	// Unknown distinguishes a duplicate whose original outcome is unavailable from an allowed delivery.
+	Unknown bool `json:"unknown,omitempty"`
 }
 
 // Notification is one notification intent: a push (kind assistant) to every device whose settings take it, like an
@@ -448,6 +473,10 @@ type Notification struct {
 	// ScheduledBriefing: the push delivers a scheduled briefing: its first-turn notify_user (with Asked), or the routine's
 	// own NotifyDone (its counts, or the fallback when the run failed). Honoured only from the assistant while grading is on.
 	ScheduledBriefing bool `json:"scheduled_briefing,omitempty"`
+	// UnverifiedP0 marks a model-filled P0 notify_user the server could not verify as an owner-subscribed,
+	// owner-requested (owner_quote) or urgent-call source. The hub hard-holds it even when grading actions would
+	// otherwise push its downgraded P1 level. Older managers omit it and keep the compatibility heuristic.
+	UnverifiedP0 bool `json:"unverified_p0,omitempty"`
 	// Interaction is a NotifyInput push's card.
 	Interaction *proto.Interaction `json:"interaction,omitempty"`
 	// TookMS and LongMS are a NotifyDone push's turn: how long it took, and from how long a turn counts as long (the
@@ -486,6 +515,11 @@ type Notification struct {
 	// carries it as `interaction_id`, and once the manager says the card is over (EventFleetResolved with it) the hub
 	// takes the push back from the devices it went to, as an interaction's (#4349). Older hubs drop it.
 	CardID string `json:"card_id,omitempty"`
+	// ForCard: CardID is a card that the manager reported, and the push goes in the place of that card's own (NotifyInput). It goes to
+	// the devices that want cards, without a sound in their quiet hours, and to none once the card is over. Older hubs drop the field:
+	// every device gets it.
+	ForCard       bool      `json:"for_card,omitempty"`
+	CardCreatedAt time.Time `json:"card_created_at,omitzero"`
 	// GateClass is the server-determined decision-rights class used when push grading is off (default):
 	// decision, subscribed, urgent, or silent. Older hubs drop it; newer hubs ignore it when push grading
 	// or an owner attention mode is active.
@@ -518,6 +552,8 @@ type NotifyTodo struct {
 	// with answer, and sends an older manager's push, which has neither, as before.
 	Ask        string `json:"ask,omitempty"`
 	Lockscreen string `json:"lockscreen,omitempty"`
+	// Link is a validated external http(s) link for the decision, excluding self to-do links; omitted when none or redacted.
+	Link string `json:"link,omitempty"`
 }
 
 // NotifyPush is the kind of the assistant's pushes.
@@ -679,6 +715,10 @@ type SessionView struct {
 	Direction *proto.Direction `json:"direction,omitempty"`
 	// ModelPick: what the user set the conversation to run on (assistant/models/model_pick.go, #5033); nil follows the default.
 	ModelPick *proto.ModelPick `json:"model_pick,omitempty"`
+	// ListedInAgents: an eligible Lark-originated assistant conversation placed in the Agents sidebar section (#37843).
+	ListedInAgents bool `json:"listed_in_agents,omitempty"`
+	// UpdatesPausedCount is how many messages wait since a safety refusal paused automatic updates there.
+	UpdatesPausedCount int `json:"updates_paused_count,omitempty"`
 }
 
 // ErrStaleSnapshot is manager.snapshot's stale_snapshot: a newer one came in first (two changes reported at once).

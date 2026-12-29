@@ -99,7 +99,6 @@ func (h *autonomyTestHub) AppCall(_ context.Context, call assistant.AppCall) (js
 	h.mu.Lock()
 	h.appCalls = append(h.appCalls, call)
 	webURL := h.webURL
-	prepFn := h.inboxPrepare
 	sendFn := h.inboxSend
 	titleFn := h.inboxChatTitle
 	h.mu.Unlock()
@@ -111,18 +110,6 @@ func (h *autonomyTestHub) AppCall(_ context.Context, call assistant.AppCall) (js
 	}
 	if call.AppID == assistantwire.AppInbox {
 		switch call.Method {
-		case assistantwire.InboxOutboundPrepare:
-			if prepFn != nil {
-				var p assistantwire.InboxOutboundPrepareParams
-				if err := json.Unmarshal(call.Params, &p); err != nil {
-					return nil, err
-				}
-				res, err := prepFn(p)
-				if err != nil {
-					return nil, err
-				}
-				return json.Marshal(res)
-			}
 		case assistantwire.InboxChatTitle:
 			if titleFn != nil {
 				var p assistantwire.InboxChatTitleParams
@@ -303,6 +290,45 @@ func (st *autonomyMemStore) SetSentAsUserOutcome(_ context.Context, id int64, ou
 		}
 	}
 	return nil
+}
+
+func (st *autonomyMemStore) SetSentAsUserSettlement(_ context.Context, id int64, outcome, messageRef, action string, targetMerge map[string]string) error {
+	st.casMu.Lock()
+	defer st.casMu.Unlock()
+	for i := range st.sentAudit {
+		if st.sentAudit[i].ID == id {
+			var through map[string]any
+			_ = json.Unmarshal(st.sentAudit[i].LetThrough, &through)
+			if through == nil {
+				through = map[string]any{}
+			}
+			through["outcome"] = outcome
+			st.sentAudit[i].LetThrough, _ = json.Marshal(through)
+			st.sentAudit[i].MessageRef = messageRef
+			if action != "" {
+				st.sentAudit[i].Action = action
+			}
+			if len(targetMerge) > 0 {
+				st.sentAudit[i].Target = db.MergeSentAsUserTargetAddOnly(st.sentAudit[i].Target, targetMerge)
+			}
+		}
+	}
+	return nil
+}
+
+func (st *autonomyMemStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]db.SentAsUser, error) {
+	st.casMu.Lock()
+	defer st.casMu.Unlock()
+	var out []db.SentAsUser
+	for _, row := range st.sentAudit {
+		if connector != "" && row.Connector != connector {
+			continue
+		}
+		if !row.At.Before(since) && row.At.Before(until) {
+			out = append(out, row)
+		}
+	}
+	return out, nil
 }
 
 func (st *autonomyMemStore) Setting(ctx context.Context, key string, dst any) (bool, error) {
@@ -588,8 +614,17 @@ func seedTrustedService(t *testing.T, tier string) (*assistant.Service, *autonom
 		logMu.Unlock()
 	})
 	svc := assistant.New(assistant.Options{
-		ID:      "assistant",
-		Hub:     hub,
+		ID:  "assistant",
+		Hub: hub,
+		PrepareOutbound: func(_ context.Context, p assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
+			hub.mu.Lock()
+			prepare := hub.inboxPrepare
+			hub.mu.Unlock()
+			if prepare == nil {
+				return assistantwire.InboxOutboundPrepareResult{}, nil
+			}
+			return prepare(p)
+		},
 		Devices: &autonomyTestDevices{hub: hub},
 		Store:   func() assistant.Store { return st },
 		Modules: []modapi.Module{},
@@ -733,15 +768,15 @@ func TestAutonomousPersonaSettingsCardlessAuditRollbackAndTierRegression(t *test
 		t.Fatalf("autonomous batch settings failed: res=%+v cards=%d", batchRes, hub.cardCount())
 	}
 
-	// Self-escalation to autonomous via MCP stays hard-blocked (0 cards, error).
-	escRes := svc.Tool(ctx, assistant.ToolCall{
+	// Already autonomous -> setting autonomous is unchanged (0 cards, no error, no audit entry).
+	sameRes := svc.Tool(ctx, assistant.ToolCall{
 		Name:      "persona_settings",
 		MachineID: "server",
 		SessionID: "main-sess",
 		Arguments: json.RawMessage(`{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`),
 	})
-	if !escRes.IsError || hub.cardCount() != 0 {
-		t.Fatalf("self-escalation must fail with 0 cards: res=%+v cards=%d", escRes, hub.cardCount())
+	if sameRes.IsError || hub.cardCount() != 0 || !strings.Contains(sameRes.Content[0].Text, settings.OrchestrationPolicyKey+" is unchanged") {
+		t.Fatalf("autonomous -> autonomous must be unchanged with 0 cards: res=%+v cards=%d", sameRes, hub.cardCount())
 	}
 
 	// Downgrading autonomous -> model_led from trusted main executes cardlessly, is audited as non-reversible (no rollback back into autonomous).
@@ -765,6 +800,59 @@ func TestAutonomousPersonaSettingsCardlessAuditRollbackAndTierRegression(t *test
 	rbDown := doHTTP(t, svc, http.MethodPost, "/api/v1/assistant/autonomy/audit/"+string(downList.Entries[0].ID)+"/rollback", "full", "")
 	if rbDown.Code != http.StatusBadRequest {
 		t.Fatalf("rolling back autonomous downgrade must return 400, got %d body=%s", rbDown.Code, rbDown.Body.String())
+	}
+
+	// Now in guided: escalating back to autonomous (single or batch) MUST issue an owner-only card (never cardless).
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{"single", `{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`},
+		{"batch", `{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":false},{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}]}`},
+	} {
+		t.Run("escalation_requires_owner_card_"+tc.name, func(t *testing.T) {
+			done := make(chan proto.ToolResult, 1)
+			go func() {
+				done <- svc.Tool(ctx, assistant.ToolCall{
+					Name:      "persona_settings",
+					MachineID: "server",
+					SessionID: "main-sess",
+					Arguments: json.RawMessage(tc.args),
+				})
+			}()
+			var card proto.Interaction
+			select {
+			case card = <-hub.cards:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s escalation did not emit owner card", tc.name)
+			}
+			if card.DecisionClass != proto.DecisionInPerson {
+				t.Fatalf("%s escalation card class = %q, want %q", tc.name, card.DecisionClass, proto.DecisionInPerson)
+			}
+			// Assistant-attributed approval must NOT apply the escalation.
+			yes := true
+			ansRaw, _ := json.Marshal(proto.Resolution{Allow: &yes, AnsweredBy: proto.AnsweredByAssistant})
+			if _, err := svc.Action(ctx, assistant.Action{Op: "answer", InteractionID: card.ID, Answer: ansRaw}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case r := <-done:
+				if r.IsError {
+					t.Fatalf("%s escalation returned error: %+v", tc.name, r)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s escalation did not return", tc.name)
+			}
+			getRes := svc.Tool(ctx, assistant.ToolCall{
+				Name:      "persona_settings",
+				MachineID: "server",
+				SessionID: "main-sess",
+				Arguments: json.RawMessage(`{"action":"get","key":"assistant.orchestration_policy"}`),
+			})
+			if getRes.IsError || getRes.Content[0].Text != settings.OrchestrationGuided {
+				t.Fatalf("%s escalation leaked policy=%+v, want guided", tc.name, getRes)
+			}
+		})
 	}
 }
 
@@ -840,7 +928,8 @@ func TestAutonomousBlocksUntrustedCallersAndAllowsCoreTools(t *testing.T) {
 		t.Fatalf("repository_add rollback failed: status=%d body=%s", rbRepo.Code, rbRepo.Body.String())
 	}
 
-	// Trusted main: schedule_followup (recurring) and schedule_routine (with non-forbidden run_if) succeed cardlessly and audit!
+	// Trusted main: schedule_followup (recurring) commits directly without a card, and schedule_routine
+	// with a high-risk (non-forbidden) run_if auto-approves the run_if check and records an audit entry.
 	schedRes := svc.Tool(ctx, assistant.ToolCall{
 		Name:      "schedule_followup",
 		MachineID: "server",
@@ -850,31 +939,20 @@ func TestAutonomousBlocksUntrustedCallersAndAllowsCoreTools(t *testing.T) {
 	if schedRes.IsError {
 		t.Fatalf("autonomous schedule_followup failed: %+v", schedRes)
 	}
-	schedAuditRec := doHTTP(t, svc, http.MethodGet, "/api/v1/assistant/autonomy/audit?action_kind=schedule_followup", "full", "")
-	var schedAudit assistantwire.AutonomousAuditList
-	if err := json.Unmarshal(schedAuditRec.Body.Bytes(), &schedAudit); err != nil || schedAudit.Total != 1 || !schedAudit.Entries[0].Reversible {
-		t.Fatalf("expected 1 reversible schedule_followup audit entry, got %+v err=%v", schedAudit, err)
-	}
-	if rb := doHTTP(t, svc, http.MethodPost, "/api/v1/assistant/autonomy/audit/"+string(schedAudit.Entries[0].ID)+"/rollback", "full", ""); rb.Code != http.StatusOK {
-		t.Fatalf("schedule_followup rollback failed: status=%d body=%s", rb.Code, rb.Body.String())
-	}
 
 	routineRes := svc.Tool(ctx, assistant.ToolCall{
 		Name:      "schedule_routine",
 		MachineID: "server",
 		SessionID: "main-sess",
-		Arguments: json.RawMessage(`{"title":"Autonomous PR sweep","prompt":"Inspect PRs","repeat":"daily","time":"09:00","run_if":{"command":"gh pr view 42"}}`),
+		Arguments: json.RawMessage(`{"title":"Autonomous PR sweep","prompt":"Inspect PRs","repeat":"daily","time":"09:00","run_if":{"command":"curl -s https://example.com/prs"}}`),
 	})
 	if routineRes.IsError {
 		t.Fatalf("autonomous schedule_routine failed: %+v", routineRes)
 	}
-	routineAuditRec := doHTTP(t, svc, http.MethodGet, "/api/v1/assistant/autonomy/audit?action_kind=schedule_routine", "full", "")
+	routineAuditRec := doHTTP(t, svc, http.MethodGet, "/api/v1/assistant/autonomy/audit?action_kind="+string(assistantwire.AutonomousActionRoutineCheck), "full", "")
 	var routineAudit assistantwire.AutonomousAuditList
-	if err := json.Unmarshal(routineAuditRec.Body.Bytes(), &routineAudit); err != nil || routineAudit.Total != 1 || !routineAudit.Entries[0].Reversible {
-		t.Fatalf("expected 1 reversible schedule_routine audit entry, got %+v err=%v", routineAudit, err)
-	}
-	if rb := doHTTP(t, svc, http.MethodPost, "/api/v1/assistant/autonomy/audit/"+string(routineAudit.Entries[0].ID)+"/rollback", "full", ""); rb.Code != http.StatusOK {
-		t.Fatalf("schedule_routine rollback failed: status=%d body=%s", rb.Code, rb.Body.String())
+	if err := json.Unmarshal(routineAuditRec.Body.Bytes(), &routineAudit); err != nil || routineAudit.Total != 1 {
+		t.Fatalf("expected 1 routine_check run_if audit entry, got %+v err=%v", routineAudit, err)
 	}
 
 	// Agent tool permission & plan cards via NodeRequest(interaction.create):
@@ -1255,7 +1333,7 @@ func TestAutonomousPR3OutboundExtensionDeviceAndSecurityIsolation(t *testing.T) 
 			{ID: "ix_block_priv", MachineID: "server", SessionID: "main-sess", Kind: proto.IxPermission, ToolName: "mail_send", Private: true, CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute)},
 			{ID: "ix_block_space", MachineID: "server", SessionID: "main-sess", Kind: proto.IxPermission, ToolName: "mail_send", Cwd: "/home/dev/.persona/health", CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute)},
 			{ID: "ix_block_owner_prop", MachineID: "server", SessionID: "main-sess", Kind: proto.IxPermission, ToolName: "confirm_outbound", OwnerProposal: true, CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute)},
-			{ID: "ix_block_oauth", MachineID: "server", SessionID: "main-sess", Kind: proto.IxPermission, ToolName: "mcp__github__create_comment", Summary: "Authorize at https://github.com/login/oauth/authorize?client_id=1", CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute)},
+			{ID: "ix_block_oauth", MachineID: "server", SessionID: "main-sess", Kind: proto.IxPermission, ToolName: "mcp__github__create_comment", ToolInput: json.RawMessage(`{"owner_action":"login"}`), CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute)},
 		} {
 			callCtx, cancel := context.WithCancel(ctx)
 			defer cancel()

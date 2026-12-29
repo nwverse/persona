@@ -285,10 +285,19 @@ type Request struct {
 	// as text can leak cut-off monologue fragments into the answer. It wins over Config.ReasoningEffort for this
 	// request only; protocols and models that cannot express "off" keep ApplyReasoningEffort's compatibility rules.
 	DisableThinking bool
+	lowEffortRetry  bool
+	filteredEffort  bool
+	// thoughtThrough: an earlier attempt of this call spent its whole budget on thinking with no answer, so a catalog
+	// that says the model takes no thinking level (ModelNoEffort) is wrong about it and thinking-off is sent anyway
+	// on Messages and Chat Completions. Responses keeps the catalog: its cut-off replies end as errors, not as text
+	// to retry, and its whole-field refusal of reasoning would need a classifier of its own.
+	thoughtThrough bool
 	// Temperature optionally overrides sampling temperature when non-nil and finite. Nil omits the field
 	// for full backwards compatibility; Anthropic Messages and OpenAI Responses also omit it whenever
 	// extended thinking or non-off reasoning is active.
 	Temperature *float64
+	// OnConfig observes each concrete executor after resolution and delegation.
+	OnConfig func(Config)
 	// OnEffort observes the logical level sent on each HTTP attempt, including
 	// compatibility retries. An empty level means no effort was encoded.
 	OnEffort func(string)
@@ -341,14 +350,56 @@ func effectiveTurnParts(m Message, parts []ContentPart) []ContentPart {
 	return parts
 }
 
+// WithRequestedEffort preserves an explicit choice omitted by capability filtering.
+// In particular, an unsupported off must stay omitted even on a schema retry.
+func (r Request) WithRequestedEffort(requested, resolved string) Request {
+	r.filteredEffort = requested != "" && resolved == ""
+	r.DisableThinking = ChatNoThinking(requested) && !r.filteredEffort
+	return r
+}
+
+// TryLowEffort limits a structured retry to low without changing the connection
+// or requesting thinking.disabled. Unknown catalogs use the usual API negotiation.
+func (r *Request) TryLowEffort(cfg Config) bool {
+	r.lowEffortRetry = !r.DisableThinking && !r.filteredEffort && canLowerEffort(cfg)
+	return r.lowEffortRetry
+}
+
+func canLowerEffort(cfg Config) bool {
+	if strings.TrimSpace(cfg.Model) == "" || cfg.RunLauncher != "" || cfg.ModelNoEffort ||
+		(len(cfg.ModelEfforts) > 0 && !containsEffortFold(cfg.ModelEfforts, "low")) {
+		return false
+	}
+	switch cfg.API {
+	case "", "messages", "chat", "responses":
+		if ConnectionReasoningEffort(cfg.BaseURL, cfg.API, cfg.Model, "low") == "" {
+			return false
+		}
+	default:
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.ReasoningEffort)) {
+	case "", "medium", "high", "xhigh", "max", "ultra":
+		return true
+	}
+	return false
+}
+
 // effortForRequest is the reasoning effort to encode for one call. Request.DisableThinking forces the generic
 // "off" level, which ApplyReasoningEffort maps to each protocol's own encoding; otherwise the connection's
 // configured effort is used ("" leaves the model/provider default).
-func effortForRequest(configured string, r Request) string {
+func effortForRequest(cfg Config, r Request) string {
 	if r.DisableThinking {
 		return "off"
 	}
-	return configured
+	if r.filteredEffort {
+		return ""
+	}
+	// A retry can reach a different leaf after failover.
+	if r.lowEffortRetry && canLowerEffort(cfg) {
+		return "low"
+	}
+	return cfg.ReasoningEffort
 }
 
 func validTemperatureInRange(t *float64, minVal, maxVal float64) (float64, bool) {
@@ -389,6 +440,12 @@ type Reply struct {
 	Unstructured bool
 }
 
+// TruncatedWithoutText flags a spent output budget with no visible answer.
+// Reasoning may consume the budget even when the provider omits its token count.
+func (r Reply) TruncatedWithoutText() bool {
+	return r.Truncated && strings.TrimSpace(r.Text) == ""
+}
+
 // Chat sends a conversation and returns the reply. A context with a deadline bounds the request by it instead of the
 // client's 60 seconds (a long answer).
 func (c *Client) Chat(ctx context.Context, r Request) (Reply, error) {
@@ -427,6 +484,9 @@ func (c *Client) chat(ctx context.Context, r Request) (Reply, error) {
 	}
 	if c.delegate != nil {
 		return c.delegate(ctx, r)
+	}
+	if r.OnConfig != nil {
+		r.OnConfig(c.cfg)
 	}
 	if c.run != nil {
 		finishCap, capErr := spendcap.BeginModelCall(ctx, c.cfg.Model, "model_cli")
@@ -614,7 +674,8 @@ func (c *Client) setCustomHeaders(req *http.Request) {
 	for name, value := range c.cfg.Headers {
 		req.Header.Set(name, value)
 	}
-	modelhttp.Source{Role: "background"}.ApplyForURL(req.Header, req.URL.String())
+	_, callerSource := spendcap.CallerFromContext(req.Context())
+	modelhttp.Source{Role: "background", Purpose: modelhttp.NormalizePurpose(callerSource)}.ApplyForURL(req.Header, req.URL.String())
 }
 
 // setUserAgent gives an explicit connection value precedence over Persona's default.
@@ -640,16 +701,25 @@ func (c *Client) messagesWithBreakdown(ctx context.Context, hc *http.Client, key
 		turns = append(turns, map[string]any{"role": m.Role, "content": encodeMessagesContent(m, r.turnParts(i))})
 	}
 	bodyMap := map[string]any{"model": c.cfg.Model, "max_tokens": r.MaxTokens, "system": r.System, "messages": turns, "stream": true}
-	var cacheKey string
+	effortKey := messagesEffortCacheKey(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine)
 	if r.CacheSystem && r.System != "" {
-		cacheKey = messagesEffortCacheKey(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine)
-		if !systemCacheRejections.omitMessagesEffort(cacheKey, "cache_control") {
+		if !systemCacheRejections.omitMessagesEffort(effortKey, "cache_control") {
 			bodyMap["system"] = []map[string]any{{"type": "text", "text": r.System, "cache_control": map[string]string{"type": "ephemeral"}}}
 		}
 	}
 	effort := messagesEffortForRequest(c.cfg, r)
 	var effective string
-	droppedEffort := OmitMessagesEffort(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort)
+	droppedEffort := processMessagesEffortCache.omitMessagesEffort(effortKey, effort)
+	// This gateway already refused thinking-off for the model: its weakest supported level is the closest it takes.
+	if droppedEffort && effort == "off" {
+		fallback := messagesOffFallback(c.cfg)
+		if fallback == "" && !c.cfg.ModelNoEffort {
+			fallback = processMessagesEffortCache.offFallback(effortKey)
+		}
+		if fallback != "" && !processMessagesEffortCache.omitMessagesEffort(effortKey, fallback) {
+			effort, droppedEffort = fallback, false
+		}
+	}
 	if !droppedEffort {
 		effective = encodeReasoningEffort(bodyMap, "messages", c.cfg.Model, effort)
 	}
@@ -682,21 +752,50 @@ func (c *Client) messagesWithBreakdown(ctx context.Context, hc *http.Client, key
 			resp.Body.Close()
 			_, hasThinking := bodyMap["thinking"]
 			_, hasOutputConfig := bodyMap["output_config"]
-			// Each retry removes one option still present in the body, in either rejection order.
-			badRequest := readErr == nil && resp.StatusCode == http.StatusBadRequest && !HasRecognizedErrorCode(raw)
+			// Each refusal drops the system prompt's cache mark, narrows a refused thinking-off to the lowest declared
+			// level, or drops the thinking controls, so no attempt repeats a refused one. Without a cache mark that is
+			// at most three attempts; with one a gateway that takes it answers on the second (off refused, then the
+			// level), and four happen only when the cache mark, off and that level are all refused on a cold cache,
+			// which the rejection cache then remembers for an hour.
+			badRequest := readErr == nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) &&
+				!HasRecognizedErrorCode(raw)
+			effortForbidden := readErr == nil && resp.StatusCode == http.StatusForbidden && effort == "off" &&
+				!HasRecognizedErrorCode(raw) && isEffortForbiddenError(raw)
 			if _, marked := bodyMap["system"].([]map[string]any); badRequest && marked && messagesRejectsCacheSystem(raw) {
-				systemCacheRejections.rememberMessagesEffortRejection(cacheKey, "cache_control", true)
+				systemCacheRejections.rememberMessagesEffortRejection(effortKey, "cache_control", true)
 				bodyMap["system"] = r.System
 				continue
 			}
-			if badRequest && !droppedEffort && (hasThinking || hasOutputConfig) {
-				if rejected, fieldOnly := MessagesRejectsEffort(raw); rejected {
-					RememberMessagesEffortRejection(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort, fieldOnly)
-					droppedEffort = true
-					effective = ""
+			if (badRequest || effortForbidden) && !droppedEffort && (hasThinking || hasOutputConfig) {
+				rejected, fieldOnly := effortForbidden, false
+				if !rejected {
+					rejected, fieldOnly = MessagesRejectsEffort(raw)
+				}
+				if rejected {
+					processMessagesEffortCache.rememberMessagesEffortRejection(effortKey, effort, fieldOnly)
+					// Off sent as a level alone (a model that cannot turn thinking off): that level was refused too.
+					if !fieldOnly && !hasThinking && effective != "" && effective != effort {
+						processMessagesEffortCache.rememberMessagesEffortRejection(effortKey, effective, false)
+					}
 					delete(bodyMap, "thinking")
 					delete(bodyMap, "output_config")
 					delete(bodyMap, "temperature")
+					// Only the off value was refused: ask once for the model's weakest supported level, which keeps
+					// its thinking short, rather than for nothing, which leaves the model's default.
+					if effort == "off" && !fieldOnly {
+						if fallback := messagesOffFallbackForRejection(c.cfg, raw, effortForbidden); fallback != "" &&
+							fallback != effective && !processMessagesEffortCache.omitMessagesEffort(effortKey, fallback) {
+							if messagesOffFallback(c.cfg) == "" {
+								processMessagesEffortCache.rememberOffFallback(effortKey, fallback)
+							}
+							effort = fallback
+							effective = encodeReasoningEffort(bodyMap, "messages", c.cfg.Model, effort)
+							logf("ai: messages: gateway rejected thinking-off; retrying once at effort %s", effort)
+							continue
+						}
+					}
+					droppedEffort = true
+					effective = ""
 					logf("ai: messages: gateway rejected thinking/output_config; retrying once without it")
 					continue
 				}
@@ -1170,12 +1269,28 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 	if r.BoundOutput && r.MaxTokens > 0 {
 		req["max_output_tokens"] = r.MaxTokens
 	}
+	effortKey := responsesEffortCacheKey(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine)
 	var effort string
+	droppedOff := false
+	triedOffFallback := false
 	if !c.cfg.ModelNoEffort {
-		effort = ConnectionReasoningEffort(c.cfg.BaseURL, "responses", c.cfg.Model, effortForRequest(c.cfg.ReasoningEffort, r))
-		effort = encodeReasoningEffort(req, "responses", c.cfg.Model, effort)
+		requested := ConnectionReasoningEffort(c.cfg.BaseURL, "responses", c.cfg.Model, effortForRequest(c.cfg, r))
+		if ChatNoThinking(requested) && processResponsesEffortCache.omitOff(effortKey) {
+			fallback := responsesOffFallback(c.cfg)
+			if fallback == "" {
+				fallback = processResponsesEffortCache.offFallback(effortKey)
+			}
+			if fallback != "" && !processResponsesEffortCache.omitLevel(effortKey, fallback) {
+				requested = fallback
+				triedOffFallback = true
+			} else {
+				requested = ""
+				droppedOff = true
+			}
+		}
+		effort = encodeReasoningEffort(req, "responses", c.cfg.Model, requested)
 	}
-	if temp, ok := validTemperatureInRange(r.Temperature, 0.0, 2.0); ok && (effort == "" || ChatNoThinking(effort)) {
+	if temp, ok := validTemperatureInRange(r.Temperature, 0.0, 2.0); ok && !droppedOff && (effort == "" || ChatNoThinking(effort)) {
 		req["temperature"] = temp
 	}
 	unstructured := false // the upstream refused r.Schema: the answer is asked for without it
@@ -1184,25 +1299,55 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 		defer func() { reply.Unstructured = unstructured }()
 	}
 	for {
-		got, answered, retryWithoutOff, err := c.responsesAttempt(ctx, hc, key, r, req, &effort, &unstructured)
-		if retryWithoutOff {
+		got, answered, effortRetry, err := c.responsesAttempt(ctx, hc, key, r, req, &effort, triedOffFallback, &unstructured)
+		if effortRetry.retry {
 			delete(req, "reasoning")
 			delete(req, "temperature")
-			effort = "" // a second rejection is final
 			if p := HeldActive(c.cfg); p != nil {
 				return Reply{}, false, &PausedError{*p}
 			}
+			if effortRetry.fromOff {
+				fallback := effortRetry.fallback
+				if fallback != "" && processResponsesEffortCache.omitLevel(effortKey, fallback) {
+					fallback = ""
+				}
+				if responsesOffFallback(c.cfg) != "" {
+					processResponsesEffortCache.rememberOffRejection(effortKey, "")
+				} else {
+					processResponsesEffortCache.rememberOffRejection(effortKey, fallback)
+				}
+				if fallback != "" {
+					effort = encodeReasoningEffort(req, "responses", c.cfg.Model, fallback)
+					triedOffFallback = true
+					logf("ai: responses: gateway rejected reasoning.effort=none; retrying once at effort %s", effort)
+					continue
+				}
+				effort = ""
+				triedOffFallback = false
+				logf("ai: responses: gateway rejected reasoning.effort=none; retrying once without reasoning")
+				continue
+			}
+			processResponsesEffortCache.rememberLevelRejection(effortKey, effort)
+			effort = "" // a subsequent rejection is final
+			triedOffFallback = false
+			logf("ai: responses: gateway rejected fallback reasoning.effort; retrying once without reasoning")
 			continue
 		}
 		return got, answered, err
 	}
 }
 
-func (c *Client) responsesAttempt(ctx context.Context, hc *http.Client, key string, r Request, req map[string]any, effort *string, unstructured *bool) (reply Reply, answered bool, retryWithoutOff bool, err error) {
+type responsesEffortRetry struct {
+	retry    bool
+	fromOff  bool
+	fallback string
+}
+
+func (c *Client) responsesAttempt(ctx context.Context, hc *http.Client, key string, r Request, req map[string]any, effort *string, triedOffFallback bool, unstructured *bool) (reply Reply, answered bool, effortRetry responsesEffortRetry, err error) {
 	body, _ := json.Marshal(req)
 	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, apiEndpoint(c.cfg.BaseURL, "responses"), bytes.NewReader(body))
 	if err != nil {
-		return reply, false, false, err
+		return reply, false, responsesEffortRetry{}, err
 	}
 	c.setCustomHeaders(hreq)
 	hreq.Header.Set("content-type", "application/json")
@@ -1212,22 +1357,35 @@ func (c *Client) responsesAttempt(ctx context.Context, hc *http.Client, key stri
 	r.reportEffort(*effort)
 	resp, err := hc.Do(hreq)
 	if err != nil {
-		return reply, false, false, fmt.Errorf("ai: %w", err)
+		return reply, false, responsesEffortRetry{}, fmt.Errorf("ai: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		if readErr == nil && ctx.Err() == nil && resp.StatusCode == http.StatusBadRequest && ResponsesRejectsOff(raw, *effort) {
-			return reply, false, true, nil
+		badRequest := readErr == nil && ctx.Err() == nil &&
+			(resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) &&
+			!HasRecognizedErrorCode(raw)
+		effortForbidden := readErr == nil && ctx.Err() == nil &&
+			resp.StatusCode == http.StatusForbidden && ChatNoThinking(*effort) &&
+			!HasRecognizedErrorCode(raw) && isEffortForbiddenError(raw)
+		if (badRequest && ResponsesRejectsOff(raw, *effort)) || effortForbidden {
+			return reply, false, responsesEffortRetry{
+				retry:    true,
+				fromOff:  true,
+				fallback: responsesOffFallbackForRejection(c.cfg, raw, "", effortForbidden),
+			}, nil
+		}
+		if badRequest && triedOffFallback && responsesRejectsFallbackEffort(raw, *effort) {
+			return reply, false, responsesEffortRetry{retry: true, fromOff: false}, nil
 		}
 		if readErr == nil && ctx.Err() == nil && resp.StatusCode == http.StatusBadRequest && !*unstructured && req["text"] != nil &&
 			rejectsSchema(raw) {
 			delete(req, "text")
 			*unstructured = true // a second rejection is final
 			logf("ai: responses: the upstream refused text.format (structured output); asking once more without it")
-			return c.responsesAttempt(ctx, hc, key, r, req, effort, unstructured)
+			return c.responsesAttempt(ctx, hc, key, r, req, effort, triedOffFallback, unstructured)
 		}
-		return reply, false, false, c.newHTTPError(resp, raw, key)
+		return reply, false, responsesEffortRetry{}, c.newHTTPError(resp, raw, key)
 	}
 
 	var b strings.Builder
@@ -1237,9 +1395,9 @@ func (c *Client) responsesAttempt(ctx context.Context, hc *http.Client, key stri
 	var partial Reply
 	// event acts on one event's data, and done says it ended the stream, with the reply and error to return. ended
 	// returns them: a limit the stream reported is no answer, so it holds the gate like the HTTP 429 it stands for.
-	ended := func(got Reply, err error) (Reply, bool, bool, error) {
+	ended := func(got Reply, err error) (Reply, bool, responsesEffortRetry, error) {
 		var limit *streamLimit
-		return got, !errors.As(err, &limit), false, err
+		return got, !errors.As(err, &limit), responsesEffortRetry{}, err
 	}
 	event := func(data string) (reply Reply, done bool, err error) {
 		var ev struct {
@@ -1342,9 +1500,19 @@ func (c *Client) responsesAttempt(ctx context.Context, hc *http.Client, key stri
 			return reply, true, streamFailureError(eventType, code, msg)
 		case "response.failed", "error":
 			code, param, msg := failureDetails()
-			if ctx.Err() == nil && b.Len() == 0 && !refused && responsesStreamRejectsOff(code, param, msg, *effort) {
-				retryWithoutOff = true
-				return reply, true, nil
+			if ctx.Err() == nil && b.Len() == 0 && !refused {
+				if responsesStreamRejectsOff(code, param, msg, *effort) {
+					effortRetry = responsesEffortRetry{
+						retry:    true,
+						fromOff:  true,
+						fallback: responsesOffFallbackForRejection(c.cfg, nil, msg, isEffortForbiddenCode(code)),
+					}
+					return reply, true, nil
+				}
+				if triedOffFallback && responsesStreamRejectsFallbackEffort(code, param, msg, *effort) {
+					effortRetry = responsesEffortRetry{retry: true, fromOff: false}
+					return reply, true, nil
+				}
 			}
 			return reply, true, streamFailureError(eventType, code, msg)
 		}
@@ -1359,18 +1527,18 @@ func (c *Client) responsesAttempt(ctx context.Context, hc *http.Client, key stri
 		got, stopped, gotErr = event(data)
 		return stopped
 	}); readErr != nil {
-		if retryWithoutOff {
-			return reply, false, true, nil
+		if effortRetry.retry {
+			return reply, false, effortRetry, nil
 		}
-		return partial, true, false, fmt.Errorf("ai: read stream: %w", readErr)
+		return partial, true, responsesEffortRetry{}, fmt.Errorf("ai: read stream: %w", readErr)
 	}
-	if retryWithoutOff {
-		return reply, false, true, nil
+	if effortRetry.retry {
+		return reply, false, effortRetry, nil
 	}
 	if stopped {
 		return ended(got, gotErr)
 	}
-	return reply, true, false, streamCut(b.Len() > 0, "response") // no terminal event
+	return reply, true, responsesEffortRetry{}, streamCut(b.Len() > 0, "response") // no terminal event
 }
 
 // JSON asks for a JSON object and decodes the first one in the reply into out.
@@ -1379,7 +1547,8 @@ func (c *Client) JSON(ctx context.Context, system, user string, out any) error {
 }
 
 // JSONMax is JSON with room for a longer answer (summaries). A reply cut off at maxTokens before its object closed is
-// asked for once more with twice the room; cut off again, the error says so (ErrTruncated) instead of blaming the JSON.
+// asked for once more with twice the room (and thinking off when the thinking took all of it, JSONRequest); cut off
+// again, the error says so (ErrTruncated) instead of blaming the JSON.
 func (c *Client) JSONMax(ctx context.Context, system, user string, maxTokens int, out any) error {
 	return c.JSONRequest(ctx, Request{
 		System:    system,
@@ -1401,7 +1570,11 @@ func (c *Client) JSONMaxNoThinking(ctx context.Context, system, user string, max
 
 // JSONRequest asks for a JSON object using req and decodes the first one in the reply into out.
 // Request options such as DisableThinking and BoundOutput are preserved across the single doubled-budget retry when a
-// reply stops at MaxTokens before closing its object; cut off again, the error wraps ErrTruncated.
+// reply stops at MaxTokens before closing its object; cut off again, the error wraps ErrTruncated. A reply that spent
+// the whole budget on thinking and has no answer text at all is asked for again with thinking off too: a model that
+// thinks before answering would otherwise spend the doubled room the same way. Thinking off is then a guess, so an
+// upstream that refuses it (offGuessRefused) is asked once more with the caller's own settings and the doubled room.
+// A call is therefore at most three Chat calls: the first, the retry, and that one only after a refused guess.
 func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
 	// A typed answer can carry its own schema through model decorators that
 	// only forward the output destination. An explicit request takes precedence.
@@ -1414,14 +1587,39 @@ func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
 	if req.MaxTokens <= 0 {
 		req.MaxTokens = 1024
 	}
+	// guessedOff: the retry asks for thinking off in the caller's place; these are the caller's own settings.
+	var guessedOff *[2]bool
 	for attempt := 0; ; attempt++ {
 		r, err := c.Chat(ctx, req)
+		if err != nil && guessedOff != nil && offGuessRefused(err) {
+			// The upstream took the caller's request and refused only the guess: ask once more as the caller did,
+			// with the doubled room, so the guess never turns a call that worked before into a failed one.
+			logf("ai: upstream refused thinking off on the retry (%s); retrying once with the caller's settings", LogReason(err))
+			req.DisableThinking, req.thoughtThrough = guessedOff[0], guessedOff[1]
+			guessedOff = nil
+			r, err = c.Chat(ctx, req)
+		}
 		if err != nil {
 			return err
 		}
 		obj, err := FirstObject(r.Text)
 		if err == nil {
-			return unmarshalReply([]byte(obj), out)
+			uerr := unmarshalReply([]byte(obj), out)
+			if uerr == nil {
+				return nil
+			}
+			var syntax *json.SyntaxError
+			if errors.As(uerr, &syntax) {
+				if alt, aerr := tolerantFirstObject(r.Text); aerr == nil && alt != obj && unmarshalReply([]byte(alt), out) == nil {
+					return nil
+				}
+			}
+			return uerr
+		}
+		if err == ErrUnterminated && !r.Truncated {
+			if alt, aerr := tolerantFirstObject(r.Text); aerr == nil && unmarshalReply([]byte(alt), out) == nil {
+				return nil
+			}
 		}
 		if !r.Truncated {
 			return err
@@ -1429,8 +1627,26 @@ func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
 		if attempt > 0 {
 			return fmt.Errorf("%w (max_tokens %d)", ErrTruncated, req.MaxTokens)
 		}
+		if r.TruncatedWithoutText() && !req.filteredEffort {
+			if req.DisableThinking {
+				logf("ai: reply spent max_tokens %d on thinking with no answer although thinking off was asked; retrying once with twice the room", req.MaxTokens)
+			} else {
+				logf("ai: reply spent max_tokens %d on thinking with no answer; retrying once with thinking off", req.MaxTokens)
+			}
+			guessedOff = &[2]bool{req.DisableThinking, req.thoughtThrough}
+			req.DisableThinking, req.thoughtThrough = true, true
+		}
 		req.MaxTokens *= 2
 	}
+}
+
+// offGuessRefused reports whether err is an upstream's refusal of a request's shape (HTTP 400 or 422) that is not about
+// the conversation itself: not a prompt too long, a model it does not serve or an image it does not take, which the
+// caller's own settings would meet again.
+func offGuessRefused(err error) bool {
+	status := HTTPStatus(err)
+	return (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) &&
+		!IsContextTooLong(err) && !IsModelUnavailable(err) && !IsImageInputUnsupported(err)
 }
 
 // ErrNoObject: the reply holds no JSON object at all.
@@ -1486,11 +1702,419 @@ func FirstObject(s string) (string, error) {
 	return "", ErrUnterminated
 }
 
+// tolerantFirstObject mirrors FirstObject using container-aware string boundary detection
+// when an unescaped interior quote inside a string field caused FirstObject to lose brace parity.
+func tolerantFirstObject(s string) (string, error) {
+	start := strings.IndexByte(s, '{')
+	if start < 0 {
+		return "", ErrNoObject
+	}
+	data := []byte(s)
+	var stack []jsonFrame
+	var arrayMemo []int8
+	inStr, inKey, esc := false, false, false
+	for i := start; i < len(data); i++ {
+		ch := data[i]
+		if esc {
+			esc = false
+			continue
+		}
+		if inStr {
+			if ch == '\\' {
+				esc = true
+				continue
+			}
+			if ch == '"' && closesJSONString(data, i, inKey, stack, &arrayMemo) {
+				inStr = false
+				finishJSONString(&stack, inKey)
+				inKey = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inStr = true
+			inKey = expectingObjectKey(stack)
+		case '{', '[':
+			stepJSONContainerOpen(&stack, ch)
+			if len(stack) == 0 {
+				return "", ErrUnterminated
+			}
+		case '}', ']':
+			stepJSONContainerClose(&stack)
+			if len(stack) == 0 {
+				return s[start : i+1], nil
+			}
+		case ':':
+			if n := len(stack); n > 0 && stack[n-1].kind == '{' {
+				stack[n-1].phase = jsonPhaseValue
+			}
+		case ',':
+			stepJSONComma(&stack)
+		case ' ', '\t', '\r', '\n':
+		default:
+			stepJSONScalar(&stack)
+		}
+	}
+	return "", ErrUnterminated
+}
+
+type jsonFrame struct {
+	kind  byte
+	phase uint8
+}
+
+const (
+	jsonPhaseKeyOrEnd uint8 = iota
+	jsonPhaseColon
+	jsonPhaseValue
+	jsonPhaseCommaOrEnd
+)
+
+func expectingObjectKey(stack []jsonFrame) bool {
+	n := len(stack)
+	return n > 0 && stack[n-1].kind == '{' && stack[n-1].phase == jsonPhaseKeyOrEnd
+}
+
+func finishJSONString(stack *[]jsonFrame, inKey bool) {
+	n := len(*stack)
+	if n == 0 {
+		return
+	}
+	if inKey && (*stack)[n-1].kind == '{' {
+		(*stack)[n-1].phase = jsonPhaseColon
+		return
+	}
+	(*stack)[n-1].phase = jsonPhaseCommaOrEnd
+}
+
+func stepJSONContainerOpen(stack *[]jsonFrame, kind byte) {
+	if n := len(*stack); n > 0 {
+		(*stack)[n-1].phase = jsonPhaseCommaOrEnd
+	}
+	phase := jsonPhaseValue
+	if kind == '{' {
+		phase = jsonPhaseKeyOrEnd
+	}
+	*stack = append(*stack, jsonFrame{kind: kind, phase: phase})
+}
+
+func stepJSONContainerClose(stack *[]jsonFrame) {
+	if len(*stack) == 0 {
+		return
+	}
+	*stack = (*stack)[:len(*stack)-1]
+	if n := len(*stack); n > 0 {
+		(*stack)[n-1].phase = jsonPhaseCommaOrEnd
+	}
+}
+
+func stepJSONComma(stack *[]jsonFrame) {
+	n := len(*stack)
+	if n == 0 {
+		return
+	}
+	if (*stack)[n-1].kind == '{' {
+		(*stack)[n-1].phase = jsonPhaseKeyOrEnd
+		return
+	}
+	(*stack)[n-1].phase = jsonPhaseValue
+}
+
+func stepJSONScalar(stack *[]jsonFrame) {
+	n := len(*stack)
+	if n > 0 && (*stack)[n-1].phase == jsonPhaseValue {
+		(*stack)[n-1].phase = jsonPhaseCommaOrEnd
+	}
+}
+
+func skipJSONSpace(data []byte, i int) int {
+	for i < len(data) {
+		switch data[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// looksLikeObjectKeyAt reports whether data[k:] starts with `"key":` for a JSON object entry.
+func looksLikeObjectKeyAt(data []byte, k int) bool {
+	if k >= len(data) || data[k] != '"' {
+		return false
+	}
+	esc := false
+	for i := k + 1; i < len(data); i++ {
+		if esc {
+			esc = false
+			continue
+		}
+		switch data[i] {
+		case '\\':
+			esc = true
+		case '\n', '\r':
+			return false
+		case '"':
+			next := skipJSONSpace(data, i+1)
+			return next < len(data) && data[next] == ':'
+		}
+	}
+	return false
+}
+
+// looksLikeArrayValueOrClose reports whether data[k:] starts either `]` or a
+// valid remainder of a JSON array (one or more complete values separated by commas
+// and terminated by `]`), preventing quoted comma-separated prose inside a
+// single element (such as `"a", "b" 说明`) from splitting into separate items.
+// Memo caches validated positions across the array so fixEscapes stays O(N).
+func looksLikeArrayValueOrClose(data []byte, k int, memo *[]int8) bool {
+	if k >= len(data) {
+		return false
+	}
+	if data[k] == ']' {
+		return true
+	}
+	if *memo == nil {
+		*memo = make([]int8, len(data)+1)
+	}
+	var visited []int
+	mark := func(valid bool) bool {
+		val := int8(-1)
+		if valid {
+			val = 1
+		}
+		for _, pos := range visited {
+			(*memo)[pos] = val
+		}
+		return valid
+	}
+	for {
+		if state := (*memo)[k]; state != 0 {
+			return mark(state > 0)
+		}
+		visited = append(visited, k)
+		end, ok := scanJSONValueEnd(data, k)
+		if !ok {
+			return mark(false)
+		}
+		next := skipJSONSpace(data, end)
+		if next >= len(data) {
+			return mark(false)
+		}
+		switch data[next] {
+		case ']':
+			return mark(true)
+		case ',':
+			k = skipJSONSpace(data, next+1)
+			if k >= len(data) {
+				return mark(false)
+			}
+			if data[k] == ']' {
+				return mark(true)
+			}
+		default:
+			return mark(false)
+		}
+	}
+}
+
+func scanJSONValueEnd(data []byte, k int) (int, bool) {
+	if k >= len(data) {
+		return 0, false
+	}
+	switch ch := data[k]; ch {
+	case '"':
+		return scanJSONStringEnd(data, k, ",]")
+	case '{', '[':
+		return scanJSONContainerEnd(data, k)
+	case 't':
+		if bytes.HasPrefix(data[k:], []byte("true")) {
+			return k + 4, true
+		}
+		return 0, false
+	case 'f':
+		if bytes.HasPrefix(data[k:], []byte("false")) {
+			return k + 5, true
+		}
+		return 0, false
+	case 'n':
+		if bytes.HasPrefix(data[k:], []byte("null")) {
+			return k + 4, true
+		}
+		return 0, false
+	default:
+		if ch == '-' || (ch >= '0' && ch <= '9') {
+			return scanJSONNumberEnd(data, k)
+		}
+		return 0, false
+	}
+}
+
+func scanJSONStringEnd(data []byte, k int, delims string) (int, bool) {
+	esc := false
+	interior := 0
+	for i := k + 1; i < len(data); i++ {
+		if esc {
+			esc = false
+			continue
+		}
+		switch data[i] {
+		case '\\':
+			esc = true
+		case '"':
+			next := skipJSONSpace(data, i+1)
+			if next < len(data) && strings.IndexByte(delims, data[next]) >= 0 {
+				if delims != ":" && interior%2 == 1 {
+					return 0, false
+				}
+				return i + 1, true
+			}
+			interior++
+		}
+	}
+	return 0, false
+}
+
+func scanJSONNumberEnd(data []byte, k int) (int, bool) {
+	i := k
+	if data[i] == '-' {
+		i++
+	}
+	if i >= len(data) {
+		return 0, false
+	}
+	if data[i] == '0' {
+		i++
+	} else if data[i] >= '1' && data[i] <= '9' {
+		for i < len(data) && data[i] >= '0' && data[i] <= '9' {
+			i++
+		}
+	} else {
+		return 0, false
+	}
+	if i < len(data) && data[i] == '.' {
+		i++
+		if i >= len(data) || data[i] < '0' || data[i] > '9' {
+			return 0, false
+		}
+		for i < len(data) && data[i] >= '0' && data[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(data) && (data[i] == 'e' || data[i] == 'E') {
+		i++
+		if i < len(data) && (data[i] == '+' || data[i] == '-') {
+			i++
+		}
+		if i >= len(data) || data[i] < '0' || data[i] > '9' {
+			return 0, false
+		}
+		for i < len(data) && data[i] >= '0' && data[i] <= '9' {
+			i++
+		}
+	}
+	return i, true
+}
+
+func scanJSONContainerEnd(data []byte, k int) (int, bool) {
+	var stack [32]byte
+	var expectKey [32]bool
+	depth := 1
+	stack[0] = data[k]
+	expectKey[0] = data[k] == '{'
+	for i := k + 1; i < len(data); i++ {
+		switch data[i] {
+		case '"':
+			delims := ",]"
+			if stack[depth-1] == '{' {
+				if expectKey[depth-1] {
+					delims = ":"
+				} else {
+					delims = ",}"
+				}
+			}
+			end, ok := scanJSONStringEnd(data, i, delims)
+			if !ok {
+				return 0, false
+			}
+			i = end - 1
+		case ':':
+			if stack[depth-1] == '{' {
+				expectKey[depth-1] = false
+			}
+		case ',':
+			if stack[depth-1] == '{' {
+				expectKey[depth-1] = true
+			}
+		case '{', '[':
+			if depth >= len(stack) {
+				return 0, false
+			}
+			stack[depth] = data[i]
+			expectKey[depth] = data[i] == '{'
+			depth++
+		case '}':
+			if depth == 0 || stack[depth-1] != '{' {
+				return 0, false
+			}
+			depth--
+			if depth == 0 {
+				return i + 1, true
+			}
+		case ']':
+			if depth == 0 || stack[depth-1] != '[' {
+				return 0, false
+			}
+			depth--
+			if depth == 0 {
+				return i + 1, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func closesJSONString(data []byte, quoteAt int, inKey bool, stack []jsonFrame, arrayMemo *[]int8) bool {
+	j := skipJSONSpace(data, quoteAt+1)
+	if inKey {
+		return j < len(data) && data[j] == ':'
+	}
+	if len(stack) == 0 {
+		return j == len(data)
+	}
+	if j >= len(data) {
+		return false
+	}
+	switch stack[len(stack)-1].kind {
+	case '{':
+		if data[j] == '}' {
+			return true
+		}
+		if data[j] == ',' {
+			k := skipJSONSpace(data, j+1)
+			return k < len(data) && (data[k] == '}' || looksLikeObjectKeyAt(data, k))
+		}
+		return false
+	case '[':
+		if data[j] == ']' {
+			return true
+		}
+		if data[j] == ',' {
+			return looksLikeArrayValueOrClose(data, skipJSONSpace(data, j+1), arrayMemo)
+		}
+		return false
+	}
+	return false
+}
+
 // unmarshalReply is json.Unmarshal for a model's object, whose strings may hold what JSON does not allow there: an
-// escape JSON lacks (#2151: \' as JavaScript and Python write a quote, a lone backslash as in a Windows path), or a
-// control character written as it is (#4872: the line breaks of a summary in paragraphs, a tab). Those are repaired
-// only when the object does not parse as it is, so valid JSON is never touched; when the repair does not help, the
-// first error stands, as it is the one that says what the model wrote.
+// escape JSON lacks (#2151: \' as JavaScript and Python write a quote, a lone backslash as in a Windows path), a
+// control character written as it is (#4872: the line breaks of a summary in paragraphs, a tab), or an unescaped
+// interior double quote inside a string. Those are repaired only when the object does not parse as it is, so valid
+// JSON is never touched; when the repair does not help, the first error stands, as it is the one that says what the
+// model wrote.
 func unmarshalReply(data []byte, out any) error {
 	err := json.Unmarshal(data, out)
 	var syntax *json.SyntaxError
@@ -1504,19 +2128,51 @@ func unmarshalReply(data []byte, out any) error {
 }
 
 // fixEscapes rewrites, inside strings, what JSON does not allow there: \' becomes a quote, any other unknown \x a
-// literal backslash followed by x, and a control character (U+0000–U+001F) written as it is its escape. The escapes
-// JSON has are kept as they are, and so is everything outside strings (line breaks and tabs are whitespace there).
+// literal backslash followed by x, a control character (U+0000–U+001F) written as it is its escape, and unescaped
+// interior double quotes become \". The escapes JSON has are kept as they are, and so is everything outside strings
+// (line breaks and tabs are whitespace there).
 func fixEscapes(data []byte) ([]byte, bool) {
 	var b bytes.Buffer
-	b.Grow(len(data) + 8)
-	changed, inStr := false, false
+	b.Grow(len(data) + 16)
+	var stack []jsonFrame
+	var arrayMemo []int8
+	changed, inStr, inKey := false, false, false
 	for i := 0; i < len(data); i++ {
 		ch := data[i]
+		if !inStr {
+			switch ch {
+			case '"':
+				inStr = true
+				inKey = expectingObjectKey(stack)
+			case '{', '[':
+				stepJSONContainerOpen(&stack, ch)
+			case '}', ']':
+				stepJSONContainerClose(&stack)
+			case ':':
+				if n := len(stack); n > 0 && stack[n-1].kind == '{' {
+					stack[n-1].phase = jsonPhaseValue
+				}
+			case ',':
+				stepJSONComma(&stack)
+			case ' ', '\t', '\r', '\n':
+			default:
+				stepJSONScalar(&stack)
+			}
+			b.WriteByte(ch)
+			continue
+		}
 		switch {
-		case !inStr:
-			inStr = ch == '"'
 		case ch == '"':
-			inStr = false
+			if closesJSONString(data, i, inKey, stack, &arrayMemo) {
+				inStr = false
+				finishJSONString(&stack, inKey)
+				inKey = false
+				b.WriteByte(ch)
+			} else {
+				b.WriteString(`\"`)
+				changed = true
+			}
+			continue
 		case ch == '\\' && i+1 < len(data):
 			switch next := data[i+1]; next {
 			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':

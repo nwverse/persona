@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -21,6 +22,22 @@ const (
 	phaseConfirmed   = "transcript_confirmed"
 	phaseUnconfirmed = "transcript_unconfirmed"
 )
+
+// The phases of a send handed to a runtime (Runtime): the node's call to it going out, and its answer.
+const (
+	phaseRuntimeCalled   = "runtime_called"
+	phaseRuntimeAnswered = "runtime_answered"
+)
+
+// runtimeMarks are the marks a runtime may give with its answer to session.send, each with the phase it becomes: its
+// timing (the runtime SDK's reply) holds the milliseconds after it had the call that it began the send's turn (after
+// any queue), checked the sign-in, had its worker to itself, had the agent's process running, had the conversation
+// loaded in it and wrote the prompt to it, and ready, when it answered. Ready is the node's runtime_answered: each mark
+// is placed back from there (runtimeMarks).
+var runtimeMarks = []struct{ key, phase string }{
+	{"turn", "runtime_turn"}, {"credentials", "runtime_credentials"}, {"worker", "runtime_worker"},
+	{"process", "runtime_process"}, {"session", "runtime_session"}, {"sent", "runtime_sent"},
+}
 
 // NodeSendTiming is a send's phase timings on the node (session.send in internal/node, whichever way the message then
 // goes: assistantSend, a terminal, a Codex app-server, a runtime), as the hub has its own in hub/hubttft: each phase is
@@ -79,6 +96,33 @@ func (t NodeSendTiming) Via(route string) NodeSendTiming {
 	return t
 }
 
+// Runtime times call, the node's session.send to the runtime that runs the send (node/assistant_runtime.go): runtime_called
+// when it goes out, runtime_answered when the runtime answers, ok when call's error is nil, and between them the marks
+// the runtime gave in its answer, which call returns (runtimeMarks; none when it gave none, #36136). It returns call's
+// error.
+func (t NodeSendTiming) Runtime(call func() (map[string]float64, error)) error {
+	if t.state == nil {
+		_, err := call()
+		return err
+	}
+	called := time.Since(t.start)
+	t.mark(phaseRuntimeCalled, called, true)
+	timing, err := call()
+	answered := time.Since(t.start)
+	t.mark(phaseRuntimeAnswered, answered, err == nil)
+	if err != nil {
+		return err
+	}
+	ready, given := timing["ready"]
+	for _, m := range runtimeMarks {
+		if ms, ok := timing[m.key]; given && ok && ms >= 0 && ms <= ready {
+			// the runtime's clock between the call and its answer, never before the call went out
+			t.mark(m.phase, max(called, answered-time.Duration((ready-ms)*float64(time.Millisecond))), true)
+		}
+	}
+	return err
+}
+
 // Handed marks input_written when err is nil and it was not marked already (the way the send went has the message:
 // typed, a turn started or queued, a runtime's), and returns err.
 func (t NodeSendTiming) Handed(err error) error {
@@ -114,7 +158,11 @@ func (t NodeSendTiming) Mark(phase string, ok bool) {
 	if t.state == nil || phase == phaseInputWritten && ok && t.state.written.Swap(true) {
 		return
 	}
-	elapsed := time.Since(t.start)
+	t.mark(phase, time.Since(t.start), ok)
+}
+
+// mark notes that the send reached phase, ok or not, elapsed after the node received it.
+func (t NodeSendTiming) mark(phase string, elapsed time.Duration, ok bool) {
 	t.logf("send_timing trace=%s phase=%s elapsed_ms=%d ok=%t", t.id, phase, elapsed.Milliseconds(), ok)
 	t.span.phase(phase, elapsed, ok)
 }
@@ -198,6 +246,44 @@ func (s *nodeSend) end(at time.Time, ok bool) {
 	}
 	outcome(s.span, ok)
 	s.span.End(trace.WithTimestamp(at))
+}
+
+var noOpErr = func(error) {}
+
+// StartNodeRPC starts the node's server span for one high-value RPC (SpanNodeSessionItems, SpanNodeSessionInfo,
+// SpanNodeMachineHerdr) under parent, the traceparent the manager's call carried. It returns a no-op when traces are
+// off, name is not one of the listed node RPC spans, parent is absent/unsampled, or the node has no Collector of its
+// own and its manager is not pulling spans (relay.go).
+func StartNodeRPC(name, parent string) func(error) {
+	switch name {
+	case SpanNodeSessionItems, SpanNodeSessionInfo, SpanNodeMachineHerdr:
+	default:
+		return noOpErr
+	}
+	r := current.Load()
+	if r == nil || r.tracer == nil || parent == "" || r.relayOnly && !nodeRelay.armed() {
+		return noOpErr
+	}
+	ctx := propagation.TraceContext{}.Extract(context.Background(), propagation.MapCarrier{"traceparent": parent})
+	if sc := trace.SpanContextFromContext(ctx); !sc.IsValid() || !sc.IsSampled() {
+		return noOpErr
+	}
+	_, span := r.tracer.Start(ctx, name, trace.WithSpanKind(trace.SpanKindServer))
+	if !span.IsRecording() {
+		return noOpErr
+	}
+	return func(err error) {
+		if err != nil {
+			span.SetStatus(codes.Error, "")
+		}
+		span.End()
+	}
+}
+
+// Traceparent is ctx's span context as a W3C traceparent, "" unless valid and sampled. Used on Persona's internal
+// manager-to-node RPC calls so a node's span continues the manager's Relayed span.
+func Traceparent(ctx context.Context) string {
+	return traceparent(trace.SpanContextFromContext(ctx))
 }
 
 // traceparent is sc as a W3C traceparent, "" unless it is valid and sampled: a span under an unsampled one would not

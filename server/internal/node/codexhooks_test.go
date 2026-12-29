@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -14,16 +16,23 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestCodexHooksListTrustDoctor(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
+	agentSandboxFakes(t, macSandbox)
+	const (
+		claudeCodexUA = "persona/0.163.0-alpha.10.2 (macos; aarch64) claude-codex (persona; fixture)"
+		nativeCodexUA = "persona/0.177.3 (Mac OS 27.2.1; arm64) dumb (persona; fixture)"
+	)
 	for _, tc := range []struct {
-		name, trust                              string
-		code                                     int
-		loadError, warning, foreign, missingData bool
-		want                                     string
+		name, trust                                                           string
+		userAgent, platformOs                                                 any
+		code                                                                  int
+		loadError, warning, foreign, missingData, skipHooks, colocatedAdapter bool
+		want                                                                  string
 	}{
 		{name: "trusted", trust: "trusted", want: DoctorOK},
 		{name: "managed", trust: "managed", want: DoctorOK},
@@ -36,18 +45,32 @@ func TestCodexHooksListTrustDoctor(t *testing.T) {
 		{name: "older server", code: -32601, want: DoctorOK},
 		{name: "rpc failure", code: -32000, want: DoctorWarn},
 		{name: "malformed response", missingData: true, want: DoctorWarn},
+		{name: "claude-codex adapter", userAgent: claudeCodexUA, platformOs: "macos", foreign: true, skipHooks: true, want: DoctorOK},
+		{name: "native TERM_PROGRAM=claude-codex", userAgent: "persona/0.177.3 (Mac OS 27.2.1; arm64) claude-codex (persona; fixture)", platformOs: "macos", foreign: true, want: DoctorWarn},
+		{name: "non-string initialize metadata", userAgent: 123, platformOs: map[string]any{"name": "macos"}, foreign: true, want: DoctorWarn},
+		{name: "mismatched client name", userAgent: "codex-app/0.163.0-alpha.10.2 (macos; aarch64) claude-codex (codex-app; fixture)", platformOs: "macos", foreign: true, want: DoctorWarn},
+		{name: "mismatched client version", userAgent: "persona/0.163.0-alpha.10.2 (macos; aarch64) claude-codex (persona; other)", platformOs: "macos", foreign: true, want: DoctorWarn},
+		{name: "spoofed client name", userAgent: "claude-codex/0.177.3 (Mac OS 27.2.1; arm64) dumb (claude-codex; fixture)", platformOs: "macos", foreign: true, want: DoctorWarn},
+		{name: "originator suffix", userAgent: "persona/0.177.3 (macos; aarch64) claude-codex-extra (persona; fixture)", platformOs: "macos", foreign: true, want: DoctorWarn},
+		{name: "co-located native trusted", userAgent: nativeCodexUA, platformOs: "macos", trust: "trusted", colocatedAdapter: true, want: DoctorOK},
+		{name: "co-located native not loaded", userAgent: nativeCodexUA, platformOs: "macos", foreign: true, colocatedAdapter: true, want: DoctorWarn},
+		{name: "co-located native untrusted", userAgent: nativeCodexUA, platformOs: "macos", trust: "untrusted", colocatedAdapter: true, want: DoctorWarn},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := remoteTestNode(t)
+			n.Version = "fixture"
 			home := realPath(n.codexHome())
 			path := filepath.Join(home, "hooks.json")
 			if err := os.MkdirAll(home, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := installCodexHooks(path, "personad codex-hook"); err != nil {
+			if _, err := codexhooks.InstallHooks(path, "personad codex-hook"); err != nil {
 				t.Fatal(err)
 			}
 			f := &remoteFixture{home: home, response: func(method string, params map[string]any) (any, bool) {
+				if method == "initialize" && (tc.userAgent != nil || tc.platformOs != nil) {
+					return map[string]any{"codexHome": home, "userAgent": tc.userAgent, "platformOs": tc.platformOs}, true
+				}
 				if method != "hooks/list" {
 					return nil, false
 				}
@@ -84,6 +107,18 @@ func TestCodexHooksListTrustDoctor(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(f.serve))
 			t.Cleanup(server.Close)
 			connectFixtureEndpoint(t, n, home, "hooks", "ws"+strings.TrimPrefix(server.URL, "http"))
+			var adapterFix *remoteFixture
+			if tc.colocatedAdapter {
+				adapterFix = &remoteFixture{home: home, response: func(method string, _ map[string]any) (any, bool) {
+					if method == "initialize" {
+						return map[string]any{"codexHome": home, "userAgent": claudeCodexUA, "platformOs": "macos"}, true
+					}
+					return map[string]any{"data": []any{}}, method == "hooks/list"
+				}}
+				adapterSrv := httptest.NewServer(http.HandlerFunc(adapterFix.serve))
+				t.Cleanup(adapterSrv.Close)
+				connectFixtureEndpoint(t, n, home, "adapter", "ws"+strings.TrimPrefix(adapterSrv.URL, "http"))
+			}
 			e := newDoctorEnv(t)
 			e.healthy(t)
 			e.opts.CodexHooks = n.codexHooksCheckIn
@@ -91,8 +126,11 @@ func TestCodexHooksListTrustDoctor(t *testing.T) {
 				e.opts.Lang = lang
 				rep := RunDoctor(context.Background(), e.opts)
 				c := wantStatus(t, rep, "codex-hooks", tc.want, "")
-				if (tc.foreign || tc.name == "disabled hooks") && (len(c.Items) != 1 || c.Items[0] != i18n.T(lang, "node-doctor.codex_hooks_not_loaded", i18n.Args{"path": path})) {
+				if ((tc.foreign && !tc.skipHooks) || tc.name == "disabled hooks") && (len(c.Items) != 1 || c.Items[0] != i18n.T(lang, "node-doctor.codex_hooks_not_loaded", i18n.Args{"path": path})) {
 					t.Fatalf("missing hook loading warning: %+v", c)
+				}
+				if tc.colocatedAdapter && tc.trust == "untrusted" && (len(c.Items) != 1 || c.Items[0] != i18n.T(lang, "node-doctor.codex_hooks_trust", i18n.Args{"path": path, "status": "untrusted"})) {
+					t.Fatalf("missing trust warning: %+v", c)
 				}
 				if c.Detail == "" || strings.Contains(c.Detail, "node-doctor.") || tc.want == DoctorWarn && (c.Hint == "" || len(c.Items) == 0) {
 					t.Fatalf("unlocalized or unactionable check: %+v", c)
@@ -110,61 +148,20 @@ func TestCodexHooksListTrustDoctor(t *testing.T) {
 					t.Fatalf("Doctor registered %d Codex checks", count)
 				}
 			}
-		})
-	}
-}
-
-func TestCodexHooksDoctorLocalValidation(t *testing.T) {
-	t.Setenv("CODEX_HOME", "")
-	for _, tc := range []struct {
-		name   string
-		mutate func(string)
-		want   string
-	}{
-		{name: "installed", want: DoctorOK},
-		{name: "missing", mutate: func(path string) { _ = os.Remove(path) }, want: DoctorWarn},
-		{name: "malformed", mutate: func(path string) { _ = os.WriteFile(path, []byte("{"), 0o600) }, want: DoctorWarn},
-		{name: "missing event", mutate: func(path string) { _ = os.WriteFile(path, []byte(`{"hooks":{}}`), 0o600) }, want: DoctorWarn},
-		{name: "synchronous", mutate: func(path string) {
-			b, _ := os.ReadFile(path)
-			_ = os.WriteFile(path, []byte(strings.ReplaceAll(string(b), `"async": true`, `"async": false`)), 0o600)
-		}, want: DoctorWarn},
-		{name: "long timeout", mutate: func(path string) {
-			b, _ := os.ReadFile(path)
-			_ = os.WriteFile(path, []byte(strings.ReplaceAll(string(b), `"timeout": 5`, `"timeout": 60`)), 0o600)
-		}, want: DoctorWarn},
-		{name: "permission request", mutate: func(path string) {
-			b, _ := os.ReadFile(path)
-			var file map[string]json.RawMessage
-			_ = json.Unmarshal(b, &file)
-			var hooks map[string]json.RawMessage
-			_ = json.Unmarshal(file["hooks"], &hooks)
-			hooks["PermissionRequest"] = json.RawMessage(`[{"hooks":[{"type":"command","command":"personad codex-hook","async":true,"timeout":5}]}]`)
-			file["hooks"], _ = json.Marshal(hooks)
-			b, _ = json.Marshal(file)
-			_ = os.WriteFile(path, b, 0o600)
-		}, want: DoctorWarn},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			n := remoteTestNode(t)
-			if err := os.MkdirAll(n.codexHome(), 0o700); err != nil {
-				t.Fatal(err)
+			wantCalls := 3
+			if tc.skipHooks {
+				wantCalls = 0
+				// Local hooks.json validation still runs even when a claude-codex remote is connected.
+				if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				wantStatus(t, RunDoctor(context.Background(), e.opts), "codex-hooks", DoctorWarn, "")
 			}
-			path := filepath.Join(n.codexHome(), "hooks.json")
-			if _, err := installCodexHooks(path, "personad codex-hook"); err != nil {
-				t.Fatal(err)
+			if got := f.count("hooks/list"); got != wantCalls {
+				t.Fatalf("hooks/list calls = %d, want %d", got, wantCalls)
 			}
-			if tc.mutate != nil {
-				tc.mutate(path)
-			}
-			before, _ := os.ReadFile(path)
-			c, ok := n.codexHooksCheckIn(context.Background(), "en")
-			if !ok || c.Status != tc.want {
-				t.Fatalf("check = %+v, present=%v", c, ok)
-			}
-			after, _ := os.ReadFile(path)
-			if string(before) != string(after) {
-				t.Fatal("Doctor modified hook configuration")
+			if adapterFix != nil && adapterFix.count("hooks/list") != 0 {
+				t.Fatalf("co-located claude-codex adapter received %d hooks/list calls, want 0", adapterFix.count("hooks/list"))
 			}
 		})
 	}
@@ -178,14 +175,14 @@ func TestCodexHooksDoctorChecksEveryHome(t *testing.T) {
 	if err := os.MkdirAll(n.codexHome(), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := installCodexHooks(filepath.Join(n.codexHome(), "hooks.json"), "personad codex-hook"); err != nil {
+	if _, err := codexhooks.InstallHooks(filepath.Join(n.codexHome(), "hooks.json"), "personad codex-hook"); err != nil {
 		t.Fatal(err)
 	}
 	c, ok := n.codexHooksCheckIn(context.Background(), "en")
 	if !ok || c.Status != DoctorWarn || len(c.Items) != 1 || !strings.Contains(c.Items[0], other) {
 		t.Fatalf("missing home: %+v", c)
 	}
-	if _, err := installCodexHooks(filepath.Join(other, "hooks.json"), "personad codex-hook"); err != nil {
+	if _, err := codexhooks.InstallHooks(filepath.Join(other, "hooks.json"), "personad codex-hook"); err != nil {
 		t.Fatal(err)
 	}
 	if c, ok := n.codexHooksCheckIn(context.Background(), "en"); !ok || c.Status != DoctorOK {
@@ -237,7 +234,7 @@ func TestCodexHooksDoctorReadsResidentNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(e.n.codexHome(), "hooks.json")
-	if _, err := installCodexHooks(path, "personad codex-hook"); err != nil {
+	if _, err := codexhooks.InstallHooks(path, "personad codex-hook"); err != nil {
 		t.Fatal(err)
 	}
 	e.listenNode(t, e.opts.NodeSock)
@@ -266,7 +263,7 @@ func TestCodexHookReportsTurnsWithoutRebindingToSubagents(t *testing.T) {
 	}
 	const pane = "w1:p1"
 	a := host.Agent{Agent: "codex", PaneID: pane, ForegroundPID: 42}
-	report := codexHookReport{SessionID: remoteRaw, Cwd: n.home, TranscriptPath: path, ParentPID: 42}
+	report := codexhooks.Report{SessionID: remoteRaw, Cwd: n.home, TranscriptPath: path, ParentPID: 42}
 	send := func(event string) {
 		t.Helper()
 		report.Event = event
@@ -321,7 +318,7 @@ func TestCodexHookReportsTurnsWithoutRebindingToSubagents(t *testing.T) {
 	} {
 		rp := filepath.Join(home, "sessions", "2026", "01", "01", "rollout-"+src.id+".jsonl")
 		writeFile(t, rp, src.meta+"\n")
-		body, _ := json.Marshal(codexHookReport{Event: "UserPromptSubmit", SessionID: src.id, Cwd: n.home, TranscriptPath: rp, ParentPID: 42})
+		body, _ := json.Marshal(codexhooks.Report{Event: "UserPromptSubmit", SessionID: src.id, Cwd: n.home, TranscriptPath: rp, ParentPID: 42})
 		if n.handleCodexHook(sockRequest{Pane: pane, Input: body}) {
 			t.Fatalf("guardian/exec hook %s was accepted", src.id)
 		}

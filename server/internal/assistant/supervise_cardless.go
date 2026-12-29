@@ -5,7 +5,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -221,19 +223,19 @@ func (s *Service) stampCardlessClaimLocked(ctx context.Context, g superviseSigna
 	return v, err
 }
 
-func cardlessPendingAsk(t Todo, a acceptAsk, ok bool) bool {
-	return ok && !acceptAskStale(&a, t) && a.AcceptedAt.IsZero()
+func cardlessPendingAsk(t Todo, a acceptance.Ask, ok bool) bool {
+	return ok && !a.Stale(taskFacts(t)) && a.AcceptedAt.IsZero()
 }
 
 func (s *Service) cardlessAskStops(t Todo, readableRequired bool) (stops, retry bool) {
 	if readableRequired {
-		a, readable, ok := s.askCopyReadable(t.ID)
+		a, readable, ok := s.accept.Read(t.ID)
 		if !readable {
 			return false, true
 		}
 		return cardlessPendingAsk(t, a, ok), false
 	}
-	a, ok := s.askCopy(t.ID)
+	a, ok := s.accept.Ask(t.ID)
 	return cardlessPendingAsk(t, a, ok), false
 }
 
@@ -275,14 +277,11 @@ func (s *Service) commitCardlessClaim(ctx context.Context, g superviseSignal, st
 	if admit {
 		// A failed or ambiguously committed marker write retries the same claim, including its prospective legacy
 		// stamp. Replacing that identity could strand an earlier committed stamp with a different pending signal.
-		r := &s.relays
-		r.mu.Lock()
-		if s.relayLocked(ctx) {
-			if pending, exists := r.st.SupervisePending[g.id()]; exists && cardlessClaimMatches(current, pending) {
-				g.Key = pending.Key
+		s.superviseOutbox().Read(ctx, func(_ map[string][]relayMsg, pending map[string]superviseSignal) {
+			if p, exists := pending[g.id()]; exists && cardlessClaimMatches(current, p) {
+				g.Key = p.Key
 			}
-		}
-		r.mu.Unlock()
+		})
 		s.queueSignal(g)
 	}
 	if ctx.Err() != nil || !s.supervisePendingDurably([]superviseSignal{g}) {
@@ -314,6 +313,9 @@ func (s *Service) signalCardlessWait(ctx context.Context, t Todo, agents []proto
 	}
 	g, ok := cardlessSignal(t, now)
 	if ctx.Err() != nil || !ok {
+		return
+	}
+	if !ownerWaitCardlessClaim(g) && deliveryverify.SuppressAuthBlockedReviewWake(todoDeliveryVerification(t), func() bool { return s.githubAuthReady(ctx) }) {
 		return
 	}
 	// The acceptance book is three-state: "no card found" is not "no card exists". Hold off without stamping so a

@@ -222,12 +222,11 @@ final class PortForwarder {
     }
 
     static func connectRequest(_ key: Key, config: ServerConfig) -> URLRequest {
-        var comps = URLComponents(url: config.url, resolvingAgainstBaseURL: false)!
-        var base = comps.percentEncodedPath
-        if base.hasSuffix("/") { base.removeLast() }
-        comps.percentEncodedPath = base + "/api/v1/machines/\(key.machine)/ports/\(key.port)/connect"
-        comps.scheme = config.url.scheme == "https" ? "wss" : "ws"
-        var req = URLRequest(url: HubTransport.resolve(comps.url!, hub: config.url), timeoutInterval: PortForward.handshakeTimeout)
+        let wsURL = WebSocketKeepAlive.webSocketURL(
+            from: config.url,
+            percentEncodedPathSuffix: "/api/v1/machines/\(HubPath.segment(key.machine))/ports/\(key.port)/connect"
+        )!
+        var req = URLRequest(url: HubTransport.resolve(wsURL, hub: config.url), timeoutInterval: PortForward.handshakeTimeout)
         config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
         return req
@@ -383,6 +382,8 @@ nonisolated final class PortForward: @unchecked Sendable {
 
     private func listen(_ host: NWEndpoint.Host, _ port: Int) async throws -> NWListener {
         let params = NWParameters.tcp
+        // SO_REUSEADDR lets 127.0.0.1:<p> and [::1]:<p> share one port on Darwin while still rejecting same-family duplicates.
+        params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = .hostPort(host: host, port: NWEndpoint.Port(rawValue: UInt16(port)) ?? .any)
         let l = try NWListener(using: params)
         l.newConnectionHandler = { @Sendable [weak self] conn in self?.accept(conn) }

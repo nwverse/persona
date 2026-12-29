@@ -85,7 +85,7 @@ func TestDedupeMergesTheSameWork(t *testing.T) {
 			t.Fatal("a merged project is listed")
 		}
 	}
-	for _, k := range e.knownProjects() {
+	for _, k := range e.knownProjects("") {
 		if k.Name == "SS codex 方案" {
 			t.Fatal("a merged project is offered to the model")
 		}
@@ -280,5 +280,29 @@ func TestAutoMergeDoesNotRewriteLockedReverseRelationships(t *testing.T) {
 	c, _ := e.Store.Chat("chat")
 	if !p.Live() || strings.Join(c.Projects, ",") != "drop" {
 		t.Fatal("automatic merge changed protected relationship")
+	}
+}
+
+func TestDedupeCandidateDistinctTerms(t *testing.T) {
+	a := &Project{Slug: "one", Name: "Orbit Quartz", Aliases: []string{"quartz orbit"}, Status: "active",
+		People: []string{"p", "p"}, Chats: []string{"chat", "chat"}, Items: []string{"doc", "doc"}}
+	b := &Project{Slug: "two", Name: "Quartz Orbit", Status: "active",
+		People: []string{"p", "p"}, Chats: []string{"chat", "chat"}, Items: []string{"doc", "doc"}}
+	c := &Project{Slug: "three", Name: "Quartz", Aliases: []string{"Quartz"}, Status: "active"}
+	got := dedupeCandidates([]*Project{a, b, c})
+	if len(got) != 1 || got[0].a != a || got[0].b != b || got[0].shared != 1 || got[0].score != 10.5 {
+		t.Fatalf("unexpected duplicate weighting or alias threshold: %+v", got)
+	}
+}
+
+func BenchmarkDedupeCandidateTerms(b *testing.B) {
+	projects := make([]*Project, 100)
+	for i := range projects {
+		id := strings.Repeat("x", i+2)
+		projects[i] = &Project{Slug: id, Name: "Quartz " + id, Status: "active"}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		dedupeCandidates(projects)
 	}
 }

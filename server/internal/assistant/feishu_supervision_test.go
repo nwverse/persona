@@ -5,11 +5,13 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -19,7 +21,7 @@ func namedDirection(t *testing.T, e *routeEnv) {
 	t.Helper()
 	ctx := context.Background()
 	e.s.directionsSync(ctx)
-	if err := e.s.setDirectionName(ctx, "lead1", "Field guides", directionByUser); err != nil {
+	if err := e.s.setDirectionName(ctx, "lead1", "Field guides", directionowner.ByUser); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -70,10 +72,8 @@ func TestLarkSupervisedTerminalDialog(t *testing.T) {
 	first := e.lastShown(id).CreatedAt
 	e.s.NodeDetached("mac")
 	waitFor(t, "terminal route restored", func() bool {
-		e.s.fleet.mu.Lock()
-		defer e.s.fleet.mu.Unlock()
-		p := e.s.fleet.interactions[id]
-		return p != nil && p.ix.CreatedAt.After(first) && p.route.at() == "lead1"
+		v, ok := e.s.fleet.cards.View(id)
+		return ok && v.Ix().CreatedAt.After(first) && cardbooktest.RungOf(&e.s.fleet.cards, id) == "lead1"
 	})
 	e.f.withQueue(e.lastShown(id))
 	// The supervisor could pick Pocket itself (ask_route_screen_test.go); here it hands the choice to the owner.
@@ -169,56 +169,6 @@ func TestLarkTerminalRoutingWithoutLeaders(t *testing.T) {
 	e.settle()
 }
 
-func TestLarkTerminalProtectedInput(t *testing.T) {
-	needsLarkLayer(t) // the chat is the lark module's
-	const privateText = "SYNTHETIC-PRIVATE-VALUE"
-	ix := proto.Interaction{Kind: proto.IxScreen, Screen: privateText, Dialog: &screen.Dialog{
-		Question: "Which edition?", Detail: privateText,
-		Options: []screen.Option{{Key: "1", Label: "Pocket", Detail: privateText}, {Key: "2", Kind: screen.KindTypeSomething, Label: "Other", Text: privateText}},
-	}}
-	if !routable(ix) || strings.Contains(terminalQuestionText(ix), privateText) {
-		t.Fatal("only a choice's question and plain labels can go to its supervisor")
-	}
-	for name, change := range map[string]func(*proto.Interaction){
-		"raw":     func(v *proto.Interaction) { v.Dialog = nil },
-		"secret":  func(v *proto.Interaction) { v.Secret = true },
-		"private": func(v *proto.Interaction) { v.Private = true },
-		"form":    func(v *proto.Interaction) { v.Fields = []proto.Field{{}} },
-	} {
-		v, d := ix, *ix.Dialog
-		v.Dialog = &d
-		change(&v)
-		if routable(v) {
-			t.Errorf("%s prompt went to a supervisor", name)
-		}
-	}
-	// A command approval, a warning and a countdown are the supervisor's to decide (#13752's rule for permissions);
-	// the plain-question wording (terminalQuestion) is for the ordinary choice only.
-	for name, change := range map[string]func(*proto.Interaction){
-		"command":  func(v *proto.Interaction) { v.Dialog.Command = "example" },
-		"warning":  func(v *proto.Interaction) { v.Dialog.Warning = "warning" },
-		"deadline": func(v *proto.Interaction) { v.Dialog.DeadlineAction = screen.DeadlineDeny },
-	} {
-		v, d := ix, *ix.Dialog
-		v.Dialog = &d
-		change(&v)
-		if !routable(v) || terminalQuestion(v) || userScreen(v) != "" {
-			t.Errorf("%s prompt: routable %v, ordinary %v, user's %q", name, routable(v), terminalQuestion(v), userScreen(v))
-		}
-	}
-	for _, fixture := range []string{"claude-2.1.322-bypass-confirm-160.txt", "claude-2.1.312-trust-162.txt"} {
-		plain, err := os.ReadFile("../screen/testdata/" + fixture)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ix.Dialog = screen.ParseDialog(string(plain))
-		// Held by the supervisor (never pushed on its own), but only the owner answers it: ask_escalate.
-		if ix.Dialog == nil || !routable(ix) || userScreen(ix) == "" || terminalQuestion(ix) {
-			t.Errorf("%s permission should remain the owner's to answer", fixture)
-		}
-	}
-}
-
 func TestLarkSupervisionCardTitles(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	e := newRouteEnv(t, nil, true)
@@ -229,8 +179,8 @@ func TestLarkSupervisionCardTitles(t *testing.T) {
 	stuck, _ := e.s.goalCard(ctx, []*reportItem{it})
 	cards := map[string]*botcard.Card{
 		"progress": reports[0], "stuck": stuck,
-		"conclusion": e.s.conclusionCard(ctx, e.todo, acceptAsk{Conclusion: true, Outcome: outcomeDone}),
-		"verify":     e.s.acceptCard(ctx, e.todo, acceptAsk{}, false),
+		"conclusion": e.s.conclusionCard(ctx, e.todo, acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDone}),
+		"verify":     e.s.acceptCard(ctx, e.todo, acceptance.Ask{}, false),
 		"waiting":    e.s.interactionCard(ctx, askQuestion("q1", "worker-1")),
 	}
 	for label, c := range cards {

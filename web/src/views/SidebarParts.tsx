@@ -3,16 +3,17 @@
 // SidebarRows, SidebarTree, SidebarRail).
 import { createRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../i18n";
+import { isHeldLevel } from "../lib/attention-reads";
 import { foldRows } from "../lib/folded-rows";
 import { resolveTab } from "../lib/herdr-tree";
 import { useInboxBadge } from "../lib/inbox";
 import { useMessagesHome } from "../lib/messages-home";
-import { agentKey } from "../lib/pins";
-import { enabledNavItems, useModuleStates } from "../core/module-host";
+import { sessionRowKey } from "../lib/child-sessions";
+import { enabledNavItems, moduleOn, useModuleStates } from "../core/module-host";
 import { NAV_PAGES, extensionNavKey, sidebarActiveKey, sidebarRoute } from "../lib/persona-nav";
 import { handoffFrom, sidebarPageOf } from "../lib/handoff";
-import { arrangeSections, readSidebarOmitted, useSidebarOmitted, useSidebarPrefs } from "../lib/sidebar-pages";
-import { useHiddenNavPages, useSyncedSidebarVisibility } from "../lib/sidebar-display";
+import { arrangeSections, projectLegacyHealthEnabled, projectLegacyHealthOmitted, readSidebarEnabled, readSidebarOmitted, useSidebarEnabled, useSidebarOmitted, useSidebarPrefs } from "../lib/sidebar-pages";
+import { useHiddenNavPages, useLegacySidebarVisibility, useLocalEnabledNavPages, useNegotiatedSidebarVisibilityV2, useSyncedSidebarVisibility, useSyncedSidebarVisibilityV2 } from "../lib/sidebar-display";
 import { useStartPageCheck } from "../lib/start-page";
 import { useExtensionSlot } from "../lib/extension-slots";
 import type { UIPlace } from "../lib/extension-ui-slots";
@@ -22,8 +23,11 @@ import { BUILTIN_PAGE_COLORS, useSidebarIconMode } from "../lib/sidebar-icons";
 import { BADGE_TONE, navIcon, pageRoute } from "./extensions/ExtensionSlots";
 import { NavPageIcon } from "./extensions/NavPageIcon";
 import { href, inWorkView, navigate, parse, type Route } from "../lib/router";
-import { scoped, useScope, useScopedCounts } from "../lib/current-assistant";
+import { scoped, useScope } from "../lib/current-assistant";
+import { currentCountsHub, todosNeedsYouCount } from "../lib/counts-view";
+import { useRoster } from "../lib/managers";
 import { useChosenManager, useShownManager } from "../lib/manager-choice";
+import { useOverviewActions as useScopedCounts } from "./overview/use-overview-actions";
 import { useOwnerNeeds, useTodoRead } from "../lib/todo-owner-needs";
 import { PERSONAL_TODOS_PAGE, useTodosSplit } from "../lib/todos-split";
 import { runtimeIdentity } from "../lib/runtime-list";
@@ -31,11 +35,11 @@ import { mountAgentRowSource, useStore, type State } from "../lib/store";
 import { connPhase } from "../lib/connection";
 import { useStarredCount } from "../lib/starred-summary";
 import { useArtifactsEnabled } from "../lib/artifacts-availability";
-import { useReviewsUnread } from "../sharing/review-unread";
+import { useLazyReviewsUnread } from "../sharing/review-unread-lazy";
 import { useWorkspaceBoardSetting } from "../lib/workspace-board-read";
 import type { Session } from "../lib/types";
 import { EASE, type MenuItem } from "../ui/atoms";
-import { agentsFoldAction, setAgentsFolded, sidebarScrollHeld, type SidebarLocateRequest } from "../lib/sidebar-api";
+import { agentsFoldAction, botRowKey, noteSidebarRow, openRowKey, setAgentsFolded, sidebarScrollHeld, type SidebarLocateRequest } from "../lib/sidebar-api";
 import { clipsOverflow, glideBox, glideStyle, sameBox, type GlideBox, type Span } from "../lib/glide";
 import { keyedRefs } from "../lib/keyed-refs";
 import { revealSidebarRow } from "../lib/sidebar-locate";
@@ -84,6 +88,7 @@ export function useGo(onNavigate?: () => void): GoFn {
     (to: Route, open?: () => boolean) => (e: React.MouseEvent) => {
       if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
       e.preventDefault();
+      noteSidebarRow(e.currentTarget);
       // `open`: a row that may open more than its route (Main Chat: the page its conversation kept, #13164)
       if (!open?.()) {
         // Reselecting the open Agent makes it a root: replace its drill-down entry even though the URL is unchanged.
@@ -126,6 +131,7 @@ export function morePagesLabel(more: NavPage[]): string {
  *  Filtering and ordering belong to the projection, so editors can still offer every available page. */
 export function buildSidebarPages({
   modules, extensionPages, shown, colored, split, todosSupported, messagesHome, stars, board, artifactsEnabled,
+  externalReviewEnabled = false,
   homeBadge = 0, inbox = 0, todosBadge = 0, reviewsUnread = 0, online = 0, total = 0,
 }: {
   modules: ReturnType<typeof enabledNavItems>;
@@ -138,6 +144,7 @@ export function buildSidebarPages({
   stars: number | null | undefined;
   board: boolean | null;
   artifactsEnabled: boolean | null;
+  externalReviewEnabled?: boolean;
   homeBadge?: number;
   inbox?: number;
   todosBadge?: number;
@@ -160,11 +167,11 @@ export function buildSidebarPages({
     starred: stars != null && { k: "starred", to: { name: "starred" }, icon: "star", label: t("starred.title"), badge: stars || undefined, badgeLabel: t("starred.count", { count: stars }), title: stars ? t("starred.count", { count: stars }) : undefined },
     "workspace-board": board === true && { k: "workspace-board", to: { name: "workspace-board" }, icon: "layers", label: t("sidebar.nav_board"), short: t("sidebar.nav_board_short") },
     todos: todosSupported !== false && !split && { k: "todos", to: { name: "todos" }, icon: "todo", label: t("sidebar.nav_todos"), badge: todosBadge || undefined, badgeTone: "attention", badgeLabel: todosBadgeLabel, title: todosBadgeLabel },
-    tasks: split && { k: "tasks", to: { name: "tasks" }, icon: "target", label: t("sidebar.nav_tasks"), top: true, badge: todosBadge || undefined, badgeTone: "attention", badgeLabel: tasksBadgeLabel, title: tasksBadgeLabel },
+    tasks: split && { k: "tasks", to: { name: "tasks" }, icon: "target", label: t("sidebar.nav_tasks"), badge: todosBadge || undefined, badgeTone: "attention", badgeLabel: tasksBadgeLabel, title: tasksBadgeLabel },
     routines: { k: "routines", to: { name: "routines" }, icon: "clock", label: t("sidebar.nav_routines"), short: t("sidebar.nav_routines_short") },
     kb: { k: "kb", to: { name: "kb" }, icon: "book", label: t("sidebar.nav_kb"), short: t("sidebar.nav_kb_short") },
     machines: { k: "machines", to: { name: "machines" }, icon: "machine", label: t("sidebar.nav_machines"), short: t("sidebar.nav_machines_short"), hint: total ? `${online}/${total}` : undefined, title: total ? t("sidebar.computers_online", { online, total, count: total }) : undefined },
-    "review-center": {
+    "review-center": externalReviewEnabled && {
       k: "review-center",
       to: { name: "review-center" },
       icon: "read",
@@ -194,8 +201,13 @@ export function buildSidebarPages({
         })
       : []),
     ...(page[k] ? [tint(page[k], k === "terminal" || k === "starred" || k === "review-center" || k === "published" ? undefined : BUILTIN_PAGE_COLORS[k])] : []),
-    ...modulePages.filter((m) => m.after === k).map((m) => tint({ k: m.key, modulePage: true, to: parse(m.path), icon: m.icon, label: m.label(), short: m.short?.(), ...(split && m.key === PERSONAL_TODOS_PAGE && { top: true }) }, m.color)),
+    ...modulePages.filter((m) => m.after === k).map((m) => tint({ k: m.key, modulePage: true, to: parse(m.path), icon: m.icon, label: m.label(), short: m.short?.() }, m.color)),
   ]);
+}
+
+function useLegacyTodoBadge(layoutReady: boolean, boardCount: number | undefined, enabled: boolean) {
+  const legacyNeeds = useOwnerNeeds(enabled && layoutReady && boardCount === undefined);
+  return boardCount ?? legacyNeeds.size;
 }
 
 /** The sidebar's pages ("Overview" … "Settings", the extensions' pages) and the connection, shared by the sidebar and its rail. */
@@ -211,9 +223,17 @@ export function useNavPages(readInboxBadge = true) {
   const todosSupported = useStore((s) => s.todosSupported);
   const todoScope = useScope("installed");
   const { layout, board: todoBoard } = useTodoRead(todoScope);
-  const legacyNeeds = useOwnerNeeds(layout !== null && !todoBoard);
-  const todosBadge = todoBoard?.counts.needs_you ?? legacyNeeds.size;
+  // The workspace board counts every request for filtering, including quiet and recheck rows.
+  const roster = useRoster();
+  const attention = useStore((s) => s.readOnlySession ? undefined : todosNeedsYouCount(s.countsViews, currentCountsHub(), s.features, roster, todoScope.id));
+  const legacyBadge = useLegacyTodoBadge(layout !== null, todoBoard?.counts.needs_you, attention === undefined);
+  const todosBadge = attention ?? legacyBadge;
   const counts = useScopedCounts();
+  const grading = useStore((s) => s.pushGrading);
+  // Keep every request on the page. Only the navigation alert follows push grading.
+  const homeBadge = counts && grading
+    ? counts.count - counts.cards.filter((ix) => isHeldLevel(ix.push_level)).length
+    : counts?.count;
   const inbox = useInboxBadge(readInboxBadge);
   const slotManager = useChosenManager() ?? undefined;
   const shown = useShownManager();
@@ -223,38 +243,49 @@ export function useNavPages(readInboxBadge = true) {
   const sidePanels = useMemo(() => sidePanelPlaces.map((p) => ({ ...p, ...(slotManager ? { manager: slotManager } : {}) })), [sidePanelPlaces, slotManager]);
   // Colored sidebar icons (#10822): a built-in page's color, an extension's page the one its manifest names; none otherwise
   const colored = useSidebarIconMode() === "colored";
-  // off unless turned on in Settings › General › Agent (#2475); null until the hub answered
+  // off unless turned on in Settings › Capabilities › Agents (#2475); null until the hub answered
   const board = useWorkspaceBoardSetting().enabled;
   const stars = useStarredCount(useStore((s) => s.features.includes("starred_messages")));
+  useModuleStates();
+  const externalReviewEnabled = moduleOn("external-review");
   const artifactsEnabled = useArtifactsEnabled();
   const messagesHome = useMessagesHome();
-  const reviewsUnread = useReviewsUnread();
+  const reviewsUnread = useLazyReviewsUnread(externalReviewEnabled);
   const split = useTodosSplit();
 
   const main = assistant?.main ? assistant.conversations.find((c) => c.session_id === assistant.main) : undefined;
-  useModuleStates();
   const all = buildSidebarPages({
     modules: enabledNavItems(), extensionPages, shown, colored, split, todosSupported, messagesHome, stars, board, artifactsEnabled,
-    homeBadge: counts.badge, inbox, todosBadge, reviewsUnread, online, total,
+    externalReviewEnabled,
+    homeBadge, inbox, todosBadge, reviewsUnread, online, total,
   });
 
   // as arranged in Settings › General › Sidebar pages: the list, and the pages that wait under More (docs/web/web.md "The sidebar's pages")
   // and in their groups (#9071): `pages` is every group's in order, for the rail, the drawer and ⌘K.
-  // Entries hidden in Settings › Appearance › Show in sidebar & More (#27527) are omitted from sidebar/More while `all` stays
-  // complete so ⌘K, direct routes, Start page, and Settings › Sidebar pages remain unaffected.
+  // Built-in and extension pages start hidden by default until explicitly enabled in Settings › Appearance › Sidebar
+  // pages or Interface Layout (#44362), while `all` stays complete so ⌘K, direct routes, Start page, and Settings remain unaffected.
   const local = useHiddenNavPages();
   const omitted = useSidebarOmitted();
   const syncedVisibility = useSyncedSidebarVisibility();
-  const hiddenNavPages = syncedVisibility ? omitted : readSidebarOmitted([...local]);
+  const localEnabled = useLocalEnabledNavPages();
+  const sharedEnabled = useSidebarEnabled();
+  const syncedVisibilityV2 = useSyncedSidebarVisibilityV2();
+  const negotiatedVisibilityV2 = useNegotiatedSidebarVisibilityV2();
+  const legacySidebar = useLegacySidebarVisibility();
+  const rawHiddenNavPages = syncedVisibility ? omitted : readSidebarOmitted([...local]);
+  const rawEnabledPages = negotiatedVisibilityV2 ? sharedEnabled : readSidebarEnabled([...localEnabled]);
   const prefs = useSidebarPrefs();
-  const { sections, more, keys: order } = arrangeSections(all, prefs, hiddenNavPages);
+  const pageKeys = all.map((p) => p.k);
+  const hiddenNavPages = projectLegacyHealthOmitted(pageKeys, prefs, rawHiddenNavPages) ?? rawHiddenNavPages;
+  const enabledBuiltInPages = projectLegacyHealthEnabled(pageKeys, rawEnabledPages) ?? rawEnabledPages;
+  const { sections, more, keys: order } = arrangeSections(all, prefs, hiddenNavPages, enabledBuiltInPages, legacySidebar);
   const pages = sections.flatMap((s) => s.pages);
   // the start page this load opened on, if it is not there after all, gives way to the main chat (lib/start-page.ts);
   // To-dos split opens Tasks (lib/todos-split.ts)
   const starredKnown = stars !== undefined;
-  useStartPageCheck((k) => all.some((p) => p.k === k) || (split && k === "todos"), board !== null, starredKnown, slotManager, artifactsEnabled !== null);
+  useStartPageCheck((k) => all.some((p) => p.k === k) || (k === "health" && all.some((p) => p.k === "p:health/home")) || (split && k === "todos"), board !== null, starredKnown, slotManager, artifactsEnabled !== null);
 
-  return { phase, online, total, main, pages, sections, more, order, all, prefs, starredKnown, hiddenNavPages, syncedVisibility, sidePanels };
+  return { phase, online, total, main, pages, sections, more, order, all, prefs, starredKnown, hiddenNavPages, enabledBuiltInPages, rawHiddenNavPages, rawEnabledPages, syncedVisibility, syncedVisibilityV2, legacySidebar, sidePanels };
 }
 
 /** The pages under "More" as menu rows (the phone's grid, the rail): a choice opens the page, then `onNavigate`
@@ -327,7 +358,8 @@ export function useGroupFoldItem({ groups, onAction, block, flat }: { groups: Re
 
 export type RegFn = (k: string) => (el: HTMLElement | null) => void;
 /** An agent row's key in the sidebar (highlight, active): sidebarActiveKey's for a session. */
-export const rowKey = (s: Pick<Session, "machine_id" | "session_id">) => `s:${agentKey(s)}`;
+export const rowKey = (s: Pick<Session, "machine_id" | "session_id" | "assistant" | "listed_in_agents">) =>
+  s.assistant && s.listed_in_agents ? `j:${s.session_id}` : sessionRowKey(s.machine_id, s.session_id);
 /** Whether the open row (`activeKey`) is one of these agents': its group opens for it (useFolded). */
 export const holdsRow = (sessions: readonly Session[], activeKey: string) => sessions.some((s) => rowKey(s) === activeKey);
 /** A row's click: goes to `to`, unless `open` opened what the row stands for itself (true). */
@@ -401,6 +433,8 @@ export function useSidebarGlide(
   const rows = useRef(new Map<string, HTMLElement>());
   const lastKey = useRef<string | null>(null);
   const following = useRef(false);
+  // the open page's row that is brought into view: its own, or the bot's for a bot's chat (openRowKey), until it is located
+  const shownKey = useRef(activeKey);
   const hovered = useRef<string | null>(null);
   const gapClear = useRef<ReturnType<typeof setTimeout> | null>(null);
   const settleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -415,6 +449,7 @@ export function useSidebarGlide(
   const onSettledRef = useRef(locate?.onSettled);
   onSettledRef.current = locate?.onSettled;
   const seenLocateId = useRef<number>(0);
+  const seenLocateKey = useRef<string | null>(null);
   const wasLocating = useRef(false);
   const sizes = useRef<ResizeObserver | null>(null);
 
@@ -445,13 +480,17 @@ export function useSidebarGlide(
     box.set((b) => (next ? (b.on && sameBox(b.at, next) ? b : { at: next, on: true, snap: !b.on }) : b.on ? { at: b.at, on: false } : b.at ? { at: null, on: false } : b));
   };
 
+  const openRow = (key: string) =>
+    rows.current.get(shownKey.current)
+    ?? rows.current.get(key)
+    ?? (!activeLocateRef.current ? rows.current.get(botRowKey(key)) : undefined);
   const tryReveal = useRef(() => {});
   tryReveal.current = () => {
     // The column clips horizontally while it opens, even if the row already has its full height.
     if (!following.current || locate?.opening) return;
     const key = active.current;
     const reqId = activeLocateRef.current?.id ?? null;
-    const open = rows.current.get(key);
+    const open = openRow(key);
     if (!open || !open.isConnected || !open.offsetHeight) return;
     const outcome = revealSidebarRow(open);
     if (outcome === "visible") {
@@ -474,7 +513,7 @@ export function useSidebarGlide(
           settleTimer.current = null;
           if (!following.current || active.current !== key) return;
           if (reqId !== null && activeLocateRef.current?.id !== reqId) return;
-          const el = rows.current.get(key);
+          const el = openRow(key);
           if (el?.isConnected && el.offsetHeight) revealSidebarRow(el);
           if (reqId !== null) onSettledRef.current?.(reqId);
         }, 380);
@@ -488,7 +527,7 @@ export function useSidebarGlide(
         settleTimer.current = null;
         if (!following.current || active.current !== key) return;
         if (reqId !== null && activeLocateRef.current?.id !== reqId) return;
-        const el = rows.current.get(key);
+        const el = openRow(key);
         if (el?.isConnected && el.offsetHeight) revealSidebarRow(el);
         if (reqId !== null) onSettledRef.current?.(reqId);
       }, 350);
@@ -540,30 +579,45 @@ export function useSidebarGlide(
     };
   }, [clearPendingScroll]);
 
+  // the check waiting for the next paint (one covers every render until then)
+  const afterPaint = useRef(false);
   useLayoutEffect(() => {
     if (locate?.opening) clearPendingScroll();
     if (locateReq) {
       wasLocating.current = true;
-      if (seenLocateId.current !== locateReq.id) {
+      if (seenLocateId.current !== locateReq.id || seenLocateKey.current !== locateReq.key) {
         seenLocateId.current = locateReq.id;
+        seenLocateKey.current = locateReq.key;
+        shownKey.current = locateReq.key;
         clearPendingScroll();
         following.current = true;
       }
     } else {
       if (wasLocating.current) {
         wasLocating.current = false;
+        seenLocateKey.current = null;
         clearPendingScroll();
       }
       if (lastKey.current !== activeKey) {
+        shownKey.current = openRowKey(rows.current, activeKey, lastKey.current);
         lastKey.current = activeKey;
         clearPendingScroll();
         // a move from the pinned chip leaves the list's scroll alone (lib/sidebar-api.ts holdSidebarScroll)
         following.current = !sidebarScrollHeld(activeKey);
       }
     }
-    tryReveal.current();
-    // runs after every render (rows fold, lists change)
-    measure.current();
+    // While a locate request is out, its row is revealed before paint. Everything else after a render (another open
+    // row, rows folding, lists changing) is checked after the next paint, when reading the rows lays nothing out:
+    // checking here, after every render, made each render of the sidebar lay out the whole page, and the sidebar renders
+    // on every push and on every switch (#36378).
+    if (locateReq) tryReveal.current();
+    if (afterPaint.current) return;
+    afterPaint.current = true;
+    requestAnimationFrame(() => setTimeout(() => {
+      afterPaint.current = false;
+      tryReveal.current();
+      measure.current();
+    }, 0));
   });
 
   const [reg] = useState<RegFn>(() => {
@@ -581,7 +635,7 @@ export function useSidebarGlide(
         set(el);
         mine = el;
         if (el) sizes.current?.observe(el);
-        if (el && k === active.current && following.current && !later) later = requestAnimationFrame(revealLater);
+        if (el && (k === active.current || k === shownKey.current || (!activeLocateRef.current && k === botRowKey(active.current))) && following.current && !later) later = requestAnimationFrame(revealLater);
       };
     };
   });

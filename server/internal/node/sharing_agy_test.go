@@ -194,8 +194,8 @@ func TestShareProjectionAgyCLIAndDesktop(t *testing.T) {
 		},
 	}
 	paneSessionID := otherSession(agent)
-	n.agents = map[string]host.Agent{paneSessionID: agent}
-	n.hostAgents = map[string][]host.Agent{"herdr": {agent}}
+	seedLiveAgents(n, map[string]host.Agent{paneSessionID: agent})
+	seedHostAnswer(n, "herdr", 1, []host.Agent{agent}, nil)
 
 	paneProj := shareProjectionCall(t, n, devicewire.ShareProjectionRequest{
 		SessionID:   wireids.SessionID(paneSessionID),
@@ -288,8 +288,8 @@ func TestShareProjectionAgyRefusals(t *testing.T) {
 	// 7. Live agy pane with unresolved conversation fails as source_incomplete.
 	unresolved := host.Agent{Agent: agyAgent, PaneID: "w2:p2"}
 	unresolvedID := otherSession(unresolved)
-	n.agents = map[string]host.Agent{unresolvedID: unresolved}
-	n.hostAgents = map[string][]host.Agent{"herdr": {unresolved}}
+	seedLiveAgents(n, map[string]host.Agent{unresolvedID: unresolved})
+	seedHostAnswer(n, "herdr", 1, []host.Agent{unresolved}, nil)
 	if got := shareProjectionCall(t, n, devicewire.ShareProjectionRequest{SessionID: wireids.SessionID(unresolvedID), Incarnation: "inc-1"}); got.Complete || got.Reason != "source_incomplete" {
 		t.Fatalf("unresolved agy pane: %+v", got)
 	}

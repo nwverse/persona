@@ -17,7 +17,6 @@ import (
 // constants for the relay book it owns; the engine carries the identical rules
 // so the move changes no threshold.
 const (
-	relayMaxHops       = 3
 	relayWindow        = 10 * time.Minute
 	relayHopMemory     = time.Hour
 	relayRoundsMax     = 6

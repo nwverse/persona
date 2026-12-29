@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import PersonaClientInfo
 
 // Siri / Shortcuts entry points. Every intent talks to the hubs directly (HubStore + APIClient), so the app does not
 // have to be in the foreground; only OpenSessionIntent runs inside the app and moves its navigation. With several
@@ -166,7 +167,7 @@ nonisolated enum IntentSupport {
         defaults.string(forKey: IntentText.hubGroupKey) ?? ""
     }
 
-    /// The client of the group the app has selected: where the To-dos and Personal Agents pages read, so what Siri
+    /// The client of the group the app has selected: where the To-dos and Bots pages read, so what Siri
     /// says and sends matches them (and the Spotlight index). The first group's when it is gone.
     static func selectedClient() throws -> APIClient { try client(group: selectedGroup()) }
 

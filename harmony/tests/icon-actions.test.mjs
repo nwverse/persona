@@ -8,16 +8,27 @@ const w=fileURLToPath(new URL('../entry/src/main/ets',import.meta.url));
 
 test('action icons distinguish approvals, uncertain writes and the operation that is actually sending',()=>{
 const inbox=fs.readFileSync(w+'/components/InboxWorkspacePage.ets','utf8');
-function method(src,name){
- const hit=src.indexOf('private '+name+'(): string {');assert(hit>=0,name);const start=src.indexOf('{',hit);let level=0,quote='',escaped=false;
+function method(src,name,result='string',access='private '){
+ const hit=src.indexOf(access+name+'(): '+result+' {');assert(hit>=0,name);const start=src.indexOf('{',hit);let level=0,quote='',escaped=false;
  for(let i=start;i<src.length;i++){const ch=src[i];if(quote){if(escaped)escaped=false;else if(ch==='\\')escaped=true;else if(ch===quote)quote='';continue;}if(ch==='"'||ch==="'"){quote=ch;continue;}if(ch==='{')level++;if(ch==='}'&&--level===0)return new Function(src.slice(start+1,i));}throw new Error(name);
 }
 
-const context=state=>({workspace:{writeState:'',attachmentBusy:false,handoffBusy:false,mailComposeState:'',mailComposeBusy:false,...state}});
+const replyNeedsReview=method(inbox,'replyNeedsReview','boolean');
+const replyChangesStale=method(fs.readFileSync(w+'/models/InboxWorkspace.ets','utf8'),'replyChangesStale','boolean','');
+const context=state=>({replyNeedsReview, workspace:{
+ writeState:'',attachmentBusy:false,handoffBusy:false,mailComposeState:'',mailComposeBusy:false,
+ replyDraftChoices:[],pendingReplyChanges:[],replyChangesTarget:'current',replyTargetSnapshot:()=>'current',
+ replyChangesStale,...state
+}});
 const cases=[
  ['conversationSendKey',{},'send'],['conversationSendKey',{writeState:'sending'},'sending'],
  ['conversationSendKey',{writeState:'unknown'},'result_unknown'],['conversationSendKey',{writeState:'pending'},'pending'],
  ['conversationSendKey',{writeState:'sending',attachmentBusy:true},'send'],
+ ['conversationSendKey',{replyDraftChoices:[{text:'first'},{text:'second'}]},'review'],
+ ['conversationSendKey',{pendingReplyChanges:[{ref:'document'}],replyChangesTarget:'previous'},'review'],
+ ['conversationSendKey',{pendingReplyChanges:[{ref:'document'}]},'send'],
+ ['conversationSendKey',{replyDraftChoices:[{}],writeState:'unknown'},'result_unknown'],
+ ['conversationSendKey',{replyDraftChoices:[{}],writeState:'pending'},'pending'],
  ['attachmentSendKey',{writeState:'sending',attachmentBusy:false},'inbox_send_attachment'],
  ['attachmentSendKey',{writeState:'sending',attachmentBusy:true},'sending'],
  ['mailSendKey',{mailComposeState:'sending',mailComposeBusy:false},'sending'],
@@ -63,7 +74,7 @@ test('magnified project and Agent views keep symbols inside their slots and give
  const projects = read('components/ProjectsPage'), agents = read('components/AgentListPage');
  const picker = read('components/AgentStartPicker'), phone = read('design/PhoneStyle');
  const index = read('pages/Index');
- const launch = index.slice(index.indexOf('  @Builder agentOptionRow('), index.indexOf('  private async loadAgentLaunchers'));
+ const launch = index.slice(index.indexOf('  @Builder agentOptionRow('), index.indexOf('  @Builder targetLoading'));
  for (const source of [phone, projects, agents, picker, launch]) {
    assert.doesNotMatch(source, /SymbolGlyph\([^\n]*?\)\s*\.fontSize\(\d+\)/, 'a fixed symbol must use vp independent of system text scaling');
  }
@@ -72,13 +83,13 @@ test('magnified project and Agent views keep symbols inside their slots and give
  assert.match(agents, /Text\(tr\(QUICK_LABELS\[key\]\)\)\.fontSize\(Tokens\.interfaceFontVp\(this\.isCompact \? 13 : this\.compactRoot \? 14 : 15,\s*this\.environment\.fontScale\)\)/);
  assert.match(picker, /TextInput\(\{text:this\.address[^\n]+\.height\(PhoneStyle\.groupedRowHeight\(nativeEnvironment\.fontScale\)\)\.fontSize\(Tokens\.interfaceFontVp\(13,nativeEnvironment\.fontScale\)\)/);
  assert.match(launch, /width\(this\.agentSize\(144,181\.67\)\)\.height\(this\.machineCardHeight\(row\)\)/);
- assert.match(launch, /Wire\.text\(row\.data\(\),'hostname'\) \|\| tr\('online'\)/);
+ assert.match(read('models/ShellAgentLaunch'), /Wire\.text\(row\.data\(\),'hostname'\) \|\| tr\('online'\)/);
  assert.match(projects, /15\*this\.spaceCardScale\(\)\)\.maxFontScale\(Tokens\.interfaceScaleFor\(15\)\)\.fontWeight\(600\)/);
  assert.match(launch, /this\.machineChoice\(m\)[\s\S]{0,160}scrollable\(ScrollDirection\.Horizontal\)/);
  assert.match(projects, /px2vp\(width\) < 320/);
  assert.match(projects, /Text\(this\.displayAgentTitle\(agent\)[^\n]+maxFontScale\(Tokens\.interfaceScaleFor\(15\)\)/);
  assert.match(picker, /Text\(o.title\)\.fontSize\(17\)\.maxFontScale\(Tokens.interfaceScaleFor\(17\)\)/);
- assert.doesNotMatch(launch.match(/TextArea\(\{text:this.newTask[\s\S]*?id\('agent.task'\)/)[0],/maxFontScale/);
+ assert.doesNotMatch(launch.match(/TextArea\(\{text:this.launch.newTask[\s\S]*?id\('agent.task'\)/)[0],/maxFontScale/);
  assert.match(launch, /Text\(tr\('phone_new_chat_title'\)\)\.fontSize\(17\)\.maxFontScale\(Tokens\.chromeFontMaxScale\)\.maxLines\(2\)\.fontWeight\(600\)/);
 });
 
@@ -88,7 +99,7 @@ test('magnified Inbox filters can grow and row icons keep their layout slots', (
   const list = source.slice(source.indexOf('@Builder sectionHeading('), source.indexOf('@Builder header()'));
 
   assert.match(filters, /Text\(tr\(inboxTierLabel\(choice\.key\)\)\)\.fontSize\(Tokens\.typeSize\('secondary', this\.listCompact\(\)\)\)\.maxFontScale\(Tokens\.navigationTextMaxScale\)/);
-  assert.match(filters, /height\(PhoneStyle\.sidebarMetric\(44,this.environment.fontScale\)\)/);
+  assert.match(filters, /height\(Math\.max\(44,\s*PhoneStyle\.sidebarMetric\(44,\s*this\.environment\.fontScale\)\)\)/);
   assert.equal((filters.match(/responseRegion\(this\.chipTouchRegion\(\)\)/g) || []).length, 2);
   assert.match(filters, /const height = PhoneStyle\.sidebarMetric\(44, this.environment.fontScale\)/);
   assert.doesNotMatch(filters, /\.height\(34\)/);

@@ -157,12 +157,16 @@ type LauncherHealth struct {
 	// ModelCooldowns keeps each AGY model's retry independent of other models and estimated resets.
 	ModelCooldowns   map[string]modelQuotaCooldown `json:"model_cooldowns,omitempty"`
 	ModelSucceededAt map[string]time.Time          `json:"model_succeeded_at,omitempty"`
-	// AccountScope and AccountSince (native Antigravity, #36260): the signed-in account's scope as the computer last
-	// listed it (forgetPreviousAgyAccountQuota) or, before any listing, as the first evidence carried it, and when the
-	// hub last saw that account change. A turn no newer than AccountSince met an earlier account's quota. Evidence never
-	// moves AccountScope: the node labels a republished old turn with the scope in force when it publishes it.
-	AccountScope string    `json:"account_scope,omitempty"`
-	AccountSince time.Time `json:"account_since,omitempty"`
+	// AccountScope, AccountSeenAt and AccountSince (native Antigravity, #36260). AccountScope is the signed-in account's
+	// scope as the computer last listed it (forgetPreviousAgyAccountQuota) or, before any listing, as the record's
+	// first evidence carried it. Evidence never moves it: the node labels a republished old turn with the scope in
+	// force when it publishes it. AccountSeenAt is the latest moment the hub knows that account was signed in: when it
+	// asked for a listing that named it, or the time of a turn it read under that label. AccountSince is that moment
+	// of the account before, taken over when a listing names another account: a turn no newer met an earlier
+	// account's quota, and a newer one is the current account's own even though the hub saw the switch only later.
+	AccountScope  string    `json:"account_scope,omitempty"`
+	AccountSeenAt time.Time `json:"account_seen_at,omitzero"`
+	AccountSince  time.Time `json:"account_since,omitempty"`
 	// LimitResets: when each of LimitModels resets, for those whose reset is known. Without it a known ResetsAt is every
 	// family's reset (limitResets: records from before it).
 	LimitResets map[string]time.Time `json:"limit_resets,omitempty"`
@@ -172,8 +176,8 @@ type LauncherHealth struct {
 	// Unanswered recovery probes spend a retry without changing the launcher's health evidence.
 	TransientMisses map[string]transientHealthMiss `json:"-"` // by launcher, including individual channel endpoints
 	// SignedOutAt: State is not_logged_in and this is when an explicit sign-in check last found the channel signed out:
-	// the node's zero-model sign-in pre-check (a check's not_logged_in flag) or a start the node refused for it
-	// (claude_not_logged_in, codex_not_logged_in). Zero: the state rests on an error's words only (a turn's or a start's
+	// the node's zero-model sign-in pre-check (a check's not_logged_in flag) or a coded start or model.run refusal
+	// (e.g. codex_not_logged_in, model_run_logged_out). Zero: only error text (a turn's or a start's
 	// "Not logged in", an older node's check), which hides nothing until a sign-in check confirms it. Kept with the
 	// records (HealthStore.SignedOut), never on the wire: the pickers and dispatch read it through SignedOut.
 	SignedOutAt time.Time `json:"-"`
@@ -334,8 +338,8 @@ func (s *Component) ResolveHealthTarget(ctx context.Context, machine, name strin
 	caps := s.RuntimeCaps(ctx)
 	var match *StoredLauncher
 	for i := range stored {
-		if stored[i].Name != name {
-			continue
+		if stored[i].Name != name || stored[i].Local {
+			continue // a local launcher is checked and recorded as the computer's own by that name
 		}
 		match = &stored[i]
 		if stored[i].Kind != "api" {
@@ -1003,7 +1007,7 @@ func (c *Component) pruneRemovedMachinesLocked(ctx context.Context, inv healthDe
 		}
 		delete(b.Recs, key)
 		delete(b.RecheckAt, key)
-		delete(b.RecheckAt, HealthKey(r.Machine, r.Launcher))
+		b.deleteRecheckAtLocked(r.Machine, r.Launcher)
 		delete(b.online, r.Machine)
 		delete(b.reconnectPending, r.Machine)
 		removed++
@@ -1059,7 +1063,7 @@ func nativeChannelUnexposedOnOnlineMachine(rec LauncherHealth, dev assistantwire
 	if rec.ChannelKind != proto.ChannelNative || (!dev.Online && !dev.Reachable) {
 		return false
 	}
-	if !hasZ || (len(z.Launchers) == 0 && z.Sync.SyncedAt == nil) {
+	if !hasZ || z.Partial || (len(z.Launchers) == 0 && z.Sync.SyncedAt == nil) {
 		return false
 	}
 	rt, ok := proto.NativeChannelRuntime(rec.Channel)
@@ -1223,7 +1227,10 @@ func (c *Component) HealthLoaded() bool {
 }
 
 func (c *Component) LauncherHealth(ctx context.Context, machine, launcher string) (LauncherHealth, bool) {
-	target := c.ResolveHealthTarget(ctx, machine, launcher)
+	return c.launcherHealthFor(ctx, machine, launcher, c.ResolveHealthTarget(ctx, machine, launcher))
+}
+
+func (c *Component) launcherHealthFor(ctx context.Context, machine, launcher string, target healthTarget) (LauncherHealth, bool) {
 	b := &c.health
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
@@ -1465,7 +1472,8 @@ func (r LauncherHealth) RepairNow() bool {
 }
 
 type executionHealthResponse struct {
-	Records []LauncherHealth `json:"records"`
+	Records           []LauncherHealth                      `json:"records"`
+	CapacityCooldowns []assistantwire.ModelCapacityCooldown `json:"capacity_cooldowns,omitempty"`
 }
 
 // ---- the loop and the routes ----
@@ -1524,7 +1532,12 @@ func (c *Component) LauncherHealthRoutes() {
 	c.manualQuotaRoutes()
 	c.host.Handle("GET /api/v1/launchers/health", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		apierr.WriteJSON(w, executionHealthResponse{Records: c.healthRecordsFor(r.Context(), q.Get("state"), q.Get("machine"), q.Get("channel"))})
+		state, machine, channel := strings.TrimSpace(q.Get("state")), strings.TrimSpace(q.Get("machine")), strings.TrimSpace(q.Get("channel"))
+		resp := executionHealthResponse{Records: c.healthRecordsFor(r.Context(), state, machine, channel)}
+		if state == "" || state == HealthFailing {
+			resp.CapacityCooldowns = c.ActiveModelCapacityCooldowns(r.Context(), machine, channel, c.purposeHealth.clock())
+		}
+		apierr.WriteJSON(w, resp)
 	})
 	// A check now: of one launcher on one machine, all of a machine's, or every reachable machine's.
 	c.host.Handle("POST /api/v1/launchers/health/check", func(w http.ResponseWriter, r *http.Request) {
@@ -1551,7 +1564,12 @@ func (c *Component) LauncherHealthRoutes() {
 	// Channel × Machine health matrix query and on-demand check.
 	c.host.Handle("GET /api/v1/execution/health", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		apierr.WriteJSON(w, executionHealthResponse{Records: c.healthRecordsFor(r.Context(), q.Get("state"), q.Get("machine"), q.Get("channel"))})
+		state, machine, channel := strings.TrimSpace(q.Get("state")), strings.TrimSpace(q.Get("machine")), strings.TrimSpace(q.Get("channel"))
+		resp := executionHealthResponse{Records: c.healthRecordsFor(r.Context(), state, machine, channel)}
+		if state == "" || state == HealthFailing {
+			resp.CapacityCooldowns = c.ActiveModelCapacityCooldowns(r.Context(), machine, channel, c.purposeHealth.clock())
+		}
+		apierr.WriteJSON(w, resp)
 	})
 	c.host.Handle("POST /api/v1/execution/health/check", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
@@ -1576,6 +1594,7 @@ func (c *Component) LauncherHealthRoutes() {
 }
 
 func (c *Component) HealthyLauncherAlternatives(ctx context.Context, machine, exclude string) []string {
+	hidden := c.HiddenLaunchers(ctx)
 	b := &c.health
 	b.Mu.Lock()
 	c.HealthLoadLocked(ctx)
@@ -1585,7 +1604,7 @@ func (c *Component) HealthyLauncherAlternatives(ctx context.Context, machine, ex
 		if r == nil || r.Machine != machine || r.Launcher == "" || seen[r.Launcher] {
 			continue
 		}
-		if r.State == HealthOK && !r.Unusable() {
+		if r.State == HealthOK && !r.Unusable() && !slices.Contains(hidden, r.Launcher) {
 			seen[r.Launcher] = true
 			names = append(names, r.Launcher)
 		}

@@ -3,9 +3,13 @@
 // cookie stripping, response framing, WebSocket/HTML request predicates, the master-token hash
 // and the self-contained session-token envelope.
 //
-// The Hub root package keeps the HTTP handlers, key derivation, device/session state, routing
-// and the shared Host/Origin canonicalizers used by the rest of config validation, and calls
-// these rules. Keeping the rules here makes the security boundary independently testable and
+// The signed-in machine preview API (servers/start/connect) is registered by routes.go in this
+// package, and runtime.go holds the origin runtime: redemption-code and device-activity state,
+// key derivation orchestration, grant and Host dispatch, auth/proxy handlers and the port.dial
+// stream tunnel. The Hub root package supplies the Hub-bound ports through OriginDeps (secret-box
+// and legacy seed, token-store and revocation checks, machine lookup and stream dialing, relay
+// accounting), keeps the route constants and adapts the call sites through thin forwarders.
+// Keeping the rules and runtime here makes the security boundary independently testable and
 // shrinks the Hub root package.
 //
 //persona:layer library
@@ -183,21 +187,28 @@ func ApplyResponseHeaders(hdr http.Header, frameAncestors string) {
 }
 
 // StripCSPFrameAncestors removes every frame-ancestors directive from a Content-Security-Policy
-// value while preserving the other directives verbatim.
+// header value (including comma-separated multi-policy values per W3C CSP3) while preserving all
+// other directives and policies verbatim.
 func StripCSPFrameAncestors(policy string) string {
-	var kept []string
-	for _, directive := range strings.Split(policy, ";") {
-		trimmed := strings.TrimSpace(directive)
-		if trimmed == "" {
-			continue
+	var policies []string
+	for _, rawPolicy := range strings.Split(policy, ",") {
+		var kept []string
+		for _, directive := range strings.Split(rawPolicy, ";") {
+			trimmed := strings.TrimSpace(directive)
+			if trimmed == "" {
+				continue
+			}
+			fields := strings.Fields(trimmed)
+			if len(fields) > 0 && strings.EqualFold(fields[0], "frame-ancestors") {
+				continue
+			}
+			kept = append(kept, trimmed)
 		}
-		fields := strings.Fields(trimmed)
-		if len(fields) > 0 && strings.EqualFold(fields[0], "frame-ancestors") {
-			continue
+		if len(kept) > 0 {
+			policies = append(policies, strings.Join(kept, "; "))
 		}
-		kept = append(kept, trimmed)
 	}
-	return strings.Join(kept, "; ")
+	return strings.Join(policies, ", ")
 }
 
 // WantsHTML reports whether the request is a top-level/iframe navigation or otherwise accepts
@@ -262,4 +273,15 @@ func OpenToken(key []byte, label, token string) ([]byte, bool) {
 		return nil, false
 	}
 	return plain, true
+}
+
+// SealSession seals a marshalled preview session with key, binding it to label via AAD. It is the
+// session-domain name for the token envelope; the actual cryptographic call stays in SealToken.
+func SealSession(key []byte, label string, plain []byte) (string, error) {
+	return SealToken(key, label, plain)
+}
+
+// OpenSession verifies and opens a preview session token bound to label.
+func OpenSession(key []byte, label, token string) ([]byte, bool) {
+	return OpenToken(key, label, token)
 }

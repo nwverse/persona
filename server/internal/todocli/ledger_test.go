@@ -261,13 +261,11 @@ func TestShowUsesCanonicalRoundsEndpoint(t *testing.T) {
 			}})
 		case r.URL.Path == personalItemsPath:
 			writeJSON(t, w, map[string]any{"items": []any{}})
-		case r.URL.Path == todosPath+"/todo_x":
+		case r.URL.Path == tasksPath+"/todo_x":
 			writeJSON(t, w, map[string]any{
-				"todo":         map[string]any{"id": "todo_x", "title": "X"},
-				"rounds_total": 3,
-				"rounds":       []map[string]any{{"id": "old"}},
+				"task": map[string]any{"id": "todo_x", "title": "X"},
 			})
-		case r.URL.Path == todosPath+"/todo_x/decisions":
+		case r.URL.Path == tasksPath+"/todo_x/decisions":
 			writeJSON(t, w, map[string]any{"decisions": []any{}})
 		case r.URL.Path == tasksPath+"/todo_x/rounds":
 			writeJSON(t, w, map[string]any{"rounds": []map[string]any{
@@ -400,4 +398,48 @@ func TestRoundsPageCanonicalRoute(t *testing.T) {
 			t.Fatalf("want business error, got %v", err)
 		}
 	})
+}
+
+func TestLegacyPagesAndExactID(t *testing.T) {
+	for _, tc := range []struct {
+		id    string
+		calls int
+		cycle bool
+	}{{"a", 1, false}, {"", 2, false}, {"", 2, true}} {
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == tasksPath {
+				http.NotFound(w, r)
+				return
+			}
+			calls++
+			if r.URL.Query().Get("limit") != "200" {
+				t.Error("unbounded history request")
+			}
+			if calls == 1 || tc.cycle {
+				writeJSON(t, w, map[string]any{"todos": []todo{{ID: "a"}}, "has_more": true, "next_cursor": "opaque+"})
+				return
+			}
+			if r.URL.Query().Get("cursor") != "opaque+" {
+				t.Error("lost cursor")
+			}
+			writeJSON(t, w, map[string]any{"todos": []todo{{ID: "b"}}, "has_more": false})
+		}))
+		c := newLedgerTestClient(t, srv)
+		if tc.id != "" {
+			row, err := (options{command: "show"}).resolveTarget(t.Context(), c, tc.id)
+			if err != nil || row.ID != tc.id {
+				t.Fatal(row, err)
+			}
+		} else {
+			rows, err := (options{command: "ls", all: true}).legacyTodos(t.Context(), c)
+			if (err != nil) != tc.cycle || (!tc.cycle && (len(rows) != 2 || rows[1].ID != "b")) {
+				t.Fatal(rows, err)
+			}
+		}
+		srv.Close()
+		if calls != tc.calls {
+			t.Fatalf("got %d pages, want %d", calls, tc.calls)
+		}
+	}
 }

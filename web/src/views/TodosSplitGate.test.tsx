@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, Suspense } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectModuleHub, registerModule, resetModulesForTest } from "../core/module-host";
 import { t } from "../i18n";
 import { lazyPage } from "../lib/lazy-page";
@@ -9,7 +9,11 @@ import { MANAGER_HEADER, chooseManager, resetManagerChoice } from "../lib/manage
 import { currentRoster, onRoster, resetRoster, setRoster } from "../lib/managers";
 import { navigate, routePath, useRoute } from "../lib/router";
 import { getState, subscribe } from "../lib/store";
-import { PersonalTodosGate, TodosSplitGate } from "./TodosSplitGate";
+import { PersonalTodosGate, preloadTodosSplitGate, TodosSplitGate } from "./TodosSplitGate";
+
+beforeAll(async () => {
+  await Promise.all([preloadTodosSplitGate(), import("./TodosLinkPages")]);
+}, 60_000);
 
 vi.mock("./PersonalTodosStarting", () => ({
   PersonalTodosStarting: ({ targetManager }: { targetManager: string }) => <p>Set up calendar for {targetManager}</p>,
@@ -19,7 +23,9 @@ const ScopedTasksPage = lazyPage(() => import("./TodosLinkPages").then((m) => m.
 const current = { id: "current", name: "Current", online: true, tasks_contracts_v1: true, module_features: ["modules", "module.personal-todos"] };
 const legacy = { id: "older", name: "Older", online: true };
 const work = { id: "work", name: "Work", online: true, tasks_contracts_v1: true, module_features: ["modules"] };
-const managers = { default: current.id, managers: [current, legacy, work, { id: "away", name: "Away", online: false }] };
+// A mixed-fleet manager that accepts related_conversation_id on Core /tasks even though the aggregate flag is off.
+const filtered = { id: "filtered", name: "Filtered", online: true, tasks_contracts_v1: true, tasks_conversation_filter_v1: true, module_features: ["modules"] };
+const managers = { default: current.id, managers: [current, legacy, work, filtered, { id: "away", name: "Away", online: false }] };
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let host: HTMLDivElement;
@@ -100,7 +106,11 @@ describe("old To-dos links", () => {
     expect(location.pathname + location.search).toBe(canonical);
     expect(host.textContent).toContain("Task in this conversation");
     expect(host.textContent).not.toContain("Task from another conversation");
-    expect(host.querySelector("a")?.getAttribute("href")).toBe("/tasks/one?conversation=side-chat&manager=work");
+    // the conversation's page (#32798): its row opens the task, keeping the conversation and the Manager
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-conversation-task="one"]')?.click());
+    expect(location.pathname + location.search).toBe("/tasks/one?conversation=side-chat&manager=work");
+    await moveHistory(() => history.back());
+    expect(location.pathname + location.search).toBe(canonical);
 
     act(() => root.unmount());
     root = createRoot(host);
@@ -121,7 +131,6 @@ describe("old To-dos links", () => {
   it("cold-reads the same ID by linked Manager in a mixed roster", async () => {
     const fetcher = fetchFor((path, manager) => {
       if (path === "/api/v1/tasks/revision") return Response.json({ code: "tasks_contracts_unavailable" }, { status: 409 });
-      if (path === "/api/v1/assistant") return Response.json({ tasks_kernel: false });
       if (path.includes("/modules/personal-todos/items/")) return Response.json({ item: { id: "same" } });
       return Response.json({ todo: { id: "same", manager, title: "Legacy copy", notes: "Legacy details" } });
     });
@@ -139,24 +148,50 @@ describe("old To-dos links", () => {
     const reads = fetcher.mock.calls.map(([url, init]) => [url, init?.method ?? "GET", new Headers(init?.headers).get(MANAGER_HEADER)]);
     expect(reads.filter(([, , manager]) => manager !== work.id)).toEqual([
       ["/api/v1/tasks/revision", "GET", legacy.id],
-      ["/api/v1/assistant", "GET", legacy.id],
       ["/api/v1/todos/same", "GET", legacy.id],
       ["/api/v1/modules/personal-todos/items/same", "GET", current.id],
     ]);
   });
 
   it.each([
-    { manager: "pending", response: { tasks_kernel: true }, code: 409, message: "todos-split.link_unknown" },
-    { manager: "away", response: {}, code: 503, message: "tasks-core.offline_title" },
-    { manager: "private", response: { code: "other_manager" }, code: 403, message: "todos-split.link_forbidden" },
-  ])("keeps the URL and displays a distinct read-only state for $manager", async ({ manager, response, code, message }) => {
-    const fetcher = fetchFor((path) => path === "/api/v1/assistant" ? Response.json(response)
-      : Response.json(code === 409 ? { code: "tasks_contracts_unavailable" } : response, { status: code }));
+    { manager: "pending", status: 409, body: { code: "tasks_contracts_unavailable" }, message: "todos-split.link_unknown" },
+    { manager: "away", status: 503, body: {}, message: "tasks-core.offline_title" },
+    { manager: "private", status: 403, body: { code: "other_manager" }, message: "todos-split.link_forbidden" },
+  ])("keeps the URL and displays a distinct read-only state for $manager", async ({ manager, status, body, message }) => {
+    const fetcher = fetchFor((path) => path === "/api/v1/tasks/revision"
+      ? Response.json(body, { status })
+      : Response.json(body, { status }));
     const address = `/todos?conversation=side-chat&id=same&manager=${manager}`;
     await mount(address);
     expect(host.textContent).toContain(t(message));
     expect(location.pathname + location.search).toBe(address);
-    expect(fetcher.mock.calls.every(([url]) => url === "/api/v1/tasks/revision" || url === "/api/v1/assistant")).toBe(true);
+    expect(fetcher.mock.calls.every(([url]) => url === "/api/v1/tasks/revision")).toBe(true);
+  });
+
+  it("moves from the transient pre-roster refusal to Core Tasks once the roster publishes the contract", async () => {
+    // `starting` is absent from the initial roster: the deep link names a manager whose registration snapshot is
+    // still pending, so the scoped 409 must stay retryable rather than confirm legacy.
+    const starting = { id: "starting", name: "Starting", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true };
+    let release: ((response: Response) => void) | undefined;
+    const fetcher = fetchFor((path) => path === "/api/v1/tasks/revision"
+      ? new Promise<Response>((resolve) => { release = resolve; })
+      : Response.json({}));
+    const address = "/todos?id=same&manager=starting";
+    await mount(address);
+    expect(fetcher).toHaveBeenCalledWith("/api/v1/tasks/revision", expect.objectContaining({
+      headers: expect.any(Headers),
+    }));
+    await act(async () => release?.(Response.json({ code: "tasks_contracts_unavailable" }, { status: 409 })));
+    await settle();
+    expect(host.textContent).toContain(t("todos-split.link_unknown"));
+
+    // The manager registers and the roster publishes the contract for the same id (added once, no duplicate).
+    await act(async () => setRoster({
+      ...managers,
+      managers: [...managers.managers, starting],
+    }));
+    await settle();
+    expect(location.pathname + location.search).toBe("/tasks/same?manager=starting");
   });
 
   it("uses the target's optional module state and only offers setup for the calendar", async () => {
@@ -188,4 +223,110 @@ describe("old To-dos links", () => {
     await act(async () => finish(Response.json({ item: { id: "same" } })));
     expect(location.pathname).toBe("/overview");
   });
+});
+
+describe("saved conversation links read the Core task domain (#34745)", () => {
+  const coreRow = { id: "core-one", title: "Core task in this conversation", phase: "done", manager: "filtered", updated_at: "2026-12-20T00:00:00Z", done_at: "2026-12-20T00:00:00Z" };
+  const legacyRow = { id: "legacy-one", title: "Legacy task in this conversation", origin: "side-chat" };
+
+  it("queries /tasks with the conversation and owner header, without a client origin filter", async () => {
+    const fetcher = fetchFor((path) => path.startsWith("/api/v1/tasks?")
+      ? Response.json({ tasks: [coreRow] })
+      : Response.json({ todos: [legacyRow] }));
+    await mount("/overview");
+    await act(async () => navigate("/tasks?conversation=side-chat&manager=filtered"));
+    await settle();
+
+    expect(host.textContent).toContain("Core task in this conversation");
+    const reads = fetcher.mock.calls.filter(([url]) => String(url).startsWith("/api/v1/tasks?"));
+    expect(reads).toHaveLength(1);
+    const [url, init] = reads[0]!;
+    const query = new URL(url, location.origin).searchParams;
+    expect(query.get("related_conversation_id")).toBe("side-chat");
+    expect(query.get("include")).toBe("owner_rows");
+    expect(new Headers(init?.headers).get(MANAGER_HEADER)).toBe(filtered.id);
+    expect(fetcher.mock.calls.some(([url]) => String(url).startsWith("/api/v1/todos?"))).toBe(false);
+  });
+
+  it("says a finished task waits for the owner's check, not that it needs a follow-up (#40216)", async () => {
+    const check = { id: "core-check", title: "Pick the gate", phase: "pending_review", ask_pending: true, quiet: true, manager: "filtered", updated_at: "2026-12-20T00:00:00Z" };
+    fetchFor((path) => path.startsWith("/api/v1/tasks?") ? Response.json({ tasks: [check] }) : Response.json({ todos: [] }));
+    await mount("/overview");
+    await act(async () => navigate("/tasks?conversation=side-chat&manager=filtered"));
+    await settle();
+
+    expect(host.textContent).toContain("Pick the gate");
+    expect(host.textContent).toContain(t("assistant-tasks.review_user_check"));
+    expect(host.textContent).not.toContain(t("lib-state-labels.follow_up"));
+  });
+
+  it("stays on /todos for a manager without the filter and keeps the local tie check", async () => {
+    const fetcher = fetchFor(() => Response.json({ todos: [
+      legacyRow,
+      { id: "eff-dir", title: "Effective direction task", origin: "main", effective_direction_id: "side-chat" },
+      { id: "explicit-dir", title: "Explicit direction task", origin: "main", direction_id: "side-chat" },
+      { id: "other", title: "Another conversation's task", origin: "another-chat" },
+      { id: "other-dir", title: "Another direction's task", origin: "main", effective_direction_id: "another-dir" },
+    ] }));
+    await mount("/overview");
+    await act(async () => navigate("/tasks?conversation=side-chat&manager=work"));
+    await settle();
+
+    expect(host.textContent).toContain("Legacy task in this conversation");
+    expect(host.textContent).toContain("Effective direction task");
+    expect(host.textContent).toContain("Explicit direction task");
+    expect(host.textContent).not.toContain("Another conversation's task");
+    expect(host.textContent).not.toContain("Another direction's task");
+    const reads = fetcher.mock.calls.filter(([url]) => String(url).startsWith("/api/v1/todos?"));
+    expect(reads).toHaveLength(1);
+    expect(new URL(reads[0]![0], location.origin).searchParams.get("related_conversation_id")).toBe("side-chat");
+    expect(fetcher.mock.calls.some(([url]) => String(url).startsWith("/api/v1/tasks?"))).toBe(false);
+  });
+
+  it("makes one legacy read when the Core conversation filter refuses before dispatch", async () => {
+    const fetcher = fetchFor((path) => path.startsWith("/api/v1/tasks?")
+      ? Response.json({ code: "task_conversation_filter_unavailable", error: "conversation filter unavailable" }, { status: 409 })
+      : Response.json({ todos: [legacyRow] }));
+    await mount("/overview");
+    await act(async () => navigate("/tasks?conversation=side-chat&manager=filtered"));
+    await settle();
+
+    expect(host.textContent).toContain("Legacy task in this conversation");
+    const taskReads = fetcher.mock.calls.filter(([url]) => String(url).startsWith("/api/v1/tasks?"));
+    const todoReads = fetcher.mock.calls.filter(([url]) => String(url).startsWith("/api/v1/todos?"));
+    expect(taskReads).toHaveLength(1);
+    expect(todoReads).toHaveLength(1);
+    expect(new URL(todoReads[0]![0], location.origin).searchParams.get("related_conversation_id")).toBe("side-chat");
+  });
+});
+
+it("reads legacy history only on demand and pins the owner on every page", async () => {
+  let reachEnd: (() => void) | undefined;
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(private callback: IntersectionObserverCallback) {}
+    observe(target: Element) {
+      if (target.tagName === "LI") reachEnd = () => this.callback([{ target, isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+    }
+    disconnect() {}
+  });
+  const pages: string[] = [];
+  fetchFor((url, manager) => {
+    if (url === "/api/v1/tasks/revision") return Response.json({ code: "tasks_contracts_unavailable" }, { status: 409 });
+    expect(manager).toBe(legacy.id);
+    const query = new URL(url, location.origin).searchParams;
+    expect(query.get("fields")).toBe("list");
+    expect(query.get("limit")).toBe("50");
+    pages.push(query.get("cursor") ?? "");
+    return Response.json(query.has("cursor") ? { todos: [{ id: "b", title: "Older row" }] }
+      : { todos: [{ id: "a", title: "Newest row" }], next_cursor: "more+1" });
+  });
+  await mount("/todos?manager=older");
+  expect(pages).toEqual([""]);
+  expect(host.textContent).toContain("Newest row");
+  expect(reachEnd).toBeDefined();
+  await act(async () => { reachEnd?.(); reachEnd?.(); });
+  await settle();
+  expect(pages).toEqual(["", "more+1"]);
+  expect(host.textContent).toContain("Older row");
+  expect(host.textContent).toContain("Newest row");
 });

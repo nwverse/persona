@@ -3,8 +3,62 @@
 
 package persona.core.contracts.generated
 
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+
+/**
+ * Why a row of the preview whose reason is unverified could not be verified, so its card can say what to do:
+ * agent_unknown, its computer, launcher and workspace resolved but nothing proves which agent the launcher runs;
+ * computer_offline, its computer is not connected; launch_failed, its computer is online but resolving or verifying
+ * the launch configuration failed (e.g. unhealthy launcher, missing model, or preflight drift); target_unresolved,
+ * its computer, folder, launcher or role steps could not be settled before the start. Closed: a client decodes a
+ * value a newer hub sends as unknown and shows its generic sentence. A value this app does not know decodes to
+ * Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = PlanUnverifiedCauseSerializer::class)
+sealed interface PlanUnverifiedCause {
+    val raw: String
+
+    data object AgentUnknown : PlanUnverifiedCause { override val raw: String = "agent_unknown" }
+    data object ComputerOffline : PlanUnverifiedCause { override val raw: String = "computer_offline" }
+    data object LaunchFailed : PlanUnverifiedCause { override val raw: String = "launch_failed" }
+    data object TargetUnresolved : PlanUnverifiedCause { override val raw: String = "target_unresolved" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : PlanUnverifiedCause
+
+    companion object {
+        val ALL: List<PlanUnverifiedCause> = listOf(PlanUnverifiedCause.AgentUnknown, PlanUnverifiedCause.ComputerOffline, PlanUnverifiedCause.LaunchFailed, PlanUnverifiedCause.TargetUnresolved)
+
+        fun of(raw: String): PlanUnverifiedCause = when (raw) {
+            "agent_unknown" -> PlanUnverifiedCause.AgentUnknown
+            "computer_offline" -> PlanUnverifiedCause.ComputerOffline
+            "launch_failed" -> PlanUnverifiedCause.LaunchFailed
+            "target_unresolved" -> PlanUnverifiedCause.TargetUnresolved
+            else -> PlanUnverifiedCause.Unknown(raw)
+        }
+    }
+}
+
+object PlanUnverifiedCauseSerializer : KSerializer<PlanUnverifiedCause> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.PlanUnverifiedCause", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): PlanUnverifiedCause {
+        val raw = decoder.decodeString()
+        val value = PlanUnverifiedCause.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: PlanUnverifiedCause) {
+        encoder.encodeString(value.raw)
+    }
+}
 
 /**
  * The server's proposed start permissions for one task in a plan, before any task, worktree, or session is created. A
@@ -29,6 +83,21 @@ data class TaskPermissionPreview(
      * Blocking or advisory reason code when the task cannot start as requested; omitted when ready.
      */
     val reason: String? = null,
+    /**
+     * Why a row whose reason is unverified could not be verified; omitted for any other reason.
+     */
+    @SerialName("unverified_cause") val unverifiedCause: PlanUnverifiedCause? = null,
+    /**
+     * Short sanitized diagnostic when reason is unverified and unverified_cause is launch_failed; omitted otherwise.
+     */
+    @SerialName("unverified_detail") val unverifiedDetail: String? = null,
+    /**
+     * True when reason is unverified only because nothing proves what agent the resolved launcher runs (a shell
+     * wrapper of Claude Code, say) while its computer, launcher, agent, host and workspace resolved: the owner may
+     * then start this task at its requested mode by confirming it explicitly (permission-start confirm_unverified).
+     * Omitted otherwise.
+     */
+    @SerialName("owner_confirmable") val ownerConfirmable: Boolean? = null,
     /**
      * Opaque hash of the previewed permission and execution target; echoed back to permission-start to detect drift.
      */

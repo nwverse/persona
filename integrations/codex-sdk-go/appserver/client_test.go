@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -462,20 +465,115 @@ func TestDecisionsMarshalExplicitShape(t *testing.T) {
 	}
 	b, _ = json.Marshal(AcceptWithExecAmendment([]string{"go", "test"}))
 	var m map[string]any
-	_ = json.Unmarshal(b, &m)
-	outer := m["acceptWithExecpolicyAmendment"].(map[string]any)
-	inner := outer["execpolicy_amendment"].([]any)
-	if len(inner) != 2 || inner[1] != "test" {
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("unmarshal exec amendment: %v", err)
+	}
+	decision, ok := m["decision"].(map[string]any)
+	if !ok {
+		t.Fatalf("exec amendment missing top-level decision object: %s", b)
+	}
+	outer, ok := decision["acceptWithExecpolicyAmendment"].(map[string]any)
+	if !ok {
+		t.Fatalf("exec amendment missing acceptWithExecpolicyAmendment under decision: %s", b)
+	}
+	inner, ok := outer["execpolicy_amendment"].([]any)
+	if !ok || len(inner) != 2 || inner[0] != "go" || inner[1] != "test" {
 		t.Fatalf("amendment = %s", b)
 	}
+
 	b, _ = json.Marshal(AcceptWithNetworkAmendment(NetworkAmendment{Action: "allow", Host: "example.com"}))
-	if !bytes.Contains(b, []byte(`applyNetworkPolicyAmendment`)) {
+	m = nil
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("unmarshal network amendment: %v", err)
+	}
+	decision, ok = m["decision"].(map[string]any)
+	if !ok {
+		t.Fatalf("network amendment missing top-level decision object: %s", b)
+	}
+	netOuter, ok := decision["applyNetworkPolicyAmendment"].(map[string]any)
+	if !ok {
+		t.Fatalf("network amendment missing applyNetworkPolicyAmendment under decision: %s", b)
+	}
+	netInner, ok := netOuter["network_policy_amendment"].(map[string]any)
+	if !ok || netInner["action"] != "allow" || netInner["host"] != "example.com" {
 		t.Fatalf("network = %s", b)
 	}
+
 	// Decline with reason.
 	b, _ = json.Marshal(Decline("not allowed"))
 	if !bytes.Contains(b, []byte(`"decision":"decline"`)) || !bytes.Contains(b, []byte("not allowed")) {
 		t.Fatalf("decline = %s", b)
+	}
+}
+
+func TestApprovalAmendmentDecisionsWrapUnderDecisionKey(t *testing.T) {
+	cases := []struct {
+		name     string
+		decision ApprovalDecision
+		wantKey  string
+	}{
+		{
+			name:     "execpolicy amendment",
+			decision: AcceptWithExecAmendment([]string{"git", "status"}),
+			wantKey:  "acceptWithExecpolicyAmendment",
+		},
+		{
+			name:     "network policy amendment",
+			decision: AcceptWithNetworkAmendment(NetworkAmendment{Action: "allow", Host: "api.example.com"}),
+			wantKey:  "applyNetworkPolicyAmendment",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newScriptedTransport()
+			c := NewClient(tr, WithApprovalHandler(func(ctx context.Context, req *ServerRequest, p *ApprovalRequest) (any, error) {
+				return tc.decision, nil
+			}))
+			runDone := make(chan struct{})
+			go func() {
+				defer close(runDone)
+				_ = c.Run()
+			}()
+			t.Cleanup(func() {
+				_ = c.Close()
+				<-runDone
+			})
+
+			tr.WriteServer(serverLine(t, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      21,
+				"method":  RequestCommandApproval,
+				"params": map[string]any{
+					"threadId": "th1",
+					"turnId":   "tu1",
+					"itemId":   "it1",
+					"command":  "git status",
+				},
+			}))
+
+			select {
+			case line := <-tr.in:
+				var resp Response
+				if err := json.Unmarshal(line, &resp); err != nil {
+					t.Fatalf("unmarshal response: %v", err)
+				}
+				if resp.Error != nil {
+					t.Fatalf("unexpected rpc error: %+v", resp.Error)
+				}
+				var result struct {
+					Decision map[string]json.RawMessage `json:"decision"`
+				}
+				if err := json.Unmarshal(resp.Result, &result); err != nil {
+					t.Fatalf("unmarshal result %s: %v", resp.Result, err)
+				}
+				if len(result.Decision) != 1 || len(result.Decision[tc.wantKey]) == 0 {
+					t.Fatalf("result = %s, want decision.%s", resp.Result, tc.wantKey)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("approval amendment response not sent")
+			}
+		})
 	}
 }
 
@@ -498,5 +596,356 @@ func TestIDStringKeys(t *testing.T) {
 	_ = json.Unmarshal([]byte(`{"a":1}`), &id)
 	if id.String() != `j:{"a":1}` {
 		t.Fatalf("raw id key = %q", id.String())
+	}
+}
+
+func TestCloseCancelsInFlightApprovalHandlerContext(t *testing.T) {
+	tr := newScriptedTransport()
+	entered := make(chan struct{})
+	done := make(chan error, 1)
+	c := NewClient(tr, WithApprovalHandler(func(ctx context.Context, req *ServerRequest, p *ApprovalRequest) (any, error) {
+		close(entered)
+		select {
+		case <-ctx.Done():
+			done <- ctx.Err()
+			return nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+			done <- errors.New("approval context was not canceled on client close")
+			return nil, errors.New("timeout")
+		}
+	}))
+	go func() { _ = c.Run() }()
+
+	tr.WriteServer(serverLine(t, map[string]any{
+		"jsonrpc": "2.0", "id": 11, "method": RequestCommandApproval,
+		"params": map[string]any{"threadId": "th1", "command": "ls"},
+	}))
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("approval handler not invoked")
+	}
+	_ = c.Close()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("approval ctx err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("approval handler did not finish")
+	}
+}
+
+func TestTransportEOFCancelsInFlightApprovalHandlerContext(t *testing.T) {
+	tr := newScriptedTransport()
+	entered := make(chan struct{})
+	done := make(chan error, 1)
+	c := NewClient(tr, WithApprovalHandler(func(ctx context.Context, req *ServerRequest, p *ApprovalRequest) (any, error) {
+		close(entered)
+		select {
+		case <-ctx.Done():
+			done <- ctx.Err()
+			return nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+			done <- errors.New("approval context was not canceled on transport EOF")
+			return nil, errors.New("timeout")
+		}
+	}))
+	go func() { _ = c.Run() }()
+
+	tr.WriteServer(serverLine(t, map[string]any{
+		"jsonrpc": "2.0", "id": 12, "method": RequestCommandApproval,
+		"params": map[string]any{"threadId": "th1", "command": "ls"},
+	}))
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("approval handler not invoked")
+	}
+	_ = tr.Close()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("approval ctx err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("approval handler did not finish")
+	}
+}
+
+func TestApprovalHandlerUnmarshalableResultSendsRPCError(t *testing.T) {
+	tr := newScriptedTransport()
+	c := NewClient(tr, WithApprovalHandler(func(ctx context.Context, req *ServerRequest, p *ApprovalRequest) (any, error) {
+		return make(chan int), nil
+	}))
+	go func() { _ = c.Run() }()
+	defer c.Close()
+
+	tr.WriteServer(serverLine(t, map[string]any{
+		"jsonrpc": "2.0", "id": "req-bad-json", "method": RequestCommandApproval,
+		"params": map[string]any{"threadId": "th1", "command": "ls"},
+	}))
+
+	select {
+	case line := <-tr.in:
+		var resp Response
+		if err := json.Unmarshal(line, &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.ID.String() != "s:req-bad-json" {
+			t.Fatalf("id = %s, want s:req-bad-json", resp.ID.String())
+		}
+		if resp.Error == nil || resp.Error.Code != CodeInternalError {
+			t.Fatalf("response error = %+v, want CodeInternalError", resp.Error)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected JSON-RPC error response for unmarshalable approval result")
+	}
+}
+
+type countingCloseTransport struct {
+	*scriptedTransport
+	closes   atomic.Int32
+	firstErr error
+}
+
+func (t *countingCloseTransport) Close() error {
+	n := t.closes.Add(1)
+	_ = t.scriptedTransport.Close()
+	if n == 1 {
+		return t.firstErr
+	}
+	return os.ErrClosed
+}
+
+func TestCloseClosesTransportOnceAndReturnsFirstError(t *testing.T) {
+	firstErr := errors.New("wait: exit status 1")
+	tr := &countingCloseTransport{
+		scriptedTransport: newScriptedTransport(),
+		firstErr:          firstErr,
+	}
+	c := NewClient(tr)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = c.Run()
+	}()
+
+	err1 := c.Close()
+	err2 := c.Close()
+
+	select {
+	case <-runDone:
+	case <-time.After(time.Second):
+		t.Fatal("Run did not exit after Close")
+	}
+
+	if got := tr.closes.Load(); got != 1 {
+		t.Fatalf("transport Close called %d times, want 1", got)
+	}
+	if !errors.Is(err1, firstErr) {
+		t.Fatalf("first Close() err = %v, want %v", err1, firstErr)
+	}
+	if !errors.Is(err2, firstErr) {
+		t.Fatalf("second Close() err = %v, want %v", err2, firstErr)
+	}
+}
+
+type failNthWriteTransport struct {
+	*scriptedTransport
+	writes  atomic.Int32
+	failAt  int32
+	failErr error
+}
+
+func (t *failNthWriteTransport) WriteFrame(line []byte) error {
+	if t.writes.Add(1) == t.failAt {
+		return t.failErr
+	}
+	return t.scriptedTransport.WriteFrame(line)
+}
+
+func TestNotifyWriteFailureClosesClientAndFailsPendingCalls(t *testing.T) {
+	tr := &failNthWriteTransport{
+		scriptedTransport: newScriptedTransport(),
+		failAt:            2,
+		failErr:           io.ErrClosedPipe,
+	}
+	c := NewClient(tr, WithMaxFrameBytes(256))
+	go func() { _ = c.Run() }()
+	defer c.Close()
+
+	// Oversized Notify must reject without closing the healthy client.
+	if err := c.Notify("big/event", map[string]string{"pad": strings.Repeat("x", 512)}); err == nil || errors.Is(err, ErrClosed) {
+		t.Fatalf("oversized Notify err = %v, want non-ErrClosed frame-limit error", err)
+	}
+	select {
+	case <-c.Done():
+		t.Fatal("oversized Notify closed a healthy client")
+	default:
+	}
+
+	// Start a pending Call (write #1), then fail Notify with a broken pipe (write #2).
+	callErrCh := make(chan error, 1)
+	go func() {
+		callErrCh <- c.Call(context.Background(), MethodTurnStart, map[string]any{}, nil)
+	}()
+	select {
+	case <-tr.in:
+	case <-time.After(time.Second):
+		t.Fatal("Call did not write request frame")
+	}
+
+	notifyErr := c.Notify(MethodInitialized, map[string]any{})
+	if !errors.Is(notifyErr, ErrClosed) {
+		t.Fatalf("Notify broken pipe err = %v, want ErrClosed", notifyErr)
+	}
+
+	select {
+	case <-c.Done():
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("client Done() not closed after Notify transport write failure")
+	}
+
+	select {
+	case err := <-callErrCh:
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("pending Call err = %v, want ErrClosed", err)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("pending Call hung after Notify transport write failure")
+	}
+}
+
+func TestApprovalNilResultFailsClosed(t *testing.T) {
+	cases := []struct {
+		name   string
+		result any
+	}{
+		{name: "nil result", result: nil},
+		{name: "zero ApprovalDecision", result: ApprovalDecision{}},
+		{name: "raw null result", result: json.RawMessage("null")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newScriptedTransport()
+			c := NewClient(tr, WithApprovalHandler(func(ctx context.Context, req *ServerRequest, p *ApprovalRequest) (any, error) {
+				return tc.result, nil
+			}))
+			runDone := make(chan struct{})
+			go func() {
+				defer close(runDone)
+				_ = c.Run()
+			}()
+			t.Cleanup(func() {
+				_ = c.Close()
+				<-runDone
+			})
+
+			tr.WriteServer(serverLine(t, map[string]any{
+				"jsonrpc": JSONRPCVersion,
+				"id":      "req-null",
+				"method":  RequestCommandApproval,
+				"params":  map[string]any{"threadId": "th1", "command": "ls"},
+			}))
+
+			select {
+			case line := <-tr.in:
+				var resp Response
+				if err := json.Unmarshal(line, &resp); err != nil {
+					t.Fatal(err)
+				}
+				if resp.Error == nil || resp.Error.Code != CodeInternalError {
+					t.Fatalf("expected fail-closed CodeInternalError, got resp=%s", line)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("no response sent for nil approval result")
+			}
+		})
+	}
+}
+
+func TestRunStopsDispatchingAfterCloseOnNoopCloseTransport(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	var events atomic.Int32
+	var approvals atomic.Int32
+	c := NewClient(
+		NewStdioTransport(r, io.Discard),
+		WithEventHandler(func(method string, p *EventParams) {
+			events.Add(1)
+		}),
+		WithApprovalHandler(func(ctx context.Context, req *ServerRequest, p *ApprovalRequest) (any, error) {
+			approvals.Add(1)
+			return Accept(), nil
+		}),
+	)
+
+	// Close before Run receives post-close frames on the stdio pipe (whose Close is a no-op).
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	_, _ = w.Write([]byte(`{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"t1"}}` + "\n"))
+	_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"item/commandExecution/requestApproval","params":{"threadId":"t1"}}` + "\n"))
+	_ = w.Close()
+
+	runErr := c.Run()
+	if !errors.Is(runErr, io.EOF) {
+		t.Fatalf("Run after Close err = %v, want io.EOF", runErr)
+	}
+	if events.Load() != 0 || approvals.Load() != 0 {
+		t.Fatalf("post-close callbacks fired: events=%d approvals=%d", events.Load(), approvals.Load())
+	}
+
+	// Also verify Close while Run is actively blocked in ReadFrame prevents dispatch of a late frame.
+	r2, w2, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2.Close()
+	defer w2.Close()
+
+	firstSeen := make(chan struct{}, 1)
+	var events2 atomic.Int32
+	c2 := NewClient(
+		NewStdioTransport(r2, io.Discard),
+		WithEventHandler(func(method string, p *EventParams) {
+			if events2.Add(1) == 1 {
+				firstSeen <- struct{}{}
+			}
+		}),
+	)
+	runErrCh := make(chan error, 1)
+	go func() { runErrCh <- c2.Run() }()
+
+	_, _ = w2.Write([]byte(`{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"t1"}}` + "\n"))
+	select {
+	case <-firstSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first event not delivered")
+	}
+	if err := c2.Close(); err != nil {
+		t.Fatalf("c2.Close: %v", err)
+	}
+	_, _ = w2.Write([]byte(`{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"t1"}}` + "\n"))
+	_ = w2.Close()
+
+	select {
+	case err := <-runErrCh:
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("in-flight Run after Close err = %v, want io.EOF", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not exit after Close")
+	}
+	if got := events2.Load(); got != 1 {
+		t.Fatalf("events2 = %d, want 1 (post-close event must not dispatch)", got)
 	}
 }

@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -34,9 +36,28 @@ type handoffCandidate struct {
 	main                          bool
 }
 
-func buildHandoffTarget(machineID string, cand handoffCandidate, sess proto.Session, titles map[string]shownTitle) inboxHandoffTarget {
+func buildHandoffTarget(machineID string, cand handoffCandidate, sess proto.Session, titles map[string]titlebook.View, lang i18n.Lang) inboxHandoffTarget {
 	return inboxHandoffTarget{MachineID: machineID, SessionID: cand.session, Role: cand.role,
-		Title: taskapp.HandoffTargetTitle(cand.role == handoffRoleTask, cand.title, ownTitle(sess), titles[cand.session].title), Main: cand.main}
+		Title: taskapp.HandoffTargetTitle(cand.main, cand.role == handoffRoleTask, taskapp.MainChatTitle(lang), cand.title, ownTitle(sess), titles[cand.session].Title()), Main: cand.main}
+}
+
+func (s *Service) syncInboxMainHandoff(ctx context.Context) {
+	if s.inbox.Loaded() {
+		s.refreshInboxMainHandoff(ctx)
+	}
+}
+
+func (s *Service) refreshInboxMainHandoff(ctx context.Context) {
+	cfg := s.settings(ctx)
+	rotM, rotS := "", ""
+	if cfg.MainRotatedFrom != nil {
+		rotM, rotS = cfg.MainRotatedFrom.MachineID, cfg.MainRotatedFrom.SessionID
+	}
+	former := taskapp.CollectMapped(cfg.Former, func(f FormerMain) ([2]string, bool) { return [2]string{f.MachineID, f.SessionID}, true })
+	roots := taskapp.MainHandoffRootRefs(cfg.MachineID, cfg.mainRouteMachine(), cfg.Main, rotM, rotS, former, func(id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() })
+	lh := s.logicalHistory()
+	logical, logicalOK := taskapp.ReadMainHandoffLogical(len(roots) > 0, lh.ReadLogicalIndex, lh.LogicalIndexCached)
+	s.inbox.RetitleHandoffs(roots, logical, logicalOK, s.sameMachine)
 }
 
 // handoffCandidates returns unfiltered eligible conversation candidates in priority order: main, leaders, linked task.
@@ -56,7 +77,7 @@ func (s *Service) handoffCandidates(ctx context.Context, cfg Settings, todoID st
 		if id == "" || id == cfg.Main || id == cfg.BackgroundSupervisor {
 			continue
 		}
-		d := s.directionOf(id)
+		d := s.directions().Of(id)
 		if d != nil && d.Outside != nil {
 			continue
 		}
@@ -77,7 +98,7 @@ func (s *Service) handoffCandidates(ctx context.Context, cfg Settings, todoID st
 				machine, isMain := cfg.MachineID, sid == cfg.Main
 				if isMain {
 					machine = cfg.mainRouteMachine()
-				} else if d := s.directionOf(sid); d != nil && d.MachineID != "" {
+				} else if d := s.directions().Of(sid); d != nil && d.MachineID != "" {
 					machine = d.MachineID
 				}
 				add(handoffCandidate{machine: machine, session: sid, role: handoffRoleTask, title: t.Title, main: isMain})
@@ -88,58 +109,27 @@ func (s *Service) handoffCandidates(ctx context.Context, cfg Settings, todoID st
 }
 
 func (s *Service) deviceByMachine(devices []Device, id string) (Device, bool) {
-	if id = strings.TrimSpace(id); id == "" {
-		return Device{}, false
-	}
-	if i := slices.IndexFunc(devices, func(m Device) bool { return m.ID == id || s.sameMachine(m.ID, id) }); i >= 0 {
-		return devices[i], true
-	}
-	if i := slices.IndexFunc(devices, func(m Device) bool { return strings.EqualFold(m.Name, id) || strings.EqualFold(m.SSHHost, id) }); i >= 0 {
-		return devices[i], true
-	}
-	return Device{}, false
+	return taskapp.MatchDevice(devices, id, func(m Device) (string, string, string) { return m.ID, m.Name, m.SSHHost }, s.sameMachine)
 }
 
 // inboxHandoffTargets returns active, non-archived, non-deleted eligible conversations on this manager (without s.inbox.mu).
 func (s *Service) inboxHandoffTargets(ctx context.Context, todoID, selfSid string) []inboxHandoffTarget {
 	candidates := s.handoffCandidates(ctx, s.settings(ctx), todoID)
-	archived, archOK := s.archivedSet()
+	archived, archOK := s.archive().Machines()
 	if len(candidates) == 0 || !archOK {
 		return nil
 	}
-	devices := s.devices(ctx)
-	titles, _ := s.conversationTitles()
-	byMachine, failedMachine, seen := map[string][]proto.Session{}, map[string]bool{}, map[[2]string]bool{}
-	var out []inboxHandoffTarget
-	for _, cand := range candidates {
-		if _, isArch := archived[cand.session]; cand.session == selfSid || isArch {
-			continue
-		}
-		m, ok := s.deviceByMachine(devices, cand.machine)
-		key := [2]string{m.ID, cand.session}
-		if !ok || seen[key] || s.conversationAvailable(ctx, m.ID, cand.session) != nil {
-			continue
-		}
-		list, listed := byMachine[m.ID]
-		if !listed && !failedMachine[m.ID] {
-			var err error
-			if list, err = s.sessions(ctx, m.ID); err != nil {
-				failedMachine[m.ID] = true
-				continue
-			}
-			byMachine[m.ID] = list
-		}
-		if failedMachine[m.ID] {
-			continue
-		}
-		i := slices.IndexFunc(list, func(c proto.Session) bool { return c.SessionID == cand.session })
-		if i < 0 || !s.sessionEligibleForHandoff(ctx, m.ID, list[i]) {
-			continue
-		}
-		seen[key] = true
-		out = append(out, buildHandoffTarget(m.ID, cand, list[i], titles))
-	}
-	return out
+	devices, lang := s.devices(ctx), s.inbox.UserLang()
+	titles, _ := s.titles.Snapshot()
+	return taskapp.SelectHandoffTargets(candidates, selfSid, archived, archOK,
+		func(c handoffCandidate) (string, string) { return c.machine, c.session },
+		func(raw string) (string, bool) { m, ok := s.deviceByMachine(devices, raw); return m.ID, ok },
+		func(m, sid string) bool { return s.conversationAvailable(ctx, m, sid) == nil },
+		func(m string) ([]proto.Session, error) { return s.sessions(ctx, m) },
+		func(m string, c proto.Session) bool { return s.sessionEligibleForHandoff(ctx, m, c) },
+		func(m string, c handoffCandidate, sess proto.Session) inboxHandoffTarget {
+			return buildHandoffTarget(m, c, sess, titles, lang)
+		})
 }
 
 func (s *Service) sessionEligibleForHandoff(ctx context.Context, machine string, c proto.Session) bool {
@@ -148,15 +138,9 @@ func (s *Service) sessionEligibleForHandoff(ctx context.Context, machine string,
 }
 
 func (s *Service) inboxPromptHandoffTargets(ctx context.Context, todoID string) []prompts.InboxHandoffTarget {
-	targets := s.inboxHandoffTargets(ctx, todoID, "")
-	if len(targets) == 0 {
-		return nil
-	}
-	out := make([]prompts.InboxHandoffTarget, len(targets))
-	for i, t := range targets {
-		out[i] = prompts.InboxHandoffTarget{Machine: t.MachineID, Session: t.SessionID, Role: t.Role, Title: t.Title}
-	}
-	return out
+	return taskapp.CollectMapped(s.inboxHandoffTargets(ctx, todoID, ""), func(t inboxHandoffTarget) (prompts.InboxHandoffTarget, bool) {
+		return prompts.InboxHandoffTarget{Machine: t.MachineID, Session: t.SessionID, Role: t.Role, Title: t.Title}, true
+	})
 }
 
 func handoffTargetErr(format string, args ...any) (inboxHandoffTarget, error) {
@@ -165,39 +149,30 @@ func handoffTargetErr(format string, args ...any) (inboxHandoffTarget, error) {
 
 // validateHandoffTarget checks that (rawMachine, rawSession) names an eligible active conversation on this manager (without s.inbox.mu).
 func (s *Service) validateHandoffTarget(ctx context.Context, todoID, selfSid, rawMachine, rawSession string) (inboxHandoffTarget, error) {
-	rawMachine, rawSession = strings.TrimSpace(rawMachine), strings.TrimSpace(rawSession)
-	if rawMachine == "" || rawSession == "" {
-		return handoffTargetErr("handoff requires both machine and session: choose an eligible conversation listed in the prompt,")
-	}
-	devices := s.devices(ctx)
-	m, ok := s.deviceByMachine(devices, rawMachine)
-	if !ok {
-		return handoffTargetErr("machine %q is not on this manager: choose an eligible conversation on this manager", rawMachine)
-	}
-	if err := s.conversationAvailable(ctx, m.ID, rawSession); err != nil {
-		return handoffTargetErr("conversation %s on %s is deleted or unavailable: choose another eligible conversation", rawSession, m.ID)
-	}
-	archived, archOK := s.archivedSet()
-	if !archOK {
-		return handoffTargetErr("archived conversation state could not be read: try again")
-	}
-	if _, isArch := archived[rawSession]; isArch {
-		return handoffTargetErr("conversation %s on %s is archived: choose an active eligible conversation", rawSession, m.ID)
-	}
-	sess, found := s.session(ctx, m.ID, rawSession)
-	if reason := taskapp.CheckHandoffSessionReason(m.ID, rawSession, selfSid, found, sess.IsDeleted(), sess.Archived, s.sessionEligibleForHandoff(ctx, m.ID, sess)); reason != "" {
+	var devices []Device
+	machineID, sess, reason := taskapp.ResolveHandoffSession(rawMachine, rawSession, selfSid,
+		func(raw string) (string, bool) {
+			devices = s.devices(ctx)
+			m, ok := s.deviceByMachine(devices, raw)
+			return m.ID, ok
+		},
+		func(m, sid string) bool { return s.conversationAvailable(ctx, m, sid) == nil },
+		s.archive().Machines,
+		func(m, sid string) (proto.Session, bool) { return s.session(ctx, m, sid) },
+		func(m string, c proto.Session) bool { return s.sessionEligibleForHandoff(ctx, m, c) })
+	if reason != "" {
 		return handoffTargetErr("%s", reason)
 	}
-	titles, _ := s.conversationTitles()
+	titles, _ := s.titles.Snapshot()
+	lang, rawSession := s.inbox.UserLang(), strings.TrimSpace(rawSession)
 	for _, cand := range s.handoffCandidates(ctx, s.settings(ctx), todoID) {
-		if cand.session != rawSession {
-			continue
-		}
-		if cm, ok := s.deviceByMachine(devices, cand.machine); ok && s.sameMachine(cm.ID, m.ID) {
-			return buildHandoffTarget(m.ID, cand, sess, titles), nil
+		if cand.session == rawSession {
+			if cm, ok := s.deviceByMachine(devices, cand.machine); ok && s.sameMachine(cm.ID, machineID) {
+				return buildHandoffTarget(machineID, cand, sess, titles, lang), nil
+			}
 		}
 	}
-	return handoffTargetErr("conversation %s on %s is not an eligible handoff target for this item (must be the main conversation, an active leader conversation, or the linked task's conversation): choose an eligible target", rawSession, m.ID)
+	return handoffTargetErr("conversation %s on %s is not an eligible handoff target for this item (must be the main conversation, an active leader conversation, or the linked task's conversation): choose an eligible target", rawSession, machineID)
 }
 
 func handoffTargetGone(err error) bool {
@@ -212,7 +187,7 @@ func handoffRecoverableNotTaken(err error) bool {
 
 // confirmHandoff delivers a confirmed kind "handoff" suggestion via session.send_once, preserving the card on
 // definite recoverable non-delivery and recording ChainConfirmed + handoff only on success or ambiguous failure.
-func (s *Service) confirmHandoff(ctx context.Context, it *InboxItem, g *InboxSuggestion, text string, edited bool, clientID string) (InboxItem, error) {
+func (s *Service) confirmHandoff(ctx context.Context, it *record.InboxItem, g *record.InboxSuggestion, text string, edited bool, clientID string) (record.InboxItem, error) {
 	b := &s.inbox
 	op := strings.ToLower(strings.TrimSpace(clientID))
 	if !validClientID(op) {
@@ -222,74 +197,41 @@ func (s *Service) confirmHandoff(ctx context.Context, it *InboxItem, g *InboxSug
 	mu := v.(*sync.Mutex)
 	mu.Lock()
 	defer mu.Unlock()
-	b.mu.Lock()
-	if cur := b.items[it.ID]; cur != it {
-		b.mu.Unlock()
-		return InboxItem{}, errNoInboxItem
+	h, err := b.BeginHandoff(it, op, ledger.HandoffTerms{})
+	if err != nil {
+		return record.InboxItem{}, err
 	}
-	if handoffOp(it, op) != nil {
-		out := it.listed()
-		b.mu.Unlock()
+	if _, out, known := h.Known(); known {
 		return out, nil
 	}
-	title, todoID, selfSid := clip(oneLine(it.Title), 80), "", ""
-	if it.Agent != nil {
-		todoID, selfSid = it.Agent.TodoID, it.Agent.SessionID
-	}
-	linkEligible := !it.VisibilityExcluded && !it.externallyRouted() && inboxTaskLinkEligible(it)
-	src, itemTitle, rawURL, prov := inboxItemLinkMeta(it)
-	b.mu.Unlock()
-	failHandoff := func(recordConfirmed bool) InboxItem {
-		now := time.Now()
-		b.mu.Lock()
-		if recordConfirmed {
-			b.chainAdd(it, confirmedEntry(b.userLang(), text, edited, now))
-		}
-		b.failHandling(it, i18n.T(b.userLang(), "assistant-inbox_chain.failed_handoff"), now)
-		out := it.listed()
-		b.mu.Unlock()
-		s.saveInbox(ctx, []*InboxItem{it})
+	link := h.Link()
+	fail := func(confirmed bool) record.InboxItem {
+		out := h.Failed(text, edited, confirmed, time.Now())
+		s.inbox.Save(ctx, []*record.InboxItem{it})
 		return out
 	}
-	target, err := s.validateHandoffTarget(ctx, todoID, selfSid, g.MachineID, g.SessionID)
+	target, err := s.validateHandoffTarget(ctx, link.Todo(), link.Session(), g.MachineID, g.SessionID)
 	if err != nil {
-		return failHandoff(false), err
+		return fail(false), err
 	}
-	rendered := prompts.RenderInboxHandoff(prompts.InboxHandoff{Language: answerLanguage(s.hello(ctx).Locale), ID: it.ID, Title: title, Text: text})
+	rendered := prompts.RenderInboxHandoff(prompts.InboxHandoff{Language: answerLanguage(s.hello(ctx).Locale), ID: it.ID, Title: h.Title(), Text: text})
 	to := SessionRef{MachineID: target.MachineID, SessionID: target.SessionID}
 	if err := s.sendHandoffTo(ctx, to, rendered, op); err != nil {
 		if handoffRecoverableNotTaken(err) {
-			b.mu.Lock()
-			if b.items[it.ID] == it && it.open() && it.Suggestion == nil && it.SuggestSeq == g.Version &&
-				it.ReplyInstruction == nil && (it.Handling == nil || it.Handling.State != HandlingLooking) {
-				it.Suggestion = g
-				b.listMemo.forget(it.ID)
-			}
-			out := it.listed()
-			b.mu.Unlock()
-			return out, err
+			return h.NotTaken(g), err
 		}
-		return failHandoff(!handoffTargetGone(err)), err
+		return fail(!handoffTargetGone(err)), err
 	}
 	now := time.Now().UTC()
-	var linkedTodoID, linkedTitle string
-	if target.Role == handoffRoleTask && linkEligible {
-		if allowed, vErr := s.inboxVisibilityModelAllowed(ctx, it); vErr != nil || !allowed {
-			linkEligible = false
+	var linked ledger.HandoffTask
+	if target.Role == handoffRoleTask && link.Allowed() {
+		if allowed, err := s.inboxVisibilityModelAllowed(ctx, it); err == nil && allowed {
+			todo, title := s.resolveAndPersistHandoffTask(ctx, it.ID, link.Todo(), false, to, nil, link.Source(), link.Title(), link.URL(), link.Provider(), now)
+			linked = ledger.NewHandoffTask(todo, title, false)
 		}
 	}
-	if target.Role == handoffRoleTask && linkEligible {
-		linkedTodoID, linkedTitle = s.resolveAndPersistHandoffTask(ctx, it.ID, todoID, false, to, nil, src, itemTitle, rawURL, prov, now)
-	}
-	b.mu.Lock()
-	b.chainAdd(it, confirmedEntry(b.userLang(), text, edited, now))
-	b.noteHandoffTarget(it, target, op, now)
-	if linkedTodoID != "" && b.items[it.ID] == it && !it.VisibilityExcluded && !it.externallyRouted() && inboxTaskLinkEligible(it) {
-		b.applyHandoffTaskFollowLocked(it, linkedTodoID, linkedTitle, now, false)
-	}
-	out := it.listed()
-	b.mu.Unlock()
-	if failed := s.saveInbox(ctx, []*InboxItem{it}); failed[it.ID] {
+	out := h.Confirmed(to, text, edited, taskapp.HandoffTargetChainText(b.UserLang(), target.Main, target.Title), linked, now)
+	if failed := s.inbox.Save(ctx, []*record.InboxItem{it}); failed[it.ID] {
 		s.logf("inbox: %s was handed to %s but could not be saved; the live state stays until the next save", it.ID, short(to.SessionID))
 	}
 	return out, nil

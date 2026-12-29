@@ -5,20 +5,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/closeoutgate"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
+	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"slices"
-	"strings"
-	"time"
 )
 
 // Supervised tasks (#3124, docs/assistant/unified-entry.md"Supervision"). A task the main conversation hands out (task_plan, or an
@@ -112,6 +116,7 @@ type Supervision struct {
 	// attaches them only while the latest review is still the one they were prepared for.
 	decisionAskKey string
 	decisionImages []db.DecisionImageInput
+	hasDoneWhen    bool
 }
 
 // assigned records a current ownership decision, rather than a pre-policy legacy ledger.
@@ -171,17 +176,20 @@ type TaskReview struct {
 	DeferredScope  string `json:"deferred_scope,omitempty"`
 	FollowUpTodoID string `json:"follow_up_todo_id,omitempty"`
 	FollowUpMode   string `json:"follow_up_mode,omitempty"`
+	// AutoReviewDisposition records the explicit structured disposition that let an accepted review pass an
+	// active running/blocking/failed independent auto-review gate.
+	AutoReviewDisposition *assistantwire.AutoReviewDisposition `json:"auto_review_disposition,omitempty"`
 	// A needs_user review's decision (#3804, decision.go): why only the owner can decide, what is to be decided, the
 	// option recommended, the options (the recommended first) and what waiting costs.
-	WhyOwner       string           `json:"why_owner,omitempty"`
-	Headline       string           `json:"headline,omitempty"`
-	Reason         string           `json:"reason,omitempty"`
-	EvidenceDetail string           `json:"evidence_detail,omitempty"`
-	VisualEvidence *visualEvidence  `json:"visual_evidence,omitempty"`
-	Recommend      string           `json:"recommend,omitempty"`
-	Options        []DecisionOption `json:"options,omitempty"`
-	CostOfWaiting  string           `json:"cost_of_waiting,omitempty"`
-	CanWait        bool             `json:"can_wait,omitempty"`
+	WhyOwner       string                     `json:"why_owner,omitempty"`
+	Headline       string                     `json:"headline,omitempty"`
+	Reason         string                     `json:"reason,omitempty"`
+	EvidenceDetail string                     `json:"evidence_detail,omitempty"`
+	VisualEvidence *acceptance.VisualEvidence `json:"visual_evidence,omitempty"`
+	Recommend      string                     `json:"recommend,omitempty"`
+	Options        []DecisionOption           `json:"options,omitempty"`
+	CostOfWaiting  string                     `json:"cost_of_waiting,omitempty"`
+	CanWait        bool                       `json:"can_wait,omitempty"`
 	// ParkDelay is the original park held on an internal-delay consent decision (#24561). It is nil for an ordinary
 	// needs_user review. ConsumedAt is set when the owner answers; only an explicit "agree" appends the park below.
 	ParkDelay *parkDelayState `json:"park_delay,omitempty"`
@@ -269,7 +277,7 @@ func (v *Supervision) header() *Supervision {
 	if v == nil {
 		return nil
 	}
-	out := &Supervision{Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, State: v.State, Round: v.Round, UpdatedAt: v.UpdatedAt, ExpectMinutes: v.ExpectMinutes}
+	out := &Supervision{Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, State: v.State, Round: v.Round, UpdatedAt: v.UpdatedAt, ExpectMinutes: v.ExpectMinutes, hasDoneWhen: len(v.DoneWhen) > 0}
 	if n := len(v.Reviews); n > 0 {
 		r := v.Reviews[n-1]
 		out.Reviews = []TaskReview{{At: r.At, Verdict: r.Verdict, By: r.By, UserCheck: r.UserCheck, Note: r.Note}}
@@ -293,8 +301,8 @@ func (p *TaskProgress) view() *TaskProgress {
 	return &out
 }
 
-// view borrows immutable review history. Writers clone before editing and
-// replace the ledger under the book lock. Formatting owns state and criteria.
+// view borrows review history: use it on a ledger the caller owns (a fresh decode, a copyTodoLocked snapshot).
+// Writers clone before editing and replace the ledger under the book lock; a book row leaves the lock through clone.
 func (v *Supervision) view() *Supervision {
 	if v == nil {
 		return nil
@@ -522,7 +530,7 @@ func (s *Service) restoreParkAfterSideTurn(ctx context.Context, id string, work 
 		r := &v.Reviews[len(v.Reviews)-1]
 		blocked := r.Verdict != reviewParked || r.AgentWait != nil || r.Handoff != nil || r.Decided != "" || r.Reply != nil ||
 			r.ExternalPR != nil && r.ExternalPR.wakes(r) || r.ExternalIssue != nil && r.ExternalIssue.State == "closed" ||
-			r.DeployObservation.Commit != "" || r.WatchObservation != nil && r.WatchObservation.Hit ||
+			r.DeployObservation.HasBuild() || r.WatchObservation != nil && r.WatchObservation.Hit ||
 			r.Evidence != nil && r.Evidence.WakeOn != nil && r.Evidence.WakeOn.Woke != nil
 		var restored bool
 		restored, absorb = taskapp.RestoreParkAfterSideTurn(&v.State, r.Until, work, now, &r.ParkEndedAt, &r.ParkRestoredAt, blocked)
@@ -543,19 +551,11 @@ func (s *Service) restoreParkAfterSideTurn(ctx context.Context, id string, work 
 	}
 }
 
-// supervisionStore is what the ledgers keep in the database; a store without it keeps them in memory only.
-type supervisionStore interface {
-	ListTodoSupervision(ctx context.Context) ([]db.TodoSupervisionRow, error)
-	PutTodoSupervision(ctx context.Context, r db.TodoSupervisionRow) error
-	ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *db.TodoSupervisionRow, notice *db.FeedRow, expected db.TodoReviewGuard, guard func() error) (*db.TodoRow, bool, error)
-	LinkTodoReviewer(ctx context.Context, todoID, machineID, sessionID, title, cwd, agent, via string, at time.Time) error
-}
-
-var _ supervisionStore = (*db.DB)(nil)
-
-func (s *Service) supervisionDB() supervisionStore {
-	st, _ := s.store().(supervisionStore)
-	return st
+// supervisionDB is the ledgers' store (nil: they are kept in memory only) through the gate of task supervision's
+// writes: a service stopped for good writes no ledger, whatever context its caller has (stopTasks).
+func (s *Service) supervisionDB() roundbind.SupervisionStore {
+	st, _ := s.store().(roundbind.SupervisionStore)
+	return s.tasks.turns.judging.GatedSupervision(st)
 }
 func supervisionFromRow(r db.TodoSupervisionRow) *Supervision {
 	if v := decodeSupervision(r); v != nil {
@@ -618,8 +618,11 @@ func (v *Supervision) applyReworkAccounting(kind string) (round, stalled int) {
 	return v.Round, v.StalledReworkRounds
 }
 func (v *Supervision) row(todoID string) db.TodoSupervisionRow {
-	raw, _ := json.Marshal(v.Reviews)
-	var auto, waits, investigation json.RawMessage
+	raw, err := json.Marshal(v.Reviews)
+	if err != nil {
+		raw = json.RawMessage{}
+	}
+	var auto json.RawMessage
 	ownerWork, _ := json.Marshal(v.OwnerWork)
 	if len(v.OwnerWork) == 0 {
 		ownerWork = json.RawMessage("[]")
@@ -627,21 +630,13 @@ func (v *Supervision) row(todoID string) db.TodoSupervisionRow {
 	if v.AutoReview != nil {
 		auto, _ = json.Marshal(storedAutoReview{AutoReview: *v.AutoReview, WorkerSessionID: v.AutoReview.workerSessionID})
 	}
-	if v.Waits != nil {
-		waits, _ = json.Marshal(v.Waits)
-	}
-	if v.Investigation != nil {
-		investigation, _ = json.Marshal(v.Investigation)
-	}
+	waits, investigation := taskapp.MarshalOptionalJSON(v.Waits), taskapp.MarshalOptionalJSON(v.Investigation)
 	row := db.TodoSupervisionRow{TodoID: todoID, InvestigationFindings: investigation, Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, DoneWhen: v.DoneWhen, Criteria: v.Criteria, ExpectMinutes: v.ExpectMinutes,
 		State: v.State, Round: v.Round, Reviews: raw, AutoReview: auto, Waits: waits, OwnerWork: ownerWork,
 		PendingSince: v.PendingSince, CardlessToldAt: v.CardlessToldAt, FollowedUpAt: v.FollowedUpAt, ResumedAt: v.ResumedAt, QuietUntil: v.QuietUntil, QuietSince: v.QuietSince, UpdatedAt: v.UpdatedAt,
 		StateGuard: db.TodoSupervisionGuard{PriorAt: &v.UpdatedAt}}
-	if len(v.Reviews) > 0 && v.decisionAskKey != "" {
-		last := v.Reviews[len(v.Reviews)-1]
-		if last.Verdict == reviewNeedsUser {
-			row.DecisionAskKey, row.DecisionImages = v.decisionAskKey, v.decisionImages
-		}
+	if len(v.Reviews) > 0 && v.decisionAskKey != "" && v.Reviews[len(v.Reviews)-1].Verdict == reviewNeedsUser {
+		row.DecisionAskKey, row.DecisionImages = v.decisionAskKey, v.decisionImages
 	}
 	return row
 }
@@ -650,6 +645,16 @@ func cleanDoneWhen(list []string) []string { return taskapp.CleanDoneWhen(list) 
 // superviseTodo makes todo id a supervised task of conversation supervisor. A persistence failure leaves its in-memory
 // ledger untouched; callers that must not start untracked work check the returned error.
 func (s *Service) superviseTodo(ctx context.Context, id, supervisor string, doneWhen []string, expect int, source ...string) error {
+	_, err := s.superviseTodoGuarded(ctx, id, supervisor, doneWhen, expect, false, source...)
+	return err
+}
+func (s *Service) superviseTodoGuarded(ctx context.Context, id, supervisor string, doneWhen []string, expect int, onlyIfNil bool, source ...string) (bool, error) {
+	var guard func(Todo) bool
+	if onlyIfNil {
+		s.supervise.routingMu.Lock()
+		defer s.supervise.routingMu.Unlock()
+		guard = func(t Todo) bool { return t.Supervision == nil && t.DoneAt == nil && !t.Cancelled() }
+	}
 	change := func(v *Supervision) bool {
 		if len(source) > 0 && !v.assigned() {
 			v.SupervisorSource = source[0]
@@ -657,17 +662,15 @@ func (s *Service) superviseTodo(ctx context.Context, id, supervisor string, done
 		v.Supervisor, v.DoneWhen, v.ExpectMinutes = supervisor, cleanDoneWhen(doneWhen), max(0, min(expect, 24*60))
 		return true
 	}
-	var err error
-	if s.isLeader(ctx, supervisor) {
-		_, _, err = s.updateSupervisionGuardedAt(ctx, id, time.Now().UTC(), nil, change,
-			db.TodoSupervisionGuard{DirectionID: &supervisor, DirectionIfEmpty: true})
-	} else {
-		_, _, err = s.updateSupervision(ctx, id, change)
+	var guards []db.TodoSupervisionGuard
+	if dir := tododir.SupervisorDirection(ctx, supervisor, Todo{Supervision: &Supervision{Supervisor: supervisor}}, s.isLeader, s.directionForTodo); dir != "" {
+		guards = []db.TodoSupervisionGuard{{DirectionID: &dir, DirectionIfEmpty: true}}
 	}
+	_, changed, err := s.updateSupervisionGuardedAt(ctx, id, time.Now().UTC(), guard, change, guards...)
 	if err != nil {
 		s.logf("task %s: supervision: %v", id, err)
 	}
-	return err
+	return changed, err
 }
 
 // startSupervisionRound: a plan's task took todo id over to start a new Agent on it (task_plan continues, or its
@@ -820,7 +823,7 @@ func (s *Service) updateSupervisionGuardedAt(ctx context.Context, id string, now
 			s.notifyInboxTaskProgress(progressEv)
 		}
 	}()
-	if guard != nil || len(guards) > 0 && guards[0].DirectionID != nil {
+	if guard != nil || len(guards) > 0 && (guards[0].DirectionID != nil || guards[0].ClearStartFailureAt != nil) {
 		// Match editTodo's write boundary: todos.writing -> supervise.writeMu.
 		s.todos.writing.Lock()
 		defer s.todos.writing.Unlock()
@@ -857,16 +860,17 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 	if guard != nil && !guard(t) {
 		return *v, false, taskapp.TerminalEvent{}, nil
 	}
-	var run *db.TodoExternalRunReview
+	var sg db.TodoSupervisionGuard
 	if len(guards) > 0 {
-		run = guards[0].ExternalRun
+		sg = guards[0]
 	}
-	if run != nil && s.todoDB() != nil && s.supervisionDB() == nil {
+	pgLedger := s.supervisionDB() != nil && s.todoDB() != nil
+	if sg.ExternalRun != nil && s.todoDB() != nil && s.supervisionDB() == nil {
 		return Supervision{}, false, taskapp.TerminalEvent{}, errors.New("to-do supervision store unavailable")
 	}
 	var direction *string
-	if len(guards) > 0 && (!guards[0].DirectionIfEmpty || t.DirectionID == "") {
-		direction = guards[0].DirectionID
+	if !sg.DirectionIfEmpty || t.DirectionID == "" {
+		direction = sg.DirectionID
 	}
 	priorAt := v.UpdatedAt
 	before := v.State
@@ -912,6 +916,7 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 		// Match the review period after a reload. Postgres stores PendingSince to microsecond precision.
 		park.ExternalPR.PendingSince = v.UpdatedAt.Truncate(time.Microsecond)
 	}
+	sg.ClearStartFailureAt = taskapp.ClearStartFailureForState(sg.ClearStartFailureAt, v.State)
 	if closing != nil && !t.isConcern() {
 		var err error
 		closing.expected.PriorSupervisionAt = &priorAt
@@ -929,11 +934,9 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 		// ReviewTodo also commits the ledger when the task was already closed.
 	} else if st := s.supervisionDB(); st != nil && s.todoDB() != nil {
 		row := v.row(id)
-		if len(guards) > 0 {
-			row.StateGuard = guards[0]
-		}
+		row.StateGuard = sg
 		row.StateGuard.PriorAt, row.StateGuard.DirectionID = &priorAt, direction
-		if err := st.PutTodoSupervision(ctx, row); err != nil {
+		if err := records.SaveReviews(ctx, st, row, &v.Reviews); err != nil {
 			if errors.Is(err, db.ErrTodoSupervisionChanged) {
 				s.refreshTodoSupervision(ctx, id)
 			}
@@ -941,25 +944,47 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 		}
 	}
 	s.todos.mu.Lock()
+	clearedFailedStart := false
 	if cur := s.todos.todos[id]; cur != nil {
+		if sg.CoveredByTarget != "" {
+			if !pgLedger {
+				target := s.todos.todos[sg.CoveredByTarget] // validate under the same write lock as the edge commit
+				if target == nil || target.DoneAt != nil || target.Cancelled() || target.StartError != "" || (sg.CoveredByScope != nil && sg.CoveredByScope.Fingerprint != "" && sg.CoveredByScope.Fingerprint != coveredByScopeFingerprint(*target)) || (sg.CoveredByScope != nil && sg.CoveredByScope.RequireActiveAgent && !todoHasActiveAgent(*target)) {
+					s.todos.unlockMutated()
+					return Supervision{}, false, taskapp.TerminalEvent{}, db.ErrTodoCoveredByChanged
+				}
+			}
+			cur.CoveredBy = sg.CoveredByTarget
+		}
+		if sg.ClearStartFailureAt != nil && cur.failedStart() {
+			if clearedFailedStart = taskapp.SameFailureMoment(cur.DoneAt, sg.ClearStartFailureAt); clearedFailedStart {
+				s.todos.applyStartFailureLocked(cur, nil, "", now.UTC(), 0)
+			} else if !pgLedger {
+				s.todos.unlockMutated()
+				return Supervision{}, false, taskapp.TerminalEvent{}, db.ErrTodoStateConflict
+			}
+		}
 		next := v.clone()
 		if cur.Supervision != nil { // the progress is noteProgress's: a report that came meanwhile stays
 			next.Progress = ownCopy(cur.Supervision.Progress)
 		}
-		if direction != nil && (!guards[0].DirectionIfEmpty || cur.DirectionID == "") {
+		if direction != nil && (!sg.DirectionIfEmpty || cur.DirectionID == "") {
 			cur.DirectionID, cur.directionStored = *direction, true
 		}
 		cur.Supervision = next
-		if run != nil {
-			cur.ExternalRun = cloneExternalRun(&run.Next)
+		if sg.ExternalRun != nil {
+			cur.ExternalRun = cloneExternalRun(&sg.ExternalRun.Next)
 			cur.UpdatedAt = now.UTC()
 		}
 	}
-	s.todos.mu.Unlock()
+	s.todos.unlockMutated(id)
 	s.todosChanged(ctx)
+	if clearedFailedStart {
+		s.republishTodoPlan(ctx, t)
+	}
 	after := t // a review or an owner wait opened a round (a judgment closes its own)
 	if after.Supervision = v; roundbind.RoundOpened(roundOpens(after)).After(roundbind.RoundOpened(roundOpens(t))) {
-		go s.markRound(s.runCtx(), id, time.Time{})
+		s.tasks.turns.judging.Go(s.runCtx(), "", func(ctx context.Context) { s.markRound(ctx, id, time.Time{}) })
 	}
 	return *v, true, supervisionProgressEvent(t, before, *v), nil
 }
@@ -999,7 +1024,7 @@ func (s *Service) refreshTodoSupervision(ctx context.Context, id string) {
 			cur.Supervision = next
 			cur.resetReopenedUserCheck(time.Time{})
 		}
-		s.todos.mu.Unlock()
+		s.todos.unlockMutated(id)
 		s.todosChanged(ctx)
 		return
 	}
@@ -1080,7 +1105,7 @@ func taskHealth(t Todo, agents []proto.Session, now time.Time) (string, int) {
 	if b := t.stoppedRuntimeBlock(agents); b != nil {
 		return b.health(now), 2
 	}
-	if label, rank, ok := taskapp.TaskHealthByAgents(agents, now, stallAfter(v.ExpectMinutes), taskprojection.AliveBackgroundWork, taskprojection.LastSessionProgress, schedule.HumanDuration); ok {
+	if label, rank, ok := taskapp.TaskHealthByAgents(agents, now, stallAfter(v.ExpectMinutes), taskprojection.AliveBackgroundWork, taskprojection.LastSessionProgress, v.activeTimeSince, schedule.HumanDuration); ok {
 		return label, rank
 	}
 	if v.state(t) == reviewRework {

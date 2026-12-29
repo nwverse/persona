@@ -5,6 +5,15 @@
 // degrade cleanly without console errors.
 import { useEffect, useState } from "react";
 import { api, ApiError, isAbort, isAppTooOld, onClientCompatRefusal } from "./api";
+import {
+  currentHeaders,
+  defaultManager,
+  MANAGER_HEADER,
+  ownerHeaders,
+  useChosenManager,
+  useKnownDefault,
+  useShownManager,
+} from "./manager-choice";
 import { useStore } from "./store";
 import { formatTokens, UNKNOWN_LAUNCHER } from "./tokens";
 import { documentPage, visiblePoll } from "./visible-poll";
@@ -21,14 +30,21 @@ export interface LiveRateMachine {
   name?: string;
   online: boolean;
   supported: boolean;
+  total_tokens_supported?: boolean;
   state: LiveRateState;
   latest_tps: number;
   avg_tps: number;
   tpm: number;
+  latest_total_tpm?: number;
+  avg_total_tpm?: number;
+  latest_non_cache_tpm?: number;
+  avg_non_cache_tpm?: number;
   latest_rpm: number;
   avg_rpm: number;
   active_sessions: number;
   output: number;
+  total_tokens?: number;
+  non_cache_tokens?: number;
   requests: number;
   last_seen_at?: number;
 }
@@ -37,9 +53,14 @@ export interface LiveRateMachine {
 export interface LiveRateBreakdown {
   name: string;
   output: number;
+  total_tokens_supported?: boolean;
+  total_tokens?: number;
+  non_cache_tokens?: number;
   requests: number;
   tps: number;
   rpm: number;
+  total_tpm?: number;
+  non_cache_tpm?: number;
 }
 
 /** GET /api/v1/machines/live-rate response body (proto.LiveRateReport). */
@@ -51,14 +72,23 @@ export interface LiveRateReport {
   generated_at: number;
   state: LiveRateState;
   basis: LiveRateBasis;
+  total_tokens_supported?: boolean;
   latest_tps: number;
   avg_tps: number;
   tpm: number;
+  latest_total_tpm?: number;
+  avg_total_tpm?: number;
+  latest_non_cache_tpm?: number;
+  avg_non_cache_tpm?: number;
+  latest_cache_hit_rate?: number | null;
   latest_rpm: number;
   avg_rpm: number;
   active_sessions: number;
   points: number[];
   rpm_points: number[];
+  total_tpm_points?: number[];
+  non_cache_tpm_points?: number[];
+  cache_hit_points?: (number | null)[];
   sessions: number[];
   machines: LiveRateMachine[];
   models: LiveRateBreakdown[];
@@ -76,6 +106,8 @@ export interface LiveRateOptions extends LiveRateFilterOptions {
   enabled?: boolean;
   /** Poll interval in milliseconds while visible (defaults to 5 s, matching node 5 s buckets). */
   pollMs?: number;
+  /** Owning manager for a machine-scoped read (undefined: default manager when `machine` is set, or the shown assistant for fleet reads). */
+  manager?: string;
 }
 
 export interface LiveRateResult {
@@ -101,10 +133,15 @@ export function liveRatePath(options: LiveRateFilterOptions = {}): string {
 
 /** Normalizes nullable slices returned from Go JSON encoding so callers always get arrays. */
 export function normalizeLiveRateReport(raw: LiveRateReport): LiveRateReport {
+  const totalSupported = Boolean(raw.total_tokens_supported);
   return {
     ...raw,
+    total_tokens_supported: totalSupported,
     points: Array.isArray(raw.points) ? raw.points : [],
     rpm_points: Array.isArray(raw.rpm_points) ? raw.rpm_points : [],
+    total_tpm_points: Array.isArray(raw.total_tpm_points) ? raw.total_tpm_points : totalSupported ? [] : undefined,
+    non_cache_tpm_points: Array.isArray(raw.non_cache_tpm_points) ? raw.non_cache_tpm_points : totalSupported ? [] : undefined,
+    cache_hit_points: Array.isArray(raw.cache_hit_points) ? raw.cache_hit_points : totalSupported ? [] : undefined,
     sessions: Array.isArray(raw.sessions) ? raw.sessions : [],
     machines: Array.isArray(raw.machines) ? raw.machines : [],
     models: Array.isArray(raw.models) ? raw.models : [],
@@ -115,6 +152,11 @@ export function normalizeLiveRateReport(raw: LiveRateReport): LiveRateReport {
 /** True when at least one machine in the report has sent live-rate telemetry. */
 export function hasLiveRateSupport(report: LiveRateReport | null): boolean {
   return Boolean(report && report.machines.some((m) => m.supported));
+}
+
+/** True when the report carries full-token rolling TPM telemetry (at least one upgraded node). */
+export function hasLiveTotalTokensSupport(report: LiveRateReport | null): boolean {
+  return Boolean(report?.total_tokens_supported);
 }
 
 /** True when a specific machine is online, supports live rate, and is currently active. */
@@ -129,6 +171,13 @@ export function formatTps(tps: number | undefined): string {
   if (tps < 10) return Number(tps.toFixed(1)).toString();
   if (tps < 1000) return String(Math.round(tps));
   return formatTokens(Math.round(tps));
+}
+
+/** Formats tokens per minute using the canonical token formatter ("0", "218K", "4.14M"). */
+export function formatTpm(tpm: number | undefined): string {
+  if (tpm === undefined || !Number.isFinite(tpm)) return "—";
+  if (tpm <= 0) return "0";
+  return formatTokens(Math.round(tpm));
 }
 
 /** Formats approximate requests per minute concisely ("0", "0.5", "3", "42", "1.2K"). */
@@ -150,12 +199,23 @@ export function formatRateAxis(v: number): string {
 
 /** Polls GET /api/v1/machines/live-rate while visible, gated on the hub's `machines_live_rate` feature flag. */
 export function useLiveRate(options: LiveRateOptions = {}): LiveRateResult {
-  const { window = "3m", machine = null, model = null, launcher = null, enabled = true, pollMs = 5_000 } = options;
+  const { window = "3m", machine = null, manager, model = null, launcher = null, enabled = true, pollMs = 5_000 } = options;
   const featureEnabled = useStore((st) => st.features.includes(LIVE_RATE_FEATURE));
+  const storeMachineManager = useStore((st) => (machine ? st.machines?.find((m) => m.id === machine)?.manager : undefined));
+  const shown = useShownManager();
+  // Subscribe to chosen and roster-default changes so request headers stay current even if targetManager stays fixed.
+  useChosenManager();
+  const knownDefault = useKnownDefault();
+  const defaultMgr = knownDefault || defaultManager();
+  const explicitOwner = Boolean(machine || manager !== undefined);
+  const resolvedOwner = manager ?? storeMachineManager;
+  const targetManager = explicitOwner ? (resolvedOwner || defaultMgr) : shown;
+  const headers = explicitOwner ? ownerHeaders(resolvedOwner) : currentHeaders();
+  const managerHeader = headers?.[MANAGER_HEADER] ?? "";
   const active = featureEnabled && enabled;
-  // Reset accepted data when machine/model/launcher scope changes, while keeping the previous window's
-  // frame visible during a 3m/10m/30m switch so the chart updates smoothly without flashing blank.
-  const scope = JSON.stringify([machine, model, launcher]);
+  // Reset accepted data when target manager or machine/model/launcher scope changes, while keeping the previous
+  // window's frame visible during a 3m/10m/30m switch so the chart updates smoothly without flashing blank.
+  const scope = JSON.stringify([targetManager, machine, model, launcher]);
   const [accepted, setAccepted] = useState<{ scope: string; report: LiveRateReport } | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -172,6 +232,7 @@ export function useLiveRate(options: LiveRateOptions = {}): LiveRateResult {
       stopPoll = undefined;
     };
     const path = liveRatePath({ window, machine, model, launcher });
+    const reqHeaders = managerHeader ? { [MANAGER_HEADER]: managerHeader } : undefined;
 
     const load = async () => {
       if (dead || gone || isAppTooOld()) {
@@ -184,7 +245,10 @@ export function useLiveRate(options: LiveRateOptions = {}): LiveRateResult {
       const isCurrent = () => !dead && ctrl === request && !request.signal.aborted;
       setLoading(true);
       try {
-        const res = await api<LiveRateReport>(path, { signal: request.signal });
+        const res = await api<LiveRateReport>(
+          path,
+          reqHeaders ? { signal: request.signal, headers: reqHeaders } : { signal: request.signal },
+        );
         if (!isCurrent() || !res || typeof res !== "object") return;
         setAccepted({ scope, report: normalizeLiveRateReport(res) });
       } catch (e) {
@@ -210,7 +274,7 @@ export function useLiveRate(options: LiveRateOptions = {}): LiveRateResult {
       offCompat();
       stopPoll?.();
     };
-  }, [active, window, machine, model, launcher, scope, pollMs]);
+  }, [active, window, machine, model, launcher, scope, pollMs, managerHeader]);
 
   const report = active && accepted?.scope === scope ? accepted.report : null;
   return {

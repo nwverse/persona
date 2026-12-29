@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import Persona
 import PersonaWire
@@ -43,6 +44,33 @@ import PersonaWire
     }
 
     // MARK: What the hub sends
+
+    @Test func findingScopeIsNotClampedBeforeExpansion() throws {
+        let ids = (0..<30).map { String(format: "finding%041d", $0) }
+        let label = String(repeating: "Long label ", count: 15)
+        let notice = "Scope: " + ids.joined(separator: ", ")
+        let json = #"""
+        {"outcome":"decide","asked_at":"\#(asked)","question":"Choose\n\n\#(notice)",
+         "options":[{"label":"\#(label)","leads_to":"\#(notice)\nStop","finding_drop_notice":"\#(notice)",
+         "drops_findings":\#(String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)),
+         "execution_permission":{"mode":"auto","source":"agent","allowed_modes":[]}},{"label":"Keep"}]}
+        """#
+        let ask = try #require(try todo(json).openAsk)
+        let option = try #require(ask.decisionOptions.first)
+        #expect(option.label == label)
+        #expect(option.dropsFindings == ids)
+        #expect(option.executionPermission != nil)
+        #expect(option.effect == "Stop")
+        #expect(ask.structuredQuestion == "Choose")
+
+        func height(_ count: Int) -> CGFloat {
+            var options = ask.decisionOptions
+            options[0].dropsFindings = Array(ids.prefix(count))
+            let row = DecisionRowTextBody(ask: ask, options: options).dynamicTypeSize(.xxxLarge)
+            return UIHostingController(rootView: row).sizeThatFits(in: CGSize(width: 240, height: CGFloat.greatestFiniteMagnitude)).height
+        }
+        #expect(height(30) > height(29))
+    }
 
     @Test func decodesTheDecisionsOwnFields() throws {
         let ask = try #require(try todo(decision()).openAsk)
@@ -386,5 +414,28 @@ import PersonaWire
             waiting?.resume()
             waiting = nil
         }
+    }
+
+    /// Ordinary decision cards project `ask.visualEvidence` through the shared `ToVerifyPresentation` pipeline
+    /// and omit the section when visual evidence is absent or empty (#38512).
+    @Test func ordinaryDecisionRowProjectsVisualEvidenceWhenPresentAndOmitsWhenAbsent() throws {
+        let askWithVisualJSON = #"""
+        {"outcome":"decide","verdict":"Approve updated screen?","recommend":"Approve","asked_at":"\#(asked)",
+         "question":"Approve updated screen?","why_owner":"priority",
+         "options":[{"label":"Approve"},{"label":"Revise"}],
+         "visual_evidence":{"screenshots":[{"label":"Updated screen","image_url":"/api/v1/todos/todo_release/images/decision-2026-11-10T09:00:00Z-0"}],
+         "metrics":[{"metric":"Latency","before":"300ms","after":"180ms","delta":"-40%","status":"improved"}]}}
+        """#
+        let withEvidence = try todo(askWithVisualJSON)
+        let askWithEvidence = try #require(withEvidence.openAsk)
+        #expect(askWithEvidence.visualEvidence?.hasAny == true)
+        let summary = try #require(ToVerifyPresentation.visualEvidence(todo: withEvidence, ask: askWithEvidence))
+        #expect(summary.readyImages.count == 1)
+        #expect(summary.metrics.count == 1)
+
+        let withoutEvidence = try todo(decision())
+        let askWithoutEvidence = try #require(withoutEvidence.openAsk)
+        #expect(askWithoutEvidence.visualEvidence == nil)
+        #expect(ToVerifyPresentation.visualEvidence(todo: withoutEvidence, ask: askWithoutEvidence) == nil)
     }
 }

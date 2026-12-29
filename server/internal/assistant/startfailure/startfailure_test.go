@@ -50,7 +50,7 @@ func TestCodedPrefersThePlanTasksCode(t *testing.T) {
 
 // Retry is offered for a failed start from a conversation whose code a plain retry can get past.
 func TestRetryHelpsOnlyWhereItCan(t *testing.T) {
-	for _, code := range []string{DirectoryMissing, proto.CodeClaudeNotLoggedIn, proto.CodeCodexNotLoggedIn, proto.CodeLauncherMissing} {
+	for _, code := range []string{DirectoryMissing, proto.CodeDirectoryUnavailable, proto.CodeDirectoryUntypable, proto.CodeClaudeNotLoggedIn, proto.CodeCodexNotLoggedIn, proto.CodeLauncherMissing} {
 		if RetryHelps(true, true, code) {
 			t.Errorf("%s offers Retry", code)
 		}
@@ -227,5 +227,17 @@ func TestAdmissionQueueClaimRecoverableAndExpiry(t *testing.T) {
 	}
 	if AdmissionQueueClaimRecoverable(true, false, true) {
 		t.Fatal("no-replay queue claim must remain untouched")
+	}
+}
+
+func TestIndependentRetryLeavesPromptsAndSignInToOwner(t *testing.T) {
+	for _, code := range []string{proto.CodeAgentStartStalled, proto.CodeShellWaiting, proto.CodeLauncherMissing, proto.CodeCodexNotLoggedIn, proto.CodeAgyNotLoggedIn,
+		proto.CodeCodexInvalidConfigModel, proto.CodeModelNotOffered, proto.CodeLauncherIncompatible, proto.TurnErrorModelRoute, "readonly_unsupported", "bad_request", "cancelled", "newer_peer_refusal", ""} {
+		if ReviewerCanRetry(code, nil) {
+			t.Errorf("reviewer may repeat %q", code)
+		}
+	}
+	if ReviewerCanRetry("temporarily_unavailable", map[string]string{"reason": "hooks_review"}) || !ReviewerCanRetry("temporarily_unavailable", nil) || !ReviewerCanRetry(proto.TurnErrorUpstreamUnavailable, nil) {
+		t.Fatal("the review boundary lost the distinction between a prompt and a transient failure")
 	}
 }

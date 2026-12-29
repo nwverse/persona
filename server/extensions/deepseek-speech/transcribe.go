@@ -53,7 +53,7 @@ func (pl *Plugin) serveTranscriptionInfo(w http.ResponseWriter, r *http.Request)
 		Protocol: wire.TranscriptionProtocol,
 		Features: []string{wire.TranscriptionLive, wire.TranscriptionReplay},
 	}
-	if strings.TrimSpace(pl.key) == "" {
+	if strings.TrimSpace(pl.snapshot().key) == "" {
 		info.Setup = setupKey
 	}
 	writeJSON(w, http.StatusOK, info)
@@ -63,7 +63,7 @@ func (pl *Plugin) serveTranscriptionWS(w http.ResponseWriter, r *http.Request) {
 	if !pl.transcriptionCaller(w, r) {
 		return
 	}
-	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	c, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
@@ -84,7 +84,6 @@ func (pl *Plugin) serveTranscriptionWS(w http.ResponseWriter, r *http.Request) {
 type inMsg struct {
 	text []byte
 	bin  []byte
-	err  error
 }
 
 type refSegment struct {
@@ -170,10 +169,10 @@ func (j *transcriptionJob) readLoop() {
 	for {
 		typ, b, err := j.c.Read(j.ctx)
 		if err != nil {
-			select {
-			case j.in <- inMsg{err: err}:
-			case <-j.ctx.Done():
+			if j.ctx.Err() == nil && !j.fatalSent.Load() {
+				j.logf("the manager closed the job (%s)", closeWhy(err))
 			}
+			j.cancel()
 			return
 		}
 		m := inMsg{text: b}
@@ -205,10 +204,6 @@ func (j *transcriptionJob) run() {
 	for {
 		select {
 		case m := <-j.in:
-			if m.err != nil {
-				j.logf("the manager closed the job (%s)", closeWhy(m.err))
-				return
-			}
 			if m.bin != nil {
 				if j.started && !j.ended {
 					j.onAudio(m.bin)
@@ -243,6 +238,10 @@ func closeWhy(err error) string {
 
 func (j *transcriptionJob) onFrame(raw []byte) {
 	var f wire.TranscriptionFrame
+	if err := validateFrameJSON(raw); err != nil {
+		j.sendFatal(wire.TEBadFrame, "a text frame that is not a single JSON object")
+		return
+	}
 	if err := json.Unmarshal(raw, &f); err != nil {
 		j.sendFatal(wire.TEBadFrame, "a text frame that is not JSON")
 		return
@@ -293,13 +292,14 @@ func (j *transcriptionJob) onStart(f wire.TranscriptionFrame) {
 	if f.Mode == wire.TranscriptionReplay {
 		j.mode = wire.TranscriptionReplay
 	}
-	if strings.TrimSpace(j.pl.key) == "" {
+	snap := j.pl.snapshot()
+	if strings.TrimSpace(snap.key) == "" || !validSecret(snap.key) {
 		j.sendFatal(wire.TENoUpstream, "no DeepSeek API key is configured")
 		return
 	}
 	j.endpoint = deepSeekASRURL
-	j.vadSilenceSamples = durationToSamples(j.pl.form.vadSilence())
-	j.liveWindowSamples = durationToSamples(j.pl.form.liveWindow())
+	j.vadSilenceSamples = durationToSamples(snap.form.vadSilence())
+	j.liveWindowSamples = durationToSamples(snap.form.liveWindow())
 	j.preRollBytes = int(durationToSamples(preRollDuration)) * 2
 
 	at := 0.0
@@ -374,24 +374,36 @@ func (j *transcriptionJob) onAudio(raw []byte) {
 	}
 }
 
+func (j *transcriptionJob) trimLiveSilence() {
+	if len(j.buf) > j.preRollBytes {
+		drop := (len(j.buf) - j.preRollBytes) &^ 1
+		j.buf = append(j.buf[:0:0], j.buf[drop:]...)
+		j.bufStart += int64(drop / 2)
+	}
+	if j.inPos-j.lastAck >= ackEverySamples {
+		j.lastAck = j.inPos
+		j.enqueue(workItem{kind: workAck, at: samplesToSec(j.inPos)})
+	}
+}
+
 func (j *transcriptionJob) stepLive(quietSamples int64) {
 	if j.vad.utterSpeech == 0 {
 		// Pure silence before speech onset: retain only preRollBytes so ASR never
 		// receives long silent stretches and live ack keeps advancing.
-		if len(j.buf) > j.preRollBytes {
-			drop := (len(j.buf) - j.preRollBytes) &^ 1
-			j.buf = append(j.buf[:0:0], j.buf[drop:]...)
-			j.bufStart += int64(drop / 2)
-		}
-		if j.inPos-j.lastAck >= ackEverySamples {
-			j.lastAck = j.inPos
-			j.enqueue(workItem{kind: workAck, at: samplesToSec(j.inPos)})
-		}
+		j.trimLiveSilence()
+		return
+	}
+
+	minSpeechSamples := durationToSamples(minLiveSpeech)
+	if j.vad.utterSpeech < minSpeechSamples && quietSamples >= j.vadSilenceSamples {
+		// Brief non-speech transient (click/tap/cough) followed by a full pause:
+		// discard it instead of buffering silence until live_window_s expires.
+		j.vad.clearUtterance()
+		j.trimLiveSilence()
 		return
 	}
 
 	bufSamples := int64(len(j.buf) / 2)
-	minSpeechSamples := durationToSamples(minLiveSpeech)
 	shouldSplit := bufSamples >= j.liveWindowSamples ||
 		(j.vad.utterSpeech >= minSpeechSamples && quietSamples >= j.vadSilenceSamples)
 	if shouldSplit {
@@ -521,22 +533,27 @@ func (j *transcriptionJob) worker() {
 
 		case workChunk:
 			hasRefs := len(item.refs) > 0
-			res, lat, err := j.transcribeWithRetries(item.pcm, item.from, hasRefs)
+			snap := j.pl.snapshot()
+			print := fingerprint(snap.key, snap.form)
+			res, lat, err := j.transcribeChunk(snap, item.pcm, item.from, hasRefs)
 			if err != nil {
-				j.pl.board.set(serviceASR, err, 0, sourceUse)
+				if j.ctx.Err() != nil {
+					return
+				}
+				j.pl.board.recordIfCurrent(print, serviceASR, err, 0, sourceUse)
 				consecFails++
 				code := transcriptionCode(err)
 				if !isTransient(err) || consecFails >= maxConsecFails {
-					j.sendFatal(code, err.Error())
+					j.sendFatal(code, j.pl.clientMessage(err))
 					return
 				}
 				if !j.live() {
 					if hasRefs {
-						j.sendFatal(code, err.Error())
+						j.sendFatal(code, j.pl.clientMessage(err))
 						return
 					}
 					// Extension replay job: record a gap and continue unless maxConsecFails hit.
-					_ = j.send(wire.TranscriptionFrame{Type: wire.TFWarning, Code: code, Message: err.Error()})
+					_ = j.send(wire.TranscriptionFrame{Type: wire.TFWarning, Code: code, Message: j.pl.clientMessage(err)})
 					_ = j.send(wire.TranscriptionFrame{
 						Type: wire.TFWindow,
 						From: wire.F(item.from),
@@ -547,10 +564,10 @@ func (j *transcriptionJob) worker() {
 					continue
 				}
 				if succeeded == 0 {
-					j.sendFatal(code, err.Error())
+					j.sendFatal(code, j.pl.clientMessage(err))
 					return
 				}
-				_ = j.send(wire.TranscriptionFrame{Type: wire.TFWarning, Code: code, Message: err.Error()})
+				_ = j.send(wire.TranscriptionFrame{Type: wire.TFWarning, Code: code, Message: j.pl.clientMessage(err)})
 				_ = j.send(wire.TranscriptionFrame{Type: wire.TFAck, At: wire.F(item.to)})
 				continue
 			}
@@ -560,7 +577,7 @@ func (j *transcriptionJob) worker() {
 			sessions++
 			totalSeconds += res.duration
 			if sessions == 1 {
-				j.pl.board.set(serviceASR, nil, lat, sourceUse)
+				j.pl.board.recordIfCurrent(print, serviceASR, nil, lat, sourceUse)
 			}
 			for _, seg := range res.sentences {
 				_ = j.send(wire.TranscriptionFrame{
@@ -597,6 +614,10 @@ func (j *transcriptionJob) worker() {
 }
 
 func (j *transcriptionJob) transcribeWithRetries(pcm []byte, chunkStart float64, hasRefs bool) (sttResult, time.Duration, error) {
+	return j.transcribeChunk(j.pl.snapshot(), pcm, chunkStart, hasRefs)
+}
+
+func (j *transcriptionJob) transcribeChunk(snap configSnapshot, pcm []byte, chunkStart float64, hasRefs bool) (sttResult, time.Duration, error) {
 	maxTries := 2
 	if !j.live() && !hasRefs {
 		maxTries = replayGapTries
@@ -617,7 +638,7 @@ func (j *transcriptionJob) transcribeWithRetries(pcm []byte, chunkStart float64,
 		}
 		began := time.Now()
 		callCtx, cancel := context.WithTimeout(j.ctx, chunkTimeout)
-		res, err := transcribeWAV(callCtx, j.pl.client, j.endpoint, j.pl.key, pcm, chunkStart)
+		res, err := transcribeWAV(callCtx, snap.client, j.endpoint, snap.key, pcm, chunkStart)
 		cancel()
 		if err == nil {
 			return res, time.Since(began), nil

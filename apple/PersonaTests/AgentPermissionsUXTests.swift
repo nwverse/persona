@@ -58,6 +58,35 @@ import PersonaWire
         #expect(!readonlyChoice.fallback)
     }
 
+    /// Each unverified_cause says why the option can't be chosen and what to do instead, naming the launcher or the
+    /// computer it is about; "refresh" is left to a server that sends no cause, or one this build does not know.
+    @Test func blockedOfferSaysWhyAndWhatToDo() {
+        func copy(_ cause: OfferUnverifiedCause?, launcher: String? = "cc-wrap") -> (why: String, next: String?) {
+            AgentPermissionCopy.restriction(TodoExecutionPermission(launcher: launcher, reason: "unverified", unverifiedCause: cause), machine: "Build box")
+        }
+        let generic = copy(nil)
+        #expect(generic.next == nil)
+        #expect(copy(OfferUnverifiedCause(rawValue: "from_a_newer_server")).why == generic.why)
+        #expect(copy(.agentUnknown).why.contains("cc-wrap"))
+        #expect(copy(.agentUnknown, launcher: nil).why != copy(.agentUnknown).why)
+        #expect(copy(.computerOffline).why.contains("Build box"))
+        let causes = OfferUnverifiedCause.all
+        #expect(Set(causes.map { copy($0).why }).count == causes.count)
+        #expect(Set(causes.compactMap { copy($0).next }).count == causes.count)
+        #expect(!causes.contains { copy($0).why == generic.why })
+    }
+
+    /// A cause from a newer server is kept as it came: read as unknown, never as another one, and sent back unchanged.
+    @Test func unknownCauseIsKeptAsItCame() throws {
+        let sent = Data(#"{"reason":"unverified","unverified_cause":"from_a_newer_server"}"#.utf8)
+        let offer = try JSONDecoder().decode(TodoExecutionPermission.self, from: sent)
+        #expect(offer.unverifiedCause == .unknown("from_a_newer_server"))
+        let back = try JSONSerialization.jsonObject(with: JSONEncoder().encode(offer)) as? [String: Any]
+        #expect(back?["unverified_cause"] as? String == "from_a_newer_server")
+        let row = try JSONDecoder().decode(TaskPermissionPreview.self, from: sent)
+        #expect(row.unverifiedCause == .unknown("from_a_newer_server"))
+    }
+
     @Test func decisionAnswersSendsExecutionFieldsAndRefreshesOnPermissionChange() async throws {
         let hub = FakeHub()
         var bodies: [[String: Any]] = []
@@ -171,6 +200,41 @@ import PersonaWire
                                        startReadyOnly: true, api: hub.client)
         #expect(hitPermissionStart)
         #expect(result == .permissionChanged)
+    }
+
+    /// An unverified row the owner confirms on their own (owner_confirmable): only on the preview revision they saw, and
+    /// the start names it in confirm_unverified; a start with nothing confirmed leaves the key out for older hubs.
+    @Test func ownerConfirmationCountsOnlyItsRevisionAndIsSentWithTheStart() async throws {
+        let row = TaskPermissionPreview(requested: "bypassPermissions", source: "launcher", reason: "unverified",
+                                        ownerConfirmable: true, revision: "rev-1", machine: "m1", workspace: "/a",
+                                        launcher: "cc-wrap", host: "herdr", agent: "claude")
+        let choices = PlanChoices()
+        let review = PlanPermissionReview(permissions: [row], readyCount: 0, blockedCount: 1)
+        choices.ownerConfirmed[0] = "rev-1"
+        #expect(choices.confirmedRows(review) == [0])
+        choices.ownerConfirmed[0] = "rev-0"
+        #expect(choices.confirmedRows(review).isEmpty)
+        var plain = row
+        plain.ownerConfirmable = nil
+        choices.ownerConfirmed[0] = "rev-1"
+        #expect(choices.confirmedRows(PlanPermissionReview(permissions: [plain], readyCount: 0, blockedCount: 1)).isEmpty)
+
+        let plan = try JSON.decoder.decode(TaskPlan.self, from: Data("""
+        {"id":"p1","conversation":"c1","state":"pending",
+         "tasks":[{"title":"Clean up","prompt":"do a","machine":"m1","cwd":"/a","launcher":"cc-wrap"}]}
+        """.utf8))
+        let hub = FakeHub()
+        var bodies: [[String: Any]] = []
+        hub.on("POST", "/api/v1/task-plans/p1/permission-start") { req in
+            bodies.append((try? JSONSerialization.jsonObject(with: req.body ?? Data()) as? [String: Any]) ?? [:])
+            throw APIError(status: 409, message: "changed", fields: ["code": "permission_preview_changed"])
+        }
+        let store = TasksStore()
+        _ = await store.start(plan, permissions: [row], confirmUnverified: [0], api: hub.client)
+        _ = await store.start(plan, permissions: [row], api: hub.client)
+        #expect(bodies.count == 2)
+        #expect(bodies.first?["confirm_unverified"] as? [Int] == [0])
+        #expect(bodies.last?["confirm_unverified"] == nil)
     }
 
     @Test func agentPermissionsModelLoadsAndSavesSettings() async throws {

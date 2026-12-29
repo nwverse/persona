@@ -14,8 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// maxBatch is the bound these tests read manager.json with. The root passes its own (supervise_batch.go), and the
-// root's TestOwnConfigReadsWithTheSupervisionBatchBound pins that one.
+// maxBatch is the bound these tests read manager.json with. The root passes its own (supervise_batch.go); the external
+// TestOwnConfigReadsWithTheSupervisionBatchBound checks both config readers at that boundary.
 const maxBatch = 1440
 
 // The manager's manager.json goes over the hub's hello section by section; what it lacks keeps the hello's (an older
@@ -132,6 +132,26 @@ func TestOwnConfigKBProjectsExistingOnly(t *testing.T) {
 	h = c.Over(assistantwire.Hello{})
 	if h.KB == nil || h.KB.ProjectsExistingOnly {
 		t.Fatalf("expected KB.ProjectsExistingOnly=false when omitted, got %+v", h.KB)
+	}
+}
+
+func TestOwnConfigKBChatCompressionSwitch(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "manager.json")
+	for _, tc := range []struct {
+		body string
+		off  bool
+	}{{`{"kb":{"chat_compression_off":true}}`, true}, {`{"kb":{}}`, false}} {
+		if err := os.WriteFile(file, []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		conf, err := Read(file, maxBatch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		set := conf.Over(assistantwire.Hello{}).KB
+		if set == nil || set.Off || set.ReadOnly || set.ChatCompressionOff != tc.off {
+			t.Fatalf("KB settings for %s: %+v", tc.body, set)
+		}
 	}
 }
 

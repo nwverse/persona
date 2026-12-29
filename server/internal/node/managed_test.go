@@ -3,11 +3,13 @@ package node
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -240,10 +242,17 @@ func TestLauncherEnvEffort(t *testing.T) {
 		{Name: "p-override", Kind: "api", Model: "m1", Models: models, Effort: "high"},
 		{Name: "p-pinned", Kind: "api", Model: "m1", Models: models, Env: "CLAUDE_CODE_EFFORT_LEVEL=xhigh"},
 	})
-	// Default model effort
+	// The default model's effort is sent as per-model defaults and reaches the session model through launchEffort.
 	e1 := n.launcherEnv("p-default")
-	if e1["effort"] != "medium" {
-		t.Fatalf("p-default effort: %v, want medium", e1["effort"])
+	if e1["effort"] != nil {
+		t.Fatalf("p-default effort: %v, want no launcher-wide effort", e1["effort"])
+	}
+	defs, _ := e1["model_default_efforts"].(modelswitch.ModelEffortDefaults)
+	if defs["m1"] != "medium" {
+		t.Fatalf("p-default model_default_efforts: %v, want m1=medium", e1["model_default_efforts"])
+	}
+	if got := launchEffort("", defs, nil, "m1"); got != "medium" {
+		t.Fatalf("p-default launchEffort: %q, want medium", got)
 	}
 	for _, kv := range e1["env"].([]string) {
 		if strings.HasPrefix(kv, "CLAUDE_CODE_EFFORT_LEVEL=") {
@@ -276,35 +285,19 @@ func TestLauncherEnvEffort(t *testing.T) {
 	}
 }
 
-func TestLaunchArgsEffort(t *testing.T) {
-	// A start with --effort retains caller's effort and does not append provider's default
-	withEffort := launchArgv("claude", []string{"--effort", "max"}, nil, "medium", "", nil, "")
-	if !slices.Equal(withEffort, []string{"claude", "--effort", "max"}) {
-		t.Fatalf("with effort: got %v, want [claude --effort max]", withEffort)
+func TestManagedClaudeLaunchKeepsPromptFile(t *testing.T) {
+	path := `C:\Users\First Last\.persona\task-instructions\prompt.txt`
+	if runtime.GOOS == "windows" {
+		if _, err := interactiveShell(); err != nil {
+			t.Skip(err)
+		}
 	}
-
-	// A start with --effort=value retains caller's effort
-	withEffortEq := launchArgv("claude", []string{"--effort=max"}, nil, "medium", "", nil, "")
-	if !slices.Equal(withEffortEq, []string{"claude", "--effort=max"}) {
-		t.Fatalf("with effort=: got %v, want [claude --effort=max]", withEffortEq)
-	}
-
-	// A start with caller args containing --effort retains caller's effort
-	withCallerEffort := launchArgv("claude", []string{"--effort", "max"}, []string{"--model", "custom"}, "medium", "", nil, "")
-	if !slices.Equal(withCallerEffort, []string{"claude", "--model", "custom", "--effort", "max"}) {
-		t.Fatalf("with caller effort: got %v, want [claude --model custom --effort max]", withCallerEffort)
-	}
-
-	// A start without --effort receives provider's default level as --effort <level>
-	withoutEffort := launchArgv("claude", []string{"--permission-mode", "plan"}, nil, "medium", "", nil, "")
-	if !slices.Equal(withoutEffort, []string{"claude", "--effort", "medium", "--permission-mode", "plan"}) {
-		t.Fatalf("without effort: got %v, want [claude --effort medium --permission-mode plan]", withoutEffort)
-	}
-
-	// When launcher's own args already specify --effort, provider default is not appended
-	withLauncherArgEffort := launchArgv("claude", nil, []string{"--effort", "low"}, "medium", "", nil, "")
-	if !slices.Equal(withLauncherArgEffort, []string{"claude", "--effort", "low"}) {
-		t.Fatalf("with launcher arg effort: got %v, want [claude --effort low]", withLauncherArgEffort)
+	resp := launcherEnvResponse{Args: []string{"--append-system-prompt", "launcher prompt"}, Effort: "high"}
+	caller := []string{"-p", "--append-system-prompt-file", path}
+	got, err := resp.claudeArgs(caller, t.TempDir(), func(msg string) { t.Log(msg) })
+	want := append([]string{"claude", "--append-system-prompt", "launcher prompt", "--effort", "high"}, caller...)
+	if err != nil || len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
+		t.Fatalf("managed launch = %q, %v, want prefix %q", got, err, want)
 	}
 }
 
@@ -322,7 +315,8 @@ func TestLaunchArgsCodexGateway(t *testing.T) {
 	if want := []string{"codex", "-c", `model_provider="persona-launcher"`, "-c", `model_providers.persona-launcher={name="Persona launcher",base_url="http://127.0.0.1:9/v1",wire_api="responses"}`}; !slices.Equal(keyless, want) {
 		t.Fatalf("no key: got %v", keyless)
 	}
-	for _, own := range [][]string{{"-c", "model_provider=mine"}, {"--config=model_provider=\"mine\""}, {"-cmodel_provider=mine"}, {"-p", "work"}, {"-pwork"}, {"--profile=work"}, {"--oss"}} {
+	for _, own := range [][]string{{"-c", "model_provider=mine"}, {"--config=model_provider=\"mine\""}, {"-cmodel_provider=mine"}, {"-c=model_provider=mine"},
+		{"-c", "profile=work"}, {"--config", "profile=work"}, {"--config=profile=work"}, {"-cprofile=work"}, {"-c=profile=work"}, {"-p", "work"}, {"-pwork"}, {"--profile=work"}, {"--oss"}} {
 		if got := launchArgv("codex", own, nil, "", "", env, ""); !slices.Equal(got, append([]string{"codex"}, own...)) {
 			t.Fatalf("own provider %v: got %v", own, got)
 		}
@@ -353,9 +347,8 @@ func TestLaunchArgsCodexGateway(t *testing.T) {
 		t.Fatalf("no gateway with a catalog: got %v", got)
 	}
 	// The prompt after "--" is no option, and an option's value is not one either: the gateway still applies.
-	for _, prompt := range [][]string{{"--", "--oss"}, {"--", "-p"}, {"-m", "-p"}, {"exec", "--", "--profile=work"}} {
-		got := launchArgv("codex", prompt, nil, "", "", env, "")
-		if want := append(append([]string{"codex"}, provider...), prompt...); !slices.Equal(got, want) {
+	for _, prompt := range [][]string{{"--", "--oss"}, {"--", "-p"}, {"-m", "-p"}, {"exec", "--", "--profile=work"}, {"--", "-c", "profile=work"}, {"-c", "other=x"}} {
+		if got, want := launchArgv("codex", prompt, nil, "", "", env, ""), append(append([]string{"codex"}, provider...), prompt...); !slices.Equal(got, want) {
 			t.Fatalf("prompt %v: got %v", prompt, got)
 		}
 	}
@@ -369,5 +362,9 @@ func TestLaunchArgsCodexBeforePromptSeparator(t *testing.T) {
 	got = launchArgv("codex", nil, []string{"--", "--model", "prompt-word"}, "", "gpt-x", nil, "")
 	if want := []string{"codex", "-m", "gpt-x", "--", "--model", "prompt-word"}; !slices.Equal(got, want) {
 		t.Fatalf("prompt model text: got %v, want %v", got, want)
+	}
+	got = launchArgv("codex", []string{"-c", `mcp_servers.persona_reports.command="/bin/p"`, "--", "Inspect"}, []string{"--"}, "", "gpt-x", nil, "")
+	if want := []string{"codex", "-m", "gpt-x", "-c", `mcp_servers.persona_reports.command="/bin/p"`, "--", "Inspect"}; !slices.Equal(got, want) {
+		t.Fatalf("caller flags before managed separator: got %v, want %v", got, want)
 	}
 }

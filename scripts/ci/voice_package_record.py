@@ -3,10 +3,10 @@
 
 The official voice package (nwverse/persona-extensions, extensions/voice) is a port of server/internal/modules/voice
 pinned to a persona revision (its port.json `source`), published on its own cycle under exactly the version
-server/internal/modules/voice/official_package.json names at that revision. A hub runs its built-in voice in place of an
-installed official package older than the version its own record names (server/internal/extmgr/voice_standin.go), so
-the record must say which code each version is: its `digest` is the digest of the files the port takes from persona
-(covered() below, the same rule as official_package_test.go), and a change to those files raises its `version`.
+server/internal/modules/voice/official_package.json names at that revision. The record must say which code each version
+is: its `digest` is the digest of the files the port takes from persona (covered() below, the same rule as
+official_package_test.go), and a change to those files raises its `version`. The host no longer substitutes this module
+for an installed package; the record keeps the published port honest to the module code.
 
 This reads the merge as merge-pr.sh would make it, not the change's head: a change branched before the record existed,
 or one that keeps a stale digest, is held to the record main has. A change that touches neither the covered files nor
@@ -50,8 +50,11 @@ class CannotRun(Exception):
     pass
 
 
+NO_HOOKS = ("-c", "core.hooksPath=" + os.devnull)
+
+
 def git(root, *args, check=True):
-    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=120)
+    r = subprocess.run(["git", *NO_HOOKS, "-C", str(root), *args], capture_output=True, timeout=120)
     if check and r.returncode != 0:
         raise CannotRun(f"git {' '.join(args)}: {r.stderr.decode(errors='replace').strip()}")
     return r
@@ -134,8 +137,10 @@ def merged_tree(root, base, head):
         tree = Path(temp) / "tree"
         git(root, "worktree", "add", "-q", "--detach", str(tree), base)
         try:
-            merged = git(tree, "-c", "user.name=merge-pr", "-c", "user.email=merge-pr@example.com", "merge", "-q",
-                         "--no-edit", "--no-ff", head, check=False)
+            merged = git(tree, "-c", "user.name=merge-pr", "-c", "user.email=merge-pr@example.com",
+                         "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false",
+                         "-c", "merge.verifySignatures=false",
+                         "merge", "-q", "--no-edit", "--no-ff", "--no-verify", "--no-gpg-sign", head, check=False)
             if merged.returncode != 0:
                 if git(tree, "ls-files", "-u", check=False).stdout.strip():
                     raise Conflict()

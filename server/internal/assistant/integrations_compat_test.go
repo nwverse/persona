@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -126,7 +127,7 @@ func TestIntegrationsGALegacyClientKeepsChannelRouting(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("seed PUT: %d %s", rec.Code, rec.Body.String())
 	}
-	routeKey := channelGroupRouteKey("oc_keep_me")
+	routeKey := channelroute.GroupKey("oc_keep_me")
 	if !s.seedThreadBinding("examplechat", routeKey, "server", "c1") {
 		t.Fatal("failed to bind channel thread")
 	}
@@ -228,7 +229,7 @@ func TestIntegrationsGALegacyPluginThreadOnlyMatrix(t *testing.T) {
 			}
 
 			// /new in legacy thread resets only that thread binding without moving default channel target.
-			receive(json.RawMessage(`{"id":"leg_new","text":"/new","thread":"legacy:thread_42"}`))
+			receive(json.RawMessage(`{"id":"leg_new","owner":true,"text":"/new","thread":"legacy:thread_42"}`))
 			if boundThread(s, "legacy:thread_42") != "" {
 				t.Fatal("/new did not unbind legacy thread")
 			}

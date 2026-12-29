@@ -11,6 +11,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -90,7 +91,7 @@ func TestEarlierOccurrenceEndKeepsReplacementAnnouncement(t *testing.T) {
 	ft.s.chans.mu.Unlock()
 	ft.s.InteractionEnded(context.Background(), InteractionEnded{Interaction: first})
 	ft.s.chans.mu.Lock()
-	announced := ft.s.chans.announced[replacement.ID]
+	announced := ft.s.chans.mem.Announced(replacement.ID)
 	asks := len(ft.s.chans.st.Asks)
 	ft.s.chans.mu.Unlock()
 	if !announced {
@@ -109,7 +110,7 @@ func TestFeishuReplacementPostsAfterEarlierOccurrenceEnds(t *testing.T) {
 	replacement := first
 	replacement.CreatedAt = first.CreatedAt.Add(time.Second)
 	e.s.chans.mu.Lock()
-	e.s.chans.announced = map[string]bool{replacement.ID: true}
+	e.s.chans.mem.HoldAnnounced(replacement.ID)
 	e.s.chans.mu.Unlock()
 	e.s.InteractionEnded(context.Background(), InteractionEnded{Interaction: first})
 	e.s.postInteractionCard(context.Background(), replacement)
@@ -173,7 +174,7 @@ func TestChannelsCatchUpAnnouncesReplacementOccurrence(t *testing.T) {
 		return false
 	})
 	s.chans.mu.Lock()
-	s.chans.connected = true
+	s.chans.mem.CatchUp([]proto.Interaction{first}, nil)
 	s.chans.mu.Unlock()
 	f.hubCards = []proto.Interaction{replacement}
 	s.channelsCatchUp(context.Background())
@@ -212,12 +213,12 @@ func TestCatchUpCannotDowngradeNewerAnnouncement(t *testing.T) {
 		return false
 	})
 	s.chans.mu.Lock()
-	s.chans.connected = true
+	s.chans.mem.CatchUp([]proto.Interaction{replacement}, nil)
 	s.chans.mu.Unlock()
 	f.hubCards = []proto.Interaction{first} // a delayed reconnect snapshot
 	s.channelsCatchUp(context.Background())
 	s.chans.mu.Lock()
-	announcedAt := s.chans.announcedOccurrence[first.ID]
+	announcedAt := s.chans.mem.AnnouncedAt(first.ID)
 	s.chans.mu.Unlock()
 	if !announcedAt.Equal(replacement.CreatedAt) {
 		t.Fatalf("stale catch-up downgraded the live announcement: got %s want %s", announcedAt, replacement.CreatedAt)
@@ -246,8 +247,7 @@ func TestOlderInFlightPostCannotReplaceNewerLedger(t *testing.T) {
 	}()
 	<-entered
 	e.s.chans.mu.Lock()
-	e.s.chans.announced = map[string]bool{replacement.ID: true}
-	e.s.chans.announcedOccurrence = map[string]time.Time{replacement.ID: replacement.CreatedAt}
+	e.s.chans.mem.AcceptAnnouncement(replacement)
 	e.s.chans.mu.Unlock()
 	e.s.postInteractionCard(context.Background(), replacement)
 	postedReplacement, _ := chatCard(e.s, replacement.ID)
@@ -274,7 +274,7 @@ func TestEarlierAnnouncementCannotReplaceCurrentOccurrence(t *testing.T) {
 	ft.s.InteractionAnnounced(context.Background(), InteractionAnnounced{Interaction: replacement})
 	ft.s.InteractionAnnounced(context.Background(), InteractionAnnounced{Interaction: first})
 	ft.s.chans.mu.Lock()
-	announcedAt := ft.s.chans.announcedOccurrence[first.ID]
+	announcedAt := ft.s.chans.mem.AnnouncedAt(first.ID)
 	ft.s.chans.mu.Unlock()
 	if !announcedAt.Equal(replacement.CreatedAt) {
 		t.Fatalf("the older announcement replaced the current occurrence: got %s want %s", announcedAt, replacement.CreatedAt)
@@ -294,7 +294,7 @@ func TestEarlierTerminalCannotDowngradeCurrentEndMarker(t *testing.T) {
 	ft.s.InteractionEnded(context.Background(), InteractionEnded{Interaction: replacement})
 	ft.s.InteractionEnded(context.Background(), InteractionEnded{Interaction: first})
 	ft.s.chans.mu.Lock()
-	endedAt := ft.s.chans.endedOccurrence[first.ID]
+	endedAt := ft.s.chans.mem.EndedAt(first.ID)
 	ft.s.chans.mu.Unlock()
 	if !endedAt.Equal(replacement.CreatedAt) {
 		t.Fatalf("the older terminal event downgraded the end marker: got %s want %s", endedAt, replacement.CreatedAt)
@@ -377,9 +377,7 @@ func TestFeishuStaleCallbackCannotActOnReplacement(t *testing.T) {
 				first := proto.Interaction{ID: "ix_feishu_stale_callback", MachineID: "mac", SessionID: "s1",
 					Kind: proto.IxPermission, OutwardWrite: true, CanClarify: true, CreatedAt: time.Now().UTC()}
 				firstDone := startPreparedInteraction(t, ft, first, approvalops.Operation{})
-				ft.s.fleet.mu.Lock()
-				p := ft.s.fleet.interactions[first.ID]
-				ft.s.fleet.mu.Unlock()
+				p, _ := ft.s.fleet.cards.PinNamed(first.ID)
 
 				replacement := first
 				replacement.CreatedAt = first.CreatedAt.Add(time.Second)
@@ -402,21 +400,14 @@ func TestFeishuStaleCallbackCannotActOnReplacement(t *testing.T) {
 					if !replacementStarted.Load() {
 						return
 					}
-					ft.s.fleet.mu.Lock()
-					current := ft.s.fleet.interactions[first.ID]
-					ft.s.fleet.mu.Unlock()
-					if current != nil {
-						ft.s.endPrepared(current, "cancelled", "test cleanup")
-					}
+					cancelPrepared(ft.s, first.ID)
 				})
 				currentIsReplacement := func() bool {
-					ft.s.fleet.mu.Lock()
-					defer ft.s.fleet.mu.Unlock()
-					current := ft.s.fleet.interactions[first.ID]
-					return current != nil && current.ix.CreatedAt.Equal(replacement.CreatedAt)
+					current, ok := ft.s.fleet.cards.View(first.ID)
+					return ok && current.Ix().CreatedAt.Equal(replacement.CreatedAt)
 				}
 				if !swapAfterGet {
-					ft.s.endPrepared(p, "cancelled", "test replacement")
+					resolveFlow.End(resolvePortFor(ft.s), p, cardbook.NewEnding("cancelled", "", "test replacement"))
 					select {
 					case <-firstDone:
 					case <-time.After(5 * time.Second):
@@ -431,7 +422,7 @@ func TestFeishuStaleCallbackCannotActOnReplacement(t *testing.T) {
 				ft.f.answerAppBlocking(AppInteractions, assistantwire.InteractionsOwnerAction, func(json.RawMessage) (any, error) {
 					ownerActions.Add(1)
 					if swapAfterGet {
-						ft.s.endPrepared(p, "cancelled", "test replacement after get")
+						resolveFlow.End(resolvePortFor(ft.s), p, cardbook.NewEnding("cancelled", "", "test replacement after get"))
 						startReplacement()
 						if ownerActionPoll(t, 5*time.Second, currentIsReplacement) {
 							swapped.Store(true)

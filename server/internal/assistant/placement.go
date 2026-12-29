@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/loadadmit"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -56,6 +56,8 @@ type placement struct {
 	SchedulerReason      string                                  `json:"scheduler_reason,omitempty"`
 	SchedulerForceReason string                                  `json:"scheduler_force_reason,omitempty"`
 	SchedulerAt          time.Time                               `json:"scheduler_at,omitzero"`
+	startable            func(machine string) bool               // the computers the owner's Start card may place on (reviewPlanPermissions); nil: any
+	considered           []string                                // the reachable computers recommendPlanMachine's rules allowed, whatever their state
 }
 
 type placementCandidate struct {
@@ -397,7 +399,7 @@ func (s *Service) reportPlacement(ctx context.Context, p *placement, machine, la
 		p.hit(machine, "launcher_unhealthy", i18n.Args{"launcher": launcher, "kind": h.Kind})
 	}
 	if m, ok := s.devs.Summary(machine); ok && !m.Reachable {
-		p.hit(machine, "offline", nil)
+		p.hit(machine, placementrank.UnavailableHit(m.Online, m.StatusTimedOut), nil)
 	}
 	task := PlanTask{TodoID: p.TaskID, Machine: machine, Launcher: launcher}
 	if todo, ok := s.todoNow(p.TaskID); ok {
@@ -461,6 +463,14 @@ const (
 	placementPlan
 )
 
+// notePlacedPoolTask records that a pool task admitted just now owns its to-do: the pool's cap counts it from its claim
+// until the agent links, then through its to-do, and never counts it against another pool on the same launcher.
+func (s *Service) notePlacedPoolTask(ctx context.Context, t *PlanTask) {
+	if t.Pool != "" && t.TodoID != "" {
+		s.notePoolTodo(ctx, t.TodoID, t.Pool)
+	}
+}
+
 // placeStart applies the built-in group, machine and direction lines. Only a flexible
 // plan may score alternatives. Reports and approval previews never acquire a claim.
 func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementStage) (func(), error) {
@@ -471,8 +481,9 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 	direction := s.taskDirection(ctx, t)
 	launcher := s.models().StartLauncher(ctx, t.Launcher)
 	lim := s.withPoolLimit(ctx, s.limitsForAt(ctx, s.placementNow(), t.Machine, direction, t.Project, cfg).withLauncher(cfg, launcher), t.Pool, launcher)
+	lim.Workload = placementrank.TaskWorkload(t.PlacementConstraints)
 	if t.PlacementConstraints != nil {
-		lim.Workload = t.PlacementConstraints.Workload
+		lim.ResourceLock = t.PlacementConstraints.ResourceLock
 	}
 	spill := admissionline.SpillMode(cfg)
 	movable := t.canReroute() || spill != admissionline.SpillOff && loadadmit.Movable(t.MachinePolicy, t.machineLocalWorkspace()) && len(admissionline.DedicatedCapabilitiesFor(cfg, t.Machine, s.canonical)) == 0
@@ -487,11 +498,15 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 		if violation := s.machineViolation(ctx, t.Machine, lim); violation != nil {
 			return nil, s.admissionRefused(ctx, t, direction, launcher, violation)
 		}
+		if violation := s.resourceLockViolation(ctx, t.Machine, lim.ResourceLock); violation != nil {
+			return nil, s.admissionRefused(ctx, t, direction, launcher, violation)
+		}
 		return nil, nil
 	}
 	// Keep the decision and reservation atomic, including for an alternative selected by the read-only ranking.
-	release, violation := s.claimIfAllowed(ctx, t.Machine, direction, lim)
+	release, violation := s.claimWithMemoryReclaim(ctx, t.Machine, direction, lim)
 	if violation == nil {
+		s.notePlacedPoolTask(ctx, t)
 		return release, nil
 	}
 	if stage == placementPlan && movable && !admissionline.SharedLimit(violation) {
@@ -499,14 +514,12 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 			firstBlocked := ""
 			for _, ranked := range s.rankedAdmissionCandidates(placementrank.WithManifestConstraints(ctx, t.PlacementConstraints), from.ID, nil, lim.Workload) {
 				alt := ranked.d
-				if !t.canReroute() && s.isHubDevice(ctx, alt) {
-					continue // spill-only movement keeps the hub excluded; ordinary flexible fallback is unchanged
-				}
 				if !s.admissionRerouteCompatible(ctx, *t, from, alt, launcher) {
 					continue
 				}
 				altLimits := s.withPoolLimit(ctx, s.limitsForAt(ctx, s.placementNow(), alt.ID, direction, t.Project, cfg).withLauncher(cfg, launcher), t.Pool, launcher)
 				altLimits.Workload = lim.Workload
+				altLimits.ResourceLock = lim.ResourceLock
 				verdict, hasVerdict := s.currentPlacementMachineVerdict(alt.ID, s.placementNow())
 				var refused *i18n.Message
 				if hasVerdict && verdict.Level == placementMachineVerdictBlocked && t.placementForceReason() == "" {
@@ -517,9 +530,10 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 					}
 				} else {
 					var release func()
-					release, refused = s.claimIfAllowed(ctx, alt.ID, direction, altLimits)
+					release, refused = s.claimWithMemoryReclaim(ctx, alt.ID, direction, altLimits)
 					if refused == nil {
 						s.reroutePlanTask(ctx, t, from, alt, violation.Text(s.lang(ctx)))
+						s.notePlacedPoolTask(ctx, t)
 						return release, nil
 					}
 				}
@@ -642,9 +656,10 @@ func (s *Service) placePlanStart(ctx context.Context, t *PlanTask, own models.St
 		}
 	}
 	s.healthyPlace(ctx, t)
-	m, ok := s.machineByName(ctx, t.Machine)
-	if !ok {
-		return Device{}, fmt.Errorf("unknown machine %q", t.Machine)
+	inventory, err := s.deviceInventoryWithErr(ctx)
+	m, err := startfailure.PlacementTarget(inventory.Devices, t.Machine, err)
+	if err != nil {
+		return Device{}, err
 	}
 	// The last look, on the machine it will really start on (a retry, a remedy, a recovered start and a flexible task moved
 	// by the health check all pass here): a task leader never starts on a work-trust computer.
@@ -652,8 +667,8 @@ func (s *Service) placePlanStart(ctx context.Context, t *PlanTask, own models.St
 		return Device{}, i18n.Err("rpc-errors.agent_assistant_workspace")
 	}
 	if !m.Reachable {
-		placementOf(ctx).hit(m.ID, "offline", nil)
-		return Device{}, machineOffline(m.Name)
+		placementOf(ctx).hit(m.ID, placementrank.UnavailableHit(m.Online, m.StatusTimedOut), nil)
+		return Device{}, machineUnavailable(m)
 	}
 	if !lookedUp && s.placementVerdictsHeld() { // a verdict table arrived after the first check
 		if d, ok := s.machineByName(ctx, requested); ok && d.Reachable {
@@ -688,12 +703,13 @@ func (s *Service) placePlanStart(ctx context.Context, t *PlanTask, own models.St
 		t.admissionClaimMachine = t.Machine
 	}
 	if m.ID != t.Machine { // a flexible reroute inside the gate: every later step must use the machine it landed on
-		m, ok = s.machineByName(ctx, t.Machine)
-		if !ok {
-			return Device{}, fmt.Errorf("unknown machine %q", t.Machine)
+		inventory, err = s.deviceInventoryWithErr(ctx)
+		m, err = startfailure.PlacementTarget(inventory.Devices, t.Machine, err)
+		if err != nil {
+			return Device{}, err
 		}
 		if !m.Reachable {
-			return Device{}, machineOffline(m.Name)
+			return Device{}, machineUnavailable(m)
 		}
 		t.schedulerForceAudited = false
 	}

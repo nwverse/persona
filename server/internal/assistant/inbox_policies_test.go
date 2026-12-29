@@ -10,16 +10,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
-func groupItem(id, feed, sender string, tier string) *InboxItem {
-	return &InboxItem{ID: id, Source: "lark", Kind: KindGroup, Title: "示例项目群", Sender: "示例同事", Tier: tier, Reason: "模型的理由",
+func groupItem(id, feed, sender string, tier string) *record.InboxItem {
+	return &record.InboxItem{ID: id, Source: "lark", Kind: KindGroup, Title: "示例项目群", Sender: "示例同事", Tier: tier, Reason: "模型的理由",
 		Summary: "模型的摘要", Last: "2", TriagedAt: "2", Context: "示例同事：今天发版吗？", UpdatedAt: time.Now(),
 		Lark: &InboxLark{FeedID: feed, IsGroup: true, SenderID: sender}}
 }
 
-func setPolicyFor(t *testing.T, h *inboxHub, p InboxPolicy) InboxPolicy {
+func setPolicyFor(t *testing.T, h *inboxHub, p ledger.InboxPolicy) ledger.InboxPolicy {
 	t.Helper()
 	got, _, err := h.Service.setPolicy(context.Background(), p)
 	if err != nil {
@@ -31,22 +33,22 @@ func setPolicyFor(t *testing.T, h *inboxHub, p InboxPolicy) InboxPolicy {
 // The most specific policy wins: a sender's over its chat's; a policy of another source or value does not apply.
 func TestPolicyOfPrecedence(t *testing.T) {
 	h := muteHub(t)
-	it := groupItem("lark:f1:2", "f1", "u1", TierFYI)
-	setPolicyFor(t, h, InboxPolicy{Source: "lark", Tag: "chat", Value: "f1", Name: "示例项目群", Tier: TierNoise})
-	setPolicyFor(t, h, InboxPolicy{Source: "mail", Tag: "sender", Value: "u1", Tier: TierAction})
+	it := groupItem("lark:f1:2", "f1", "u1", record.TierFYI)
+	setPolicyFor(t, h, ledger.InboxPolicy{Source: "lark", Tag: "chat", Value: "f1", Name: "示例项目群", Tier: TierNoise})
+	setPolicyFor(t, h, ledger.InboxPolicy{Source: "mail", Tag: "sender", Value: "u1", Tier: record.TierAction})
 	b := &h.Service.inbox
-	b.mu.Lock()
-	if p := b.policyOf(it); p == nil || p.Tag != "chat" {
+	b.Hold()
+	if p := b.PolicyOfLocked(it); p == nil || p.Tag != "chat" {
 		t.Fatalf("chat policy: %+v", p)
 	}
-	b.mu.Unlock()
-	setPolicyFor(t, h, InboxPolicy{Source: "lark", Tag: "sender", Value: "u1", Name: "示例同事", Tier: TierAction, Twin: TwinFirst})
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if p := b.policyOf(it); p == nil || p.Tag != "sender" || b.policyTwin(it) != TwinFirst {
+	b.Release()
+	setPolicyFor(t, h, ledger.InboxPolicy{Source: "lark", Tag: "sender", Value: "u1", Name: "示例同事", Tier: record.TierAction, Twin: TwinFirst})
+	b.Hold()
+	defer b.Release()
+	if p := b.PolicyOfLocked(it); p == nil || p.Tag != "sender" || b.PolicyTwinLocked(it) != TwinFirst {
 		t.Fatalf("sender policy: %+v", p)
 	}
-	if p := b.policyOf(groupItem("x", "f2", "u2", TierFYI)); p != nil {
+	if p := b.PolicyOfLocked(groupItem("x", "f2", "u2", record.TierFYI)); p != nil {
 		t.Fatalf("another chat got %+v", p)
 	}
 }
@@ -57,15 +59,15 @@ func TestPolicyOfPrecedence(t *testing.T) {
 func TestPolicyFromAnItem(t *testing.T) {
 	h := muteHub(t)
 	ctx := context.Background()
-	a := groupItem("a", "f1", "u1", TierAction)
+	a := groupItem("a", "f1", "u1", record.TierAction)
 	a.Urgent = true
-	h.Service.inbox.items["a"] = a
-	handled := groupItem("h", "f1", "u3", TierAction)
-	handled.Agent = &InboxAgent{State: AgentRunning, SessionID: "s1"}
-	handled.Handling = &InboxHandling{Owner: HandlingOwner, State: HandlingWaiting}
-	h.Service.inbox.items["h"] = handled
-	other := groupItem("o", "f2", "u2", TierAction)
-	h.Service.inbox.items["o"] = other
+	h.Service.inbox.look().Items()["a"] = a
+	handled := groupItem("h", "f1", "u3", record.TierAction)
+	handled.Agent = &record.InboxAgent{State: record.AgentRunning, SessionID: "s1"}
+	handled.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting}
+	h.Service.inbox.look().Items()["h"] = handled
+	other := groupItem("o", "f2", "u2", record.TierAction)
+	h.Service.inbox.look().Items()["o"] = other
 	mux := h.routes()
 
 	for body, want := range map[string]int{
@@ -82,10 +84,10 @@ func TestPolicyFromAnItem(t *testing.T) {
 	if code != 200 || out["applied"] != float64(1) {
 		t.Fatalf("set: %d %v", code, out)
 	}
-	if a.Tier != TierFYI || a.Reason != "按你的规则：示例项目群" || a.Summary != "模型的摘要" || a.Urgent {
+	if a.Tier != record.TierFYI || a.Reason != "按你的规则：示例项目群" || a.Summary != "模型的摘要" || a.Urgent {
 		t.Fatalf("covered item: %+v", a)
 	}
-	if handled.Tier != TierAction || other.Tier != TierAction {
+	if handled.Tier != record.TierAction || other.Tier != record.TierAction {
 		t.Fatalf("handled %s, other %s", handled.Tier, other.Tier)
 	}
 	_, out = inboxCall(t, mux, "GET", "/api/v1/inbox/policies", "")
@@ -122,12 +124,18 @@ func TestPolicyFromAnItem(t *testing.T) {
 	if code, _ := inboxCall(t, mux, "PATCH", "/api/v1/inbox/policies/"+id, `{}`); code != 200 || len(h.Service.listedPolicies()) != 0 {
 		t.Fatalf("cleared: %d %v", code, h.Service.listedPolicies())
 	}
-	setPolicyFor(t, h, InboxPolicy{Source: "lark", Tag: "chat", Value: "f2", Name: "另一个群", Tier: TierFYI})
+	setPolicyFor(t, h, ledger.InboxPolicy{Source: "lark", Tag: "chat", Value: "f2", Name: "另一个群", Tier: record.TierFYI})
 	id = h.Service.listedPolicies()[0].ID
 	if code, _ := inboxCall(t, mux, "DELETE", "/api/v1/inbox/policies/"+id, ""); code != 200 || len(h.Service.listedPolicies()) != 0 {
 		t.Fatalf("delete: %d", code)
 	}
-	if other.Tier != TierFYI {
+	// The emptied list must serialize as [], not null (the rule slice is a non-nil empty slice after deletion).
+	if code, out := inboxCall(t, mux, "GET", "/api/v1/inbox/policies", ""); code != 200 {
+		t.Fatalf("list after delete: %d", code)
+	} else if got, ok := out["policies"].([]any); !ok || got == nil || len(got) != 0 {
+		t.Fatalf("empty policies list must be [], got %#v", out["policies"])
+	}
+	if other.Tier != record.TierFYI {
 		t.Fatalf("deleting changed the tier: %s", other.Tier)
 	}
 }
@@ -138,12 +146,12 @@ func TestPolicyOverridesTriage(t *testing.T) {
 	h, _ := admitHub(t, client)
 	it := groupItem("lark:f1:3", "f1", "u1", "")
 	it.Last, it.TriagedAt, it.Reason, it.Summary = "3", "", "", ""
-	h.Service.inbox.items[it.ID] = it
-	setPolicyFor(t, h, InboxPolicy{Source: "lark", Tag: "sender", Value: "u1", Name: "示例同事", Tier: TierAction})
+	h.Service.inbox.look().Items()[it.ID] = it
+	setPolicyFor(t, h, ledger.InboxPolicy{Source: "lark", Tag: "sender", Value: "u1", Name: "示例同事", Tier: record.TierAction})
 	if !h.Service.triageOne(context.Background(), it) {
 		t.Fatal("not triaged")
 	}
-	if it.Tier != TierAction || it.Summary != "示例同事问发版" || it.Reason != "按你的规则：示例同事" || it.TriagedAt != "3" {
+	if it.Tier != record.TierAction || it.Summary != "示例同事问发版" || it.Reason != "按你的规则：示例同事" || it.TriagedAt != "3" {
 		t.Fatalf("triaged: %+v", it)
 	}
 }
@@ -154,22 +162,22 @@ func TestPolicyTwin(t *testing.T) {
 	h := agentHub(t)
 	kept := actionItem("lark:f1:12", now)
 	kept.Source = "lark"
-	fyi := groupItem("lark:f2:2", "f2", "u2", TierFYI)
+	fyi := groupItem("lark:f2:2", "f2", "u2", record.TierFYI)
 	plain := actionItem("lark:f3:12", now.Add(time.Minute))
 	plain.Source, plain.Lark = "lark", &InboxLark{FeedID: "f3"}
-	for _, it := range []*InboxItem{kept, fyi, plain} {
-		h.Service.inbox.items[it.ID] = it
+	for _, it := range []*record.InboxItem{kept, fyi, plain} {
+		h.Service.inbox.look().Items()[it.ID] = it
 	}
-	setPolicyFor(t, h, InboxPolicy{Source: "lark", Tag: "chat", Value: "f1", Twin: TwinNever})
-	setPolicyFor(t, h, InboxPolicy{Source: "lark", Tag: "chat", Value: "f2", Twin: TwinFirst})
+	setPolicyFor(t, h, ledger.InboxPolicy{Source: "lark", Tag: "chat", Value: "f1", Twin: TwinNever})
+	setPolicyFor(t, h, ledger.InboxPolicy{Source: "lark", Tag: "chat", Value: "f2", Twin: TwinFirst})
 	got := h.Service.inbox.escalate(now.Add(-time.Hour), now)
 	if len(got) != 2 || kept.Agent != nil || fyi.Agent == nil || plain.Agent == nil {
 		t.Fatalf("escalated %d: kept %+v fyi %+v plain %+v", len(got), kept.Agent, fyi.Agent, plain.Agent)
 	}
-	queued := []*InboxItem{plain, fyi}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.sortQueued(queued)
-	h.Service.inbox.mu.Unlock()
+	queued := []*record.InboxItem{plain, fyi}
+	h.Service.inbox.Hold()
+	h.Service.inbox.SortQueuedLocked(queued)
+	h.Service.inbox.Release()
 	if queued[0] != fyi {
 		t.Fatalf("queue: %s first", queued[0].ID)
 	}
@@ -182,15 +190,15 @@ func TestPolicyPersistFailureRollsBack(t *testing.T) {
 	ctx := context.Background()
 	mux := h.routes()
 	it := mailItem("a", "shop@example.com", "Shop")
-	it.Tier, it.Reason, it.Last, it.TriagedAt = TierAction, "the model's reason", "1", "1"
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items["a"] = it
-	h.Service.inbox.mu.Unlock()
+	it.Tier, it.Reason, it.Last, it.TriagedAt = record.TierAction, "the model's reason", "1", "1"
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()["a"] = it
+	h.Service.inbox.Release()
 	before := stateOf(h, it)
-	policy := InboxPolicy{Source: "mail", Tag: connector.TagSender, Value: "shop@example.com", Name: "Shop", Tier: TierNoise}
+	policy := ledger.InboxPolicy{Source: "mail", Tag: connector.TagSender, Value: "shop@example.com", Name: "Shop", Tier: TierNoise}
 
 	st.failAll = true
-	if _, applied, err := h.Service.setPolicy(ctx, policy); !errors.Is(err, errInboxNotPersisted) || applied != 0 {
+	if _, applied, err := h.Service.setPolicy(ctx, policy); !errors.Is(err, ledger.ErrNotPersisted) || applied != 0 {
 		t.Fatalf("set with the rows failing: applied=%d err=%v", applied, err)
 	}
 	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/policies", `{"item_id":"a","tag":"sender","tier":"noise"}`); code != http.StatusInternalServerError {
@@ -210,13 +218,13 @@ func TestPolicyPersistFailureRollsBack(t *testing.T) {
 	st.imu.Lock()
 	raw := st.rows["a"]
 	st.imu.Unlock()
-	var row InboxItem
+	var row record.InboxItem
 	if err := json.Unmarshal(raw, &row); err != nil || row.Tier != TierNoise || !changedTo(h, "a") {
 		t.Fatalf("the retry did not write the tier: row %q err %v announced %v", row.Tier, err, changedTo(h, "a"))
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	tier := it.Tier
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	if tier != TierNoise || len(h.Service.listedPolicies()) != 1 {
 		t.Fatalf("after the retry: tier %s, policies %+v", tier, h.Service.listedPolicies())
 	}

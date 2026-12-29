@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import Persona
 import PersonaWire
@@ -45,6 +46,33 @@ struct ErrorReportsTests {
         q.write(report("kept"))
         let again = ErrorReportQueue(directory: dir, now: { now })
         #expect(again.pending().map(\.report.id) == ["kept"])
+    }
+
+    /// A page's report is written off the main thread, and is on disk once the call returns.
+    @MainActor @Test func aPagesReportIsWrittenOffTheMainThread() async {
+        let onMain = OSAllocatedUnfairLock(initialState: [Bool]())
+        let dir = URL.temporaryDirectory.appending(path: "error-reports-" + UUID().uuidString)
+        let at = now
+        let q = ErrorReportQueue(directory: dir, now: {
+            onMain.withLock { $0.append(Thread.isMainThread) } // asked for while the queue's files are pruned
+            return at
+        })
+        #expect(await q.writeInBackground(report("page")))
+        #expect(onMain.withLock { !$0.isEmpty && !$0.contains(true) })
+        #expect(ErrorReportQueue(directory: dir, now: { at }).pending().map(\.report.id) == ["page"])
+    }
+
+    /// What the crash handler wrote past the limit goes with the next write, not only with the next read.
+    @Test func theNextWritePrunesWhatTheCrashHandlerLeft() throws {
+        let (q, dir) = queue()
+        q.write(report("old", at: now.addingTimeInterval(-ErrorReportQueue.maxAge - 60)))
+        for i in 0..<(ErrorReportQueue.maxReports + 5) {
+            q.write(report(String(format: "r%02d", i), at: now.addingTimeInterval(Double(i - 100))))
+        }
+        #expect(q.writeAndPrune(report("last")))
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".json") }
+        #expect(files.count == ErrorReportQueue.maxReports)
+        #expect(files.contains { $0.hasSuffix("-last.json") } && !files.contains { $0.hasSuffix("-old.json") || $0.hasSuffix("-r05.json") })
     }
 
     // MARK: Gate
@@ -237,8 +265,14 @@ struct ErrorReportsTests {
         #expect(frames.last?.function == "f0" && frames.first?.function == "f99") // the throw, and how the thread got there
         #expect(frames.contains { $0.function == "f70" && $0.inApp == true })
         let left = frames.filter { $0.address == nil }
-        #expect(!left.isEmpty && left.allSatisfy { $0.inApp == false && $0.module == nil && $0.function?.hasSuffix(" frames left out>") == true })
-        #expect(frames.count - left.count + left.compactMap { leftOut($0.function) }.reduce(0, +) == 100)
+        // Typed locals, not one expression in the macro: it would not type-check in reasonable time (#40270).
+        let allLeftOut: Bool = left.allSatisfy { (frame: ExtensionErrorFrame) -> Bool in
+            frame.inApp == false && frame.module == nil && frame.function?.hasSuffix(" frames left out>") == true
+        }
+        #expect(!left.isEmpty && allLeftOut)
+        let leftOutCount: Int = left.compactMap { leftOut($0.function) }.reduce(0, +)
+        let counted: Int = frames.count - left.count + leftOutCount
+        #expect(counted == 100)
     }
 
     @Test func anExceptionsImagesAreThoseOfTheFramesSent() {

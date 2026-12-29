@@ -1,5 +1,6 @@
 import Foundation
 import MapKit
+import PersonalTodos
 import Testing
 @testable import Persona
 import PersonaWire
@@ -152,14 +153,6 @@ struct TasksTests {
         #expect(!Session.sameApartFromTicks(lead, leadChanged))
     }
 
-    /// A step's time reads in minutes and is drawn again often enough for them.
-    @Test func aStepSaysHowLongItHasGoneOn() {
-        let start = Date(timeIntervalSince1970: 1_793_755_213)
-        #expect(TaskClock.since(start, now: start.addingTimeInterval(20)) == "刚开始")
-        #expect(TaskClock.since(start, now: start.addingTimeInterval(7 * 60 + 5)) == "7 分钟")
-        #expect(TaskClock.tick <= 60)
-    }
-
     @Test func stateFollowsTheAgents() {
         let todo = TodoItem(id: "t", title: "t")
         #expect(TaskState(todo: todo, agents: []) == .notStarted)
@@ -187,6 +180,252 @@ struct TasksTests {
         #expect(TaskState.notStarted.isRemovable) // a start the hub never reported back on must not stay for good
         let plain = try decode(#"{"id":"todo_4","title":"手动的","done_at":"2026-11-04T10:00:05Z","agents":[]}"#, as: TodoItem.self)
         #expect(!plain.failedToStart && TaskState(todo: plain, agents: []) == .done)
+    }
+
+    @Test func followUpStartDiagnosticsKeepThePriorRoundHeadline() throws {
+        let detail = try decode(#"""
+        {"id":"todo_followup","title":"Read-only review","phase":"idle","idle":{"reason":"finished"},
+         "start_error":"readonly_unsupported: follow-up launch failed",
+         "start_failure":{"code":"readonly_unsupported","retry":true},"retry_with":["claude","codex"],
+         "agents":[{"machine_id":"box","session_id":"round-1"},
+                   {"machine_id":"box","session_id":"round-2","start_error":"readonly_unsupported"}]}
+        """#, as: TodoItem.self)
+        #expect(!detail.failedToStart)
+        #expect(TaskState(todo: detail, agents: [.idle]) == .followup)
+        #expect(detail.startError == "readonly_unsupported: follow-up launch failed")
+
+        var stopped = detail
+        stopped.coreIdle = CoreTaskIdle(reason: .stopped)
+        #expect(!stopped.failedToStart)
+        var working = detail
+        working.corePhase = "working"
+        working.coreIdle = nil
+        #expect(!working.failedToStart)
+
+        let narrow = try decode(#"""
+        {"id":"todo_followup","manager":"work","title":"Read-only review","phase":"idle","idle":{"reason":"finished"},
+         "updated_at":"2026-12-01T00:02:00Z"}
+        """#, as: TaskSummary.self).todo()
+        #expect(narrow.failedToStart == detail.failedToStart)
+        let merged = detail.mergingCoreSummary(narrow)
+        #expect(!merged.failedToStart)
+        #expect(merged.startError == detail.startError)
+    }
+
+    @Test func genuineInitialCoreStartFailureMatchesNarrowListAndDetail() throws {
+        let detail = try decode(#"""
+        {"id":"todo_initial","title":"Initial launch","phase":"idle","idle":{"reason":"start_failed"},
+         "failed_start_superseded":false,"done_at":"2026-12-01T00:01:00Z",
+         "start_error":"launcher_missing","agents":[]}
+        """#, as: TodoItem.self)
+        let narrow = try decode(#"""
+        {"id":"todo_initial","manager":"work","title":"Initial launch","phase":"idle","idle":{"reason":"start_failed"},
+         "failed_start_superseded":false,"done_at":"2026-12-01T00:01:00Z",
+         "updated_at":"2026-12-01T00:01:00Z"}
+        """#, as: TaskSummary.self).todo()
+        #expect(detail.failedToStart && narrow.failedToStart)
+        #expect(TaskState(todo: detail, agents: []) == .failed)
+        #expect(TaskState(todo: narrow, agents: []) == .failed)
+
+        var needsRetry = detail
+        needsRetry.corePhase = "needs_you"
+        needsRetry.coreIdle = nil
+        #expect(needsRetry.failedToStart)
+        let narrowRetry = try decode(#"""
+        {"id":"todo_initial","manager":"work","title":"Initial launch","phase":"needs_you","needs":{"kind":"retry"},
+         "updated_at":"2026-12-01T00:01:00Z"}
+        """#, as: TaskSummary.self).todo()
+        #expect(narrowRetry.failedToStart)
+        #expect(TaskState(todo: narrowRetry, agents: []) == .failed)
+    }
+
+    @Test func legacyFollowUpStartDiagnosticsDoNotOverwriteThePriorRound() throws {
+        let followUp = try decode(#"""
+        {"id":"todo_legacy","title":"Legacy review","phase":"preparing","start_error":"launcher_missing",
+         "done_at":"2026-12-01T00:03:00Z","created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:03:00Z",
+         "agents":[{"machine_id":"box","session_id":"round-1"},
+                   {"machine_id":"box","session_id":"round-2","start_error":"launcher_missing"}]}
+        """#, as: TodoItem.self)
+        #expect(!followUp.failedToStart)
+        #expect(!followUp.isDone)
+        #expect(TaskState(todo: followUp, agents: [.idle]) == .followup)
+        #expect(TaskState(todo: followUp, agents: [.working]) == .working)
+        #expect(TaskState(todo: followUp, agents: [.needsYou]) == .needsYou)
+        #expect(followUp.startError == "launcher_missing")
+
+        let views = [
+            TodoSummary(phase: .ready, section: .justFinished, reason: .finishedUnseen),
+            TodoSummary(phase: .working, section: .working, reason: .personaWorking),
+            TodoSummary(phase: .needsYou, section: .needsYou, reason: .agentAsks),
+        ]
+        for view in views {
+            #expect(TodoTriageLogic.agentsStatus(followUp, lookup: nil, view: view) != .failed)
+        }
+        let now = try #require(followUp.updatedAt)
+        let placed = TodoTriageLogic.triage(followUp, lookup: nil, now: now, view: views[1])
+        #expect(placed.section != .done && placed.rule != .closed)
+
+        let entry = DispatchedTasks.Entry(id: "todo_legacy", todoID: "todo_legacy", title: "Legacy review")
+        let handoff = DispatchHandoffCard.resolveUnstartedMeta(
+            entry: entry, todo: followUp, superseded: nil, startFailureCard: nil,
+            fallbackFailure: nil, sync: .init(loaded: true)
+        )
+        #expect(handoff == .agent(at: followUp.updatedAt, state: .followup, limit: false))
+
+        var initial = followUp
+        initial.id = "todo_legacy_initial"
+        initial.corePhase = "done"
+        let failedView = TodoSummary(phase: .working, section: .working, reason: .failedStart)
+        #expect(TodoTriageLogic.agentsStatus(initial, lookup: nil, view: failedView) == .failed)
+
+        let pureInitial = try decode(#"""
+        {"id":"todo_legacy_first","title":"Initial launch","start_error":"launcher_missing",
+         "agents":[{"machine_id":"box","session_id":"round-1","start_error":"launcher_missing"}]}
+        """#, as: TodoItem.self)
+        #expect(pureInitial.failedToStart)
+        #expect(TaskState(todo: pureInitial, agents: []) == .failed)
+    }
+
+    @Test func sessionStartErrorDoesNotCountAsPriorRound() throws {
+        let todo = try decode(#"""
+        {"id":"todo_session_initial","title":"Initial launch","start_error":"launcher_missing",
+         "agents":[{"machine_id":"box","session_id":"round-1"}]}
+        """#, as: TodoItem.self)
+        let session = try decode(#"""
+        {"machine_id":"box","session_id":"round-1","state":"offline","start_error":"launcher_missing"}
+        """#, as: Session.self)
+        let lookup = TodosLogic.makeSessionLookup([session])
+        let view = TodoSummary(phase: .working, section: .working, reason: .personaWorking)
+
+        #expect(TodosLogic.todoStatus(todo, lookup: lookup) == .failed)
+        #expect(TodosLogic.todoStatus(todo, lookup: lookup, view: view) == .failed)
+        #expect(TodoTriageLogic.agentsStatus(todo, lookup: lookup, view: view) == .failed)
+        #expect(TaskState(todo: todo, sessions: [session], view: view) == .failed)
+
+        var continued = todo
+        continued.agents.insert(.init(machineID: "box", sessionID: "prior"), at: 0)
+        let prior = try decode(#"{"machine_id":"box","session_id":"prior","state":"idle"}"#, as: Session.self)
+        let continuedLookup = TodosLogic.makeSessionLookup([prior, session])
+        #expect(TodosLogic.todoStatus(continued, lookup: continuedLookup, view: view) == .followup)
+    }
+
+    @Test func supersededInitialCoreStartFailureStaysCalmWithoutItsCover() throws {
+        let detail = try decode(#"""
+        {"id":"todo_superseded_initial","title":"Initial launch","phase":"idle","idle":{"reason":"start_failed"},
+         "failed_start_superseded":true,"done_at":"2026-12-01T00:01:00Z",
+         "updated_at":"2026-12-01T00:01:00Z","start_error":"launcher_missing","agents":[]}
+        """#, as: TodoItem.self)
+        let narrow = try decode(#"""
+        {"id":"todo_superseded_initial","manager":"work","title":"Initial launch","phase":"idle","idle":{"reason":"start_failed"},
+         "failed_start_superseded":true,"done_at":"2026-12-01T00:01:00Z",
+         "updated_at":"2026-12-01T00:01:00Z"}
+        """#, as: TaskSummary.self).todo()
+        let merged = detail.mergingCoreSummary(narrow)
+        let now = try #require(merged.doneAt)
+        let superseded = TodoTriageLogic.supersededFailedStarts([merged], now: now)
+        let triage = TodoTriageLogic.triage(merged, lookup: nil, now: now)
+
+        #expect(merged.startError == "launcher_missing" && merged.failedStartSuperseded == true)
+        #expect(TodosLogic.todoStatus(merged) == .done)
+        #expect(triage.section == .done && triage.rule == .superseded)
+        #expect(superseded.contains(merged.id))
+        #expect(TodoTriageLogic.supersededSummary(view: nil, superseded: superseded.contains(merged.id)) != nil)
+        #expect(!TodoTriageLogic.checksAsOpen(merged, triage))
+    }
+
+    /// #42750: a supervision review or a later decision round can move `phase`/`ask_pending`/`needs.since` while
+    /// `updated_at` stays frozen. The old round's `ask` and review state must not be folded onto the new summary.
+    @Test func coreSummaryAdvancingToANewDecisionRoundDropsStaleAskAndSupervisionState() throws {
+        let previous = try decode(#"""
+        {"id":"t1","title":"Ship","phase":"needs_you","ask_pending":true,
+         "updated_at":"2026-12-01T00:06:00Z",
+         "needs":{"kind":"decision","since":"2026-12-01T00:35:22Z"},
+         "supervision":{"supervisor":"main","state":"needs_user","round":1,
+                       "reviews":[{"verdict":"needs_user","at":"2026-12-01T00:35:22Z"}]},
+         "ask":{"verdict":"Pick the rollout","asked_at":"2026-12-01T00:35:22Z",
+                "outcome":"decide","options":[{"label":"A"}]}}
+        """#, as: TodoItem.self)
+        let nextRound = try decode(#"""
+        {"id":"t1","manager":"work","title":"Ship","phase":"needs_you","ask_pending":true,
+         "updated_at":"2026-12-01T00:06:00Z",
+         "needs":{"kind":"decision","since":"2026-12-01T01:02:00Z"}}
+        """#, as: TaskSummary.self).todo()
+
+        let merged = previous.mergingCoreSummary(nextRound)
+
+        #expect(merged.ask == nil, "a later decision round must not keep the previous round's options")
+        #expect(merged.supervision?.state == "", "the stale needs_user review state must be cleared")
+        #expect(merged.supervision?.reviews.isEmpty == true)
+        #expect(merged.supervision?.supervisor == "main", "conversation routing identity is preserved")
+        #expect(merged.corePhase == "needs_you")
+        #expect(merged.askPending == true)
+        #expect(merged.coreNeeds?.since == "2026-12-01T01:02:00Z")
+    }
+
+    /// The first `working -> needs_you` transition (the Issue's live scenario): the pre-review supervision state is
+    /// stale even though `updated_at` never moved, so the new row must not keep it as an owner review.
+    @Test func coreSummaryEnteringNeedsYouClearsStaleSupervisionState() throws {
+        let working = try decode(#"""
+        {"id":"t1","title":"Ship","phase":"working",
+         "updated_at":"2026-12-01T00:06:00Z",
+         "supervision":{"supervisor":"main","state":"pending_review","round":1}}
+        """#, as: TodoItem.self)
+        let reviewed = try decode(#"""
+        {"id":"t1","manager":"work","title":"Ship","phase":"needs_you","ask_pending":true,
+         "updated_at":"2026-12-01T00:06:00Z",
+         "needs":{"kind":"decision","since":"2026-12-01T00:35:22Z"}}
+        """#, as: TaskSummary.self).todo()
+
+        let merged = working.mergingCoreSummary(reviewed)
+
+        #expect(merged.ask == nil)
+        #expect(merged.supervision?.state == "")
+        #expect(merged.supervision?.supervisor == "main")
+        #expect(merged.corePhase == "needs_you")
+        #expect(merged.askPending == true)
+    }
+
+    /// A refresh that repeats the same waiting round is not an advancement: the rich detail already loaded stays.
+    @Test func coreSummaryRepeatingTheSameWaitingRoundKeepsLoadedAskAndSupervision() throws {
+        let previous = try decode(#"""
+        {"id":"t1","title":"Ship","phase":"needs_you","ask_pending":true,
+         "updated_at":"2026-12-01T00:06:00Z",
+         "needs":{"kind":"decision","since":"2026-12-01T00:35:22Z"},
+         "supervision":{"supervisor":"main","state":"needs_user","round":1},
+         "ask":{"verdict":"Pick the rollout","asked_at":"2026-12-01T00:35:22Z",
+               "outcome":"decide","options":[{"label":"A"}]}}
+        """#, as: TodoItem.self)
+        let sameRound = try decode(#"""
+        {"id":"t1","manager":"work","title":"Ship","phase":"needs_you","ask_pending":true,
+         "updated_at":"2026-12-01T00:06:00Z",
+         "needs":{"kind":"decision","since":"2026-12-01T00:35:22Z"}}
+        """#, as: TaskSummary.self).todo()
+
+        let merged = previous.mergingCoreSummary(sameRound)
+
+        #expect(merged.ask?.verdict == "Pick the rollout")
+        #expect(merged.supervision?.state == "needs_user")
+    }
+
+    /// The first Core summary merged onto a legacy row preserves its supervision routing until the waiting state
+    /// advances; the narrow summary's absent `ask_pending` still authoritatively clears a stale legacy ask.
+    @Test func firstCoreSummaryOnLegacyRowKeepsSupervision() throws {
+        var legacy = try decode(#"""
+        {"id":"t1","title":"Ship","updated_at":"2026-12-01T00:06:00Z",
+         "supervision":{"supervisor":"main","state":"ongoing","round":1},
+         "ask":{"verdict":"Question","asked_at":"2026-12-01T00:05:00Z"}}
+        """#, as: TodoItem.self)
+        legacy.corePhase = nil
+        legacy.askPending = nil
+        let working = try decode(#"""
+        {"id":"t1","manager":"work","title":"Ship","phase":"working","updated_at":"2026-12-01T00:06:00Z"}
+        """#, as: TaskSummary.self).todo()
+
+        let merged = legacy.mergingCoreSummary(working)
+
+        #expect(merged.supervision?.state == "ongoing")
+        #expect(merged.supervision?.supervisor == "main")
+        #expect(merged.ask == nil)
     }
 
     private func user(_ seq: Int, _ minutesAgo: Double) -> ChatLine {
@@ -392,6 +631,65 @@ struct TasksTests {
         """#, as: FeedItem.self)
         #expect(item.kind == .message && item.ref == "lark:f1:12" && item.todoID == "t1" && item.chat == "发版群")
         #expect(item.sender == "陈晓" && item.text == "能修好吗？" && item.draft == "测试过了" && item.source == "lark")
+    }
+
+    @Test func canonicalTaskSummaryWrittenAndPersonalTodoWireMapToTodoItem() throws {
+        let summary = try decode(#"""
+        {"id":"t_canon","manager":"work","title":"Canonical Task","phase":"pending_review",
+         "created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z",
+         "seen_at":"2026-12-21T08:05:00Z","reopened_at":"2026-12-20T09:00:00Z",
+         "due_at":"2026-12-25T10:00:00Z","project":"kb","priority":"high","quiet":true,
+         "part_of":"t_parent","direction_id":"dir_explicit","effective_direction_id":"dir_eff",
+         "origin":"conv_origin","supervisor":"conv_sup","ask_pending":true,
+         "wait":{"kind":"date","reason":"waiting"}}
+        """#, as: TaskSummary.self)
+        let mappedSummary = summary.todo()
+        #expect(mappedSummary.id == "t_canon")
+        #expect(mappedSummary.manager == "work")
+        #expect(mappedSummary.title == "Canonical Task")
+        #expect(mappedSummary.itemType == .task)
+        #expect(mappedSummary.corePhase == "pending_review")
+        #expect(mappedSummary.supervision?.supervisor == "conv_sup")
+        #expect(mappedSummary.supervision?.state == "user_check")
+        #expect(mappedSummary.origin == "conv_origin")
+        #expect(mappedSummary.directionID == "dir_explicit")
+        #expect(mappedSummary.effectiveDirectionID == "dir_eff")
+        #expect(mappedSummary.partOf == "t_parent")
+        #expect(mappedSummary.project == "kb")
+        #expect(mappedSummary.priority == "high")
+        #expect(mappedSummary.quiet == true)
+        #expect(mappedSummary.seenAt != nil && mappedSummary.reopenedAt != nil && mappedSummary.dueAt != nil)
+        #expect(mappedSummary.wait?.kind == .date)
+
+        let written = try decode(#"""
+        {"id":"t_canon","manager":"work","title":"Updated Task","notes":"Note body",
+         "created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-22T08:00:00Z",
+         "seen_at":"2026-12-22T08:10:00Z","project":"kb","priority":"low","quiet":false}
+        """#, as: TaskWritten.self)
+        let mappedWritten = written.todo()
+        #expect(mappedWritten.id == "t_canon" && mappedWritten.title == "Updated Task")
+        #expect(mappedWritten.notes == "Note body" && mappedWritten.priority == "low")
+        #expect(mappedWritten.itemType == .task && mappedWritten.coreWriteReceipt == true)
+        #expect(mappedWritten.seenAt != nil)
+
+        let personalReply = try decode(#"""
+        {"item":{
+          "id":"pt_1","title":"Buy milk","notes":"2L","priority":"high","due_date":"2026-12-30",
+          "created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z",
+          "remind_at":"2026-12-30T07:00:00Z","schedule_only":false,
+          "checklist":[{"id":"s1","title":"Check expiry","done":true}],
+          "handoffs":[{"machine_id":"m1","session_id":"s1","kind":"agent","title":"Helper","at":"2026-12-21T08:00:00Z"}],
+          "linked_tasks":[{"id":"t_canon","title":"Canonical Task","phase":"pending_review"}]
+        }}
+        """#, as: PersonalTodoReply.self)
+        #expect(personalReply.item.checklist?.count == 1)
+        #expect(personalReply.item.handoffs?.count == 1)
+        #expect(personalReply.item.linkedTasks?.first?.id == TaskID("t_canon"))
+        let mappedPersonal = personalReply.item.todo(manager: "home")
+        #expect(mappedPersonal.id == "pt_1" && mappedPersonal.title == "Buy milk" && mappedPersonal.notes == "2L")
+        #expect(mappedPersonal.itemType == .personal && mappedPersonal.manager == "home")
+        #expect(mappedPersonal.priority == "high" && mappedPersonal.dueDate == "2026-12-30")
+        #expect(mappedPersonal.createdAt != nil && mappedPersonal.updatedAt != nil && mappedPersonal.remindAt != nil)
     }
 }
 

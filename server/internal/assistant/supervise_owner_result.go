@@ -9,9 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/reviewgate"
 	"github.com/nwverse/persona/server/internal/assistant/task/supervision"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -37,13 +39,14 @@ var errOwnerResultNeedsReview = errors.New("bare accepted refused: the owner nee
 // ownerResultDelivery is bound to the Agent work and conversation checked before the review. For a
 // same-turn delivery, notice must be committed with the closure. A promotion alone can leave an empty turn.
 type ownerResultDelivery struct {
-	task     Todo
-	work     time.Time
-	after    time.Time
-	agents   []turnLook
-	archived map[SessionRef]ownerResultArchivedProof
-	replyID  string
-	notice   *FeedItem
+	task      Todo
+	work      time.Time
+	after     time.Time
+	agents    []turnLook
+	archived  map[SessionRef]ownerResultArchivedProof
+	replyID   string
+	replyText string
+	notice    *FeedItem
 }
 
 // ownerResultArchivedProof is a settled session that has left the live
@@ -79,8 +82,8 @@ func (s *Service) checkOwnerResultBeforeAccept(ctx context.Context, self string,
 	// A selected option in the current review is an owner action. An expired, superseded or previous
 	// decision does not establish that the owner settled the current result.
 	if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == reviewNeedsUser {
-		if a, ok := s.askCopy(t.ID); ok && decideAsk(&a) && a.OutsideID == "" && !a.ByDefault &&
-			!a.Superseded && !a.AcceptedAt.IsZero() && !a.AskedAt.Before(r.At) && !acceptAskStale(&a, t) &&
+		if a, ok := s.accept.Ask(t.ID); ok && a.IsDecision() && a.OutsideID == "" && !a.ByDefault &&
+			!a.Superseded && !a.AcceptedAt.IsZero() && !a.AskedAt.Before(r.At) && !a.Stale(taskFacts(t)) &&
 			(a.OptionTaken || a.Chosen == "" && a.Response == "" && a.AgentReply == nil) {
 			return nil, nil
 		}
@@ -146,7 +149,7 @@ func (s *Service) ownerResultDelivery(ctx context.Context, self string, t Todo, 
 	}
 	turn, _ := s.turnOf(ctx, t.ID)
 	agents, gone, archived, ok := s.ownerResultAgents(ctx, t, turn)
-	if !ok || !taskAgentsSettledCurrent(t, s.proveStoppedAgents(ctx, t, currentTaskAgents(agents, gone)), gone) {
+	if !ok || !s.taskAgentsSettledCurrent(t, s.proveStoppedAgents(ctx, t, currentTaskAgents(agents, gone)), gone) {
 		return nil
 	}
 	delivery.archived = archived
@@ -182,7 +185,7 @@ func (s *Service) ownerResultDelivery(ctx context.Context, self string, t Todo, 
 	if !resultTurnEnd.IsZero() && resultTurnEnd.Equal(delivery.after) && s.taskWorkCurrent(t.ID, turn.Work) {
 		resultTurn = proto.TaskResultTurnID(receiptID(t.ID, turn))
 	}
-	replyID, supervising := s.ownerResultHistory(ctx, machine, t.Origin, delivery.after, resultTurn)
+	replyID, supervising := s.ownerResultHistoryInto(ctx, machine, t.Origin, delivery.after, resultTurn, &delivery.replyText)
 	if replyID != "" {
 		delivery.replyID = replyID
 		return delivery
@@ -254,14 +257,7 @@ func (s *Service) ownerResultArchivedAgent(ctx context.Context, t Todo, link Tod
 // pending inventory. It is safe at both the initial proof and the DB transaction's
 // final guard; an unknown or archived row must not make an open card disappear.
 func (s *Service) ownerResultArchivedInteractionPending(machine, session string) bool {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	for _, p := range s.fleet.interactions {
-		if p.ix.MachineID == machine && p.ix.SessionID == session {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(s.fleet.cards.ViewsOf(session), func(v fleetstate.ActiveCardView) bool { return v.MachineID() == machine })
 }
 
 func (s *Service) ownerResultAgentEnd(ctx context.Context, todo string, agent proto.Session, turn taskTurn) turnClose {
@@ -272,6 +268,7 @@ func (s *Service) ownerResultAgentEnd(ctx context.Context, todo string, agent pr
 	}, &page) != nil || !ownerResultPageUsable(page, meta, false) {
 		return turnClose{}
 	}
+	page.Items = turnread.ResolveNeutralServerRestart(ctx, s, agent.MachineID, agent.SessionID, &agent, page.Items, page.More || page.HasMore != nil && *page.HasMore, page.History)
 	_, items := splitLastTurn(page.Items)
 	if end, closed := turnEndForSession(agent, items); closed {
 		return end
@@ -295,6 +292,10 @@ func (s *Service) ownerResultAgentEnd(ctx context.Context, todo string, agent pr
 // integrity and safety checks, falling back to a bounded backward scan only when durable coverage is
 // unavailable or incomplete.
 func (s *Service) ownerResultHistory(ctx context.Context, machine, conversation string, after time.Time, turn proto.TaskResultTurnID) (replyID string, supervising bool) {
+	return s.ownerResultHistoryInto(ctx, machine, conversation, after, turn, nil)
+}
+
+func (s *Service) ownerResultHistoryInto(ctx context.Context, machine, conversation string, after time.Time, turn proto.TaskResultTurnID, replyText *string) (replyID string, supervising bool) {
 	var items []proto.Item
 	var history string
 	before := 0
@@ -327,7 +328,11 @@ func (s *Service) ownerResultHistory(ctx context.Context, machine, conversation 
 			break // an older node may ignore before_seq
 		}
 		items = append(page.Items, items...)
-		replyID, supervising = transcript.AssistantReplyDelivery(items, after, conversation, turn)
+		var text string
+		replyID, text, supervising = transcript.AssistantReplyDeliveryText(items, after, conversation, turn)
+		if replyID != "" && replyText != nil {
+			*replyText = text
+		}
 		more := first > 1 && (page.MoreBefore || page.More || page.HasMore != nil && *page.HasMore)
 		hasMore = more
 		before = first
@@ -347,7 +352,7 @@ func (s *Service) ownerResultHistory(ctx context.Context, machine, conversation 
 		return replyID, supervising
 	}
 	var durableComplete, aborted bool
-	if replyID, durableComplete, aborted = s.ownerResultDurableWakeReply(ctx, machine, conversation, history, before, after, turn); replyID != "" || aborted || durableComplete || ctx.Err() != nil {
+	if replyID, durableComplete, aborted = s.ownerResultDurableWakeReply(ctx, machine, conversation, history, before, after, turn, replyText); replyID != "" || aborted || durableComplete || ctx.Err() != nil {
 		return replyID, supervising
 	}
 	carry := supervision.OwnerResultPrefixBeforeFirstInput(items)
@@ -378,7 +383,10 @@ func (s *Service) ownerResultHistory(ctx context.Context, machine, conversation 
 			window = append(window, page.Items...)
 			window = append(window, carry...)
 		}
-		if id, _ := transcript.AssistantReplyDelivery(window, after, conversation, turn); id != "" {
+		if id, text, _ := transcript.AssistantReplyDeliveryText(window, after, conversation, turn); id != "" {
+			if replyText != nil {
+				*replyText = text
+			}
 			return id, supervising
 		}
 		more := first > 1 && (page.MoreBefore || page.More || page.HasMore != nil && *page.HasMore)
@@ -404,7 +412,7 @@ type ownerResultDurableTarget struct {
 	through   int
 }
 
-func (s *Service) ownerResultDurableWakeReply(ctx context.Context, machine, conversation, history string, before int, after time.Time, turn proto.TaskResultTurnID) (replyID string, durableComplete, aborted bool) {
+func (s *Service) ownerResultDurableWakeReply(ctx context.Context, machine, conversation, history string, before int, after time.Time, turn proto.TaskResultTurnID, replyText *string) (replyID string, durableComplete, aborted bool) {
 	if history == "" || !supervision.OwnerResultNeedleSafe(string(turn)) {
 		return "", false, false
 	}
@@ -506,7 +514,7 @@ func (s *Service) ownerResultDurableWakeReply(ctx context.Context, machine, conv
 			if target.frozenEnd != nil {
 				segEnd = target.offset + *target.frozenEnd
 			}
-			id, integrityOK := s.ownerResultRoundReply(ctx, machine, conversation, history, logicalWakeSeq, segEnd, after, turn)
+			id, integrityOK := s.ownerResultRoundReply(ctx, machine, conversation, history, logicalWakeSeq, segEnd, after, turn, replyText)
 			if !integrityOK {
 				return "", false, true
 			}
@@ -522,7 +530,7 @@ func (s *Service) ownerResultDurableTargetReady(ctx context.Context, target owne
 	if target.retired {
 		return h.History == target.history && logread.Covers(h.Coverage, 0, *target.frozenEnd)
 	}
-	if s.historyMachineOffline(ctx, target.machine) {
+	if s.durableHistory().MachineOffline(ctx, target.machine) {
 		return false
 	}
 	if target.history != "" && h.History != target.history {
@@ -539,7 +547,7 @@ func (s *Service) ownerResultDurableTargetReady(ctx context.Context, target owne
 	return true
 }
 
-func (s *Service) ownerResultRoundReply(ctx context.Context, machine, conversation, history string, wakeSeq, segEnd int, after time.Time, turn proto.TaskResultTurnID) (replyID string, integrityOK bool) {
+func (s *Service) ownerResultRoundReply(ctx context.Context, machine, conversation, history string, wakeSeq, segEnd int, after time.Time, turn proto.TaskResultTurnID, replyText ...*string) (replyID string, integrityOK bool) {
 	var accumulated []proto.Item
 	cursor := wakeSeq - 1
 	wakeIdx := -1
@@ -636,7 +644,11 @@ func (s *Service) ownerResultRoundReply(ctx context.Context, machine, conversati
 	if !supervision.OwnerResultItemsSafe(roundItems, true) {
 		return "", true
 	}
-	replyID, _ = transcript.AssistantReplyDelivery(roundItems, after, conversation, turn)
+	var text string
+	replyID, text, _ = transcript.AssistantReplyDeliveryText(roundItems, after, conversation, turn)
+	if replyID != "" && len(replyText) > 0 && replyText[0] != nil {
+		*replyText[0] = text
+	}
 	return replyID, true
 }
 

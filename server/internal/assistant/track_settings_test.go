@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -104,18 +105,18 @@ func TestTrackKindSettingsTakeEffect(t *testing.T) {
 			t.Errorf("push %d: level %q, want %q", i, p[i].Level, want)
 		}
 	}
-	// The main conversation's notify_user keeps its level.
+	// The main conversation's unverified P0 notify_user is also downgraded to P1 and held by the gate.
 	if _, isErr := spaceTool(t, s, "work-0000-0000", "notify_user", `{"title":"qa build","body":"all green","push_level":"P0"}`); isErr {
 		t.Fatal("main notify_user")
 	}
-	if p := f.pushed(); len(p) != 4 || p[3].Level != assistantwire.LevelP0 {
+	if p := f.pushed(); len(p) != 4 || p[3].Level != assistantwire.LevelP1 || p[3].GateClass != assistantwire.PushGateSilent {
 		t.Errorf("the main conversation's push: %+v", p)
 	}
 	// A turn's finished push stays at the P2 the hub derives; a card keeps its level.
 	done := Notification{Kind: assistantwire.NotifyDone, SessionID: "qa-k-chat"}
-	s.capTrackPush(ctx, &done)
+	s.notifyGate().CapPush(ctx, &done)
 	card := Notification{Kind: assistantwire.NotifyInput, SessionID: "qa-k-chat", Level: assistantwire.LevelP0, Interaction: &proto.Interaction{ID: "ix-1"}}
-	s.capTrackPush(ctx, &card)
+	s.notifyGate().CapPush(ctx, &card)
 	if done.Level != "" || card.Level != assistantwire.LevelP0 {
 		t.Errorf("done %q, card %q", done.Level, card.Level)
 	}
@@ -169,7 +170,7 @@ func TestTrackUsageRulesTighten(t *testing.T) {
 	if got := usage(all, sceneLockScreen, extensionGrant{}); got != usageRedact {
 		t.Errorf("a * rule on general information = %v, want redact", got)
 	}
-	if p := policyOf(all); !p.Redact || !p.DenyMainRead || p.ConfirmOutbound || p.NoKBWrite {
+	if p := usageTables.PolicyOf(all); !p.Redacts() || !p.DeniesMainRead() || p.ConfirmsOutbound() || p.DeniesKBWrite() {
 		t.Errorf("policy with * rules = %+v", p)
 	}
 	emotionRule := []assistantwire.TrackUsageRule{{Scene: "others", Category: categoryEmotion, Rule: "deny"}}
@@ -217,17 +218,17 @@ func TestTrackUsageRulesReachPolicy(t *testing.T) {
 	if w := serve(s, http.MethodPost, "/api/v1/assistant/tracks", `{"slug":"qa-q","kind":"qa-quiet","title":"QA q"}`); w.Code != http.StatusCreated {
 		t.Fatalf("create qa-q: %d %s", w.Code, w.Body)
 	}
-	if p := s.trackPolicy(ctx, "qa-q"); p != (TrackPolicy{Redact: true}) {
+	if p := s.trackPolicy(ctx, "qa-q"); !p.Redacts() || p.Strictness() != 1 {
 		t.Errorf("qa-q's policy = %+v, want redact only", p)
 	}
-	if p := s.exitPolicy(ctx, "qa words", "", "qa-q"); !p.Redact {
+	if p := s.exitPolicy(ctx, "qa words", "", "qa-q"); !p.Redacts() {
 		t.Errorf("qa-q's exit policy = %+v, want redact", p)
 	}
-	if s.trackPolicy(ctx, "") != (TrackPolicy{}) || s.trackPolicy(ctx, SpaceHealth) != healthBefore ||
+	if s.trackPolicy(ctx, "") != (sceneuse.TrackPolicy{}) || s.trackPolicy(ctx, SpaceHealth) != healthBefore ||
 		!reflect.DeepEqual(s.infoTagFocus(ctx, SpaceHealth), focusBefore) || !slices.Equal(focusBefore, []string{categoryHealth}) {
 		t.Error("the main or the health space changed")
 	}
-	if s.anyTrackCapped(ctx) {
+	if s.notifyGate().AnyTrackCapped(ctx) {
 		t.Error("no track caps its pushes")
 	}
 }

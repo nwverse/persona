@@ -1,15 +1,18 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/testkit"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // A message that needs every tool and comes while a round's process runs its turn (#7315, assistant_round.go
@@ -149,9 +152,6 @@ func TestStopWhileAMessageWaitsForTheRound(t *testing.T) {
 	if np == nil || np == round || np.round || !np.alive() {
 		t.Fatalf("the message's process: %+v", np)
 	}
-	waitFor(t, "the message in the new process", func() bool {
-		return strings.Contains(strings.Join(roundInputs(t, input), "\n"), "the owner's question")
-	})
 	readOnce(t, input, "一个任务要你处理", "the owner's question")
 	waitLogged(t, &logs, "stopped")
 }
@@ -226,9 +226,6 @@ func TestAMessageWaitsForAStoppedRoundToExit(t *testing.T) {
 				t.Fatalf("%d starts", len(all))
 			}
 			everyToolStart(t, all[1])
-			waitFor(t, "the message in the new process", func() bool {
-				return strings.Contains(strings.Join(roundInputs(t, input), "\n"), "the owner's question")
-			})
 			readOnce(t, input, "一个任务要你处理", "the owner's question")
 			waitLogged(t, &logs, "stopped")
 		})

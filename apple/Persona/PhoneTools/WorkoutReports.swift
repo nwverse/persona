@@ -3,15 +3,19 @@ import Foundation
 import HealthKit
 import Observation
 import os
+import UIKit
 
 @Observable
 final class WorkoutReports {
     static let shared = WorkoutReports()
+    nonisolated static let deliverySubscriberID = "workout-reports"
     private nonisolated static let log = Logger(subsystem: "persona", category: "workout-reports")
     private let health = HKHealthStore()
     private let file: URL
     private let backgroundDeliveryEnabled: Bool
     private let hooksOverride: PlatformHooks?
+    private let eligibility: HealthBackgroundEligibility
+    private let deliveryCoordinator: HealthBackgroundDeliveryCoordinator
     private var state: State
     private(set) var busy = false
     private(set) var loadError: String?
@@ -21,6 +25,7 @@ final class WorkoutReports {
     private var observer: HKObserverQuery?
     private var observerScope: HubScope?
     private var observerID: UUID?
+    private var deliveryTask: Task<Void, Never>?
     var observerActive: Bool { observerID != nil }
     private var activeScope: HubScope?
     private var refreshRequested = false
@@ -28,7 +33,12 @@ final class WorkoutReports {
     private let resetKey: String
     private var generation = 0
 
-    static var deliversInBackground: Bool {
+    /// Awaits any in-flight serialized subscription mutations sent to `HealthBackgroundDeliveryCoordinator`.
+    func flushDeliveryChanges() async {
+        await deliveryTask?.value
+    }
+
+    nonisolated static var deliversInBackground: Bool {
         (Bundle.main.object(forInfoDictionaryKey: "PersonaHealthBackgroundDelivery") as? String)?.uppercased() == "YES"
     }
 
@@ -45,11 +55,22 @@ final class WorkoutReports {
         var hubID: String
         var anchor: Data?
         var pending: [Report] = []
+        /// Reports the hub explicitly refused (HTTP 400/413/422), kept in this source's state instead of the queue.
+        /// Optional so archives written before rejection isolation decode directly.
+        var rejected: [RejectedReport]? = nil
         var lastError: String?
 
         var scope: HubScope {
             HubScope(group: group, hubID: hubID)
         }
+    }
+
+    /// One report the current hub explicitly refused. The original report, its workout identifier and the HTTP status
+    /// are persisted; the response body is deliberately not stored.
+    nonisolated struct RejectedReport: Codable, Equatable, Sendable {
+        let id: String
+        let report: Report
+        let statusCode: Int
     }
 
     nonisolated struct LegacyState: Codable, Equatable, Sendable {
@@ -126,12 +147,20 @@ final class WorkoutReports {
         var splits: [WorkoutSplit]? = nil
     }
 
-    init(folder: URL? = nil, deliversInBackground: Bool? = nil, hooks: PlatformHooks? = nil) {
+    init(
+        folder: URL? = nil,
+        deliversInBackground: Bool? = nil,
+        hooks: PlatformHooks? = nil,
+        eligibility: HealthBackgroundEligibility = .shared,
+        deliveryCoordinator: HealthBackgroundDeliveryCoordinator = .shared
+    ) {
         let root = folder ?? URL.applicationSupportDirectory.appending(path: "WorkoutReports")
         file = root.appending(path: "state.json")
         resetKey = "WorkoutReports.reset." + root.lastPathComponent
         backgroundDeliveryEnabled = deliversInBackground ?? Self.deliversInBackground
         hooksOverride = hooks
+        self.eligibility = eligibility
+        self.deliveryCoordinator = deliveryCoordinator
         do {
             guard !UserDefaults.standard.bool(forKey: resetKey) else {
                 throw CocoaError(.fileReadUnknown)
@@ -146,11 +175,36 @@ final class WorkoutReports {
     }
 
     func verifiedScope(for model: AppModel) -> HubScope? {
-        guard let activeHub = model.hub, !activeHub.isDemo,
+        guard let activeHub = model.hub, activeHub.loadsHealth, !activeHub.isDemo,
               activeHub.surfaceCapabilitiesConfig == activeHub.config else { return nil }
         guard let rawHubID = activeHub.hello.hubID?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawHubID.isEmpty else { return nil }
         return HubScope(group: activeHub.group, hubID: rawHubID)
+    }
+
+    /// The scope that may keep HealthKit's background workout observer registered.
+    /// When the live WebSocket is connected and verified, uses `verifiedScope(for:)`.
+    /// When suspended in the background or during a cold launch before `hello` arrives,
+    /// preserves observation for a durably eligible `HealthBackgroundEligibility` scope
+    /// that already has workout reports enabled, without relaxing live upload checks.
+    func backgroundObserverScope(for model: AppModel) -> HubScope? {
+        if let verified = verifiedScope(for: model) {
+            return serverState(for: verified)?.enabledAt != nil ? verified : nil
+        }
+        if let activeHub = model.hub {
+            guard !activeHub.isDemo else { return nil }
+            // Never carry observation across an unverified hub/address switch.
+            if let cap = activeHub.surfaceCapabilitiesConfig, cap != activeHub.config { return nil }
+            // Only fall back to durable eligibility while awaiting a handshake (suspended/cold wake).
+            guard activeHub.isAwaitingHello else { return nil }
+            guard let durable = eligibility.activeEligibleScope, durable.group == activeHub.group else { return nil }
+            let scope = HubScope(group: durable.group, hubID: durable.hubID)
+            return serverState(for: scope)?.enabledAt != nil ? scope : nil
+        }
+        // Cold launch before AppModel.start() populates links.
+        guard let durable = eligibility.activeEligibleScope else { return nil }
+        let scope = HubScope(group: durable.group, hubID: durable.hubID)
+        return serverState(for: scope)?.enabledAt != nil ? scope : nil
     }
 
     func isEnabled(for model: AppModel) -> Bool {
@@ -168,6 +222,12 @@ final class WorkoutReports {
         if settingErrorScope == scope, let settingError { return settingError }
         guard let entry = serverState(for: scope), entry.enabledAt != nil else { return nil }
         return entry.lastError
+    }
+
+    /// Reports this verified hub explicitly refused and that remain stored on this device for its source.
+    func rejectedReports(for model: AppModel) -> [RejectedReport] {
+        guard let scope = verifiedScope(for: model) else { return [] }
+        return serverState(for: scope)?.rejected ?? []
     }
 
     func snapshot() -> State {
@@ -324,8 +384,9 @@ final class WorkoutReports {
     }
 
     func syncObservation(for model: AppModel) {
-        activeScope = verifiedScope(for: model)
-        let desired = backgroundDeliveryEnabled && isEnabled(for: model) ? activeScope : nil
+        let verified = verifiedScope(for: model)
+        let desired = backgroundDeliveryEnabled ? backgroundObserverScope(for: model) : nil
+        activeScope = verified ?? desired
         if observerScope != desired { stopObserving() }
         guard let desired, !observerActive else { return }
         let available = hooksOverride?.isHealthDataAvailable() ?? HKHealthStore.isHealthDataAvailable()
@@ -341,6 +402,10 @@ final class WorkoutReports {
             if !started {
                 observerID = nil
                 observerScope = nil
+                return
+            }
+            if deliveryCoordinator !== HealthBackgroundDeliveryCoordinator.shared {
+                enqueueDeliverySubscribe(identifier: identifier)
             }
             return
         }
@@ -350,18 +415,109 @@ final class WorkoutReports {
             Task { @MainActor in
                 defer { done.call() }
                 guard let self, let model, self.observerID == identifier else { return }
-                await self.refresh(model: model)
+                await self.handleBackgroundWake(model: model, scope: desired)
             }
         }
         observer = query
         health.execute(query)
-        health.enableBackgroundDelivery(for: HKObjectType.workoutType(), frequency: .immediate) { @Sendable [weak self] ok, failure in
-            if !ok { Self.log.error("background delivery refused: \(failure?.localizedDescription ?? "no reason", privacy: .public)") }
-            Task { @MainActor in
-                guard let self, self.observerID == identifier else { return }
-                self.backgroundRefused = !ok
+        enqueueDeliverySubscribe(identifier: identifier)
+    }
+
+    private func enqueueDeliverySubscribe(identifier: UUID) {
+        let coordinator = deliveryCoordinator
+        let previous = deliveryTask
+        deliveryTask = Task { [weak self] in
+            await previous?.value
+            let ok = await coordinator.subscribe(
+                subscriberID: Self.deliverySubscriberID,
+                type: HKObjectType.workoutType(),
+                frequency: .immediate
+            )
+            guard let self, self.observerID == identifier else { return }
+            self.backgroundRefused = !ok
+        }
+    }
+
+    private func enqueueDeliveryUnsubscribe() {
+        let coordinator = deliveryCoordinator
+        let previous = deliveryTask
+        deliveryTask = Task {
+            await previous?.value
+            await coordinator.unsubscribe(
+                subscriberID: Self.deliverySubscriberID,
+                type: HKObjectType.workoutType()
+            )
+        }
+    }
+
+    func handleBackgroundWake(
+        model: AppModel,
+        scope: HubScope,
+        isDataAvailable: @escaping @Sendable () -> Bool = HealthDataLock.isProtectedDataAvailable,
+        pendingStore: HealthPendingRefreshStore = .shared,
+        markLockedWake: (@MainActor (HealthPendingRefreshStore) async -> Void)? = nil,
+        refreshSummarySnapshot: @MainActor () async -> Bool = {
+            await HealthTool.refreshSnapshot(allowPrompt: false) != nil
+        },
+        syncOfflineCache: @MainActor () async -> Void = {
+            await HealthOfflineCacheSync.syncCurrentSnapshot()
+        },
+        drainPending: @MainActor () async -> Void = {
+            _ = await HealthBackgroundRefreshTask.drainPendingIfUnlocked()
+        },
+        wakeTimeout: Duration = .seconds(8),
+        isBackground: @escaping @MainActor () -> Bool = { UIApplication.shared.applicationState == .background }
+    ) async {
+        let recordLockedWake: @MainActor () async -> Void = {
+            if let markLockedWake {
+                await markLockedWake(pendingStore)
+            } else {
+                _ = await HealthBackgroundRefreshTask.markLockedWake(summary: true, store: pendingStore)
             }
         }
+
+        // Locked: never wake WS for a 8s handshake or hit HealthKit (which throws
+        // errorDatabaseInaccessible and fails writing .completeFileProtection state.json).
+        guard isDataAvailable() else {
+            await recordLockedWake()
+            return
+        }
+
+        // Primary path: acquire a reference-counted background wake lease so we do not cut short
+        // a concurrent silent push, wait for verified hello, and run workout read/upload first.
+        var wakeLease: UUID?
+        if verifiedScope(for: model) == nil, backgroundObserverScope(for: model) == scope {
+            wakeLease = model.beginBackgroundWake(group: scope.group)
+            let deadline = ContinuousClock.now + wakeTimeout
+            while verifiedScope(for: model) == nil, ContinuousClock.now < deadline, !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+        defer {
+            if let wakeLease {
+                model.endBackgroundWake(wakeLease, isBackground: isBackground)
+            }
+        }
+        await refresh(model: model)
+        if let lease = wakeLease {
+            wakeLease = nil
+            model.endBackgroundWake(lease, isBackground: isBackground)
+        }
+
+        // Secondary path: once the workout report path has completed, refresh the throttled summary
+        // snapshot and drain pending locked wakes if still unlocked.
+        guard isDataAvailable() else {
+            await recordLockedWake()
+            return
+        }
+        if await refreshSummarySnapshot() {
+            await pendingStore.clear(summary: true)
+            await syncOfflineCache()
+        } else if !isDataAvailable() {
+            await recordLockedWake()
+            return
+        }
+        await drainPending()
     }
 
     private func stopObserving() {
@@ -371,12 +527,15 @@ final class WorkoutReports {
         backgroundRefused = false
         if let hooks = hooksOverride {
             hooks.stopObserver()
+            if deliveryCoordinator !== HealthBackgroundDeliveryCoordinator.shared {
+                enqueueDeliveryUnsubscribe()
+            }
             return
         }
         guard let activeObserver = observer else { return }
         health.stop(activeObserver)
         observer = nil
-        health.disableBackgroundDelivery(for: HKObjectType.workoutType()) { @Sendable _, _ in }
+        enqueueDeliveryUnsubscribe()
     }
 
     func refresh(model: AppModel) async {
@@ -402,7 +561,7 @@ final class WorkoutReports {
         busy = true
         defer { finishWork(model: model) }
         do {
-            var skippedCount = try await upload(for: targetScope, api: hubAPI, isAuthorized: isStillAuthorized)
+            _ = try await upload(for: targetScope, api: hubAPI, isAuthorized: isStillAuthorized)
             guard isStillAuthorized() else { return }
             if let hooks = hooksOverride {
                 await hooks.askForNewTypes()
@@ -424,14 +583,14 @@ final class WorkoutReports {
                 try save(nextState)
             }
             guard isStillAuthorized() else { return }
-            skippedCount += try await upload(for: targetScope, api: hubAPI, isAuthorized: isStillAuthorized)
+            _ = try await upload(for: targetScope, api: hubAPI, isAuthorized: isStillAuthorized)
             guard isStillAuthorized() else { return }
             var finalState = state
             guard var finalEntry = serverState(for: targetScope, in: finalState),
                   finalEntry.enabledAt == enabledAt else { return }
-            finalEntry.lastError = skippedCount == 0
-                ? nil
-                : String(localized: "Some workouts were skipped because the hub couldn't accept their data. Later workouts are still reported.")
+            // Explicit refusals are durable per-source records shown by the settings page; a successful run
+            // clears any older transport error.
+            finalEntry.lastError = nil
             upsert(finalEntry, in: &finalState)
             try save(finalState)
         } catch {
@@ -458,17 +617,24 @@ final class WorkoutReports {
                 guard isAuthorized(), route == nil || route == api.config else { return skippedCount }
                 destination.requestRoute = nil
             }
+            var rejectionStatus: Int?
             do {
                 _ = try await destination.request("POST", "/api/v1/assistant/health/workouts", body: report, followRedirects: false)
             } catch let apiError as APIError where [400, 413, 422].contains(apiError.status) {
-                Self.log.error("hub rejected a workout report (HTTP \(apiError.status)): \(apiError.message, privacy: .public)")
+                Self.log.error("hub rejected a workout report (HTTP \(apiError.status))")
                 skippedCount += 1
+                rejectionStatus = apiError.status
             }
             guard isAuthorized() else { return skippedCount }
             var nextState = state
             guard var liveEntry = serverState(for: scope, in: nextState),
                   !liveEntry.pending.isEmpty else { return skippedCount }
-            liveEntry.pending.removeFirst()
+            let original = liveEntry.pending.removeFirst()
+            if let status = rejectionStatus {
+                var rejected = liveEntry.rejected ?? []
+                rejected.append(RejectedReport(id: original.id, report: original, statusCode: status))
+                liveEntry.rejected = rejected
+            }
             upsert(liveEntry, in: &nextState)
             try save(nextState)
         }

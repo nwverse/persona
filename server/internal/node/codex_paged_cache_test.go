@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -40,6 +42,13 @@ func installCountedDBGlobs(t *testing.T, home string) (history, state *atomic.In
 		codexAppDBGlob = oldApp
 	})
 	return history, state
+}
+
+func sqliteFallbackForTest(t *testing.T, dirs ...string) {
+	t.Helper()
+	old := codexSQLiteFallbackDirs
+	codexSQLiteFallbackDirs = func() []string { return dirs }
+	t.Cleanup(func() { codexSQLiteFallbackDirs = old })
 }
 
 // installMissingSQLite makes every injected LookPath report sqlite3 absent and counts the real lookup attempts.
@@ -262,7 +271,7 @@ func TestSessionListInMixedSessionsConstantTraexLookups(t *testing.T) {
 			n.mu.Unlock()
 			t.Fatal(err)
 		}
-		n.agents[id] = host.Agent{Agent: agent, AgentStatus: proto.StatusIdle, Cwd: home}
+		seedLiveAgent(n, id, host.Agent{Agent: agent, AgentStatus: proto.StatusIdle, Cwd: home})
 		n.paths[id] = transcript
 		if n.pathsAt == nil {
 			n.pathsAt = map[string]time.Time{}
@@ -363,7 +372,7 @@ func BenchmarkFindOwnTranscriptPathMixed500(b *testing.B) {
 		if err := os.WriteFile(transcript, nil, 0o600); err != nil {
 			b.Fatal(err)
 		}
-		n.agents[id] = host.Agent{Agent: kind}
+		seedLiveAgent(n, id, host.Agent{Agent: kind})
 		n.setPath(id, transcript)
 		pass.agentKinds[id] = kind
 	}

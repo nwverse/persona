@@ -1,25 +1,26 @@
 package hub
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -42,32 +43,30 @@ import (
 
 // fleetCache is what the manager last told of the interactions and the fleet.
 type fleetCache struct {
-	mu           sync.Mutex
-	interactions map[string]proto.Interaction
-	muted        map[string][]string                 // machine → its sessions whose pushes are off, as the manager said
-	live         *assistantwire.FleetLive            // the assistant's
-	lives        map[string]*assistantwire.FleetLive // the other managers' (manager_state.go)
-	clients      assistantwire.Clients               // what fleet.clients said last
-	clientsSent  map[string]*busConn                 // the connections that received the current clients snapshot
+	told        extsocket.ToldBook // the to-dos extensions may be told of by name, with a lock of its own (extension_private.go)
+	mu          sync.Mutex
+	cards       sessioncache.PendingCards
+	muted       map[string][]string                 // machine → its sessions whose pushes are off, as the manager said
+	live        *assistantwire.FleetLive            // the assistant's
+	lives       map[string]*assistantwire.FleetLive // the other managers' (manager_state.go)
+	clients     assistantwire.Clients               // what fleet.clients said last
+	clientsSent map[string]*busConn                 // the connections that received the current clients snapshot
 	// spaces: machine → its Agents list's spaces, as its manager ordered them (sessions_space_order.go).
-	spaces map[string][]assistantwire.FleetSpace
+	spaces         map[string][]assistantwire.FleetSpace
+	retainedSpaces sessioncache.RetainedSpaces
+	// places: the workspaces the listed sessions are in, whose pins, mutes and to-do links go by their names (pins.go);
+	// has a lock of its own. choosing: one change of the pins or the mutes at a time.
+	places   sessioncache.SpaceBook
+	choosing sync.Mutex
 	// clientsSend holds one fleet.clients from working out what is true to telling it (fleetClientsChanged).
 	clientsSend sync.Mutex
-}
-
-// interactionResolvedEvent carries occurrence identity whenever the hub knows it.
-// Older clients ignore the additive field; a zero-time legacy withdrawal remains
-// ID-only. Clients use it to ignore an earlier resolution arriving after a same-ID
-// replacement instead of guessing that every ID-only event names the latest card.
-func interactionResolvedEvent(ix proto.Interaction) proto.InteractionResolvedEvent {
-	return proto.NewInteractionResolvedEvent(ix)
 }
 
 // Resolved mirror events carry no interaction object for the generic broadcast
 // classifier to inspect. Pass their display-only identity explicitly so both
 // live delivery and event-log replay retain the approval_mirrors capability fence.
 func (h *Hub) broadcastInteractionResolved(ix proto.Interaction, event proto.InteractionResolvedEvent) {
-	h.xrEndLease(ix.ID, ix.CreatedAt) // a resolved/withdrawn card ends its XR alert lease without ringing the phone
+	h.headsets.End(ix.ID, ix.CreatedAt)
 	b, err := json.Marshal(event)
 	if err != nil {
 		return
@@ -87,12 +86,13 @@ func init() {
 			return
 		}
 		if m := h.localMachine(string(p.MachineID)); m != nil {
-			m.setArchived(c.managerID(), p.Sessions)
+			m.setArchivedList(c.managerID(), p.Sessions, p.Incomplete)
+			h.listCache.RecentStarts().ReconcileListed(m.cfg.ID, p.Sessions)
 		}
 	})
 	handleBusEvent(assistantwire.EventFleetInteraction, func(h *Hub, c *busConn, params json.RawMessage) {
 		var p assistantwire.FleetInteraction
-		if json.Unmarshal(params, &p) != nil || p.Interaction.ID == "" || reservedDisplayOriginal(p.Interaction) {
+		if json.Unmarshal(params, &p) != nil || p.Interaction.ID == "" || sessioncache.ReservedOriginal(p.Interaction) {
 			return
 		}
 		if !h.cardAllowed(c.managerID(), p.Interaction) {
@@ -100,66 +100,26 @@ func init() {
 			return
 		}
 		p.Interaction.Manager = c.managerID() // its manager's (ownership.go)
-		f := &h.reported
-		f.mu.Lock()
-		raised := true // a card the hub did not have, or a later occurrence under its id: not one told again
-		if o, ok := f.interactions[p.Interaction.ID]; ok {
-			if o.Manager != p.Interaction.Manager {
-				f.mu.Unlock()
-				return // another manager's card: not replaced
-			}
-			if !p.Interaction.CreatedAt.IsZero() && !o.CreatedAt.IsZero() && p.Interaction.CreatedAt.Before(o.CreatedAt) {
-				f.mu.Unlock()
-				return // a delayed update for an earlier occurrence
-			}
-			raised = !o.CreatedAt.Equal(p.Interaction.CreatedAt)
+		h.reported.told.KeepTitles(toldHost{h}, c.managerID(), []proto.Interaction{p.Interaction}, map[wireids.InteractionID]proto.CardTitles{wireids.InteractionID(p.Interaction.ID): p.Titles})
+		updated, withdrawn, raised := h.reported.cards.Announce(p.Interaction)
+		if len(updated) == 0 {
+			return
 		}
-		if p.Interaction.MirrorOf != "" {
-			origin, ok := f.interactions[p.Interaction.MirrorOf]
-			if !ok || !validDisplayMirror(origin, p.Interaction) {
-				f.mu.Unlock()
-				return // no display copy without its live authoritative permission
-			}
-			// Display content is authoritative-only. Even a malformed manager event
-			// cannot show one operation while its action resolves another.
-			p.Interaction = refreshedDisplayMirror(origin, p.Interaction)
-		}
-		if f.interactions == nil {
-			f.interactions = map[string]proto.Interaction{}
-		}
-		f.interactions[p.Interaction.ID] = p.Interaction
-		updated := []proto.Interaction{p.Interaction}
-		var resolved []proto.Interaction
-		if p.Interaction.MirrorOf == "" {
-			for id, mirror := range f.interactions {
-				if mirror.MirrorOf != p.Interaction.ID || mirror.Manager != p.Interaction.Manager {
-					continue
-				}
-				mirror = refreshedDisplayMirror(p.Interaction, mirror)
-				if !validDisplayMirror(p.Interaction, mirror) {
-					delete(f.interactions, id)
-					resolved = append(resolved, mirror)
-					continue
-				}
-				f.interactions[id] = mirror
-				updated = append(updated, mirror)
-			}
-		}
-		f.mu.Unlock()
+		first := updated[0]
 		for _, ix := range updated {
 			h.broadcast(proto.NewInteractionEvent(ix))
 		}
 		if raised {
-			h.agentCardChanged(p.Interaction) // the extensions' agent.changed of its session (agent_changed.go)
+			h.agentCardChanged(first) // the extensions' agent.changed of its session (agent_changed.go)
 		}
-		for _, ix := range resolved {
+		for _, ix := range withdrawn {
 			h.push.withdraw(ix.ID, ix.CreatedAt)
-			h.broadcastInteractionResolved(ix, interactionResolvedEvent(ix))
+			h.broadcastInteractionResolved(ix, proto.NewInteractionResolvedEvent(ix))
 		}
-		if !h.cardAllowed(c.managerID(), p.Interaction) { // its machine moved meanwhile (dropCard)
-			h.dropCard(c.managerID(), p.Interaction.ID)
-		} else if h.isMember() && p.Interaction.Kind == proto.IxQuestion && p.Interaction.ToolName == assistantwire.ArtifactToolName {
-			h.relayMemberArtifactCardRaise(c.managerID(), p.Interaction)
+		if !h.cardAllowed(c.managerID(), first) { // its machine moved meanwhile (dropCard)
+			h.dropCard(c.managerID(), first.ID)
+		} else if h.peerComponent().IsMember() && first.Kind == proto.IxQuestion && first.ToolName == assistantwire.ArtifactToolName {
+			h.relayMemberArtifactCardRaise(c.managerID(), first)
 		}
 	})
 	handleBusEvent(assistantwire.EventFleetResolved, func(h *Hub, c *busConn, params json.RawMessage) {
@@ -167,36 +127,11 @@ func init() {
 		if json.Unmarshal(params, &p) != nil || p.ID == "" {
 			return
 		}
-		f := &h.reported
-		id := string(p.ID)
-		f.mu.Lock()
-		current, exists := f.interactions[id]
-		if exists && current.Manager != c.managerID() {
-			f.mu.Unlock()
-			return // another manager's
-		}
-		if exists && !p.CreatedAt.IsZero() && !current.CreatedAt.Equal(p.CreatedAt) {
-			f.mu.Unlock()
-			return // a delayed resolution for an earlier occurrence
-		}
-		delete(f.interactions, id)
-		resolved := proto.Interaction{ID: id, CreatedAt: p.CreatedAt}
-		if exists {
-			resolved = current
-		}
-		ids := []proto.Interaction{resolved}
-		for mirrorID, ix := range f.interactions {
-			if ix.MirrorOf == id && ix.Manager == c.managerID() &&
-				(p.CreatedAt.IsZero() || ix.CreatedAt.Equal(p.CreatedAt)) {
-				delete(f.interactions, mirrorID)
-				ids = append(ids, ix)
-			}
-		}
-		f.mu.Unlock()
+		ids, exists := h.reported.cards.Resolve(c.managerID(), string(p.ID), p.CreatedAt)
 		for _, ix := range ids {
 			h.push.withdraw(ix.ID, ix.CreatedAt) // a suspended app hears it by push (#4349)
 			h.push.resolvedPushOver(ix.ID)
-			event := interactionResolvedEvent(ix)
+			event := proto.NewInteractionResolvedEvent(ix)
 			event.AnswerDelivery = p.AnswerDelivery
 			if p.AnsweredBy != "" {
 				event.AnsweredBy = p.AnsweredBy // the app marks a question the assistant answered (docs/assistant/assistant.md)
@@ -205,11 +140,11 @@ func init() {
 			}
 			h.broadcastInteractionResolved(ix, event)
 		}
-		if exists && current.Kind == proto.IxQuestion && current.ToolName == assistantwire.ArtifactToolName {
-			if h.isMember() {
-				h.relayMemberArtifactCardResolve(c.managerID(), id, p.CreatedAt)
+		if exists && ids[0].Kind == proto.IxQuestion && ids[0].ToolName == assistantwire.ArtifactToolName {
+			if h.peerComponent().IsMember() {
+				h.relayMemberArtifactCardResolve(c.managerID(), string(p.ID), p.CreatedAt)
 			} else {
-				h.cancelPendingArtifactStateByInteraction(c.managerID(), id)
+				h.cancelPendingArtifactStateByInteraction(c.managerID(), string(p.ID))
 			}
 		}
 	})
@@ -218,6 +153,7 @@ func init() {
 		if json.Unmarshal(params, &p) != nil {
 			return
 		}
+		h.reported.told.KeepTitles(toldHost{h}, c.managerID(), p.Interactions, p.Titles)
 		h.takeFleetInteractionsFrom(c.managerID(), p.Interactions)
 	})
 	handleBusEvent(assistantwire.EventFleetLive, func(h *Hub, c *busConn, params json.RawMessage) {
@@ -253,6 +189,7 @@ func (h *Hub) takeFleetSessionsFrom(m *Machine, p assistantwire.FleetSessions, r
 	if list == nil {
 		list = []proto.Session{}
 	}
+	renamed := h.reported.places.Take(m.cfg.ID, list, time.Now())
 	var newlyDeleted []string
 	var wasDeleted map[string]bool
 	for _, row := range list {
@@ -271,28 +208,18 @@ func (h *Hub) takeFleetSessionsFrom(m *Machine, p assistantwire.FleetSessions, r
 			newlyDeleted = append(newlyDeleted, row.SessionID)
 		}
 	}
-	m.setSessionListRaws(list, raws)
-	f := &h.reported
-	f.mu.Lock()
-	if f.muted == nil {
-		f.muted = map[string][]string{}
-	}
-	f.muted[m.cfg.ID] = p.Muted
-	f.mu.Unlock()
-	reordered := h.keepSpaces(m.cfg.ID, p.Spaces) // sessions_space_order.go
+	kept := m.setSessionListState(list, raws, p.Incomplete)
+	h.listCache.RecentStarts().ReconcileListed(m.cfg.ID, list)
+	reordered := h.keepFleetMetadata(m.cfg.ID, list, kept, p.Muted, p.Spaces, p.Incomplete)
 	for _, id := range newlyDeleted {
 		h.conversationDeletedPush(m, id)
 	}
 	before := h.listRevision()
-	h.broadcastSessions(m, m.keptSessions())
+	h.broadcastSessions(m, kept)
 	if reordered && h.listRevision() == before {
 		h.spaceOrderHint() // the order moved with no row (a pin): a hint of the revision alone would read nothing
 	}
-}
-
-// takeFleetInteractions is takeFleetInteractionsFrom the assistant the hub starts.
-func (h *Hub) takeFleetInteractions(list []proto.Interaction) {
-	h.takeFleetInteractionsFrom(assistantwire.AssistantID, list)
+	h.reported.places.CarryOver(renamed, h.spaceRenamedThere, mutesRetryEvery, mutesRetries) // pins.go
 }
 
 // takeFleetInteractionsFrom replaces manager owner's pending interactions with what it has now that it
@@ -300,119 +227,26 @@ func (h *Hub) takeFleetInteractions(list []proto.Interaction) {
 func (h *Hub) takeFleetInteractionsFrom(owner string, list []proto.Interaction) {
 	// Only cards on its own machines, or naming none (ownership.go cardAllowed).
 	list = slices.DeleteFunc(slices.Clone(list), func(ix proto.Interaction) bool {
-		return reservedDisplayOriginal(ix) || !h.cardAllowed(owner, ix)
+		return sessioncache.ReservedOriginal(ix) || !h.cardAllowed(owner, ix)
 	})
-	f := &h.reported
-	f.mu.Lock()
-	// Another manager's card with the same id stays its (it is not this one's to replace).
-	list = slices.DeleteFunc(list, func(ix proto.Interaction) bool {
-		o, ok := f.interactions[ix.ID]
-		return ok && o.Manager != owner && o.Manager != ""
-	})
-	// A malformed snapshot cannot make two entries with one display ID race for
-	// which content is shown. The map below has always used the last entry; keep
-	// that same entry's position and content in the ordered snapshot too.
-	last := make(map[string]int, len(list))
-	for i, ix := range list {
-		last[ix.ID] = i
-	}
-	deduped := make([]proto.Interaction, 0, len(list))
-	for i, ix := range list {
-		if last[ix.ID] == i {
-			deduped = append(deduped, ix)
-		}
-	}
-	list = deduped
-	now := make(map[string]proto.Interaction, len(list))
-	for i := range list {
-		list[i].Manager = owner
-		now[list[i].ID] = list[i]
-	}
-	// A delayed reconnect snapshot has the same occurrence fence as a live
-	// fleet.interaction event. Retain the newer card in both the authoritative map
-	// and the ordered broadcast list; merely skipping the assignment would make
-	// the withdrawal pass below remove the newer occurrence instead.
-	for i, ix := range list {
-		current, ok := f.interactions[ix.ID]
-		if ok && !ix.CreatedAt.IsZero() && !current.CreatedAt.IsZero() && ix.CreatedAt.Before(current.CreatedAt) {
-			list[i] = current
-			now[ix.ID] = current
-		}
-	}
-	// A display copy belongs to the hub's display state, not to the manager's
-	// pending-operation list. Keep an already-published copy when a reconnect
-	// snapshot contains its still-live original but omits the copy (for example
-	// after approval_mirror_main was turned off for new cards). The original's
-	// resolved event remains the only normal withdrawal boundary.
-	for id, previous := range f.interactions {
-		if previous.MirrorOf == "" || previous.Manager != owner {
-			continue
-		}
-		if _, supplied := now[id]; supplied {
-			continue
-		}
-		if origin, ok := now[previous.MirrorOf]; ok && origin.MirrorOf == "" {
-			refreshed := refreshedDisplayMirror(origin, previous)
-			now[id] = refreshed
-			list = append(list, refreshed)
-		}
-	}
-	for id, mirror := range now {
-		if mirror.MirrorOf == "" {
-			continue
-		}
-		origin, ok := now[mirror.MirrorOf]
-		if !ok || !validDisplayMirror(origin, mirror) {
-			delete(now, id)
-			continue
-		}
-		// Snapshots get the same authoritative-only display content as live
-		// events; identity validation alone must not admit forged text or deadlines.
-		refreshed := refreshedDisplayMirror(origin, mirror)
-		now[id] = refreshed
-		for i := range list {
-			if list[i].ID == id {
-				list[i] = refreshed
-			}
-		}
-	}
-	list = slices.DeleteFunc(list, func(ix proto.Interaction) bool {
-		_, ok := now[ix.ID]
-		return !ok
-	})
-	old := map[string]proto.Interaction{}
-	all := make(map[string]proto.Interaction, len(f.interactions)+len(now))
-	for id, ix := range f.interactions {
-		if ix.Manager == owner || ix.Manager == "" {
-			old[id] = ix
-		} else {
-			all[id] = ix
-		}
-	}
-	for id, ix := range now {
-		all[id] = ix
-	}
-	f.interactions = all
-	f.mu.Unlock()
+	gone, ordered := h.reported.cards.Replace(owner, list)
 	defer func() {
-		for _, ix := range list { // after the apps were told: its machine moved meanwhile (dropCard)
-			if !h.cardAllowed(owner, ix) {
-				h.dropCard(owner, ix.ID)
+		for _, change := range ordered { // after the apps were told: its machine moved meanwhile (dropCard)
+			if !h.cardAllowed(owner, change.Card) {
+				h.dropCard(owner, change.Card.ID)
 			}
 		}
 	}()
-	for id, ix := range old {
-		if _, ok := now[id]; !ok {
-			h.push.withdraw(id, ix.CreatedAt)
-			h.broadcastInteractionResolved(ix, interactionResolvedEvent(ix))
-		}
+	for _, ix := range gone {
+		h.push.withdraw(ix.ID, ix.CreatedAt)
+		h.broadcastInteractionResolved(ix, proto.NewInteractionResolvedEvent(ix))
 	}
-	for _, ix := range list {
-		o, ok := old[ix.ID]
-		if !ok || !sameJSON(o, ix) {
+	for _, change := range ordered {
+		ix := change.Card
+		if change.Publish {
 			h.broadcast(proto.NewInteractionEvent(ix))
 		}
-		if !ok || !o.CreatedAt.Equal(ix.CreatedAt) {
+		if change.Raised {
 			h.agentCardChanged(ix) // a card the hub did not have: the extensions' agent.changed (agent_changed.go)
 		}
 	}
@@ -423,34 +257,11 @@ func (h *Hub) takeFleetInteractionsFrom(owner string, list []proto.Interaction) 
 // card is checked again once the apps were told: then it goes, and the apps are told it is over, even when the
 // withdrawal took it already (it was shown again after). Another manager's card with the id stays.
 func (h *Hub) dropCard(owner, id string) {
-	f := &h.reported
-	f.mu.Lock()
-	ix, ok := f.interactions[id]
-	other := ok && cmp.Or(ix.Manager, assistantwire.AssistantID) != owner
-	ids := []proto.Interaction{{ID: id}}
-	if ok && !other {
-		ids[0] = ix
-		delete(f.interactions, id)
-		for copyID, mirror := range f.interactions {
-			if mirror.MirrorOf == id && mirror.Manager == ix.Manager {
-				delete(f.interactions, copyID)
-				ids = append(ids, mirror)
-			}
-		}
+	gone := h.reported.cards.Retract(owner, id)
+	for _, ix := range gone {
+		h.push.withdraw(ix.ID, ix.CreatedAt)
+		h.broadcastInteractionResolved(ix, proto.NewInteractionResolvedEvent(ix))
 	}
-	f.mu.Unlock()
-	if !other {
-		for _, gone := range ids {
-			h.push.withdraw(gone.ID, gone.CreatedAt)
-			h.broadcastInteractionResolved(gone, interactionResolvedEvent(gone))
-		}
-	}
-}
-
-func sameJSON(a, b any) bool {
-	x, _ := json.Marshal(a)
-	y, _ := json.Marshal(b)
-	return string(x) == string(y)
 }
 
 // decorated is a machine's sessions as the manager listed them, stamped: its last list, with the archived rows it
@@ -521,28 +332,6 @@ func (h *Hub) mutedSessions(mid string, _ []proto.Session) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.muted[mid])
-}
-
-// pendingInteractions are the pending interactions as the manager told them, oldest first.
-func (h *Hub) pendingInteractions() []proto.Interaction {
-	f := &h.reported
-	f.mu.Lock()
-	out := make([]proto.Interaction, 0, len(f.interactions))
-	for _, ix := range f.interactions {
-		out = append(out, ix)
-	}
-	f.mu.Unlock()
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
-	return out
-}
-
-// pendingInteraction is one of them; false when it is not pending.
-func (h *Hub) pendingInteraction(id string) (proto.Interaction, bool) {
-	f := &h.reported
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	ix, ok := f.interactions[id]
-	return ix, ok
 }
 
 // fleetLive is the Live Activity's content and numbers as the manager told them last.
@@ -768,7 +557,7 @@ func (h *Hub) markInteractionSeen(id string) {
 	if id == "" {
 		return
 	}
-	ix, ok := h.pendingInteraction(id)
+	ix, ok := h.reported.cards.Find(id)
 	if !ok {
 		return
 	}
@@ -885,6 +674,7 @@ func (h *Hub) pinsChanged() {
 	if !ok {
 		return
 	}
+	h.reconcilePinnedSpaces(p.Pins.Sessions)
 	for _, peer := range h.busRoster() {
 		if peer.Role == bus.RoleManager {
 			_ = h.notifyBus(peer.ID, assistantwire.EventPins, h.pinsFor(peer.ID, p))
@@ -1044,133 +834,86 @@ func (h *Hub) deletedSessionsSettle(c *busConn) {
 
 // fleetRoutesRelayed relays the apps' requests on the manager's routes on the interactions and the sessions' states
 // (it answers them as the hub did); while it is not connected they are answered 503 assistant_offline. A device
-// that may only answer is held to a card's own choices first, here.
+// that may only answer is held to a card's own choices first, here. Registration, decoding and option mapping live
+// in hub/httpauth behind InteractionRoutesDeps; the root keeps the gates, the owner-submission proof and forwarding.
 func (h *Hub) fleetRoutesRelayed(api *http.ServeMux) {
-	api.HandleFunc("POST /api/v1/interactions/{id}/resolve", h.withoutTerminalControls(h.withNormalizedDisplayMirror(h.withClientOp("resolve", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
-		if err != nil {
-			writeBodyErr(w, err, err)
-			return
-		}
-		var res proto.Resolution
-		if err := json.Unmarshal(body, &res); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		if !h.voiceL2Gate(w, r, r.PathValue("id"), res, body) { // voice may never approve/send L2 actions (headset_presence.go)
-			return
-		}
-		r, ok := h.handoffGate(w, r, r.PathValue("id"), res) // who may approve a hand-off card (secret_handoff.go)
-		if !ok {
-			return
-		}
-		if h.artifactInteractionGate(w, r, r.PathValue("id"), res) {
-			return
-		}
-		if answerOnly(r) && (!answerMayResolve(res) || h.picksFreeText(r.PathValue("id"), res)) {
-			writeErr(w, http.StatusForbidden, errors.New("this device can only answer with a card's own choices"))
-			return
-		}
-		pr := principalOf(r.Context())
-		if pr.Role == roleScoped {
-			ix, pending := h.pendingInteraction(r.PathValue("id"))
-			if !pending || !h.scopedQuestion(ix) || res.Approve != nil || res.Allow != nil || res.Mode != "" || res.Always || res.AlwaysAllow != nil || len(res.Keys) > 0 || len(res.PreKeys) > 0 {
-				scopedPermissionDenied(w, "")
-				return
+	httpauth.RegisterInteractionRoutes(api, httpauth.InteractionRoutesDeps{
+		WithoutTerminalControls:     h.withoutTerminalControls,
+		WithNormalizedDisplayMirror: h.withNormalizedDisplayMirror,
+		WithClientOp:                h.withClientOp,
+		WithReplyReceipt:            h.withReplyReceipt,
+		PostSeen:                    h.extensionControllable(h.withMachine(h.postSeen)),
+		Principal: func(r *http.Request) httpauth.Principal {
+			p := principalOf(r.Context())
+			return httpauth.Principal{ID: p.ID, Role: p.Role}
+		},
+		Spoken:                          func(r *http.Request, body []byte) bool { return h.spoken(principalOf(r.Context()), r, body) },
+		HandoffGate:                     h.handoffGate,
+		ArtifactInteractionGate:         h.artifactInteractionGate,
+		AnswerOnly:                      answerOnly,
+		AnswerMayResolve:                answerMayResolve,
+		PicksFreeText:                   h.picksFreeText,
+		PendingInteraction:              h.reported.cards.Find,
+		ScopedQuestion:                  h.scopedQuestion,
+		ScopedPermissionDenied:          scopedPermissionDenied,
+		PendingCardHiddenFromExtensions: h.pendingCardHiddenFromExtensions,
+		ActionCardHiddenFromExtensions:  h.actionCardHiddenFromExtensions,
+		ExtensionResolveRefused: func(r *http.Request, id string, res proto.Resolution) (why, mode, mid, sid string) {
+			return h.extensionResolveRefused(principalOf(r.Context()), id, res)
+		},
+		RefuseExtensionMode: func(w http.ResponseWriter, r *http.Request, mid, sid, mode, why string) {
+			h.refuseExtensionMode(w, r, principalOf(r.Context()), mid, sid, mode, why)
+		},
+		CaptureOwnerAnswer: func(r *http.Request) *http.Request {
+			return h.captureOwnerAnswer(r)
+		},
+		CaptureClarificationProof: func(r *http.Request, text string, question assistantwire.ClarificationProof, manager string, body []byte) (*http.Request, []byte) {
+			admitted := h.captureHumanSubmission(r, text)
+			if _, verified := admitted.Context().Value(trustedSubmissionKey{}).(devicewire.Submission); !verified {
+				return r, body
 			}
-		}
-		if pr.Role == roleExtension {
-			// A pending card the token is never shown (health space, private) is answered as if it did not exist, the
-			// same 404 its read routes give, before any answer is forwarded (#12216).
-			if _, hidden := h.pendingCardHiddenFromExtensions(r.PathValue("id")); hidden {
-				writeErr(w, http.StatusNotFound, errDeleteUnknown)
-				return
-			}
-			if why, mode, mid, sid := h.extensionResolveRefused(pr, r.PathValue("id"), res); why != "" { // extension_modes.go
-				h.refuseExtensionMode(w, r, pr, mid, sid, mode, why)
-				return
-			}
-		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		h.forwardOwned(w, h.captureOwnerAnswer(r), h.byInteraction)
-	}))))
-	// A clarification is an owner's free-text message to the originating
-	// conversation, not a card answer. Restricted answer-only devices and
-	// extension principals cannot speak as the owner here. The operation receipt
-	// and the manager's client_msg_id together make an unchanged retry one message.
-	api.HandleFunc("POST /api/v1/interactions/{id}/clarify", h.withoutTerminalControls(h.withNormalizedDisplayMirror(h.withClientOp("clarify", func(w http.ResponseWriter, r *http.Request) {
-		if answerOnly(r) || principalOf(r.Context()).Role == roleExtension {
-			writeErr(w, http.StatusForbidden, errors.New("only the owner can ask an approval question"))
-			return
-		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<16))
-		if err != nil {
-			writeBodyErr(w, err, err)
-			return
-		}
-		var in struct {
-			Text        string `json:"text"`
-			ClientMsgID string `json:"client_msg_id"`
-		}
-		if json.Unmarshal(body, &in) == nil {
-			clientID := strings.TrimSpace(in.ClientMsgID)
-			ix, pending := h.pendingInteraction(r.PathValue("id"))
-			question := assistantwire.ClarificationProof{InteractionID: r.PathValue("id"), MachineID: ix.MachineID,
-				SessionID: ix.SessionID, Text: in.Text, ClientMsgID: clientID}
-			if pending && ix.CanClarify && utf8.RuneCountInString(strings.TrimSpace(in.Text)) <= 1000 {
-				admitted := h.captureHumanSubmission(r, in.Text)
-				if _, verified := admitted.Context().Value(trustedSubmissionKey{}).(devicewire.Submission); verified {
-					if clientID == "" {
-						clientID = "approval-question-" + ix.ID + "-" + randomHex(6)
-						question.ClientMsgID = clientID
-						var fields map[string]json.RawMessage
-						if json.Unmarshal(body, &fields) == nil {
-							fields["client_msg_id"], _ = json.Marshal(clientID)
-							body, _ = json.Marshal(fields)
-						}
-					}
-					if validHubClarification(question) {
-						manager := cmp.Or(ix.Manager, assistantwire.AssistantID)
-						token := h.clarificationProofs.issue(manager, question)
-						r = withClarificationRequestProof(admitted, token)
-					}
+			if question.ClientMsgID == "" {
+				question.ClientMsgID = "approval-question-" + question.InteractionID + "-" + randomHex(6)
+				var fields map[string]json.RawMessage
+				if json.Unmarshal(body, &fields) == nil {
+					fields["client_msg_id"], _ = json.Marshal(question.ClientMsgID)
+					body, _ = json.Marshal(fields)
 				}
 			}
-		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		h.forwardOwned(w, r, h.byInteraction)
-	}))))
-	// Body client_id uses the same durable operation receipts as resolve.
-	api.HandleFunc("POST /api/v1/interactions/{id}/choose", h.withReplyReceipt("choose", h.serveChoose))
-	// "Change answer": a question the assistant answered gets the user's answer (assistant/fleet_delegate.go); a device that may
-	// only answer cards does not send agents messages.
-	api.HandleFunc("POST /api/v1/interactions/{id}/reanswer", h.withoutTerminalControls(func(w http.ResponseWriter, r *http.Request) {
-		if answerOnly(r) {
-			writeErr(w, http.StatusForbidden, errors.New("this device can only answer with a card's own choices"))
-			return
-		}
-		h.forwardOwned(w, r, h.byRequest) // answered already: no longer pending, the request names its manager
-	}))
-	// Card view receipt: starts the short countdown on an unseen owner-only timed card (e.g. secret_run / secret_handoff).
-	// Restricted devices and extension tokens cannot claim the owner saw the card.
-	api.HandleFunc("POST /api/v1/interactions/{id}/seen", h.withoutTerminalControls(func(w http.ResponseWriter, r *http.Request) {
-		if answerOnly(r) || principalOf(r.Context()).Role != roleFull {
-			writeErr(w, http.StatusForbidden, errors.New("only a full user device can mark a card seen"))
-			return
-		}
-		h.forwardOwned(w, r, h.byInteraction)
-	}))
-	api.HandleFunc("GET /api/v1/interactions/history", func(w http.ResponseWriter, r *http.Request) {
-		if h.requestHasElicitation(r) {
-			r.Header.Set(assistantwire.ElicitationHeader, "1")
-		} else {
-			r.Header.Del(assistantwire.ElicitationHeader)
-		}
-		h.forwardOwned(w, r, h.byRequest)
+			if validHubClarification(question) {
+				token := h.clarificationProofs.issue(manager, question)
+				return withClarificationRequestProof(admitted, token), body
+			}
+			return r, body
+		},
+		ForwardByInteraction: func(w http.ResponseWriter, r *http.Request) {
+			h.forwardOwned(w, r, h.byInteraction)
+		},
+		ForwardByRequest: func(w http.ResponseWriter, r *http.Request) {
+			h.forwardOwned(w, r, h.byRequest)
+		},
+		Owner: func(w http.ResponseWriter, r *http.Request, by func(*http.Request) (string, error)) (string, bool) {
+			return h.owner(w, r, ownerOf(by))
+		},
+		ExtensionsOwn: h.extensionsOwn,
+		ForwardSendRecorded: func(fwd *http.Request, manager string) (int, http.Header, []byte) {
+			got := &clientOpWriter{header: make(http.Header)}
+			h.forwardSend(routeLanguageWriter{ResponseWriter: got, language: h.requestLang(fwd)}, fwd, manager)
+			got.WriteHeader(http.StatusOK)
+			return got.status, got.header, got.body.Bytes()
+		},
+		RequestHasElicitation: h.requestHasElicitation,
+		RequestLang:           h.requestLang,
+		AskQuestion:           askQuestion,
+		AskRev:                askRev,
 	})
-	// Manual mark as read (#7356): the hub drops an automatic seen before it reaches the session's owner (read_settings.go)
-	api.HandleFunc("POST /api/v1/sessions/{mid}/{sid}/seen", h.extensionControllable(h.withMachine(h.postSeen)))
 }
+
+// White-box test seams for choose_test.go; the values are owned by httpauth.
+const (
+	codeNotPending = httpauth.ChooseNotPendingCode
+	codeAskChanged = httpauth.ChooseAskChangedCode
+)
 
 // ---- what the manager asks of the hub for the nodes ----
 
@@ -1208,6 +951,12 @@ func (h *Hub) fleetAppCall(ctx context.Context, from string, p assistantwire.App
 		} else {
 			out = h.callPhoneWithWaitAutonomous(ctx, a.Name, a.Args, h.mcpWaitReporter(from, a.MachineID, callID), a.Autonomous)
 		}
+	case assistantwire.AppPhone + " " + assistantwire.PhoneCallV2:
+		if a.Name == runtimeCLITool || !strings.HasPrefix(a.Name, "phone_") {
+			out = assistantwire.PhoneCallResponse{Result: proto.TextResult("unknown tool "+a.Name, true)}
+		} else {
+			out = h.callPhoneWithWaitAutonomousV2(ctx, a.Name, a.Args, h.mcpWaitReporter(from, a.MachineID, callID), a.Autonomous)
+		}
 	default:
 		return nil, false, nil
 	}
@@ -1217,36 +966,15 @@ func (h *Hub) fleetAppCall(ctx context.Context, from string, p assistantwire.App
 
 // ---- the pushes the manager decided on ----
 
-// pushRecordingID is the recording id a manager's push names (assistantwire.Notification.RecordingID), lowercased, or
-// "" when it is not a recording id (a UUID): the push carries it as it is and an app opens it.
-func pushRecordingID(id string) string {
-	id = strings.ToLower(strings.TrimSpace(id))
-	if !clientOpUUID.MatchString(id) {
-		return ""
-	}
-	return id
+// errNoPendingCard refuses a push for a card that is not pending, or not the caller's.
+func errNoPendingCard() error {
+	return &rpc.Error{Code: devicewire.CodeNoDevice, Message: "an input push is for a pending card the manager reported"}
 }
 
 // deliverPush is deliverPushFrom the assistant the hub starts.
 func (h *Hub) deliverPush(n assistantwire.Notification) error {
 	_, err := h.deliverPushFrom(assistantwire.AssistantID, n)
 	return err
-}
-
-// relatedTodoID maps only source forms with a defined meaning. A quiet supervisor's ask:<id> is a real to-do, but a
-// model-controlled notify_user key (Asked=true) is not promoted from that prefix. todo:<id> is already a form every
-// held-push client follows, so carrying it into todo_id preserves that destination's precedence over the session.
-func relatedTodoID(key string, allowAsk bool) string {
-	key = strings.TrimSpace(key)
-	if strings.HasPrefix(key, "todo:") { // todo:<id>, the legacy todo:<id>@<round> and todo:<id>:<reason>
-		return assistantwire.RelatedTodoID(key)
-	}
-	if allowAsk {
-		if id, ok := strings.CutPrefix(key, "ask:"); ok {
-			return strings.TrimSpace(id)
-		}
-	}
-	return ""
 }
 
 // mutedPushRef applies the session and space mute rules to the same full or session-only references
@@ -1283,8 +1011,8 @@ func (h *Hub) mutedPushRef(owner, machineID, sessionID string) bool {
 // own, or none. What the extensions are told of it (agent.finished, agent.needs_you) goes to from's only, and the
 // devices that muted from (NotifyPrefs.MutedManagers) get none of it.
 //
-// It returns where an assistant's push, a finished turn or a card went (nil for a reply reminder or a decision when it
-// was not held): selected device routes, offline devices that keep it, a grading/dedup hold, or a delivery-drop reason.
+// It returns where an assistant's push, a finished turn, a card, a reply reminder or a decision went: selected device
+// routes, offline devices that keep it, a grading/dedup hold, or a delivery-drop reason.
 // A card's outcome lets the manager explain an unanswered card (a secret hand-off's expiry names whether any device
 // could take its push). The assistant's notify_user tool tells the model whether the notice reached a device route,
 // was held or dropped, and counts it as an interruption only when a device took it.
@@ -1294,9 +1022,10 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 		if n.Interaction == nil {
 			return nil, errors.New("an input push needs its interaction")
 		}
-		ix, ok := h.pendingInteraction(n.Interaction.ID)
-		if !ok || cmp.Or(ix.Manager, assistantwire.AssistantID) != from {
-			return nil, &rpc.Error{Code: devicewire.CodeNoDevice, Message: "an input push is for a pending card the manager reported"}
+		ix, ok := h.reported.cards.Find(n.Interaction.ID)
+		if !ok || cmp.Or(ix.Manager, assistantwire.AssistantID) != from ||
+			!n.Interaction.CreatedAt.IsZero() && !ix.CreatedAt.Equal(n.Interaction.CreatedAt) {
+			return nil, errNoPendingCard()
 		}
 		o := h.notifyInteractionFor(from, n.ID, ix, n.Subtitle, n.LinkCovered, n.Level, n.RelatedKey, n.Depth, n.Track, n.GateClass)
 		return &o, nil
@@ -1308,6 +1037,16 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 	}
 	switch n.Kind {
 	case assistantwire.NotifyPush: // one with an id shows once, sent again however late (a day recap's push)
+		wants := pushWants{}
+		if n.ForCard { // in the place of a card's own push, which the devices' settings for cards take, and nothing once it is over
+			ix, pending := h.reported.cards.Find(n.CardID)
+			if !pending || cmp.Or(ix.Manager, assistantwire.AssistantID) != from ||
+				!n.CardCreatedAt.IsZero() && !ix.CreatedAt.Equal(n.CardCreatedAt) {
+				return nil, errNoPendingCard()
+			}
+			n.CardCreatedAt = ix.CreatedAt
+			wants.Kind = "input"
+		}
 		if n.SessionID != "" && h.mutedPushRef(from, n.DeviceID, n.SessionID) {
 			// Match POST /api/v1/notify's mute answer. This is not a grading intercept and spends
 			// no dedup reservation, so notify_user must not describe it as entering Held pushes.
@@ -1335,33 +1074,33 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 			allowed := err == nil && out != nil && out.held == "" && out.dropped == ""
 			h.push.settleTodoPush(todoReservation, allowed)
 		}()
-		policy := pushPolicy{kind: assistantwire.NotifyPush, level: levelFor(n.Kind, n.Level), relatedKey: n.RelatedKey, notificationID: n.ID, todoID: relatedTodoID(n.RelatedKey, !n.Asked),
+		policy := pushPolicy{cardLog: h.cardLog(from, n.CardOccurrence()), kind: assistantwire.NotifyPush, level: levelFor(n.Kind, n.Level), relatedKey: n.RelatedKey, notificationID: n.ID, todoID: pushburst.RelatedTodoID(n.RelatedKey, !n.Asked),
 			depth: n.Depth, track: n.Track, cardID: n.CardID, derivedLevel: n.Level == "", asked: n.Asked, mainConv: h.isMainForManager(from, n.DeviceID, n.SessionID), gateClass: n.GateClass,
-			scheduledBriefing: from == assistantwire.AssistantID && n.Asked && n.ScheduledBriefing && h.push.pushGradingOn()}
+			scheduledBriefing: from == assistantwire.AssistantID && n.Asked && n.ScheduledBriefing && h.push.pushGradingOn(),
+			unverifiedP0:      n.UnverifiedP0}
 		if assistantwire.PushLinkOK(n.Link) {
 			policy.link = n.Link // anything else is dropped: the push opens what it would without one
 		}
-		o := h.notifyDoneUnder(from, "assistant", n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, pushWants{}, managerPushCollapseID(from, n.ID),
-			pushRecordingID(n.RecordingID), policy)
+		o := h.notifyDoneUnder(from, "assistant", n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, wants, pushburst.ManagerCollapseID(from, n.ID),
+			pushburst.RecordingID(n.RecordingID), policy)
 		out = &o
 	case assistantwire.NotifyDone:
 		o := h.notifyDoneUnder(from, "done", n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body,
 			pushWants{Kind: "done", Took: time.Duration(n.TookMS) * time.Millisecond, Long: time.Duration(n.LongMS) * time.Millisecond},
-			"", "", pushPolicy{kind: assistantwire.NotifyDone, level: levelFor(n.Kind, n.Level), relatedKey: n.RelatedKey, notificationID: n.ID, todoID: relatedTodoID(n.RelatedKey, false),
+			"", "", pushPolicy{kind: assistantwire.NotifyDone, level: levelFor(n.Kind, n.Level), relatedKey: n.RelatedKey, notificationID: n.ID, todoID: pushburst.RelatedTodoID(n.RelatedKey, false),
 				done: true, track: n.Track, gateClass: n.GateClass, scheduledBriefing: from == assistantwire.AssistantID && n.ScheduledBriefing && h.push.pushGradingOn()})
 		out = &o
 	case assistantwire.NotifyReply:
-		if held := h.notifyReplyFor(from, n.ID, n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, n.RelatedKey); held != "" {
-			out = &pushOutcome{held: held}
-		}
+		o := h.notifyReplyFor(from, n.ID, n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, n.RelatedKey)
+		out = &o
 	case assistantwire.NotifyDecide:
 		if n.Todo == nil || n.Todo.ID == "" || n.Todo.AskedAt.IsZero() || n.Todo.Recommend == "" {
 			return nil, errors.New("a decision's push needs its to-do, when it was asked and the option its OK takes")
 		}
-		if held := h.notifyDecideFor(from, n.ID, n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, *n.Todo, n.RelatedKey); held != "" {
-			out = &pushOutcome{held: held}
-		}
+		o := h.notifyDecideFor(from, n.ID, n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, *n.Todo, n.RelatedKey)
+		out = &o
 	case assistantwire.NotifyHealthWater:
+		// Legacy manager notification (built-in Health through v0.27.0; producer removed in #42426): keep until the first stable containing #42426 plus the next N-1 stable (docs/operations/n1-compatibility.md).
 		return h.notifyHealthWater(from, n)
 	default:
 		return nil, fmt.Errorf("unknown notification kind %q", n.Kind)

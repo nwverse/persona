@@ -10,11 +10,19 @@ vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
+const extSlotState = vi.hoisted(() => ({ places: [] as import("../lib/extension-ui").UIPlace[] }));
+vi.mock("../lib/extension-slots", async (original) => ({
+  ...(await original<typeof import("../lib/extension-slots")>()),
+  useExtensionSlot: (placement: string) => extSlotState.places.filter((p) => p.placement === placement),
+}));
 import { setSidebarCollapsed } from "../lib/layout";
-import { getSidebarPrefs, resetSidebarPrefs, setPageGroup, setPageShown } from "../lib/sidebar-pages";
+import { setLook } from "../lib/looks";
+import { resetLocalEnabledNavPages, restoreLocalEnabledNavPages, setLocalEnabledNavPage } from "../lib/sidebar-display";
+import { adoptSidebarEnabled, adoptSidebarOmitted, getSidebarPrefs, resetSidebarPrefs, setPageGroup, setPageShown } from "../lib/sidebar-pages";
 import { addPageGroup } from "../lib/sidebar-page-more";
 import { reset } from "../lib/store";
-import { SidebarPagesGroup } from "./settings/SidebarPages";
+import { SidebarPagesGroup } from "./settings-v2/AppearancePagesCard";
+import { arrangePageList, SidebarPageList } from "./SidebarPageList";
 import { NavGrid, Sidebar, SidebarRail } from "./shell/navigation/Sidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -43,8 +51,14 @@ const headMenuRows = async () => {
   return rows;
 };
 
+const ALL_BUILTINS = ["home", "inbox", "todos", "routines", "kb", "machines", "settings"];
+
 beforeEach(() => {
   localStorage.clear();
+  extSlotState.places = [];
+  adoptSidebarEnabled([]);
+  adoptSidebarOmitted([]);
+  resetLocalEnabledNavPages();
   setSidebarCollapsed(false);
   vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response("{}", { headers: { "Content-Type": "application/json" } }))));
   history.replaceState(null, "", "/");
@@ -56,14 +70,71 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  extSlotState.places = [];
   reset();
   resetSidebarPrefs();
+  adoptSidebarEnabled([]);
+  adoptSidebarOmitted([]);
+  resetLocalEnabledNavPages();
   vi.unstubAllGlobals();
 });
 
 describe("更多 in the sidebar", () => {
-  it("is not there while every page is in the list", async () => {
-    for (const k of ["routines", "kb", "machines", "review-center", "settings"]) setPageShown(k, true);
+  it("hides all built-in pages (including Settings) by default and keeps Settings in the assistant switcher menu", async () => {
+    act(() => root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+    expect(host.querySelectorAll("[data-page-list] a").length).toBe(0);
+    expect(moreButton()).toBeUndefined();
+    expect(await headMenuRows()).toContain("设置");
+  });
+
+  it("hides extension pages (both main section and ∨ 更多) when sidebar_enabled is empty, and shows an opted-in extension page", async () => {
+    extSlotState.places = [
+      {
+        extension: "markets",
+        extension_name: "Markets",
+        id: "watchlist",
+        title: "Watchlist",
+        icon: "chart",
+        placement: "nav_page",
+      },
+      {
+        extension: "weekly-review",
+        extension_name: "Weekly Review",
+        id: "reviews",
+        title: "Weekly Reviews",
+        icon: "read",
+        placement: "nav_page",
+        group: { id: "weekly-review", title: "Weekly Review" },
+      },
+    ];
+    act(() => root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+
+    // Neither main section rows, extension group sections, nor ∨ 更多 are rendered when sidebar_enabled is empty.
+    expect(host.querySelectorAll("[data-page-list] a").length).toBe(0);
+    expect(host.querySelectorAll("[data-page-list] [data-page-group]").length).toBe(0);
+    expect(moreButton()).toBeUndefined();
+
+    // Opting in p:markets/watchlist displays it (under More by default, or in the main list when shown).
+    act(() => setLocalEnabledNavPage("p:markets/watchlist", true));
+    await flush();
+    const more = moreButton();
+    expect(more).toBeDefined();
+    act(() => more!.click());
+    await flush();
+    expect(moreRows()).toEqual(["Watchlist"]);
+    expect(host.textContent).not.toContain("Weekly Reviews");
+
+    act(() => setPageShown("p:markets/watchlist", true));
+    await flush();
+    expect([...host.querySelectorAll<HTMLAnchorElement>("[data-page-list] a")].map((a) => a.textContent?.trim())).toEqual(["Watchlist"]);
+    expect(moreButton()).toBeUndefined();
+  });
+
+  it("is not there while every enabled page is in the list", async () => {
+    restoreLocalEnabledNavPages(ALL_BUILTINS);
+    for (const k of ALL_BUILTINS) setPageShown(k, true);
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     expect(moreButton()).toBeUndefined();
@@ -73,7 +144,10 @@ describe("更多 in the sidebar", () => {
     act(() => root.render(<SidebarView route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     expect(await headMenuRows()).toContain("设置");
-    act(() => setPageShown("settings", true));
+    act(() => {
+      restoreLocalEnabledNavPages(["settings"]);
+      setPageShown("settings", true);
+    });
     await flush();
     expect(host.querySelector('a[href="/settings"]:not([tabindex="-1"])')?.closest("[inert]")).toBeNull();
     expect(await headMenuRows()).not.toContain("设置");
@@ -83,6 +157,8 @@ describe("更多 in the sidebar", () => {
   });
 
   it("holds the daily pages put away in a fold at the list's end, folded until opened, and opens to them", async () => {
+    restoreLocalEnabledNavPages(ALL_BUILTINS);
+    setPageShown("home", true);
     setPageShown("inbox", false);
     setPageShown("todos", false);
     setPageShown("kb", false);
@@ -101,7 +177,7 @@ describe("更多 in the sidebar", () => {
     expect(pageLinks()).not.toContain("待办");
     act(() => more.click());
     expect(more.getAttribute("aria-expanded")).toBe("true");
-    expect(moreRows()).toEqual(["收件箱", "待办", "外部评审", "定时任务", "知识库", "资源", "设置"]);
+    expect(moreRows()).toEqual(["收件箱", "待办", "定时任务", "知识库", "资源", "设置"]);
     expect(localStorage.getItem("fold:pages:more")).toBe("0");
     // the head's assistant menu lists no pages, only its own Settings row
     const head = await headMenuRows();
@@ -110,6 +186,8 @@ describe("更多 in the sidebar", () => {
   });
 
   it("folds and unfolds as every sidebar group does: its rows glide, its chevron turns on the same timing", async () => {
+    restoreLocalEnabledNavPages(ALL_BUILTINS);
+    setPageShown("home", true);
     setPageShown("inbox", false);
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
@@ -131,6 +209,7 @@ describe("更多 in the sidebar", () => {
   });
 
   it("is open while one of its pages is open, that page's row current, without keeping the fold open", async () => {
+    restoreLocalEnabledNavPages(ALL_BUILTINS);
     setPageShown("inbox", false);
     act(() => root.render(<Sidebar route={{ name: "inbox" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
@@ -145,6 +224,8 @@ describe("更多 in the sidebar", () => {
   });
 
   it("keeps More available for pages put away in an older arrangement", async () => {
+    restoreLocalEnabledNavPages(ALL_BUILTINS);
+    setPageShown("home", true);
     setPageShown("inbox", false);
     setPageShown("kb", false);
     localStorage.setItem("sidebar.pages", JSON.stringify({ ...getSidebarPrefs(), more: false }));
@@ -159,14 +240,17 @@ describe("更多 in the sidebar", () => {
   });
 
   it("is a ⋯ on the rail that lists them", async () => {
+    restoreLocalEnabledNavPages(ALL_BUILTINS);
+    setPageShown("home", true);
+    setPageShown("todos", true);
     setPageShown("inbox", false);
     act(() => root.render(<SidebarRail route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     const labels = [...host.querySelectorAll("nav a")].map((a) => a.getAttribute("aria-label"));
     expect(labels).not.toContain("收件箱");
     const more = host.querySelector<HTMLButtonElement>('nav button[aria-haspopup="menu"]')!;
-    // Inbox, put away, and the pages used now and then
-    expect(more.getAttribute("aria-label")).toBe("更多（6 个页面）");
+    // Inbox, put away, and the pages used now and then (review-center is opt-in)
+    expect(more.getAttribute("aria-label")).toBe("更多（5 个页面）");
     act(() => more.click());
     await flush();
     expect(menuRows()).toContain("收件箱");
@@ -187,46 +271,39 @@ describe("更多 in the sidebar", () => {
 });
 
 describe("设置 › 通用 › 侧栏", () => {
-  const sw = (name: string) => host.querySelector<HTMLButtonElement>(`button[role="switch"][aria-label="在侧边栏显示「${name}」"]`)!;
+  const opt = (key: string, state: "sidebar" | "more" | "hidden") =>
+    host.querySelector<HTMLButtonElement>(`[data-placement-control="${key}"] [data-placement-option="${state}"]`)!;
   const rowText = (key: string) => host.querySelector<HTMLLIElement>(`li[data-page="${key}"]`)?.textContent ?? "";
   const topPageLinks = () => [...host.querySelectorAll<HTMLAnchorElement>("[data-page-list] a")].filter((a) => !a.closest("[data-page-group]")).map((a) => a.textContent?.trim() ?? "");
 
-  it("matches the sidebar defaults: TOP_PAGES on, tucked pages and 设置 off (not locked), and toggling stays 100% in sync", async () => {
+  it("matches the sidebar defaults: enabled built-in pages sit under More (not locked), and toggling stays 100% in sync", async () => {
+    restoreLocalEnabledNavPages(ALL_BUILTINS);
     act(() => root.render(<><Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} /><SidebarPagesGroup /></>));
     await flush();
-    // default top pages are on in Settings and drawn at the top of the sidebar
-    for (const [label, key] of [["总览", "home"], ["收件箱", "inbox"], ["待办", "todos"]] as const) {
-      expect(sw(label).getAttribute("aria-checked"), label).toBe("true");
-      expect(rowText(key), label).toContain("显示在侧边栏");
+    // enabled built-in pages start under More (not locked) in SidebarPagesGroup
+    for (const [label, key] of [["总览", "home"], ["收件箱", "inbox"], ["待办", "todos"], ["定时任务", "routines"], ["知识库", "kb"], ["资源", "machines"], ["设置", "settings"]] as const) {
+      expect(opt(key, "more").getAttribute("aria-checked"), label).toBe("true");
+      expect(opt(key, "sidebar").getAttribute("aria-checked"), label).toBe("false");
+      expect(opt(key, "sidebar").disabled, label).toBe(false);
     }
-    expect(topPageLinks()).toEqual(["总览", "收件箱", "待办"]);
-
-    // pages tucked under More by default appear switched off in Settings, including Settings itself (never locked)
-    for (const [label, key] of [["外部评审", "review-center"], ["定时任务", "routines"], ["知识库", "kb"], ["资源", "machines"], ["设置", "settings"]] as const) {
-      expect(sw(label).getAttribute("aria-checked"), label).toBe("false");
-      expect(sw(label).disabled, label).toBe(false);
-      expect(rowText(key), label).toContain("位于「更多」中");
-    }
+    expect(topPageLinks()).toEqual([]);
     expect(host.textContent).not.toContain("始终显示在侧边栏");
-    // a built-in page's line says where it is, not its badge's explanation
+    // a built-in page's line says its label, not its badge's explanation
     expect(rowText("inbox")).not.toContain("·");
 
-    // turning Knowledge and Settings on moves them directly into the sidebar top list
-    act(() => sw("知识库").click());
-    act(() => sw("设置").click());
+    // switching Knowledge and Settings to Sidebar moves them directly into the sidebar top list
+    act(() => opt("kb", "sidebar").click());
+    act(() => opt("settings", "sidebar").click());
     await flush();
-    expect(sw("知识库").getAttribute("aria-checked")).toBe("true");
-    expect(rowText("kb")).toContain("显示在侧边栏");
-    expect(sw("设置").getAttribute("aria-checked")).toBe("true");
-    expect(rowText("settings")).toContain("显示在侧边栏");
-    expect(topPageLinks()).toEqual(["总览", "收件箱", "待办", "知识库", "设置"]);
+    expect(opt("kb", "sidebar").getAttribute("aria-checked")).toBe("true");
+    expect(opt("settings", "sidebar").getAttribute("aria-checked")).toBe("true");
+    expect(topPageLinks()).toEqual(["知识库", "设置"]);
 
-    // turning Settings back off returns it to More, while Settings stays reachable in More and in the head assistant menu
-    act(() => sw("设置").click());
+    // switching Settings back to More returns it to More, while Settings stays reachable in More and in the head assistant menu
+    act(() => opt("settings", "more").click());
     await flush();
-    expect(sw("设置").getAttribute("aria-checked")).toBe("false");
-    expect(rowText("settings")).toContain("位于「更多」中");
-    expect(topPageLinks()).toEqual(["总览", "收件箱", "待办", "知识库"]);
+    expect(opt("settings", "more").getAttribute("aria-checked")).toBe("true");
+    expect(topPageLinks()).toEqual(["知识库"]);
     act(() => moreButton()!.click());
     await flush();
     expect(moreRows()).toContain("设置");
@@ -234,6 +311,7 @@ describe("设置 › 通用 › 侧栏", () => {
   });
 
   it("keeps 设置 reachable via More, the rail's More menu, and the assistant menu even when every page is switched off", async () => {
+    restoreLocalEnabledNavPages(ALL_BUILTINS);
     for (const k of ["home", "inbox", "todos", "review-center", "routines", "kb", "machines", "settings"]) setPageShown(k, false);
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
@@ -253,6 +331,7 @@ describe("设置 › 通用 › 侧栏", () => {
   });
 
   it("lets 设置 and previously hidden pages move between custom groups, Top, and More in sync across Sidebar and Settings", async () => {
+    restoreLocalEnabledNavPages(ALL_BUILTINS);
     const work = addPageGroup([""], "工作");
     setPageShown("kb", false);
     act(() => root.render(<><Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} /><SidebarPagesGroup /></>));
@@ -273,8 +352,8 @@ describe("设置 › 通用 › 侧栏", () => {
     await flush();
     const workLinks = [...host.querySelectorAll<HTMLAnchorElement>(`[data-page-list] [data-page-group="${work}"] a`)].map((a) => a.textContent?.trim());
     expect(workLinks).toEqual(["知识库", "设置"]);
-    expect(sw("知识库").getAttribute("aria-checked")).toBe("true");
-    expect(sw("设置").getAttribute("aria-checked")).toBe("true");
+    expect(opt("kb", "sidebar").getAttribute("aria-checked")).toBe("true");
+    expect(opt("settings", "sidebar").getAttribute("aria-checked")).toBe("true");
     expect(host.querySelector(`[data-settings-group="sidebar-pages"] [data-page-group="${work}"] li[data-page="settings"]`)).not.toBeNull();
 
     // right-click context menu on Settings in the sidebar moves it back to More and syncs Settings
@@ -287,8 +366,7 @@ describe("设置 › 通用 › 侧栏", () => {
     const moreChoice = [...document.body.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')].find((el) => el.textContent?.trim() === "更多")!;
     act(() => moreChoice.click());
     await flush();
-    expect(sw("设置").getAttribute("aria-checked")).toBe("false");
-    expect(rowText("settings")).toContain("位于「更多」中");
+    expect(opt("settings", "more").getAttribute("aria-checked")).toBe("true");
     expect(host.querySelector(`[data-settings-group="sidebar-pages"] [data-page-group=""] li[data-page="settings"]`)).not.toBeNull();
     expect(host.querySelector(`[data-page-list] [data-page-group="${work}"] a[href="/settings"]`)).toBeNull();
 
@@ -308,17 +386,18 @@ describe("设置 › 通用 › 侧栏", () => {
       settingsLi.dispatchEvent(new Event("dragend", { bubbles: true }));
     });
     await flush();
-    expect(sw("设置").getAttribute("aria-checked")).toBe("true");
+    expect(opt("settings", "sidebar").getAttribute("aria-checked")).toBe("true");
     expect(host.querySelector(`[data-settings-group="sidebar-pages"] [data-page-group="${work}"] li[data-page="settings"]`)).not.toBeNull();
     expect(host.querySelector(`[data-page-list] [data-page-group="${work}"] a[href="/settings"]`)).not.toBeNull();
   });
 
   it("preserves legacy saved assign:{settings:''} and moves a page with its arrows; 恢复默认 forgets every choice", async () => {
+    restoreLocalEnabledNavPages(ALL_BUILTINS);
     setPageGroup("settings", "");
     act(() => root.render(<><Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} /><SidebarPagesGroup /></>));
     await flush();
     // legacy saved placement of Settings at top stays shown in both Sidebar and Settings
-    expect(sw("设置").getAttribute("aria-checked")).toBe("true");
+    expect(opt("settings", "sidebar").getAttribute("aria-checked")).toBe("true");
     expect(topPageLinks()).toContain("设置");
 
     const order = () => [...host.querySelectorAll("li[data-page]")].map((li) => li.getAttribute("data-page"));
@@ -332,17 +411,82 @@ describe("设置 › 通用 › 侧栏", () => {
     await flush();
     expect(order().slice(0, 2)).toEqual([first, second]);
     expect(getSidebarPrefs()).toEqual({ order: [], shown: [], hidden: [] });
-    expect(sw("设置").getAttribute("aria-checked")).toBe("false");
+    expect(opt("settings", "hidden").getAttribute("aria-checked")).toBe("true");
     expect(topPageLinks()).not.toContain("设置");
   });
 
   it("has no hide-More control while keeping put-away pages in the normal list", async () => {
+    restoreLocalEnabledNavPages(["kb"]);
     setPageShown("kb", false);
     act(() => root.render(<SidebarPagesGroup />));
     await flush();
     expect(host.querySelector("[data-sidebar-more]")).toBeNull();
     expect(host.textContent).not.toContain("显示「更多」");
     expect(getSidebarPrefs().hidden).toEqual(["kb"]);
-    expect(host.textContent).toContain("位于「更多」中");
+    expect(opt("kb", "more").getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("hides Pages and custom u: groups in Agents-only mode on both expanded Sidebar and collapsed SidebarRail while keeping Settings in the assistant menu (#40459)", async () => {
+    const work = addPageGroup([""], "自定义分组");
+    setPageGroup("kb", work);
+    setPageShown("settings", true);
+    setLook("sidebar_view", "agents");
+
+    // Expanded sidebar: Pages, More, and custom u: group are hidden; Settings stays in the assistant menu.
+    act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+    expect(host.querySelector(`[data-page-group="${work}"]`)).toBeNull();
+    expect(host.querySelector('a[href="/settings"]')).toBeNull();
+    expect(moreButton()).toBeUndefined();
+    expect(await headMenuRows()).toContain("设置");
+
+    // Collapsed rail: Pages icons, custom u: group, and rail More menu are hidden; Settings stays in the assistant menu.
+    act(() => root.render(<SidebarRail route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+    const railNav = host.querySelector<HTMLElement>('[data-sidebar-rail] nav[aria-label="页面"]')!;
+    expect(railNav.querySelectorAll("a")).toHaveLength(0);
+    expect(railNav.querySelectorAll("button")).toHaveLength(0);
+    expect(await headMenuRows()).toContain("设置");
+  });
+
+  it("omits hidden destinations (New group, Top, More) from an extension page's Move menu in Agents-only mode (#40459)", async () => {
+    setLook("sidebar_view", "agents");
+    const extA = { k: "p:ext-a/home", label: "Ext A", icon: "plug" as const, to: { name: "home" as const } };
+    const extB = { k: "p:ext-b/home", label: "Ext B", icon: "plug" as const, to: { name: "home" as const } };
+    const singleGroupList = arrangePageList([{ id: "ext-a", title: "Ext A Group", pages: [extA] }], []);
+    const twoGroupList = arrangePageList(
+      [
+        { id: "ext-a", title: "Ext A Group", pages: [extA] },
+        { id: "ext-b", title: "Ext B Group", pages: [extB] },
+      ],
+      [],
+    );
+
+    // Single extension group: no Move to group submenu (no other visible destination).
+    act(() => root.render(<SidebarPageList list={singleGroupList} reg={() => () => {}} hover={() => {}} activeKey="" go={() => () => {}} />));
+    await flush();
+    const singleRow = host.querySelector<HTMLAnchorElement>('[data-page-group="ext-a"] a')!;
+    act(() => singleRow.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 })));
+    await flush();
+    expect(menuRows().some((r) => r.includes("移动到分组"))).toBe(false);
+    await closeMenu();
+
+    // Two extension groups: Move to group lists only visible extension groups, never New group / Top / More.
+    act(() => root.render(<SidebarPageList list={twoGroupList} reg={() => () => {}} hover={() => {}} activeKey="" go={() => () => {}} />));
+    await flush();
+    const rowA = host.querySelector<HTMLAnchorElement>('[data-page-group="ext-a"] a')!;
+    act(() => rowA.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 })));
+    await flush();
+    const moveItem = [...document.body.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')].find((el) => el.textContent?.includes("移动到分组"))!;
+    expect(moveItem).toBeDefined();
+    act(() => moveItem.click());
+    await flush();
+    const subItems = menuRows();
+    expect(subItems).toContain("Ext A Group");
+    expect(subItems).toContain("Ext B Group");
+    expect(subItems.some((r) => r.includes("新建分组"))).toBe(false);
+    expect(subItems).not.toContain("更多");
+    expect(subItems).not.toContain("顶部");
+    await closeMenu();
   });
 });

@@ -54,7 +54,7 @@ export function effectiveConfig(output, route) {
   for (const source of documents) {
     if (source === inline[0] || !route) continue
     const persona = personaServer(source.info?.mcp)
-    if (persona !== undefined && persona?.url !== route.remoteConfig.url) throw refusal()
+    if (persona !== undefined && (!route.remoteConfig || persona?.url !== route.remoteConfig.url)) throw refusal()
   }
   return inline[0].info
 }
@@ -97,6 +97,7 @@ export function policyEnvironment(env, file, route) {
   if (route) {
     if (config.mcp !== undefined && !isObject(config.mcp)) throw refusal()
     config.mcp = { ...config.mcp, persona: route.remoteConfig }
+    if (!route.remoteConfig && isObject(config.mcp.servers)) config.mcp.servers = { ...config.mcp.servers, persona: undefined }
   }
   return { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify(config) }
 }
@@ -109,17 +110,26 @@ export function createSupervisionStore({ home, bin, env, directory, run = runFil
   let rootReady
   const owned = new Set()
   async function ensureRoot() {
-    rootReady ??= (async () => {
-      const persona = resolve(home, '.persona')
-      if (contained(persona, root)) throw refusal()
-      // Resolve existing ancestors and symlinks (including dangling targets) before creating anything:
-      // a symlink from home or the configured root must not create a directory in shared Persona data.
-      if (contained(await canonicalPath(persona), await canonicalPath(root))) throw refusal()
-      await mkdir(root, { recursive: true, mode: 0o700 })
-      const actualPersona = await canonicalPath(persona)
-      const actualRoot = await realpath(root)
-      if (contained(actualPersona, actualRoot)) throw refusal()
-    })()
+    if (!rootReady) {
+      const attempt = (async () => {
+        const persona = resolve(home, '.persona')
+        if (contained(persona, root)) throw refusal()
+        // Resolve existing ancestors and symlinks (including dangling targets) before creating anything:
+        // a symlink from home or the configured root must not create a directory in shared Persona data.
+        if (contained(await canonicalPath(persona), await canonicalPath(root))) throw refusal()
+        await mkdir(root, { recursive: true, mode: 0o700 })
+        const actualPersona = await canonicalPath(persona)
+        const actualRoot = await realpath(root)
+        if (contained(actualPersona, actualRoot)) throw refusal()
+      })()
+      rootReady = attempt
+      try {
+        await attempt
+      } catch (error) {
+        if (rootReady === attempt) rootReady = undefined
+        throw error
+      }
+    }
     return rootReady
   }
   async function create(text) {
@@ -192,25 +202,33 @@ export function createSupervisionStore({ home, bin, env, directory, run = runFil
   // entry runs on its own id and on no policy (2.x advertised no policy channel before rotation existed). Written
   // atomically under the private root, never under ~/.persona.
   let natives = new Map()
+  let nativesQueue = Promise.resolve()
+  const serializeNatives = (fn) => {
+    const run = nativesQueue.catch(() => {}).then(fn)
+    nativesQueue = run.catch(() => {})
+    return run
+  }
   const validNative = (value) => typeof value === 'string' && value.length > 0 && value.length <= 1024
-  async function loadNatives() {
-    let text
-    try {
-      const persona = resolve(home, '.persona')
-      if (contained(persona, root) || contained(await canonicalPath(persona), await canonicalPath(root))) throw refusal()
-      const file = join(root, NATIVES_FILE), info = await lstat(file)
-      if (!info.isFile() || info.isSymbolicLink() || info.size > 4 * 1024 * 1024) throw refusal()
-      text = await readFile(file, 'utf8')
-    } catch (error) { if (error.code === 'ENOENT') { natives = new Map(); return } throw error }
-    const data = JSON.parse(text)
-    if (!isObject(data) || data.kind !== NATIVES_KIND || data.version !== 1 || !isObject(data.sessions)) throw refusal()
-    const next = new Map()
-    for (const [id, entry] of Object.entries(data.sessions)) {
-      if (!validNative(id) || !isObject(entry) || !Array.isArray(entry.chain) || entry.chain[0] !== id || !entry.chain.every(validNative) ||
-        !entry.chain.includes(entry.current) || typeof entry.policy !== 'string' || !/^[0-9a-f]{64}$/.test(entry.policy)) throw refusal()
-      next.set(id, { chain: [...entry.chain], current: entry.current, policy: entry.policy })
-    }
-    natives = next
+  function loadNatives() {
+    return serializeNatives(async () => {
+      let text
+      try {
+        const persona = resolve(home, '.persona')
+        if (contained(persona, root) || contained(await canonicalPath(persona), await canonicalPath(root))) throw refusal()
+        const file = join(root, NATIVES_FILE), info = await lstat(file)
+        if (!info.isFile() || info.isSymbolicLink() || info.size > 4 * 1024 * 1024) throw refusal()
+        text = await readFile(file, 'utf8')
+      } catch (error) { if (error.code === 'ENOENT') { natives = new Map(); return } throw error }
+      const data = JSON.parse(text)
+      if (!isObject(data) || data.kind !== NATIVES_KIND || data.version !== 1 || !isObject(data.sessions)) throw refusal()
+      const next = new Map()
+      for (const [id, entry] of Object.entries(data.sessions)) {
+        if (!validNative(id) || !isObject(entry) || !Array.isArray(entry.chain) || entry.chain[0] !== id || !entry.chain.every(validNative) ||
+          !entry.chain.includes(entry.current) || typeof entry.policy !== 'string' || !/^[0-9a-f]{64}$/.test(entry.policy)) throw refusal()
+        next.set(id, { chain: [...entry.chain], current: entry.current, policy: entry.policy })
+      }
+      natives = next
+    })
   }
   async function saveNatives(next) {
     await ensureRoot()
@@ -229,15 +247,28 @@ export function createSupervisionStore({ home, bin, env, directory, run = runFil
     for (const [id, entry] of natives) for (const native of entry.chain) if (native !== id) out.set(native, id)
     return out
   }
-  async function setNative(id, native, policy) {
-    if (!validNative(id) || !validNative(native) || typeof policy !== 'string' || !/^[0-9a-f]{64}$/.test(policy)) throw refusal()
-    const before = natives.get(id) ?? { chain: [id], current: id }
-    if (!before.chain.includes(native) && before.chain.length >= MAX_NATIVES) throw refusal()
-    const chain = before.chain.includes(native) ? before.chain : [...before.chain, native]
-    const next = new Map(natives)
-    if (chain.length === 1 && native === id && policy === EMPTY_FINGERPRINT) next.delete(id)
-    else next.set(id, { chain, current: native, policy })
-    await saveNatives(next)
+  function setNative(id, native, policy) {
+    if (!validNative(id) || !validNative(native) || typeof policy !== 'string' || !/^[0-9a-f]{64}$/.test(policy)) {
+      return Promise.reject(refusal())
+    }
+    return serializeNatives(async () => {
+      const before = natives.get(id) ?? { chain: [id], current: id }
+      if (!before.chain.includes(native) && before.chain.length >= MAX_NATIVES) throw refusal()
+      const chain = before.chain.includes(native) ? before.chain : [...before.chain, native]
+      const next = new Map(natives)
+      if (chain.length === 1 && native === id && policy === EMPTY_FINGERPRINT) next.delete(id)
+      else next.set(id, { chain, current: native, policy })
+      await saveNatives(next)
+    })
+  }
+  function removeNative(id) {
+    if (!validNative(id)) return Promise.reject(refusal())
+    return serializeNatives(async () => {
+      if (!natives.has(id)) return
+      const next = new Map(natives)
+      next.delete(id)
+      await saveNatives(next)
+    })
   }
   async function verify(record, route) {
     if (!record || await readFile(record.file, 'utf8') !== record.text) throw refusal()
@@ -249,7 +280,7 @@ export function createSupervisionStore({ home, bin, env, directory, run = runFil
     if (!Array.isArray(config.instructions) || !config.instructions.includes(record.file)) throw refusal()
     const prior = env.OPENCODE_CONFIG_CONTENT ? JSON.parse(stripJsonc(env.OPENCODE_CONFIG_CONTENT)).instructions ?? [] : []
     if (prior.some((file) => !config.instructions.includes(file))) throw refusal()
-    if (route && (personaServer(config.mcp)?.url !== route.remoteConfig.url)) throw refusal()
+    if (route?.remoteConfig && (personaServer(config.mcp)?.url !== route.remoteConfig.url)) throw refusal()
     return workerEnv
   }
   return {
@@ -266,6 +297,7 @@ export function createSupervisionStore({ home, bin, env, directory, run = runFil
     chainOf,
     absorbed,
     setNative,
+    removeNative,
     async check(record) {
       if (record && await readFile(record.file, 'utf8') !== record.text) throw refusal()
     },

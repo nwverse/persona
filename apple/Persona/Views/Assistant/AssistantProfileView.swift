@@ -24,6 +24,7 @@ enum AssistantProfileRoute: String, Hashable, CaseIterable, Sendable {
     case avatar
     case defaultPermissions
     case computers
+    case assistantMigration
     case channels
     case mail
     case preferences
@@ -58,6 +59,8 @@ enum AssistantProfileRoute: String, Hashable, CaseIterable, Sendable {
         #if os(iOS)
         case "preferences":
             self = .preferences
+        case "defaultPermissions":
+            self = .defaultPermissions
         #endif
         case "replySpeech":
             self = .replySpeech
@@ -102,6 +105,7 @@ enum AssistantProfileRoute: String, Hashable, CaseIterable, Sendable {
         case .avatar: AnyView(PersonaSettingsPage())
         case .defaultPermissions: AnyView(DefaultPermissionsView())
         case .computers: AnyView(MachinesView(settingsScope: true))
+        case .assistantMigration: AnyView(AssistantMigrationSheet())
         case .channels: AnyView(ChannelsView())
         case .mail: AnyView(MailSettingsGate { MailAccountsView(inSheet: false) })
         case .preferences: AnyView(AssistantProfilePreferences())
@@ -149,7 +153,7 @@ struct AssistantProfileView: View {
     }
 
     var body: some View {
-        Group { if AppStyle.current.usesBeautifulUI { cards } else { list } }
+        StyleAdaptiveView { cards } plain: { list }
         // Keep both style trees out of every page modifier's opaque type (`MainPagesStackTests`, #10288).
         .stackSegment()
         .pageTitle("Persona")
@@ -526,12 +530,11 @@ struct AssistantProfileView: View {
 
     /// The header's room: in the BeautifulUI style on the token grid, in every other style what it always had.
     private struct HeaderRoom: ViewModifier {
-        @ViewBuilder func body(content: Content) -> some View {
-            if AppStyle.current.usesBeautifulUI {
-                content.padding(.top, Theme.Space.xl)
-            } else {
-                content.padding(.top, 28).padding(.bottom, Theme.Space.m)
-            }
+        func body(content: Content) -> some View {
+            content.stylePadding(
+                beautiful: EdgeInsets(top: Theme.Space.xl, leading: 0, bottom: 0, trailing: 0),
+                plain: EdgeInsets(top: 28, leading: 0, bottom: Theme.Space.m, trailing: 0)
+            )
         }
     }
 
@@ -579,7 +582,6 @@ struct AssistantProfileView: View {
         })
     }
     private static let relayTitle = String(localized: "Fold routine replies from other chats")
-    private static let relayFooter = String(localized: "When background rounds are folded, routine replies from other chats stay in an expandable row in the main chat and skip the finished notification. Questions and replies marked for you still appear.")
     private static let foldTitle = String(localized: "Fold background rounds")
     private static let foldFooter = String(localized: "Rounds that another conversation, a scheduled task or a follow-up started in the main chat or a leader conversation show as one line you can open. Rounds that ask or tell you something stay shown.")
 
@@ -696,6 +698,10 @@ struct AssistantProfileView: View {
 
 #endif
 
+extension AssistantProfileView {
+    static let relayFooter = String(localized: "Skip completion notifications for routine replies from other chats in the main chat. Questions and replies marked for you still notify you. Turn this off to use your usual notification settings.")
+}
+
 /// One thing Persona will do on its own: a task's next run.
 struct AssistantUpcoming: Identifiable, Hashable {
     var id: String
@@ -728,7 +734,7 @@ struct AssistantUpcomingRow: View {
     var item: AssistantUpcoming
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI { beautiful } else { plain }
+        StyleAdaptiveView { beautiful } plain: { plain }
     }
 
     /// The BeautifulUI style: its list row, the kind's mark, what and when, the time on the right.
@@ -926,7 +932,7 @@ struct AssistantRunRow: View {
     }
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI { beautiful } else { plain }
+        StyleAdaptiveView { beautiful } plain: { plain }
     }
 
     /// BeautifulUI's task row: only confirmed `.succeeded` earns the green check; receipt, running, unconfirmed/unknown,

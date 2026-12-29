@@ -31,6 +31,38 @@ private const val MAX_FRAME_BYTES = 4 * 1024 * 1024
 private const val MAX_BACKLOG_COST = 8 * 1024 * 1024L
 private const val BACKPRESSURE_TIMEOUT_MS = 10_000L
 
+/**
+ * The event-stream cursor rules for a hello (#40625, spec/fixtures/sync-driver/event_cursor.json): an absent or
+ * empty stream is no stream at all, so it never resumes, clears any cursor and leaves nothing to replay from.
+ * Whitespace-only streams are non-empty and compared exactly, without trimming.
+ */
+internal object EventStreamRule {
+    fun streamOf(stream: String?): String? = stream?.takeIf { it.isNotEmpty() }
+
+    fun resumes(resumed: Boolean?, eventStream: String?, resumeFrom: Pair<String, Long>?): Boolean =
+        resumed == true &&
+            !eventStream.isNullOrEmpty() &&
+            resumeFrom != null &&
+            resumeFrom.first.isNotEmpty() &&
+            eventStream == resumeFrom.first
+
+    fun freshStream(resumed: Boolean, eventStream: String?): String? =
+        if (resumed) null else streamOf(eventStream)
+
+    fun resumePoint(stream: String?, seq: Long): Pair<String, Long>? =
+        streamOf(stream)?.let { it to seq }
+
+    fun afterHello(cursor: Pair<String, Long>?, eventStream: String?, seq: Long, resumed: Boolean): Pair<String, Long>? {
+        val stream = streamOf(eventStream) ?: return null
+        if (cursor == null || stream != cursor.first) return stream to seq
+        if (resumed) return cursor
+        return stream to maxOf(cursor.second, seq)
+    }
+}
+
+/** A hello after the stream rules ran, with the incompatibility code that ends the connection after its delivery. */
+private data class AppliedHello(val hello: Hello, val incompatibleCode: String? = null)
+
 data class HubNetwork(
     val id: String,
     val available: Boolean = true,
@@ -143,6 +175,16 @@ class OkHttpHubConnection(
     override val compatibility = _compatibility.asStateFlow()
     private val _currentHello = MutableStateFlow<SocketHello?>(null)
     override val currentHello = _currentHello.asStateFlow()
+    private val _offeredHello = MutableStateFlow<SocketHello?>(null)
+    /**
+     * [currentHello] with the features and public layout owner the hub names now (`features_changed`). [currentHello]
+     * keeps what the socket opened with: it is the socket's identity, and a new one ends what runs on the old one.
+     */
+    val offeredHello = _offeredHello.asStateFlow()
+    private fun publishHello(hello: SocketHello?) {
+        _currentHello.value = hello
+        _offeredHello.value = hello
+    }
     private val _serverFeatures = MutableStateFlow<Set<String>>(emptySet())
     val serverFeatures = _serverFeatures.asStateFlow()
     private val _imageLimits = MutableStateFlow(ImageLimitsTable.Standard)
@@ -248,7 +290,7 @@ class OkHttpHubConnection(
     @Volatile private var restartAttempts = 0
 
     /** Where the next socket resumes from: the stream and its last broadcast seen. */
-    internal val resumePoint: Pair<String, Long>? get() = eventStream?.let { it to lastEventSeq.get() }
+    internal val resumePoint: Pair<String, Long>? get() = EventStreamRule.resumePoint(eventStream, lastEventSeq.get())
 
     init {
         http.access = ::accessFor
@@ -313,7 +355,7 @@ class OkHttpHubConnection(
     }
 
     private fun clearRoute() {
-        if (_currentHello.value != null) _currentHello.value = null
+        if (_currentHello.value != null) publishHello(null)
         _route.value = null
         _tunnel.value = null
         updateDiagnostics { it.copy(currentPath = null, fingerprint = null, heartbeatSeconds = null, pongTimeoutSeconds = null) }
@@ -758,7 +800,7 @@ class OkHttpHubConnection(
         require(base.hubPath(url)?.startsWith("/api/") == true) { "Expected an API path" }
         val request = Request.Builder().url(url).apply {
             headers.forEach { (name, value) -> header(name, value) }
-        }.header("Authorization", "Bearer ${owner.token}").method(method, compatibleRequestBody(path, body)).build()
+        }.header("Authorization", "Bearer ${owner.token}").method(method, body).build()
         return clientForTimeout(readTimeoutSeconds, writeTimeoutSeconds).newCall(request) to owner
     }
 
@@ -1016,7 +1058,7 @@ class OkHttpHubConnection(
         )
         resumed = false
         _heartbeat.value = Heartbeat(20, 15)
-        _currentHello.value = null
+        publishHello(null)
         val ws = webSocketFactory.newWebSocket(
             authorized(socketUrl(selected.endpoint.baseUrl(), state.resumeFrom), state.owner).build(),
             object : WebSocketListener() {
@@ -1075,7 +1117,7 @@ class OkHttpHubConnection(
                     recordSocketDrop(state)
                     synchronized(lock) {
                         state.ended = true
-                        if (socket === webSocket) _currentHello.value = null
+                        if (socket === webSocket) publishHello(null)
                     }
                     // 1001 "going away": the hub is stopping (a deploy) and the next one takes over within seconds.
                     if (code == 1001) markRestart()
@@ -1097,7 +1139,7 @@ class OkHttpHubConnection(
                     recordSocketDrop(state)
                     synchronized(lock) {
                         state.ended = true
-                        if (socket === webSocket) _currentHello.value = null
+                        if (socket === webSocket) publishHello(null)
                     }
                     val error = response?.use { HubFailure.from(it) } ?: HubFailure.from(t)
                     state.messages.trySend(Signal.Failed(error))
@@ -1160,7 +1202,7 @@ class OkHttpHubConnection(
                 outgoing.trySend(Drained(drained))
             }
             state.activity.close()
-            synchronized(lock) { if (socket === ws) { socket = null; _currentHello.value = null } }
+            synchronized(lock) { if (socket === ws) { socket = null; publishHello(null) } }
             if (mailbox === state.messages) mailbox = null
         }
     }
@@ -1262,7 +1304,12 @@ class OkHttpHubConnection(
                 state.synchronizedData = true
                 ready()
                 restartSince = null
-                state.freshStream?.let { eventStream = it; state.freshStream = null }
+                state.freshStream?.let { stream ->
+                    val normalized = EventStreamRule.streamOf(stream)
+                    eventStream = normalized
+                    state.cursor = EventStreamRule.resumePoint(normalized, lastEventSeq.get())
+                    state.freshStream = null
+                }
                 if (!_weakNetwork.value) onlineIfLiveSocket(state, state.ws!!)
                 val previous = lastOverloadedSocket.get()
                 if (previous in 1L until state.socketNumber) {
@@ -1300,9 +1347,13 @@ class OkHttpHubConnection(
         val previousSeq = lastEventSeq.get()
         val raw = runCatching { JsonCodec.parseToJsonElement(signal.value) as? JsonObject }.getOrNull()
         val type = (raw?.get("type") as? JsonPrimitive)?.contentOrNull
-        // Every broadcast carries its number (the hello's is where the stream stood, handled with it).
-        if (type != "hello") (raw?.get("event_seq") as? JsonPrimitive)?.longOrNull?.let { seq ->
-            lastEventSeq.accumulateAndGet(seq, ::maxOf)
+        // Every broadcast carries its number (the hello's is where the stream stood, handled with it). Private
+        // extension frames have no broadcast cursor, and a socket without an active stream has no cursor to move.
+        if (type != "hello" && type != "extension_ui_stream" && (eventStream != null || state.freshStream != null)) {
+            (raw?.get("event_seq") as? JsonPrimitive)?.longOrNull?.let { seq ->
+                lastEventSeq.accumulateAndGet(seq, ::maxOf)
+                EventStreamRule.resumePoint(eventStream ?: state.freshStream, lastEventSeq.get())?.let { state.cursor = it }
+            }
         }
         if (type == "hub_restarting") {
             markRestart()
@@ -1312,8 +1363,21 @@ class OkHttpHubConnection(
         // Decoded from the tree parsed above: frames (a backlog of items is large) are read from text once.
         val event = raw?.let(ServerEvent::decode) ?: return
         var incompatibleHelloCode: String? = null
+        var appliedHello: Hello? = null
         when (event) {
-            is Hello -> incompatibleHelloCode = applySocketHello(state, raw, event)
+            is Hello -> {
+                val applied = applySocketHello(state, raw, event)
+                incompatibleHelloCode = applied.incompatibleCode
+                appliedHello = applied.hello
+            }
+            is persona.core.contracts.FeaturesChangedEvent -> {
+                val opened = _currentHello.value?.takeIf { it.generation == state.socketNumber } ?: return
+                readFeatures(state, event.features)
+                synchronized(lock) {
+                    if (_currentHello.value === opened) _offeredHello.value =
+                        opened.copy(hello = opened.hello.copy(features = event.features, uiPlacementsOwner = event.uiPlacementsOwner))
+                }
+            }
             is ClientHelloAck -> if ("client_hello" in state.features && "heartbeat" in state.features &&
                 event.heartbeat.interval > 0 && event.heartbeat.pongTimeout > 0) {
                 _heartbeat.value = event.heartbeat
@@ -1378,6 +1442,7 @@ class OkHttpHubConnection(
             else -> Unit
         }
         val stampedEvent = when (event) {
+            is Hello -> appliedHello ?: event
             is MessageSendStateEvent -> event.copy(socketGeneration = state.socketNumber)
             is persona.core.contracts.TodoSendStateEvent -> event.copy(socketGeneration = state.socketNumber)
             else -> event
@@ -1390,10 +1455,13 @@ class OkHttpHubConnection(
 
     /**
      * Applies a hello: identity/feature checks, resume/replay state, advertised endpoints and the sync job.
-     * Returns an incompatibility error code when this hello immediately ends the connection after delivery.
+     * Returns the hello after the stream rules ran (so listeners never see a rejected resumed flag) and an
+     * incompatibility error code when this hello immediately ends the connection after delivery.
      */
-    private suspend fun applySocketHello(state: SocketRunState, raw: JsonObject, event: Hello): String? {
-        val ws = state.ws ?: return null
+    private suspend fun applySocketHello(state: SocketRunState, raw: JsonObject, event: Hello): AppliedHello {
+        val decision = EventStreamRule.resumes(event.resumed, event.eventStream, state.cursor)
+        val hello = if (event.resumed == true && !decision) event.copy(resumed = false) else event
+        val ws = state.ws ?: return AppliedHello(hello)
         val helloCompat = HubCompat.of(event, config.appBuild ?: 0L, connected = true)
         val diagnosticRejection = event.hubId == null && event.clientId == null && event.features.isEmpty() &&
             (helloCompat != HubCompat.Ok || (event.minClientProtocol ?: 0) > 0 || (event.minAppBuild ?: 0L) > 0L)
@@ -1406,7 +1474,7 @@ class OkHttpHubConnection(
         if (!diagnosticRejection && expectedHelloHubIds.isNotEmpty() && event.hubId !in expectedHelloHubIds) {
             throw HubFailure(HubError.HubMismatch, retryable = false)
         }
-        lastHello = event
+        lastHello = hello
         if (diagnosticRejection) {
             if (helloCompat != HubCompat.Ok) _compatibility.value = helloCompat
             state.receivedHello = true
@@ -1416,20 +1484,18 @@ class OkHttpHubConnection(
                 delay(2_000)
                 state.messages.send(Signal.Failed(HubFailure(HubError.Incompatible, code = fallbackCode, retryable = false)))
             }
-            return null
+            return AppliedHello(hello)
         }
         _compatibility.value = helloCompat
         if (helloCompat == HubCompat.AppTooOld) {
             state.receivedHello = true
             state.helloDeadline?.cancel()
-            return HubCompat.CodeAppTooOld
+            return AppliedHello(hello, HubCompat.CodeAppTooOld)
         }
         event.mesh?.hubs?.firstOrNull { it.center == true }?.hubId?.let { learnedCenter ->
             centerHubId = learnedCenter
         }
-        state.features = event.features.toSet()
-        _serverFeatures.value = state.features
-        if (CountsViewFeature !in state.features) synchronized(countsViewsLock) { latestCountsByManager.clear() }
+        readFeatures(state, event.features)
         _imageLimits.value = event.imageLimits ?: ImageLimitsTable.Standard
         if (!state.features.containsAll(config.requiredFeatures)) {
             throw HubFailure(HubError.Incompatible, retryable = false)
@@ -1439,20 +1505,29 @@ class OkHttpHubConnection(
             if (socket === ws && state.scope.isActive && network === state.attemptNetwork &&
                 !closed && !revoked && !state.ended) {
                 if (_route.value == null) routeOwner?.first?.let(::publishRoute)
-                _currentHello.value = SocketHello(state.socketNumber, event)
+                publishHello(SocketHello(state.socketNumber, hello))
             }
         }
         state.helloDeadline?.cancel()
-        resumed = event.resumed == true && state.resumeFrom != null && event.eventStream == state.resumeFrom.first
+        resumed = decision
         val waitToStartOver = !resumed && state.previousDrain?.isCompleted == false
         state.replayThrough = event.eventSeq?.takeIf { resumed && it > lastEventSeq.get() }
         if (!resumed) {
             // Starting over: what the gap missed is refetched, so the stream counts from here. It is
             // not resumable until that is done; a drop before then starts over again.
             if (!waitToStartOver) startedOver.set(state.socketNumber)
-            eventStream = null
-            lastEventSeq.set(event.eventSeq ?: 0)
-            state.freshStream = event.eventStream
+            val next = EventStreamRule.afterHello(state.cursor, event.eventStream, event.eventSeq ?: 0L, resumed)
+            state.cursor = next
+            lastEventSeq.set(next?.second ?: 0L)
+            val fresh = EventStreamRule.freshStream(resumed, event.eventStream)
+            if (state.synchronizedData) {
+                // The socket is already in sync, so a repeated hello switches its stream at once.
+                eventStream = fresh
+                state.freshStream = null
+            } else {
+                eventStream = null
+                state.freshStream = fresh
+            }
             surfaceHeldDrop()
         }
         // Resumed: the missed broadcasts follow and raise lastEventSeq themselves; jumping to
@@ -1478,7 +1553,14 @@ class OkHttpHubConnection(
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { state.messages.send(Signal.Failed(HubFailure.from(error))) }
         }
-        return null
+        return AppliedHello(hello)
+    }
+
+    /** The hub's features, from a hello or the `features_changed` that replaces it. */
+    private fun readFeatures(state: SocketRunState, features: List<String>) {
+        state.features = features.toSet()
+        _serverFeatures.value = state.features
+        if (CountsViewFeature !in state.features) synchronized(countsViewsLock) { latestCountsByManager.clear() }
     }
 
     /** Queues one decoded event for the outgoing subscriber channel, choosing/awaiting its backlog budget. */
@@ -1492,6 +1574,7 @@ class OkHttpHubConnection(
             if (!state.draining.get() && state.canReplayOverflow.get() && event !is Hello && signal.cost <= MAX_BACKLOG_COST / 2) {
                 lastOverloadedSocket.accumulateAndGet(state.socketNumber, ::maxOf)
                 lastEventSeq.set(previousSeq)
+                state.cursor = EventStreamRule.resumePoint(eventStream ?: state.freshStream, previousSeq)
                 throw HubFailure(HubError.Transport)
             }
             if (!state.draining.get() && deliveryBudget.reserveWithinDeadline(signal.cost)) deliveryBudget
@@ -1530,7 +1613,7 @@ class OkHttpHubConnection(
             synchronized(lock) {
                 state.ended = true
                 if (socket === webSocket && !closed && !revoked) {
-                    _currentHello.value = null
+                    publishHello(null)
                     _failure.value = HubFailure(HubError.Timeout)
                     setState(ConnectionState.Connecting)
                 }
@@ -1624,6 +1707,8 @@ class OkHttpHubConnection(
         _failure.value = HubFailure(HubError.Protocol, code = SocketSnapshot.FrameUnavailable)
         eventStream = null
         state.freshStream = null
+        state.cursor = null
+        lastEventSeq.set(0)
         refreshVisibleSnapshotsSocket(state)
     }
 
@@ -1658,6 +1743,8 @@ class OkHttpHubConnection(
         val attemptNetwork: HubNetwork,
         val pendingPing: AtomicReference<Pair<String, CompletableDeferred<Unit>>?>,
     ) {
+        /** The live cursor of this socket: starts at [resumeFrom] and follows every hello and broadcast frame. */
+        var cursor: Pair<String, Long>? = resumeFrom
         var queuedDelivery = false
         /** Under [OkHttpHubConnection.lock]: a queued hello must not revive proof after an OkHttp failure callback. */
         var ended = false
@@ -1674,6 +1761,9 @@ class OkHttpHubConnection(
         var helloDeadline: Job? = null
     }
 
+    /** What the app itself says in its hello, beside what every app built on this connection does. */
+    internal val clientFeatures: Set<String> get() = config.clientFeatures
+
     private fun clientHello(features: Set<String>) = buildJsonObject {
         put("type", "client_hello")
         put("platform", "android")
@@ -1688,7 +1778,8 @@ class OkHttpHubConnection(
         put("locale", persona.core.contracts.ClientLanguage.tag)
         putJsonArray("features") {
             (setOf("endpoints", "ws_notify", "app_ping", "elicitation", "approval_mirrors", persona.core.contracts.api.AgentMessageHoldFeature,
-                persona.core.contracts.generated.ExtensionHubCapability.TOOL_VIEWS, ProtocolCompatibility.CAPABILITY, CountsViewFeature, persona.core.contracts.SessionLiveFeature, persona.core.contracts.TodoSendStateFeature) + config.clientFeatures).forEach { add(it) }
+                persona.core.contracts.generated.ExtensionHubCapability.TOOL_VIEWS, ProtocolCompatibility.CAPABILITY, CountsViewFeature, persona.core.contracts.SessionLiveFeature, persona.core.contracts.TodoSendStateFeature,
+                persona.core.contracts.FeaturesChangedFeature) + config.clientFeatures).forEach { add(it) }
             if ("ws_notify_replay_v1" in features) add("ws_notify_replay_v1")
         }
         if ("heartbeat" in features) {
@@ -1702,10 +1793,12 @@ class OkHttpHubConnection(
     /** The socket's URL; with the stream and last broadcast seen, so the hub replays what was missed (#1574). */
     internal fun socketUrl(base: HttpUrl, resumeFrom: Pair<String, Long>?): HttpUrl =
         base.hubUrl("/api/v1/ws").newBuilder().apply {
-            addQueryParameter("features", "sessions_list,sessions_hierarchy,extension_ui_stream_v1,approval_mirrors,${ProtocolCompatibility.CAPABILITY},${persona.core.contracts.generated.ExtensionHubCapability.TOOL_VIEWS},$CountsViewFeature,${SocketSnapshot.Feature},${persona.core.contracts.UIPlacementsFeature},${persona.core.contracts.SessionLiveFeature},${persona.core.contracts.TodoSendStateFeature}")
+            addQueryParameter("features", "sessions_list,sessions_hierarchy,extension_ui_stream_v1,approval_mirrors,${ProtocolCompatibility.CAPABILITY},${persona.core.contracts.generated.ExtensionHubCapability.TOOL_VIEWS},$CountsViewFeature,${SocketSnapshot.Feature},${persona.core.contracts.UIPlacementsFeature},${persona.core.contracts.SessionLiveFeature},${persona.core.contracts.TodoSendStateFeature},${persona.core.contracts.FeaturesChangedFeature}")
             resumeFrom?.let { (stream, seq) ->
-                addQueryParameter("event_stream", stream)
-                addQueryParameter("event_seq", seq.toString())
+                EventStreamRule.streamOf(stream)?.let { nonEmpty ->
+                    addQueryParameter("event_stream", nonEmpty)
+                    addQueryParameter("event_seq", seq.toString())
+                }
             }
         }.build()
 

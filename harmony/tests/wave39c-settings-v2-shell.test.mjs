@@ -59,7 +59,10 @@ function defaultPairedContext(overrides = {}) {
       'inbox_sources',
       'extension_manager',
       'modules',
-      'module.recording'
+      'module.recording',
+      'module.health',
+      'module.weekly-review',
+      'module.external-review'
     ],
     hasScreenSharing: true,
     hasAlarms: true,
@@ -215,11 +218,31 @@ test('unpaired and demo visibility gating hides Hub-only groups cleanly', () => 
   assert.ok(!modIds.includes('phone_meeting_options'));
   assert.ok(!modIds.includes('phone_live_screen'));
   assert.ok(!modIds.includes('phone_native_alarms'));
-  assert.ok(modIds.includes('phone_health_reports'));
+  assert.ok(!modIds.includes('phone_health_reports'));
 
-  // Older hubs without `modules` marker fail open for Meetings.
+  // Enabling health alone exposes phone_health_reports without enabling phone_meeting_options.
+  const healthOnlyMods = settingsV2EntriesInCategory('modules', defaultPairedContext({ features: ['model_configuration', 'modules', 'module.health'] })).map((e) => e.id);
+  assert.ok(healthOnlyMods.includes('phone_health_reports'));
+  assert.ok(!healthOnlyMods.includes('phone_meeting_options'));
+
+  // Older hubs without `modules` marker cannot express explicit opt-in, so Meetings and Health stay off.
   const olderHubMods = settingsV2EntriesInCategory('modules', defaultPairedContext({ features: ['model_configuration'] })).map((e) => e.id);
-  assert.ok(olderHubMods.includes('phone_meeting_options'));
+  assert.ok(!olderHubMods.includes('phone_meeting_options'));
+  assert.ok(!olderHubMods.includes('phone_health_reports'));
+
+  // Unpaired or paired-but-disconnected state keeps both off even if stale features array is non-empty.
+  const disconnectedMods = settingsV2EntriesInCategory('modules', defaultPairedContext({ pairedHub: false, features: ['modules', 'module.recording', 'module.health'] })).map((e) => e.id);
+  assert.ok(!disconnectedMods.includes('phone_meeting_options'));
+  assert.ok(!disconnectedMods.includes('phone_health_reports'));
+  const pairedOfflineMods = settingsV2EntriesInCategory('modules', defaultPairedContext({ pairedHub: true, connected: false, features: ['modules', 'module.recording', 'module.health'] })).map((e) => e.id);
+  assert.ok(!pairedOfflineMods.includes('phone_meeting_options'));
+  assert.ok(!pairedOfflineMods.includes('phone_health_reports'));
+
+  // Weekly review follows the same strict opt-in gate under Memory.
+  assert.ok(!settingsV2EntriesInCategory('memory', minimalPaired).some((e) => e.id === 'weekly_review'));
+  assert.ok(!settingsV2EntriesInCategory('memory', defaultPairedContext({ features: ['model_configuration'] })).some((e) => e.id === 'weekly_review'));
+  assert.ok(!settingsV2EntriesInCategory('memory', defaultPairedContext({ pairedHub: true, connected: false, features: ['modules', 'module.weekly-review'] })).some((e) => e.id === 'weekly_review'));
+  assert.ok(settingsV2EntriesInCategory('memory', defaultPairedContext({ features: ['model_configuration', 'modules', 'module.weekly-review'] })).some((e) => e.id === 'weekly_review'));
 
   assert.deepEqual(settingsV2EntriesInCategory('integrations', minimalPaired).map((e) => e.id), ['integrations']);
   assert.equal(resolveSettingsV2CategoryDestination('integrations', minimalPaired).page, 'integrations');
@@ -489,8 +512,10 @@ test('SettingsV2View, SettingsPage, Index, and LabsSettingsPage obey design syst
   assert.match(settingsRootBlock, /onDemo:\s*\(\)\s*=>/);
   assert.match(settingsRootBlock, /onExitDemo:\s*\(\)\s*=>/);
   assert.match(indexSrc, /isSettingsV2CategoryPage\(this\.phoneSettingsPage\)/);
-  assert.match(indexSrc, /!this\.model\.profile\.id && \['notifications', 'translation', 'diagnostics'\]\.includes\(page\)/);
-  assert.match(indexSrc, /if \(page === 'weekly_review'\) \{ this\.phoneSettingsShown = false; this\.spacesShown = false; this\.openWeeklyReviewSheet\(\); return; \}/);
+  const routes = readFileSync(path.join(HARMONY_ROOT, 'entry/src/main/ets/models/ShellRoutes.ets'), 'utf8');
+  assert.match(routes, /!this\.model\.profile\.id && \['notifications', 'translation', 'diagnostics'\]\.includes\(page\)/);
+  assert.match(routes, /if \(page === 'weekly_review'\) \{ this\.phoneSettingsShown = false; this\.spacesShown = false; this\.host\.openWeeklyReview\(\); return; \}/);
+  assert.match(indexSrc, /openWeeklyReview: \(\): void => this\.sheets\.openWeeklyReviewSheet\(\)/);
 
   // Legacy page keys (phone_settings_advanced, settings_v2, weekly_review) remain routable.
   assert.match(indexSrc, /this\.phoneSettingsPage==='phone_settings_advanced'/);
@@ -540,4 +565,46 @@ test('pairing help follows the connected device settings rows in each locale', (
       assert.ok(catalog.get(key)?.includes(path), `${locale} ${key} should point to ${path}`);
     }
   }
+});
+
+test('Settings v2 root exposes Scan to sign in on the web shortcut gated by browser_qr_match and searchable in all locales', () => {
+  const expectedLabels = {
+    base: 'Scan to sign in on the web',
+    en_US: 'Scan to sign in on the web',
+    zh_CN: '扫码登录网页',
+    ja_JP: 'Webログインをスキャン'
+  };
+  const pairedWithQr = defaultPairedContext({ features: ['browser_qr_match'] });
+  const pairedWithoutQr = defaultPairedContext({ features: ['model_configuration'] });
+  const demoWithQr = defaultPairedContext({ pairedHub: false, isDemo: true, features: ['browser_qr_match'] });
+
+  for (const [locale, expected] of Object.entries(expectedLabels)) {
+    const catalog = loadMergedLocaleCatalog(locale);
+    const tr = (key) => catalog.get(key) || key;
+    assert.equal(tr('browser_qr_scan'), expected, `${locale} browser_qr_scan`);
+
+    // Searchable by localized label when browser_qr_match is advertised, and hidden without it or in demo.
+    const hit = searchSettingsV2(expected, pairedWithQr, tr);
+    assert.ok(hit.entries.some((m) => m.entry.id === 'scan_web_signin' && m.routePage === 'scan_web_signin'),
+      `${locale} search should find scan_web_signin`);
+    assert.ok(!searchSettingsV2(expected, pairedWithoutQr, tr).entries.some((m) => m.entry.id === 'scan_web_signin'),
+      `${locale} search must hide scan_web_signin without browser_qr_match`);
+    assert.ok(!searchSettingsV2(expected, demoWithQr, tr).entries.some((m) => m.entry.id === 'scan_web_signin'),
+      `${locale} search must hide scan_web_signin in demo mode`);
+  }
+
+  // Auxiliary searchOnly entry does not duplicate rows inside the Devices category list.
+  assert.ok(!settingsV2EntriesInCategory('devices', pairedWithQr).some((e) => e.id === 'scan_web_signin'));
+
+  // SettingsV2View mounts BrowserLogin at the top of SettingsV2Home (covering standard & shortSettings) and for search.
+  const v2View = readFileSync(path.join(HARMONY_ROOT, 'entry/src/main/ets/components/SettingsV2View.ets'), 'utf8');
+  const devicesPage = readFileSync(path.join(HARMONY_ROOT, 'entry/src/main/ets/components/SignedInDevicesPage.ets'), 'utf8');
+  const browserLogin = readFileSync(path.join(HARMONY_ROOT, 'entry/src/main/ets/components/BrowserLogin.ets'), 'utf8');
+  assert.match(v2View, /id\('settings_v2\.scan_web_signin'\)/);
+  assert.match(v2View, /variant:\s*'settingsRow'/);
+  assert.match(v2View, /!this\.model\.demo && this\.model\.features\.includes\('browser_qr_match'\)/);
+  assert.match(v2View, /if \(id === 'scan_web_signin'\)/);
+  assert.match(v2View, /showTrigger:\s*false/);
+  assert.match(devicesPage, /BrowserLogin\(/);
+  assert.match(browserLogin, /variant:\s*'button' \| 'settingsRow'/);
 });

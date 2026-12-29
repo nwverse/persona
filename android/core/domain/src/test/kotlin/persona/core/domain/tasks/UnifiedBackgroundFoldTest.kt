@@ -8,6 +8,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.ImagePayload
 import persona.core.contracts.Interaction
 import persona.core.contracts.Injected
 import persona.core.contracts.Item
@@ -23,18 +24,41 @@ import persona.core.domain.lines.chatLines
 
 /** #35466: heterogeneous unified background coalescing, settled-approval collapse and fail-visible boundaries. */
 class UnifiedBackgroundFoldTest {
-    private fun user(n: Int, text: String, source: MessageSource? = null) =
+    private fun user(n: Int, text: String, source: MessageSource? = null, queued: Boolean? = null) =
         Item("u$n", n, ts = "2026-12-20T10:00:${n.toString().padStart(2, '0')}Z", role = "user", kind = "text",
-            text = text, source = source)
+            text = text, source = source, queued = queued)
     private fun reply(n: Int, text: String = "Done") =
         Item("a$n", n, role = "assistant", kind = "text", text = text)
+    private fun assistantImage(n: Int) =
+        Item("img$n", n, role = "assistant", kind = "image", image = ImagePayload("image/png", "AA=="))
+    private fun ownerImage(id: String, n: Int, clientMsgId: String? = null) =
+        Item(id, n, role = "user", kind = "image", clientMsgId = clientMsgId, image = ImagePayload("image/png", "AA=="))
+    private fun mixedOwner(n: Int, text: String, imageCount: Int = 1): List<Item> =
+        listOf(user(n, text).copy(id = "m$n#0", clientMsgId = "m$n")) +
+            (1..imageCount).map { part ->
+                Item("m$n#$part", n, role = "user", kind = "image", clientMsgId = "m$n",
+                    image = ImagePayload("image/png", "AA=="))
+            }
     private fun use(n: Int, tool: String, input: kotlinx.serialization.json.JsonObject? = null) =
         Item("use$n", n, role = "assistant", kind = "tool_use", toolUseId = "call$n", toolName = tool, toolInput = input)
     private fun result(n: Int, call: Int, text: String = "ok", error: Boolean? = null) =
         Item("res$n", n, role = "user", kind = "tool_result", toolUseId = "call$call", text = text, isError = error)
 
-    private fun project(items: List<Item>, folding: BackgroundFolding = BackgroundFolding(unified = true)): List<ChatLine> =
-        AssistantConversation.project(chatLines(items.map(::LineItem), LineOptions()).lines, items, folding).foreground
+    private fun project(items: List<Item>, folding: BackgroundFolding = BackgroundFolding(unified = true), inline: Boolean = false): List<ChatLine> =
+        AssistantConversation.project(chatLines(items.map(::LineItem), LineOptions()).lines, items, folding, inline).foreground
+
+    private fun projectAbsorbedReply(owner: List<Item>): List<ChatLine> {
+        val next = owner.maxOf { it.seq } + 1
+        val items = listOf(user(0, "Earlier unanswered question")) + owner + listOf(
+            use(next, "Read"), result(next + 1, next),
+            user(next + 3, "Background supervision", MessageSource("supervision"), queued = false),
+            reply(next + 4, "The owner-facing answer"),
+        )
+        return project(items, inline = true)
+    }
+
+    private fun emptyResponseOwners(lines: List<ChatLine>): List<String> =
+        lines.filterIsInstance<ChatLine.EmptyResponse>().map { it.user.id }
 
     private fun groups(lines: List<ChatLine>): List<UnifiedBackgroundGroup> =
         lines.mapNotNull { (it as? ChatLine.Extra)?.payload as? UnifiedBackgroundGroup }
@@ -88,6 +112,375 @@ class UnifiedBackgroundFoldTest {
         val secondGroup = all.drop(firstGroup + 1).indexOfFirst { it.isGroup() } + firstGroup + 1
         assertTrue(firstGroup < secondGroup)
         assertTrue(all.subList(firstGroup, secondGroup).any { it.id == "u6" })
+    }
+
+    @Test fun midTurnSupervisionCannotFoldAnUnansweredOwnerReply() {
+        for (queued in listOf(false, true)) {
+            val items = listOf(
+                user(1, "Please inspect this"),
+                reply(2, "An intermediate update"),
+                use(3, "Read"), result(4, 3),
+                user(5, "Background supervision", MessageSource("supervision"), queued),
+                reply(6, "The owner-facing answer"),
+            )
+            val foreground = project(items, inline = true)
+            assertTrue("The owner reply stays visible when queued=$queued", foreground.any { it.id == "a6" })
+            assertTrue(rounds(foreground).isEmpty())
+            assertTrue(groups(foreground).isEmpty())
+        }
+    }
+
+    @Test fun backgroundRoundReplyDoesNotSettleAnUnansweredOwner() {
+        for (queued in listOf(false, true)) {
+            val items = listOf(
+                user(1, "Owner question"),
+                user(2, "Background patrol", MessageSource("patrol", title = "Nightly")), reply(3, "Patrol result"),
+                user(4, "Background supervision", MessageSource("supervision"), queued),
+                reply(5, "The owner-facing answer"),
+            )
+            val foreground = project(items, inline = true)
+            assertTrue("The owner reply stays visible when queued=$queued", foreground.any { it.id == "a5" })
+            assertEquals(listOf("bg-u2"), rounds(foreground).map { it.id })
+            assertTrue(rounds(foreground).single().lines.any { it.id == "a3" })
+        }
+    }
+
+    @Test fun supervisionOnlyRoundStillFoldsWithoutAnOwnerQuestion() {
+        val items = listOf(
+            user(1, "Background supervision", MessageSource("supervision")),
+            use(2, "Read"), result(3, 2), reply(4, "Background result"),
+        )
+        val foreground = project(items, inline = true)
+        val round = rounds(foreground).single()
+        assertEquals("bg-u1", round.id)
+        assertTrue(round.lines.any { it.id == "a4" })
+        assertFalse(foreground.any { it.id == "a4" })
+    }
+
+    @Test fun supervisionAfterAnOwnerReplyStartsANewFoldedRound() {
+        val items = listOf(
+            user(1, "Owner question"), reply(2, "Owner answer"),
+            user(3, "Background supervision", MessageSource("supervision")),
+            use(4, "Read"), result(5, 4), reply(6, "Background result"),
+        )
+        val foreground = project(items, inline = true)
+        val round = rounds(foreground).single()
+        assertEquals("bg-u3", round.id)
+        assertTrue(round.lines.any { it.id == "a6" })
+        assertTrue(foreground.any { it.id == "u1" })
+        assertTrue(foreground.any { it.id == "a2" })
+        assertFalse(foreground.any { it.id == "a6" })
+    }
+
+    @Test fun assistantImageSettlesOwnerBeforeNewSupervision() {
+        val items = listOf(
+            user(1, "Draw a chart"), assistantImage(2),
+            user(3, "Background supervision", MessageSource("supervision")),
+            use(4, "Read"), result(5, 4), reply(6, "Background result"),
+        )
+        val foreground = project(items, inline = true)
+        val round = rounds(foreground).single()
+        assertEquals("bg-u3", round.id)
+        assertTrue(round.lines.any { it.id == "a6" })
+        assertFalse(foreground.any { it.id == "a6" })
+    }
+
+    @Test fun withdrawnOwnerMessageDoesNotProtectNewSupervision() {
+        val items = listOf(
+            user(1, "Withdrawn question").copy(withdrawn = true),
+            user(2, "Background supervision", MessageSource("supervision")),
+            use(3, "Read"), result(4, 3), reply(5, "Background result"),
+        )
+        val foreground = project(items, inline = true)
+        val round = rounds(foreground).single()
+        assertEquals("bg-u2", round.id)
+        assertTrue(round.lines.any { it.id == "a5" })
+        assertFalse(foreground.any { it.id == "a5" })
+    }
+
+    @Test fun absorbedRoundWithoutOwnerAnswerStaysFolded() {
+        val emptyTurns = listOf(
+            listOf(Item("a6", 6, role = "assistant", kind = "text", text = "Still working", narration = true)),
+            listOf(use(6, "Read"), result(7, 6)),
+            listOf(reply(6, " ")),
+        )
+        for (tail in emptyTurns) {
+            val items = listOf(
+                user(1, "Please inspect this"),
+                use(2, "Read"), result(3, 2),
+                user(5, "Background supervision", MessageSource("supervision"), queued = true),
+            ) + tail
+            val foreground = project(items, inline = true)
+            val round = rounds(foreground).single()
+            assertEquals("bg-u5", round.id)
+            assertTrue(groups(foreground).isEmpty())
+            assertFalse(foreground.any { line -> tail.any { it.id == line.id } })
+        }
+    }
+
+    @Test fun absorbedRoundWithoutOwnerAnswerStaysInQuietBackground() {
+        val items = listOf(
+            user(1, "Please inspect this"),
+            use(2, "Read"), result(3, 2),
+            user(5, "Background supervision", MessageSource("supervision"), queued = true),
+            Item("a6", 6, role = "assistant", kind = "text", text = "Still working", narration = true),
+        )
+        val conversation = AssistantConversation.project(
+            chatLines(items.map(::LineItem), LineOptions()).lines,
+            items,
+            folding = null,
+            inline = false,
+        )
+        assertFalse(conversation.foreground.any { it.id == "u5" || it.id == "w-u5" })
+        assertTrue(conversation.background.any { it.id == "u5" || it.id == "w-u5" })
+    }
+
+    @Test fun absorbedNonQueuedReplyClearsOwnerEmptyResponse() {
+        val items = listOf(
+            user(1, "Please inspect this"),
+            use(2, "Read"), result(3, 2),
+            user(5, "Background supervision", MessageSource("supervision"), queued = false),
+            reply(6, "The owner-facing answer"),
+        )
+        for (folding in listOf(BackgroundFolding(unified = true), null)) {
+            val foreground = AssistantConversation.project(
+                chatLines(items.map(::LineItem), LineOptions()).lines,
+                items,
+                folding = folding,
+                inline = true,
+            ).foreground
+            assertTrue(foreground.any { it.id == "a6" })
+            assertTrue("The answered owner must not retain a No-response card", foreground.none { it is ChatLine.EmptyResponse })
+        }
+    }
+
+    @Test fun absorbedReplyCleanupKeepsOtherUnansweredOwnerEmptyResponse() {
+        val items = listOf(
+            user(1, "Please inspect this"),
+            use(2, "Read"), result(3, 2),
+            user(5, "Background supervision", MessageSource("supervision"), queued = false),
+            reply(6, "The owner-facing answer"),
+            user(7, "A separate unanswered question"),
+        )
+        val foreground = project(items, inline = true)
+        val emptyResponses = foreground.filterIsInstance<ChatLine.EmptyResponse>()
+        assertEquals(listOf("u7"), emptyResponses.map { it.user.id })
+    }
+
+    @Test fun absorbedMixedMediaReplyClearsTextOwnerEmptyResponse() {
+        val items = mixedOwner(1, "Please inspect these", imageCount = 2) + listOf(
+            use(3, "Read"), result(4, 3),
+            user(5, "Background supervision", MessageSource("supervision"), queued = false),
+            reply(6, "The owner-facing answer"),
+        )
+        for (folding in listOf(BackgroundFolding(unified = true), null)) {
+            val foreground = AssistantConversation.project(
+                chatLines(items.map(::LineItem), LineOptions()).lines,
+                items,
+                folding = folding,
+                inline = true,
+            ).foreground
+            assertTrue(foreground.any { it.id == "a6" })
+            assertTrue(
+                "The mixed-media owner's text fallback must be removed",
+                foreground.filterIsInstance<ChatLine.EmptyResponse>().none { it.user.id == "m1#0" },
+            )
+        }
+    }
+
+    @Test fun absorbedMixedTagTextThenImageClearsOnlyAnsweredOwnerFallback() {
+        val foreground = projectAbsorbedReply(listOf(
+            user(1, "Please inspect this").copy(id = "u1#0", clientMsgId = "owner-1"),
+            ownerImage("u1#1", 1),
+            ownerImage("u1#2", 1),
+        ))
+        assertTrue(foreground.any { it.id == "a6" })
+        assertEquals(listOf("u0"), emptyResponseOwners(foreground))
+    }
+
+    @Test fun absorbedMixedTagVariantsKeepOwnerCorrelation() {
+        val variants = linkedMapOf(
+            "untagged image then tagged text" to listOf(
+                ownerImage("u1#0", 1),
+                user(1, "Please inspect this").copy(id = "u1#1", clientMsgId = "owner-1"),
+                ownerImage("u1#2", 1),
+                ownerImage("u1#3", 1),
+            ),
+            "empty client id uses entry prefix" to listOf(
+                user(1, "Please inspect this").copy(id = "u1#0", clientMsgId = ""),
+                ownerImage("u1#1", 1),
+            ),
+            "whitespace client id uses entry prefix" to listOf(
+                user(1, "Please inspect this").copy(id = "u1#0", clientMsgId = "   "),
+                ownerImage("u1#1", 1),
+            ),
+            "text id without hash uses entry prefix" to listOf(
+                user(1, "Please inspect this").copy(id = "u1", clientMsgId = "owner-1"),
+                ownerImage("u1#media0", 1),
+            ),
+        )
+        for ((shape, owner) in variants) {
+            val foreground = projectAbsorbedReply(owner)
+            assertTrue("$shape keeps the absorbed answer visible", foreground.any { it.id == "a6" })
+            assertEquals("$shape keeps only the earlier fallback", listOf("u0"), emptyResponseOwners(foreground))
+        }
+    }
+
+    @Test fun absorbedTaggedTextThenUntaggedTextKeepsEarlierFallback() {
+        val foreground = projectAbsorbedReply(listOf(
+            user(1, "First unanswered question").copy(id = "u1#0", clientMsgId = "owner-1"),
+            user(1, "Second question").copy(id = "u1#1"),
+        ))
+        assertTrue(foreground.any { it.id == "a6" })
+        assertEquals(listOf("u0", "u1#0"), emptyResponseOwners(foreground))
+    }
+
+    @Test fun absorbedTextContinuationOrderMatchesServer() {
+        val variants = linkedMapOf(
+            "untagged text then tagged text" to listOf(
+                user(1, "First unanswered question").copy(id = "u1#0"),
+                user(1, "Second question").copy(id = "u1#1", clientMsgId = "owner-1"),
+            ),
+            "untagged text then untagged text" to listOf(
+                user(1, "First question").copy(id = "u1#0"),
+                user(1, "Second question").copy(id = "u1#1"),
+            ),
+            "tagged text then image then untagged text" to listOf(
+                user(1, "First unanswered question").copy(id = "u1#0", clientMsgId = "owner-1"),
+                ownerImage("u1#1", 1),
+                user(1, "Second question").copy(id = "u1#2"),
+            ),
+        )
+        for ((shape, owner) in variants) {
+            val foreground = projectAbsorbedReply(owner)
+            val expected = if (shape == "untagged text then untagged text") listOf("u0") else listOf("u0", "u1#0")
+            assertEquals("$shape keeps the correct fallbacks", expected, emptyResponseOwners(foreground))
+        }
+    }
+
+    @Test fun absorbedRecordBoundariesKeepEarlierFallback() {
+        val variants = linkedMapOf(
+            "shared client id across entry prefixes" to listOf(
+                user(1, "First unanswered question").copy(id = "entry-a#0", clientMsgId = "owner-1"),
+                ownerImage("entry-b#0", 1, clientMsgId = "owner-1"),
+            ),
+            "shared client id across sequence numbers" to listOf(
+                user(1, "First unanswered question").copy(id = "u1#0", clientMsgId = "owner-1"),
+                ownerImage("u1#1", 2, clientMsgId = "owner-1"),
+            ),
+            "shared entry prefix across sequence numbers" to listOf(
+                user(1, "First unanswered question").copy(id = "u1#0"),
+                user(2, "Second question").copy(id = "u1#1"),
+            ),
+        )
+        for ((shape, owner) in variants) {
+            val foreground = projectAbsorbedReply(owner)
+            assertEquals("$shape keeps the earlier fallback", listOf("u0", owner.first().id), emptyResponseOwners(foreground))
+        }
+    }
+
+    @Test fun absorbedIndependentMessagesKeepEarlierFallback() {
+        val foreground = projectAbsorbedReply(listOf(
+            user(1, "First unanswered question").copy(id = "u1#0", clientMsgId = "owner-1"),
+            user(2, "Second question").copy(id = "u2#0", clientMsgId = "owner-2"),
+        ))
+        assertTrue(foreground.any { it.id == "a7" })
+        assertEquals(listOf("u0", "u1#0"), emptyResponseOwners(foreground))
+    }
+
+    @Test fun absorbedDifferentClientIdsWithSharedPrefixKeepEarlierFallback() {
+        val foreground = projectAbsorbedReply(listOf(
+            user(1, "First unanswered question").copy(id = "u1#0", clientMsgId = "owner-1"),
+            user(1, "Second question").copy(id = "u1#1", clientMsgId = "owner-2"),
+        ))
+        assertTrue(foreground.any { it.id == "a6" })
+        assertEquals(listOf("u0", "u1#0"), emptyResponseOwners(foreground))
+    }
+
+    @Test fun absorbedOwnerAfterGenuineInputKeepsEarlierFallback() {
+        val foreground = projectAbsorbedReply(listOf(
+            user(1, "First unanswered question").copy(id = "u1#0", clientMsgId = "owner-1"),
+            user(2, "A separate conversation", MessageSource("conversation")),
+            user(2, "Second question").copy(id = "u1#1"),
+        ))
+        assertTrue(foreground.any { it.id == "a7" })
+        assertEquals(listOf("u0", "u1#0"), emptyResponseOwners(foreground))
+    }
+
+    @Test fun absorbedToolResultMediaDoesNotAnswerOwner() {
+        val toolMedia = listOf(
+            assistantImage(8).copy(toolUseId = "call6"),
+            Item("img8", 8, role = "assistant", kind = "visualization", toolUseId = "call6"),
+        )
+        for (media in toolMedia) {
+            val items = listOf(
+                user(1, "Please inspect this"),
+                use(2, "Read"), result(3, 2),
+                user(5, "Background supervision", MessageSource("supervision"), queued = false),
+                use(6, "Read"), result(7, 6), media,
+            )
+            val foreground = project(items, inline = true)
+            assertEquals("Tool-associated ${media.kind} must stay folded", listOf("bg-u5"), rounds(foreground).map { it.id })
+            assertFalse(foreground.any { it.id == "img8" })
+            assertEquals(
+                "Tool-associated ${media.kind} must not clear the owner fallback",
+                listOf("u1"), foreground.filterIsInstance<ChatLine.EmptyResponse>().map { it.user.id },
+            )
+        }
+    }
+
+    @Test fun independentUnansweredMixedOwnerKeepsEmptyResponse() {
+        val foreground = project(mixedOwner(1, "No answer yet", imageCount = 2), inline = true)
+        assertEquals(listOf("m1#0"), foreground.filterIsInstance<ChatLine.EmptyResponse>().map { it.user.id })
+    }
+
+    @Test fun absorbedMixedMediaReplyKeepsEarlierIndependentOwnerEmptyResponse() {
+        val items = mixedOwner(1, "First unanswered question") + mixedOwner(2, "Second question") + listOf(
+            use(3, "Read"), result(4, 3),
+            user(5, "Background supervision", MessageSource("supervision"), queued = false),
+            reply(6, "The second answer"),
+        )
+        val foreground = project(items, inline = true)
+        assertTrue(foreground.any { it.id == "a6" })
+        assertEquals(listOf("m1#0"), foreground.filterIsInstance<ChatLine.EmptyResponse>().map { it.user.id })
+    }
+
+    @Test fun absorbedImageOnlyExchangeKeepsEarlierOwnerEmptyResponse() {
+        val imageOnly = Item("m2#0", 2, role = "user", kind = "image", clientMsgId = "m2",
+            image = ImagePayload("image/png", "AA=="))
+        val items = listOf(
+            user(1, "First unanswered question"), imageOnly,
+            use(3, "Read"), result(4, 3),
+            user(5, "Background supervision", MessageSource("supervision"), queued = false),
+            reply(6, "The image answer"),
+        )
+        val foreground = project(items, inline = true)
+        assertEquals(listOf("u1"), foreground.filterIsInstance<ChatLine.EmptyResponse>().map { it.user.id })
+    }
+
+    @Test fun absorbedGeneratedImageStillPromotesRoundAndClearsEmptyResponse() {
+        val items = listOf(
+            user(1, "Draw a chart"),
+            use(2, "Read"), result(3, 2),
+            user(5, "Background supervision", MessageSource("supervision"), queued = false),
+            assistantImage(6),
+        )
+        val foreground = project(items, inline = true)
+        assertTrue("A generated image keeps the absorbed round promoted", foreground.any { it.id == "u5" })
+        assertTrue(rounds(foreground).isEmpty())
+        assertTrue(groups(foreground).isEmpty())
+        assertTrue(foreground.none { it is ChatLine.EmptyResponse })
+    }
+
+    @Test fun absorbedRoundFailVisibleSignalsDoNotNeedOwnerAnswer() {
+        val ownerWork = listOf(user(1, "Please inspect this"), use(2, "Read"), result(3, 2))
+        val supervision = user(5, "Background supervision", MessageSource("supervision"), queued = true)
+        val pending = project(ownerWork + supervision + use(6, "ask_user"), inline = true)
+        assertTrue("A pending question stays visible without an assistant answer", rounds(pending).isEmpty() && groups(pending).isEmpty())
+
+        val terminal = Item("n6", 6, role = "assistant", kind = "notice", text = "API Error: 502 boom")
+        val failed = project(ownerWork + supervision + terminal, inline = true)
+        assertTrue("A terminal error stays visible without an assistant answer", rounds(failed).isEmpty() && groups(failed).isEmpty())
     }
 
     @Test fun settledAskUserRoundIsClassifiedSettledApprovalAndCollapsesIntoGroup() {
@@ -477,6 +870,165 @@ class UnifiedBackgroundFoldTest {
         val completeItems = listOf(user(13, "supervise", conv), complete, result(15, 14, "Accepted."))
         val completeResults = completeItems.filter { it.kind == "tool_result" }.associateBy { it.toolUseId!! }
         assertNull(roundSignal(completeItems, completeResults, ActivePendingSignals()))
+    }
+
+    @Test fun planAIncompleteStoredTaskReviewWithErrorResultStillFailsClosed() {
+        // Round-1 review gap #2: the Stored.Complete guard must run before the result.isError skip, exactly like the
+        // server ownerFacingToolOutcome ordering. An incomplete truncated review with an ERROR outcome is still owner.
+        val conv = MessageSource("supervision")
+        val truncated = Item("use14", 14, role = "assistant", kind = "tool_use", toolUseId = "call14",
+            toolName = "task_review", toolInput = buildJsonObject { put("verdict", "accepted") },
+            stored = persona.core.contracts.StoredItem(complete = false))
+        val errorResult = result(15, 14, "truncated args blown up", error = true)
+        val items = listOf(user(13, "supervise", conv), truncated, errorResult)
+        val results = items.filter { it.kind == "tool_result" }.associateBy { it.toolUseId!! }
+        assertEquals("owner", roundSignal(items, results, ActivePendingSignals()))
+        assertTrue(supervisionVisible(items, results, live = false))
+
+        // Contrast: a COMPLETE review with an error outcome is skipped by the generic error rule and is not owner
+        // (terminal errors are caught separately by isTerminalBlockingError on the answer/notice).
+        val complete = truncated.copy(stored = persona.core.contracts.StoredItem(complete = true))
+        val completeItems = listOf(user(13, "supervise", conv), complete, errorResult)
+        val completeResults = completeItems.filter { it.kind == "tool_result" }.associateBy { it.toolUseId!! }
+        assertNull(roundSignal(completeItems, completeResults, ActivePendingSignals()))
+        assertFalse(supervisionVisible(completeItems, completeResults, live = false))
+    }
+
+    @Test fun planATaskReviewDistinguishesMissingFieldsFromWrongTypes() {
+        // Round-1 review gap #5: Go json.Unmarshal into {Verdict string; UserCheck bool} errors on a present-but-wrong
+        // type and fails closed; a missing/null field takes the zero value and folds for a plain accepted closeout.
+        val conv = MessageSource("supervision")
+        fun signalFor(input: kotlinx.serialization.json.JsonObject, error: Boolean = false): String? {
+            val call = use(40, "task_review", input)
+            val receipt = result(41, 40, "Accepted.", error = error)
+            val items = listOf(user(39, "supervise", conv), call, receipt)
+            val results = items.filter { it.kind == "tool_result" }.associateBy { it.toolUseId!! }
+            return roundSignal(items, results, ActivePendingSignals())
+        }
+
+        // Wrong-typed verdict (numeric / boolean / object) -> decode error -> owner.
+        assertEquals("owner", signalFor(buildJsonObject { put("verdict", 123) }))
+        assertEquals("owner", signalFor(buildJsonObject { put("verdict", true) }))
+        assertEquals("owner", signalFor(buildJsonObject {
+            put("verdict", kotlinx.serialization.json.buildJsonObject { put("x", "y") })
+        }))
+        // Wrong-typed user_check (string / number) even with an accepted verdict -> owner.
+        assertEquals("owner", signalFor(buildJsonObject {
+            put("verdict", "accepted"); put("user_check", "true")
+        }))
+        // Round-2 P2: the discriminating quoted value is "false". kotlinx booleanOrNull leniently parses it to false,
+        // which would fold the round; Go json.Unmarshal rejects the string for a bool field and fails closed owner.
+        assertEquals("owner", signalFor(buildJsonObject {
+            put("verdict", "accepted"); put("user_check", "false")
+        }))
+        assertEquals("owner", signalFor(buildJsonObject {
+            put("verdict", "accepted"); put("user_check", 1)
+        }))
+        // The same wrong type is fail-visible through the legacy supervisionVisible scan too.
+        val stringCheck = listOf(
+            user(50, "supervise", conv),
+            use(51, "task_review", buildJsonObject { put("verdict", "accepted"); put("user_check", "true") }),
+            result(52, 51, "Accepted."),
+        )
+        val stringCheckResults = stringCheck.filter { it.kind == "tool_result" }.associateBy { it.toolUseId!! }
+        assertTrue(supervisionVisible(stringCheck, stringCheckResults, live = false))
+
+        // Quoted "false" must likewise stay owner-visible through the legacy scan (not fold as a false boolean).
+        val quotedFalseCheck = listOf(
+            user(53, "supervise", conv),
+            use(54, "task_review", buildJsonObject { put("verdict", "accepted"); put("user_check", "false") }),
+            result(55, 54, "Accepted."),
+        )
+        val quotedFalseResults = quotedFalseCheck.filter { it.kind == "tool_result" }.associateBy { it.toolUseId!! }
+        assertTrue(supervisionVisible(quotedFalseCheck, quotedFalseResults, live = false))
+
+        // Missing / null fields keep Go zero values: verdict "" falls to default (fold), user_check false folds.
+        assertNull(signalFor(buildJsonObject { }))
+        assertNull(signalFor(buildJsonObject { put("verdict", kotlinx.serialization.json.JsonNull) }))
+        assertNull(signalFor(buildJsonObject { put("verdict", "accepted") }))
+        assertNull(signalFor(buildJsonObject {
+            put("verdict", "accepted"); put("user_check", kotlinx.serialization.json.JsonNull)
+        }))
+        // A correctly typed boolean user_check=true still asks the owner to confirm -> visible.
+        assertEquals("owner", signalFor(buildJsonObject {
+            put("verdict", "accepted"); put("user_check", true)
+        }))
+    }
+
+    @Test fun planAAskEscalateReceiptRejectsDuplicateAndEscapedDuplicateKeys() {
+        // Round-1 review gap #3, mirrored from server fold_supervision_test.go duplicate-key cases: kotlinx's
+        // JsonObject last-value-wins must not let a duplicate/escaped key smuggle a background:true past the check.
+        val failClosed = listOf(
+            """{"background":false,"background":true}""",
+            """{"background":true,"message":"a","message":"b"}""",
+            """{"background":true,"back\u0067round":false}""",
+            """{"background":true}{"x":1}""",
+            """{"background":true} The user is asked now.""",
+            """{"background":true,"extra":1}""",
+            """{"background":true,"message":123}""",
+            """[{"background":true}]""",
+            """{"message":"1 card went up the chain."}""",
+            """{"background":"true"}""",
+            """{"background":true,}""",
+            // Round-2 P3: a literal (unescaped) C0 control inside a string is invalid JSON for Go's decoder.
+            "{\"background\":true,\"message\":\"a\nb\"}",
+            "{\"background\":true,\"message\":\"a\tb\"}",
+            "{\"background\":true,\"message\":\"a\u0000b\"}",
+        )
+        failClosed.forEach { body ->
+            assertFalse("expected fail-closed for $body", parseInternalAskEscalateJSON(body))
+            val item = Item("res", 1, role = "user", kind = "tool_result", toolUseId = "c", text = body)
+            assertFalse("internalAskEscalateResult should reject $body", internalAskEscalateResult(item))
+        }
+
+        // The canonical minimal and message-bearing receipts remain internal (folded).
+        assertTrue(parseInternalAskEscalateJSON("""{"background":true}"""))
+        assertTrue(parseInternalAskEscalateJSON("""{"background":true,"message":"climbed to main"}"""))
+        // Escaped control sequences are valid JSON and decode to the control character; only raw ones are rejected.
+        assertTrue(parseInternalAskEscalateJSON("{\"background\":true,\"message\":\"a\\nb\"}"))
+
+        // An escaped key that is NOT a duplicate is an ordinary valid key only when it is one of the allowed names;
+        // an escaped "message" decodes to message and is accepted with a string value.
+        assertTrue(parseInternalAskEscalateJSON("""{"background":true,"mes\u0073age":"ok"}"""))
+
+        // End-to-end roundSignal: a duplicate-key receipt that parses to background:true must stay owner-visible.
+        val conv = MessageSource("conversation", "c2", "Custody")
+        val dupRound = listOf(
+            user(60, "escalate", conv),
+            use(61, "ask_escalate"),
+            result(62, 61, """{"background":false,"background":true}"""),
+        )
+        val dupResults = dupRound.filter { it.kind == "tool_result" }.associateBy { it.toolUseId!! }
+        assertEquals("owner", roundSignal(dupRound, dupResults, ActivePendingSignals()))
+    }
+
+    @Test fun planATerminalCutoffCoversQuotaModelAndMediaPatterns() {
+        // Round-1 review gap #4: terminalCutoffText must match the full assistantwire.CutOff set so terminal cutoffs
+        // persisted as plain text by older nodes are not wrongly folded.
+        fun terminal(text: String): Boolean = isTerminalBlockingError(
+            Item("a", 1, role = "assistant", kind = "text", text = text),
+        )
+        listOf(
+            "You've hit your session limit · resets 4:20pm (Asia/Shanghai)",
+            "You’ve hit your weekly limit · resets Sep 28, 4pm (UTC)",
+            "RESOURCE_EXHAUSTED (code 429): Individual quota reached",
+            "⚠️ Third-party quota reached",
+            "Request rejected (429) · upstream account quota usage limit has been reached; an account becomes available again at 12:00",
+            "The 'claude-opus-9' model is not supported when using this account.",
+            "mediaresolve: inline media budget exceeded: 25165824 bytes",
+            "API Error: mediaresolve: request media exceeds limit 25165824",
+            "API 错误：mediaresolve: request inline media budget exceeded", // i18n-ignore: hub marker
+            "Prompt is too long · automatic compaction failed: context overflow",
+            "This conversation was compacted natively by another session, compaction is sealed and cannot be resumed to that account.",
+        ).forEach { text -> assertTrue("expected terminal cutoff: $text", terminal(text)) }
+
+        // Ordinary prose that merely quotes/discusses the same phrases is not a whole-line cutoff.
+        listOf(
+            "You've hit your target of 90%. Next, the rate limit will reset soon.",
+            "Prompt is too long means your request exceeds the model window.",
+            "This explains why The 'some-model' model is not supported when using a different plan.",
+            "We hit a mediaresolve note while discussing the inline media budget exceeded error.",
+        ).forEach { text -> assertFalse("must not treat prose as cutoff: $text", terminal(text)) }
     }
 
     @Test fun planAInternalAskEscalateFoldsButOwnerEscalationStaysVisible() {

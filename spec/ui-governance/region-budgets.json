@@ -5,8 +5,8 @@
       "region": "core/agents.directory-actions",
       "tier": "core-high-density",
       "pinned_budget": {
-        "web:compact": 6,
-        "web:regular": 7,
+        "web:compact": 5,
+        "web:regular": 6,
         "ios:compact": 3,
         "ios:regular": 3,
         "android:compact": 4,
@@ -28,6 +28,21 @@
         "android:regular": 4,
         "harmony:compact": 2,
         "harmony:regular": 2,
+        "macos:regular": 0
+      }
+    },
+    {
+      "region": "core/agents.launch-bar",
+      "tier": "core-high-density",
+      "pinned_budget": {
+        "web:compact": 4,
+        "web:regular": 4,
+        "ios:compact": 0,
+        "ios:regular": 0,
+        "android:compact": 0,
+        "android:regular": 0,
+        "harmony:compact": 0,
+        "harmony:regular": 0,
         "macos:regular": 0
       }
     },
@@ -107,6 +122,14 @@
       }
     },
     {
+      "region": "core/composer.draft-tools",
+      "tier": "core-high-density",
+      "pinned_budget": {
+        "web:compact": 0,
+        "web:regular": 0
+      }
+    },
+    {
       "region": "core/composer.input-and-delivery",
       "tier": "core-high-density",
       "pinned_budget": {
@@ -118,8 +141,8 @@
       "region": "core/composer.status-bar",
       "tier": "core-high-density",
       "pinned_budget": {
-        "web:compact": 3,
-        "web:regular": 3,
+        "web:compact": 1,
+        "web:regular": 1,
         "ios:compact": 0,
         "ios:regular": 0,
         "android:compact": 0,
@@ -217,7 +240,7 @@
       "tier": "core-high-density",
       "pinned_budget": {
         "web:compact": 0,
-        "web:regular": 5,
+        "web:regular": 4,
         "ios:compact": 2,
         "ios:regular": 1,
         "android:compact": 2,
@@ -266,11 +289,26 @@
       }
     },
     {
+      "region": "core/conversation.nav-rail-bucket",
+      "tier": "core-high-density",
+      "pinned_budget": {
+        "web:compact": 2,
+        "web:regular": 2,
+        "ios:compact": 0,
+        "ios:regular": 0,
+        "android:compact": 0,
+        "android:regular": 0,
+        "harmony:compact": 0,
+        "harmony:regular": 0,
+        "macos:regular": 0
+      }
+    },
+    {
       "region": "core/conversation.task-tray",
       "tier": "core-high-density",
       "pinned_budget": {
-        "web:compact": 9,
-        "web:regular": 9,
+        "web:compact": 5,
+        "web:regular": 5,
         "ios:compact": 0,
         "ios:regular": 0,
         "android:compact": 0,
@@ -284,8 +322,8 @@
       "region": "core/devices.actions",
       "tier": "core-high-density",
       "pinned_budget": {
-        "web:compact": 7,
-        "web:regular": 7,
+        "web:compact": 6,
+        "web:regular": 6,
         "ios:compact": 0,
         "ios:regular": 0,
         "android:compact": 0,
@@ -361,7 +399,7 @@
       "tier": "core-high-density",
       "pinned_budget": {
         "web:compact": 2,
-        "web:regular": 4,
+        "web:regular": 3,
         "ios:compact": 2,
         "ios:regular": 2,
         "android:compact": 3,
@@ -392,6 +430,21 @@
       "pinned_budget": {
         "web:compact": 0,
         "web:regular": 0
+      }
+    },
+    {
+      "region": "core/media.health-starter",
+      "tier": "standalone-low-density",
+      "pinned_budget": {
+        "web:compact": 2,
+        "web:regular": 2,
+        "ios:compact": 0,
+        "ios:regular": 0,
+        "android:compact": 0,
+        "android:regular": 0,
+        "harmony:compact": 0,
+        "harmony:regular": 0,
+        "macos:regular": 0
       }
     },
     {
@@ -466,8 +519,8 @@
       "region": "core/message.selection-toolbar",
       "tier": "core-high-density",
       "pinned_budget": {
-        "web:compact": 5,
-        "web:regular": 5,
+        "web:compact": 4,
+        "web:regular": 4,
         "ios:compact": 0,
         "ios:regular": 0,
         "android:compact": 0,
@@ -481,8 +534,8 @@
       "region": "core/messages.workspace-toolbar",
       "tier": "core-high-density",
       "pinned_budget": {
-        "web:compact": 6,
-        "web:regular": 6,
+        "web:compact": 5,
+        "web:regular": 5,
         "ios:compact": 0,
         "ios:regular": 0,
         "android:compact": 0,
@@ -542,8 +595,8 @@
       "region": "core/navigation.sidebar-agents",
       "tier": "core-high-density",
       "pinned_budget": {
-        "web:compact": 7,
-        "web:regular": 7,
+        "web:compact": 5,
+        "web:regular": 5,
         "ios:compact": 0,
         "ios:regular": 0,
         "android:compact": 0,
@@ -572,8 +625,8 @@
       "region": "core/navigation.sidebar-conversations",
       "tier": "core-high-density",
       "pinned_budget": {
-        "web:compact": 16,
-        "web:regular": 16,
+        "web:compact": 13,
+        "web:regular": 13,
         "ios:compact": 0,
         "ios:regular": 0,
         "android:compact": 0,
@@ -602,8 +655,8 @@
       "region": "core/navigation.sidebar-header",
       "tier": "core-high-density",
       "pinned_budget": {
-        "web:compact": 3,
-        "web:regular": 3,
+        "web:compact": 2,
+        "web:regular": 2,
         "ios:compact": 0,
         "ios:regular": 0,
         "android:compact": 0,
@@ -617,8 +670,8 @@
       "region": "core/navigation.sidebar-hover-card",
       "tier": "core-high-density",
       "pinned_budget": {
-        "web:compact": 8,
-        "web:regular": 8,
+        "web:compact": 7,
+        "web:regular": 7,
         "ios:compact": 0,
         "ios:regular": 0,
         "android:compact": 0,
@@ -655,8 +708,8 @@
       "region": "core/projects.spaces-actions",
       "tier": "core-high-density",
       "pinned_budget": {
-        "web:compact": 4,
-        "web:regular": 4,
+        "web:compact": 3,
+        "web:regular": 3,
         "ios:compact": 0,
         "ios:regular": 0,
         "android:compact": 0,
@@ -808,6 +861,21 @@
         "android:regular": 1,
         "harmony:compact": 5,
         "harmony:regular": 5,
+        "macos:regular": 0
+      }
+    },
+    {
+      "region": "core/tasks.direction-okr",
+      "tier": "standalone-low-density",
+      "pinned_budget": {
+        "web:compact": 1,
+        "web:regular": 1,
+        "ios:compact": 0,
+        "ios:regular": 0,
+        "android:compact": 0,
+        "android:regular": 0,
+        "harmony:compact": 0,
+        "harmony:regular": 0,
         "macos:regular": 0
       }
     },

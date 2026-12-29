@@ -59,10 +59,7 @@ func newPipelineVAD(rate int) *pipelineVAD {
 	if rate <= 0 {
 		rate = 16000
 	}
-	return &pipelineVAD{
-		rate:       rate,
-		frameBytes: (rate / 50) * 2, // 20 ms mono PCM16LE
-	}
+	return &pipelineVAD{rate: rate, frameBytes: (rate / 50) * 2} // frames of 20 ms mono PCM16LE
 }
 
 // feed processes pcm bytes, returning whether speech onset was confirmed (for barge-in) and any
@@ -83,20 +80,15 @@ func (v *pipelineVAD) feed(pcm []byte) (speechStarted bool, utterances [][]byte)
 
 		if !v.inSpeech {
 			if voiced {
-				v.inSpeech = true
-				v.bargeSignaled = false
-				v.voicedFrames = 1
-				v.silenceFrames = 0
-				v.totalFrames = 1
-				v.utterance = v.utterance[:0]
+				v.inSpeech, v.bargeSignaled, v.utterance = true, false, v.utterance[:0]
+				v.voicedFrames, v.silenceFrames, v.totalFrames = 1, 0, 1
 				for _, pre := range v.preRoll {
 					v.utterance = append(v.utterance, pre...)
 				}
 				v.preRoll = v.preRoll[:0]
 				v.utterance = append(v.utterance, frame...)
 			} else {
-				cp := append([]byte(nil), frame...)
-				v.preRoll = append(v.preRoll, cp)
+				v.preRoll = append(v.preRoll, append([]byte(nil), frame...))
 				if len(v.preRoll) > pipelineVADPreRollFrames {
 					v.preRoll = v.preRoll[len(v.preRoll)-pipelineVADPreRollFrames:]
 				}
@@ -125,12 +117,8 @@ func (v *pipelineVAD) feed(pcm []byte) (speechStarted bool, utterances [][]byte)
 					utterances = append(utterances, append([]byte(nil), v.utterance[:keepBytes]...))
 				}
 			}
-			v.inSpeech = false
-			v.bargeSignaled = false
-			v.voicedFrames = 0
-			v.silenceFrames = 0
-			v.totalFrames = 0
-			v.utterance = nil
+			v.inSpeech, v.bargeSignaled, v.utterance = false, false, nil
+			v.voicedFrames, v.silenceFrames, v.totalFrames = 0, 0, 0
 		}
 	}
 	v.part = append([]byte(nil), buf[n:]...)
@@ -167,6 +155,7 @@ type pipelineChatMessage struct {
 	Content    string                 `json:"content,omitempty"`
 	ToolCalls  []pipelineChatToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string                 `json:"tool_call_id,omitempty"`
+	reply      string                 // the reply an assistant message is (pipeline.heard); never sent
 }
 
 type pipelineChatToolCall struct {
@@ -230,14 +219,15 @@ type pipelineLink struct {
 	history          []pipelineChatMessage
 	pendingTools     map[string]bool
 	pendingToolOrder []string
+	pendingUsers     []string
 	pendingToolFinal bool
 	replySeq         int
-	turnWanted       bool
-	llmActive        bool
-	replyStarted     bool
-	interruptedCur   bool
+	interruptPending int
+	turnWanted, llmActive, replyStarted, interruptedCur bool
 	llmCancel        context.CancelFunc
 	estPlayEnd       time.Time
+	heardID          string // a pipeline.heard that came before its reply was kept, and its text
+	heardText        string
 }
 
 func newPipelineLink(ctx context.Context, p *Provider, model string) (upLink, error) {
@@ -326,6 +316,7 @@ func (p *pipelineLink) Write(ctx context.Context, _ websocket.MessageType, raw [
 		Audio        string     `json:"audio"`
 		Text         string     `json:"text"`
 		DelegationID string     `json:"delegation_id"`
+		ID           string     `json:"id"`
 		Final        bool       `json:"final"`
 	}
 	if err := json.Unmarshal(raw, &m); err != nil {
@@ -334,11 +325,7 @@ func (p *pipelineLink) Write(ctx context.Context, _ websocket.MessageType, raw [
 	switch m.Type {
 	case "pipeline.start":
 		if m.ReadAloud {
-			return p.emit(ctx, map[string]any{
-				"type":    "pipeline.error",
-				"code":    "unsupported_capability",
-				"message": "pipeline dialect does not support read-aloud sessions",
-			})
+			return p.emit(ctx, map[string]any{"type": "pipeline.error", "code": "unsupported_capability", "message": "pipeline dialect does not support read-aloud sessions"})
 		}
 		p.mu.Lock()
 		if m.Model != "" {
@@ -351,11 +338,7 @@ func (p *pipelineLink) Write(ctx context.Context, _ websocket.MessageType, raw [
 		}
 		p.tools = convertPipelineTools(m.Tools)
 		p.mu.Unlock()
-		return p.emit(ctx, map[string]any{
-			"type":              "pipeline.started",
-			"rate":              24000,
-			"output_modalities": []string{"text"},
-		})
+		return p.emit(ctx, map[string]any{"type": "pipeline.started", "rate": 24000, "output_modalities": []string{"text"}})
 
 	case "pipeline.instructions":
 		p.mu.Lock()
@@ -366,9 +349,7 @@ func (p *pipelineLink) Write(ctx context.Context, _ websocket.MessageType, raw [
 	case "pipeline.context":
 		if text := strings.TrimSpace(m.Text); text != "" {
 			p.mu.Lock()
-			p.settlePendingToolsLocked()
-			p.history = append(p.history, pipelineChatMessage{Role: "user", Content: text})
-			p.trimHistoryLocked()
+			p.addUserLocked(text)
 			p.mu.Unlock()
 		}
 		return nil
@@ -380,13 +361,10 @@ func (p *pipelineLink) Write(ctx context.Context, _ websocket.MessageType, raw [
 		}
 		p.mu.Lock()
 		speechStarted, utterances := p.vad.feed(pcm)
-		shouldEmitInterrupt := false
-		if speechStarted {
-			shouldEmitInterrupt = p.interruptLocked()
-		}
+		shouldEmitInterrupt := speechStarted && p.interruptLocked()
 		p.mu.Unlock()
 		if shouldEmitInterrupt {
-			_ = p.emit(p.sessionCtx, map[string]any{"type": "pipeline.interrupted"})
+			p.emitInterrupt()
 		}
 		for _, utt := range utterances {
 			select {
@@ -398,34 +376,19 @@ func (p *pipelineLink) Write(ctx context.Context, _ websocket.MessageType, raw [
 		}
 		return nil
 
-	case "pipeline.text":
+	case "pipeline.text", "pipeline.say": // a typed line cuts the model off; a say waits its turn
 		text := strings.TrimSpace(m.Text)
 		if text == "" {
 			return nil
 		}
 		p.mu.Lock()
-		shouldEmitInterrupt := p.interruptLocked()
-		p.settlePendingToolsLocked()
-		p.history = append(p.history, pipelineChatMessage{Role: "user", Content: text})
-		p.trimHistoryLocked()
+		shouldEmitInterrupt := m.Type == "pipeline.text" && p.interruptLocked()
+		p.addUserLocked(text)
 		p.scheduleTurnLocked()
 		p.mu.Unlock()
 		if shouldEmitInterrupt {
-			_ = p.emit(p.sessionCtx, map[string]any{"type": "pipeline.interrupted"})
+			p.emitInterrupt()
 		}
-		return nil
-
-	case "pipeline.say":
-		text := strings.TrimSpace(m.Text)
-		if text == "" {
-			return nil
-		}
-		p.mu.Lock()
-		p.settlePendingToolsLocked()
-		p.history = append(p.history, pipelineChatMessage{Role: "user", Content: text})
-		p.trimHistoryLocked()
-		p.scheduleTurnLocked()
-		p.mu.Unlock()
 		return nil
 
 	case "pipeline.reply":
@@ -435,11 +398,7 @@ func (p *pipelineLink) Write(ctx context.Context, _ websocket.MessageType, raw [
 		}
 		p.mu.Lock()
 		if m.DelegationID != "" && p.pendingTools[m.DelegationID] {
-			p.history = append(p.history, pipelineChatMessage{
-				Role:       "tool",
-				ToolCallID: m.DelegationID,
-				Content:    text,
-			})
+			p.history = append(p.history, pipelineChatMessage{Role: "tool", ToolCallID: m.DelegationID, Content: text})
 			delete(p.pendingTools, m.DelegationID)
 			if m.Final {
 				p.pendingToolFinal = true
@@ -452,12 +411,18 @@ func (p *pipelineLink) Write(ctx context.Context, _ websocket.MessageType, raw [
 				}
 			}
 		} else {
-			p.settlePendingToolsLocked()
-			p.history = append(p.history, pipelineChatMessage{Role: "user", Content: text})
-			p.trimHistoryLocked()
+			p.addUserLocked(text)
 			if m.Final {
 				p.scheduleTurnLocked()
 			}
+		}
+		p.mu.Unlock()
+		return nil
+
+	case "pipeline.heard":
+		p.mu.Lock()
+		if !p.heardLocked(m.ID, m.Text) {
+			p.heardID, p.heardText = m.ID, m.Text // its reply is still streaming: cut as it is kept
 		}
 		p.mu.Unlock()
 		return nil
@@ -493,6 +458,11 @@ func (p *pipelineLink) emit(ctx context.Context, v any) error {
 	}
 }
 
+// emitError tells the call a step of the pipeline failed (code, message).
+func (p *pipelineLink) emitError(code, msg string) {
+	_ = p.emit(p.sessionCtx, map[string]any{"type": "pipeline.error", "code": code, "message": msg})
+}
+
 // interruptLocked cancels any active LLM turn and clears estimated TTS playback (mu held).
 // Returns true if pipeline.interrupted should be emitted to cut active or playing speech.
 func (p *pipelineLink) interruptLocked() bool {
@@ -504,9 +474,20 @@ func (p *pipelineLink) interruptLocked() bool {
 	p.estPlayEnd = time.Time{}
 	if speaking && !p.interruptedCur {
 		p.interruptedCur = true
+		p.interruptPending++
 		return true
 	}
 	return false
+}
+
+func (p *pipelineLink) emitInterrupt() {
+	_ = p.emit(p.sessionCtx, map[string]any{"type": "pipeline.interrupted"})
+	p.mu.Lock()
+	p.interruptPending--
+	if p.interruptPending == 0 && p.turnWanted {
+		signalChan(p.turnWake)
+	}
+	p.mu.Unlock()
 }
 
 // settlePendingToolsLocked closes any unanswered tool calls in history with an in-progress marker
@@ -519,23 +500,53 @@ func (p *pipelineLink) settlePendingToolsLocked() {
 		if !p.pendingTools[callID] {
 			continue
 		}
-		p.history = append(p.history, pipelineChatMessage{
-			Role:       "tool",
-			ToolCallID: callID,
-			Content:    `{"status":"in_progress"}`,
-		})
+		p.history = append(p.history, pipelineChatMessage{Role: "tool", ToolCallID: callID, Content: `{"status":"in_progress"}`})
 		delete(p.pendingTools, callID)
 	}
 	p.pendingToolOrder = nil
 	p.pendingToolFinal = false
 }
 
+// addUserLocked adds a user line to history, queuing it while an LLM turn is active so the
+// active reply is recorded first (mu held).
+func (p *pipelineLink) addUserLocked(text string) {
+	if p.llmActive {
+		p.pendingUsers = append(p.pendingUsers, text)
+		return
+	}
+	p.settlePendingToolsLocked()
+	p.history = append(p.history, pipelineChatMessage{Role: "user", Content: text})
+	p.trimHistoryLocked()
+}
+
 func (p *pipelineLink) scheduleTurnLocked() {
 	p.turnWanted = true
-	select {
-	case p.turnWake <- struct{}{}:
-	default:
+	signalChan(p.turnWake)
+}
+
+// keepReplyLocked adds the model's reply to history, cut to what the user heard of it when that was told first (mu held).
+func (p *pipelineLink) keepReplyLocked(m pipelineChatMessage) {
+	p.history = append(p.history, m)
+	if p.heardID == m.reply {
+		p.heardID = ""
+		p.heardLocked(m.reply, p.heardText)
 	}
+	p.trimHistoryLocked()
+}
+
+// heardLocked cuts reply's message in history to the text the user heard of it, the pieces of its speech that played
+// out before a barge-in (pipeline.heard, #33179); with nothing heard and no tool call it goes (mu held). It reports
+// whether the reply was in history.
+func (p *pipelineLink) heardLocked(reply, text string) bool {
+	for i := len(p.history) - 1; i >= 0; i-- {
+		if m := &p.history[i]; m.Role == "assistant" && m.reply == reply {
+			if m.Content = text; text == "" && len(m.ToolCalls) == 0 {
+				p.history = slices.Delete(p.history, i, i+1)
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // trimHistoryLocked keeps history bounded without splitting an assistant tool_calls message from its tool responses (mu held).
@@ -588,11 +599,7 @@ func (p *pipelineLink) sttWorker() {
 				if p.sessionCtx.Err() != nil {
 					return
 				}
-				_ = p.emit(p.sessionCtx, map[string]any{
-					"type":    "pipeline.error",
-					"code":    codeUpstreamFailed,
-					"message": "stt: " + clipRunes(err.Error(), 200),
-				})
+				p.emitError(codeUpstreamFailed, "stt: "+clipRunes(err.Error(), 200))
 				continue
 			}
 			text = strings.TrimSpace(text)
@@ -603,9 +610,7 @@ func (p *pipelineLink) sttWorker() {
 				return
 			}
 			p.mu.Lock()
-			p.settlePendingToolsLocked()
-			p.history = append(p.history, pipelineChatMessage{Role: "user", Content: text})
-			p.trimHistoryLocked()
+			p.addUserLocked(text)
 			p.scheduleTurnLocked()
 			p.mu.Unlock()
 		}
@@ -679,7 +684,7 @@ func (p *pipelineLink) turnWorker() {
 		}
 		for {
 			p.mu.Lock()
-			if !p.turnWanted || p.sessionCtx.Err() != nil {
+			if !p.turnWanted || p.interruptPending > 0 || p.sessionCtx.Err() != nil {
 				p.mu.Unlock()
 				break
 			}
@@ -687,10 +692,7 @@ func (p *pipelineLink) turnWorker() {
 			p.replySeq++
 			replyID := fmt.Sprintf("pipe-%d", p.replySeq)
 			turnCtx, turnCancel := context.WithCancel(p.sessionCtx)
-			p.llmActive = true
-			p.replyStarted = false
-			p.interruptedCur = false
-			p.llmCancel = turnCancel
+			p.llmActive, p.replyStarted, p.interruptedCur, p.llmCancel = true, false, false, turnCancel
 
 			model := p.model
 			msgs := make([]pipelineChatMessage, 0, len(p.history)+1)
@@ -708,10 +710,12 @@ func (p *pipelineLink) turnWorker() {
 			turnCancel()
 
 			p.mu.Lock()
-			p.llmActive = false
-			p.replyStarted = false
-			p.llmCancel = nil
-			more := p.turnWanted && p.sessionCtx.Err() == nil
+			p.llmActive, p.replyStarted, p.llmCancel = false, false, nil
+			for _, text := range p.pendingUsers {
+				p.addUserLocked(text)
+			}
+			p.pendingUsers = nil
+			more := p.turnWanted && p.interruptPending == 0 && p.sessionCtx.Err() == nil
 			p.mu.Unlock()
 			if !more {
 				break
@@ -725,45 +729,24 @@ func (p *pipelineLink) runChatTurn(turnCtx context.Context, replyID, model strin
 	defer cancel()
 
 	res, err := p.doChatRequest(reqCtx, model, msgs, tools)
-	if err != nil {
-		if turnCtx.Err() != nil {
-			return
-		}
-		_ = p.emit(p.sessionCtx, map[string]any{
-			"type":    "pipeline.error",
-			"code":    codeUpstreamFailed,
-			"message": "chat: " + clipRunes(err.Error(), 200),
-		})
-		return
-	}
-	if res.StatusCode == http.StatusBadRequest && len(tools) > 0 {
+	if err == nil && res.StatusCode == http.StatusBadRequest && len(tools) > 0 {
 		raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 		res.Body.Close()
 		msg := extractAPIError(raw)
-		if strings.Contains(strings.ToLower(msg), "tool") {
-			p.mu.Lock()
-			p.toolsDisabled = true
-			p.mu.Unlock()
-			res, err = p.doChatRequest(reqCtx, model, msgs, nil)
-			if err != nil {
-				if turnCtx.Err() != nil {
-					return
-				}
-				_ = p.emit(p.sessionCtx, map[string]any{
-					"type":    "pipeline.error",
-					"code":    codeUpstreamFailed,
-					"message": "chat: " + clipRunes(err.Error(), 200),
-				})
-				return
-			}
-		} else {
-			_ = p.emit(p.sessionCtx, map[string]any{
-				"type":    "pipeline.error",
-				"code":    codeUpstreamFailed,
-				"message": fmt.Sprintf("chat HTTP %d: %s", http.StatusBadRequest, clipRunes(msg, 200)),
-			})
+		if !strings.Contains(strings.ToLower(msg), "tool") {
+			p.emitError(codeUpstreamFailed, fmt.Sprintf("chat HTTP %d: %s", http.StatusBadRequest, clipRunes(msg, 200)))
 			return
 		}
+		p.mu.Lock()
+		p.toolsDisabled = true
+		p.mu.Unlock()
+		res, err = p.doChatRequest(reqCtx, model, msgs, nil) // the service refused the tools: ask again without
+	}
+	if err != nil {
+		if turnCtx.Err() == nil {
+			p.emitError(codeUpstreamFailed, "chat: "+clipRunes(err.Error(), 200))
+		}
+		return
 	}
 	defer res.Body.Close()
 
@@ -776,11 +759,7 @@ func (p *pipelineLink) runChatTurn(turnCtx context.Context, replyID, model strin
 		case http.StatusServiceUnavailable:
 			code = codeUpstreamUnavailable
 		}
-		_ = p.emit(p.sessionCtx, map[string]any{
-			"type":    "pipeline.error",
-			"code":    code,
-			"message": fmt.Sprintf("chat HTTP %d: %s", res.StatusCode, clipRunes(extractAPIError(raw), 200)),
-		})
+		p.emitError(code, fmt.Sprintf("chat HTTP %d: %s", res.StatusCode, clipRunes(extractAPIError(raw), 200)))
 		return
 	}
 
@@ -807,32 +786,23 @@ func (p *pipelineLink) runChatTurn(turnCtx context.Context, replyID, model strin
 	}
 
 	if turnCtx.Err() != nil {
-		// Barge-in or session close: keep spoken partial text in history, never incomplete tool calls.
+		// Barge-in or session close: keep the partial text (cut to what was heard by pipeline.heard), never incomplete
+		// tool calls.
 		if p.sessionCtx.Err() == nil && fullText.Len() > 0 {
 			p.mu.Lock()
-			p.history = append(p.history, pipelineChatMessage{Role: "assistant", Content: fullText.String()})
-			p.trimHistoryLocked()
+			p.keepReplyLocked(pipelineChatMessage{Role: "assistant", Content: fullText.String(), reply: replyID})
 			p.mu.Unlock()
 		}
 		return
 	}
 
 	if streamErr != nil {
-		_ = p.emit(p.sessionCtx, map[string]any{
-			"type":    "pipeline.error",
-			"code":    codeUpstreamFailed,
-			"message": "chat stream: " + clipRunes(streamErr.Error(), 200),
-		})
+		p.emitError(codeUpstreamFailed, "chat stream: "+clipRunes(streamErr.Error(), 200))
 	}
 
 	p.mu.Lock()
 	if fullText.Len() > 0 || len(completedTools) > 0 {
-		p.history = append(p.history, pipelineChatMessage{
-			Role:      "assistant",
-			Content:   fullText.String(),
-			ToolCalls: completedTools,
-		})
-		p.trimHistoryLocked()
+		p.keepReplyLocked(pipelineChatMessage{Role: "assistant", Content: fullText.String(), ToolCalls: completedTools, reply: replyID})
 		for _, tc := range completedTools {
 			p.pendingTools[tc.ID] = true
 			p.pendingToolOrder = append(p.pendingToolOrder, tc.ID)
@@ -841,12 +811,7 @@ func (p *pipelineLink) runChatTurn(turnCtx context.Context, replyID, model strin
 	p.mu.Unlock()
 
 	for _, tc := range completedTools {
-		if err := p.emit(turnCtx, map[string]any{
-			"type":      "pipeline.tool_call",
-			"call_id":   tc.ID,
-			"name":      tc.Function.Name,
-			"arguments": tc.Function.Arguments,
-		}); err != nil {
+		if err := p.emit(turnCtx, map[string]any{"type": "pipeline.tool_call", "call_id": tc.ID, "name": tc.Function.Name, "arguments": tc.Function.Arguments}); err != nil {
 			return
 		}
 	}
@@ -854,11 +819,7 @@ func (p *pipelineLink) runChatTurn(turnCtx context.Context, replyID, model strin
 }
 
 func (p *pipelineLink) doChatRequest(ctx context.Context, model string, msgs []pipelineChatMessage, tools []pipelineChatTool) (*http.Response, error) {
-	body := map[string]any{
-		"model":    model,
-		"messages": msgs,
-		"stream":   true,
-	}
+	body := map[string]any{"model": model, "messages": msgs, "stream": true}
 	if len(tools) > 0 {
 		body["tools"] = tools
 	}
@@ -899,15 +860,7 @@ func (p *pipelineLink) noteAssistantDelta(delta string) {
 	dur := max(time.Duration(runes)*80*time.Millisecond, 500*time.Millisecond)
 	now := time.Now()
 	p.mu.Lock()
-	base := now
-	if p.estPlayEnd.After(base) {
-		base = p.estPlayEnd
-	}
-	end := base.Add(dur)
-	if maxEnd := now.Add(60 * time.Second); end.After(maxEnd) {
-		end = maxEnd
-	}
-	p.estPlayEnd = end
+	p.estPlayEnd = now.Add(min(max(p.estPlayEnd.Sub(now), 0)+dur, 60*time.Second)) // after what plays already, 60 s at most
 	p.mu.Unlock()
 }
 
@@ -940,21 +893,26 @@ func (p *pipelineLink) readJSONChatResponse(turnCtx context.Context, body io.Rea
 	}
 	var tools []pipelineChatToolCall
 	for i, tc := range msg.ToolCalls {
-		if tc.Function.Name == "" {
-			continue
+		if call, ok := chatToolCall(replyID, i, tc.ID, tc.Type, tc.Function.Name, tc.Function.Arguments); ok {
+			tools = append(tools, call)
 		}
-		if tc.ID == "" {
-			tc.ID = fmt.Sprintf("%s-call-%d", replyID, i)
-		}
-		if tc.Type == "" {
-			tc.Type = "function"
-		}
-		if strings.TrimSpace(tc.Function.Arguments) == "" {
-			tc.Function.Arguments = "{}"
-		}
-		tools = append(tools, tc)
 	}
 	return tools, nil
+}
+
+// chatToolCall is the function call at index i of reply replyID as the service sent it, with what it left out filled
+// in; ok is false when it names no function.
+func chatToolCall(replyID string, i int, id, typ, name, args string) (call pipelineChatToolCall, ok bool) {
+	if name == "" {
+		return call, false
+	}
+	if id == "" {
+		id = fmt.Sprintf("%s-call-%d", replyID, i)
+	}
+	if strings.TrimSpace(args) == "" {
+		args = "{}"
+	}
+	return pipelineChatToolCall{ID: id, Type: firstNonEmpty(typ, "function"), Function: pipelineChatToolCallFunc{Name: name, Arguments: args}}, true
 }
 
 func (p *pipelineLink) readSSEChatResponse(turnCtx context.Context, body io.Reader, replyID string, fullText *strings.Builder) ([]pipelineChatToolCall, error) {
@@ -973,16 +931,8 @@ func (p *pipelineLink) readSSEChatResponse(turnCtx context.Context, body io.Read
 		if turnCtx.Err() != nil {
 			return nil, turnCtx.Err()
 		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") {
-			continue
-		}
-		data, ok := strings.CutPrefix(line, "data:")
-		if !ok {
-			continue
-		}
-		data = strings.TrimSpace(data)
-		if data == "" {
+		data, ok := strings.CutPrefix(strings.TrimSpace(scanner.Text()), "data:") // not a comment (":") or another field
+		if data = strings.TrimSpace(data); !ok || data == "" {
 			continue
 		}
 		if data == "[DONE]" {
@@ -1040,12 +990,8 @@ func (p *pipelineLink) readSSEChatResponse(turnCtx context.Context, body io.Read
 			if tc.Type != "" {
 				acc.typ = tc.Type
 			}
-			if tc.Function.Name != "" {
-				acc.name.WriteString(tc.Function.Name)
-			}
-			if tc.Function.Arguments != "" {
-				acc.args.WriteString(tc.Function.Arguments)
-			}
+			acc.name.WriteString(tc.Function.Name)
+			acc.args.WriteString(tc.Function.Arguments)
 		}
 	}
 	if err := scanner.Err(); err != nil && turnCtx.Err() == nil {
@@ -1055,26 +1001,9 @@ func (p *pipelineLink) readSSEChatResponse(turnCtx context.Context, body io.Read
 	var tools []pipelineChatToolCall
 	for _, idx := range idxOrder {
 		acc := accByIdx[idx]
-		name := strings.TrimSpace(acc.name.String())
-		if name == "" {
-			continue
+		if call, ok := chatToolCall(replyID, idx, acc.id, acc.typ, strings.TrimSpace(acc.name.String()), acc.args.String()); ok {
+			tools = append(tools, call)
 		}
-		id := acc.id
-		if id == "" {
-			id = fmt.Sprintf("%s-call-%d", replyID, idx)
-		}
-		args := acc.args.String()
-		if strings.TrimSpace(args) == "" {
-			args = "{}"
-		}
-		tools = append(tools, pipelineChatToolCall{
-			ID:   id,
-			Type: firstNonEmpty(acc.typ, "function"),
-			Function: pipelineChatToolCallFunc{
-				Name:      name,
-				Arguments: args,
-			},
-		})
 	}
 	return tools, nil
 }

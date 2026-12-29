@@ -51,6 +51,12 @@ func LiftableUnverified(mode assistantwire.CompletionMode, state string, merged,
 	return attests && merged && mode == assistantwire.CompletionModeVerified && state == "unverified"
 }
 
+// LiftableMissingPR reports whether an explicit PR-requiring completion mode's
+// missing-PR rejection may be lifted by a snapshot-matching owner attestation.
+func LiftableMissingPR(mode assistantwire.CompletionMode, attests bool) bool {
+	return attests && RequiresDeliveryPR(mode)
+}
+
 // IsAttestationOption reports whether an explicit owner option choice is an
 // affirmative deployment/acceptance attestation. Only explicit, non-default
 // selections call it.
@@ -61,9 +67,16 @@ func IsAttestationOption(whyOwner string, option assistantwire.TodoDecisionOptio
 	if strings.TrimSpace(whyOwner) != WhyOwnerAcceptance {
 		return false
 	}
-	label := strings.Trim(strings.ToLower(strings.TrimSpace(option.Label)), "。.!！?？") // i18n-ignore: trims matched answer punctuation
+	label := normalizeAttestationLabel(option.Label)
+	if _, ok := deliveryAttestationLabels[label]; ok {
+		return true
+	}
 	_, ok := attestationPositiveLabels[label]
 	return ok
+}
+
+func normalizeAttestationLabel(label string) string {
+	return strings.Trim(strings.ToLower(strings.TrimSpace(label)), "。.!！?？") // i18n-ignore: trims matched answer punctuation
 }
 
 // AnswerAttests reports whether an answer records a delivery attestation (#33743): only the owner's own press on the
@@ -73,20 +86,26 @@ func AnswerAttests(ownerPress, byDefault bool, whyOwner string, option assistant
 	return ownerPress && !byDefault && IsAttestationOption(whyOwner, option)
 }
 
-// attestationPositiveLabels are literal card answers matched as attestations. The CJK labels and punctuation are
-// input data, not copy shown by Persona, so their lines carry i18n-ignore.
-var attestationPositiveLabels = map[string]struct{}{
-	"approve": {}, "approved": {}, "accept": {}, "accepted": {}, "confirm": {},
-	"confirmed": {}, "approve and close": {}, "approve & close": {},
+// deliveryAttestationLabels express a delivery action in the recorded answer.
+// Both explicit acceptance cards and delivery decision waivers recognize them.
+var deliveryAttestationLabels = map[string]struct{}{
+	"approve and close": {}, "approve & close": {},
 	"accept and close": {}, "confirm and close": {}, "yes, close": {},
 	"yes close": {}, "close it": {}, "close the task": {}, "close out": {},
-	"it is live": {}, "it's live": {}, "deployed": {}, "verified": {},
-	"looks good": {}, "lgtm": {}, "pass": {}, "passed": {},
-	"通过": {}, "验收通过": {}, "确认通过": {}, "同意": {}, "可以": {}, "确认": {}, // i18n-ignore: literal card answers
+	"it is live": {}, "it's live": {}, "deployed": {},
+	"验收通过": {}, "确认验收": {}, // i18n-ignore: literal card answers
 	"确认上线": {}, "已上线": {}, "上线完成": {}, "部署完成": {}, "可以结项": {}, // i18n-ignore: literal card answers
 	"确认结项": {}, "通过，结项": {}, "通过,结项": {}, "通过并结项": {}, "结项": {}, // i18n-ignore: literal card answers
-	"同意结项": {}, "确认验收": {}, "验收": {}, "没问题": {}, // i18n-ignore: literal card answers
-	"承認": {}, "承認する": {}, "確認": {}, "確認する": {}, "完了": {}, "クローズ": {}, // i18n-ignore: literal card answers
+	"同意结项": {}, "可以结案": {}, "确认结案": {}, "通过，结案": {}, "通过,结案": {}, // i18n-ignore: literal card answers
+	"通过并结案": {}, "结案": {}, "同意结案": {}, "クローズ": {}, // i18n-ignore: literal card answers
 	"結了": {}, "承認してクローズ": {}, "クローズしてよい": {}, "リリース済み": {}, // i18n-ignore: literal card answers
 	"デプロイ済み": {}, // i18n-ignore: literal card answers
+}
+
+// attestationPositiveLabels require the acceptance card to supply the purpose.
+var attestationPositiveLabels = map[string]struct{}{
+	"approve": {}, "approved": {}, "accept": {}, "accepted": {}, "confirm": {}, "confirmed": {},
+	"verified": {}, "looks good": {}, "lgtm": {}, "pass": {}, "passed": {},
+	"通过": {}, "确认通过": {}, "同意": {}, "可以": {}, "确认": {}, "验收": {}, "没问题": {}, // i18n-ignore: literal card answers
+	"承認": {}, "承認する": {}, "確認": {}, "確認する": {}, "完了": {}, // i18n-ignore: literal card answers
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -120,7 +121,7 @@ func TestGhTokenSkipsAnotherGh(t *testing.T) {
 	if _, err := ghToken(ctx, ""); !errors.As(err, &re) || re.Code != proto.CodeNoGh {
 		t.Fatalf("only another gh: %v", err)
 	}
-	if _, err := ghRun(ctx, t.TempDir(), ghVersionTimeout, "pr", "view"); !errors.As(err, &re) || re.Code != proto.CodeNoGh {
+	if _, err := gitops.New(gitopsDeps{}).GhRun(ctx, t.TempDir(), ghVersionTimeout, "pr", "view"); !errors.As(err, &re) || re.Code != proto.CodeNoGh {
 		t.Fatalf("ghRun with only another gh: %v", err)
 	}
 	if _, err := os.Stat(ran); err == nil {

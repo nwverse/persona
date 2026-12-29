@@ -8,6 +8,7 @@ package softfail
 import (
 	"bytes"
 	"cmp"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,7 +24,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/breakerreg"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 const (
@@ -126,6 +129,7 @@ type Result struct {
 	suppress   bool
 	emitNotice bool
 	session    string
+	instanceID string
 }
 
 func (r Result) Mode() Mode             { return r.mode }
@@ -137,14 +141,40 @@ func (r Result) Episode() int           { return r.episode }
 func (r Result) SuppressAutoLoop() bool { return r.suppress }
 func (r Result) EmitNotice() bool       { return r.emitNotice }
 
-// NoticeFeedID returns a stable deduplication ID for appendFeedOnce.
+// NoticeFeedID returns a deduplication ID for appendFeedOnce that is stable within one stall episode
+// and unique across manager restarts.
 func (r Result) NoticeFeedID(todoID string) string {
-	return "softfail:" + strings.TrimSpace(todoID) + ":" + r.session + ":" + r.signal.String() + ":" + strconv.Itoa(r.episode)
+	base := "softfail:" + strings.TrimSpace(todoID) + ":" + r.session + ":" + r.signal.String() + ":" + strconv.Itoa(r.episode)
+	if r.instanceID != "" {
+		return base + ":" + r.instanceID
+	}
+	return base
 }
 
-// NoticeText renders a single concise non-blocking notice line when enforce mode suppresses auto-loops.
-func (r Result) NoticeText(title string) string {
-	return fmt.Sprintf("%s paused automatic retries/rework (%s).", cmp.Or(strings.TrimSpace(title), "Worker"), cmp.Or(r.reason, r.signal.String()))
+// SignalLabel returns the localized display text for a soft-failure signal.
+func SignalLabel(lang i18n.Lang, sig Signal) string {
+	switch sig {
+	case SignalToolLoop:
+		return i18n.T(lang, "softfail.signal_tool_loop")
+	case SignalZeroProgress:
+		return i18n.T(lang, "softfail.signal_zero_progress")
+	case SignalProtocolError:
+		return i18n.T(lang, "softfail.signal_protocol_error")
+	default:
+		return i18n.T(lang, "softfail.signal_generic")
+	}
+}
+
+// NoticeText renders a single concise localized non-blocking notice line when enforce mode suppresses auto-loops.
+func (r Result) NoticeText(lang i18n.Lang, title string) string {
+	who := strings.TrimSpace(title)
+	if who == "" {
+		who = i18n.T(lang, "softfail.default_title")
+	}
+	return i18n.T(lang, "softfail.paused_notice", i18n.Args{
+		"title":  who,
+		"signal": SignalLabel(lang, r.signal),
+	})
 }
 
 // Option configures a Tracker created by New.
@@ -210,15 +240,30 @@ type Tracker struct {
 	modeSet     bool
 	maxSessions int
 	episodeSeq  int
+	instanceID  string
 	nowFn       func() time.Time
 	logger      *slog.Logger
 	sessions    map[sessionKey]*sessionEntry
 	snap        atomic.Pointer[breakerCache]
 }
 
+func newInstanceID() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return strconv.FormatInt(time.Now().UnixNano(), 36)
+}
+
 // New constructs a Tracker with bounded capacity and lock-free breaker visibility.
 func New(opts ...Option) *Tracker {
-	t := &Tracker{maxSessions: DefaultMaxSessions, nowFn: time.Now, logger: slog.Default(), sessions: map[sessionKey]*sessionEntry{}}
+	t := &Tracker{
+		maxSessions: DefaultMaxSessions,
+		instanceID:  newInstanceID(),
+		nowFn:       time.Now,
+		logger:      slog.Default(),
+		sessions:    map[sessionKey]*sessionEntry{},
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(t)
@@ -337,7 +382,7 @@ func (t *Tracker) Observe(obs TurnObservation) Result {
 	// Deduplicate repeated observation of the exact same turn timestamp when no new transcript items were added.
 	if !reopened && !obs.turnAt.IsZero() && obs.turnAt.Equal(e.lastTurnAt) && len(obs.items) == 0 &&
 		obs.errCode == e.lastErrCode && obs.errClass == e.lastErrClass && obs.errText == e.lastErrText {
-		res := resultForEntry(mode, obs.session, e, false)
+		res := resultForEntry(mode, obs.session, t.instanceID, e, false)
 		t.mu.Unlock()
 		return res
 	}
@@ -347,7 +392,7 @@ func (t *Tracker) Observe(obs TurnObservation) Result {
 
 	protoErr := IsProtocolError(obs.errCode, obs.errClass, obs.errText)
 	hasError := protoErr || obs.errCode != "" || obs.errClass != "" || obs.errText != ""
-	toolLoop, toolReason, toolStreak, hasDiff, hasMutating := inspectItems(e, obs.items, obs.hasDiff)
+	toolLoop, toolReason, toolStreak, hasOutput, hasMutating := inspectItems(e, obs.items, obs.hasDiff)
 	if obs.hasDiff {
 		resetToolLoop(e)
 		toolLoop, toolReason, toolStreak = false, "", 0
@@ -373,9 +418,12 @@ func (t *Tracker) Observe(obs TurnObservation) Result {
 	if toolLoop && sig.IsZero() {
 		sig, reason, streak, freshSignal = SignalToolLoop, toolReason, toolStreak, true
 	}
-	if !hasError {
+	zeroExempt := !obs.actor.IsWorker() || obs.readOnly || hasOutput
+	if hasMutating {
+		e.zeroProgress = 0
+	} else if !hasError {
 		switch {
-		case !obs.actor.IsWorker() || obs.readOnly || hasDiff || hasMutating:
+		case zeroExempt:
 			e.zeroProgress = 0
 		case obs.skipZeroProgress:
 		default:
@@ -396,14 +444,15 @@ func (t *Tracker) Observe(obs TurnObservation) Result {
 		if mode.IsEnforce() && !e.noticeEmitted {
 			e.noticeEmitted, emitNotice = true, true
 		}
-	} else if !e.activeSignal.IsZero() && (hasDiff || hasMutating ||
+	} else if !e.activeSignal.IsZero() && (hasMutating ||
 		(!protoErr && e.activeSignal == SignalProtocolError) ||
-		(!hasError && !toolLoop && e.activeSignal == SignalToolLoop)) {
+		(!hasError && !toolLoop && e.activeSignal == SignalToolLoop) ||
+		(!hasError && zeroExempt && e.activeSignal == SignalZeroProgress)) {
 		e.activeSignal, e.activeReason, e.triggeredAt, e.noticeEmitted = SignalNone, "", time.Time{}, false
 	}
 
 	t.publishBreakerLocked()
-	res := resultForEntry(mode, obs.session, e, emitNotice)
+	res := resultForEntry(mode, obs.session, t.instanceID, e, emitNotice)
 	if !sig.IsZero() {
 		res.streak = streak
 	}
@@ -425,13 +474,13 @@ func resetEntryEpisode(e *sessionEntry) {
 	e.activeSignal, e.activeReason, e.triggeredAt, e.noticeEmitted = SignalNone, "", time.Time{}, false
 }
 
-func resultForEntry(mode Mode, session string, e *sessionEntry, emitNotice bool) Result {
+func resultForEntry(mode Mode, session, instanceID string, e *sessionEntry, emitNotice bool) Result {
 	if e.activeSignal.IsZero() {
-		return Result{mode: mode, session: session}
+		return Result{mode: mode, session: session, instanceID: instanceID}
 	}
 	return Result{
 		mode: mode, signal: e.activeSignal, reason: e.activeReason, episode: e.episode,
-		suppress: mode.IsEnforce(), emitNotice: emitNotice && mode.IsEnforce(), session: session,
+		suppress: mode.IsEnforce(), emitNotice: emitNotice && mode.IsEnforce(), session: session, instanceID: instanceID,
 	}
 }
 
@@ -439,20 +488,36 @@ func resetToolLoop(e *sessionEntry) {
 	e.lastToolHash, e.consecToolCalls, e.toolWindow = "", 0, e.toolWindow[:0]
 }
 
-func inspectItems(e *sessionEntry, items []proto.Item, callerDiff bool) (looped bool, reason string, streak int, hasDiff, hasMutating bool) {
-	hasDiff, hasMutating = callerDiff, callerDiff
+func inspectItems(e *sessionEntry, items []proto.Item, callerDiff bool) (looped bool, reason string, streak int, hasOutput, hasMutating bool) {
+	hasMutating = callerDiff
 	erroredTool := map[string]bool{}
+	diffTool := map[string]bool{}
+	toolUseInTurn := map[string]bool{}
 	for _, it := range items {
-		if it.Kind == proto.KindToolResult && it.ToolUseID != "" &&
-			(it.IsError || (it.Outcome != nil && it.Outcome.Status != "" && it.Outcome.Status != proto.OutcomeOK)) {
-			erroredTool[it.ToolUseID] = true
+		switch it.Kind {
+		case proto.KindToolUse:
+			if it.ToolUseID != "" {
+				toolUseInTurn[it.ToolUseID] = true
+			}
+		case proto.KindToolResult:
+			if it.ToolUseID != "" {
+				failed := it.IsError || (it.Outcome != nil && it.Outcome.Status != "" && it.Outcome.Status != proto.OutcomeOK)
+				erroredTool[it.ToolUseID] = erroredTool[it.ToolUseID] || failed
+				if !it.IsError && outcomeHasDiff(it.Outcome) {
+					diffTool[it.ToolUseID] = true
+				}
+			}
 		}
 	}
 	for _, it := range items {
 		switch {
+		case it.Kind == proto.KindText && it.Role == "assistant" && !it.Narration && !it.IsError && !it.CodexHeartbeatQuiet && it.ModelRefusal == nil:
+			if strings.TrimSpace(it.Text) != "" && !transcript.ReplyPlaceholder(it.Text) {
+				hasOutput = true
+			}
 		case it.Kind == proto.KindFold && it.Fold != nil:
 			if len(it.Fold.Changes) > 0 {
-				hasDiff, hasMutating = true, true
+				hasMutating = true
 				resetToolLoop(e)
 				looped, reason, streak = false, "", 0
 			} else if it.Fold.Errors == 0 && slices.ContainsFunc(it.Fold.ToolNames, isMutatingTool) {
@@ -461,14 +526,28 @@ func inspectItems(e *sessionEntry, items []proto.Item, callerDiff bool) (looped 
 				looped, reason, streak = false, "", 0
 			}
 		case it.Kind == proto.KindToolResult && !it.IsError && outcomeHasDiff(it.Outcome):
-			hasDiff, hasMutating = true, true
-			resetToolLoop(e)
-			looped, reason, streak = false, "", 0
+			if it.ToolUseID != "" && erroredTool[it.ToolUseID] {
+				continue
+			}
+			hasMutating = true
+			// A diff-bearing result paired with a KindToolUse in this turn is
+			// evaluated at the KindToolUse site so distinct calls break prior loops
+			// without erasing their own hash and identical repeated calls still
+			// trip SignalToolLoop.
+			if it.ToolUseID == "" || !toolUseInTurn[it.ToolUseID] {
+				resetToolLoop(e)
+				looped, reason, streak = false, "", 0
+			}
 		case it.Kind == proto.KindToolUse:
 			hash := CanonicalToolHash(it.ToolName, it.ToolInput)
-			if isMutatingTool(it.ToolName) && !erroredTool[it.ToolUseID] {
+			failed, completed := erroredTool[it.ToolUseID]
+			if completed && !failed && !hasOutput {
+				name, _ := transcript.PersonaToolCall(it)
+				hasOutput = name == "report_to_supervisor"
+			}
+			if !failed && (isMutatingTool(it.ToolName) || (it.ToolUseID != "" && diffTool[it.ToolUseID])) {
 				hasMutating = true
-				// A distinct successful mutating edit breaks prior read/test polling loops while identical repeated edits still trip SignalToolLoop.
+				// A distinct successful mutating edit or diff-producing tool call breaks prior read/test polling loops while identical repeated calls still trip SignalToolLoop.
 				if hash != e.lastToolHash && countInSlice(e.toolWindow, hash) == 0 {
 					resetToolLoop(e)
 					looped, reason, streak = false, "", 0
@@ -496,7 +575,7 @@ func inspectItems(e *sessionEntry, items []proto.Item, callerDiff bool) (looped 
 			}
 		}
 	}
-	return looped, reason, streak, hasDiff, hasMutating
+	return looped, reason, streak, hasOutput, hasMutating
 }
 
 func outcomeHasDiff(o *proto.ToolOutcome) bool {

@@ -260,7 +260,7 @@ func (h *Manager) feishuChannelFromBotView(ctx context.Context, v feishuBotView)
 	}
 	f := v.Features
 	out.Features = []channel.Feature{
-		{ID: "main", On: f.Main}, {ID: "cards", On: f.Cards}, {ID: "all_cards", On: f.AllCards},
+		{ID: "main", On: f.Main}, {ID: "cards", On: f.Cards}, {ID: "persona_cards", On: f.PersonaCards}, {ID: "all_cards", On: f.AllCards},
 		{ID: "pushes", On: f.Pushes}, {ID: "sync", On: f.Sync}, {ID: "agents", On: f.Agents},
 		{ID: "reports", On: f.Reports}, {ID: "board", On: f.Board}, {ID: "only_conclusions", On: f.OnlyConclusions},
 		{ID: "report_steps", On: f.ReportSteps}, {ID: "answer_new_card", On: f.AnswerNewCard},
@@ -276,44 +276,56 @@ func (h *Manager) feishuChannelFromBotView(ctx context.Context, v feishuBotView)
 	return out
 }
 
-// voiceChannel is the first voice plugin, a switched-on one first, as a channel (it talks with its own model, so it
-// does not use the hub's pipeline: listed, set up on its plugin's page).
-func (h *Manager) voiceChannel(ctx context.Context) (channel.View, bool) {
-	if h.extensions == nil {
-		return channel.View{}, false
+// The registry admits at most one active owner. Without one, an enabled channel
+// that cannot run stays visible with its error, else a disabled one for setup.
+func (ps *extensions) voiceProvider() *extension.Extension {
+	if ps == nil {
+		return nil
 	}
-	list := h.extensions.reg.Snapshots()
-	// The built-in voice is there, off, on every hub: one that is on goes first.
-	on := slices.DeleteFunc(slices.Clone(list), func(p *extension.Extension) bool { return !p.Record.Enabled })
-	for _, p := range append(on, list...) {
-		v := h.extensions.view(ctx, p)
-		if v.Kind != "voice" {
+	var provider *extension.Extension
+	for _, p := range ps.reg.Snapshots() {
+		if len(p.Manifest.Items("voice")) == 0 {
 			continue
 		}
-		l := h.botLang(ctx)
-		out := channel.View{ID: "voice", Name: i18n.T(l, "hub-channels.voice_name"), Kind: channel.KindVoice, Source: channel.SourcePlugin, Plugin: p.Record.ID, Installed: true,
-			Enabled: p.Record.Enabled, Bind: channel.BindNone, ReadOnly: true, Description: i18n.T(l, "hub-channels.voice_description"),
-			Capabilities: channel.Capabilities{VoiceIn: true, Format: channel.FormatPlain, Asks: channel.AsksNone}}
-		switch v.Status {
-		case extensionDisabled:
-			out.State = channel.StateDisabled
-		case extensionNeedsSetup: // no realtime service set up yet (voice_extension.go)
-			out.State = channel.StateNotConnected
-		case host.StateRunning, host.StateStopped, host.StateStarting:
-			out.State = channel.StateConnected
-		default:
-			out.State, out.Error = channel.StateError, v.Error
+		if p.Record.Enabled && p.Problem == "" {
+			return p
 		}
-		return out, true
+		if provider == nil || p.Record.Enabled && !provider.Record.Enabled {
+			provider = p
+		}
 	}
-	return channel.View{}, false
+	return provider
+}
+
+func (h *Manager) voiceChannel(ctx context.Context) (channel.View, bool) {
+	p := h.extensions.voiceProvider()
+	if p == nil {
+		return channel.View{}, false
+	}
+	v := h.extensions.view(ctx, p)
+	l := h.botLang(ctx)
+	out := channel.View{ID: "voice", Name: i18n.T(l, "hub-channels.voice_name"), Kind: channel.KindVoice, Source: channel.SourcePlugin, Plugin: p.Record.ID, Installed: true,
+		Enabled: p.Record.Enabled, Bind: channel.BindNone, ReadOnly: true, Description: i18n.T(l, "hub-channels.voice_description"),
+		Capabilities: channel.Capabilities{VoiceIn: true, Format: channel.FormatPlain, Asks: channel.AsksNone}}
+	switch v.Status {
+	case extensionDisabled:
+		out.State = channel.StateDisabled
+	case extensionNeedsSetup: // no realtime service set up yet (voice_extension.go)
+		out.State = channel.StateNotConnected
+	case host.StateRunning, host.StateStopped, host.StateStarting:
+		out.State = channel.StateConnected
+	default:
+		out.State, out.Error = channel.StateError, v.Error
+	}
+	return out, true
 }
 
 func (h *Manager) extensionChannelView(ctx context.Context, pc extensionChannel) channel.View {
 	it, p := pc.item, pc.extension
 	caps := it.Capabilities.Normalized()
 	out := channel.View{ID: it.ID, Name: it.Name, Kind: it.Kind, Source: channel.SourcePlugin, Plugin: p.Record.ID, Installed: true,
-		Description: firstNonEmpty(it.Description, p.Manifest.Description), Capabilities: caps, Bind: channel.BindNone}
+		Description: firstNonEmpty(it.Description, p.Manifest.Description), OwnerReply: it.OwnerReply,
+		DefaultPurpose: it.DefaultPurpose, SendTools: slices.Clone(it.SendTools), Capabilities: caps, Bind: channel.BindNone}
 	on := p.Record.Enabled && p.Problem == ""
 	var st connector.Status
 	if it.Connector != "" {
@@ -509,7 +521,7 @@ func (h *Manager) configureFeishu(ctx context.Context, enabled *bool, features m
 		patch := make(map[string]bool, len(features)+1)
 		for id, on := range features {
 			switch id {
-			case "main", "cards", "all_cards", "pushes", "sync", "agents", "reports", "board", "workbench",
+			case "main", "cards", "persona_cards", "all_cards", "pushes", "sync", "agents", "reports", "board", "workbench",
 				"only_conclusions", "report_steps", "answer_new_card", "topic_cot", "dm_cot", "cot_answer",
 				"read_group", "read_group_direct", "agent_done", "meetings":
 				patch[id] = on
@@ -517,8 +529,8 @@ func (h *Manager) configureFeishu(ctx context.Context, enabled *bool, features m
 				return errors.New(i18n.T(h.botLang(ctx), "hub-channels.no_feature", i18n.Args{"feature": id}))
 			}
 		}
-		// Enabling all cards also enables cards; disabling it leaves cards unchanged.
-		if patch["all_cards"] {
+		// Enabling persona_cards or all_cards also enables cards; disabling either leaves cards unchanged.
+		if patch["all_cards"] || patch["persona_cards"] {
 			patch["cards"] = true
 		}
 		raw, err := json.Marshal(patch)

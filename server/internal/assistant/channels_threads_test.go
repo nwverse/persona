@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -22,15 +24,6 @@ func (s *Service) setChannelTestClock(now func() time.Time) {
 	s.chans.mu.Lock()
 	defer s.chans.mu.Unlock()
 	s.chans.now = now
-}
-
-func (s *Service) channelCommand(ctx context.Context, id string, m channel.Message, text string) (bool, string) {
-	binding, v, err := s.threadBindingForTest(ctx, id, m)
-	if err != nil {
-		panic(err)
-	}
-	handled, rest, _ := s.handleChannelCommand(ctx, &binding, m.ID, text, func() channel.View { return v }, nil)
-	return handled, rest
 }
 
 // A thread's first message starts a conversation of its own and later ones continue it; another thread gets another,
@@ -278,7 +271,8 @@ func TestChannelThreadCommands(t *testing.T) {
 	}
 
 	s.channelReceive("examplechat", channel.Message{ID: "om_2", Text: "/stop", Thread: "chat_a:om_1"}, "")
-	if !strings.Contains(notes(), say("stopped")) {
+	label := conversationName(proto.Session{SessionID: "s_topic", MachineID: "server", Assistant: true}, "m1")
+	if _, want := channelpace.StopNotice(s.botLang(ctx), label, nil); !strings.Contains(notes(), want) {
 		t.Fatal("/stop in a thread did not stop its conversation")
 	}
 	f.mu.Lock()
@@ -544,6 +538,49 @@ func TestLarkxBareDMSameDestinationFolds(t *testing.T) {
 		r := runs[0]
 		if r.ReplyTo != "t2" || len(r.Folded) != 1 || r.Folded[0].ReplyTo != "t1" {
 			t.Fatalf("shared-thread fold wrong: owner=%s reply=%s folded=%+v", r.ID, r.ReplyTo, r.Folded)
+		}
+	})
+
+	t.Run("structured group top-level follow-up folds under per_group_and_topic despite per-message legacy thread", func(t *testing.T) {
+		s, _ := larkxCrossChatService(t, true)
+		if rec := channelAPIRequest(t, s, http.MethodPut, "/api/v1/channels/larkx", "full", `{"thread_mode":"per_group_and_topic"}`); rec.Code != http.StatusOK {
+			t.Fatalf("PUT per_group_and_topic: %d %s", rec.Code, rec.Body.String())
+		}
+		if !s.seedThreadBinding("larkx", channelroute.GroupKey("oc_g1"), "server", "m1") {
+			t.Fatal("could not seed group route binding")
+		}
+		if err := s.channelForward(t.Context(), "larkx", channel.Message{
+			ID: "g1", Text: "first group request", ChatID: "oc_g1", ChatKind: channel.ChatKindGroup, Thread: "oc_g1:g1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.channelForward(t.Context(), "larkx", channel.Message{
+			ID: "g2", Text: "follow-up group request", ChatID: "oc_g1", ChatKind: channel.ChatKindGroup, Thread: "oc_g1:g2",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		runs := s.channelRuns("larkx")
+		if len(runs) != 1 {
+			t.Fatalf("same-group top-level follow-up must fold, got %d runs: %+v", len(runs), runs)
+		}
+		r := runs[0]
+		if r.ReplyTo != "g2" || len(r.Folded) != 1 || r.Folded[0].ReplyTo != "g1" {
+			t.Fatalf("same-group fold wrong: owner=%s reply=%s folded=%+v", r.ID, r.ReplyTo, r.Folded)
+		}
+		if got := r.Ext["reply_scope"]; got != "chat:group" {
+			t.Fatalf("reply_scope = %q, want chat:group", got)
+		}
+		// A top-level message from another group routed to the same session must never fold with oc_g1.
+		if !s.seedThreadBinding("larkx", channelroute.GroupKey("oc_g2"), "server", "m1") {
+			t.Fatal("could not seed second group route binding")
+		}
+		if err := s.channelForward(t.Context(), "larkx", channel.Message{
+			ID: "g3", Text: "other group request", ChatID: "oc_g2", ChatKind: channel.ChatKindGroup, Thread: "oc_g2:g3",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if runs := s.channelRuns("larkx"); len(runs) != 2 {
+			t.Fatalf("different groups must not fold, got %d runs: %+v", len(runs), runs)
 		}
 	})
 }

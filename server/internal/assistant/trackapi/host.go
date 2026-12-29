@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Host is what the tracks API takes from the rest of the assistant (docs/server/architecture.md "The assistant root
@@ -111,10 +112,40 @@ type Kind interface {
 	Disabled() string
 }
 
-// Component is the tracks API on a Host. It keeps no state of its own: the root makes one when it binds the routes.
-type Component struct {
-	host Host
+// spaceBindingKind is implemented by verified extension kinds. The installation generation is copied onto the new
+// track once; request JSON cannot supply or change it.
+type spaceBindingKind interface {
+	SpaceBinding() (extension, installation string, ok bool)
 }
 
-// New is the tracks API on h.
-func New(h Host) *Component { return &Component{host: h} }
+// MessageHost is the explicit collaborator contract for reading and sending space conversation messages.
+type MessageHost interface {
+	TrackConversation(r *http.Request) (proto.Session, bool)
+	TrackMessageItems(ctx context.Context, c proto.Session, limit int) ([]proto.Item, error)
+	SendTrackMessage(ctx context.Context, c proto.Session, text, op string) error
+}
+
+// Option configures explicit collaborator ports on a Component.
+type Option func(*Component)
+
+// WithMessages wires the space conversation message collaborator port.
+func WithMessages(messages MessageHost) Option {
+	return func(c *Component) { c.messages = messages }
+}
+
+// Component is the tracks API on a Host. It keeps no state of its own: the root makes one when it binds the routes.
+type Component struct {
+	host     Host
+	messages MessageHost
+}
+
+// New is the tracks API on h with any explicit collaborator options.
+func New(h Host, opts ...Option) *Component {
+	c := &Component{host: h}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}

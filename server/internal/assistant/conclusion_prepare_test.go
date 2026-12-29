@@ -3,12 +3,12 @@
 package assistant
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
-	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 )
 
 // Preparing the durable conclusion must not release the in-memory claim: another save retains it, while a sweep or
@@ -31,33 +31,27 @@ func TestConclusionPreparedBeforeProviderCall(t *testing.T) {
 		}
 		check := func() {
 			t.Helper()
-			var saved map[string]*acceptAsk
-			if _, err := st.Setting(t.Context(), acceptanceKey, &saved); err != nil {
+			var saved map[string]*acceptance.Ask
+			if _, err := st.Setting(t.Context(), acceptancetest.Key, &saved); err != nil {
 				t.Fatal(err)
 			}
 			a := saved[todo.ID]
 			if a == nil || !a.Conclusion || !a.BySupervisor || a.AcceptedAt.IsZero() || a.MessageID != "" || a.NoCard ||
-				acceptCardKey(todo.ID, a.AskedAt) != card.UUID {
+				acceptance.CardKey(todo.ID, a.AskedAt) != card.UUID {
 				t.Fatalf("provider reached without the complete keyed conclusion on disk: %+v", a)
 			}
 		}
 		check()
 		// Another book write while the provider is blocked must not overwrite the durable record with its empty claim.
-		s.accept.mu.Lock()
-		s.accept.asks[todo.ID].Earlier = append(s.accept.asks[todo.ID].Earlier, "om_earlier")
-		err := s.saveAcceptErrLocked(t.Context())
-		s.accept.mu.Unlock()
-		if err != nil {
-			t.Fatal(err)
-		}
+		s.accept.CardPosted(t.Context(), todo.ID, &acceptance.Ask{AskedAt: time.Now().Add(-time.Hour)}, "om_earlier", false)
 		check()
-		var saved map[string]*acceptAsk
-		_, _ = st.Setting(t.Context(), acceptanceKey, &saved)
+		var saved map[string]*acceptance.Ask
+		_, _ = st.Setting(t.Context(), acceptancetest.Key, &saved)
 		if len(saved[todo.ID].Earlier) != 1 {
 			t.Fatal("an earlier round's card was lost during preparation")
 		}
 		s.retryAcceptance(time.Now().Add(10 * time.Minute))
-		if s.askConclusion(t.Context(), todo, conclusionInput{Outcome: outcomeDone, Verified: true}) {
+		if s.askConclusion(t.Context(), todo, conclusionInput{Outcome: acceptance.OutcomeDone, Verified: true}) {
 			t.Fatal("a duplicate initial conclusion was sent")
 		}
 		return nil, errLarkDown
@@ -66,18 +60,6 @@ func TestConclusionPreparedBeforeProviderCall(t *testing.T) {
 	if calls != 1 || len(a.Earlier) != 1 {
 		t.Fatalf("calls=%d, ask=%+v", calls, a)
 	}
-}
-
-type conclusionFailStore struct {
-	Store
-	unavailable atomic.Bool
-}
-
-func (s *conclusionFailStore) PutSetting(ctx context.Context, key string, value any) error {
-	if key == acceptanceKey && s.unavailable.Load() {
-		return errors.New("synthetic acceptance store unavailable")
-	}
-	return s.Store.PutSetting(ctx, key, value)
 }
 
 // A failed preparation releases the claim for retry but must never reach the provider from memory alone. The retry
@@ -97,11 +79,11 @@ func TestConclusionSaveFailureWaitsBeforeSending(t *testing.T) {
 	s.retryAcceptance(a.AskedAt.Add(20 * time.Minute))
 	s.retryAcceptance(a.AskedAt.Add(30 * time.Minute))
 	cards, keys := lark.sent()
-	if len(cards) != 1 || len(keys) != 1 || keys[0] != acceptCardKey(todo.ID, a.AskedAt) {
+	if len(cards) != 1 || len(keys) != 1 || keys[0] != acceptance.CardKey(todo.ID, a.AskedAt) {
 		t.Fatalf("cards=%d keys=%q, want one under the original key", len(cards), keys)
 	}
-	var saved map[string]*acceptAsk
-	if _, err := st.Setting(t.Context(), acceptanceKey, &saved); err != nil {
+	var saved map[string]*acceptance.Ask
+	if _, err := st.Setting(t.Context(), acceptancetest.Key, &saved); err != nil {
 		t.Fatal(err)
 	}
 	if saved[todo.ID] == nil || saved[todo.ID].MessageID == "" {

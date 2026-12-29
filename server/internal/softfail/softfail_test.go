@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/breakerreg"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/softfail"
+	"pgregory.net/rapid"
 )
 
 func toolUseItem(id, name, rawJSON string) proto.Item {
@@ -145,6 +147,50 @@ func TestToolLoopConsecutiveWindowAndDiffReset(t *testing.T) {
 	}, "", "", ""))
 	if rMid.Triggered() {
 		t.Fatalf("intervening outcome diff should reset loop counter: %+v", rMid)
+	}
+}
+
+func TestZeroProgressWorkerOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		items []proto.Item
+	}{
+		{"analysis", []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: "The audit found two stale entries left by interrupted imports."}}},
+		{"report", []proto.Item{
+			toolUseItem("report", "mcp__persona__report_to_supervisor", `{"kind":"progress","text":"Reviewed all imports"}`),
+			{Kind: proto.KindToolResult, ToolUseID: "report", Outcome: &proto.ToolOutcome{Status: proto.OutcomeOK}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := softfail.New(softfail.WithMode(softfail.ModeObserve))
+			observe := func(items ...proto.Item) softfail.Result {
+				return tr.Observe(softfail.NewTurnObservation("m", "worker", softfail.RoleWorker, false, items, "", "", ""))
+			}
+			for i := range softfail.ZeroProgressThreshold {
+				res := observe(
+					proto.Item{Role: "user", Kind: proto.KindText, Text: "Continue"},
+					proto.Item{Role: "assistant", Kind: proto.KindText, Text: "  "},
+					proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Checking", Narration: true},
+					proto.Item{Role: "assistant", Kind: proto.KindText, Text: "(no content)"},
+					toolUseItem("failed", "report_to_supervisor", fmt.Sprintf(`{"kind":"progress","text":"Step %d"}`, i)),
+					proto.Item{Kind: proto.KindToolResult, ToolUseID: "failed", IsError: true},
+				)
+				if i == softfail.ZeroProgressThreshold-1 && res.Signal() != softfail.SignalZeroProgress {
+					t.Fatalf("failed reports must not count as output: %+v", res)
+				}
+			}
+			if res := observe(tc.items...); res.Triggered() {
+				t.Fatalf("output did not clear the active signal: %+v", res)
+			}
+			for range softfail.ZeroProgressThreshold - 1 {
+				if res := observe(); res.Triggered() {
+					t.Fatalf("output did not reset the streak: %+v", res)
+				}
+			}
+			if res := observe(tc.items...); res.Triggered() {
+				t.Fatalf("output counted as an idle turn: %+v", res)
+			}
+		})
 	}
 }
 
@@ -509,6 +555,260 @@ func TestReviewRegressionsP1AndP2(t *testing.T) {
 		h2 := softfail.CanonicalToolHash("Write", big)
 		if h1 == "" || h1 != h2 {
 			t.Fatalf("large payload hash mismatch: %q vs %q", h1, h2)
+		}
+	})
+
+	// Follow-up B4 & B5: Localized trilingual NoticeText + restart-unique NoticeFeedID across Tracker restarts.
+	t.Run("localized_notice_text_and_restart_unique_feed_id", func(t *testing.T) {
+		tr1 := softfail.New(softfail.WithMode(softfail.ModeEnforce), softfail.WithClock(func() time.Time { return now }))
+		tr2 := softfail.New(softfail.WithMode(softfail.ModeEnforce), softfail.WithClock(func() time.Time { return now }))
+		var r1, r1Same, r2 softfail.Result
+		for range 3 {
+			r1 = tr1.Observe(softfail.NewTurnObservation("m1", "s1", softfail.RoleWorker, false, nil, proto.TurnErrorRuntimeStepDesync, proto.TurnErrorTransient, "desync"))
+			r2 = tr2.Observe(softfail.NewTurnObservation("m1", "s1", softfail.RoleWorker, false, nil, proto.TurnErrorRuntimeStepDesync, proto.TurnErrorTransient, "desync"))
+		}
+		r1Same = tr1.Observe(softfail.NewTurnObservation("m1", "s1", softfail.RoleWorker, false, nil, proto.TurnErrorRuntimeStepDesync, proto.TurnErrorTransient, "desync"))
+		id1 := r1.NoticeFeedID("todo-1")
+		id1Same := r1Same.NoticeFeedID("todo-1")
+		id2 := r2.NoticeFeedID("todo-1")
+		if id1 != id1Same {
+			t.Fatalf("within-episode NoticeFeedID changed: %q vs %q", id1, id1Same)
+		}
+		if id1 == id2 {
+			t.Fatalf("distinct Tracker instances (restart) collided on NoticeFeedID %q", id1)
+		}
+		if !strings.HasPrefix(id1, "softfail:todo-1:s1:protocol_error:1:") {
+			t.Fatalf("unexpected restart-unique NoticeFeedID format: %q", id1)
+		}
+		for _, tc := range []struct {
+			lang i18n.Lang
+			want string
+		}{
+			{i18n.En, "Build task paused automatic retries/rework (repeated protocol or stream errors)."},
+			{i18n.ZhHans, "Build task已暂停自动重试与返工（连续出现协议或流解析错误）。"},
+			{i18n.Ja, "Build taskは自動リトライ・やり直しを一時停止しました（プロトコルまたはストリームエラーの連続発生）。"},
+		} {
+			if got := r1.NoticeText(tc.lang, "Build task"); got != tc.want {
+				t.Fatalf("NoticeText(%s) = %q, want %q", tc.lang, got, tc.want)
+			}
+		}
+		if got := r1.NoticeText(i18n.ZhHans, "  "); !strings.Contains(got, "执行代理") {
+			t.Fatalf("empty title zh-Hans default = %q", got)
+		}
+	})
+}
+
+func TestZeroProgressClearsOnReadOnlyOrExemptRoleTransition(t *testing.T) {
+	now := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+
+	t.Run("plan_mode_clears_zero_progress_suppression_and_breaker", func(t *testing.T) {
+		tr := softfail.New(softfail.WithMode(softfail.ModeEnforce), softfail.WithClock(func() time.Time { return now }))
+		for i := range 4 {
+			tr.ObserveSession(proto.Session{
+				MachineID: "m1", SessionID: "s-mode", UpdatedAt: now.Add(time.Duration(i) * time.Second),
+			}, false, false, false, []proto.Item{foldEmptyItem("Read")}, false)
+		}
+		if !tr.IsSuppressed("m1", "s-mode") {
+			t.Fatal("expected enforce suppression after 4 zero-progress worker turns")
+		}
+
+		// Switching the session to plan (read-only) mode makes it exempt from SignalZeroProgress
+		// and must clear suppression and restore StateClosed even without diffs/edits.
+		r := tr.ObserveSession(proto.Session{
+			MachineID: "m1", SessionID: "s-mode", PermissionMode: proto.ModePlan, UpdatedAt: now.Add(10 * time.Second),
+		}, false, false, false, []proto.Item{foldEmptyItem("Read")}, false)
+		if r.Triggered() || r.SuppressAutoLoop() || tr.IsSuppressed("m1", "s-mode") {
+			t.Fatalf("plan mode transition must clear SignalZeroProgress suppression, got %+v (suppressed=%v)", r, tr.IsSuppressed("m1", "s-mode"))
+		}
+		if snaps := tr.BreakerSnapshots(now); len(snaps) != 1 || snaps[0].State() != breakerreg.StateClosed {
+			t.Fatalf("breaker after plan mode transition = %+v, want StateClosed", snaps)
+		}
+	})
+
+	t.Run("exempt_role_clears_zero_progress_suppression_and_breaker", func(t *testing.T) {
+		tr := softfail.New(softfail.WithMode(softfail.ModeEnforce), softfail.WithClock(func() time.Time { return now }))
+		for i := range 4 {
+			tr.Observe(softfail.NewTurnObservation("m1", "s-role", softfail.RoleWorker, false, []proto.Item{foldEmptyItem("Read")}, "", "", "").
+				WithTurnAt(now.Add(time.Duration(i) * time.Second)))
+		}
+		if !tr.IsSuppressed("m1", "s-role") {
+			t.Fatal("expected enforce suppression after 4 zero-progress worker turns")
+		}
+
+		r := tr.Observe(softfail.NewTurnObservation("m1", "s-role", softfail.RoleLeader, false, []proto.Item{foldEmptyItem("Read")}, "", "", "").
+			WithTurnAt(now.Add(10 * time.Second)))
+		if r.Triggered() || r.SuppressAutoLoop() || tr.IsSuppressed("m1", "s-role") {
+			t.Fatalf("exempt role transition must clear SignalZeroProgress suppression, got %+v (suppressed=%v)", r, tr.IsSuppressed("m1", "s-role"))
+		}
+		if snaps := tr.BreakerSnapshots(now); len(snaps) != 1 || snaps[0].State() != breakerreg.StateClosed {
+			t.Fatalf("breaker after exempt role transition = %+v, want StateClosed", snaps)
+		}
+	})
+}
+
+func TestIdenticalRepeatedEditsWithDiffOutcomeTriggerToolLoop(t *testing.T) {
+	now := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+
+	t.Run("same_turn_and_cross_turn_identical_edits_with_diff", func(t *testing.T) {
+		tr := softfail.New(softfail.WithMode(softfail.ModeObserve), softfail.WithClock(func() time.Time { return now }))
+
+		// 4 identical Edit calls in one turn with Outcome.Files/Patch must still trip SignalToolLoop.
+		var sameTurn []proto.Item
+		for i := range softfail.ToolLoopConsecutiveThreshold {
+			id := fmt.Sprintf("e-%d", i)
+			sameTurn = append(sameTurn,
+				toolUseItem(id, "Edit", `{"file":"a.go","old":"x","new":"y"}`),
+				proto.Item{Kind: proto.KindToolResult, ToolUseID: id, Outcome: &proto.ToolOutcome{Status: proto.OutcomeOK, Files: []proto.OutcomeFile{{Path: "a.go"}}, Patch: "@@ -1 +1 @@"}},
+			)
+		}
+		if r := tr.Observe(softfail.NewTurnObservation("m1", "s-same-turn", softfail.RoleWorker, false, sameTurn, "", "", "")); !r.Triggered() || r.Signal() != softfail.SignalToolLoop {
+			t.Fatalf("4 identical same-turn edits with diff outcome got %+v, want SignalToolLoop", r)
+		}
+
+		// 4 identical Edit calls across consecutive turns with diff outcomes must also trip SignalToolLoop.
+		for i := range softfail.ToolLoopConsecutiveThreshold {
+			id := fmt.Sprintf("ct-%d", i)
+			r := tr.Observe(softfail.NewTurnObservation("m1", "s-cross-turn", softfail.RoleWorker, false, []proto.Item{
+				toolUseItem(id, "Edit", `{"file":"a.go","old":"x","new":"y"}`),
+				{Kind: proto.KindToolResult, ToolUseID: id, Outcome: &proto.ToolOutcome{Status: proto.OutcomeOK, Files: []proto.OutcomeFile{{Path: "a.go"}}}},
+			}, "", "", "").WithTurnAt(now.Add(time.Duration(i) * time.Second)))
+			if i == softfail.ToolLoopConsecutiveThreshold-1 && (!r.Triggered() || r.Signal() != softfail.SignalToolLoop) {
+				t.Fatalf("4 identical cross-turn edits with diff outcome got %+v, want SignalToolLoop", r)
+			}
+		}
+
+		// 4 identical non-mutating-name tool calls (e.g. Bash) that carry diff outcomes must also trip SignalToolLoop,
+		// while a distinct diff-producing Bash call resets prior read loops.
+		for i := range softfail.ToolLoopConsecutiveThreshold {
+			id := fmt.Sprintf("b-%d", i)
+			r := tr.Observe(softfail.NewTurnObservation("m1", "s-bash-diff", softfail.RoleWorker, false, []proto.Item{
+				toolUseItem(id, "Bash", `{"cmd":"git apply fix.patch"}`),
+				{Kind: proto.KindToolResult, ToolUseID: id, Outcome: &proto.ToolOutcome{Status: proto.OutcomeOK, Patch: "@@ -1 +1 @@"}},
+			}, "", "", "").WithTurnAt(now.Add(time.Duration(i) * time.Second)))
+			if i == softfail.ToolLoopConsecutiveThreshold-1 && (!r.Triggered() || r.Signal() != softfail.SignalToolLoop) {
+				t.Fatalf("4 identical diff-producing Bash calls got %+v, want SignalToolLoop", r)
+			}
+		}
+
+		// Distinct Edit with diff outcome between 2+2 identical Read calls must still reset the Read loop.
+		rDistinct := tr.Observe(softfail.NewTurnObservation("m1", "s-distinct-reset", softfail.RoleWorker, false, []proto.Item{
+			toolUseItem("r1", "Read", `{"path":"x.go"}`),
+			toolUseItem("r2", "Read", `{"path":"x.go"}`),
+			toolUseItem("ed1", "Edit", `{"file":"x.go","old":"1","new":"2"}`),
+			{Kind: proto.KindToolResult, ToolUseID: "ed1", Outcome: &proto.ToolOutcome{Status: proto.OutcomeOK, Files: []proto.OutcomeFile{{Path: "x.go"}}}},
+			toolUseItem("r3", "Read", `{"path":"x.go"}`),
+			toolUseItem("r4", "Read", `{"path":"x.go"}`),
+		}, "", "", ""))
+		if rDistinct.Triggered() {
+			t.Fatalf("distinct diff-bearing Edit should reset prior Read loop, got %+v", rDistinct)
+		}
+	})
+}
+
+func TestErroredMutatingTurnResetsZeroProgressStreak(t *testing.T) {
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	tr := softfail.New(softfail.WithMode(softfail.ModeEnforce), softfail.WithClock(func() time.Time { return now }))
+
+	// Trigger SignalZeroProgress after 4 empty turns.
+	for i := range softfail.ZeroProgressThreshold {
+		tr.Observe(softfail.NewTurnObservation("m1", "s-zp", softfail.RoleWorker, false, []proto.Item{foldEmptyItem("Read")}, "", "", "").
+			WithTurnAt(now.Add(time.Duration(i) * time.Second)))
+	}
+	if !tr.IsSuppressed("m1", "s-zp") {
+		t.Fatal("expected SignalZeroProgress suppression after 4 empty turns")
+	}
+
+	// Turn 5 performs a successful mutating edit, then hits a non-protocol transient error.
+	// Active suppression clears because mutating progress happened, and zeroProgress must also reset.
+	rRecover := tr.Observe(softfail.NewTurnObservation("m1", "s-zp", softfail.RoleWorker, false, []proto.Item{
+		toolUseItem("ok-edit", "Edit", `{"file":"fix.go","old":"a","new":"b"}`),
+		{Kind: proto.KindToolResult, ToolUseID: "ok-edit", Outcome: &proto.ToolOutcome{Status: proto.OutcomeOK, Files: []proto.OutcomeFile{{Path: "fix.go"}}}},
+	}, "", proto.TurnErrorTransient, "upstream timeout").WithTurnAt(now.Add(10 * time.Second)))
+	if rRecover.Triggered() || tr.IsSuppressed("m1", "s-zp") {
+		t.Fatalf("mutating edit on errored turn should clear active suppression, got %+v", rRecover)
+	}
+
+	// The next 3 non-mutating turns must NOT immediately re-trigger SignalZeroProgress (streak started fresh at 0).
+	for i := range softfail.ZeroProgressThreshold - 1 {
+		r := tr.Observe(softfail.NewTurnObservation("m1", "s-zp", softfail.RoleWorker, false, []proto.Item{foldEmptyItem("Read")}, "", "", "").
+			WithTurnAt(now.Add(time.Duration(20+i) * time.Second)))
+		if r.Triggered() {
+			t.Fatalf("non-mutating turn %d after mutating recovery falsely triggered %+v (stale zeroProgress)", i+1, r)
+		}
+	}
+	// The 4th non-mutating turn triggers SignalZeroProgress again.
+	r4 := tr.Observe(softfail.NewTurnObservation("m1", "s-zp", softfail.RoleWorker, false, []proto.Item{foldEmptyItem("Read")}, "", "", "").
+		WithTurnAt(now.Add(30 * time.Second)))
+	if !r4.Triggered() || r4.Signal() != softfail.SignalZeroProgress || r4.Streak() != softfail.ZeroProgressThreshold {
+		t.Fatalf("4th non-mutating turn after recovery got %+v, want SignalZeroProgress streak=%d", r4, softfail.ZeroProgressThreshold)
+	}
+}
+
+func TestRapidSoftfailMutatingLoopAndRecoveryInvariants(t *testing.T) {
+	base := time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC)
+	rapid.Check(t, func(t *rapid.T) {
+		tr := softfail.New(softfail.WithMode(softfail.ModeEnforce), softfail.WithClock(func() time.Time { return base }), softfail.WithLogger(slog.New(slog.DiscardHandler)))
+		toolName := rapid.SampledFrom([]string{"Edit", "write_file", "apply_patch", "Bash"}).Draw(t, "tool")
+		withDiff := rapid.Bool().Draw(t, "withDiff")
+		crossTurn := rapid.Bool().Draw(t, "crossTurn")
+		payload := fmt.Sprintf(`{"file":"f%d.go","val":%d}`, rapid.IntRange(0, 3).Draw(t, "f"), rapid.IntRange(0, 3).Draw(t, "v"))
+
+		makePair := func(id, input string) []proto.Item {
+			out := &proto.ToolOutcome{Status: proto.OutcomeOK}
+			if withDiff {
+				out.Files = []proto.OutcomeFile{{Path: "f.go"}}
+				out.Patch = "@@ -1 +1 @@"
+			}
+			return []proto.Item{
+				toolUseItem(id, toolName, input),
+				{Kind: proto.KindToolResult, ToolUseID: id, Outcome: out},
+			}
+		}
+
+		// Repeating the exact same call ToolLoopConsecutiveThreshold times must always trigger SignalToolLoop,
+		// regardless of whether the paired ToolResult carries diff metadata or spans turns.
+		var last softfail.Result
+		if crossTurn {
+			for i := range softfail.ToolLoopConsecutiveThreshold {
+				last = tr.Observe(softfail.NewTurnObservation("m1", "s", softfail.RoleWorker, false,
+					makePair(fmt.Sprintf("id-%d", i), payload), "", "", "").
+					WithTurnAt(base.Add(time.Duration(i) * time.Second)))
+			}
+		} else {
+			var items []proto.Item
+			for i := range softfail.ToolLoopConsecutiveThreshold {
+				items = append(items, makePair(fmt.Sprintf("id-%d", i), payload)...)
+			}
+			last = tr.Observe(softfail.NewTurnObservation("m1", "s", softfail.RoleWorker, false, items, "", "", "").WithTurnAt(base))
+		}
+		if !last.Triggered() || last.Signal() != softfail.SignalToolLoop {
+			t.Fatalf("tool=%s withDiff=%v crossTurn=%v: expected SignalToolLoop, got %+v", toolName, withDiff, crossTurn, last)
+		}
+
+		// A distinct mutating edit (or diff-bearing call) must clear active suppression and reset zero-progress streak,
+		// even if the turn also carries a non-protocol error.
+		withErr := rapid.Bool().Draw(t, "withErr")
+		errClass, errText := "", ""
+		if withErr {
+			errClass, errText = proto.TurnErrorTransient, "timeout"
+		}
+		distinctItems := []proto.Item{
+			toolUseItem("distinct", "Edit", `{"file":"other.go","val":999}`),
+			{Kind: proto.KindToolResult, ToolUseID: "distinct", Outcome: &proto.ToolOutcome{Status: proto.OutcomeOK, Files: []proto.OutcomeFile{{Path: "other.go"}}}},
+		}
+		rec := tr.Observe(softfail.NewTurnObservation("m1", "s", softfail.RoleWorker, false, distinctItems, "", errClass, errText).
+			WithTurnAt(base.Add(100 * time.Second)))
+		if rec.Triggered() || tr.IsSuppressed("m1", "s") {
+			t.Fatalf("distinct mutating edit failed to recover (withErr=%v): %+v", withErr, rec)
+		}
+
+		// After recovery, 1..ZeroProgressThreshold-1 empty turns must never trigger SignalZeroProgress.
+		for i := range softfail.ZeroProgressThreshold - 1 {
+			r := tr.Observe(softfail.NewTurnObservation("m1", "s", softfail.RoleWorker, false, []proto.Item{foldEmptyItem("Read")}, "", "", "").
+				WithTurnAt(base.Add(time.Duration(200+i) * time.Second)))
+			if r.Triggered() {
+				t.Fatalf("empty turn %d after recovery triggered %+v", i+1, r)
+			}
 		}
 	})
 }

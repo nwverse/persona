@@ -1,6 +1,8 @@
+import { widgetRouteParams } from '../../core/CardRoutes';
 import { Tokens } from '../../design/Tokens';
 
 interface CardTodoRow {
+  renderId: string;
   id: string;
   title: string;
   done: boolean;
@@ -25,6 +27,7 @@ function parseCardTodos(raw: string, limit: number): CardTodoRow[] {
       const title = typeof rec['title'] === 'string' ? rec['title'].trim() : '';
       if (!id || !title) continue;
       out.push({
+        renderId: typeof rec['renderId'] === 'string' ? rec['renderId'] : '',
         id: id,
         title: title,
         done: rec['done'] === true,
@@ -57,7 +60,9 @@ struct TodosInteractiveWidget {
   @LocalStorageProp('nextMeetingCountdown') nextMeetingCountdown: string = '';
 
   private hasMeeting(): boolean {
-    return this.nextMeetingPhase !== 'none';
+    return this.nextMeetingPhase === 'live' ||
+      this.nextMeetingPhase === 'starting_soon' ||
+      this.nextMeetingPhase === 'upcoming';
   }
 
   private isLarge(): boolean {
@@ -71,28 +76,42 @@ struct TodosInteractiveWidget {
     return parseCardTodos(this.todosJson, limit);
   }
 
-  private openNextMeeting(): void {
-    const params: Record<string, Object> = {};
-    params['personaWidgetDest'] = 'meetings';
-    if (this.nextMeetingId) {
-      params['meetingId'] = this.nextMeetingId;
-      if (this.profileId) params['profile'] = this.profileId;
-      if (this.managerId) params['manager'] = this.managerId;
+  private safeRouteParams(dest: string, itemId: string = ''): Record<string, Object> {
+    if (itemId) {
+      const specific = widgetRouteParams('TodosInteractiveWidget', dest, this.profileId, this.managerId, itemId);
+      if (specific['personaCardUri']) return specific;
     }
+    const scoped = widgetRouteParams('TodosInteractiveWidget', dest, this.profileId, this.managerId);
+    if (scoped['personaCardUri']) return scoped;
+    return widgetRouteParams('TodosInteractiveWidget', dest, '', '');
+  }
+
+  private openNextMeeting(): void {
     postCardAction(this, {
       action: 'router',
       abilityName: 'EntryAbility',
-      params: params
+      params: this.safeRouteParams('meetings', this.nextMeetingId)
     });
   }
 
-  private toggleTodo(todoId: string): void {
-    if (!todoId) return;
+  private toggleTodo(item: CardTodoRow): void {
+    if (!item.id) return;
+    if (item.renderId) {
+      postCardAction(this, {
+        action: 'message',
+        params: {
+          op: 'toggle_todo',
+          todoId: item.id,
+          done: !item.done,
+          renderId: item.renderId
+        }
+      });
+      return;
+    }
     postCardAction(this, {
       action: 'message',
       params: {
-        op: 'toggle_todo',
-        todoId: todoId
+        op: 'refresh'
       }
     });
   }
@@ -101,10 +120,7 @@ struct TodosInteractiveWidget {
     postCardAction(this, {
       action: 'router',
       abilityName: 'EntryAbility',
-      params: {
-        personaWidgetDest: 'todos',
-        personaTodoId: todoId
-      }
+      params: this.safeRouteParams('todos', todoId)
     });
   }
 
@@ -116,9 +132,7 @@ struct TodosInteractiveWidget {
     postCardAction(this, {
       action: 'router',
       abilityName: 'EntryAbility',
-      params: {
-        personaWidgetDest: 'todos'
-      }
+      params: this.safeRouteParams('todos')
     });
   }
 
@@ -206,7 +220,7 @@ struct TodosInteractiveWidget {
       .height(44)
       .backgroundColor(Color.Transparent)
       .accessibilityText($r('app.string.widget_todos_toggle_a11y'))
-      .onClick(() => this.toggleTodo(item.id))
+      .onClick(() => this.toggleTodo(item))
 
       Column({ space: 2 }) {
         Text(item.title)
@@ -292,7 +306,7 @@ struct TodosInteractiveWidget {
         Column({ space: 6 }) {
           ForEach(this.visibleRows(), (item: CardTodoRow) => {
             this.todoItemRow(item)
-          }, (item: CardTodoRow) => item.id + ':' + (item.done ? '1' : '0'))
+          }, (item: CardTodoRow) => item.id + ':' + item.renderId + ':' + (item.done ? '1' : '0') + ':' + (item.urgent ? '1' : '0') + ':' + item.dueLabel + ':' + item.title)
         }
         .width('100%')
         .layoutWeight(1)

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_runtime
+
 package node
 
 import (
@@ -10,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -84,7 +87,7 @@ func TestClaudePluginWorktreeSettingsSurviveLaunchWrappers(t *testing.T) {
 	fakeClaudeManagedSettings(t)
 	n := codexTestNode(t)
 	n.dir = t.TempDir()
-	cwd := mkdir(t, filepath.Join(n.dir, nodePluginsDir, "plugin", "worktree"))
+	cwd := mkdir(t, filepath.Join(n.dir, program.DirName, "plugin", "worktree"))
 	ctx := context.Background()
 	launcher := proto.ManagedLauncher{Name: "gateway", BaseURL: "https://gw.example.com", Model: "provider/default"}
 	n.setManaged([]proto.ManagedLauncher{launcher})
@@ -188,5 +191,5 @@ func TestModelSourceChangesProcessFingerprintAndSurvivesResume(t *testing.T) {
 }
 
 // The effective-source process-key rule (session/role/origin sharing) moved to
-// agentexec/modelswitch/fingerprint_rules_test.go (W10-1b3). The node resume
+// node/agentexec/modelswitch/fingerprint_rules_test.go (W10-1b3). The node resume
 // round-trip suite above stays here.

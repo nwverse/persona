@@ -154,3 +154,6 @@ func RegisterBus(o busOwner) {
 	var _ plantedseam.Box[assistantwire.InboxAck]
 	var _ plantedseam.Box[buswire.Method[assistantwire.InboxItemParams, assistantwire.InboxItemResult]]
 }
+
+// VisitBotHomes completes peek's method set. It stands at the end because the test names the lines above.
+func (p *peek) VisitBotHomes(fleetcount.RowCount) {}

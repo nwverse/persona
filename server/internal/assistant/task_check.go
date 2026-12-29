@@ -2,11 +2,13 @@ package assistant
 
 import (
 	"context"
+	"slices"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"slices"
-	"time"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The completion check on a task (#3180, docs/assistant/todos.md "Automatic completion"): every automatic judgment of a
@@ -18,13 +20,7 @@ import (
 // TodoCheck is the hub's latest automatic completion judgment of a task (Todo.Check): Verdict one of done, not_done,
 // waiting, needs_user, undelivered, unsure; Reason the judge's one line ("" when it gave none); At when it was judged;
 // WorkSince the start of the stretch of work it judged.
-type TodoCheck struct {
-	Verdict              string                              `json:"verdict"`
-	Reason               string                              `json:"reason,omitempty"`
-	At                   time.Time                           `json:"at"`
-	WorkSince            time.Time                           `json:"work_since"`
-	DeliveryVerification *assistantwire.DeliveryVerification `json:"delivery_verification,omitempty"`
-}
+type TodoCheck = assistantwire.TaskCheck
 
 // Reasons the hub gives itself when it decides without the model (taskDoneWithoutModel), by i18n key: what is kept
 // on the check is in the user's language, while the judgment's own Reason stays as the supervisor reads it.
@@ -57,13 +53,15 @@ func doneReportOf(v *Supervision, since time.Time) (string, string) {
 	return deliveryverify.DoneReportContext(v.Progress.Kind == upReportDone, v.Progress.Text, v.Progress.Detail, v.Progress.Evidence, v.Progress.At, since, lastReview)
 }
 
-func verifyDeliveryForTodo(ctx context.Context, s *Service, t Todo, primary string, current, previous []string) *assistantwire.DeliveryVerification {
+func verifyDeliveryForTodo(ctx context.Context, s *Service, t Todo, primary string, current, previous []string, freshGate bool) *assistantwire.DeliveryVerification {
 	linked, err := s.todoDeliveryPRs(ctx, t)
 	primary, prs := deliveryverify.ResolveTargetPRs(primary, t.PRURL, t.PRs, linked, err)
 	if !deliveryverify.HasTargetSources(primary, prs, current, previous) {
 		return nil
 	}
-	return deliveryverify.CheckSourcesPtr(ctx, s.call, s.codeHostFor, primary, prs, current, previous, s.taskAgents(ctx, t), time.Now().UTC())
+	now := time.Now().UTC()
+	call := s.tasks.deliveryGates.Caller(s.call, s.devs, freshGate, now)
+	return deliveryverify.CheckSourcesPtr(ctx, call, s.codeHostFor, primary, prs, current, previous, s.taskAgents(ctx, t), now)
 }
 
 func verifyTaskDoneDelivery(ctx context.Context, s *Service, t Todo, c taskDoneCheck, since time.Time) *assistantwire.DeliveryVerification {
@@ -71,7 +69,7 @@ func verifyTaskDoneDelivery(ctx context.Context, s *Service, t Todo, c taskDoneC
 	if extra, _ := doneReportOf(t.Supervision, since); extra != "" {
 		current = append([]string{extra}, current...)
 	}
-	return verifyDeliveryForTodo(ctx, s, t, "", current, c.claimEarlier)
+	return verifyDeliveryForTodo(ctx, s, t, "", current, c.claimEarlier, c.freshDeliveryGate)
 }
 
 func collectReplyClaims(replies []taskDoneReply) (current, previous []string) {
@@ -86,6 +84,13 @@ func collectReplyClaims(replies []taskDoneReply) (current, previous []string) {
 	return current, previous
 }
 
+func todoDeliveryVerification(t Todo) *assistantwire.DeliveryVerification {
+	if t.Check == nil {
+		return nil
+	}
+	return t.Check.DeliveryVerification
+}
+
 // ensureDeliveryEvidence returns t's cached evidence for binding, or computes and keeps a fresh report for the current round.
 func ensureDeliveryEvidence(ctx context.Context, s *Service, t Todo, binding, extraCurrent, primary string) *assistantwire.DeliveryVerification {
 	if s != nil && t.ID != "" {
@@ -93,8 +98,9 @@ func ensureDeliveryEvidence(ctx context.Context, s *Service, t Todo, binding, ex
 			t = cur
 		}
 	}
-	if t.Check != nil && deliveryverify.Fresh(t.Check.DeliveryVerification, binding) {
-		return t.Check.DeliveryVerification
+	if report := todoDeliveryVerification(t); deliveryverify.FreshForAuth(report, binding, func() bool { return s != nil && s.githubAuthReady(ctx) }) &&
+		(s == nil || !s.tasks.deliveryGates.RecheckDue(report, s.devs, func() []proto.Session { return s.taskAgents(ctx, t) }, time.Now())) {
+		return report
 	}
 	replies, _, _ := s.taskReplies(ctx, t)
 	current, previous := collectReplyClaims(replies)
@@ -103,7 +109,7 @@ func ensureDeliveryEvidence(ctx context.Context, s *Service, t Todo, binding, ex
 	} else if extra, _ := doneReportOf(t.Supervision, time.Time{}); extra != "" {
 		current = append([]string{extra}, current...)
 	}
-	report := deliveryverify.Bind(verifyDeliveryForTodo(ctx, s, t, primary, current, previous), binding)
+	report := deliveryverify.Bind(verifyDeliveryForTodo(ctx, s, t, primary, current, previous, false), binding)
 	if report != nil && s != nil && t.ID != "" {
 		if cur, ok := s.todoNow(t.ID); ok && cur.DoneAt == nil && cur.Supervision != nil {
 			_, reportBind := doneReportOf(cur.Supervision, time.Time{})
@@ -128,23 +134,11 @@ func reviewDeliveryEvidence(ctx context.Context, s *Service, t Todo, keep bool) 
 		existing = t.Check.DeliveryVerification
 	}
 	extra, reportBind := doneReportOf(t.Supervision, time.Time{})
-	cached, binding := deliveryverify.SelectReviewBinding(existing, reviewKey(t.Supervision), reportBind, t.Supervision.State == reviewPending)
-	if cached != nil || !keep {
+	cached, binding := deliveryverify.SelectReviewBindingForAuth(existing, reviewKey(t.Supervision), reportBind, t.Supervision.State == reviewPending, func() bool { return s != nil && s.githubAuthReady(ctx) })
+	if !keep || cached != nil && !deliveryverify.HasMissingGate(cached) {
 		return cached
 	}
 	return ensureDeliveryEvidence(ctx, s, t, binding, extra, "")
-}
-
-func clearCheckEvidence(c *TodoCheck) *TodoCheck {
-	if c == nil || c.DeliveryVerification == nil {
-		return c
-	}
-	if c.Verdict == "" && c.Reason == "" {
-		return nil
-	}
-	cp := *c
-	cp.DeliveryVerification = nil
-	return &cp
 }
 
 func bindDeliveryEvidence(ctx context.Context, s *Service, id string, report *assistantwire.DeliveryVerification, key string) {
@@ -213,10 +207,8 @@ func updateTaskCheck(ctx context.Context, s *Service, id string, fn func(*TodoCh
 	} else {
 		b.stages[id] = cur
 	}
-	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, reportStagesKey, b.stages); err != nil {
-			s.logf("task %s: check: %v", id, err)
-		}
+	if err := s.putStages(ctx, id, b.stages); err != nil {
+		s.logf("task %s: check: %v", id, err)
 	}
 	b.mu.Unlock()
 	s.todos.mu.Lock()

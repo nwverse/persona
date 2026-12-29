@@ -93,6 +93,7 @@ export class NativeClipboardOfferWatcher {
   private away: boolean = true;
   private loaded: boolean = false;
   private checkGeneration: number = 0;
+  private inlineGeneration: number = 0;
 
   async initialize(context: common.Context | undefined): Promise<void> {
     this.context = context;
@@ -113,6 +114,7 @@ export class NativeClipboardOfferWatcher {
 
   async setEnabled(context: common.Context | undefined, next: boolean): Promise<void> {
     if (context) this.context = context;
+    this.checkGeneration++;
     this.enabled = next;
     if (!next) this.activeOffer = undefined;
     if (this.context) {
@@ -154,6 +156,7 @@ export class NativeClipboardOfferWatcher {
     this.away = true;
     this.activeOffer = undefined;
     this.checkGeneration++;
+    this.inlineGeneration++;
     if (!safePasteboardCapable()) return;
     try {
       const count = pasteboard.getSystemPasteboard().getChangeCount();
@@ -168,14 +171,15 @@ export class NativeClipboardOfferWatcher {
    * (zero privacy dialog unless an actionable pattern changed while away and user taps an action).
    */
   async onForeground(context: common.Context | undefined, model: ClientModel | undefined): Promise<void> {
+    const generation = ++this.checkGeneration;
     if (context && (!this.loaded || this.context !== context)) {
       await this.initialize(context);
+      if (generation !== this.checkGeneration) return;
     }
     if (!safePasteboardCapable()) {
       this.activeOffer = undefined;
       return;
     }
-    const generation = ++this.checkGeneration;
     let board: pasteboard.SystemPasteboard;
     let nowCount: number;
     try {
@@ -192,6 +196,7 @@ export class NativeClipboardOfferWatcher {
     const wasAway = this.away;
     this.away = false;
     await this.persistSeen(nowCount);
+    if (generation !== this.checkGeneration) return;
     if (this.inlineComposerFocused) {
       void this.refreshInlineMetadata();
     }
@@ -240,7 +245,27 @@ export class NativeClipboardOfferWatcher {
   }
 
   dismiss(): void {
+    this.checkGeneration++;
     this.activeOffer = undefined;
+  }
+
+  dismissVersion(offer: ClipboardOfferBannerState | undefined, count: number): void {
+    if (offer && this.activeOffer === offer && offer.changeCount === count) {
+      this.checkGeneration++;
+      this.activeOffer = undefined;
+    }
+  }
+
+  isCurrentOffer(offer: ClipboardOfferBannerState, count: number): boolean {
+    if (this.activeOffer !== offer || offer.changeCount !== count || !safePasteboardCapable()) return false;
+    try {
+      if (pasteboard.getSystemPasteboard().getChangeCount() === count) return true;
+      this.dismissVersion(offer, count);
+    } catch (_) {
+      // A temporary metadata failure leaves the offer available for another tap.
+      return false;
+    }
+    return false;
   }
 
   /**
@@ -249,13 +274,18 @@ export class NativeClipboardOfferWatcher {
    */
   async readClipboardTextOnTap(expectedChangeCount?: number): Promise<string> {
     if (!safePasteboardCapable()) return '';
+    const tapped = this.activeOffer;
     try {
       const board = pasteboard.getSystemPasteboard();
       if (expectedChangeCount !== undefined && board.getChangeCount() !== expectedChangeCount) {
-        this.activeOffer = undefined;
+        this.dismissVersion(tapped, expectedChangeCount);
         return '';
       }
       const data = await board.getData();
+      if (expectedChangeCount !== undefined && board.getChangeCount() !== expectedChangeCount) {
+        this.dismissVersion(tapped, expectedChangeCount);
+        return '';
+      }
       const mime = data.getPrimaryMimeType();
       if (!mime || !mime.includes('text')) return '';
       return (data.getPrimaryText() || '').trim();
@@ -267,21 +297,41 @@ export class NativeClipboardOfferWatcher {
   async sendOfferToMachine(model: ClientModel): Promise<boolean> {
     const offer = this.activeOffer;
     if (!offer || !offer.machineId || this.busy || !model.connected || model.demo) return false;
+    const generation = typeof model.connectionGeneration === 'function' ? model.connectionGeneration() : -1;
+    const scope = typeof model.scope === 'function' ? model.scope() : '';
+    const profileId = model.profile?.id || '';
+    const stillOwned = (): boolean => (
+      this.activeOffer === offer &&
+      model.connected &&
+      !model.demo &&
+      (model.profile?.id || '') === profileId &&
+      (typeof model.owns !== 'function' || model.owns(generation, scope))
+    );
     this.busy = true;
     try {
       const text = await this.readClipboardTextOnTap(offer.changeCount);
       if (!text) {
-        this.activeOffer = undefined;
+        if (this.activeOffer === offer) this.activeOffer = undefined;
+        return false;
+      }
+      if (!stillOwned()) {
+        if (this.activeOffer === offer) this.activeOffer = undefined;
         return false;
       }
       const repo = model.repo();
       await repo.call(
         '/api/v1/machines/' + encodeURIComponent(offer.machineId) + '/clipboard',
         'PUT',
-        Wire.payload(['text'], [text])
+        Wire.payload(['text'], [text]),
+        '',
+        stillOwned
       );
+      if (!stillOwned()) {
+        if (this.activeOffer === offer) this.activeOffer = undefined;
+        return false;
+      }
       await this.persistLastMachine(offer.machinePath || offer.machineId);
-      this.activeOffer = undefined;
+      if (this.activeOffer === offer) this.activeOffer = undefined;
       return true;
     } catch (_) {
       return false;
@@ -290,13 +340,17 @@ export class NativeClipboardOfferWatcher {
     }
   }
 
-  async insertOfferIntoChat(): Promise<string> {
+  // A caller holding a reservation commits it only once the destination editor
+  // accepts the text. A standalone read hands ownership to its caller directly.
+  async insertOfferIntoChat(reservation?: ClipboardOfferBannerState): Promise<string> {
     const offer = this.activeOffer;
-    if (!offer || this.busy) return '';
+    if (!offer || this.busy || (reservation && reservation !== offer)) return '';
+    const count = offer.changeCount;
     this.busy = true;
     try {
-      const text = await this.readClipboardTextOnTap(offer.changeCount);
-      this.activeOffer = undefined;
+      const text = await this.readClipboardTextOnTap(count);
+      if (!text || this.activeOffer !== offer || offer.changeCount !== count) return '';
+      if (!reservation) this.dismissVersion(offer, count);
       return text;
     } finally {
       this.busy = false;
@@ -307,6 +361,9 @@ export class NativeClipboardOfferWatcher {
     this.inlineComposerFocused = focused;
     if (focused) {
       void this.refreshInlineMetadata();
+    } else {
+      this.inlineGeneration++;
+      this.inlineKind = undefined;
     }
   }
 
@@ -315,6 +372,7 @@ export class NativeClipboardOfferWatcher {
    * Uses only `getChangeCount`, `hasDataSync`, `getMimeTypes`, and `detectPatterns` without calling `getData()`.
    */
   async refreshInlineMetadata(): Promise<void> {
+    const gen = ++this.inlineGeneration;
     if (!safePasteboardCapable()) {
       this.inlineKind = undefined;
       return;
@@ -350,11 +408,13 @@ export class NativeClipboardOfferWatcher {
             pasteboard.Pattern.NUMBER,
             pasteboard.Pattern.FLIGHT_NUMBER
           ]);
+          if (gen !== this.inlineGeneration || count === this.inlineConsumedCount) return;
           if (Array.isArray(matched) && matched.length > 0) {
             nextKind = 'text';
           }
         } catch (_) {}
       }
+      if (gen !== this.inlineGeneration || count === this.inlineConsumedCount) return;
       if (!nextKind && this.activeOffer && this.activeOffer.changeCount === count) {
         nextKind = 'text';
       }
@@ -363,11 +423,14 @@ export class NativeClipboardOfferWatcher {
       }
       this.inlineKind = nextKind;
     } catch (_) {
-      this.inlineKind = undefined;
+      if (gen === this.inlineGeneration) {
+        this.inlineKind = undefined;
+      }
     }
   }
 
   consumeInlineOffer(): void {
+    this.inlineGeneration++;
     if (this.inlineChangeCount >= 0) {
       this.inlineConsumedCount = this.inlineChangeCount;
     }
@@ -376,16 +439,26 @@ export class NativeClipboardOfferWatcher {
   }
 
   /** Consent-bearing read executed strictly when the user explicitly taps the inline paste prompt. */
-  async readInlinePasteOnTap(): Promise<RawInlinePastePayload> {
+  async readInlinePasteOnTap(expectedChangeCount?: number): Promise<RawInlinePastePayload> {
+    this.inlineGeneration++;
     const empty: RawInlinePastePayload = { text: '', uri: '', pixelMap: undefined };
     if (!safePasteboardCapable()) return empty;
     try {
       const board = pasteboard.getSystemPasteboard();
       const currentCount = board.getChangeCount();
-      this.inlineConsumedCount = currentCount;
+      const targetCount = expectedChangeCount !== undefined
+        ? expectedChangeCount
+        : (this.inlineChangeCount >= 0 ? this.inlineChangeCount : currentCount);
       this.inlineKind = undefined;
       this.activeOffer = undefined;
+      if (currentCount !== targetCount) {
+        return empty;
+      }
+      this.inlineConsumedCount = targetCount;
       const data = await board.getData();
+      if (board.getChangeCount() !== targetCount) {
+        return empty;
+      }
       const bridge = data as Object as PasteDataImageBridge;
       const mime = (data.getPrimaryMimeType() || '').toLowerCase();
       if (typeof bridge.getPrimaryPixelMap === 'function') {
@@ -416,6 +489,7 @@ export class NativeClipboardOfferWatcher {
     this.away = true;
     this.loaded = false;
     this.checkGeneration = 0;
+    this.inlineGeneration = 0;
     this.inlineComposerFocused = false;
     this.inlineKind = undefined;
     this.inlineChangeCount = -1;

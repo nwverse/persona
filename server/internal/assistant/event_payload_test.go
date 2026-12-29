@@ -9,6 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -68,6 +70,12 @@ func TestSystemEventLaunchDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkDelivery()
+
+	watch.NewConversation = false // each hit waits outside a conversation whose latest turn was refused
+	h.setSessions(machine, proto.Session{SessionID: "conv1", MachineID: machine, Assistant: true, Status: proto.StatusDone, TurnError: "The model's safeguards flagged this request."})
+	if err := s.deliverExternalWatchWake(ctx, watch, work, time.Now()); err != nil || s.queuedFor("conv1") != 1 {
+		t.Fatalf("%v, %d wait", err, s.queuedFor("conv1"))
+	}
 }
 
 func TestSystemEventPayloadBoundary(t *testing.T) {
@@ -104,8 +112,8 @@ func TestExpandEventRoundTripAfterRestart(t *testing.T) {
 	}
 	var summary struct {
 		Title, Source, Status, Excerpt, URL string
-		EventID                             string           `json:"event_id"`
-		ExpandEvent                         expandEventInput `json:"expand_event"`
+		EventID                             assistantwire.SystemEventID `json:"event_id"`
+		ExpandEvent                         expandEventInput            `json:"expand_event"`
 	}
 	if err := json.Unmarshal([]byte(inline), &summary); err != nil {
 		t.Fatal(err)
@@ -119,7 +127,7 @@ func TestExpandEventRoundTripAfterRestart(t *testing.T) {
 		t.Fatalf("retry changed the event reference: %v", err)
 	}
 	other, err := before.budgetSystemEvent(ctx, "server", "conv2", event)
-	if err != nil || strings.Contains(other, summary.EventID) {
+	if err != nil || strings.Contains(other, string(summary.EventID)) {
 		t.Fatalf("another conversation received the same event ID: %v", err)
 	}
 	d.Close()
@@ -134,7 +142,7 @@ func TestExpandEventRoundTripAfterRestart(t *testing.T) {
 	devices.add("box", "Box")
 	devices.setSessions("server", []proto.Session{{SessionID: "conv1", Assistant: true, Status: proto.StatusIdle}})
 	s, _ := newQuietServiceWithOpts(t, reopened, shortSuperviseTimings, Options{Devices: devices})
-	setSettings(t, s, func(v *Settings) { v.ToolFolding = ptr(false) }) // legacy expand_event fixture (#23568)
+	setSettings(t, s, func(v *Settings) { v.Tools.Fold(false) }) // legacy expand_event fixture (#23568)
 	for _, tc := range []struct {
 		assistant bool
 		toolSet   string
@@ -213,7 +221,7 @@ func TestExpandEventRoundTripAfterRestart(t *testing.T) {
 		{"different machine, same conversation ID", "box", "conv1", args, true},
 		{"no conversation", "server", "", args, true},
 		{"unverified caller", "server", "conv1", args, false},
-		{"unknown event", "server", "conv1", expandEventInput{ID: eventIDPrefix + strings.Repeat("0", 32)}, true},
+		{"unknown event", "server", "conv1", expandEventInput{ID: assistantwire.SystemEventID(eventIDPrefix + strings.Repeat("0", 32))}, true},
 		{"empty event ID", "server", "conv1", expandEventInput{}, true},
 		{"forged argument", "server", "conv2", map[string]any{"id": summary.EventID, "session_id": "conv1"}, true},
 	} {
@@ -254,7 +262,7 @@ func TestSystemEventDeliveryBudgets(t *testing.T) {
 		}
 	}
 
-	inbox := &InboxItem{ID: "inbox-1", Title: "Pull request", Source: "github", Context: long}
+	inbox := &record.InboxItem{ID: "inbox-1", Title: "Pull request", Source: "github", Context: long}
 	const link = "https://example.com/pull/42"
 	envelope := formatInboxTodoForwardEnvelope(inbox, Todo{ID: "todo_example"}, link, todoForwardMatchLink)
 	forward, err := s.budgetInboxForward(ctx, machine, session, "forward", inbox, link, envelope)
@@ -281,7 +289,7 @@ func TestSystemEventDeliveryBudgets(t *testing.T) {
 		t.Fatalf("relay receipt = %q", got)
 	}
 
-	quote := &relayRequest{BriefRequest: BriefRequest{Text: long, At: time.Now()}}
+	quote := &relayRequest{BriefRequest: briefs.BriefRequest{Text: long, At: time.Now()}}
 	msg.Quote = quote
 	msg.Text = strings.Repeat("x", eventActionBytes)
 	if got, spilled, err := s.budgetRelayEvent(ctx, machine, session, "owner quote", msg); err != nil || spilled || !strings.Contains(got, long) {

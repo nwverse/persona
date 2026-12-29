@@ -89,6 +89,10 @@ type todoHandoffPostRequest struct {
 
 	// Set only by the batch worker. An HTTP request for a single to-do cannot choose a different predecessor.
 	expectedSource SessionRef
+	dispatchCheck  func(context.Context) error
+	qualityNext    bool
+
+	ownerTakesUp bool // set only by the owner's own routes: the to-do leaves Someday with the new Agent's link (#39784)
 }
 
 func (s *Service) todoHandoffRoutes() {
@@ -128,6 +132,7 @@ func (s *Service) todoHandoffRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
+		req.ownerTakesUp = true
 		res, status, code, err := s.executeOwnerTodoHandoff(ownerStart(r.Context()), r.PathValue("id"), req)
 		if err != nil {
 			if res != nil {

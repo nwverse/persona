@@ -32,7 +32,6 @@ const (
 	messagesLimitMost      = 500
 	// messagesScanPages bounds the node pages (500 items each) one call reads before returning next_seq.
 	messagesScanPages = 8
-	messagesNodePage  = 500
 )
 
 // conversationsRequest answers assistant.conversations and assistant.messages; false for any other method.
@@ -45,6 +44,8 @@ func (s *Service) conversationsRequest(ctx context.Context, method string, param
 		})
 	case assistantwire.MethodAssistantExtensionRead: // one of them for an extension the extension manager names
 		return models.HandleAssistantRequest(ctx, assistantwire.AssistantExtensionReadMethod, decode, s.extensionRead)
+	case assistantwire.MethodExtensionText: // whether the extensions are told the words of an event of the hub
+		return models.HandleAssistantRequest(ctx, assistantwire.ExtensionTextMethod, decode, feedOf(s).TextTold(s.todosSaid))
 	case assistantwire.MethodAssistantConversations:
 		return models.HandleAssistantRequest(ctx, assistantwire.AssistantConversationsMethod, decode, s.extensionConversations)
 	case assistantwire.MethodAssistantMessages:
@@ -201,17 +202,15 @@ func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchive
 		}
 		return s.physicalLogicalIndex(logicalIndex, machine, id)
 	}
-	return conversationhistory.NewOptions(includeArchived, machines, s.canonical, s.call, time.Now).Ledgers(
-		func(ctx context.Context, machine, id string) bool { return s.isGuest(ctx, machine, id) },
-		func(ctx context.Context, c proto.Session) bool { return s.extensionHidesConversation(ctx, c) },
-		s.isArchived,
-		func(ctx context.Context, machine, id string) bool {
-			_, ok, err := s.deletedConversation(ctx, machine, id)
-			return err == nil && ok
-		},
-	).Logical(logical, s.physicalSameMachine).Kept(s.durableHistory()).Book(
+	return conversationhistory.NewOptions(includeArchived, machines, s.canonical, s.call, time.Now).Ledgers(s.isGuest, s.extensionHidesConversation, s.archive().Has, func(ctx context.Context, machine, id string) bool {
+		_, ok, err := s.deletedConversation(ctx, machine, id)
+		return err == nil && ok
+	}).Logical(logical, s.physicalSameMachine).Kept(s.durableHistory()).Book(
 		func(id string) (string, bool) { o, ok := origins[id]; return o.origin, ok },
-		func(id string) (time.Time, bool) { _, t := s.titleOf(id); return t, !t.IsZero() },
+		func(id string) (time.Time, bool) {
+			_, t := s.titles.Of(id)
+			return t, !t.IsZero()
+		},
 	).Places(func(ctx context.Context, ids []string) (map[string]string, map[string]string) {
 		told := s.conversationSpaces(ctx, ids)
 		spaces := make(map[string]string, len(told))
@@ -227,6 +226,9 @@ func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchive
 			}
 		}
 		return spaces, leaders
+	}).SpaceDomain(func(ctx context.Context, sp string) string {
+		e, _ := s.trackEntryOf(ctx, sp)
+		return conversationhistory.ExplicitSpaceDomain(sp, e.Config.Domain)
 	}).Read(time.Time{}, time.Time{}, 0, 0, here.Main)
 }
 
@@ -262,7 +264,8 @@ func (s *Service) extensionMessages(ctx context.Context, p assistantwire.Assista
 		return out, err
 	}
 	// Find covers live and history rows, old and archived conversations included, and the durable copy (#28304).
-	c, err := conversationhistory.Find(ctx, s.conversationHistoryOptions(ctx, true), list, p.ID)
+	opts := s.conversationHistoryOptions(ctx, true)
+	c, err := conversationhistory.Find(ctx, opts, list, p.ID)
 	if err != nil {
 		return out, &rpc.Error{Code: assistantwire.CodeConversationNotFound, Message: m + ": no conversation " + p.ID + " in the assistant's own space"}
 	}
@@ -270,44 +273,9 @@ func (s *Service) extensionMessages(ctx context.Context, p assistantwire.Assista
 	if p.AfterSeq != nil {
 		after = *p.AfterSeq
 	}
-	for range messagesScanPages {
-		var page struct {
-			Items     []proto.Item `json:"items"`
-			MoreAfter bool         `json:"more_after"`
-		}
-		if err := s.call(ctx, c.MachineID, DeviceSessionItems, map[string]any{"session_id": c.SessionID, "after_seq": after, "lazy_images": true}, &page); err != nil {
-			return out, conversationsCallError(err)
-		}
-		more := page.MoreAfter
-		for _, it := range page.Items {
-			if it.Seq <= after { // a node that does not page by after_seq answers everything
-				continue
-			}
-			after = it.Seq
-			if !until.IsZero() && !it.TS.IsZero() && !it.TS.Before(until) {
-				return out, nil // in time order: nothing more in range
-			}
-			if !since.IsZero() && it.TS.Before(since) {
-				continue
-			}
-			msg, ok := extensionMessage(it)
-			if !ok {
-				continue
-			}
-			out.Messages = append(out.Messages, msg)
-			if len(out.Messages) == p.Limit {
-				next := after
-				out.NextSeq = &next
-				return out, nil
-			}
-		}
-		if !more || len(page.Items) == 0 {
-			return out, nil
-		}
+	out, err = opts.ReadMessages(ctx, s.store(), *c, after, since, until, p.Limit, messagesScanPages)
+	if err != nil {
+		return out, conversationsCallError(err)
 	}
-	next := after // scanned as far as one call goes: more on the next
-	out.NextSeq = &next
 	return out, nil
 }
-
-var extensionMessage = conversationhistory.Message // what assistant.messages gives of an item

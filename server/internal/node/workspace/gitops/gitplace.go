@@ -38,6 +38,56 @@ func (p gitPlace) EqualPlace(q gitPlace) bool { return p == q }
 // FillGitPlace records a session's project/worktree/branch from its working directory.
 func FillGitPlace(s *proto.Session) { fillGitPlace(s) }
 
+type gitPlaceMemoKey struct {
+	cwd      string
+	repoRoot string
+}
+
+type gitPlaceMemoVal struct {
+	repoRoot string
+	worktree string
+	branch   string
+}
+
+// PassMemo memoizes per-directory workspace and git-place lookups across rows
+// within a single session-list pass so thousands of rows sharing a handful of
+// working directories avoid repeated mutex acquisitions and path cleans.
+type PassMemo struct {
+	wsCwd    map[string]string
+	gitPlace map[gitPlaceMemoKey]gitPlaceMemoVal
+}
+
+// Fill sets s.WorkspaceCwd (via wsCwd) and fills s's git place identically to
+// FillGitPlace, reusing cached lookups for repeated directories in this pass.
+func (m *PassMemo) Fill(s *proto.Session, wsCwd func(string) string) {
+	if s.Cwd == "" {
+		s.WorkspaceCwd = ""
+	} else if ws, ok := m.wsCwd[s.Cwd]; ok {
+		s.WorkspaceCwd = ws
+	} else {
+		ws = wsCwd(s.Cwd)
+		if m.wsCwd == nil {
+			m.wsCwd = make(map[string]string, 16)
+		}
+		m.wsCwd[s.Cwd] = ws
+		s.WorkspaceCwd = ws
+	}
+	if !s.Assistant && s.Cwd != "" && s.Worktree == "" && s.Branch == "" {
+		key := gitPlaceMemoKey{cwd: s.Cwd, repoRoot: s.RepoRoot}
+		if v, ok := m.gitPlace[key]; ok {
+			s.RepoRoot, s.Worktree, s.Branch = v.repoRoot, v.worktree, v.branch
+			return
+		}
+		fillGitPlace(s)
+		if m.gitPlace == nil {
+			m.gitPlace = make(map[gitPlaceMemoKey]gitPlaceMemoVal, 16)
+		}
+		m.gitPlace[key] = gitPlaceMemoVal{repoRoot: s.RepoRoot, worktree: s.Worktree, branch: s.Branch}
+		return
+	}
+	fillGitPlace(s)
+}
+
 // FillCurrentGitPlace records where the agent works now.
 func FillCurrentGitPlace(s *proto.Session, currentCwd string) { fillCurrentGitPlace(s, currentCwd) }
 
@@ -141,12 +191,12 @@ func readGitPlace(cwd string) gitPlace {
 			case st.IsDir():
 				return gitPlace{root: dir, worktree: dir, branch: headBranch(dotGit)}
 			case st.Mode().IsRegular():
-				gitDir := PointedGitDir(dotGit, dir)
+				gitDir := pointedGitDir(dotGit, dir)
 				if gitDir == "" {
 					return gitPlace{}
 				}
 				root := dir
-				if common := CommonDir(gitDir); common != "" {
+				if common := commonDir(gitDir); common != "" {
 					root = mainCheckout(common)
 				}
 				return gitPlace{root: root, worktree: dir, branch: headBranch(gitDir)}
@@ -188,8 +238,8 @@ func physicalGitPlace(cwd string) gitPlace {
 	return p
 }
 
-// PointedGitDir reads a .git file ("gitdir: <path>", relative to the folder it is in).
-func PointedGitDir(file, dir string) string {
+// pointedGitDir reads a .git file ("gitdir: <path>", relative to the folder it is in).
+func pointedGitDir(file, dir string) string {
 	b, err := os.ReadFile(file)
 	if err != nil {
 		return ""
@@ -205,9 +255,9 @@ func PointedGitDir(file, dir string) string {
 	return filepath.Clean(path)
 }
 
-// CommonDir is a linked worktree's shared git dir (its "commondir" file, relative to gitDir); "" for a submodule or a
+// commonDir is a linked worktree's shared git dir (its "commondir" file, relative to gitDir); "" for a submodule or a
 // main checkout, which have none.
-func CommonDir(gitDir string) string {
+func commonDir(gitDir string) string {
 	b, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
 	if err != nil {
 		return ""

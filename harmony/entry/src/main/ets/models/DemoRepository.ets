@@ -256,6 +256,7 @@ export class DemoRepository extends HubRepository {
   private pinsData: DemoRecord = {};
   private mutesData: DemoRecord = {};
   private defaultChatPermission:string='default';
+  private demoPermissionTierExplicit:boolean=false;
   private inboxModelBinding:DemoRecord={};
   private inboxModelRevision:number=0;
   private interactionsData: DemoRecord[] = [];
@@ -405,7 +406,7 @@ export class DemoRepository extends HubRepository {
 
   /** Reset only the synthetic in-memory world; no user or real-Hub storage is touched. */
   reset(): void {
-    this.defaultChatPermission='default';this.inboxModelBinding={};this.inboxModelRevision=0;
+    this.defaultChatPermission='default';this.demoPermissionTierExplicit=false;this.inboxModelBinding={};this.inboxModelRevision=0;
     this.nextSuggestionsEnabled = true; this.settledRuleSuggestions = new Set(); this.todoDecisionsData = new Map();
     this.demoHandoffReceipts = new Map();
     this.demoRolePipelines = new Map();
@@ -698,7 +699,7 @@ export class DemoRepository extends HubRepository {
     this.pinsData = demoRecord(['spaces', 'sessions'], [[], [DEMO_MACHINE + '/demo-agent-changelog', DEMO_MACHINE + '/demo-agent-notes']]);
     this.mutesData = demoRecord(['spaces', 'sessions', 'allowed'], [[], [], []]);
     this.activeRecordingsNowData = [
-      demoRecord(['id', 'name', 'device', 'started_at'], ['demo-rec-live-1', 'Release Standup', 'computer', '2026-12-04T19:00:00Z'])
+      demoRecord(['id', 'name', 'device', 'started_at'], ['demo-rec-live-1', 'Release Standup', 'computer', new Date(Date.now() - 8 * 60_000).toISOString()])
     ];
     const capabilities: DemoRecord = demoRecord(
       ['read', 'send', 'approve', 'interrupt', 'terminal', 'close', 'rename', 'rewind', 'edit_in_place', 'rewind_code'],
@@ -708,7 +709,7 @@ export class DemoRepository extends HubRepository {
       launcher: string, model: string, lastText: string): DemoRecord => demoRecord(
       ['id', 'session_id', 'machine_id', 'manager', 'title', 'state', 'status', 'cwd', 'repo_root', 'worktree', 'branch', 'git_branch', 'space_name',
         'source_kind', 'capabilities', 'pane_id', 'slot_name', 'launcher', 'model', 'last_text', 'assistant', 'archived', 'read_only', 'can_fork', 'updated_at'],
-      [id, id, DEMO_MACHINE, DEMO_MANAGER, title, state, status, cwd, '/demo/ReleaseDesk', cwd, branch, branch, 'ReleaseDesk', 'live',
+      [id, id, DEMO_MACHINE, DEMO_MANAGER, title, state, status, cwd, (cwd === '/demo/Notes' ? '/demo/Notes' : '/demo/ReleaseDesk'), cwd, branch, branch, (cwd === '/demo/Notes' ? 'Notes' : 'ReleaseDesk'), 'live',
         cloneRecord(capabilities), 'demo:pane-' + id, title, launcher, model, lastText, false, false, false, true, '2026-11-27T09:00:00Z']);
     const changelog = session('demo-agent-changelog', 'Prepare the changelog', 'working', 'working', '/demo/ReleaseDesk', 'docs', 'codex', 'gpt-5.3-codex', 'Drafting v2.4 changelog & verifying diffs...');
     const coverageId = 'demo-agent-changelog@coverage';
@@ -774,8 +775,9 @@ export class DemoRepository extends HubRepository {
       demoRecord(['session_id', 'agent', 'until'], ['demo-agent-notes-prior', 'codex', '2026-11-27T08:40:00Z'])
     ];
     notesAgent['work'] = demoRecord(
-      ['kind', 'closeout', 'artifacts'],
+      ['phase', 'kind', 'closeout', 'artifacts'],
       [
+        'done',
         'work',
         demoRecord(
           ['status', 'delivery', 'unblock', 'did', 'merged', 'deployed', 'verified', 'next', 'missing', 'checked'],
@@ -794,8 +796,8 @@ export class DemoRepository extends HubRepository {
         ),
         [
           demoRecord(['kind', 'ref'], ['pr', 'https://github.com/nwverse/persona/pull/22043']),
-          demoRecord(['kind', 'commit'], ['9faede56d']),
-          demoRecord(['kind', 'branch'], ['feat/harmony-wave27c-code-diagrams-closeout'])
+          demoRecord(['kind', 'ref'], ['commit', '9faede56d']),
+          demoRecord(['kind', 'ref'], ['branch', 'feat/harmony-wave27c-code-diagrams-closeout'])
         ]
       ]
     );
@@ -804,7 +806,7 @@ export class DemoRepository extends HubRepository {
     reviewAgent['context_window'] = 200000;
     reviewAgent['state_since'] = new Date(Date.now() - 12 * 60000).toISOString();
     reviewAgent['deadline'] = new Date(Date.now() + 42 * 60000).toISOString();
-    reviewAgent['prompt_cache'] = demoRecord(['cache_read', 'cache_write', 'in', 'hit_rate', 'expires_at'], [54000, 3200, 6800, 0.89, new Date(Date.now() + 240000).toISOString()]);
+    reviewAgent['usage'] = demoRecord(['cache_read', 'cache_write', 'in'], [54000, 3200, 6800]);
     this.demoSegmentsEnabled = true;
     this.demoConversationEpochs = new Map();
     this.demoSwitchOperations = new Map();
@@ -2214,13 +2216,18 @@ export class DemoRepository extends HubRepository {
         }
         const rawText = Wire.text(body, 'text').replace(/\u0000/g, '');
         if (!rawText.trim()) throw new HttpFailure(400, 'demo_invalid_input');
-        const fp = Wire.text(body, 'source_fingerprint').toLowerCase();
+        const normalizeStarFp = (raw: string): string => {
+          const trimmed = raw.trim();
+          const match = /^(segment:[^:]+:)?([0-9a-fA-F]{32})$/.exec(trimmed);
+          return match ? (match[1] || '') + match[2].toLowerCase() : trimmed;
+        };
+        const fp = normalizeStarFp(Wire.text(body, 'source_fingerprint'));
         const existing = this.starredData.find((s: DemoRecord) =>
           Wire.text(s, 'machine_id') === machine &&
           Wire.text(s, 'session_id') === session &&
           Wire.text(s, 'item_id') === itemId &&
           Wire.text(s, 'conversation') === conversation &&
-          Wire.text(s, 'source_fingerprint').toLowerCase() === fp
+          normalizeStarFp(Wire.text(s, 'source_fingerprint')) === fp
         );
         if (existing) return demoRecord(['star'], [cloneRecord(existing)]);
         this.ensureRoom(this.starredData);
@@ -2272,6 +2279,8 @@ export class DemoRepository extends HubRepository {
     if (parts.length===1 && method==='PUT') {
       const allowed = [
         'default_permission_mode',
+        'permission_tier',
+        'confirm_autonomous',
         'next_suggestions',
         'memory_dreaming',
         'owner_reply_approval',
@@ -2390,6 +2399,20 @@ export class DemoRepository extends HubRepository {
         if (typeof body['memory_dreaming'] !== 'boolean') throw new HttpFailure(400, 'demo_invalid_input');
         this.memoryDreamingEnabled = body['memory_dreaming'] === true;
       }
+      if (Wire.has(body, 'confirm_autonomous') && typeof body['confirm_autonomous'] !== 'boolean') {
+        throw new HttpFailure(400, 'demo_invalid_input');
+      }
+      if (Wire.has(body, 'permission_tier')) {
+        const tier = Wire.text(body, 'permission_tier').trim();
+        if (!['default', 'acceptEdits', 'auto', 'bypassPermissions'].includes(tier)) {
+          throw new HttpFailure(400, 'demo_invalid_input');
+        }
+        if (tier === 'bypassPermissions' && body['confirm_autonomous'] !== true) {
+          throw new HttpFailure(400, 'full_access_confirmation_required');
+        }
+        this.defaultChatPermission = tier;
+        this.demoPermissionTierExplicit = true;
+      }
       if (Wire.has(body, 'default_permission_mode')) {
         const mode=Wire.text(body,'default_permission_mode');
         if (!['default','acceptEdits','plan','auto','bypassPermissions'].includes(mode)) throw new HttpFailure(400,'demo_invalid_input');
@@ -2440,12 +2463,16 @@ export class DemoRepository extends HubRepository {
       const convs = spaceSlug
         ? this.conversationsData.filter((c: DemoRecord) => Wire.text(c, 'space') === spaceSlug)
         : this.conversationsData.filter((c: DemoRecord) => !Wire.text(c, 'space'));
+      const demoTier = this.defaultChatPermission === 'plan' ? 'default' : this.defaultChatPermission;
       return demoRecord(
         [
           'main',
           'machine_id',
           'manager',
           'default_permission_mode',
+          'permission_tier',
+          'permission_tier_explicit',
+          'permission_tiers',
           'next_suggestions',
           'memory_dreaming',
           'owner_reply_approval',
@@ -2454,7 +2481,6 @@ export class DemoRepository extends HubRepository {
           'delivery_gate',
           'github_auth_status',
           'timeline_highlights',
-          'tasks_kernel',
           'intelligent_ui_v1',
           'visual_answers_density',
           'todos_v2_auto_seen',
@@ -2479,6 +2505,9 @@ export class DemoRepository extends HubRepository {
           DEMO_MACHINE,
           DEMO_MANAGER,
           this.defaultChatPermission,
+          demoTier,
+          this.demoPermissionTierExplicit,
+          ['default', 'acceptEdits', 'auto', 'bypassPermissions'],
           this.nextSuggestionsEnabled,
           this.memoryDreamingEnabled,
           this.ownerReplyApproval,
@@ -2487,7 +2516,6 @@ export class DemoRepository extends HubRepository {
           this.demoDeliveryGate,
           demoRecord(['state', 'reason'], ['missing', 'GitHub connector not signed in']),
           this.timelineHighlightsFlag,
-          true,
           this.intelligentUIV1Flag,
           this.visualAnswersDensityMode,
           this.todosV2AutoSeenMode,
@@ -2750,18 +2778,23 @@ export class DemoRepository extends HubRepository {
       const conv = this.conversationsData.find((item: DemoRecord) => (Wire.text(item, 'session_id') || Wire.text(item, 'id')) === id);
       if (!conv) throw new HttpFailure(404, 'demo_chat_not_found');
       if (method === 'DELETE') {
-        const before = this.pinnedConversationsData.length;
+        const beforePins = this.pinnedConversationsData.length;
+        const beforeLeaders = this.leaderIds.length;
         this.pinnedConversationsData = this.pinnedConversationsData.filter((entry: DemoRecord) => Wire.text(entry, 'conversation_id') !== id);
-        return demoRecord(['conversation_id', 'pinned', 'changed'], [id, false, this.pinnedConversationsData.length !== before]);
+        this.leaderIds = this.leaderIds.filter((entry: string) => entry !== id);
+        const changed = this.pinnedConversationsData.length !== beforePins || this.leaderIds.length !== beforeLeaders;
+        return demoRecord(['conversation_id', 'pinned', 'changed'], [id, false, changed]);
       }
-      if (Wire.bool(conv, 'main') || this.leaderIds.includes(id) || Wire.text(conv, 'origin').trim() === 'aside') {
+      if (Wire.bool(conv, 'main') || Wire.text(conv, 'origin').trim() === 'aside') {
         throw new HttpFailure(409, 'conversation_role_conflict');
       }
       if (Wire.bool(conv, 'archived')) throw new HttpFailure(409, 'conversation_archived');
       if (this.pinnedConversationsData.some((entry: DemoRecord) => Wire.text(entry, 'conversation_id') === id)) {
+        if (!this.leaderIds.includes(id)) this.leaderIds = this.leaderIds.concat([id]);
         return demoRecord(['conversation_id', 'pinned', 'changed'], [id, true, false]);
       }
       if (this.pinnedConversationsData.length >= 50) throw new HttpFailure(409, 'conversation_pin_limit');
+      if (!this.leaderIds.includes(id)) this.leaderIds = this.leaderIds.concat([id]);
       this.pinnedConversationsData = [
         demoRecord(['conversation_id', 'machine_id'], [id, Wire.text(conv, 'machine_id', DEMO_MACHINE)]),
         ...this.pinnedConversationsData
@@ -4533,7 +4566,12 @@ export class DemoRepository extends HubRepository {
       ['inbox.agent','agent.new','agent.new','Inbox AI twin','launcher',cloneRecord(this.inboxModelBinding),live,this.inboxModelRevision,fields]);
     const translatePurpose=demoRecord(['id','category_id','name','kind','override','effective','revision','fields'],
       ['translate','','Translation','launcher',noOverrides,effective,0,new Array<string>()]);
-    if (parts.length===1) return demoRecord(['purposes','providers'],[[parent,twin,translatePurpose],[provider]]);
+    if (parts.length===1) {
+      const demoModelTier = this.defaultChatPermission === 'plan' ? 'default' : this.defaultChatPermission;
+      return this.demoPermissionTierExplicit
+        ? demoRecord(['purposes','providers','permission_tier','default_permission_mode'],[[parent,twin,translatePurpose],[provider],demoModelTier,this.defaultChatPermission])
+        : demoRecord(['purposes','providers','default_permission_mode'],[[parent,twin,translatePurpose],[provider],this.defaultChatPermission]);
+    }
     if (parts.length===3 && parts[1]==='purposes' && ['agent.new','inbox.agent','translate'].includes(parts[2])) {
       const picked = parts[2]==='inbox.agent' ? twin : parts[2]==='translate' ? translatePurpose : parent;
       return demoRecord(['purpose','providers'],[picked,[provider]]);
@@ -4544,12 +4582,16 @@ export class DemoRepository extends HubRepository {
   private workspacesRoute(parts: string[], method: string): DemoRecord {
     if (parts.length !== 1 || method !== 'GET') throw new HttpFailure(404, 'demo_unsupported');
     const rows: DemoRecord[] = [
-      demoRecord(['id', 'title', 'machine_id', 'cwd', 'branch', 'available'],
-        ['demo-ws-releasedesk', 'ReleaseDesk', DEMO_MACHINE, '/demo/ReleaseDesk', 'main', true]),
-      demoRecord(['id', 'title', 'machine_id', 'cwd', 'branch', 'available'],
-        ['demo-ws-notes', 'Notes', DEMO_MACHINE, '/demo/Notes', 'main', true])
+      demoRecord(
+        ['id', 'source', 'source_id', 'title', 'machine_id', 'cwd', 'branch', 'project_path', 'project_name', 'is_main', 'online', 'available'],
+        ['demo-ws-releasedesk', 'session-directory', 'demo-ws-releasedesk', 'ReleaseDesk', DEMO_MACHINE, '/demo/ReleaseDesk', 'main', '/demo/ReleaseDesk', 'ReleaseDesk', true, true, true]
+      ),
+      demoRecord(
+        ['id', 'source', 'source_id', 'title', 'machine_id', 'cwd', 'branch', 'project_path', 'project_name', 'is_main', 'online', 'available'],
+        ['demo-ws-notes', 'session-directory', 'demo-ws-notes', 'Notes', DEMO_MACHINE, '/demo/Notes', 'main', '/demo/Notes', 'Notes', true, true, true]
+      )
     ];
-    return demoRecord(['workspaces'], [rows]);
+    return demoRecord(['workspaces', 'errors', 'stale'], [rows, [], false]);
   }
 
   managerRecord(name: string): DemoRecord {
@@ -5039,7 +5081,7 @@ export class DemoRepository extends HubRepository {
   }
 
   private pushRoute(parts: string[], method: string, body: DemoRecord): DemoRecord {
-    if (parts.length === 2 && parts[1] === 'ln-mode') {
+    if (parts.length === 2 && (parts[1] === 'grading' || parts[1] === 'ln-mode')) {
       if (method === 'GET') return demoRecord(['enabled'], [this.lnModeEnabled]);
       if (method === 'PUT') {
         if (typeof body['enabled'] !== 'boolean') throw new HttpFailure(400, 'demo_invalid_input');
@@ -6191,7 +6233,7 @@ export class DemoRepository extends HubRepository {
     );
     if (Wire.has(record, 'context_tokens')) info['context_tokens'] = record['context_tokens'];
     if (Wire.has(record, 'context_window')) info['context_window'] = record['context_window'];
-    if (Wire.has(record, 'prompt_cache')) info['prompt_cache'] = cloneRecord(Wire.object(record, 'prompt_cache'));
+    if (Wire.has(record, 'usage')) info['usage'] = cloneRecord(Wire.object(record, 'usage'));
     if (Wire.has(record, 'swarm')) info['swarm'] = cloneRecord(Wire.object(record, 'swarm'));
     return info;
   }

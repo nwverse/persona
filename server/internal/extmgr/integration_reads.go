@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"slices"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botport"
@@ -20,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
-	"github.com/nwverse/persona/server/internal/subscriptions"
 )
 
 func (h *Manager) IntegrationExtensions(ctx context.Context) ([]assistantwire.IntegrationExtensionRead, error) {
@@ -68,7 +66,7 @@ func (h *Manager) CapabilityExtensions(ctx context.Context) ([]assistantwire.Int
 			Dormant:      true, ReadOnly: true,
 			Provider: h.installedModuleProvider(ctx, &extension.Extension{Record: row}),
 		}
-		if manifest, err := extension.Parse(row.Manifest); err == nil {
+		if manifest, err := extension.ParseStored(row.Manifest); err == nil {
 			item.Name, item.Description = manifest.Name, manifest.Description
 			item.Categories, item.Contributions = manifest.CatalogCategories(), manifest.Contributions()
 		}
@@ -172,26 +170,30 @@ func (h *Manager) integrationModuleProvider(ctx context.Context, p *extension.Ex
 	}
 	switch row.Source {
 	case extension.SourceBuiltin:
-		switch {
-		case h.extensions.isVoice(p):
-			return assistantwire.IntegrationModuleProvider{Module: "voice"}
-		case row.ID == imessageExtensionID:
-			return assistantwire.IntegrationModuleProvider{Module: "imessage"}
-		case row.ID == iphoneExtensionID:
-			return assistantwire.IntegrationModuleProvider{Module: "phone-extra"}
-		case row.UsesPublicRuntime():
-			for _, module := range modapi.ExtensionModules() {
-				if string(module.ID) == row.ID {
-					return assistantwire.IntegrationModuleProvider{Module: assistantwire.CapabilityModuleID(module.ID)}
-				}
-			}
+		// A module may own several of the computers' built-in programs; the composition root says which.
+		if owner, ok := builtinProgramModule(row.ID); ok {
+			return assistantwire.IntegrationModuleProvider{Module: assistantwire.CapabilityModuleID(owner)}
+		}
+		if !row.UsesPublicRuntime() && !h.extensions.isVoice(p) {
+			return assistantwire.IntegrationModuleProvider{}
 		}
 	case extension.SourceHubJSON:
-		if row.ID == h.extensions.voiceConfigID {
-			return assistantwire.IntegrationModuleProvider{Module: "voice"}
+		if row.ID != h.extensions.voiceConfigID {
+			return assistantwire.IntegrationModuleProvider{}
 		}
 	case extension.SourceInstalled:
 		return h.installedModuleProvider(ctx, p)
+	default:
+		return assistantwire.IntegrationModuleProvider{}
+	}
+	id := row.ID
+	if id == h.extensions.voiceConfigID {
+		id = p.Full.Runtime.Args[0] // The accepted built-in command, even under a custom configuration ID.
+	}
+	for _, m := range modapi.ExtensionModules() {
+		if string(m.ID) == id {
+			return assistantwire.IntegrationModuleProvider{Module: assistantwire.CapabilityModuleID(m.ID)}
+		}
 	}
 	return assistantwire.IntegrationModuleProvider{}
 }
@@ -332,30 +334,10 @@ func identifyIntegrationConnector(c connector.Connector, row *assistantwire.Inte
 }
 
 func (h *Manager) IntegrationSubscriptions(ctx context.Context) ([]assistantwire.IntegrationSubscriptionRead, error) {
-	if !h.ready(ctx) || h.subs == nil {
+	if !h.ready(ctx) || !h.subs.Running() {
 		return nil, errAssistantOffline
 	}
-	list, _, err := h.subs.List(ctx, subscriptions.Filter{})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]assistantwire.IntegrationSubscriptionRead, 0, len(list))
-	for _, sub := range list {
-		push := subscriptions.IsPush(sub) || sub.RecipeOrigin == subscriptions.OriginPush
-		name := firstNonEmpty(sub.Label, sub.SourceName)
-		if push && name == "" {
-			name = i18n.T(h.contextLang(ctx), "subscriptions-pages.list.push_section")
-		}
-		availability, alert := subscriptionIntegrationState(sub.State)
-		var message string
-		if alert != "" && sub.Error != nil {
-			message = strings.TrimSpace(sub.Error.Message)
-		}
-		out = append(out, assistantwire.IntegrationSubscriptionRead{ID: assistantwire.IntegrationResourceID(sub.ID), Name: name,
-			Connector: assistantwire.IntegrationResourceID(sub.Connector), Extension: assistantwire.IntegrationResourceID(sub.Extension),
-			Availability: availability, Push: push, AlertState: alert, AlertMessage: message})
-	}
-	return out, nil
+	return h.sources().Integrations(ctx)
 }
 
 // IntegrationServices describes the host registrations and their provider switches, including dormant routes
@@ -394,7 +376,7 @@ func (h *Manager) IntegrationServiceRegistrations(ctx context.Context) []assista
 	if !h.ready(ctx) {
 		return services
 	}
-	if gateway, _ := h.extensions.apiRoute("/api/v1/lark/status"); gateway != nil {
+	if gateway := h.extensions.apiServiceProvider("lark", "lark", http.MethodGet, "/api/v1/lark/status"); gateway != nil {
 		services = append(services, assistantwire.IntegrationServiceRegistration{
 			IntegrationServiceRead: assistantwire.IntegrationServiceRead{ID: "lark", Name: i18n.T(l, "hub-self_settings.title_lark"), Connector: "lark",
 				Capability: assistantwire.IntegrationFilterCapabilityData, InboxAndSync: true, ExternalSources: true, LegacyConnectorAlias: true},
@@ -458,7 +440,7 @@ func (h *Manager) integrationBotAvailability(ctx context.Context) (assistantwire
 		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}, fromConfig
 	case !b.set.Enabled:
 		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateDisabled}, fromConfig
-	case b.conn == nil || !b.conn.State().Connected:
+	case !h.bots.link.Status().Connected():
 		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateUnavailable, Reason: assistantwire.IntegrationReasonNotConnected}, fromConfig
 	default:
 		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateAvailable}, fromConfig
@@ -561,24 +543,5 @@ func connectorIntegrationState(st connector.Status) assistantwire.IntegrationAva
 		}
 	default:
 		return integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
-	}
-}
-
-func subscriptionIntegrationState(state string) (assistantwire.IntegrationAvailability, assistantwire.IntegrationSubscriptionAlertState) {
-	switch state {
-	case subscriptions.StateOK:
-		return integrationAvailable(), ""
-	case subscriptions.StateOff:
-		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateDisabled}, ""
-	case subscriptions.StateNeedsRecipe:
-		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}, assistantwire.IntegrationSubscriptionAlertStateNeedsRecipe
-	case subscriptions.StateNotConnected:
-		return integrationUnavailable(assistantwire.IntegrationReasonNotConnected), assistantwire.IntegrationSubscriptionAlertStateNotConnected
-	case subscriptions.StateRateLimited:
-		return integrationUnavailable(assistantwire.IntegrationReasonRateLimited), assistantwire.IntegrationSubscriptionAlertStateRateLimited
-	case subscriptions.StateFailing:
-		return integrationUnavailable(assistantwire.IntegrationReasonRuntimeError), assistantwire.IntegrationSubscriptionAlertStateFailing
-	default:
-		return integrationUnavailable(assistantwire.IntegrationReasonRuntimeError), ""
 	}
 }

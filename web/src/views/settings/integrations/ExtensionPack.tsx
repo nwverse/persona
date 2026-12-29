@@ -1,33 +1,83 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../../i18n";
-import { errorText } from "../../../lib/api";
-import { uninstallExtension } from "../../../lib/extension-market";
+import { credentialOwner, errorText, subscribeCredentialOwner } from "../../../lib/api";
+import type { InstalledPackMember } from "../../../lib/extension-discover";
+import { uninstallExtension, type PackMemberStatus } from "../../../lib/extension-market";
 import { dependentError, partialUninstall, type Dependent, type PackMember, type PartialUninstall } from "../../../lib/extension-model";
 import { extensionDetail, listExtensionsInfo } from "../../../lib/extensions";
 import type { ScopedAssistantClient } from "../../../lib/scoped-assistant-api";
-import { Button, cx, Dialog, toast } from "../../../ui/atoms";
+import { Button, cx, Dialog, Pill, toast } from "../../../ui/atoms";
 import { Row } from "../SettingsParts";
 
 const BODY = "text-tree-row leading-relaxed text-ink-2";
 const noNames: ReadonlyMap<string, string> = new Map();
+const noMembers: ReadonlyMap<string, InstalledPackMember> = new Map();
 
-/** Resolve a pack's installed names within the assistant that owns the page or dialog. */
-export function useInstalledNames(active: boolean, client: ScopedAssistantClient): ReadonlyMap<string, string> {
-  const [result, setResult] = useState<{ key: string; names: ReadonlyMap<string, string> }>();
+export interface InstalledMembersState {
+  members: ReadonlyMap<string, InstalledPackMember>;
+  loaded: boolean;
+}
+
+const unloadedMembers: InstalledMembersState = { members: noMembers, loaded: false };
+
+const PACK_MEMBER_STATUS_META: Record<PackMemberStatus, { key: string; tone?: "accent" | "green" }> = {
+  install: { key: "settings-extensionmarket.pack_member_install", tone: "accent" },
+  upgrade: { key: "settings-extensionmarket.pack_member_upgrade", tone: "accent" },
+  installed: { key: "settings-extensionmarket.pack_member_installed", tone: "green" },
+  disabled: { key: "settings-extensionmarket.pack_member_disabled" },
+};
+
+/** Resolve a pack's installed members (name, enabled, status) within the assistant that owns the page or dialog. */
+export function useInstalledMembers(active: boolean, client: ScopedAssistantClient): InstalledMembersState {
+  const [result, setResult] = useState<{ key: string; members: ReadonlyMap<string, InstalledPackMember> }>();
   useEffect(() => {
     if (!active) return;
     let current = true;
-    void listExtensionsInfo(undefined, client).then(({ extensions }) => {
-      if (current) setResult({ key: client.key, names: new Map(extensions.map(({ id, name }) => [id, name])) });
-    }, () => {});
+    void listExtensionsInfo(undefined, client).then(
+      ({ extensions }) => {
+        if (current) {
+          setResult({
+            key: client.key,
+            members: new Map(extensions.map(({ id, name, enabled, status }) => [id, { id, name, enabled, status }])),
+          });
+        }
+      },
+      () => {
+        if (current) {
+          setResult((prev) => (prev?.key === client.key ? undefined : prev));
+        }
+      },
+    );
     return () => { current = false; };
   }, [active, client]);
-  return active && result?.key === client.key ? result.names : noNames;
+  return useMemo(
+    () => (active && result?.key === client.key ? { members: result.members, loaded: true } : unloadedMembers),
+    [active, client.key, result],
+  );
+}
+
+/** Resolve a pack's installed names within the assistant that owns the page or dialog. */
+export function useInstalledNames(active: boolean, client: ScopedAssistantClient): ReadonlyMap<string, string> {
+  const { members } = useInstalledMembers(active, client);
+  return useMemo(() => {
+    if (members.size === 0) return noNames;
+    return new Map([...members.entries()].map(([id, member]) => [id, member.name]));
+  }, [members]);
 }
 
 /** A pack member's row: its name when known, its id beside the market as the hint (only the id when the name isn't known). */
-export function PackMemberRow({ member, name, mono }: { member: PackMember; name?: string; mono?: boolean }) {
-  return <Row label={name || member.id} hint={[name ? member.id : "", member.market ?? ""].filter(Boolean).join(" · ") || undefined} mono={mono}>{member.version || ""}</Row>;
+export function PackMemberRow({ member, name, mono, status }: { member: PackMember; name?: string; mono?: boolean; status?: PackMemberStatus }) {
+  const badge = status ? PACK_MEMBER_STATUS_META[status] : null;
+  return (
+    <Row label={name || member.id} hint={[name ? member.id : "", member.market ?? ""].filter(Boolean).join(" · ") || undefined} mono={mono && !badge}>
+      {member.version ? <span className={mono ? "font-mono" : undefined}>{member.version}</span> : null}
+      {badge && (
+        <Pill size="sm" tone={badge.tone} data-pack-member-status={status}>
+          {t(badge.key)}
+        </Pill>
+      )}
+    </Row>
+  );
 }
 
 /** What turning an extension off or uninstalling it takes away besides its own entries, in the hub's words (turn_off_warnings: the
@@ -41,6 +91,38 @@ export function TurnOffWarnings({ warnings, first }: { warnings?: string[]; firs
   );
 }
 
+interface UninstallState {
+  scope: string;
+  members: boolean;
+  packMembers: PackMember[] | undefined;
+  offWarnings: string[] | undefined;
+  partial: PartialUninstall | null;
+  dependents: Dependent[] | null;
+  cascade: boolean;
+  keep: boolean;
+  busy: boolean;
+  error: string;
+  warnings: string[] | null;
+}
+
+const initialUninstallState = (
+  scope: string,
+  pack: PackMember[] | undefined,
+  turnOffWarnings: string[] | undefined,
+): UninstallState => ({
+  scope,
+  members: false,
+  packMembers: pack,
+  offWarnings: turnOffWarnings,
+  partial: null,
+  dependents: null,
+  cascade: false,
+  keep: true,
+  busy: false,
+  error: "",
+  warnings: null,
+});
+
 /** Uninstalling an extension a market installed; its data can stay for a later install. */
 export function UninstallDialog({ id, name, version, pack, turnOffWarnings, client, onClose, onDone }: {
   id: string; name: string; version?: string; pack?: PackMember[];
@@ -48,56 +130,139 @@ export function UninstallDialog({ id, name, version, pack, turnOffWarnings, clie
   turnOffWarnings?: string[];
   client: ScopedAssistantClient; onClose: () => void; onDone: () => void;
 }) {
-  const [members, setMembers] = useState(false);
-  const [packMembers, setPackMembers] = useState(pack);
-  const [offWarnings, setOffWarnings] = useState(turnOffWarnings);
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const scopeKey = JSON.stringify([owner, client.key, id]);
+  const [state, setState] = useState<UninstallState>(() => initialUninstallState(scopeKey, pack, turnOffWarnings));
+  const active = state.scope === scopeKey ? state : initialUninstallState(scopeKey, pack, turnOffWarnings);
+  if (state.scope !== scopeKey) {
+    setState(active);
+  }
+  const { members, packMembers, offWarnings, partial, dependents, cascade, keep, busy, error, warnings } = active;
+
+  const mountedRef = useRef(true);
+  const prevScopeRef = useRef(scopeKey);
+  const scopeEpochRef = useRef(0);
+  const busyRef = useRef(false);
+  const detailSeqRef = useRef(0);
+  const callbacksRef = useRef({ onClose, onDone });
+  callbacksRef.current = { onClose, onDone };
+
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      busyRef.current = false;
+      detailSeqRef.current += 1;
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (prevScopeRef.current !== scopeKey) {
+      prevScopeRef.current = scopeKey;
+      scopeEpochRef.current += 1;
+      busyRef.current = false;
+      detailSeqRef.current += 1;
+    }
+  }, [scopeKey]);
+
+  const patch = (next: Partial<UninstallState>) => {
+    setState((cur) => ({
+      ...(cur.scope === scopeKey ? cur : initialUninstallState(scopeKey, pack, turnOffWarnings)),
+      ...next,
+    }));
+  };
+
   useEffect(() => {
     if (pack && turnOffWarnings) return;
-    let current = true;
+    const reqOwner = credentialOwner();
+    if (reqOwner !== owner) return;
+    const reqScope = scopeKey;
+    const reqEpoch = scopeEpochRef.current;
+    const reqSeq = ++detailSeqRef.current;
     void extensionDetail(id, undefined, client).then((d) => {
-      if (!current) return;
-      if (!pack) setPackMembers(d.extension_pack);
-      if (!turnOffWarnings) setOffWarnings(d.turn_off_warnings);
+      if (
+        !mountedRef.current ||
+        prevScopeRef.current !== reqScope ||
+        scopeEpochRef.current !== reqEpoch ||
+        detailSeqRef.current !== reqSeq ||
+        credentialOwner() !== reqOwner
+      ) {
+        return;
+      }
+      setState((cur) => {
+        if (cur.scope !== reqScope) return cur;
+        return {
+          ...cur,
+          packMembers: pack ?? d.extension_pack,
+          offWarnings: turnOffWarnings ?? d.turn_off_warnings,
+        };
+      });
     }, () => {});
-    return () => { current = false; };
-  }, [id, pack, turnOffWarnings, client]);
+  }, [id, pack, turnOffWarnings, client, owner, scopeKey]);
+
   // A pack's members by the names they're installed under (#4072); one not installed keeps its id.
   const names = useInstalledNames(!!packMembers?.length, client);
-  const named = (ids: string[]) => ids.map((id) => names.get(id) || id).join(t("settings-extensionmarket.list_separator"));
-  // Uninstalled part way: which members went, which didn't and why, which weren't tried. Uninstall tries again.
-  const [partial, setPartial] = useState<PartialUninstall | null>(null);
-  const [dependents, setDependents] = useState<Dependent[] | null>(null);
-  const [cascade, setCascade] = useState(false);
-  const [keep, setKeep] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [warnings, setWarnings] = useState<string[] | null>(null);
+  const named = (ids: string[]) => ids.map((itemId) => names.get(itemId) || itemId).join(t("settings-extensionmarket.list_separator"));
+
   const go = async () => {
-    if (busy || warnings) return;
-    setBusy(true);
-    setError("");
-    setPartial(null);
+    const reqOwner = credentialOwner();
+    const reqScope = scopeKey;
+    if (busyRef.current || busy || warnings || reqOwner !== owner || prevScopeRef.current !== reqScope) return;
+    const reqEpoch = scopeEpochRef.current;
+    const reqId = id;
+    const reqName = name;
+    const reqClient = client;
+    const reqKeep = keep;
+    const reqCascade = cascade;
+    const reqMembers = members;
+    busyRef.current = true;
+    patch({ busy: true, error: "", partial: null });
+    const isSameScope = () => scopeEpochRef.current === reqEpoch && credentialOwner() === reqOwner;
+    const isLocalCurrent = () => mountedRef.current && prevScopeRef.current === reqScope && isSameScope();
     try {
-      const result = await uninstallExtension(id, keep, cascade, members, client);
-      if (result.warnings?.length) setWarnings(result.warnings);
-      else {
-        toast(t("settings-extensionmarket.uninstalled", { name }), "ok");
-        onDone();
+      const result = await uninstallExtension(reqId, reqKeep, reqCascade, reqMembers, reqClient);
+      if (!isSameScope()) return;
+      if (result.warnings?.length) {
+        if (isLocalCurrent()) {
+          setState((cur) => (cur.scope === reqScope ? { ...cur, warnings: result.warnings ?? null, dependents: null, busy: false } : cur));
+        } else {
+          callbacksRef.current.onDone();
+        }
+      } else {
+        if (isLocalCurrent()) {
+          toast(t("settings-extensionmarket.uninstalled", { name: reqName }), "ok");
+        }
+        // Local unmount is not a scope switch: still reconcile parent list/detail via onDone().
+        callbacksRef.current.onDone();
       }
     } catch (e) {
-      const deps = dependentError(e);
-      if (deps) { setDependents(deps); setCascade(false); }
-      const part = partialUninstall(e);
-      if (part) setPartial(part);
-      else setError(errorText(e));
+      if (isLocalCurrent()) {
+        const deps = dependentError(e);
+        const part = partialUninstall(e);
+        setState((cur) => {
+          if (cur.scope !== reqScope) return cur;
+          return {
+            ...cur,
+            dependents: deps ?? cur.dependents,
+            cascade: deps ? false : cur.cascade,
+            partial: part ?? null,
+            error: part ? "" : errorText(e),
+          };
+        });
+      }
     } finally {
-      setBusy(false);
+      if (prevScopeRef.current === reqScope && isSameScope()) {
+        busyRef.current = false;
+      }
+      if (isLocalCurrent()) {
+        setState((cur) => (cur.scope === reqScope && cur.busy ? { ...cur, busy: false } : cur));
+      }
     }
   };
   return (
     <Dialog
       open
-      onClose={() => !busy && (warnings ? onDone() : onClose())}
+      onClose={() => !busy && !busyRef.current && (warnings ? onDone() : onClose())}
       width={440}
       title={t(warnings ? "settings-extensionmarket.uninstalled" : "settings-extensionmarket.uninstall_title", { name })}
       footer={
@@ -122,20 +287,20 @@ export function UninstallDialog({ id, name, version, pack, turnOffWarnings, clie
       <TurnOffWarnings warnings={offWarnings} />
       {/* The choices, one row each in one box (#4072): keep the data, and for a pack its members too. */}
       <div className="mt-3 divide-y divide-line overflow-hidden rounded-control bg-inset shadow-hairline">
-        <UninstallChoice checked={keep} onChange={setKeep} title={t("settings-extensionmarket.keep_data")} hint={t("settings-extensionmarket.keep_data_hint")} />
-        {!!packMembers?.length && <UninstallChoice checked={members} onChange={(on) => { setMembers(on); setCascade(false); setDependents(null); }}
+        <UninstallChoice checked={keep} onChange={(next) => patch({ keep: next })} title={t("settings-extensionmarket.keep_data")} hint={t("settings-extensionmarket.keep_data_hint")} />
+        {!!packMembers?.length && <UninstallChoice checked={members} onChange={(on) => patch({ members: on, cascade: false, dependents: null })}
           title={t("settings-extensionmarket.uninstall_members_title")} hint={t("settings-extensionmarket.uninstall_members_hint", { names: named(packMembers.map((p) => p.id)) })} />}
       </div>
-      {dependents && <label className="mt-3 flex items-start gap-2.5 text-ink-2"><input type="checkbox" className="mt-0.5 accent-[var(--accent)]" checked={cascade} onChange={(e) => setCascade(e.target.checked)} />{t("settings-extensionmarket.disable_dependents", { names: dependents.map((d) => d.name).join(t("settings-extensionmarket.list_separator")) })}</label>}
+      {dependents && <label className="mt-3 flex items-start gap-2.5 text-ink-2"><input type="checkbox" className="mt-0.5 accent-[var(--accent)]" checked={cascade} onChange={(e) => patch({ cascade: e.target.checked })} />{t("settings-extensionmarket.disable_dependents", { names: dependents.map((d) => d.name).join(t("settings-extensionmarket.list_separator")) })}</label>}
       {error && <p className="mt-2 rounded-[8px] bg-red-tint px-3 py-2 text-label break-words text-red">{t("settings-extensionmarket.not_uninstalled", { error })}</p>}
       {partial && <div role="alert" data-partial-uninstall className="mt-2 rounded-[8px] bg-orange-tint px-3 py-2.5 text-label leading-relaxed break-words text-orange">
         <p className="font-medium">{t("settings-extensionmarket.partial_title")}</p>
         <p className="mt-1">{t("settings-extensionmarket.partial_body", { name })}</p>
         <ul className="mt-1.5 space-y-1">
           {!!partial.removed.length && <li>{t("settings-extensionmarket.partial_removed", { names: named(partial.removed) })}</li>}
-          {!!partial.failed.length && <li>{t("settings-extensionmarket.partial_failed", { names: partial.failed.map(({ id, error }) => {
-            const name = names.get(id) || id;
-            return error ? t("settings-extensionmarket.partial_failed_item", { name, error }) : name;
+          {!!partial.failed.length && <li>{t("settings-extensionmarket.partial_failed", { names: partial.failed.map(({ id: memberId, error: memberError }) => {
+            const memberName = names.get(memberId) || memberId;
+            return memberError ? t("settings-extensionmarket.partial_failed_item", { name: memberName, error: memberError }) : memberName;
           }).join(t("settings-extensionmarket.list_separator")) })}</li>}
           {!!partial.remaining.length && <li>{t("settings-extensionmarket.partial_remaining", { names: named(partial.remaining) })}</li>}
         </ul>

@@ -40,8 +40,11 @@ type updatingNode struct {
 	busyCommit          bool
 	busySession         bool
 	sessionErr          error
+	incomplete          bool
 	background          bool
 	sessions            []proto.Session // when set, what sessions.list answers
+	nullSessions        bool            // answer {"sessions":null}, as nodes up to v0.24 do for an empty inventory
+	omitSessions        bool            // answer without a sessions member: the list is unknown
 	updateBusy          *bool           // with sessions: the node's update_busy (nil leaves it out)
 	installErr          error
 	commitDelay         time.Duration // how long commit takes before it answers (a scanned first self-check)
@@ -59,8 +62,25 @@ func (n *updatingNode) handle(_ context.Context, method string, params json.RawM
 	defer n.mu.Unlock()
 	switch method {
 	case "sessions.list":
+		if n.incomplete {
+			return map[string]any{"sessions": append([]proto.Session{}, n.sessions...), "incomplete": true, "update_busy": false}, nil
+		}
 		if n.sessionErr != nil {
 			return nil, n.sessionErr
+		}
+		if n.omitSessions {
+			reply := map[string]any{}
+			if n.updateBusy != nil {
+				reply["update_busy"] = *n.updateBusy
+			}
+			return reply, nil
+		}
+		if n.nullSessions {
+			reply := map[string]any{"sessions": nil}
+			if n.updateBusy != nil {
+				reply["update_busy"] = *n.updateBusy
+			}
+			return reply, nil
 		}
 		if n.sessions != nil {
 			if n.updateBusy != nil {
@@ -678,5 +698,133 @@ func TestLinkedDeployWaitsOnlyForWhatTheRestartCuts(t *testing.T) {
 				t.Fatalf("updated while busy: err=%v begin=%d", err, n.begin)
 			}
 		})
+	}
+}
+
+func TestIncompleteListNeverPermitsUpdate(t *testing.T) {
+	for _, own := range []bool{false, true} {
+		_, m, n, _ := linkedDeployFixture(t, kindLink)
+		if own {
+			m.mu.Lock()
+			m.info.Capabilities = append(m.info.Capabilities, nodeproto.NodeUpdateIdle)
+			m.mu.Unlock()
+		}
+		n.mu.Lock()
+		n.incomplete = true
+		n.sessions = []proto.Session{stoppedRow("stopped")} // proves nothing in a list that is not whole
+		if own {
+			n.updateBusy = new(false) // nor does the node's own "not busy"
+		}
+		n.mu.Unlock()
+		if busy, err := m.nodeUpdateBusy(t.Context(), false); !busy && err == nil {
+			t.Errorf("incomplete node reply allowed commit (own=%t)", own)
+		}
+		if holders, err := m.stdioRestartHolders(t.Context()); !holders.busy() && err == nil {
+			t.Errorf("incomplete node reply allowed restart (own=%t)", own)
+		}
+		n.mu.Lock()
+		n.incomplete = false
+		n.mu.Unlock()
+		// Whole now: a stopped terminal Agent lets a restart over ssh go. The planned-switch rule still wants an
+		// offline state on its row, so the older update protocol keeps waiting.
+		if holders, err := m.stdioRestartHolders(t.Context()); holders.busy() || err != nil {
+			t.Errorf("a whole list with a stopped terminal Agent holds the restart: %+v %v", holders, err)
+		}
+		if busy, err := m.nodeUpdateBusy(t.Context(), false); !busy && err == nil {
+			t.Error("the older update protocol took a row without an offline state for ended")
+		}
+		n.mu.Lock()
+		n.sessions = nil
+		n.mu.Unlock()
+		if busy, err := m.nodeUpdateBusy(t.Context(), false); busy || err != nil {
+			t.Errorf("fresh, empty response did not recover: %t %v", busy, err)
+		}
+	}
+}
+
+func TestExplicitNullSessionListIsCompleteEmptyInventory(t *testing.T) {
+	for _, omit := range []bool{false, true} {
+		_, m, n, _ := linkedDeployFixture(t, kindLink)
+		m.mu.Lock()
+		m.info.Capabilities = append(m.info.Capabilities, nodeproto.NodeUpdateIdle)
+		m.mu.Unlock()
+		n.mu.Lock()
+		if omit {
+			n.omitSessions = true // a reply without the member is still unknown
+		} else {
+			n.nullSessions = true // nodes through v0.24 encode an empty list as null
+			n.updateBusy = new(false)
+		}
+		n.mu.Unlock()
+		if omit {
+			if busy, err := m.nodeUpdateBusy(t.Context(), false); err != nil || !busy {
+				t.Errorf("missing sessions member must keep the update busy: busy=%v err=%v", busy, err)
+			}
+			if holders, err := m.stdioRestartHolders(t.Context()); err != nil || !holders.busy() {
+				t.Errorf("missing sessions member must hold the restart: %+v err=%v", holders, err)
+			}
+			continue
+		}
+		if busy, err := m.nodeUpdateBusy(t.Context(), false); err != nil || busy {
+			t.Errorf("explicit null empty list must not hold the legacy commit: busy=%v err=%v", busy, err)
+		}
+		if holders, err := m.stdioRestartHolders(t.Context()); err != nil || holders.busy() {
+			t.Errorf("explicit null empty list must not hold the restart: %+v err=%v", holders, err)
+		}
+	}
+}
+
+func TestUpdateUnrecognizedRowBlocksEvenNodeIdleReply(t *testing.T) {
+	for _, row := range []proto.Session{
+		{SessionID: "s", Status: "future-status", State: proto.StateIdle},
+		{SessionID: "s", Status: proto.StatusIdle, State: "future-state"},
+		{SessionID: "s", Status: proto.StatusUnknown, State: proto.StateIdle},
+		{SessionID: "s", Status: proto.StatusIdle, State: proto.StateUnknown},
+		{SessionID: "s"},
+	} {
+		_, m, n, _ := linkedDeployFixture(t, kindLink)
+		m.mu.Lock()
+		m.info.Capabilities = append(m.info.Capabilities, nodeproto.NodeUpdateIdle)
+		m.mu.Unlock()
+		n.mu.Lock()
+		n.sessions = []proto.Session{row}
+		n.updateBusy = new(false)
+		n.mu.Unlock()
+		if busy, err := m.nodeUpdateBusy(t.Context(), false); !busy && err == nil {
+			t.Errorf("accepted status %q and state %q", row.Status, row.State)
+		}
+	}
+}
+
+func TestStoppedSessionProjectionDoesNotHideWork(t *testing.T) {
+	s := proto.Session{SessionID: "s", Status: proto.StatusInterrupted, State: proto.StateUnknown}
+	if !uncertainUpdateRow(s) {
+		t.Fatal("an explicitly unknown projection is not evidence of a safe switch")
+	}
+	s.State = proto.StateOffline
+	if uncertainUpdateRow(s) {
+		t.Fatal("a known stopped session should not block by itself")
+	}
+	s.Queued = []string{"new turn"}
+	if !uncertainUpdateRow(s) {
+		t.Fatal("stopped status hid queued work")
+	}
+	s.Queued = nil
+	s.Status = proto.StatusUnknown
+	if !uncertainUpdateRow(s) {
+		t.Fatal("unknown native status accepted")
+	}
+	// #47641: RestartGone attests that a restart-interrupted session (including assistant rows) ended.
+	gone := proto.Session{SessionID: "s", Status: proto.StatusInterrupted, Assistant: true}
+	if !uncertainUpdateRow(gone) {
+		t.Fatal("legacy interrupted assistant row without RestartGone must remain uncertain")
+	}
+	gone.SetRestartGone(true)
+	if uncertainUpdateRow(gone) {
+		t.Fatal("interrupted assistant row with RestartGone should not be uncertain")
+	}
+	gone.Starting = true
+	if !uncertainUpdateRow(gone) {
+		t.Fatal("RestartGone must not hide Starting")
 	}
 }

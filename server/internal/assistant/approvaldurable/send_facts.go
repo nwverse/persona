@@ -1,6 +1,7 @@
 package approvaldurable
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -20,6 +21,10 @@ import (
 
 // ErrSendFactStoreUnavailable is returned when the configured store cannot query send facts.
 var ErrSendFactStoreUnavailable = errors.New("outbound send fact store is unavailable")
+
+// ErrGroupBotReviewRequired means verification refused the send before a
+// transport write, the refusal was recorded, and the claim was released.
+var ErrGroupBotReviewRequired = errors.New("group bot unavailable before sending, owner review required")
 
 const (
 	sendFactNotifyBuffer    = 256
@@ -303,6 +308,13 @@ func (c *Component) runSendFactNotifier(q <-chan SendFactEvent) {
 		}
 	}
 	for {
+		if done != nil {
+			select {
+			case <-done:
+				return
+			default:
+			}
+		}
 		var ev SendFactEvent
 		select {
 		case <-done:
@@ -332,7 +344,7 @@ func (c *Component) runSendFactNotifier(q <-chan SendFactEvent) {
 
 func (c *Component) invokeSendFactSubscriber(cb func(SendFactEvent), ev SendFactEvent) {
 	defer func() {
-		if r := recover(); r != nil {
+		if r := recover(); r != nil && c.host != nil {
 			c.host.Logf("send fact subscriber panic (row=%d seq=%d): %T", ev.rowID, ev.settledSeq, r)
 		}
 	}()
@@ -342,6 +354,9 @@ func (c *Component) invokeSendFactSubscriber(cb func(SendFactEvent), ev SendFact
 // NotifySendFact enqueues ev on the component's bounded ordered async notifier without blocking.
 // If no subscribers are registered it returns immediately; if the queue is saturated it drops and logs.
 func (c *Component) NotifySendFact(ev SendFactEvent) {
+	if c == nil {
+		return
+	}
 	if c.host != nil {
 		if runCtx := c.host.RunCtx(); runCtx != nil && runCtx.Err() != nil {
 			return
@@ -357,7 +372,9 @@ func (c *Component) NotifySendFact(ev SendFactEvent) {
 	select {
 	case q <- ev:
 	default:
-		c.host.Logf("send fact notifier queue full; dropping event row=%d seq=%d", ev.rowID, ev.settledSeq)
+		if c.host != nil {
+			c.host.Logf("send fact notifier queue full; dropping event row=%d seq=%d", ev.rowID, ev.settledSeq)
+		}
 	}
 }
 
@@ -440,10 +457,16 @@ func SendFactFromRow(row connectorwire.SentAsUser) SendFact {
 		ApprovedPayloadHash string `json:"approved_payload_hash"`
 		SentPayloadHash     string `json:"sent_payload_hash"`
 	}
-	if len(row.LetThrough) > 0 {
-		_ = json.Unmarshal(row.LetThrough, &lt)
+	letThroughMalformed := false
+	if len(bytes.TrimSpace(row.LetThrough)) > 0 {
+		if err := json.Unmarshal(row.LetThrough, &lt); err != nil {
+			letThroughMalformed = true
+		}
 	}
 	outcome := parseSendFactOutcome(lt.Outcome)
+	if letThroughMalformed {
+		outcome = connectorwire.SendFactOutcomeOutcomeUnknown
+	}
 	if outcome == connectorwire.SendFactOutcomePending && row.SettledSeq <= 0 {
 		seq = 0
 	}
@@ -837,7 +860,13 @@ func (c *Component) ReconcileInterruptedSends(ctx context.Context) {
 							continue
 						}
 					} else if sc, ok := c.host.Store().(sendStateCheckStore); ok {
-						if state, sErr := sc.SendState(writeCtx, claimKey); sErr == nil && state == db.SendStateSending {
+						state, sErr := sc.SendState(writeCtx, claimKey)
+						if sErr != nil {
+							wCancel()
+							c.host.Logf("reconcile interrupted send %d claim %s: %v", row.ID, claimKey, sErr)
+							continue
+						}
+						if state == db.SendStateSending {
 							if claimErr := sc.SettleSend(writeCtx, claimKey, db.SendStateUnknown); claimErr != nil {
 								wCancel()
 								c.host.Logf("reconcile interrupted send %d claim %s: %v", row.ID, claimKey, claimErr)
@@ -1157,9 +1186,25 @@ func (c *Component) ExecuteAuditedSend(
 		}
 		return false, fmt.Errorf("delivery may have occurred; audit %d is pending; inspect before retrying: %w", id, saveErr)
 	}
+	reviewGroup := err != nil && settled.releaseSendClaim && req.kind == "standing_authorization" &&
+		settled.auditOutcome == string(connectorwire.SendFactOutcomeUnavailable) &&
+		outboundvoice.IsGroupBotKey(proto.SenderKey(req.selectedSender))
+	if reviewGroup && !transitioned {
+		// Recovery may have settled the row first. Preserve its claim and
+		// never offer a new card for a send with an uncertain outcome.
+		return false, ErrAlreadyAttempted
+	}
+	if err != nil && settled.releaseSendClaim && req.kind == "user_direct" && !transitioned {
+		// Recovery already settled this row to outcome_unknown; never delete its
+		// sent_messages claim lock and allow a duplicate direct retry.
+		if req.unknownUserDirectErr != nil {
+			return false, req.unknownUserDirectErr()
+		}
+		return false, ErrAlreadyAttempted
+	}
 	state = db.SendStateDelivered
 	if err != nil {
-		if req.kind == "user_direct" && settled.releaseSendClaim {
+		if reviewGroup || (req.kind == "user_direct" && settled.releaseSendClaim && transitioned) {
 			state = ""
 		} else {
 			state = db.SendStateUnknown // even a known failure needs a deliberate, manual retry
@@ -1184,6 +1229,9 @@ func (c *Component) ExecuteAuditedSend(
 		}
 		row.LetThrough = setLetThroughOutcomeJSON(row.LetThrough, outcome)
 		c.NotifySentRow(row, settledSeq)
+	}
+	if reviewGroup {
+		return false, ErrGroupBotReviewRequired
 	}
 	return settled.already, err
 }

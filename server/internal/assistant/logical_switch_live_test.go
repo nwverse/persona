@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -137,8 +138,8 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool, via string) {
 	if via == "space" {
 		want = s.settings(ctx).supervisionPolicyFor(s.supervisionRoleOf(ctx, "side-chat"))
 	}
-	if err != nil || want == "" || via != "space" && s.directionOf("side-chat") == nil {
-		t.Fatalf("leader policy: %q %v, direction record %v", want, err, s.directionOf("side-chat"))
+	if err != nil || want == "" || via != "space" && s.directions().Of("side-chat") == nil {
+		t.Fatalf("leader policy: %q %v, direction record %v", want, err, s.directions().Of("side-chat"))
 	}
 	c, _ := d.LogicalConversation(ctx, "server", "side-chat")
 	if via == "space" {
@@ -241,15 +242,6 @@ func sendPreparedTurns(t *testing.T, s *Service, d *db.DB, directFirst bool) {
 	}
 }
 
-func TestLogicalHandoffExecution(t *testing.T) {
-	items := []proto.Item{{Role: "assistant", Kind: proto.KindText, Model: "model-alpha"}}
-	c := &db.LogicalConversation{MachineID: "server", SessionID: "side-chat", Epoch: 1}
-	launcher, model := logicalHandoffExecution(proto.Session{MachineID: "server", SessionID: "side-chat", Launcher: "primary-launcher"}, c, items)
-	if launcher != "primary-launcher" || model != "model-alpha" {
-		t.Fatalf("execution = (%q, %q), want (primary-launcher, model-alpha)", launcher, model)
-	}
-}
-
 func TestLogicalSwitchHandoffPreviousSession(t *testing.T) {
 	const id = "11111111-2222-3333-4444-555555555555"
 	const path = "/example/session.jsonl"
@@ -273,8 +265,7 @@ func TestLogicalSwitchHandoffPreviousSession(t *testing.T) {
 			if !strings.Contains(text, "Earlier work") || !strings.Contains(text, "fake recent turn") || !strings.HasSuffix(strings.TrimSpace(text), "Continue") {
 				t.Fatal(text)
 			}
-			if strings.Contains(text, "Previous session ("+tc.engine+"): "+id) != (tc.target == "local") ||
-				strings.Contains(text, path) != (tc.target == "local" && tc.path != "") || strings.Contains(text, "Transcript:") != strings.Contains(text, path) {
+			if !strings.Contains(text, tc.engine+" · "+id) || strings.Contains(text, path) != (tc.target == "local" && tc.path != "") {
 				t.Fatal(text)
 			}
 		})
@@ -293,10 +284,7 @@ func TestLogicalPreparationCarriesCurrentDirectionNotes(t *testing.T) {
 		ctx := t.Context()
 		f.setSessions("server", proto.Session{SessionID: "side-chat", Assistant: true, Agent: "codex", Launcher: "codex", Status: proto.StatusIdle, Rev: 100})
 		setSettings(t, s, func(cfg *Settings) { cfg.Leaders = append(cfg.Leaders, "side-chat") })
-		s.directions.mu.Lock()
-		s.directions.loaded = true
-		s.directions.m = map[string]*direction{"side-chat": {MachineID: "server", Name: "Ops", By: directionByUser}}
-		s.directions.mu.Unlock()
+		setDirections(t, s, map[string]*directionowner.Direction{"side-chat": {MachineID: "server", Name: "Ops", By: directionowner.ByUser}})
 		s.originSet(ctx, "server", "side-chat", OriginUser, "", "")
 		// Saved while the source runs its earlier policy, with no send since: that policy is still the one in effect.
 		_, _, err := s.setDirectionNotes(ctx, "side-chat", notes, nil)
@@ -327,7 +315,9 @@ func TestLogicalPreparationCarriesCurrentDirectionNotes(t *testing.T) {
 			ctx := t.Context()
 			todo, err := s.createTodo(ctx, "Choose herbs", "", "side-chat", "")
 			mustDo(t, err)
-			setSettings(t, s, func(cfg *Settings) { cfg.Notes = new("Use metric units.") })
+			setSettings(t, s, func(cfg *Settings) {
+				cfg.Notes, cfg.SwitchReferenceHandoff = new("Use metric units."), new(true)
+			})
 			skills := newSkillsNode(f, "current")
 			skills.sent = skills.digest // the node has lost a previously sent skill
 			pinned := s.live.standing.Open("server", "side-chat", "")
@@ -352,8 +342,10 @@ func TestLogicalPreparationCarriesCurrentDirectionNotes(t *testing.T) {
 					t.Fatalf("input did not reach the prepared target: %s (%v)", raw, err)
 				}
 				text := p["text"].(string)
-				wantSummary, wantReference := carry == assistantwire.SegmentCarrySummary && len(policies) == 0, carry != assistantwire.SegmentCarryNone && len(policies) == 0
-				if strings.Contains(text, "saved summary") != wantSummary || strings.Contains(text, "previous-thread") != wantReference || (!wantReference && text != "first" && text != "second") {
+				wantReference := carry != assistantwire.SegmentCarryNone && len(policies) == 0
+				if strings.Contains(text, "saved summary") != (wantReference && carry == assistantwire.SegmentCarrySummary) ||
+					strings.Contains(text, "previous-thread") != wantReference || strings.Contains(text, todo.ID) != wantReference ||
+					strings.Contains(text, "persona-work") != wantReference || (!wantReference && text != "first" && text != "second") {
 					t.Fatalf("unexpected handoff: %s", text)
 				}
 				policies = append(policies, p["supervision_instructions"].(string))
@@ -387,9 +379,7 @@ func TestLogicalPreparationCarriesCurrentDirectionNotes(t *testing.T) {
 }
 
 func notesInEffectOf(s *Service, id string) *string {
-	s.directions.mu.Lock()
-	defer s.directions.mu.Unlock()
-	if d := s.directions.m[id]; d != nil && d.NotesInEffect != nil {
+	if d := s.directions().Of(id); d != nil && d.NotesInEffect != nil {
 		v := *d.NotesInEffect
 		return &v
 	}

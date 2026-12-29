@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { showFullSidebar } from "../test/placed-entries";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -67,6 +68,7 @@ async function dwell(ms = 250) {
 }
 
 beforeEach(() => {
+  showFullSidebar();
   vi.useFakeTimers();
   vi.setSystemTime(new Date(2026, 10, 25, 11, 15));
   localStorage.clear();
@@ -273,6 +275,21 @@ describe("sidebar row hover details", () => {
     expect(card()).toBeNull();
   });
 
+  it("cancels a pending dwell when the hover host unmounts", () => {
+    const row = render();
+    const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+    const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+    enter(row);
+    const dwellIndex = setTimeoutSpy.mock.calls.findIndex((call) => call[1] === 250);
+    expect(dwellIndex).toBeGreaterThanOrEqual(0);
+    const dwellTimer = setTimeoutSpy.mock.results[dwellIndex]?.value;
+    act(() => root.unmount());
+    expect(clearTimeoutSpy).toHaveBeenCalledWith(dwellTimer);
+    act(() => { vi.advanceTimersByTime(250); });
+    expect(card()).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("reads the personal agent's latest text only on dwell and cancels a pending read on leave", async () => {
     let resolveRead!: (response: Response) => void;
     vi.mocked(fetch).mockImplementation(() => new Promise<Response>((resolve) => { resolveRead = resolve; }));
@@ -306,5 +323,30 @@ describe("sidebar row hover details", () => {
     await dwell();
     expect(preview()).toContain("Add one more item.");
     expect(fetch).toHaveBeenCalledTimes(reads);
+  });
+
+  it("says of a bot what its row was sent with, and reads nothing (#41197)", async () => {
+    const bot: AgentSession = {
+      ...personal, id: "bot_orca-1:endpoint", title: "Release bot", unreadCount: 0, previewText: "I drafted the notes.",
+      bot: { machineId: "studio", machineName: "Mac Studio", sessionId: "6f1c", agent: "claude", purpose: "Prepares releases", status: "needs_you", needsYou: 1, ask: "Publish the 2.4 notes today, or wait until the build that carries the fix is out?" },
+    };
+    const reads = vi.mocked(fetch).mock.calls.length;
+    const show = async (s: AgentSession): Promise<Record<string, string | undefined>> => {
+      const row = render(<AgentRow {...common} s={s} pinned={false} onMenu={() => {}} />);
+      enter(row);
+      await dwell();
+      const seen = { ...metadata(), preview: preview(), text: card()?.textContent };
+      act(() => row.dispatchEvent(new PointerEvent("pointerout", { pointerType: "mouse", bubbles: true, relatedTarget: document.body })));
+      return seen;
+    };
+    const asks = await show(bot);
+    expect(asks).toMatchObject({ [t("sidebar-row-hover.status")]: stateName("needs_you"), [t("sidebar-row-hover.tool")]: "Claude Code", [t("sidebar-row-hover.computer")]: "Mac Studio", preview: bot.bot!.ask });
+    expect(asks.text).toContain("Prepares releases");
+    expect(await show({ ...bot, bot: { ...bot.bot!, status: "paused", ask: undefined, machineName: undefined } })).toMatchObject({ [t("sidebar-row-hover.status")]: stateName("paused"), preview: "I drafted the notes." });
+    expect((await show({ ...bot, bot: { ...bot.bot!, status: "unavailable" } }))[t("sidebar-row-hover.status")]).toBe(t("sidebar.offline"));
+    // words waiting in the box of the chat the row opens
+    storePageDraft("studio/6f1c", "Wait for Monday");
+    expect((await show(bot)).preview).toContain("Wait for Monday");
+    expect(vi.mocked(fetch).mock.calls.length).toBe(reads);
   });
 });

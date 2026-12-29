@@ -1,3 +1,5 @@
+//go:build !node_shard || node_runtime
+
 package node
 
 import (
@@ -11,6 +13,8 @@ import (
 	"testing"
 	"time"
 	"unicode"
+
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // hostileModels are what a typed model id must never turn into: more than one argument, a flag, a command run by the
@@ -24,7 +28,7 @@ var hostileModels = []string{
 // A model id the user typed (#1644) is refused before it reaches anything when it is not an id: a start's check (which
 // every start, the assistant's included, runs first), the launcher check, and the `/model` line typed into a running
 // Claude Code. The pure Check/ModelCommand halves of this matrix moved to
-// agentexec/modelswitch/model_validation_rules_test.go (W10-1b3); this root
+// node/agentexec/modelswitch/model_validation_rules_test.go (W10-1b3); this root
 // half keeps the *Node launcherModelCheck integration.
 func TestHostileModelIsRefusedEverywhere(t *testing.T) {
 	for _, m := range hostileModels {
@@ -62,7 +66,7 @@ func TestModelIsOneQuotedArgumentOnTheCommandLine(t *testing.T) {
 			n, _ := testNode(t)
 			n.dir = filepath.Join(home, "persona")
 			spec := claudeLaunch{Launcher: "claude", Model: m}
-			line := n.agentCommand(n.claudeCommandLine(spec, "--session-id "+startID, shellQuote), shellQuote, sh)
+			line := n.agentCommand(termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, spec, "--session-id "+startID, shellQuote), shellQuote, sh)
 			if resume {
 				argv, ok := n.claudeResumeArgv(spec, startID)
 				if !ok {

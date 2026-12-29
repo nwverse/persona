@@ -209,3 +209,176 @@ test('request wraps and redacts mid-body res.text() errors as network ApiError a
   )
   assert.equal(cancelled, true, 'non-OK stream response body must be cancelled')
 })
+
+test('listAllSessions and listEvents stop on has_more=false and repeated next_page cursors', async () => {
+  const { profiles } = parseConfig({ profiles: [{ id: 'lab', mode: 'self', base_url: 'http://127.0.0.1:9999', api_key: 'env:K' }] })
+  const secrets = createSecrets({ env: { K: 'secret-val' } })
+
+  // 1. listAllSessions stops immediately when has_more is false even if next_page is echoed, and treats an exact 100-item page with has_more:false as complete.
+  let hasMoreFalseCalls = 0
+  const hundred = Array.from({ length: 100 }, (_, i) => ({ id: `s-${i}`, status: 'idle' }))
+  const c1 = createClient(profiles[0], secrets, {
+    fetch: async () => {
+      hasMoreFalseCalls++
+      return new Response(JSON.stringify({ data: hundred, next_page: 'echoed-end', has_more: false }), { status: 200 })
+    },
+  })
+  const r1 = await c1.listAllSessions()
+  assert.equal(hasMoreFalseCalls, 1)
+  assert.equal(r1.complete, true)
+  assert.equal(r1.sessions.length, 100)
+
+  // 2. listAllSessions detects a repeating next_page cursor without burning maxPages requests.
+  let sessionLoopCalls = 0
+  const c2 = createClient(profiles[0], secrets, {
+    fetch: async () => {
+      sessionLoopCalls++
+      return new Response(JSON.stringify({ data: [{ id: 's-loop', status: 'idle' }], next_page: 'stuck-cursor' }), { status: 200 })
+    },
+  })
+  const r2 = await c2.listAllSessions({ maxPages: 10 })
+  assert.equal(sessionLoopCalls, 2)
+  assert.equal(r2.complete, false)
+  assert.deepEqual(r2.sessions.map((s) => s.id), ['s-loop'])
+
+  // 3. listEvents detects a repeating next_page cursor instead of fetching maxPages duplicate pages.
+  let eventLoopCalls = 0
+  const c3 = createClient(profiles[0], secrets, {
+    fetch: async () => {
+      eventLoopCalls++
+      return new Response(JSON.stringify({ data: [{ id: 'ev-1', type: 'agent.message' }], next_page: 'stuck-ev' }), { status: 200 })
+    },
+  })
+  const r3 = await c3.listEvents('s1', { maxPages: 10 })
+  assert.equal(eventLoopCalls, 2)
+  assert.equal(r3.complete, false)
+  assert.equal(r3.events.length, 2)
+})
+
+test('stream stops dispatching buffered and trailing SSE frames once signal aborts', async () => {
+  const { profiles } = parseConfig({ profiles: [{ id: 'lab', mode: 'self', base_url: 'http://127.0.0.1:9999', api_key: 'env:K' }] })
+  const secrets = createSecrets({ env: { K: 'secret-val' } })
+  const encoder = new TextEncoder()
+
+  // Case A: onEvent aborts signal on the first frame in a multi-frame chunk; subsequent frames must not fire.
+  const ac1 = new AbortController()
+  const seen1 = []
+  const c1 = createClient(profiles[0], secrets, {
+    fetch: async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"id":"1"}\n\ndata: {"id":"2"}\n\ndata: {"id":"3"}'))
+        controller.close()
+      },
+    }), { status: 200 }),
+  })
+  await c1.stream('s1', (ev) => {
+    seen1.push(ev.id)
+    ac1.abort()
+  }, { signal: ac1.signal })
+  assert.deepEqual(seen1, ['1'])
+
+  // Case B: stream closes cleanly on abort while an unterminated trailing frame is buffered.
+  const ac2 = new AbortController()
+  const seen2 = []
+  const c2 = createClient(profiles[0], secrets, {
+    fetch: async (_url, init) => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"id":"trailing-unterminated"}'))
+        init?.signal?.addEventListener('abort', () => {
+          try { controller.close() } catch {}
+        }, { once: true })
+        queueMicrotask(() => ac2.abort())
+      },
+    }), { status: 200 }),
+  })
+  await c2.stream('s1', (ev) => seen2.push(ev.id), { signal: ac2.signal })
+  assert.deepEqual(seen2, [])
+})
+
+test('parseConfig replaces flavor default headers case-insensitively and rejects NUL in header values', () => {
+  const { profiles, problems } = parseConfig({
+    profiles: [
+      { id: 'ark-ov', mode: 'cloud', api: 'ark', api_key: 'env:K', headers: { 'x-ark-beta': 'agentic-2026-09-01', 'X-Team': 'a', 'x-team': 'b' } },
+      { id: 'claude-ov', mode: 'cloud', api: 'claude', api_key: 'env:K', headers: { 'Anthropic-Beta': 'managed-agents-2026-06-01', 'Anthropic-Version': '2024-01-01' } },
+      { id: 'bad-nul', mode: 'cloud', api: 'ark', api_key: 'env:K', headers: { 'X-Custom': 'ok\0bad' } },
+    ],
+  })
+  assert.equal(problems.length, 1)
+  assert.match(problems[0], /headers\.X-Custom/)
+
+  const [ark, claude] = profiles
+  assert.equal(Object.keys(ark.headers).filter((k) => k.toLowerCase() === 'x-ark-beta').length, 1)
+  assert.equal(new Headers(ark.headers).get('x-ark-beta'), 'agentic-2026-09-01')
+  assert.equal(Object.keys(ark.headers).filter((k) => k.toLowerCase() === 'x-team').length, 1)
+  assert.equal(new Headers(ark.headers).get('x-team'), 'b')
+
+  assert.equal(Object.keys(claude.headers).filter((k) => k.toLowerCase() === 'anthropic-beta').length, 1)
+  assert.equal(new Headers(claude.headers).get('anthropic-beta'), 'managed-agents-2026-06-01')
+  assert.equal(Object.keys(claude.headers).filter((k) => k.toLowerCase() === 'anthropic-version').length, 1)
+  assert.equal(new Headers(claude.headers).get('anthropic-version'), '2024-01-01')
+})
+
+test('createSecrets ignores inherited env properties and invalidates cache on backward clock jumps', async () => {
+  const env = { API_KEY: 'key-v1' }
+  let current = 100_000
+  const s = createSecrets({ env, now: () => current })
+
+  // Inherited Object.prototype properties must never resolve as env secrets.
+  await assert.rejects(s.resolve('env:toString'), /not set/)
+  await assert.rejects(s.resolve('env:constructor'), /not set/)
+
+  // Non-string own values must also be rejected as unset.
+  env.BAD_TYPE = 12345
+  await assert.rejects(s.resolve('env:BAD_TYPE'), /not set/)
+
+  // Normal cache hit within KEEP_MS.
+  assert.equal(await s.resolve('env:API_KEY'), 'key-v1')
+  env.API_KEY = 'key-v2'
+  current = 110_000
+  assert.equal(await s.resolve('env:API_KEY'), 'key-v1')
+
+  // Backward clock jump must invalidate the cached secret rather than pinning it indefinitely.
+  current = 1_000
+  assert.equal(await s.resolve('env:API_KEY'), 'key-v2')
+
+  // If the rotated secret is subsequently removed and the clock jumps back again, the old entry stays evicted.
+  delete env.API_KEY
+  current = 0
+  await assert.rejects(s.resolve('env:API_KEY'), /not set/)
+  current = 1_500
+  await assert.rejects(s.resolve('env:API_KEY'), /not set/)
+})
+
+test('parseConfig rejects prefixed secret headers, non-object maps, colliding model_headers, and duplicate start launchers', () => {
+  const bad = (p) => parseConfig({ profiles: [{ id: 'x', mode: 'cloud', api_key: 'env:K', ...p }] }).problems[0]
+
+  // Prefixed secret header in plaintext headers must be refused (bypassing model_headers).
+  assert.match(bad({ headers: { 'X-User-Model-Header-Authorization': 'Bearer sk-inline-secret' } }) ?? '', /never in headers/)
+  assert.match(bad({ headers: { 'x-user-model-header-x-api-key': 'sk-inline-secret' } }) ?? '', /never in headers/)
+  assert.match(bad({ model_header_prefix: 'X-Custom-', headers: { 'X-Custom-Cookie': 'sid=123' } }) ?? '', /never in headers/)
+  assert.ok(!(bad({ headers: { 'X-User-Model-Header-Authorization': 'Bearer sk-inline-secret' } }) ?? '').includes('sk-inline-secret'))
+
+  // Non-plain objects for headers/model_headers/list/start must be rejected rather than iterated as strings/arrays.
+  assert.match(bad({ headers: 'not-an-object' }) ?? '', /headers/)
+  assert.match(bad({ headers: ['a', 'b'] }) ?? '', /headers/)
+  assert.match(bad({ model_headers: 'env:K' }) ?? '', /model_headers/)
+  assert.match(bad({ list: 'bad' }) ?? '', /list/)
+  assert.match(bad({ start: ['bad'] }) ?? '', /start/)
+
+  // Case-insensitive duplicate keys in model_headers or collisions with headers must be rejected.
+  assert.match(bad({ model_headers: { Authorization: 'env:A', authorization: 'env:B' } }) ?? '', /model_headers/)
+  assert.match(bad({ headers: { 'X-User-Model-Header-X-Org': 'a' }, model_headers: { 'x-org': 'env:ORG' } }) ?? '', /model_headers/)
+
+  // Duplicate start.launcher across enabled profiles must be rejected, while disabled profiles do not collide.
+  const dup = parseConfig({
+    profiles: [
+      { id: 'p1', mode: 'cloud', api_key: 'env:K', start: { agent: 'ag-1', launcher: 'shared-ma' } },
+      { id: 'p2', mode: 'cloud', api_key: 'env:K', start: { agent: 'ag-2', launcher: 'shared-ma' } },
+      { id: 'p3', mode: 'cloud', api_key: 'env:K', disabled: true, start: { agent: 'ag-3', launcher: 'shared-ma' } },
+    ],
+  })
+  assert.equal(dup.profiles.length, 1)
+  assert.equal(dup.profiles[0].id, 'p1')
+  assert.equal(dup.problems.length, 1)
+  assert.match(dup.problems[0], /start\.launcher shared-ma appears twice/)
+})

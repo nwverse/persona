@@ -28,33 +28,38 @@ func CountsWithHeld(index *sessionlist.Index, opts sessionlist.Options, own []st
 	if counts.State[proto.StateNeedsYou] == 0 {
 		return counts, nil
 	}
-	count := func(ids []string) (int, error) {
+	count := func(ids []string) (total, botHomes int, err error) {
 		if len(ids) == 0 {
-			return 0, nil
+			return 0, 0, nil
 		}
 		if !limited {
-			return index.CountMatchingState(opts, proto.StateNeedsYou, ids)
+			return index.CountMatchingStateWithBotHomes(opts, proto.StateNeedsYou, ids)
 		}
-		n := 0
 		for _, mid := range own {
 			o := opts
 			if o.Under != "" && o.UnderMachine == "" && o.CrossMachineHierarchy {
 				o.UnderMachine = o.Machine
 			}
 			o.Machine, o.Cursor = mid, ""
-			c, err := index.CountMatchingState(o, proto.StateNeedsYou, ids)
+			c, bh, err := index.CountMatchingStateWithBotHomes(o, proto.StateNeedsYou, ids)
 			if err != nil {
-				return 0, err
+				return 0, 0, err
 			}
-			n += c
+			total += c
+			botHomes += bh
 		}
-		return n, nil
+		return total, botHomes, nil
 	}
-	if counts.HeldNeeds, err = count(held); err != nil {
+	var heldBot, supBot int
+	if counts.HeldNeeds, heldBot, err = count(held); err != nil {
 		return sessionlist.Counts{}, err
 	}
-	if counts.SupervisorHeld, err = count(supervised); err != nil {
+	if counts.SupervisorHeld, supBot, err = count(supervised); err != nil {
 		return sessionlist.Counts{}, err
+	}
+	if counts.BotHomes != nil {
+		counts.BotHomes.HeldNeeds = heldBot
+		counts.BotHomes.SupervisorHeld = supBot
 	}
 	return counts, nil
 }

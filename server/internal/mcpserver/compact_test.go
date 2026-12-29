@@ -34,7 +34,7 @@ func TestSOTAProxyHarness(t *testing.T) {
 		t.Fatal("fixture requires a scene")
 	}
 	names := append(slices.DeleteFunc(toolfold.SOTACoreForScene(scene), func(name string) bool { return name == toolfold.DispatchTool }),
-		"task_plan", "schedule_routine", "conversation_new", "ask_escalate")
+		"task_plan", "schedule_routine", "conversation_new")
 	base := prompts.LocalizeWireTools(prompts.WireTools(names, true), lang)
 	var tools []foldNodeTool
 	for _, tool := range foldadapt.Surface(scene, base, lang) {
@@ -67,11 +67,8 @@ func TestSOTAProxyHarness(t *testing.T) {
 			if m["name"] != "task_plan" {
 				return nil, fmt.Errorf("unexpected node call %v", m["name"])
 			}
-			want := assistantwire.MCPCallViaDiscovered
-			switch string(m["args"].(json.RawMessage)) {
-			case `{"wait_seconds":0}`:
-				want = "" // no promotion has been advertised to the client yet
-			case `{"wait_seconds":1}`:
+			want := assistantwire.MCPCallVia("") // Antigravity is never advertised a promotion (#36669)
+			if string(m["args"].(json.RawMessage)) == `{"wait_seconds":1}` {
 				want = assistantwire.MCPCallViaFold
 			}
 			got, _ := m["via"].(string)
@@ -187,30 +184,32 @@ func testSOTAThroughAntigravityProxy(t *testing.T, scene toolfold.Scene, lang st
 		names = append(names, tool.Name)
 	}
 	core := toolfold.SOTACoreForScene(scene)
-	if total > toolfold.MainSOTABudget || !list.Result.Meta["persona/toolBudgetApplied"] ||
-		len(names) != len(core)+2 || slices.Contains(names, "task_plan") {
-		t.Fatalf("initial budget/list: %d B, %v", total, names)
+	slices.Sort(core)
+	wantNames := append(slices.Clone(core), "persona_tools_search", "persona_tool_call")
+	if total > toolfold.MainSOTABudget || !list.Result.Meta["persona/toolBudgetApplied"] || slices.Contains(names, "task_plan") ||
+		!slices.Equal(names, wantNames) {
+		t.Fatalf("initial budget/list: %d B, got %v, want %v", total, names, wantNames)
 	}
 	for _, name := range core {
 		if !slices.Contains(names, name) {
 			t.Fatalf("proxy lost core declaration %q", name)
 		}
 	}
-	for _, name := range []string{"conversation_new", "ask_escalate"} {
+	for _, name := range []string{"conversation_new"} {
 		if slices.Contains(names, name) {
 			t.Fatalf("default list eagerly loaded %q", name)
 		}
 	}
-	t.Logf("Antigravity startup %d weighted B, %d core + 2 meta, zero proxy evictions", total, len(core))
+	t.Logf("Antigravity startup %d weighted B, %d core + 2 meta", total, len(core))
 	if oversizedPin {
 		send(`{"jsonrpc":"2.0","method":"tools/call","id":9,"params":{"name":"persona_tools_search","arguments":{"names":["fixture_oversized_pin"],"compact":true}}}`)
 		result := read()
 		var hit struct {
-			Promoted []string
-			Tools    []sotaListedTool
+			Tools []sotaListedTool
 		}
 		if result.ID != 9 || len(result.Result.Content) != 1 || json.Unmarshal([]byte(result.Result.Content[0].Text), &hit) != nil ||
-			len(hit.Tools) != 1 || hit.Tools[0].Name != "fixture_oversized_pin" || len(hit.Promoted) != 0 {
+			len(hit.Tools) != 1 || hit.Tools[0].Name != "fixture_oversized_pin" ||
+			strings.Contains(result.Result.Content[0].Text, `"promoted"`) {
 			t.Fatalf("the oversized manual pin did not stay discoverable and folded: %+v", result)
 		}
 	}
@@ -219,54 +218,38 @@ func testSOTAThroughAntigravityProxy(t *testing.T, scene toolfold.Scene, lang st
 	if search.ID != 3 || len(search.Result.Content) != 1 {
 		t.Fatalf("unexpected search %+v", search)
 	}
-	var hit struct{ Promoted []string }
-	if err := json.Unmarshal([]byte(search.Result.Content[0].Text), &hit); err != nil || !slices.Equal(hit.Promoted, []string{"task_plan"}) {
-		t.Fatalf("search did not promote task_plan: %s (%v)", search.Result.Content[0].Text, err)
+	var hit struct {
+		Tools []sotaListedTool
 	}
-	if msg := read(); msg.Method != "notifications/tools/list_changed" {
-		t.Fatalf("missing change notification: %+v", msg)
+	if err := json.Unmarshal([]byte(search.Result.Content[0].Text), &hit); err != nil ||
+		strings.Contains(search.Result.Content[0].Text, `"promoted"`) ||
+		len(hit.Tools) != 1 || hit.Tools[0].Name != "task_plan" {
+		t.Fatalf("search did not return task_plan unpromoted: %s (%v)", search.Result.Content[0].Text, err)
 	}
+	var typed, expected map[string]any
+	_ = json.Unmarshal(hit.Tools[0].InputSchema, &typed)
+	_ = json.Unmarshal(toolschema.Portable(prompts.RoleDispatchTool("task_plan", lang).InputSchema), &expected)
+	taskFields := typed["properties"].(map[string]any)["tasks"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
+	fields := len(taskFields) + len(typed["properties"].(map[string]any))
+	// Count both agent_notes in each task and preview_parents at the top level, plus role_pipeline, read_scopes
+	// and runtime (#35061) and boundary_constraints (#41147) in each task (the role-dispatch schema renders with
+	// collaboration roles on and execution pools off).
+	if !reflect.DeepEqual(typed, expected) || fields != 55 {
+		t.Fatalf("the proxy did not preserve the 55-field typed schema (got %d fields)", fields)
+	}
+	// No tools/list_changed follows the search: the next line is this call's reply (#36669).
 	send(`{"jsonrpc":"2.0","method":"tools/call","id":8,"params":{"name":"task_plan","arguments":{"wait_seconds":0}}}`)
-	if result := read(); len(result.Result.Content) != 1 || result.Result.Content[0].Text != "native task plan reached the node" {
-		t.Fatalf("call before the refreshed list: %+v", result)
+	if result := read(); result.ID != 8 || len(result.Result.Content) != 1 || result.Result.Content[0].Text != "native task plan reached the node" {
+		t.Fatalf("a direct call after the search: %+v", result)
 	}
 	send(`{"jsonrpc":"2.0","method":"tools/list","id":4}`)
-	promoted := read()
-	var promotedBytes int
-	for _, tool := range promoted.Result.Tools {
-		data, _ := json.Marshal(tool)
-		promotedBytes += len(data) + toolfold.DeclarationOverhead
-		if tool.Name == "task_plan" {
-			var typed, expected map[string]any
-			_ = json.Unmarshal(tool.InputSchema, &typed)
-			_ = json.Unmarshal(toolschema.Portable(prompts.RoleDispatchTool("task_plan", lang).InputSchema), &expected)
-			taskFields := typed["properties"].(map[string]any)["tasks"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
-			fields := len(taskFields) + len(typed["properties"].(map[string]any))
-			// Count both agent_notes in each task and preview_parents at the top level, plus role_pipeline, read_scopes
-			// and runtime (#35061) in each task (the role-dispatch schema renders with collaboration roles on and execution pools off).
-			if !reflect.DeepEqual(typed, expected) || fields != 53 {
-				t.Fatalf("the proxy did not preserve the 53-field typed schema (got %d fields)", fields)
-			}
-		}
+	if after := read(); after.ID != 4 || !reflect.DeepEqual(after.Result, list.Result) {
+		t.Fatalf("the search changed tools/list: %+v", after.Result.Tools)
 	}
-	if promotedBytes > 26_000 || !promoted.Result.Meta["persona/toolBudgetApplied"] || !slices.ContainsFunc(promoted.Result.Tools, func(tool sotaListedTool) bool {
-		return tool.Name == "task_plan"
-	}) {
-		t.Fatalf("expanded list exceeded the declared budget or lost task_plan: %d B", promotedBytes)
-	}
-	if oversizedPin && slices.ContainsFunc(promoted.Result.Tools, func(tool sotaListedTool) bool { return tool.Name == "fixture_oversized_pin" }) {
-		t.Fatal("the oversized manual pin unexpectedly entered the expanded list")
-	}
-	t.Logf("Expanded Antigravity list %d weighted B, original typed task_plan present", promotedBytes)
-	for id, params := range []string{
-		`{"name":"task_plan","arguments":{}}`,
-		`{"name":"persona_tool_call","arguments":{"name":"task_plan","arguments":{"wait_seconds":1}}}`,
-	} {
-		send(fmt.Sprintf(`{"jsonrpc":"2.0","method":"tools/call","id":%d,"params":%s}`, id+5, params))
-		result := read()
-		if len(result.Result.Content) != 1 || result.Result.Content[0].Text != "native task plan reached the node" {
-			t.Fatalf("call %d did not go to the original name: %+v", id, result)
-		}
+	t.Logf("Antigravity list unchanged after the search, %d weighted B", total)
+	send(`{"jsonrpc":"2.0","method":"tools/call","id":5,"params":{"name":"persona_tool_call","arguments":{"name":"task_plan","arguments":{"wait_seconds":1}}}}`)
+	if result := read(); len(result.Result.Content) != 1 || result.Result.Content[0].Text != "native task plan reached the node" {
+		t.Fatalf("persona_tool_call did not reach task_plan: %+v", result)
 	}
 }
 
@@ -281,98 +264,48 @@ func TestSOTAClaudeInitializationSharesLanguageGuidanceOnce(t *testing.T) {
 	}
 }
 
-func TestSOTARollbackRejectsAnOlderPromotionAndCatalog(t *testing.T) {
+// Searching folded tools returns matches but never expands the advertised surface for any client (#41245):
+// the reply carries no promoted names, no tools/list_changed is emitted, and the list bytes stay identical.
+func TestSOTASearchNeverExpandsListAtUnitLevel(t *testing.T) {
 	t.Setenv("PERSONA_ASSISTANT", "1")
-	const session = "main"
 	oldDial := dialNode
 	t.Cleanup(func() { dialNode = oldDial })
-	reply := sotaSessionCatalog("enabled", session)
-	dialNode = func(context.Context, any) ([]byte, error) { return reply, nil }
+	dialNode = func(context.Context, any) ([]byte, error) { return sotaSessionCatalog("rev", "main"), nil }
 	state := &sotaConnection{}
 	ctx := context.WithValue(t.Context(), sotaConnectionKey{}, state)
 	first, err := listToolsOnce(ctx, toolSnapshot{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	staged := prepareTestPromotion(t, ctx, first)
-	if !state.finishPromotion(staged, func(any) bool { return true }) {
-		t.Fatal("initial promotion did not activate")
+	wantStartup := []string{"ask_user", "persona_tools_search", "persona_tool_call"}
+	var firstNames []string
+	for _, tool := range first.Tools {
+		firstNames = append(firstNames, tool["name"].(string))
 	}
-	previous := state.current()
-	reply = []byte(`{"revision":"disabled","session":"main","tools":[{"name":"ask_user"}]}`)
-	off, err := listToolsOnce(ctx, toolSnapshot{})
-	if err != nil || off.SOTA != nil || len(off.Promoted) != 0 {
-		t.Fatalf("legacy discovery retained the SOTA expansion: %v, %v", off.Promoted, err)
+	if !slices.Equal(firstNames, wantStartup) {
+		t.Fatalf("startup list = %v, want %v", firstNames, wantStartup)
 	}
-	if _, err := state.accept(first.Generation, first); !errors.Is(err, errSupersededCatalog) {
-		t.Fatalf("late enabled directory was accepted after rollback: %v", err)
+	result := foldSearchRoute(ctx, json.RawMessage(`{"names":["task_plan"]}`), false)
+	if result.rpcErr != nil || result.answer == nil {
+		t.Fatalf("search route: %+v", result)
 	}
-	reply = sotaSessionCatalog("reenabled", session)
-	on, err := listToolsOnce(ctx, toolSnapshot{})
-	if err != nil || len(state.advertisedPromotions(previous)) != 0 || on.SOTA == nil {
-		t.Fatalf("re-enable did not retire the pre-rollback advertised promotion: %+v, %v", on, err)
+	text, isError := foldResultText(t, result.answer)
+	if isError || !strings.Contains(text, `"task_plan"`) {
+		t.Fatalf("search did not return task_plan: isError=%v text=%q", isError, text)
 	}
-	var reported []string
-	if state.finishPromotion(staged, func(result any) bool {
-		reported = result.(map[string]any)["promoted"].([]string)
-		return true
-	}) || len(reported) > 0 || len(state.current().Promoted) > 0 {
-		t.Fatalf("stale search restored the old promotion: %v, %v", reported, state.current().Promoted)
+	if strings.Contains(text, `"promoted"`) {
+		t.Fatalf("search reply still promotes tools: %s", text)
 	}
-}
-
-func prepareTestPromotion(t *testing.T, ctx context.Context, first toolSnapshot) sotaPromotion {
-	t.Helper()
-	var staged sotaPromotion
-	ctx = context.WithValue(ctx, sotaPromotionKey{}, func(p sotaPromotion) { staged = p })
-	stageFoldPromotion(ctx, first, "", []string{"task_plan"}, 0, func(names []string) map[string]any {
-		return map[string]any{"promoted": names}
-	})
-	if staged.render == nil {
-		t.Fatal("task_plan promotion was not staged")
+	if got := state.current(); len(got.Tools) != len(first.Tools) || got.Tools[0]["name"] != "ask_user" {
+		t.Fatalf("search mutated the advertised list: %+v", got.Tools)
 	}
-	return staged
-}
-
-func TestSOTASearchAndConcurrentHeartbeatShareOneNotification(t *testing.T) {
-	t.Setenv("PERSONA_ASSISTANT", "1")
-	state := &sotaConnection{}
-	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), sotaConnectionKey{}, state))
-	defer cancel()
-	oldDial := dialNode
-	t.Cleanup(func() { dialNode = oldDial })
-	dialNode = func(_ context.Context, req any) ([]byte, error) {
-		if req.(map[string]any)["input"].(map[string]string)["revision"] == "" {
-			return sotaSessionCatalog("current", "main"), nil
-		}
-		return []byte(`{"revision":"current","session":"main","unchanged":true}`), nil
-	}
-	initial, err := listToolsOnce(ctx, toolSnapshot{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	staged := prepareTestPromotion(t, ctx, initial)
-	var ad listAdvertisement
-	ad.sent(initial)
-	watchTools(ctx, initial, func(heartbeat toolSnapshot) {
-		defer cancel()
-		if len(heartbeat.Promoted) != 0 || !state.finishPromotion(staged, func(any) bool { return true }) {
-			t.Fatal("search did not commit between heartbeat read and notification")
-		}
-		if !ad.changed(state.current()) { // trigger from search
-			t.Fatal("promotion did not change the advertisement")
-		}
-		if ad.changed(state.current()) { // trigger from watch, with the accepted current directory
-			t.Fatal("unchanged heartbeat emitted a redundant notification")
-		}
-	})
 }
 
 func TestSOTAClientBudgetReportsOnlyTheLastAdvertisedDirectory(t *testing.T) {
 	t.Setenv("PERSONA_ASSISTANT", "1")
 	installFoldRecorder(t, sotaSessionCatalog("rev-1", "main"), nil)
 	state := &sotaConnection{}
-	state.initializeBudget("antigravity-client", 26_000)
+	state.initializeBudget("codex", 26_000)
 	ctx := context.WithValue(t.Context(), sotaConnectionKey{}, state)
 	initial, err := listToolsOnce(ctx, toolSnapshot{})
 	if err != nil {
@@ -381,21 +314,21 @@ func TestSOTAClientBudgetReportsOnlyTheLastAdvertisedDirectory(t *testing.T) {
 	if ad := state.clientBudget().Advertised; ad != nil {
 		t.Fatalf("an unwritten list was reported as advertised: %+v", ad)
 	}
+	// A search never expands the list, so the measured advertisement stays the startup list.
+	if result := foldSearchRoute(ctx, json.RawMessage(`{"names":["task_plan"]}`), false); result.answer == nil {
+		t.Fatalf("search route returned no answer: %+v", result)
+	}
+	if ad := state.clientBudget().Advertised; ad != nil {
+		t.Fatalf("a search before tools/list was recorded as advertised: %+v", ad)
+	}
 	state.rememberAdvertisement(initial)
-	staged := prepareTestPromotion(t, ctx, initial)
-	if !state.finishPromotion(staged, func(any) bool { return true }) {
-		t.Fatal("task_plan promotion did not commit")
-	}
-	if ad := state.clientBudget().Advertised; ad == nil || ad.PromotedCount != 0 {
-		t.Fatalf("a promotion without a new tools/list changed measured usage: %+v", ad)
-	}
 	latest := state.current()
 	state.rememberAdvertisement(latest)
 	var weighted int
 	for _, tool := range latest.Tools {
 		weighted += definitionSize(tool)
 	}
-	if ad := state.clientBudget().Advertised; ad == nil || ad.Session != "main" || ad.Revision != "rev-1" || ad.UsedBytes != weighted || ad.PromotedCount != 1 {
+	if ad := state.clientBudget().Advertised; ad == nil || ad.Session != "main" || ad.Revision != "rev-1" || ad.UsedBytes != weighted {
 		t.Fatalf("unexpected measured budget: %+v, want %d bytes", ad, weighted)
 	}
 	state.initializeBudget("claude-code", 0)
@@ -419,6 +352,98 @@ func TestSOTACatalogChargesAndAdvertisesOneDefinitionPerName(t *testing.T) {
 	}
 	if total > toolfold.MainSOTABudget {
 		t.Fatalf("duplicate exceeded the declaration budget: %d", total)
+	}
+}
+
+// Exercise the lookup from the actual turn, not a separate example request.
+func reviewLookup(t *testing.T, mine bool) json.RawMessage {
+	t.Helper()
+	s := prompts.Snapshot{Asked: []prompts.SnapshotAsked{{TodoID: "todo_fixture", Mine: mine, NeedsRecheck: true}}}
+	var text string
+	if mine {
+		text = prompts.RenderSnapshot(s)
+	} else {
+		text = prompts.RenderSnapshotDirect(s, "English")
+	}
+	_, after, ok := strings.Cut(text, "persona_tools_search with ")
+	var query json.RawMessage
+	if !ok || !strings.Contains(after, "persona_tool_call") || json.NewDecoder(strings.NewReader(after)).Decode(&query) != nil {
+		t.Fatalf("missing question tool lookup in %q", text)
+	}
+	return query
+}
+
+func TestSOTAFoldedTodoReview(t *testing.T) {
+	t.Setenv("PERSONA_ASSISTANT", "1")
+	for _, scene := range []toolfold.Scene{toolfold.SceneMain, toolfold.SceneLeader} {
+		for _, restricted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/restricted=%t", scene.Name(), restricted), func(t *testing.T) {
+				names := []string{"task_get", "task_update", "todo_list", "todo_create", "todo_update"}
+				var denied []string
+				if restricted {
+					denied = []string{"todo_update"} // todo_get is absent from the authorized catalog.
+				} else {
+					names = append(names, "todo_get")
+				}
+				tools := foldadapt.Surface(scene, prompts.WireTools(names, true), "en", denied...)
+				body, err := json.Marshal(map[string]any{"folding": true, "sota_surface": true, "sota_scene": scene.Name(), "tools": tools})
+				if err != nil {
+					t.Fatal(err)
+				}
+				node := installFoldRecorder(t, body, nil)
+				ctx := context.WithValue(t.Context(), sotaConnectionKey{}, &sotaConnection{})
+				snap, err := listToolsOnce(ctx, toolSnapshot{})
+				if err != nil || snap.SOTA == nil || snap.Fold == nil {
+					t.Fatalf("compact catalog: %v", err)
+				}
+				for _, name := range []string{"todo_get", "todo_update", "todo_list", "todo_create"} {
+					if hasAdvertisedTool(snap.Tools, name) {
+						t.Fatalf("startup advertised %s", name)
+					}
+				}
+				for _, query := range []json.RawMessage{
+					json.RawMessage(`{"names":["todo_get","todo_update","todo_list","todo_create"]}`),
+					reviewLookup(t, true), reviewLookup(t, false),
+				} {
+					search := foldSearchRoute(ctx, query, false)
+					text, failed := foldResultText(t, search.answer)
+					var result struct{ Tools []foldNodeTool }
+					if failed || json.Unmarshal([]byte(text), &result) != nil {
+						t.Fatalf("review discovery: %s", text)
+					}
+					if restricted {
+						if len(result.Tools) != 0 {
+							t.Fatalf("unexpected tools: %s", text)
+						}
+					} else if len(result.Tools) != 2 || result.Tools[0].Name != "todo_get" || result.Tools[1].Name != "todo_update" ||
+						!strings.Contains(text, `"ask_valid"`) || !strings.Contains(text, `"ask_unknown"`) || !strings.Contains(text, `"ask_superseded"`) {
+						t.Errorf("missing review tools or arguments: %s", text)
+					}
+				}
+				for _, name := range []string{"todo_get", "todo_update"} {
+					args := map[string]string{"id": "todo_fixture"}
+					if name == "todo_update" {
+						args["ask_valid"] = "verified"
+					}
+					res, rpcErr := handle(ctx, "test", foldCallRequest(t, foldCallTool, map[string]any{"name": name, "arguments": args}))
+					if rpcErr != nil {
+						t.Fatalf("%s: %+v", name, rpcErr)
+					}
+					if text, failed := foldResultText(t, res); failed != restricted {
+						t.Errorf("%s: %s", name, text)
+					}
+				}
+				calls := node.callRequests()
+				if restricted {
+					if len(calls) != 0 {
+						t.Fatal("forwarded a withheld or denied operation")
+					}
+				} else if len(calls) != 2 || calls[0]["name"] != "todo_get" || calls[1]["name"] != "todo_update" ||
+					!strings.Contains(string(calls[1]["args"].(json.RawMessage)), `"ask_valid":"verified"`) {
+					t.Fatalf("review calls: %v", calls)
+				}
+			})
+		}
 	}
 }
 
@@ -593,7 +618,7 @@ func (c sotaTestClient) hasTaskPlan(id int, want bool) {
 	}
 }
 
-func TestSOTAPromotionStaysWithResolvedSession(t *testing.T) {
+func TestSOTAListStaysStaticAcrossResolvedSession(t *testing.T) {
 	t.Setenv("PERSONA_ASSISTANT", "1")
 	oldDial := dialNode
 	t.Cleanup(func() { dialNode = oldDial })
@@ -621,53 +646,65 @@ func TestSOTAPromotionStaysWithResolvedSession(t *testing.T) {
 		}
 	}
 	c := newSOTATestClient(t)
-	c.hasTaskPlan(1, false)
+	before := c.rawList(1)
 	c.request(2, "tools/call", sotaTaskPlanSearch)
-	c.listChanged()
-	c.hasTaskPlan(3, true)
+	// No list_changed notification: the search cannot expand the list.
+	afterSearch := c.rawList(3)
+	if string(afterSearch) != string(before) {
+		t.Fatalf("tools/list changed after search:\nbefore %s\nafter  %s", before, afterSearch)
+	}
 	close(moved)
-	c.listChanged()
-	c.hasTaskPlan(4, false)
-	c.request(5, "tools/call", sotaTaskPlanSearch)
-	c.listChanged()
-	c.hasTaskPlan(6, true)
+	// The watcher observes the rebound session; the advertised surface is unchanged, so no notification either.
+	afterRebind := c.rawList(4)
+	if string(afterRebind) != string(before) {
+		t.Fatalf("tools/list changed after session rebind:\nbefore %s\nafter  %s", before, afterRebind)
+	}
 }
 
-func TestSOTACancelledSearchLeavesPromotionUnchanged(t *testing.T) {
+// rawList returns the exact tools/list result bytes the client receives.
+func (c sotaTestClient) rawList(id int) []byte {
+	c.t.Helper()
+	c.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/list","params":{}}`, id))
+	var reply struct {
+		ID     int
+		Method string
+		Result json.RawMessage
+	}
+	if err := c.reader.Decode(&reply); err != nil || reply.ID != id || len(reply.Result) == 0 {
+		c.t.Fatalf("reply to tools/list %d: %+v (%v)", id, reply, err)
+	}
+	return reply.Result
+}
+
+// Every client search answers with the matches but keeps tools/list byte for byte, so the session reuses its cached
+// prompt prefix (#41245, generalizing the former Antigravity-only #36669 invariant).
+func TestSOTASearchNeverPromotesForAnyClient(t *testing.T) {
 	t.Setenv("PERSONA_ASSISTANT", "1")
-	oldDial, oldCleanup := dialNode, afterInflightCleanup
-	t.Cleanup(func() { dialNode, afterInflightCleanup = oldDial, oldCleanup })
-	started, cleaned := make(chan struct{}), make(chan struct{})
-	var calls atomic.Int32
-	dialNode = func(ctx context.Context, _ any) ([]byte, error) {
-		if calls.Add(1) == 2 {
-			close(started)
-			<-ctx.Done()
-			// The discovery reply was ready when the cancellation was handled.
-		}
-		return sotaSessionCatalog("", "main"), nil
+	for _, client := range []string{"antigravity", "antigravity-client", "claude-code", "codex", ""} {
+		t.Run("client="+client, func(t *testing.T) {
+			oldDial := dialNode
+			t.Cleanup(func() { dialNode = oldDial })
+			dialNode = func(context.Context, any) ([]byte, error) { return sotaSessionCatalog("", "main"), nil }
+			c := newSOTATestClient(t)
+			c.request(1, "initialize", fmt.Sprintf(`{"clientInfo":{"name":%q}}`, client))
+			before := c.rawList(2)
+			search := c.request(3, "tools/call", sotaTaskPlanSearch)
+			var hit struct {
+				Tools []sotaListedTool
+			}
+			if len(search.Result.Content) != 1 || json.Unmarshal([]byte(search.Result.Content[0].Text), &hit) != nil ||
+				len(hit.Tools) != 1 || hit.Tools[0].Name != "task_plan" || len(hit.Tools[0].InputSchema) == 0 {
+				t.Fatalf("search did not return task_plan with its schema: %+v", search.Result.Content)
+			}
+			if strings.Contains(search.Result.Content[0].Text, `"promoted"`) {
+				t.Fatalf("search reply carries a promoted field: %s", search.Result.Content[0].Text)
+			}
+			// A list_changed would be written right after the search reply, ahead of this reply.
+			after := c.rawList(4)
+			if string(after) != string(before) {
+				t.Fatalf("tools/list changed after a search:\nbefore %s\nafter  %s", before, after)
+			}
+			t.Logf("tools/list %d bytes before and after the search, identical", len(before))
+		})
 	}
-	afterInflightCleanup = func(key string) {
-		if key == "2" {
-			close(cleaned)
-		}
-	}
-	c := newSOTATestClient(t)
-	c.hasTaskPlan(1, false)
-	c.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":%s}`, sotaTaskPlanSearch))
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("search did not start")
-	}
-	c.send(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}`)
-	select {
-	case <-cleaned:
-	case <-time.After(2 * time.Second):
-		t.Fatal("cancelled search did not finish")
-	}
-	c.hasTaskPlan(3, false)
-	c.request(4, "tools/call", sotaTaskPlanSearch)
-	c.listChanged()
-	c.hasTaskPlan(5, true)
 }

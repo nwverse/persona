@@ -32,6 +32,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/maintenance"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
@@ -40,6 +41,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/spendcap"
+	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -64,6 +66,14 @@ type nodeStateStore interface {
 	NodeSessions(ctx context.Context, machine string) (map[string]db.NodeSession, error)
 }
 
+func (d *Devices) spoolDedupeStore() spoolDedupeStore {
+	if d != nil {
+		st, _ := d.opts.Store.(spoolDedupeStore)
+		return st
+	}
+	return nil
+}
+
 // Options are what Devices needs from the manager it runs in.
 type Options struct {
 	// Edition is the edition this manager was built as (update.Build.Edition; the zero value is the full build): the
@@ -73,7 +83,7 @@ type Options struct {
 	ProjectState func(devicewire.States) devicewire.States
 	// UsageOwners snapshots direction membership once per background write batch.
 	// Managers without the assistant never ask a node for session identities.
-	UsageOwners func(context.Context) (UsageOwnerLookup, error)
+	UsageOwners func(context.Context, map[string][]string) (UsageOwnerLookup, error)
 	// OnSessionUsage observes per-session coding-agent usage from live node usage notifications.
 	// byModel maps model name to token counts: when incremental is false, counts are cumulative
 	// across the node's rolling window for (machine, sessionID); when incremental is true, counts
@@ -93,6 +103,9 @@ type Options struct {
 	// NodeCalls are the manager's own calls to a node right after the hub's part of its connection (the launchers
 	// added in Persona, with their keys: the assistant holds those); nil: none.
 	NodeCalls func(ctx context.Context, machine string) []devicewire.NodeCall
+	// LocalLaunchers says whether machine has a launcher registered as the computer's own CLI: a node not yet sent it
+	// would run its shell launcher of the same name, so a call that runs a launcher waits for the catalog. nil: none.
+	LocalLaunchers func(ctx context.Context, machine string) bool
 	// DialRelay opens the hub's relay channel (devicewire.RelayPath) with query.
 	DialRelay func(ctx context.Context, query string) (Relay, error)
 	// Connected says whether the connection to the hub is up now (nil: always).
@@ -171,6 +184,20 @@ type Options struct {
 	// SpendCap overrides the global spending cap limiter used for Agent run
 	// admission and node usage accounting (nil uses spendcap.Default()).
 	SpendCap *spendcap.Limiter
+	// WriterEpoch returns the manager's current writer lease epoch (0 when unleased).
+	// Propagated on node.info handshakes and outbound RPC frames (W5-1 Hook #8).
+	WriterEpoch func() int64
+	// IsProbation reports whether the manager's current writer lease is in Stage-A handover probation.
+	IsProbation func() bool
+	// SideEffectGate fences outbound side-effecting node calls/notifications when the
+	// manager's writer lease is fenced, frozen, or in probation. Nil disables gating.
+	SideEffectGate *rpc.SideEffectGate
+	// OnStaleManagerEpoch is called when a node rejects an RPC with CodeStaleManagerEpoch.
+	OnStaleManagerEpoch func()
+	// StopLossSnapshot supplies the authoritative stop-loss snapshot included in state.load replies.
+	StopLossSnapshot func(ctx context.Context) (proto.StopLossSnapshot, error)
+	// StopLossCheck evaluates active stop-loss directives before replaying held messages or held starts.
+	StopLossCheck func(ctx context.Context, target stoploss.Target) stoploss.Decision
 }
 
 // Devices is every computer the manager carries.
@@ -195,17 +222,19 @@ type Devices struct {
 	ownMu   sync.Mutex
 	ownSaid string // the last trouble keeping the list said (ownMu)
 	// ownHeld: the list running is the own list, held as its own in manager.json (reported: States.OwnList).
-	ownHeld bool
-	ownWait time.Duration // ownListWait as New found it
+	ownHeld   bool
+	ownWait   time.Duration // ownListWait as New found it
+	noteStall time.Duration // for this instance only, set before any notes are queued
 	// ready is closed once the machines of the first config are made (the hub's, or the own list's: ownlist.go):
 	// nothing is reported before (an empty list would have the hub forget them). The hello's config is taken before
 	// BusUp reports, so the hub is reported its own list.
-	ready     chan struct{}
-	readyOnce sync.Once
-	ctx       context.Context
-	entries   []*Machine // hub.json's, in order
-	byID      map[string]*Machine
-	warm      *savedWarm // taken at start, for the machines when they come
+	ready       chan struct{}
+	readyOnce   sync.Once
+	ctx         context.Context
+	entries     []*Machine // hub.json's, in order
+	byID        map[string]*Machine
+	warm        *savedWarm    // taken at start, for the machines when they come
+	sessionsSeq atomic.Uint64 // monotonic version bumped on machine session/connection state changes
 
 	fleet fleet
 	// fleetUpdates: the automatic node updates waiting for their turn, one machine at a time (fleet_updates.go).
@@ -213,12 +242,14 @@ type Devices struct {
 	tailcat      tailcatDialer
 	engines      engineChoices
 	// clipboard: the machines the user turned clipboard sharing on for (clipboard.go).
-	clipboard clipboardSwitches
+	clipboard machineSwitches
 	// fileTransfer: the machines the user turned file transfer on for (transfer_settings.go).
-	fileTransfer fileTransferSwitches
+	fileTransfer machineSwitches
 	// orcaChats: the machines the user turned "Start new Agents as Orca chats" on for (orca_chat_starts.go).
-	orcaChats       orcaChatSwitches
+	orcaChats       machineSwitches
 	links           linkSet
+	revoked         revokedBook      // compromised-node revocation blacklist (revoke.go)
+	centerStreams   centerStreamBook // active center-relayed node streams (relay.go, revoke.go)
 	shareSecretOnce sync.Once
 	shareSecret     *secretkey.Box
 	stopping        atomic.Bool
@@ -245,6 +276,12 @@ type Devices struct {
 	desktopsRep desktopsReporter
 	ringMu      sync.Mutex
 	ring        chan struct{}
+
+	// usageTaskCache holds short-TTL read-only task-outcome and coverage replies
+	// with singleflight coalescing (usage_task_cache.go). Checked only after
+	// usageTaskOutcomesEnabled succeeds.
+	usageTaskCache usageTaskCache
+	tidy           maintenance.Gate
 
 	packages nodePackages // the node builds for the machines' platforms (packages.go)
 	switches linkSwitches // the switches of ssh computers to Persona Link (link_switch.go)
@@ -386,6 +423,7 @@ func (d *Devices) Configure(cfg devicewire.Config) {
 	wasMember := d.cfg.Mesh != nil && d.cfg.Mesh.Member
 	old := d.cfg
 	d.cfg, d.got = cfg, true
+	revChanged, revAny := d.swapRevokedSetsLocked(cfg.RevokedMachines, cfg.RevokedNodeUIDs)
 	ctx := d.ctx
 	if d.cfgChanged != nil {
 		close(d.cfgChanged)
@@ -394,6 +432,7 @@ func (d *Devices) Configure(cfg devicewire.Config) {
 	d.mu.Unlock()
 	d.keepOwnListLocked() // in manager.json, for a start without the hub (ownlist.go)
 	d.ownMu.Unlock()
+	d.finishRevokedConfig(revChanged, revAny)
 	if first {
 		close(d.gotCh) // Run starts them, if it is not running yet
 	}
@@ -560,6 +599,9 @@ func (d *Devices) startMachines(ctx context.Context) {
 	}
 	d.entries = keep
 	d.mu.Unlock()
+	if len(started) > 0 || len(gone) > 0 || len(replaced) > 0 {
+		d.bumpSessionsSeq()
+	}
 	d.netCutBeforeStop(gone, replaced)
 	for _, m := range gone {
 		d.logf("[%s] no longer in the list: let go", m.cfg.ID)
@@ -737,6 +779,7 @@ func (d *Devices) BusUp() {
 		list := slices.Clone(m.sessions)
 		has := m.online || m.warmLocked(time.Now()) || len(list) > 0
 		unknown := list == nil && !m.sessionsListed
+		complete := m.currentConnectionListCompleteLocked(time.Now())
 		m.mu.Unlock()
 		if unknown {
 			// No snapshot has arrived on the current connection: nil is unknown, not an empty snapshot.
@@ -747,7 +790,7 @@ func (d *Devices) BusUp() {
 			if list == nil {
 				list = []proto.Session{}
 			}
-			d.forward(m.cfg.ID, "sessions.changed", map[string]any{"sessions": list})
+			d.forward(m.cfg.ID, "sessions.changed", sessionEventPayload(list, complete))
 		}
 	}
 }
@@ -779,6 +822,20 @@ func (d *Devices) forward(machine, event string, params any) {
 	}
 }
 
+// Keep admission refusals distinct from a timeout after the RPC began.
+// Both the hub relay and direct manager calls pass these checkpoints.
+func markNodePreflight(method string, invoked *bool, result *error) {
+	if !*invoked && *result != nil && assistantwire.TracksSessionWrite(method) {
+		if re, ok := errors.AsType[*rpc.Error](*result); ok {
+			switch re.Code {
+			case devicewire.CodeHeld, codeHeldAhead, codeHeldFull:
+				return // Preserve the queue's explicit acceptance or refusal.
+			}
+		}
+		*result = rpc.NotSent(*result)
+	}
+}
+
 // Call is devices.call: a call to a machine's node, coded for the hub (no_device, machine_offline, node_closed;
 // the node's own coded errors as they are; held for a session.send that may be, held.go). A read of a computer being
 // updated says so instead of waiting (deploy_reads.go).
@@ -789,13 +846,15 @@ func (d *Devices) Call(ctx context.Context, p devicewire.NodeCall) (json.RawMess
 	}
 	out, err := d.callNode(ctx, p)
 	if err = settle(err); err != nil {
-		return nil, wireError(err)
+		return nil, buswire.EncodeDispatchError(err, wireError(err))
 	}
 	return out, nil
 }
 
 // callNode is Call with its errors as they are: a held message's delivery tells what wrote nothing apart (held.go).
-func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.RawMessage, error) {
+func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.RawMessage, resultErr error) {
+	invoked := false
+	defer markNodePreflight(p.Method, &invoked, &resultErr)
 	if strings.HasPrefix(p.Method, "terminal.output.") {
 		return nil, errReservedTerminalOutput
 	}
@@ -868,6 +927,12 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 			ctx = context.WithValue(ctx, ownerControlKey{}, p.Method)
 		}
 	}
+	if carriesContentTaint(p.Method) {
+		var err error
+		if params, err = sanitizeContentTaintParams(p, params); err != nil {
+			return nil, err
+		}
+	}
 	if refusesHandoff(p.Method, params) {
 		return nil, errHandoffRefused
 	}
@@ -887,6 +952,12 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 		d.observeCreationCall(p, nil, nil, preparation, prepareErr)
 		return nil, prepareErr
 	}
+	if carriesContentTaint(p.Method) {
+		var err error
+		if params, err = sanitizeContentTaintParams(p, params); err != nil {
+			return nil, err
+		}
+	}
 	if refusesHandoff(p.Method, params) { // and on what actually goes (prepareShareCall re-marshals it)
 		return nil, errHandoffRefused
 	}
@@ -901,7 +972,6 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	var out json.RawMessage
 	var err error
 	var routeMeta routeWriteMeta
-	invoked := false
 	if p.Method == "session.items" && isBackfillItemsParams(params) {
 		release, acqErr := d.acquireBackfillRead(ctx, m)
 		if acqErr != nil {
@@ -952,13 +1022,11 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	if err != nil {
 		return nil, err
 	}
+	d.observeQuotaCheck(p.Method, out)
 	if p.Method == "sessions.list" { // the hub had the node list them again (its agent filters): the manager's list
-		var list struct {
-			Sessions   []proto.Session `json:"sessions"`
-			Incomplete bool            `json:"incomplete"`
-		}
-		if json.Unmarshal(out, &list) == nil && list.Sessions != nil {
-			sessions, accepted := m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, !list.Incomplete, true)
+		var list devicewire.SessionsListReply
+		if json.Unmarshal(out, &list) == nil && list.SessionsPresent {
+			sessions, accepted := m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, list.Complete(), true)
 			if accepted && m.hasRouteLeaseAnnotations() {
 				if raw, merr := json.Marshal(map[string]any{"sessions": sessions}); merr == nil {
 					out = raw
@@ -1012,8 +1080,8 @@ func wireError(err error) error {
 		return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 	case errors.Is(err, rpc.ErrNotSent):
 		switch {
-		case errors.Is(err, context.DeadlineExceeded):
-			return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
+		case apierr.NodeCode(err) == "timeout":
+			return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error(), Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}
 		case errors.Is(err, context.Canceled):
 			return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 		case errors.Is(err, errOffline), errors.Is(err, rpc.ErrClosed), isTransportError(err):
@@ -1023,13 +1091,9 @@ func wireError(err error) error {
 		return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 	case errors.Is(err, errOffline), errors.Is(err, rpc.ErrClosed): // closed before it went out
 		return &rpc.Error{Code: devicewire.CodeMachineOffline, Message: err.Error()}
-	case errors.Is(err, context.DeadlineExceeded):
+	case apierr.NodeCode(err) == "timeout":
 		return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
 	case isTransportError(err):
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
-		}
 		// Any raw transport write/stream failure not marked ErrNotSent may have partially reached the node.
 		return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 	}
@@ -1104,13 +1168,21 @@ func (d *Devices) summaryOf(m *Machine) Summary {
 	m.mu.Lock()
 	s := Summary{ID: m.cfg.ID, Name: m.name(), Kind: m.cfg.Kind, SSHHost: m.cfg.SSHHost, Home: m.info.Home,
 		HomeReal: m.info.HomeReal, DataDir: m.info.DataDir, Executable: m.info.Executable,
-		Online:         m.online || m.warmLocked(time.Now()),
-		RepoAdapters:   m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.RepoAdapters),
-		TodoCreationID: m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.TodoCreationID),
-		GoalSync:       m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.GoalSync)}
+		Online:              m.online || m.warmLocked(time.Now()),
+		RepoAdapters:        m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.RepoAdapters),
+		TodoCreationID:      m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.TodoCreationID),
+		BoundaryConstraints: m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.BoundaryConstraints),
+		GoalSync:            m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.GoalSync)}
+	s.StatusTimedOut = !s.Online && proto.MachineStatusTimedOut(m.err)
 	m.mu.Unlock()
 	s.Reachable = m.reachable()
+	s.HubOwn = d.hubOwn(m)
 	return s
+}
+
+// hubOwn: one of m's paths is a local entry (Summary.HubOwn).
+func (d *Devices) hubOwn(m *Machine) bool {
+	return slices.ContainsFunc(d.pathsOf(m), func(p *nodePath) bool { return p.via == "local" })
 }
 
 // Summary is List's entry for the machine id names (an entry another one absorbed: that one's), false when List has
@@ -1192,15 +1264,12 @@ func (d *Devices) Relist(ctx context.Context, id string) error {
 	if m == nil {
 		return ErrNoMachine
 	}
-	var list struct {
-		Sessions   []proto.Session `json:"sessions"`
-		Incomplete bool            `json:"incomplete"`
-	}
+	var list devicewire.SessionsListReply
 	snapshot := new(sessionSnapshot)
 	if err := m.callWithSnapshot(ctx, "sessions.list", json.RawMessage(`{}`), &list, snapshot); err != nil {
 		return err
 	}
-	m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, !list.Incomplete, true)
+	m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, list.Complete(), true)
 	return nil
 }
 
@@ -1212,11 +1281,18 @@ type Summary struct {
 	// Executable is the file its node runs from (proto.NodeInfo.Executable), as the node.info its connection began with
 	// said: the same for as long as that connection lasts. "" from a node that does not say. The assistant names it to
 	// the Agents there without asking the node again (assistant/task_handoff.go, nodeExecutable).
-	Executable        string
-	Online, Reachable bool
-	RepoAdapters      bool // the online node advertised a local repository adapter
-	TodoCreationID    bool
-	GoalSync          bool
+	Executable          string
+	Online, Reachable   bool
+	StatusTimedOut      bool
+	RepoAdapters        bool // the online node advertised a local repository adapter
+	TodoCreationID      bool
+	BoundaryConstraints bool
+	GoalSync            bool
+	// HubOwn: one of the computer's paths is a local entry, so it is the hub's own computer, whatever kind the entry
+	// it is listed under has. A link entry whose node reports the local node's machine_uid is merged into the same
+	// computer ("Multiple paths to one computer", docs/server/mesh.md), and is listed under its kind when hub.json
+	// names it first (#36529).
+	HubOwn bool
 }
 
 // Shown is how a machine's sessions are shown now, for a reader that takes them as the computer's word (the assistant's
@@ -1224,8 +1300,11 @@ type Summary struct {
 // given on this connection is not known, as report has it). Until: until when the machine is shown as before while
 // its node is away (the reconnect grace, a warm start after a restart, a resident's reload); zero when it is not.
 type Shown struct {
-	Listed bool
-	Until  time.Time
+	// Generation is an opaque, process-local identity. It changes when a
+	// new connection takes over even if the wall clock has not advanced.
+	Generation *byte `json:"-"`
+	Listed     bool
+	Until      time.Time
 }
 
 // Shown is machine id's Shown; false when there is no such machine.
@@ -1237,7 +1316,7 @@ func (d *Devices) Shown(id string) (Shown, bool) {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := Shown{Listed: m.sessions != nil || m.sessionsListed}
+	s := Shown{Listed: m.sessions != nil || m.sessionsListed, Generation: m.sessionGeneration}
 	if m.warmLocked(now) {
 		s.Until = m.warmUntil
 	}
@@ -1255,18 +1334,9 @@ func (d *Devices) CurrentConnectionListed(id string) bool {
 	if m == nil {
 		return false
 	}
-	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.peer == nil || !m.online || !m.sessionsListed || now.Before(m.warmUntil) || now.Before(m.reloadUntil) {
-		return false
-	}
-	select {
-	case <-m.peer.Done():
-		return false
-	default:
-		return true
-	}
+	return m.currentConnectionListedLocked(time.Now())
 }
 
 // CurrentConnectionListComplete reports whether id has a live node connection
@@ -1282,8 +1352,38 @@ func (d *Devices) CurrentConnectionListComplete(id string) bool {
 	return m.currentConnectionListCompleteLocked(time.Now())
 }
 
+// CurrentConnectionState reports whether id exists in d, whether its current live
+// connection outside warm/reload grace has completed at least one sessions.list, and
+// whether its latest accepted session list is complete, using one lock acquisition
+// without cloning sessions.
+func (d *Devices) CurrentConnectionState(id string) (found, listed, complete bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return false, false, false
+	}
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return true, m.currentConnectionListedLocked(now), m.currentConnectionListCompleteLocked(now)
+}
+
 // Has reports whether id is one of the machines (an entry another one absorbed included).
 func (d *Devices) Has(id string) bool { return d.machineByID(id) != nil }
+
+// FleetSessionsVersion returns a monotonic version counter advanced whenever any
+// machine's session list, revisions, or connection completeness state changes.
+func (d *Devices) FleetSessionsVersion() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.sessionsSeq.Load() + 1
+}
+
+func (d *Devices) bumpSessionsSeq() {
+	if d != nil {
+		d.sessionsSeq.Add(1)
+	}
+}
 
 // NodeAnnounced reports whether machine id's node is connected and announced capability in its handshake, never
 // assumed for an older node: the assistant checks secret_env before it shows a hand-off card.
@@ -1300,7 +1400,9 @@ func (d *Devices) NodeAnnounced(id, capability string) bool {
 
 // CallNode is a call to a machine's node from the manager itself (the assistant's device.call): errors as the
 // hub's were (apierr.ErrOffline, rpc.ErrClosed, the node's *rpc.Error).
-func (d *Devices) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
+func (d *Devices) CallNode(ctx context.Context, id, method string, params json.RawMessage) (_ json.RawMessage, resultErr error) {
+	invoked := false
+	defer markNodePreflight(method, &invoked, &resultErr)
 	if strings.HasPrefix(method, "terminal.output.") {
 		return nil, errReservedTerminalOutput
 	}
@@ -1330,6 +1432,12 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 			ctx = context.WithValue(ctx, ownerControlKey{}, method)
 		}
 	}
+	if carriesContentTaint(method) {
+		var err error
+		if params, err = sanitizeContentTaintParams(devicewire.NodeCall{Method: method, ContentTaintAttested: true}, params); err != nil {
+			return nil, err
+		}
+	}
 	var languageErr error
 	params, languageErr = d.promptLanguageParams(method, params)
 	if languageErr != nil {
@@ -1339,11 +1447,12 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	var sharePrep string
 	if devicewire.IsSessionStart(method) && d.NodeAnnounced(m.cfg.ID, nodeproto.TodoCreationID) {
 		nc := devicewire.NodeCall{
-			MachineID:           m.cfg.ID,
-			Method:              method,
-			Params:              params,
-			Caller:              &devicewire.Caller{Kind: devicewire.CallerKindSystem},
-			AllowTodoCreationID: true,
+			MachineID:            m.cfg.ID,
+			Method:               method,
+			Params:               params,
+			Caller:               &devicewire.Caller{Kind: devicewire.CallerKindSystem},
+			AllowTodoCreationID:  true,
+			ContentTaintAttested: true,
 		}
 		if del, ok := devicewire.ShareDelegationOf(ctx); ok &&
 			d.shareDB() != nil && d.opts.Hub != nil &&
@@ -1395,6 +1504,7 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	d.handedTrace(m.cfg.ID, handedTP)
 	var out json.RawMessage
 	_, routeMeta, err := m.callWithSessionLane(ctx, method, params, func(callParams json.RawMessage) error {
+		invoked = true
 		out = nil
 		return m.call(ctx, method, callParams, &out)
 	})
@@ -1410,10 +1520,22 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	if record {
 		m.recordModeSet(actor, sid, from, to, out)
 	}
+	d.observeQuotaCheck(method, out)
 	if method == "node.doctor" || method == "node.doctor.fix" {
 		out = m.enrichDoctor(ctx, method, params, out)
 	}
 	return out, nil
+}
+
+// Both a direct check and one relayed by the hub can publish a new snapshot on this manager's node.
+func (d *Devices) observeQuotaCheck(method string, out json.RawMessage) {
+	if method != assistantwire.DeviceLaunchersCheck {
+		return
+	}
+	var check proto.LauncherCheck
+	if json.Unmarshal(out, &check) == nil && check.QuotaRefreshed {
+		d.usageWin.invalidateQuota()
+	}
 }
 
 // ErrNoMachine: no machine has the id.
@@ -1448,6 +1570,46 @@ func (d *Devices) Sessions(id string) ([]proto.Session, bool) {
 	return m.sessionList(), true
 }
 
+// SessionDeltaSince returns the merged SessionDelta since sinceRev for machine id; false when no such machine exists.
+func (d *Devices) SessionDeltaSince(id string, sinceRev uint64) (SessionDelta, bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return NewFullSessionDelta(0), false
+	}
+	return m.sessionDeltaSince(sinceRev), true
+}
+
+// SessionDeltaUntil returns the merged SessionDelta from sinceRev+1 through untilRev. A zero untilRev reads the current
+// revision. It lets a projection consume exactly the delta of the list snapshot captured when its event arrived.
+func (d *Devices) SessionDeltaUntil(id string, sinceRev, untilRev uint64) (SessionDelta, bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return NewFullSessionDelta(0), false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if untilRev == 0 {
+		untilRev = m.deltaRevision
+	}
+	return m.sessionDeltaBetweenLocked(sinceRev, untilRev), true
+}
+
+// SessionListSnapshotState reads the list, connection identity and delta revision under one machine lock. The list is
+// copied into a new slice, so the caller can bind a projection to exactly this event snapshot.
+func (d *Devices) SessionListSnapshotState(id string) (list []proto.Session, found, listed, complete bool, connectedAt time.Time, generation *byte, deltaRevision uint64) {
+	m := d.machineByID(id)
+	if m == nil {
+		return nil, false, false, false, time.Time{}, nil, 0
+	}
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	list = append([]proto.Session(nil), m.sessions...)
+	listed = m.currentConnectionListedLocked(now)
+	complete = listed && m.initialListDone && m.sessionsComplete
+	return list, true, listed, complete, m.connectedAt, m.sessionGeneration, m.deltaRevision
+}
+
 // SessionsSnapshot returns machine id's sessions together with whether that exact snapshot
 // is complete enough to prune absent state marks, read under the same machine lock.
 func (d *Devices) SessionsSnapshot(id string) ([]proto.Session, bool, bool) {
@@ -1479,6 +1641,18 @@ func (d *Devices) AppendSessionsSnapshot(dst []proto.Session, id string) ([]prot
 	}
 	list, complete := m.appendSessionListSnapshot(dst, time.Now())
 	return list, true, complete
+}
+
+// AppendSessionsSnapshotState appends machine id's sessions to dst and returns whether that exact
+// snapshot was supplied by the current live connection outside warm/reload grace (listed) and
+// whether it is complete enough to prune absent state marks (complete), read under one machine lock.
+func (d *Devices) AppendSessionsSnapshotState(dst []proto.Session, id string) ([]proto.Session, bool, bool, bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return dst, false, false, false
+	}
+	list, listed, complete := m.appendSessionListState(dst, time.Now())
+	return list, true, listed, complete
 }
 
 // SessionsWhere are those of a machine's sessions keep accepts, copied out without the rest; false when there is no

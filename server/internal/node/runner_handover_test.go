@@ -52,7 +52,7 @@ func residentFixture(t *testing.T, dataDir, version string) *cliFixture {
 	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	f.n.updater = nodeupdate.NewForTest(version, exe, func(string) {}, nodeupdate.Options{Supervised: true})
+	f.n.SetUpdater(nodeupdate.NewForTest(version, exe, func(string) {}, nodeupdate.Options{Supervised: true}))
 	return f
 }
 
@@ -210,7 +210,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 	if err := runnerHandoverConfirmable("v2"); !errors.Is(err, errRunnerHandoverIncomplete) {
 		t.Fatalf("confirmable before the takeover: %v", err)
 	}
-	if _, err := bf.n.handleUpdate(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); !errors.Is(err, errRunnerHandoverIncomplete) {
+	if _, err := bf.n.updateSvc.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); !errors.Is(err, errRunnerHandoverIncomplete) {
 		t.Fatalf("node.update.confirm before the takeover: %v", err)
 	}
 	bf.n.installRunnerAdoptions()
@@ -256,7 +256,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 		return strings.Count(fileText(t, filepath.Join(cliDir, "stdin.jsonl")), `"type":"user"`) >= 3
 	})
 	cliWait(t, "B's own turn answered", func() bool { return deltaHellos(bf) >= 2 })
-	if _, err := bf.n.handleUpdate(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); err != nil {
+	if _, err := bf.n.updateSvc.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); err != nil {
 		t.Fatalf("node.update.confirm after the takeover: %v", err)
 	}
 	if _, err := os.Stat(runnerTxPath(dir)); !errors.Is(err, os.ErrNotExist) {
@@ -530,7 +530,7 @@ func TestRunnerHandoverNodeProcessA(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "a.done"), []byte(id), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	os.Exit(0)
+	exitNodeTest(0)
 }
 
 // Node A and node B are separate processes of the test binary, the runner a third one: A's process ends after its hot

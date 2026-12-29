@@ -20,6 +20,32 @@ from pr_watch_verify import verify
 
 TEST_FIX_TITLE = re.compile(r"^(?:test|fix)(?:\([^)]*\))?:\s+", re.I)
 TEST_PARTS = {"test", "tests", "testdata", "fixtures", "__tests__", "e2e"}
+TEST_FILE_SUFFIXES = (
+    "_test.go", "_test.py",
+    ".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".test.mjs", ".test.cjs", ".node-test.mjs",
+    ".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx",
+)
+CONFLICT_MARKER = re.compile(r"^(?:<{7}(?: |\r?$)|\|{7}(?: |\r?$)|={7}[ \t]*\r?$|>{7}(?: |\r?$))", re.M)
+NO_HOOKS = ("-c", "core.hooksPath=" + os.devnull)
+NO_SIGN = ("-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", "-c", "merge.verifySignatures=false")
+
+
+def _is_test_input_path(path):
+    name = Path(path).name
+    if (name.startswith("test_") and name.endswith(".py")) or name.endswith(TEST_FILE_SUFFIXES):
+        return True
+    return any(part.lower() in TEST_PARTS for part in Path(path).parts[:-1])
+
+
+def _changed_test_files(pr, worktree):
+    output = checked(["git", "diff", "--name-only", "--no-renames", "-z",
+                      pr["baseRefOid"] + "..." + pr["headRefOid"]], cwd=worktree)
+    return [path for path in output.split("\0") if path and _is_test_input_path(path)]
+
+
+def has_conflict_markers(text):
+    """Whether text contains an unresolved Git merge conflict marker line."""
+    return bool(CONFLICT_MARKER.search(text))
 
 
 def privacy_scanner_environment(worktree):
@@ -72,18 +98,17 @@ def failure_test_ids(text):
     return ids
 
 
-def main_failure_comparison(repo, pr, worktree, failure, timeout=600, git_root=None, command=None, failures=None, environ=None):
+def main_failure_comparison(repo, pr, worktree, failure, timeout=600, git_root=None, command=None, failures=None, environ=None, _checked_tests=False):
     """Rerun every failed lane independently before calling anything base-owned."""
+    if not _checked_tests and _changed_test_files(pr, worktree):
+        return {"reproduced": False, "reason": "The PR changes test inputs, so a same-named main failure is not enough for base attribution."}
     if failures:
-        changed_tests = checked(["git", "diff", "--name-only", "--no-renames", pr["baseRefOid"] + "..." + pr["headRefOid"],
-                                 "--", "*_test.go", "*_test.py", "*.test.ts", "*.test.tsx"], cwd=worktree).splitlines()
-        if changed_tests:
-            return {"reproduced": False, "reason": "The PR changes test inputs, so a same-named main failure is not enough for base attribution."}
         evidence = []
         for item in failures:
             try:
                 result = main_failure_comparison(repo, pr, worktree, item["output"], timeout=timeout,
-                                                 git_root=git_root, command=item["command"], environ=environ)
+                                                 git_root=git_root, command=item["command"], environ=environ,
+                                                 _checked_tests=True)
             except WatchError as error:
                 result = {"reproduced": False, "reason": str(error), "command": item["command"]}
             evidence.append(result)
@@ -97,7 +122,7 @@ def main_failure_comparison(repo, pr, worktree, failure, timeout=600, git_root=N
                    (pr["baseRefOid"] if argument == pr["headRefOid"] else argument)
                    for argument in command]
         try:
-            checked(["git", "worktree", "add", "--detach", str(base_worktree), pr["baseRefOid"]], cwd=git_root or worktree, timeout=180)
+            checked(["git", *NO_HOOKS, "worktree", "add", "--detach", str(base_worktree), pr["baseRefOid"]], cwd=git_root or worktree, timeout=180)
             with (nullcontext(environ) if environ is not None else temporary_verification_env()) as active_env:
                 result = run(command, cwd=base_worktree, timeout=timeout, environ=active_env)
             output = result.stdout + "\n" + result.stderr
@@ -110,10 +135,6 @@ def main_failure_comparison(repo, pr, worktree, failure, timeout=600, git_root=N
         finally:
             run(["git", "worktree", "remove", "--force", str(base_worktree)], cwd=git_root or worktree, timeout=90)
     base_worktree = Path(str(worktree) + "-base-check")
-    changed_tests = checked(["git", "diff", "--name-only", "--no-renames", pr["baseRefOid"] + "..." + pr["headRefOid"],
-                             "--", "*_test.go", "*_test.py", "*.test.ts", "*.test.tsx"], cwd=worktree).splitlines()
-    if changed_tests:
-        return {"reproduced": False, "reason": "The PR changes test inputs, so a same-named main failure is not enough for base attribution."}
     names = failed_test_names(failure)
     grouped = failed_go_tests(worktree, failure)
     packages = sorted(grouped)
@@ -121,7 +142,7 @@ def main_failure_comparison(repo, pr, worktree, failure, timeout=600, git_root=N
         return {"reproduced": False, "reason": "No package-qualified isolated Go failure was available for a clean-main comparison."}
     base_worktree = Path(str(worktree) + "-base-check")
     try:
-        checked(["git", "worktree", "add", "--detach", str(base_worktree), pr["baseRefOid"]], cwd=git_root or worktree, timeout=180)
+        checked(["git", *NO_HOOKS, "worktree", "add", "--detach", str(base_worktree), pr["baseRefOid"]], cwd=git_root or worktree, timeout=180)
         failures = []
         with (nullcontext(environ) if environ is not None else temporary_verification_env()) as active_env:
             for package in packages:
@@ -184,7 +205,7 @@ def merge_base_in_isolation(pr, worktree, base, repair_config=None, before_confl
         return False
     identity = ["-c", "user.name=" + checked(["git", "config", "user.name"], cwd=worktree).strip(),
                 "-c", "user.email=" + checked(["git", "config", "user.email"], cwd=worktree).strip()]
-    result = run(["git"] + identity + ["merge", "--no-ff", "--no-edit", main], cwd=worktree, timeout=180)
+    result = run(["git", *identity, *NO_HOOKS, *NO_SIGN, "merge", "--no-ff", "--no-edit", "--no-verify", "--no-gpg-sign", main], cwd=worktree, timeout=180)
     if not result.returncode:
         return True
     error = WatchError("cannot merge current main automatically: " + bounded(result.stderr or result.stdout, 2000))
@@ -205,7 +226,7 @@ def merge_base_in_isolation(pr, worktree, base, repair_config=None, before_confl
     except WatchError:
         # Only an unfinished merge may be aborted. A committed repair returns
         # normally and is never reset by the error cleanup path.
-        run(["git", "merge", "--abort"], cwd=worktree, timeout=90)
+        run(["git", *NO_HOOKS, "merge", "--abort"], cwd=worktree, timeout=90)
         raise
 
 
@@ -226,7 +247,7 @@ def push_updated_head(repo, pr, worktree, updated_head):
     checked(fetch_branch(pr["headRefName"]), cwd=worktree, timeout=180)
     if checked(["git", "rev-parse", "FETCH_HEAD"], cwd=worktree).strip() != pr["headRefOid"]:
         raise WatchError("PR head moved before merging main; nothing was pushed")
-    checked(["git", "push", "origin", "HEAD:refs/heads/" + pr["headRefName"]], cwd=worktree, timeout=180)
+    checked(["git", "push", "--no-verify", "origin", "HEAD:refs/heads/" + pr["headRefName"]], cwd=worktree, timeout=180)
 
 
 def repair_worker_home():
@@ -313,7 +334,7 @@ def repair_merge_conflict(repo, pr, worktree, base, config):
         # unmerged index. Recreate that exact merge in the disposable clone.
         identity = ["-c", "user.name=" + checked(["git", "config", "user.name"], cwd=worktree).strip(),
                     "-c", "user.email=" + checked(["git", "config", "user.email"], cwd=worktree).strip()]
-        reproduced = run(["git"] + identity + ["merge", "--no-ff", "--no-edit", base], cwd=isolated, timeout=180)
+        reproduced = run(["git", *identity, *NO_HOOKS, *NO_SIGN, "merge", "--no-ff", "--no-edit", "--no-verify", "--no-gpg-sign", base], cwd=isolated, timeout=180)
         if reproduced.returncode == 0 or unmerged_paths(isolated) != paths:
             raise WatchError("the isolated clone did not reproduce the original merge conflicts")
         merge_state(isolated, pr, base)
@@ -367,7 +388,7 @@ def repair_merge_conflict(repo, pr, worktree, base, config):
                 if not source.is_file() or source.is_symlink():
                     raise WatchError("conflict workspace contains an unsupported file type")
                 text = source.read_text(errors="replace")
-                if "<<<<<<<" in text or "=======" in text and ">>>>>>>" in text:
+                if has_conflict_markers(text):
                     raise WatchError("conflict worker left unresolved conflict markers")
             if not source.exists():
                 if originals[path] is None:
@@ -386,7 +407,7 @@ def repair_merge_conflict(repo, pr, worktree, base, config):
             if not Path(isolated, safe_checkout_path(path)).exists():
                 continue
             text = Path(isolated, safe_checkout_path(path)).read_text(errors="replace")
-            if "<<<<<<<" in text or "=======" in text and ">>>>>>>" in text:
+            if has_conflict_markers(text):
                 raise WatchError("conflict worker left unresolved conflict markers")
         untracked = [path for path in checked(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=isolated).split("\0")
                      if path and not (Path(isolated, path) == Path(edits) or Path(edits) in Path(isolated, path).parents)]
@@ -460,7 +481,7 @@ def repair_merge_conflict(repo, pr, worktree, base, config):
             checked(["python3", "-I", str(Path(__file__).resolve().parents[2] / "scripts" / "privacy_check.py"),
                      "--staged", "--commit-msg", str(message_path)], cwd=worktree, timeout=180,
                     environ=privacy_scanner_environment(worktree))
-            checked(["git"] + identity + ["commit", "-F", str(message_path)], cwd=worktree, timeout=180)
+            checked(["git", *identity, *NO_HOOKS, *NO_SIGN, "commit", "--no-verify", "--no-gpg-sign", "-F", str(message_path)], cwd=worktree, timeout=180)
         finally:
             message_path.unlink(missing_ok=True)
         return checked(["git", "rev-parse", "HEAD"], cwd=worktree).strip()
@@ -753,7 +774,7 @@ def commit_and_push_repair(repo, pr, worktree, base, failure, verify_config=None
         identity = ["-c", "user.name=" + checked(["git", "config", "user.name"], cwd=worktree).strip(),
                 "-c", "user.email=" + checked(["git", "config", "user.email"], cwd=worktree).strip()]
         if checked(["git", "diff", "--cached", "--stat"], cwd=worktree).strip():
-            checked(["git"] + identity + ["commit", "-F", str(message_path)], cwd=worktree)
+            checked(["git", *identity, *NO_HOOKS, *NO_SIGN, "commit", "--no-verify", "--no-gpg-sign", "-F", str(message_path)], cwd=worktree)
     finally:
         message_path.unlink(missing_ok=True)
     repaired_pr = dict(pr, headRefOid=checked(["git", "rev-parse", "HEAD"], cwd=worktree).strip())
@@ -794,7 +815,7 @@ def commit_and_push_repair(repo, pr, worktree, base, failure, verify_config=None
             raise WatchError("cannot open a continuation PR without an issue link")
         result = run(["git", "ls-remote", "origin", "refs/heads/" + branch], cwd=worktree, timeout=60)
         if result.returncode == 0 and not result.stdout.strip():
-            checked(["git", "push", "origin", "HEAD:refs/heads/" + branch], cwd=worktree, timeout=180)
+            checked(["git", "push", "--no-verify", "origin", "HEAD:refs/heads/" + branch], cwd=worktree, timeout=180)
         elif result.returncode:
             raise WatchError("cannot verify continuation branch before publishing: " + bounded(result.stderr, 800))
         elif result.stdout.strip():
@@ -808,8 +829,7 @@ def commit_and_push_repair(repo, pr, worktree, base, failure, verify_config=None
             raise WatchError("contributor branch is absent; refusing to recreate it without an unchanged-head guarantee")
         if remote_output.split()[0] != pr["headRefOid"]:
             raise WatchError("PR head moved before the repair push; nothing was pushed")
-            raise WatchError("PR head moved before the repair push; nothing was pushed")
-        checked(["git", "push", "origin", "HEAD:refs/heads/" + branch], cwd=worktree, timeout=180)
+        checked(["git", "push", "--no-verify", "origin", "HEAD:refs/heads/" + branch], cwd=worktree, timeout=180)
     if pr.get("isCrossRepository"):
         # The link line is part of this repository's own contribution rules; a repository that requires none opens the
         # continuation without it, since there is no issue to name.

@@ -1,13 +1,12 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/procinfo"
 )
 
-// alive says whether the process behind a pid file this user's claude or a compatible CLI wrote still runs. A pid now held by
-// another user's process is a reused one, not the program that wrote the file (#2141). The cost: a claude run as
-// another user that still writes into this user's home (`sudo claude`, sudo keeping HOME on macOS) counts as gone.
+// alive says whether the process behind a pid file this user's claude or a compatible CLI wrote still runs.
 func alive(pid int) bool { return osproc.AliveMine(pid) }
 
 // parentPID is pid's parent process.
@@ -16,6 +15,14 @@ func parentPID(pid int) (int, error) { return procinfo.Parent(pid) }
 // procStartMark is when pid started ("" where the system does not tell, or the process is gone): procinfo.StartMark.
 func procStartMark(pid int) string { return procinfo.StartMark(pid) }
 
-// procStartMarkOf is procStartMark where a check on an assistant's pid reads it (localAssistantRoots); tests replace it
-// to stand for a pid the system gave to another process.
+// procStartMarkOf is procStartMark where checks read it; tests replace it to simulate pid reuse.
 var procStartMarkOf = procStartMark
+
+// claudeFileStart is the start a sessions/<pid>.json's procStart stands for on this platform.
+func claudeFileStart(procStart string) string { return hostproc.ClaudeFileStart(procStart) }
+
+// procGone says pid is surely no longer the process seen with start.
+func procGone(pid int, start string) bool { return hostproc.ProcGone(pid, start) }
+
+// runningPIDs lists running pids from /proc on Linux (nil elsewhere); tests swap it to say who runs.
+var runningPIDs = hostproc.RunningPIDs

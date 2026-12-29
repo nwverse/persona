@@ -102,20 +102,22 @@ func deferred(ctx context.Context, err error) bool {
 }
 
 type projectDigest struct {
-	Summary    string     `json:"summary"`
-	OneLine    string     `json:"one_line"`
-	Goal       string     `json:"goal"`
-	MyRole     string     `json:"my_role"`
-	Kind       string     `json:"kind"`
-	Status     string     `json:"status"`
-	Importance string     `json:"importance"`
-	Relevance  modelScore `json:"relevance"`
-	Tags       []string   `json:"tags"`
-	Keywords   []string   `json:"keywords"`
+	metadataOnly bool
+
+	Summary    string          `json:"summary"`
+	OneLine    string          `json:"one_line"`
+	Goal       string          `json:"goal"`
+	MyRole     string          `json:"my_role"`
+	Kind       string          `json:"kind"`
+	Status     string          `json:"status"`
+	Importance modelImportance `json:"importance"`
+	Relevance  modelScore      `json:"relevance"`
+	Tags       []string        `json:"tags"`
+	Keywords   []string        `json:"keywords"`
 }
 
-// RefreshProjects rewrites the summaries of projects with news, at most max model calls per run, failed ones included
-// (they cost a call as much as the others; a project gone meanwhile costs none); it returns how many it rewrote. A project whose rewrite failed waits like a chat
+// RefreshProjects updates projects with news, including summaries when enabled. It returns the number refreshed
+// and makes at most max model calls, including failures. A project whose rewrite failed waits like a chat
 // whose compression failed (retryWait), so a model that keeps failing (2026-11-08: a model name the endpoint did not
 // serve, 404 every two minutes) does not cost a call and a log line every round. A project rewritten less than the
 // pacing's project_cooldown ago waits too, still dirty, so the news it gets meanwhile is one rewrite at the end of the
@@ -185,7 +187,15 @@ func (e *Engine) refreshProject(ctx context.Context, p *Project) error {
 // serially in their own lane, so the longer background budget is cheap; set it back to 3*time.Minute to roll back.
 const projectRefreshTimeout = 6 * time.Minute
 
-// refreshProjectCall rewrites p's summary; called: the model was asked (not for a project gone meanwhile).
+// Allow 20% for Markdown on top of the prompt's 1500/2500 character targets.
+func projectSummaryLimit(kind string) int {
+	if kind == "long" {
+		return 2500 * 12 / 10
+	}
+	return 1500 * 12 / 10
+}
+
+// refreshProjectCall extracts project fields and optionally rewrites the summary. It reports whether it called the model.
 func (e *Engine) refreshProjectCall(ctx context.Context, p *Project) (called bool, err error) {
 	e.Store.lockArchive()
 	_, settleErr := e.Store.settleLogLocked(p.Slug)
@@ -198,13 +208,23 @@ func (e *Engine) refreshProjectCall(ctx context.Context, p *Project) (called boo
 		return false, nil
 	}
 	p = current
+	if err := validateSummaryPolicy(p.SummaryPolicy); err != nil {
+		return false, err
+	}
 	owner := e.knowledgeOwner()
+	owner.ProjectMetadataOnly = p.SummaryPolicy == summaryOff
 	in := e.projectInput(p)
 	in.Language = owner.Language
-	var d projectDigest
+	in.systemPrompt = prompts.RenderKBProject(owner)
+	if canReuseProject(p, in) {
+		in.reuseSummary = true
+		return false, e.commitProject(p, in, projectDigest{})
+	}
+	prepared := projectPromptView(in.KBProjectInput)
+	d := projectDigest{metadataOnly: owner.ProjectMetadataOnly}
 	cctx, cancel := context.WithTimeout(ctx, projectRefreshTimeout)
 	defer cancel()
-	if err := jsonMaxNoThinking(cctx, e.modelFor("kb.project"), prompts.RenderKBProject(owner), prompts.RenderKBProjectInput(in.KBProjectInput), 8000, &d); err != nil {
+	if err := jsonMaxNoThinking(cctx, e.modelFor("kb.project"), in.systemPrompt, prompts.RenderKBProjectInput(prepared), 8000, &d); err != nil {
 		return true, err
 	}
 	return true, e.commitProject(p, in, d)
@@ -213,6 +233,7 @@ func (e *Engine) refreshProjectCall(ctx context.Context, p *Project) (called boo
 func (e *Engine) projectInput(p *Project) projectInput {
 	tags := e.TopTags(40)
 	in, _ := e.projectEvidence(p, e.Store.projectTimeline(p, false))
+	in.Goal = p.Goal
 	in.Tags = tags
 	in.Summary = e.Store.Summary(KindProject, p.Slug)
 	return in

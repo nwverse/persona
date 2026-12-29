@@ -1,15 +1,17 @@
 package node
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/codexrewrite"
 )
 
 // Herdr names the raw thread. A running process identifies its home; without one
@@ -47,7 +49,7 @@ func (n *Node) codexPaneOwner(a host.Agent, reported, bound string) (home string
 			}
 		}
 	}
-	_, _, titleNamed := codexTitleName(a.Title)
+	_, _, titleNamed := codexrewrite.TitleName(a.Title)
 	decision := codexhome.ResolveHerdrOwner(codexhome.NewHerdrOwnerFacts(
 		paneHome, boundHome, boundOK, boundUsable, matches, reported == "",
 		len(r.config.Homes) > 1, titleNamed, n.codexHome()))
@@ -74,7 +76,7 @@ type codexPaneRead struct {
 
 // codexPaneReadRetry is the cooldown before an unfinished pane lookup may be superseded by a fresh bounded read,
 // so a wedged syscall or stale query does not leave a recovered pane unlisted indefinitely.
-var codexPaneReadRetry = 5 * time.Second
+const codexPaneReadRetry = 5 * time.Second
 
 // codexPaneMaxInflight bounds concurrent unfinished lookups for a single pane so one permanently wedged mount
 // cannot exhaust codexPaneReadSlots for healthy panes.
@@ -84,6 +86,7 @@ type codexPaneReads struct {
 	sync.Mutex
 	pending  map[string]*codexPaneRead
 	inflight map[string]int
+	retry    time.Duration // zero uses codexPaneReadRetry
 }
 
 // Reserve work for live panes even when every history-index worker is already in a slow filesystem.
@@ -100,7 +103,7 @@ func (p *codexPaneReads) retain(panes []host.Agent) {
 			case <-read.done:
 				delete(p.pending, id)
 			default:
-				if time.Since(read.started) >= codexPaneReadRetry {
+				if time.Since(read.started) >= cmp.Or(p.retry, codexPaneReadRetry) {
 					delete(p.pending, id)
 				}
 			}
@@ -136,7 +139,7 @@ func (n *Node) codexPaneIdentity(a host.Agent, bound string, waiting bool, taken
 			return codexPaneMatch{}, false
 		}
 	}
-	if _, _, ok := codexTitleName(a.Title); ok || (q.reported != "" && n.hasCodexRewriteCandidate(q.home, q.reported, q.hook, q.bound)) {
+	if _, _, ok := codexrewrite.TitleName(a.Title); ok || (q.reported != "" && n.hasCodexRewriteCandidate(q.home, q.reported, q.hook, q.bound)) {
 		q.taken = strings.Join(slices.Sorted(maps.Keys(taken)), "\x00")
 	}
 	if n.codices == nil {
@@ -158,7 +161,7 @@ func (n *Node) codexPaneIdentity(a host.Agent, bound string, waiting bool, taken
 			}
 			read = nil
 		default:
-			if time.Since(read.started) >= codexPaneReadRetry && p.inflight[a.PaneID] < codexPaneMaxInflight {
+			if time.Since(read.started) >= cmp.Or(p.retry, codexPaneReadRetry) && p.inflight[a.PaneID] < codexPaneMaxInflight {
 				// Cooldown elapsed: allow a fresh bounded lookup while per-pane and global caps hold.
 				read = nil
 			} else if read.query != q {
@@ -218,31 +221,29 @@ func (n *Node) codexPaneIdentity(a host.Agent, bound string, waiting bool, taken
 
 func (n *Node) readCodexPane(q codexPaneQuery, a host.Agent, taken map[string]host.Agent) codexPaneMatch {
 	qcore := codexhome.NewPaneQuery(q.home, q.reported, q.bound, q.title, q.hook, q.waiting, q.verified, q.moved)
-	m := codexhome.ResolvePane(qcore, a, taken, n.codexPanePorts())
-	return codexPaneMatch{id: m.ID(), named: m.Named(), titled: m.Titled()}
-}
-
-// codexPanePorts binds the pure pane resolution core to the node's thread
-// registry, rollout cache, title index and process reads.
-func (n *Node) codexPanePorts() codexhome.PanePorts {
-	return codexhome.NewPanePorts(
-		mainThreadRollout,
-		func(pub string) (string, string, string, bool) {
-			s, ok := n.codexSource(pub)
-			return s.thread, s.path, s.home, ok
-		},
-		n.legacyCodexHome,
-		func(home string) (map[string]string, map[string][]string) {
-			snap := rolloutCacheFor(home).published.Load()
-			if snap == nil {
-				return nil, nil
-			}
-			return snap.byID, snap.byForkParent
-		},
+	legacy, pids := n.legacyCodexHome(), n.codexRewritePIDs(a)
+	var reported, hook, bound codexhome.OwnerThread
+	if q.reported != "" {
+		thread, path := mainThreadRollout(q.home, q.reported)
+		reported = codexhome.NewOwnerThread(q.home, thread, path)
+	}
+	if source, ok := n.codexSource(q.hook); ok && source.home == q.home {
+		hook = codexhome.NewOwnerThread(q.home, source.thread, source.path)
+	}
+	if source, ok := n.codexSource(q.bound); ok && source.home == q.home {
+		bound = codexhome.NewOwnerThread(q.home, source.thread, source.path)
+	}
+	var byID map[string]string
+	var byForkParent map[string][]string
+	if snap := rolloutCacheFor(q.home).published.Load(); snap != nil {
+		byID, byForkParent = snap.byID, snap.byForkParent
+	}
+	ev := codexhome.NewPaneEvidence(legacy, byID, byForkParent, pids, reported, hook, bound)
+	m := codexhome.ResolvePane(qcore, a, taken, ev,
 		rolloutPath,
 		func(home, path string) (string, bool) {
-			m := metaOf(home, path)
-			return m.forkedFrom, m.sub
+			meta := metaOf(home, path)
+			return meta.forkedFrom, meta.sub
 		},
 		func(pids []int) (map[int][]string, bool) {
 			procs := make([]codexProcess, len(pids))
@@ -251,20 +252,21 @@ func (n *Node) codexPanePorts() codexhome.PanePorts {
 			}
 			return scanOpenRolloutsOS(procs)
 		},
-		n.codexRewritePIDs,
-		codexSourceID,
-		n.codexPublicID,
 		n.codexTitleThread,
 		n.codexByTitle,
-		func(home, id, path string) (string, bool) {
-			if n.codices == nil {
-				return "", false
-			}
-			return n.registerCodex(home, id, path), true
-		},
 		threadTitle,
 		threadFormerlyNamed,
 	)
+	match := codexPaneMatch{id: m.ID(), named: m.Named(), titled: m.Titled()}
+	if home, thread, path, ok := m.Registration(); ok && n.codices != nil {
+		// A home the registry refuses names no session.
+		if public := n.registerCodex(home, thread, path); match.named != "" {
+			match.named = public
+		} else {
+			match.id = public
+		}
+	}
+	return match
 }
 
 func (n *Node) hasCodexRewriteCandidate(home, reported, hook, bound string) bool {

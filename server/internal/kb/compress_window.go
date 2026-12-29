@@ -19,6 +19,9 @@ type compressWindow struct {
 	until time.Time // where the messages left start: the coverage boundary after this window
 	rest  int       // the messages left before bound: the next window goes on with them at once
 	after int       // the messages from bound on
+	// newest is the newest minute the window read: what dates the timeline lines its compression adds (timelineAt).
+	// Zero when it read no line with a time.
+	newest time.Time
 }
 
 // readPending returns the messages written at or after t and before bound (minute precision, as stored), oldest first,
@@ -63,7 +66,9 @@ func (s *Store) readPending(chatID string, t, bound time.Time, max int) (string,
 				w.bound = g.at
 			}
 		}
-		w.bound = w.bound.Add(time.Minute)
+		if !w.bound.IsZero() {
+			w.bound = w.bound.Add(time.Minute)
+		}
 	}
 	left := 0 // the messages before bound not read yet
 	for i, g := range groups {
@@ -89,13 +94,16 @@ func (s *Store) readPending(chatID string, t, bound time.Time, max int) (string,
 		case !timed:
 			// one minute longer than a whole call, alone or after untimed lines (which every read of their day takes
 			// again, so stopping here would read the same again): its newest part, and the next read starts after it
-			w.until, w.rest = g.at.Add(time.Minute), left-g.messages
+			w.until, w.rest, w.newest = g.at.Add(time.Minute), left-g.messages, g.at
 			return cutTail(b.String()+add, max), w.ended(), readErr
 		default:
 			w.until, w.rest = g.at, left
 			return b.String(), w, readErr
 		}
 		b.WriteString(add)
+		if !g.at.IsZero() { // the minutes are in time order: the last one with a time is the newest
+			w.newest = g.at
+		}
 		open, timed = g.day, timed || !g.at.IsZero()
 		left -= g.messages
 	}
@@ -146,9 +154,9 @@ func dayMinutes(lines, day string, zone *time.Location) []minuteGroup {
 	return out
 }
 
-// minuteGroups splits a day block's lines (sinceDay, without its "## " line) into its minutes, in file order. A message
-// line without a time ("- " shorter than a time) goes with the minute before it. Each group is a slice of lines, not a
-// copy built line by line (a long paste would be copied again per line).
+// minuteGroups splits a day block's lines (sinceDay, without its "## " line) into its minutes, in file order. An
+// untimed message line (without a valid "HH:MM" clock stamp after "- ") goes with the minute before it. Each group is
+// a slice of lines, not a copy built line by line (a long paste would be copied again per line).
 func minuteGroups(lines string) []minuteGroup {
 	var out []minuteGroup
 	start := 0
@@ -160,7 +168,7 @@ func minuteGroups(lines string) []minuteGroup {
 		l := lines[at : at+end]
 		isMsg := strings.HasPrefix(l, "- ")
 		minute := ""
-		if isMsg && len(l) >= 7 {
+		if isMsg && len(l) >= 7 && isMinuteStamp(l[2:7]) {
 			minute = l[2:7]
 		}
 		if len(out) == 0 || isMsg && minute != "" && minute != out[len(out)-1].minute {
@@ -179,4 +187,17 @@ func minuteGroups(lines string) []minuteGroup {
 		out[len(out)-1].text = lines[start:]
 	}
 	return out
+}
+
+func isMinuteStamp(s string) bool {
+	if len(s) != 5 || s[2] != ':' {
+		return false
+	}
+	h0, h1, m0, m1 := s[0], s[1], s[3], s[4]
+	if h0 < '0' || h0 > '9' || h1 < '0' || h1 > '9' || m0 < '0' || m0 > '9' || m1 < '0' || m1 > '9' {
+		return false
+	}
+	hh := (h0-'0')*10 + (h1 - '0')
+	mm := (m0-'0')*10 + (m1 - '0')
+	return hh <= 23 && mm <= 59
 }

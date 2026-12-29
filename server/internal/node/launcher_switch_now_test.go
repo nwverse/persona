@@ -1,3 +1,5 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
@@ -10,13 +12,6 @@ import (
 
 // The assistant's agent_switch (#5973): session.send with switch_now carries the switch it just picked out with the
 // message now, or refuses the message with nothing typed and drops the switch (launcher_switch.go switchNowReady).
-
-// tellNow is the assistant's message to sidA with switch_now (apply_switch left out: switch_now implies it).
-func tellNow(t *testing.T, n *Node, id, text string) error {
-	t.Helper()
-	_, err := request(t, n, "session.send", map[string]any{"session_id": id, "text": text, "switch_now": true})
-	return err
-}
 
 // An idle agent is quit and resumed on the launcher picked, and the message goes to it there, as the user's would.
 func TestSwitchNowCarriesTheSwitchOut(t *testing.T) {
@@ -47,7 +42,7 @@ func TestSwitchNowCarriesTheSwitchOut(t *testing.T) {
 func TestSwitchNowRefusedAndDroppedWhenItCannotGoNow(t *testing.T) {
 	t.Run("working", func(t *testing.T) {
 		n, f, _, _, _ := switchNode(t, proto.StatusWorking, nil)
-		n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
+		n.state.queueSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
 		f.reset()
 		err := tellNow(t, n, sidA, "go on")
 		if code, data := refusalOf(t, err); code != proto.CodeSwitchBusy || data["delivered"] != deliveredNone {
@@ -62,7 +57,7 @@ func TestSwitchNowRefusedAndDroppedWhenItCannotGoNow(t *testing.T) {
 	})
 	t.Run("a draft in the box", func(t *testing.T) {
 		n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-		n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
+		n.state.queueSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
 		f.setScreens("w1:p1", screenFixture(t, "claude-2.1.312-typed-162.txt"), screenFixture(t, "claude-2.1.312-typed-162.ansi"))
 		f.reset()
 		err := tellNow(t, n, sidA, "go on")
@@ -86,7 +81,7 @@ func TestSwitchNowNeedsARunningAgentWithASwitch(t *testing.T) {
 		t.Fatalf("no switch: refused with %q (%v)", code, err)
 	}
 	const other = "0f1e2d3c-4b5a-4968-8776-655443322110"
-	n.state.setPendingSwitch(other, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
+	n.state.queueSwitch(other, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
 	err = tellNow(t, n, other, "go on")
 	if code, _ := refusalOf(t, err); code != proto.CodeSwitchUnsupported {
 		t.Fatalf("not running: refused with %q (%v)", code, err)
@@ -124,7 +119,7 @@ func TestSessionSwitchWithNoMessage(t *testing.T) {
 	}
 
 	busy, bf, _, _, _ := switchNode(t, proto.StatusWorking, nil)
-	busy.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
+	busy.state.queueSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
 	bf.reset()
 	_, err := request(t, busy, "session.switch", map[string]any{"session_id": sidA})
 	if code, _ := refusalOf(t, err); code != proto.CodeSwitchBusy {

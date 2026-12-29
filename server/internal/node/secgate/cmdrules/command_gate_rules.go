@@ -43,8 +43,12 @@ MODULE CHARTER: Node Custom Command Gate Rule Engine
      larkgate classification.
 
 4. Failure Modes & Security Invariants:
-   - Defense-in-depth validation: if a rule list fails proto.CommandGatePolicy.Validate
-     at compile time, evaluation fails closed and returns no match.
+   - Defense-in-depth validation, one rule at a time (#39325): a rule this node cannot
+     validate (an older node under a newer manager, or an over-limit field) never turns
+     off the others. An invalid allow rule is dropped. An invalid deny or confirm rule,
+     or one with an unknown action, keeps its place and fails closed: the conditions
+     that can be read still narrow it, the others may match anything, and a hit is a
+     conservative confirm. The invalid rules are reported once per compiled rule set.
    - Plan-mode guard: action "allow" never matches when permissionMode is "plan",
      even if the rule leaves Modes empty.
    - Non-shadowing invariant: when an allow rule is ineligible (e.g. connector
@@ -62,7 +66,8 @@ MODULE CHARTER: Node Custom Command Gate Rule Engine
 5. Verification & Rollback:
    - Verified by command_gate_rules_test.go (unit, concurrency -race, AST ANY/ALL
      anti-bypass, redirections, constant-var & dynamic-arg prefix hardening,
-     symlink ancestor resolution) and larkgate_custom_policy_test.go (Claude
+     symlink ancestor resolution), invalid_rules_test.go (rules that do not
+     validate) and larkgate_custom_policy_test.go (Claude
      Code, Antigravity, Codex end-to-end gate paths).
    - Safe to roll back by clearing assistant.command_gate.rules in manager.json
      (5s poll or SIGHUP); cached entries are bypassed immediately on empty rules.
@@ -83,19 +88,23 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/larkgate"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
-	"github.com/nwverse/persona/server/internal/machineops/local/machinefile"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
+	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -103,6 +112,7 @@ import (
 const (
 	maxCompiledRuleCacheEntries = 64
 	maxCustomRuleParseDepth     = 16
+	maxInvalidRuleReasonBytes   = 256
 )
 
 type commandGateRuleRequest struct {
@@ -117,6 +127,8 @@ type commandGateRuleRequest struct {
 	allowEligible bool
 	// secretCheck optionally flags sensitive/credential paths (e.g. Node.inboxSecretPathDeniedIn).
 	secretCheck func(rawPath, cwd string) bool
+	// reportInvalid optionally logs the rules that did not validate, once per compiled rule set.
+	reportInvalid func(format string, args ...any)
 }
 
 type customRuleVerdict struct {
@@ -126,7 +138,9 @@ type customRuleVerdict struct {
 }
 
 type compiledCommandGateRule struct {
+	// rule is the operator's rule; when invalid, only the parts this node can read (readableRule).
 	rule            proto.CommandGateRule
+	invalid         bool
 	regex           *regexp.Regexp
 	modes           map[string]bool
 	execTargets     []string
@@ -136,46 +150,49 @@ type compiledCommandGateRule struct {
 
 type compiledCommandGateRules struct {
 	rules []compiledCommandGateRule
+	// invalidReport names every invalid rule and its reason; empty when the whole set is valid.
+	invalidReport string
+	// reportOnce holds for as long as the set stays in the cache.
+	reportOnce sync.Once
 }
 
 type commandGateRuleCache struct {
 	mu      sync.RWMutex
 	entries map[string]*compiledCommandGateRules
+	// onMiss is a test seam between a cache miss and the compile; nil outside tests.
+	onMiss func()
 }
 
 var sharedCommandGateRuleCache = &commandGateRuleCache{
 	entries: make(map[string]*compiledCommandGateRules),
 }
 
-func (c *commandGateRuleCache) getOrCompile(rules []proto.CommandGateRule) (*compiledCommandGateRules, error) {
-	if len(rules) == 0 {
-		return nil, nil
-	}
+func (c *commandGateRuleCache) getOrCompile(rules []proto.CommandGateRule) *compiledCommandGateRules {
 	fp, err := commandGateRulesFingerprint(rules)
 	if err != nil {
-		return nil, err
+		return compileCommandGateRules(rules)
 	}
 	c.mu.RLock()
 	compiled := c.entries[fp]
 	c.mu.RUnlock()
 	if compiled != nil {
-		return compiled, nil
+		return compiled
 	}
-	compiled, err = compileCommandGateRules(rules)
-	if err != nil {
-		return nil, err
+	if c.onMiss != nil {
+		c.onMiss()
 	}
+	compiled = compileCommandGateRules(rules)
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Concurrent first compiles share the entry stored first, so its invalid rules are reported once.
+	if existing := c.entries[fp]; existing != nil {
+		return existing
+	}
 	if c.entries == nil || len(c.entries) >= maxCompiledRuleCacheEntries {
 		c.entries = make(map[string]*compiledCommandGateRules, maxCompiledRuleCacheEntries)
 	}
-	if existing := c.entries[fp]; existing != nil {
-		c.mu.Unlock()
-		return existing, nil
-	}
 	c.entries[fp] = compiled
-	c.mu.Unlock()
-	return compiled, nil
+	return compiled
 }
 
 func commandGateRulesFingerprint(rules []proto.CommandGateRule) (string, error) {
@@ -187,12 +204,69 @@ func commandGateRulesFingerprint(rules []proto.CommandGateRule) (string, error) 
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func compileCommandGateRules(rules []proto.CommandGateRule) (*compiledCommandGateRules, error) {
-	if err := (proto.CommandGatePolicy{Rules: rules}).Validate(); err != nil {
-		return nil, err
+// readableRule keeps what this node can read of an invalid deny or confirm rule. A condition it cannot read is
+// left out, so the rule may cover more commands than the operator meant but never fewer.
+func readableRule(r proto.CommandGateRule) proto.CommandGateRule {
+	valid := func(probe proto.CommandGateRule) bool {
+		probe.Action = proto.CommandGateActionConfirm
+		return probe.Validate() == nil
 	}
+	unreadableExec := func(exec string) bool { return !valid(proto.CommandGateRule{Executable: exec}) }
+	// Executable and Executables are one either-or condition: one unreadable entry leaves it open.
+	if (r.Executable != "" && unreadableExec(r.Executable)) || slices.ContainsFunc(r.Executables, unreadableExec) {
+		r.Executable, r.Executables = "", nil
+	}
+	// The words before the first unreadable one still narrow the rule.
+	for i, word := range r.Prefix {
+		if (i == 0 && unreadableExec(word)) || !valid(proto.CommandGateRule{Prefix: []string{"x", word}}) {
+			r.Prefix = r.Prefix[:i]
+			break
+		}
+	}
+	if !valid(proto.CommandGateRule{PathGlob: r.PathGlob}) {
+		r.PathGlob = ""
+	}
+	if !valid(proto.CommandGateRule{Regex: r.Regex}) {
+		r.Regex = ""
+	}
+	// An unknown mode may be the current one.
+	if !valid(proto.CommandGateRule{Executable: "x", Modes: r.Modes}) {
+		r.Modes = nil
+	}
+	r.Name = singleLine(r.Name, proto.MaxCommandGateRuleNameBytes)
+	r.Reason = singleLine(r.Reason, proto.MaxCommandGateRuleReasonBytes)
+	return r
+}
+
+// singleLine makes unvalidated rule text safe for a card or a log line.
+func singleLine(s string, maxBytes int) string {
+	return textfmt.CutBytes(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s), maxBytes)
+}
+
+// compileCommandGateRules compiles each rule on its own, so an invalid one never affects the others. A set over
+// proto.MaxCommandGateRules keeps every rule for the same reason.
+func compileCommandGateRules(rules []proto.CommandGateRule) *compiledCommandGateRules {
+	var invalid []string
 	out := make([]compiledCommandGateRule, 0, len(rules))
-	for _, r := range rules {
+	for i, r := range rules {
+		err := r.Validate()
+		if err != nil {
+			effect := "asks for every command it might cover"
+			if r.Action == proto.CommandGateActionAllow {
+				effect = "dropped"
+			}
+			invalid = append(invalid, fmt.Sprintf("rules[%d] (%q) %s: %s", i,
+				singleLine(r.Name, proto.MaxCommandGateRuleNameBytes), effect, singleLine(err.Error(), maxInvalidRuleReasonBytes)))
+			if r.Action == proto.CommandGateActionAllow {
+				continue
+			}
+			r = readableRule(r)
+		}
 		var execTargets []string
 		if r.Executable != "" {
 			execTargets = append(execTargets, r.Executable)
@@ -202,15 +276,12 @@ func compileCommandGateRules(rules []proto.CommandGateRule) (*compiledCommandGat
 		}
 		cr := compiledCommandGateRule{
 			rule:            r.Clone(),
+			invalid:         err != nil,
 			execTargets:     execTargets,
 			hasExecOrPrefix: len(execTargets) > 0 || len(r.Prefix) > 0,
 		}
 		if r.Regex != "" {
-			re, err := regexp.Compile(r.Regex)
-			if err != nil {
-				return nil, err
-			}
-			cr.regex = re
+			cr.regex = regexp.MustCompile(r.Regex) // validated above, or cleared by readableRule
 		}
 		if len(r.Modes) > 0 {
 			cr.modes = make(map[string]bool, len(r.Modes))
@@ -242,7 +313,10 @@ func compileCommandGateRules(rules []proto.CommandGateRule) (*compiledCommandGat
 		}
 		out = append(out, cr)
 	}
-	return &compiledCommandGateRules{rules: out}, nil
+	if len(rules) > proto.MaxCommandGateRules {
+		invalid = append(invalid, fmt.Sprintf("%d rules exceed the maximum of %d, all still apply", len(rules), proto.MaxCommandGateRules))
+	}
+	return &compiledCommandGateRules{rules: out, invalidReport: strings.Join(invalid, "; ")}
 }
 
 type constShellVar struct {
@@ -801,15 +875,18 @@ func extractEnvSplitString(words []string, dyn []bool) (string, bool, bool) {
 
 // matchCommandGateRules evaluates ordered custom rules against req and returns the effective verdict.
 // Ineligible allow rules are skipped so they never shadow subsequent deny/confirm rules.
-// If an earlier tightening rule matches conservatively (e.g. due to dynamic prefix arguments or dynamic
-// redirection targets), it blocks any later allow rule while still letting a later exact deny escalate.
+// If an earlier tightening rule matches conservatively (e.g. due to dynamic prefix arguments, dynamic
+// redirection targets or a rule that did not validate), it blocks any later allow rule while still letting a
+// later exact deny escalate.
 func matchCommandGateRules(rules []proto.CommandGateRule, req commandGateRuleRequest) (customRuleVerdict, bool) {
 	if len(rules) == 0 {
 		return customRuleVerdict{}, false
 	}
-	compiled, err := sharedCommandGateRuleCache.getOrCompile(rules)
-	if err != nil || compiled == nil {
-		return customRuleVerdict{}, false
+	compiled := sharedCommandGateRuleCache.getOrCompile(rules)
+	if compiled.invalidReport != "" && req.reportInvalid != nil {
+		compiled.reportOnce.Do(func() {
+			req.reportInvalid("assistant.command_gate.rules: %s", compiled.invalidReport)
+		})
 	}
 	ambientPath := req.pathEnv
 	if ambientPath == "" {
@@ -887,6 +964,10 @@ func (cr *compiledCommandGateRule) matchVerdict(req commandGateRuleRequest, effe
 	}
 
 	overall := criterionExact
+	if cr.invalid {
+		// Part of the rule may be missing, so a hit only means the command might be covered.
+		overall = criterionConservative
+	}
 	if cr.regex != nil {
 		if !cr.regex.MatchString(req.rawCommand) && (req.analysisCommand == "" || !cr.regex.MatchString(req.analysisCommand)) {
 			return customRuleVerdict{}, false
@@ -1020,7 +1101,7 @@ func (cr *compiledCommandGateRule) invocationMatchesAllowExecAndPrefix(call cust
 func (cr *compiledCommandGateRule) matchTighteningExecAndPrefix(req commandGateRuleRequest, inv customRuleASTSummary, pathCache map[bareExecLookupKey]string) criterionOutcome {
 	best := criterionNoMatch
 	for _, call := range inv.calls {
-		m := cr.invocationMatchesTighteningExecAndPrefix(call, req.cwd, pathCache)
+		m := cr.invocationMatchesTighteningExecAndPrefix(call, req.cwd, req.home, pathCache)
 		if m.matched && !m.conservative {
 			return criterionExact
 		}
@@ -1040,7 +1121,7 @@ func (cr *compiledCommandGateRule) matchTighteningExecAndPrefix(req commandGateR
 	return criterionNoMatch
 }
 
-func (cr *compiledCommandGateRule) invocationMatchesTighteningExecAndPrefix(call customRuleInvocation, cwd string, pathCache map[bareExecLookupKey]string) criterionOutcome {
+func (cr *compiledCommandGateRule) invocationMatchesTighteningExecAndPrefix(call customRuleInvocation, cwd, home string, pathCache map[bareExecLookupKey]string) criterionOutcome {
 	rule := cr.rule
 	words := call.tightWords
 	dyn := call.tightDynamic
@@ -1089,14 +1170,14 @@ func (cr *compiledCommandGateRule) invocationMatchesTighteningExecAndPrefix(call
 	if len(cr.execTargets) > 0 {
 		execMatched = false
 		for _, want := range cr.execTargets {
-			if executableTokenMatchesTightening(words[0], cwd, want, call.tightPathEnv, pathCache) {
+			if executableTokenMatchesTightening(words[0], cwd, home, want, call.tightPathEnv, pathCache) {
 				execMatched = true
 				break
 			}
 		}
 	}
 	if len(rule.Prefix) > 0 && execMatched {
-		execMatched = executableTokenMatchesTightening(words[0], cwd, rule.Prefix[0], call.tightPathEnv, pathCache)
+		execMatched = executableTokenMatchesTightening(words[0], cwd, home, rule.Prefix[0], call.tightPathEnv, pathCache)
 	}
 	if !execMatched {
 		// If a bare command runs under a dynamically modified PATH that cannot be statically resolved,
@@ -1223,7 +1304,7 @@ func executableTokenMatchesAllow(argv0, cwd, want string) bool {
 // executableTokenMatchesTightening compares argv0 against a deny/confirm rule's executable/prefix[0]
 // defensively so path-qualified rules (e.g. "/bin/rm") also catch normal PATH invocations ("rm",
 // "/usr/bin/rm", "./rm") and symlink aliases (both path-qualified and bare names resolved via PATH).
-func executableTokenMatchesTightening(argv0, cwd, want, pathEnv string, pathCache map[bareExecLookupKey]string) bool {
+func executableTokenMatchesTightening(argv0, cwd, home, want, pathEnv string, pathCache map[bareExecLookupKey]string) bool {
 	if argv0 == "" || want == "" {
 		return false
 	}
@@ -1236,15 +1317,13 @@ func executableTokenMatchesTightening(argv0, cwd, want, pathEnv string, pathCach
 		if filepath.Clean(argv0) == cleanWant {
 			return true
 		}
-		if cwd != "" && !filepath.IsAbs(argv0) && filepath.IsAbs(cleanWant) {
-			if filepath.Clean(filepath.Join(cwd, argv0)) == cleanWant {
-				return true
-			}
+		if resolved := resolveExplicitFilePathWithHome(argv0, cwd, home); resolved != "" && resolved == cleanWant {
+			return true
 		}
 	}
 	var resolvedArgv string
 	if strings.Contains(argv0, "/") {
-		resolvedArgv = resolvePathThroughExistingAncestors(resolveExplicitFilePath(argv0, cwd))
+		resolvedArgv = resolvePathThroughExistingAncestors(resolveExplicitFilePathWithHome(argv0, cwd, home))
 	} else {
 		resolvedArgv = resolveBareExecViaPath(argv0, pathEnv, cwd, pathCache)
 	}
@@ -1306,20 +1385,21 @@ func pathGlobMatchesAllow(pattern string, req commandGateRuleRequest, inv custom
 	for _, call := range inv.calls {
 		// If cwd is outside pattern, every invocation must explicitly execute a path/script inside pattern.
 		if !cwdInside {
-			target := allowScriptPathOf(call, req.cwd)
+			target := allowScriptPathOf(call, req.cwd, req.home)
 			if target == "" || !strictPathMatchesGlob(pattern, target) {
 				return false
 			}
 		}
-		// Check executable path if it contains a slash.
-		if len(call.words) > 0 && strings.Contains(call.words[0], "/") {
-			execPath := resolveExplicitFilePath(call.words[0], req.cwd)
+		// Check executable path if it contains a slash or shell tilde expansion.
+		if len(call.words) > 0 && (strings.Contains(call.words[0], "/") || strings.HasPrefix(call.words[0], "~")) {
+			execPath := resolveExplicitFilePathWithHome(call.words[0], req.cwd, req.home)
 			if execPath == "" || !strictPathMatchesGlob(pattern, execPath) {
 				return false
 			}
 		}
 		// Check every argument (including bare non-option arguments resolved against cwd, so a bare
-		// symlink like `/allowed/secret -> /prod/secret` in `cat secret` or `node script.js` cannot escape).
+		// symlink like `/allowed/secret -> /prod/secret` in `cat secret` or `node script.js` cannot escape,
+		// and shell tilde expansions like `~`, `~/...`, or `~user/...` never bypass the glob).
 		for i := 1; i < len(call.words); i++ {
 			if call.dynamic[i] {
 				return false
@@ -1330,15 +1410,18 @@ func pathGlobMatchesAllow(pattern string, req commandGateRuleRequest, inv custom
 			}
 			if strings.HasPrefix(w, "-") {
 				if _, after, ok := strings.Cut(w, "="); ok && after != "" && !strings.Contains(after, "://") {
-					cand := resolveExplicitFilePath(after, req.cwd)
-					if cand != "" && cand != "/dev/null" && !strictPathMatchesGlob(pattern, cand) {
+					cand := resolveExplicitFilePathWithHome(after, req.cwd, req.home)
+					if cand == "" || (cand != "/dev/null" && !strictPathMatchesGlob(pattern, cand)) {
 						return false
 					}
 				}
 				continue
 			}
-			cand := resolveExplicitFilePath(w, req.cwd)
-			if cand == "" || cand == "/dev/null" {
+			cand := resolveExplicitFilePathWithHome(w, req.cwd, req.home)
+			if cand == "" {
+				return false
+			}
+			if cand == "/dev/null" {
 				continue
 			}
 			if !strictPathMatchesGlob(pattern, cand) {
@@ -1354,18 +1437,22 @@ func pathGlobMatchesTightening(pattern string, req commandGateRuleRequest, inv c
 		return criterionExact
 	}
 	conservative := false
-	// Inspect every file redirection target (literal, relative, symlinked, dangling symlink, or dynamic).
+	// Inspect every file redirection target (literal, relative, tilde-expanded, symlinked, dangling symlink, or dynamic).
 	for _, rd := range inv.redirs {
 		if !rd.tightDynamic {
-			if candidate := shellcmd.ShellPath(rd.tightTarget, resolveExplicitFilePath(rd.tightTarget, req.cwd)); candidate != "" && loosePathMatchesGlob(pattern, candidate) {
+			if isUnresolvableTilde(rd.tightTarget, req.home) {
+				conservative = true
+				continue
+			}
+			if candidate := shellcmd.ShellPath(rd.tightTarget, resolveExplicitFilePathWithHome(rd.tightTarget, req.cwd, req.home)); candidate != "" && loosePathMatchesGlob(pattern, candidate) {
 				return criterionExact
 			}
 			continue
 		}
-		// Dynamic redirection target: if static prefix itself already enters pattern (e.g. `/prod/"$FILE"`),
+		// Dynamic redirection target: if static prefix itself already enters pattern (e.g. `/prod/"$FILE"` or `~/prod/"$FILE"`),
 		// treat as exact match; otherwise conservatively require confirmation so `"$OUT"` never silently bypasses.
 		if rd.tightStaticPrefix != "" {
-			if prefCand := shellcmd.ShellPath(rd.tightStaticPrefix, resolveExplicitFilePath(rd.tightStaticPrefix, req.cwd)); prefCand != "" {
+			if prefCand := shellcmd.ShellPath(rd.tightStaticPrefix, resolveExplicitFilePathWithHome(rd.tightStaticPrefix, req.cwd, req.home)); prefCand != "" {
 				if loosePathMatchesGlob(pattern, prefCand) || loosePathMatchesGlob(pattern, filepath.Join(prefCand, "__dynamic__")) {
 					return criterionExact
 				}
@@ -1376,11 +1463,15 @@ func pathGlobMatchesTightening(pattern string, req commandGateRuleRequest, inv c
 	for _, call := range inv.calls {
 		for i, w := range call.tightWords {
 			if !call.tightDynamic[i] {
-				if candidate := resolvePathCandidate(w, req.cwd); candidate != "" && loosePathMatchesGlob(pattern, candidate) {
+				if isUnresolvableTilde(w, req.home) {
+					conservative = true
+					continue
+				}
+				if candidate := resolvePathCandidateWithHome(w, req.cwd, req.home); candidate != "" && loosePathMatchesGlob(pattern, candidate) {
 					return criterionExact
 				}
 				// Also check bare non-option filenames resolved against cwd when a symlink points into pattern.
-				if i > 0 && w != "" && !strings.HasPrefix(w, "-") && !strings.Contains(w, "/") && !strings.Contains(w, "://") && req.cwd != "" {
+				if i > 0 && w != "" && !strings.HasPrefix(w, "-") && !strings.HasPrefix(w, "~") && !strings.Contains(w, "/") && !strings.Contains(w, "://") && req.cwd != "" {
 					bare := filepath.Clean(filepath.Join(req.cwd, w))
 					if loosePathMatchesGlob(pattern, bare) {
 						return criterionExact
@@ -1391,7 +1482,7 @@ func pathGlobMatchesTightening(pattern string, req commandGateRuleRequest, inv c
 			// Dynamic argument: check static prefix first, then decide if it can be provably excluded.
 			sp := call.tightStaticPrefix[i]
 			if sp != "" {
-				if prefCand := resolvePathCandidate(sp, req.cwd); prefCand != "" {
+				if prefCand := resolvePathCandidateWithHome(sp, req.cwd, req.home); prefCand != "" {
 					if loosePathMatchesGlob(pattern, prefCand) || loosePathMatchesGlob(pattern, filepath.Join(prefCand, "__dynamic__")) {
 						return criterionExact
 					}
@@ -1405,7 +1496,11 @@ func pathGlobMatchesTightening(pattern string, req commandGateRuleRequest, inv c
 	if !inv.astOK {
 		for _, field := range strings.Fields(req.rawCommand) {
 			trimmed := strings.Trim(field, `"'(),;<>`)
-			if candidate := resolvePathCandidate(trimmed, req.cwd); candidate != "" && loosePathMatchesGlob(pattern, candidate) {
+			if isUnresolvableTilde(trimmed, req.home) {
+				conservative = true
+				continue
+			}
+			if candidate := resolvePathCandidateWithHome(trimmed, req.cwd, req.home); candidate != "" && loosePathMatchesGlob(pattern, candidate) {
 				return criterionExact
 			}
 		}
@@ -1546,16 +1641,16 @@ func resolvePathWithDanglingSymlinks(target string) (string, bool) {
 	return writeboundary.ResolveCommandGatePath(target, realPath)
 }
 
-func allowScriptPathOf(call customRuleInvocation, cwd string) string {
+func allowScriptPathOf(call customRuleInvocation, cwd, home string) string {
 	if len(call.words) == 0 {
 		return ""
 	}
-	if strings.Contains(call.words[0], "/") {
-		return resolveExplicitFilePath(call.words[0], cwd)
+	if strings.Contains(call.words[0], "/") || strings.HasPrefix(call.words[0], "~") {
+		return resolveExplicitFilePathWithHome(call.words[0], cwd, home)
 	}
 	if scriptInterpreters[filepath.Base(call.words[0])] && len(call.words) >= 2 &&
 		!call.dynamic[1] && !strings.HasPrefix(call.words[1], "-") && call.words[1] != "" {
-		return resolveExplicitFilePath(call.words[1], cwd)
+		return resolveExplicitFilePathWithHome(call.words[1], cwd, home)
 	}
 	return ""
 }
@@ -1593,8 +1688,8 @@ func isRestrictedAllowRedirSystemOrHomePath(p, home string) bool {
 	if p == "" {
 		return false
 	}
-	slashed := filepath.ToSlash(filepath.Clean(p))
-	for _, sysPrefix := range []string{"/etc", "/usr", "/bin", "/sbin", "/System", "/Library", "/proc", "/sys", "/dev", "/boot", "/root"} {
+	slashed := identity.FoldName(filepath.ToSlash(filepath.Clean(p))) // names as the file system compares them
+	for _, sysPrefix := range []string{"/etc", "/usr", "/bin", "/sbin", "/system", "/library", "/proc", "/sys", "/dev", "/boot", "/root"} {
 		if slashed == sysPrefix || strings.HasPrefix(slashed, sysPrefix+"/") {
 			if slashed == "/dev/null" {
 				return false
@@ -1612,7 +1707,7 @@ func isRestrictedAllowRedirSystemOrHomePath(p, home string) bool {
 		h, _ = os.UserHomeDir()
 	}
 	if h != "" {
-		cleanHome := filepath.ToSlash(filepath.Clean(h))
+		cleanHome := identity.FoldName(filepath.ToSlash(filepath.Clean(h)))
 		if strings.HasPrefix(slashed, cleanHome+"/") {
 			rel := strings.TrimPrefix(slashed, cleanHome+"/")
 			if !strings.Contains(rel, "/") && strings.HasPrefix(rel, ".") {
@@ -1623,21 +1718,50 @@ func isRestrictedAllowRedirSystemOrHomePath(p, home string) bool {
 	return false
 }
 
+func resolveHomeDir(home string) string {
+	if home != "" {
+		return home
+	}
+	h, _ := os.UserHomeDir()
+	return h
+}
+
+// isUnresolvableTilde reports whether word (or a `--flag=value` RHS) begins with a shell tilde
+// expansion that cannot be statically resolved to the current user's home directory (~otheruser,
+// ~+, ~-, or ~/... with an unknown home).
+func isUnresolvableTilde(word, home string) bool {
+	if strings.HasPrefix(word, "-") {
+		_, after, ok := strings.Cut(word, "=")
+		if !ok {
+			return false
+		}
+		word = after
+	}
+	if !strings.HasPrefix(word, "~") {
+		return false
+	}
+	if word == "~" || strings.HasPrefix(word, "~/") {
+		return resolveHomeDir(home) == ""
+	}
+	return true
+}
+
 func resolveExplicitFilePathWithHome(word, cwd, home string) string {
 	if word == "" || strings.Contains(word, "://") {
 		return ""
 	}
-	if word == "~" || strings.HasPrefix(word, "~/") {
-		h := home
-		if h == "" {
-			h, _ = os.UserHomeDir()
+	if strings.HasPrefix(word, "~") {
+		if word != "~" && !strings.HasPrefix(word, "~/") {
+			return ""
 		}
-		if h != "" {
-			if word == "~" {
-				word = h
-			} else {
-				word = filepath.Join(h, strings.TrimPrefix(word, "~/"))
-			}
+		h := resolveHomeDir(home)
+		if h == "" {
+			return ""
+		}
+		if word == "~" {
+			word = h
+		} else {
+			word = filepath.Join(h, strings.TrimPrefix(word, "~/"))
 		}
 	}
 	return resolveExplicitFilePath(word, cwd)
@@ -1656,27 +1780,24 @@ func resolveExplicitFilePath(word, cwd string) string {
 	return filepath.Clean(word)
 }
 
-func resolvePathCandidate(word, cwd string) string {
-	if word == "" || !strings.Contains(word, "/") {
-		return ""
-	}
-	if strings.Contains(word, "://") {
+func resolvePathCandidateWithHome(word, cwd, home string) string {
+	if word == "" || strings.Contains(word, "://") {
 		return ""
 	}
 	if strings.HasPrefix(word, "-") {
-		if _, after, ok := strings.Cut(word, "="); ok && strings.Contains(after, "/") {
-			word = after
-		} else {
+		_, after, ok := strings.Cut(word, "=")
+		if !ok || after == "" || strings.Contains(after, "://") {
 			return ""
 		}
+		word = after
 	}
-	if filepath.IsAbs(word) {
-		return filepath.Clean(word)
+	if strings.HasPrefix(word, "~") {
+		return resolveExplicitFilePathWithHome(word, cwd, home)
 	}
-	if cwd != "" {
-		return filepath.Clean(filepath.Join(cwd, word))
+	if !strings.Contains(word, "/") {
+		return ""
 	}
-	return filepath.Clean(word)
+	return resolveExplicitFilePath(word, cwd)
 }
 
 func commandTouchesGatedConnector(cfg proto.AssistantLark, v larkgate.LarkVerdict, rawCommand, analysisCommand string, gateWriteFound bool) bool {

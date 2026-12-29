@@ -1,6 +1,9 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
+	"encoding/json"
 	"log"
 	"slices"
 	"strings"
@@ -126,7 +129,9 @@ func TestLettingARetiredRoundProcessGoKeepsItsReplacementsTasks(t *testing.T) {
 		t.Fatal(err)
 	}
 	tasks := []string{"a background command"}
-	n.rememberTasks(roundConversation, tasks)
+	if _, _, err := next.recordBackgroundTasksChanged(n, json.RawMessage(`[{"description":"a background command"}]`)); err != nil {
+		t.Fatal(err)
+	}
 	unlock()
 	<-looked
 

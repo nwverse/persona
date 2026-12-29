@@ -81,6 +81,14 @@ func RenderSupervisionReference(p SupervisionParts) string {
 	})
 }
 
+// RenderSupervisionSafety is the short, fixed trusted instruction mounted on every capable
+// Assistant conversation that may receive a supervision delegation. It carries no task facts and
+// its bytes never change when tasks open, close or transfer: live task state arrives through the
+// dynamic context and each operation is authorized by the server in real time (#41245).
+func RenderSupervisionSafety() string {
+	return render("assistant/supervision_safety", nil)
+}
+
 // RenderGuidedSupervisionPointer keeps the authority boundary inline when the
 // node can verify the full guided main policy in the working directory.
 func RenderGuidedSupervisionPointer() string {

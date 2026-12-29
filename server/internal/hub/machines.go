@@ -6,6 +6,8 @@ import (
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -87,19 +89,20 @@ func (h *Hub) localMachine(id string) *Machine { return h.machineByID(id) }
 func (h *Hub) machineIDs() []string {
 	out := []string{}
 	for _, m := range h.machinesNow() {
-		if !h.machineUntrusted(m.cfg.ID) {
+		if !h.machineUntrusted(m.cfg.ID) && !h.isRevokedID(m.cfg.ID) {
 			out = append(out, m.cfg.ID)
 		}
 	}
 	d := &h.devices
 	d.mu.Lock()
-	var absorbed []string
+	absorbed := make([]string, 0, len(d.absorbed))
 	for from := range d.absorbed {
-		if !slices.Contains(out, from) && !h.machineUntrusted(from) {
+		if !slices.Contains(out, from) {
 			absorbed = append(absorbed, from)
 		}
 	}
 	d.mu.Unlock()
+	absorbed = slices.DeleteFunc(absorbed, func(from string) bool { return h.machineUntrusted(from) || h.isRevokedID(from) })
 	slices.Sort(absorbed) // the same order every time: the hello is compared with the last one
 	return append(out, absorbed...)
 }
@@ -143,7 +146,7 @@ func (h *Hub) machineList() []proto.Machine {
 
 // recordEntries are this hub's hub.json computers as its mesh record lists them: how each one's manager says it
 // reaches it now (another manager's report of it counts for nothing).
-func (h *Hub) recordEntries() []recMachine {
+func (h *Hub) recordEntries() []federation.RecMachine {
 	d := &h.devices
 	d.mu.Lock()
 	reach := map[string]map[string]devicewire.RecMachine{} // by manager
@@ -154,21 +157,27 @@ func (h *Hub) recordEntries() []recMachine {
 		}
 	}
 	d.mu.Unlock()
-	var out []recMachine
+	var out []federation.RecMachine
 	for _, mc := range h.knownEntries() {
 		e := reach[h.entryOwner(mc.ID)][mc.ID]
-		out = append(out, recMachine{ID: mc.ID, Cfg: mc.forMesh(), Kind: kindOf(mc), Avail: e.Avail, RTTMS: e.RTTMS})
+		out = append(out, federation.RecMachine{ID: mc.ID, Cfg: mc.forMesh(), Kind: kindOf(mc), Avail: e.Avail, RTTMS: e.RTTMS})
 	}
 	return out
 }
 
-// machineRoutes list the machines the request may see.
+// machineRoutes lists the machines the request may see; registration, the extension-token
+// filter and the typed response live in hub/httpauth behind MachineOpsDeps.
 func (h *Hub) machineRoutes(api *http.ServeMux) {
-	api.HandleFunc("GET /api/v1/machines", func(w http.ResponseWriter, r *http.Request) {
-		list := h.machineList()
-		if em := extensionManager(r); em != "" { // an extension's token: its manager's machines only
-			list = slices.DeleteFunc(list, func(m proto.Machine) bool { return h.machineOwner(m.ID) != em })
+	httpauth.RegisterMachineListRoute(api, h.machineOpsDeps())
+}
+
+// assistantMachineForSession finds the machine whose listed session is an Assistant conversation. The manager's
+// snapshot owns the durable conversation; this only locates the node that can provide a live projection.
+func (h *Hub) assistantMachineForSession(sid string) (*Machine, bool) {
+	for _, m := range h.machinesNow() {
+		if row, ok := m.session(sid); ok && m.isAssistant(row) {
+			return m, true
 		}
-		writeJSON(w, map[string]any{"machines": localizedMachines(h.requestLang(r), list)})
-	})
+	}
+	return nil, false
 }

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,6 +52,10 @@ func kbdocConflict(field, msg string) error {
 func kbdocUnavailable(msg string) error {
 	return &kbdoc.Error{Code: kbdoc.CodeUnavailable, Message: msg}
 }
+
+// errKBDocReadOnly is ErrReadOnly with the store port's code.
+var errKBDocReadOnly = fmt.Errorf("%w: %w", ErrReadOnly, kbdocUnavailable("knowledge base is read-only"))
+
 func kbdocStoreError(err error) error {
 	return &kbdoc.Error{Code: kbdoc.CodeUnavailable, Message: err.Error()}
 }
@@ -77,7 +82,7 @@ func (k *KBDoc) requireDomain(id kbdoc.DomainID) (string, *Recording, error) {
 	}
 	st := k.e.Store
 	if _, gone := st.tombstones()[rid]; gone {
-		return rid, nil, kbdocNotFound("domain_id", "domain was deleted")
+		return rid, nil, kbdocLegacyFailure(ErrRecordingDeleted)
 	}
 	r, ok := st.Recording(rid)
 	if !ok {
@@ -86,40 +91,62 @@ func (k *KBDoc) requireDomain(id kbdoc.DomainID) (string, *Recording, error) {
 	return rid, r, nil
 }
 
-// requireSelectiveDomain is the lightweight resolution for the single-file
-// ReadPart/ReadBook paths. It applies the same id and tombstone checks as
-// requireDomain and confirms the domain by its meta.json (journal-aware), but it
-// never loads meeting.json: a selective read touches meta plus the one requested
-// file, not the meeting book or any other book/asset manifest. The revision is
-// the core record revision ReadSnapshot puts on a non-meeting part.
-func (k *KBDoc) requireSelectiveDomain(id kbdoc.DomainID) (string, *Recording, error) {
-	rid, err := k.domainID(id)
+// readSelectiveMetaLocked confirms rid is an existing domain by reading its
+// meta.json (journal-aware) under an already-held recFilesMu read lock, never
+// loading meeting.json or any other book/asset manifest. ReadPart and ReadBook
+// call this inside the same recFilesMu.RLock as their file read so domain
+// metadata, revision, and file content come from one point-in-time snapshot.
+func (k *KBDoc) readSelectiveMetaLocked(rid string) (*Recording, []byte, error) {
+	metaRaw, err := k.e.Store.recordingReadLocked(rid, "meta.json")
 	if err != nil {
-		return "", nil, err
+		return nil, nil, kbdocStoreError(err)
 	}
-	st := k.e.Store
-	if _, gone := st.tombstones()[rid]; gone {
-		return rid, nil, kbdocNotFound("domain_id", "domain was deleted")
+	if metaRaw == nil {
+		return nil, nil, kbdocNotFound("domain_id", "no such domain")
 	}
 	var r Recording
-	found, err := st.readEntityJSON(KindRecording, rid, &r)
-	if err != nil {
-		return rid, nil, kbdocStoreError(err)
+	if err := json.Unmarshal(metaRaw, &r); err != nil {
+		return nil, nil, kbdocNotFound("domain_id", "no such domain")
 	}
-	if !found {
-		return rid, nil, kbdocNotFound("domain_id", "no such domain")
-	}
-	return rid, &r, nil
+	return &r, metaRaw, nil
 }
 
 // --- CommitDomain -----------------------------------------------------------
 
-// CommitDomain is the single atomic multi-part write entry point. The core
-// meta/segments/transcript triple goes through commitRecording and its undo
-// journal; the auxiliary documents (minutes, meeting, summary, recap), the
-// CAS books and the bounded assets are applied with the same store locks and
-// durable writes the existing writers use. The caller holds no lock.
+// CommitDomain is the single atomic multi-part write entry point. The whole
+// commit group (the core meta/segments/transcript triple, auxiliary documents,
+// minutes pair, books, asset manifest and idempotency log) is journaled before
+// any mutation: a failure rolls every file back to its before-image and a crash
+// is recovered at Store open. An IdempotencyKey replays the original receipt
+// for the identical request; a reused key with a different digest conflicts.
+// The caller holds no lock.
+//
+// commitInput is the in-process commit envelope. Embedding the public
+// kbdoc.Commit keeps its JSON and SDK contract unchanged; Aux contains only
+// host-private document kinds that the public commit cannot name.
+type commitInput struct {
+	kbdoc.Commit
+	Aux []AuxChange
+}
+
+// CommitDomain is the public commit entry point with no auxiliary changes.
 func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (kbdoc.CommitReceipt, error) {
+	return k.commitDomain(ctx, commitInput{Commit: c})
+}
+
+// CommitWithAux commits c and controlled auxiliary documents in one journaled
+// group. The caller holds no lock. This is the host meetingbook integration
+// point for writing meeting.json and speaker_turns.json atomically.
+func (k *KBDoc) CommitWithAux(ctx context.Context, c kbdoc.Commit, aux []AuxChange) (receipt kbdoc.CommitReceipt, err error) {
+	return k.commitDomain(ctx, commitInput{Commit: c, Aux: aux})
+}
+
+func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc.CommitReceipt, err error) {
+	c := in.Commit
+	aux, err := normalizeAuxChanges(in.Aux)
+	if err != nil {
+		return kbdoc.CommitReceipt{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return kbdoc.CommitReceipt{}, err
 	}
@@ -132,26 +159,69 @@ func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (kbdoc.CommitR
 	}
 	st := k.e.Store
 	if st.ReadOnly() {
-		return kbdoc.CommitReceipt{}, kbdocUnavailable("knowledge base is read-only")
+		return kbdoc.CommitReceipt{}, errKBDocReadOnly
 	}
 
 	now := k.e.now()
+	var (
+		keyHash string
+		digest  string
+	)
+	if c.IdempotencyKey != "" {
+		digest, err = kbdocCommitDigest(c)
+		if err != nil || len(aux) > 0 {
+			// Aux bytes are part of the request fingerprint even though the
+			// public kbdoc.Commit type intentionally does not carry them.
+			digest, err = kbdocCommitInputDigest(c, aux)
+		}
+		if err != nil {
+			return kbdoc.CommitReceipt{}, kbdocInvalid("idempotency_key", "request could not be fingerprinted")
+		}
+		keyHash = kbdocIdempotencyKeyHash(c.IdempotencyKey)
+	}
+
 	// recMu is the top read-compare-write lock for a recording commit; the
 	// commit and the book/meeting helpers take the lower locks in order.
 	st.recMu.Lock()
 	defer st.recMu.Unlock()
 
+	// Recover a commit group a crashed process left behind before resolving
+	// the record. A healthy store has no journal and this is a cheap stat.
+	if err := st.recoverKBDocGroup(rid); err != nil {
+		return kbdoc.CommitReceipt{}, kbdocStoreError(err)
+	}
+
 	if _, gone := st.tombstones()[rid]; gone {
-		return kbdoc.CommitReceipt{}, kbdocNotFound("domain_id", "domain was deleted")
+		return kbdoc.CommitReceipt{}, kbdocLegacyFailure(ErrRecordingDeleted)
 	}
 	existing, exists := st.Recording(rid)
 
-	// BaseRevision is the record revision the caller based the commit on;
-	// zero means create-only, as the DTO states.
+	// Idempotent replay is checked before the BaseRevision CAS: a retried
+	// commit carries the original base, which the first successful commit has
+	// already advanced past. The identical request returns the same receipt; a
+	// different request under the same key conflicts.
+	if keyHash != "" {
+		stored, storedDigest, found, idErr := k.findKBDocIdempotent(rid, keyHash)
+		if idErr != nil {
+			return kbdoc.CommitReceipt{}, kbdocStoreError(idErr)
+		}
+		if found {
+			if storedDigest != digest {
+				return kbdoc.CommitReceipt{}, kbdocConflict("idempotency_key", "idempotency key was already used with a different commit")
+			}
+			if exists && kbdocToken(existing) == stored.Revision {
+				return stored, st.publishPrivateSummary(KindRecording, rid)
+			}
+			return stored, nil
+		}
+	}
+
+	// BaseRevision is the record's number the caller based the commit on
+	// (kbdocToken); zero means create-only, as the DTO states.
 	switch {
 	case c.BaseRevision == 0 && exists:
 		return kbdoc.CommitReceipt{}, kbdocConflict("base_revision", "base revision 0 requires a new domain")
-	case c.BaseRevision > 0 && (!exists || existing.Revision != c.BaseRevision):
+	case c.BaseRevision > 0 && (!exists || kbdocToken(existing) != c.BaseRevision):
 		return kbdoc.CommitReceipt{}, kbdocConflict("base_revision", "domain revision does not match the base")
 	}
 	create := !exists
@@ -186,11 +256,16 @@ func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (kbdoc.CommitR
 			core = existing
 		}
 	}
+	if exists {
+		core.Conv = existing.Conv // a meta part lacks it, and without it transcript.md loses the hub's sentences
+	}
 	if haveSegments {
-		// A segments part replaces the transcript of record; keep the meta
-		// counts consistent with the commit the phone path performs.
+		// A segments part replaces the upload's text; keep the meta counts
+		// consistent with the transcript of record commitRecording renders.
 		core.Segments = len(segs)
-		core.Chars = recordingwire.RecordChars(segs)
+		st.recFilesMu.RLock()
+		core.Chars = recordingwire.RecordChars(st.recordLocked(core, segs))
+		st.recFilesMu.RUnlock()
 		coreChanged = true
 	} else if exists {
 		// A meta-only commit must not blank the stored segments.json when the
@@ -238,19 +313,63 @@ func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (kbdoc.CommitR
 		return kbdoc.CommitReceipt{}, err
 	}
 
+	// From here on every mutation is covered by the group journal: any error
+	// rolls the whole commit back to the pre-commit snapshot. The journal is
+	// removed only after the idempotency record and every file are durable.
+	group, err := beginKBDocCommitGroupWithAux(st, rid, kbdocCommitTouchedFilesWithAux(c, coreChanged, aux), aux)
+	if err != nil {
+		var docErr *kbdoc.Error
+		if errors.As(err, &docErr) {
+			return kbdoc.CommitReceipt{}, err
+		}
+		return kbdoc.CommitReceipt{}, kbdocStoreError(err)
+	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		// The meeting file is restored under meetMu when the commit released it
+		// early (before assets), so a meetMu-only meeting writer cannot race the
+		// restore. When the commit still holds meetMu the deferred unlock below
+		// runs after this rollback defer (LIFO).
+		if !meetHeld {
+			// A commit that does not touch meeting never took meetMu; take it
+			// here so the meeting.json restore cannot race a meetMu-only writer.
+			// When meetHeld is true we already hold meetMu and the unlock defer
+			// registered above runs after this rollback defer (LIFO).
+			st.meetMu.Lock()
+			defer st.meetMu.Unlock()
+		}
+		if rbErr := group.rollback(); rbErr != nil {
+			err = errors.Join(err, fmt.Errorf("kbdoc commit group rollback: %w", rbErr))
+		}
+	}()
+
 	if coreChanged {
 		if create {
-			core.Revision = 1
+			numberKBDocCommit(core, nil, false)
 		} else {
-			core.Revision = existing.Revision + 1
+			numberKBDocCommit(core, existing, haveSegments && core == existing)
 		}
-		if err := st.commitRecording(core, segs); err != nil {
+		if err := st.saveRecording(core, segs); err != nil {
 			return kbdoc.CommitReceipt{}, mapKBDocCommitError(err)
 		}
 	}
 
 	changed := coreChanged
 	var meetingParts []string
+
+	// Controlled host-only documents join the same journaled group. Apply the
+	// speaker timeline before meeting.json, matching the legacy import's order.
+	auxSpeakers := false
+	if len(aux) > 0 {
+		auxSpeakers, err = k.applyAuxChanges(rid, aux)
+		if err != nil {
+			return kbdoc.CommitReceipt{}, err
+		}
+		changed = true
+	}
 
 	// Auxiliary whole-document parts. These are the same files the existing
 	// writers produce; minutes keeps its json+md pair through the Core helper.
@@ -290,8 +409,31 @@ func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (kbdoc.CommitR
 			}
 			changed = true
 		case kbdoc.DocRecap:
+			if err := k.writeRecapText(rid, p.Content); err != nil {
+				return kbdoc.CommitReceipt{}, err
+			}
 			if err := k.writeDomainPart(rid, recordingwire.RecapFile, p.Content); err != nil {
 				return kbdoc.CommitReceipt{}, err
+			}
+			changed = true
+		}
+	}
+
+	// Whole-part deletions are part of the same journaled group. Removing an
+	// absent file is a no-op, matching the legacy writer's os.Remove semantics.
+	deletedAny := false
+	for _, kind := range c.DeleteDocs {
+		files, ok := kbdocDeleteFiles(kind)
+		if !ok {
+			return kbdoc.CommitReceipt{}, kbdocInvalid("delete_docs", "kind "+string(kind)+" cannot be deleted through a commit")
+		}
+		for _, name := range files {
+			removed, err := k.deleteDomainPart(rid, name)
+			if err != nil {
+				return kbdoc.CommitReceipt{}, err
+			}
+			if removed {
+				deletedAny = true
 			}
 			changed = true
 		}
@@ -325,14 +467,12 @@ func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (kbdoc.CommitR
 		changed = true
 	}
 
-	// Every meeting write is durable now. Release meetMu before the asset
-	// writes and the side-effect callbacks so a MeetingChanged/Notify listener
-	// can take the store locks without re-entering meetMu; the deferred unlock
-	// only covers early error returns.
-	if meetHeld {
-		st.meetMu.Unlock()
-		meetHeld = false
-	}
+	// meetMu stays held through the asset writes, the idempotency record and the
+	// journal removal: every failure before the commit point then rolls
+	// meeting.json back while holding meetMu, so a meetMu-only meeting writer
+	// cannot land between the apply and the restore and be clobbered. The lock
+	// order recMu -> meetMu -> recFilesMu is what putAsset and the idempotency
+	// append take below.
 
 	// Bounded assets.
 	refs := make([]kbdoc.AssetRef, 0, len(c.Assets))
@@ -345,12 +485,63 @@ func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (kbdoc.CommitR
 		changed = true
 	}
 
+	rev := int64(0)
+	if existing != nil {
+		rev = kbdocToken(existing)
+	}
+	if coreChanged {
+		rev = kbdocToken(core)
+	}
+	receipt = kbdoc.CommitReceipt{
+		DomainID:    c.DomainID,
+		Revision:    rev,
+		Created:     create,
+		Unchanged:   !changed,
+		Assets:      refs,
+		CommittedAt: now,
+	}
+
+	// Persist the idempotency record inside the group before the journal is
+	// removed, so a lost response retried after a durable commit replays this
+	// exact receipt instead of re-running the CAS.
+	if keyHash != "" {
+		if err := k.appendKBDocIdempotent(rid, keyHash, digest, receipt); err != nil {
+			return kbdoc.CommitReceipt{}, kbdocStoreError(err)
+		}
+	}
+
+	// Removing the journal is the commit point: every file and the idempotency
+	// record are durable by now.
+	if err := group.finish(); err != nil {
+		return kbdoc.CommitReceipt{}, kbdocStoreError(err)
+	}
+	committed = true
+
+	// The commit is durable; release meetMu before the side-effect callbacks so
+	// a MeetingChanged/Notify listener can take the store locks without
+	// re-entering meetMu. The deferred unlock is now a no-op.
+	if meetHeld {
+		st.meetMu.Unlock()
+		meetHeld = false
+	}
+
 	// Commit side effects, the same ones the phone/extension commits fire.
 	if coreChanged {
 		st.notify(KindRecording, rid, string(recordingwire.ChangeMetadata))
 		st.notify(KindRecording, rid, string(recordingwire.ChangeMessages))
 		k.e.index(KindRecording, rid, core.Name, core.Tagging, core.OneLine, core.StartedAt)
 		st.SearchIndexPurge()
+	} else if deletedAny {
+		// A delete-only commit does not bump the core revision, so the block
+		// above does not run; stale search entries for the removed document
+		// still have to be purged rather than lingering until periodic cleanup.
+		st.SearchIndexPurge()
+	}
+	if slices.Contains(bookParts, PartPhotos) {
+		// As UpdateBook does. The commit stands, and what is left goes with the next change of the photos.
+		if err := st.dropDeletedPhotos(rid); err != nil {
+			k.e.logf("recording %s: deleted photos: %v", rid, err)
+		}
 	}
 	if len(bookParts) > 0 {
 		k.e.meetingChanged(rid, bookParts)
@@ -358,45 +549,78 @@ func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (kbdoc.CommitR
 	if len(meetingParts) > 0 {
 		k.e.meetingChanged(rid, meetingParts)
 	}
+	if auxSpeakers {
+		k.e.meetingChanged(rid, []string{PartSpeakers})
+		st.notify(KindRecording, rid, "summary")
+	}
+	return receipt, st.publishPrivateSummary(KindRecording, rid)
+}
 
-	rev := int64(0)
-	if existing != nil {
-		rev = existing.Revision
+// writeRecapText writes recap.md, the words of a recap that search finds, from recap.json's content; none for one
+// without words.
+func (k *KBDoc) writeRecapText(rid string, recap []byte) error {
+	var d struct {
+		Markdown string `json:"markdown"`
 	}
-	if coreChanged {
-		rev = core.Revision
+	if err := json.Unmarshal(recap, &d); err != nil || strings.TrimSpace(d.Markdown) == "" {
+		_, err := k.deleteDomainPart(rid, recordingwire.RecapMarkdown)
+		return err
 	}
-	return kbdoc.CommitReceipt{
-		DomainID:    c.DomainID,
-		Revision:    rev,
-		Created:     create,
-		Unchanged:   !changed,
-		Assets:      refs,
-		CommittedAt: now,
-	}, nil
+	return k.writeDomainPart(rid, recordingwire.RecapMarkdown, []byte(strings.TrimSpace(d.Markdown)+"\n"))
 }
 
 // writeDomainPart durably writes one whole document file under the domain with
-// the files lock. It is used for the non-journaled auxiliary documents.
+// the files lock. It is used for the non-journaled auxiliary documents. The
+// store's recordingWrite fault seam (when set) replaces the durable write so
+// commit-group failure injection can target an auxiliary part; production is
+// the atomic writeRecordingFile.
 func (k *KBDoc) writeDomainPart(rid, name string, content []byte) error {
 	st := k.e.Store
 	st.recFilesMu.Lock()
 	defer st.recFilesMu.Unlock()
 	if _, gone := st.tombstones()[rid]; gone {
-		return kbdocNotFound("domain_id", "domain was deleted")
+		return kbdocLegacyFailure(ErrRecordingDeleted)
 	}
-	if err := writeRecordingFile(st.path(KindRecording, rid, name), content); err != nil {
+	path := st.path(KindRecording, rid, name)
+	var err error
+	if st.recordingWrite != nil {
+		err = st.recordingWrite(path, content)
+	} else {
+		err = writeRecordingFile(path, content)
+	}
+	if err != nil {
 		return kbdocStoreError(err)
 	}
 	return nil
 }
 
+// deleteDomainPart removes one auxiliary part file under the files lock. A
+// missing file is success with removed=false: deletion is idempotent and the
+// commit group journal restores it if a later write fails. The bool reports
+// whether an existing file was actually removed, so a delete-only commit can
+// purge the search index only when something really disappeared.
+func (k *KBDoc) deleteDomainPart(rid, name string) (bool, error) {
+	st := k.e.Store
+	st.recFilesMu.Lock()
+	defer st.recFilesMu.Unlock()
+	if _, gone := st.tombstones()[rid]; gone {
+		return false, kbdocLegacyFailure(ErrRecordingDeleted)
+	}
+	if err := os.Remove(st.path(KindRecording, rid, name)); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, kbdocStoreError(err)
+	}
+	return true, nil
+}
+
 func mapKBDocCommitError(err error) error {
 	switch {
 	case errors.Is(err, ErrReadOnly):
-		return kbdocUnavailable("knowledge base is read-only")
+		return errKBDocReadOnly
 	case errors.Is(err, ErrRecordingDeleted):
-		return kbdocNotFound("domain_id", "domain was deleted")
+		return kbdocLegacyFailure(ErrRecordingDeleted)
 	default:
 		return kbdocStoreError(err)
 	}
@@ -420,11 +644,23 @@ func (k *KBDoc) UpdateBook(ctx context.Context, id kbdoc.DomainID, p kbdoc.BookP
 	if err != nil {
 		return 0, err
 	}
+	st := k.e.Store
+	// Serialize the read-CAS-write against CommitDomain's snapshot/rollback
+	// group and the legacy recording writers on the canonical
+	// recMu -> meetMu -> recFilesMu order. The internal apply helpers take the
+	// lower locks only; recMu is not re-taken here (CommitDomain calls them
+	// directly while already holding it).
+	st.recMu.Lock()
 	newRev, parts, err := k.applyBookPatch(rid, r.StartedAt, p)
+	if err == nil && p.Book == kbdoc.BookPhotos {
+		err = st.dropDeletedPhotos(rid) // after the book: a delete tried again finishes what a failure left
+	}
+	st.recMu.Unlock()
 	if err != nil {
 		return 0, err
 	}
-	st := k.e.Store
+	// Callbacks run after recMu is released so a listener can re-enter the
+	// store locks without self-deadlocking.
 	switch p.Book {
 	case kbdoc.BookPhotos:
 		st.notify(KindRecording, rid, string(recordingwire.ChangeMetadata))
@@ -478,7 +714,7 @@ func (k *KBDoc) applyPhotosBook(rid string, start time.Time, p kbdoc.BookPatch) 
 	b.Rev = p.Revision + 1
 	if err := st.putPhotosLocked(rid, &b, start, st.Zone()); err != nil {
 		if errors.Is(err, ErrReadOnly) {
-			return 0, kbdocUnavailable("knowledge base is read-only")
+			return 0, errKBDocReadOnly
 		}
 		return 0, kbdocStoreError(err)
 	}
@@ -510,7 +746,7 @@ func (k *KBDoc) applyArtifactsBook(rid string, start time.Time, p kbdoc.BookPatc
 	b.Rev = p.Revision + 1
 	if err := st.putArtifactsLocked(rid, &b, start, st.Zone()); err != nil {
 		if errors.Is(err, ErrReadOnly) {
-			return 0, kbdocUnavailable("knowledge base is read-only")
+			return 0, errKBDocReadOnly
 		}
 		return 0, kbdocStoreError(err)
 	}
@@ -549,15 +785,26 @@ func (k *KBDoc) replaceMeetingLocked(rid string, raw []byte, expectRev int64) (i
 	}
 	st := k.e.Store
 	if _, gone := st.tombstones()[rid]; gone {
-		return 0, nil, kbdocNotFound("domain_id", "domain was deleted")
+		return 0, nil, kbdocLegacyFailure(ErrRecordingDeleted)
 	}
-	r, ok := st.Recording(rid)
-	if !ok {
+	// Read raw disk meta.json and meeting.json rather than Store.Recording so a
+	// multi-step CommitDomain sees its own just-created domain and earlier meeting
+	// patches while .kbdoc-commit-undo.json shields external readers.
+	st.recFilesMu.RLock()
+	metaRaw, metaErr := os.ReadFile(st.path(KindRecording, rid, "meta.json"))
+	var rec Recording
+	if metaErr != nil || json.Unmarshal(metaRaw, &rec) != nil {
+		st.recFilesMu.RUnlock()
 		return 0, nil, kbdocNotFound("domain_id", "no such domain")
 	}
+	conv, merr := st.readMeeting(rid)
+	st.recFilesMu.RUnlock()
+	if merr != nil {
+		conv = &Meeting{Room: &MeetingRoom{State: RoomNone}}
+	}
 	var before Meeting
-	if r.Conv != nil {
-		before = r.Conv.Clone()
+	if conv != nil {
+		before = conv.Clone()
 	}
 	current := meetingBookRevision(before)
 	m, newRev, parts, changed, err := planMeetingReplacement(before, incoming, expectRev)
@@ -679,6 +926,24 @@ func (k *KBDoc) preflightCommit(c kbdoc.Commit, rid string, create bool) error {
 				// silently overwrite the other.
 				return kbdocConflict("docs", "meeting doc part and meeting book replacement cannot be committed together")
 			}
+		}
+	}
+
+	// Whole-part deletions are preflighted with the same strictness as writes:
+	// the kind must be one the commit group owns (the core triple and the
+	// CAS meeting book are not deletable), and a part cannot be written and
+	// deleted in one commit because the two operations have no unambiguous
+	// order. Every rejection happens before the group journal is opened.
+	writtenKinds := map[kbdoc.DocKind]bool{}
+	for _, p := range c.Docs {
+		writtenKinds[p.Kind] = true
+	}
+	for _, kind := range c.DeleteDocs {
+		if _, ok := kbdocDeleteFiles(kind); !ok {
+			return kbdocInvalid("delete_docs", "kind "+string(kind)+" cannot be deleted through a commit")
+		}
+		if writtenKinds[kind] {
+			return kbdocConflict("delete_docs", "document kind "+string(kind)+" cannot be written and deleted in one commit")
 		}
 	}
 
@@ -912,6 +1177,13 @@ func (k *KBDoc) PutAsset(ctx context.Context, id kbdoc.DomainID, a kbdoc.AssetPu
 	if err != nil {
 		return kbdoc.AssetRef{}, err
 	}
+	st := k.e.Store
+	// Hold recMu across the manifest read-modify-write so PutAsset is serialized
+	// with CommitDomain's group snapshot/rollback (order recMu -> recFilesMu).
+	// CommitDomain calls the internal putAsset directly while holding recMu,
+	// so it never re-enters this public entry.
+	st.recMu.Lock()
+	defer st.recMu.Unlock()
 	if _, _, err := k.requireDomain(id); err != nil {
 		return kbdoc.AssetRef{}, err
 	}
@@ -953,18 +1225,27 @@ var kbdocDocFile = map[kbdoc.DocKind]string{
 // ReadSnapshot aggregates the requested document parts plus the books and asset
 // references of one domain. A missing part is omitted rather than an error; the
 // domain itself must exist.
+//
+// Consistency: the whole aggregation runs under recMu and one recFilesMu.RLock
+// held across every file read. CommitDomain and the legacy recording write and
+// delete paths take recMu for their read-compare-write section, and every file
+// replacement takes recFilesMu (write lock), so the meta revision, parts, books
+// and asset manifest are all read from one point in the commit stream. The lock
+// order is recMu -> meetMu -> recFilesMu -> metaMu; this reader takes only the
+// recMu -> recFilesMu edge and never re-enters either lock (all reads use the
+// *Locked variants), so it cannot deadlock.
 func (k *KBDoc) ReadSnapshot(ctx context.Context, id kbdoc.DomainID, kinds ...kbdoc.DocKind) (kbdoc.Snapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return kbdoc.Snapshot{}, err
 	}
-	rid, r, err := k.requireDomain(id)
+	rid, err := k.domainID(id)
 	if err != nil {
 		return kbdoc.Snapshot{}, err
 	}
 	st := k.e.Store
-	snap := kbdoc.Snapshot{DomainID: id, Revision: r.Revision, UpdatedAt: r.Updated}
 
 	seen := map[kbdoc.DocKind]bool{}
+	ordered := make([]kbdoc.DocKind, 0, len(kinds))
 	for _, kind := range kinds {
 		if !validKBDocKind(kind) {
 			return kbdoc.Snapshot{}, kbdocInvalid("kind", "unknown document kind")
@@ -973,24 +1254,58 @@ func (k *KBDoc) ReadSnapshot(ctx context.Context, id kbdoc.DomainID, kinds ...kb
 			continue
 		}
 		seen[kind] = true
-		name := kbdocDocFile[kind]
-		raw, err := st.recordingRead(rid, name)
+		ordered = append(ordered, kind)
+	}
+
+	// Preserve the read-entry seam used by the paused-replacement tests.
+	if st.recordingReadWait != nil {
+		st.recordingReadWait()
+	}
+
+	st.recMu.Lock()
+	defer st.recMu.Unlock()
+	if _, gone := st.tombstones()[rid]; gone {
+		return kbdoc.Snapshot{}, kbdocLegacyFailure(ErrRecordingDeleted)
+	}
+
+	st.recFilesMu.RLock()
+	defer st.recFilesMu.RUnlock()
+
+	// Meta is the revision anchor. The locked read honors the core triple
+	// undo overlay, exactly like Recording's meta read.
+	metaRaw, err := st.recordingReadLocked(rid, "meta.json")
+	if err != nil {
+		return kbdoc.Snapshot{}, kbdocStoreError(err)
+	}
+	if metaRaw == nil {
+		return kbdoc.Snapshot{}, kbdocNotFound("domain_id", "no such domain")
+	}
+	var r Recording
+	if err := json.Unmarshal(metaRaw, &r); err != nil {
+		// A domain whose meta.json cannot be decoded is not resolvable, matching
+		// Store.Recording's ok=false behavior used by the previous resolution.
+		return kbdoc.Snapshot{}, kbdocNotFound("domain_id", "no such domain")
+	}
+	snap := kbdoc.Snapshot{DomainID: id, Revision: kbdocToken(&r), UpdatedAt: r.Updated}
+
+	for _, kind := range ordered {
+		raw, err := st.recordingReadLocked(rid, kbdocDocFile[kind])
 		if err != nil {
 			return kbdoc.Snapshot{}, kbdocStoreError(err)
 		}
 		if raw != nil {
-			snap.Parts = append(snap.Parts, kbdoc.DocPart{Kind: kind, Content: raw, Revision: kbdocPartRevision(kind, raw, r.Revision)})
+			snap.Parts = append(snap.Parts, kbdoc.DocPart{Kind: kind, Content: raw, Revision: kbdocPartRevision(kind, raw, snap.Revision)})
 		}
 	}
 	// Every book and the asset manifest are read fail-closed: an unreadable
 	// existing file must never collapse to an empty book/set that a later
 	// read-modify-write could overwrite (#34719 PR-B2-5a.5, P1).
-	books, err := k.readBooks(rid)
+	books, err := k.readBooksLocked(rid)
 	if err != nil {
 		return kbdoc.Snapshot{}, kbdocStoreError(err)
 	}
 	snap.Books = books
-	assets, err := k.listAssetRefs(rid)
+	assets, err := k.listAssetRefsLocked(rid)
 	if err != nil {
 		return kbdoc.Snapshot{}, err
 	}
@@ -1011,18 +1326,36 @@ func (k *KBDoc) ReadPart(ctx context.Context, id kbdoc.DomainID, kind kbdoc.DocK
 	if !validKBDocKind(kind) {
 		return kbdoc.DocPart{}, kbdocInvalid("kind", "unknown document kind")
 	}
-	rid, r, err := k.requireSelectiveDomain(id)
+	rid, err := k.domainID(id)
 	if err != nil {
 		return kbdoc.DocPart{}, err
 	}
-	raw, err := k.e.Store.recordingRead(rid, kbdocDocFile[kind])
+	st := k.e.Store
+	if _, gone := st.tombstones()[rid]; gone {
+		return kbdoc.DocPart{}, kbdocLegacyFailure(ErrRecordingDeleted)
+	}
+	if st.recordingReadWait != nil {
+		st.recordingReadWait()
+	}
+	st.recFilesMu.RLock()
+	defer st.recFilesMu.RUnlock()
+	r, metaRaw, err := k.readSelectiveMetaLocked(rid)
 	if err != nil {
-		return kbdoc.DocPart{}, kbdocStoreError(err)
+		return kbdoc.DocPart{}, err
+	}
+	var raw []byte
+	if kind == kbdoc.DocMeta {
+		raw = metaRaw
+	} else {
+		raw, err = st.recordingReadLocked(rid, kbdocDocFile[kind])
+		if err != nil {
+			return kbdoc.DocPart{}, kbdocStoreError(err)
+		}
 	}
 	if raw == nil {
 		return kbdoc.DocPart{}, kbdocNotFound("part", fmt.Sprintf("%s part does not exist", kind))
 	}
-	return kbdoc.DocPart{Kind: kind, Content: raw, Revision: kbdocPartRevision(kind, raw, r.Revision)}, nil
+	return kbdoc.DocPart{Kind: kind, Content: raw, Revision: kbdocPartRevision(kind, raw, kbdocToken(r))}, nil
 }
 
 // ReadBook reads exactly one structured book (photos, artifacts or meeting) for
@@ -1039,13 +1372,22 @@ func (k *KBDoc) ReadBook(ctx context.Context, id kbdoc.DomainID, book kbdoc.Book
 	if !validKBDocBook(book) {
 		return kbdoc.BookPatch{}, kbdocInvalid("book", "must be one of photos, artifacts or meeting")
 	}
-	rid, _, err := k.requireSelectiveDomain(id)
+	rid, err := k.domainID(id)
 	if err != nil {
 		return kbdoc.BookPatch{}, err
 	}
 	st := k.e.Store
+	if _, gone := st.tombstones()[rid]; gone {
+		return kbdoc.BookPatch{}, kbdocLegacyFailure(ErrRecordingDeleted)
+	}
+	if st.recordingReadWait != nil {
+		st.recordingReadWait()
+	}
 	st.recFilesMu.RLock()
 	defer st.recFilesMu.RUnlock()
+	if _, _, err := k.readSelectiveMetaLocked(rid); err != nil {
+		return kbdoc.BookPatch{}, err
+	}
 	patch, err := k.readBookLocked(rid, book)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -1057,7 +1399,7 @@ func (k *KBDoc) ReadBook(ctx context.Context, id kbdoc.DomainID, book kbdoc.Book
 }
 
 // kbdocPartRevision is the CAS token a part carries in a snapshot. Most parts
-// share the core record revision; the meeting part's token is the meeting
+// share the record's own number (kbdocToken); the meeting part's token is the meeting
 // book's monotonic revision sum, computed from the same raw bytes so content and
 // token come from one read.
 func kbdocPartRevision(kind kbdoc.DocKind, raw []byte, coreRev int64) int64 {
@@ -1086,13 +1428,11 @@ func validKBDocBook(b kbdoc.BookName) bool {
 	return false
 }
 
-// readBooks returns the three structured books as whole JSON patches with their
-// current CAS revisions. A missing book is skipped; any other read failure is
-// returned so ReadSnapshot fails closed instead of silently dropping a book.
-func (k *KBDoc) readBooks(rid string) ([]kbdoc.BookPatch, error) {
-	st := k.e.Store
-	st.recFilesMu.RLock()
-	defer st.recFilesMu.RUnlock()
+// readBooksLocked returns the three structured books as whole JSON patches
+// with their current CAS revisions. The caller holds recFilesMu (read or
+// write). A missing book is skipped; any other read failure is returned so
+// ReadSnapshot fails closed instead of silently dropping a book.
+func (k *KBDoc) readBooksLocked(rid string) ([]kbdoc.BookPatch, error) {
 	var books []kbdoc.BookPatch
 	for _, book := range []kbdoc.BookName{kbdoc.BookPhotos, kbdoc.BookArtifacts, kbdoc.BookMeeting} {
 		patch, err := k.readBookLocked(rid, book)
@@ -1109,7 +1449,7 @@ func (k *KBDoc) readBooks(rid string) ([]kbdoc.BookPatch, error) {
 
 // readBookLocked reads exactly one book file and builds its patch with its CAS
 // revision. The caller holds recFilesMu (read or write). A missing file is
-// returned as the underlying os.ErrNotExist so callers can skip it (readBooks)
+// returned as the underlying os.ErrNotExist so callers can skip it (readBooksLocked)
 // or map it to CodeNotFound (ReadBook); every other read error is returned
 // verbatim for fail-closed mapping. Corrupt JSON is not a read failure: the raw
 // bytes come back and the revision degrades to the zero value, matching the
@@ -1127,9 +1467,12 @@ func (k *KBDoc) readBookLocked(rid string, book kbdoc.BookName) (kbdoc.BookPatch
 	default:
 		return kbdoc.BookPatch{}, kbdocInvalid("book", "must be one of photos, artifacts or meeting")
 	}
-	raw, err := os.ReadFile(st.path(KindRecording, rid, name))
+	raw, err := st.recordingReadLocked(rid, name)
 	if err != nil {
 		return kbdoc.BookPatch{}, err
+	}
+	if raw == nil {
+		return kbdoc.BookPatch{}, os.ErrNotExist
 	}
 	patch := kbdoc.BookPatch{Book: book, Data: raw}
 	switch book {
@@ -1207,7 +1550,7 @@ func (k *KBDoc) List(ctx context.Context, q kbdoc.ListQuery) (kbdoc.ListPage, er
 		r := items[i]
 		page.Items = append(page.Items, kbdoc.Snapshot{
 			DomainID:  kbdoc.DomainID(r.ID),
-			Revision:  r.Revision,
+			Revision:  kbdocToken(r),
 			UpdatedAt: r.Updated,
 		})
 	}

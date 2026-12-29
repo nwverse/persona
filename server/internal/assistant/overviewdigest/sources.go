@@ -2,9 +2,12 @@ package overviewdigest
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -69,6 +72,67 @@ func ApplyLifecycleRows(ctx context.Context, reader LifecycleReader, sinks map[s
 	}
 }
 
+// ApplySelectedLifecycleRows preserves decision freshness on partial reads
+// without loading every open task for a recount or a single task detail.
+func ApplySelectedLifecycleRows(ctx context.Context, reader LifecycleReader, sinks map[string]LifecycleSink, selected map[string]bool) {
+	scoped, ok := reader.(interface {
+		ListOpenTodoLifecycleByID(context.Context, []string) ([]db.TodoLifecycleColumns, error)
+	})
+	if !ok || selected == nil {
+		ApplyLifecycleRows(ctx, reader, sinks)
+		return
+	}
+	if len(sinks) == 0 {
+		return
+	}
+	rows, err := scoped.ListOpenTodoLifecycleByID(ctx, slices.Collect(maps.Keys(sinks)))
+	if err != nil {
+		return
+	}
+	for _, r := range rows {
+		if sink := sinks[r.ID]; sink != nil {
+			sink.SetLifecycleSignals(r.LifecycleState, r.ReviewAt, r.ExpiresAt, r.LastReviewedAt)
+		}
+	}
+}
+
+// HydrateDecisionFreshness loads persisted lifecycle signals when reader is non-nil and derives the
+// server-owned Freshness, FreshnessReason and FreshnessCheckedAt fields for each open row that waits
+// on an owner decision. Shared by to-do list reads and the direction tree so both apply one split.
+func HydrateDecisionFreshness(
+	ctx context.Context,
+	reader LifecycleReader,
+	selected map[string]bool,
+	now time.Time,
+	count int,
+	row func(i int) (id string, open bool, lifecycle *assistantwire.TodoLifecycle, check assistantwire.DecisionCheck, since time.Time, waiting bool),
+) {
+	if count == 0 {
+		return
+	}
+	if reader != nil {
+		sinks := make(map[string]LifecycleSink, count)
+		for i := range count {
+			id, open, lc, _, _, _ := row(i)
+			if open && lc != nil {
+				sinks[id] = lc
+			}
+		}
+		if len(sinks) > 0 {
+			ApplySelectedLifecycleRows(ctx, reader, sinks, selected)
+		}
+	}
+	nowUTC := now.UTC()
+	for i := range count {
+		_, open, lc, check, since, waiting := row(i)
+		if !open || lc == nil || !waiting {
+			continue
+		}
+		lc.Freshness, lc.FreshnessReason = check.DecisionFreshness(lc.LifecycleState, lc.ExpiresAt, since, true, nowUTC)
+		lc.FreshnessCheckedAt = check.CheckedAt(lc.FreshnessReason)
+	}
+}
+
 // TimeValue dereferences a persisted optional clock into a value-time DTO field (zero when unset).
 func TimeValue(p *time.Time) time.Time {
 	if p == nil {
@@ -122,6 +186,32 @@ func ApplyAskHydration(item *assistantwire.OverviewDigestItem, id string, ask as
 	}
 }
 
+// StalledAcceptanceAfter is how long a finished, fully met task may wait for its supervisor's review before the
+// Overview lists it as awaiting the owner's acceptance (#38708).
+const StalledAcceptanceAfter = 5 * time.Minute
+
+// ApplyStalledAcceptance is the safety net for an interrupted supervisor: the worker reported done with every
+// criterion met, but no review (and so no acceptance card) followed within StalledAcceptanceAfter, typically because
+// the supervising conversation stopped on a quota or crash. The row is promoted to an acceptance wait so it reaches
+// the owner instead of hiding. A row that already carries an owner wait is left alone. It reports whether it promoted.
+func ApplyStalledAcceptance(item *assistantwire.OverviewDigestItem, workerDoneAt time.Time, criteria []db.TodoCriterion, now time.Time) bool {
+	if item == nil || !item.Open || item.WaitingKind != "" || item.AskWaiting || workerDoneAt.IsZero() || len(criteria) == 0 {
+		return false
+	}
+	for _, c := range criteria {
+		if c.State != "met" {
+			return false
+		}
+	}
+	if now.Sub(workerDoneAt) < StalledAcceptanceAfter {
+		return false
+	}
+	item.Kind = assistantwire.OverviewDigestKindAcceptance
+	item.WaitingKind = assistantwire.OverviewDigestWaitAcceptance
+	item.WaitingSince = workerDoneAt
+	return true
+}
+
 // PushLevelForWhyOwner maps a decision's why_owner class to the deterministic push level the root escalation rule
 // assigns (the low-distraction P0 set: irreversible, outward, only-owner-knows; any other non-empty why is P1;
 // empty stays no level). Returned lowercase to match the digest PushLevel contract.
@@ -140,4 +230,20 @@ func PushLevelForWhyOwner(why string) string {
 func HintsFromWhyOwner(why string) (irreversible, outward bool) {
 	why = strings.TrimSpace(why)
 	return why == "irreversible", why == "visible_to_others"
+}
+
+// TasksFrom maps the scheduled routines to the digest's deterministic-backoff rows.
+func TasksFrom(tasks []schedule.Task) []assistantwire.OverviewDigestTask {
+	var out []assistantwire.OverviewDigestTask
+	for _, task := range tasks {
+		out = append(out, assistantwire.OverviewDigestTask{
+			ID:                  assistantwire.OverviewDigestID(task.ID),
+			Title:               task.Title,
+			Enabled:             task.Enabled,
+			DeterministicFails:  task.DeterministicFails,
+			FailureBackoffUntil: task.FailureBackoffUntil,
+			NextRun:             task.NextRun,
+		})
+	}
+	return out
 }

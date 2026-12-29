@@ -1,18 +1,11 @@
 package overviewdigest_test
 
 import (
-	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
-	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -79,58 +72,37 @@ func TestAskPrefixAndLegacyWaitingRemainDecisions(t *testing.T) {
 	}
 }
 
-func TestAcceptanceThroughServiceAssembly(t *testing.T) {
-	ctx := context.Background()
-	store := &platformtest.MemStore{}
-	hub := assistant.NewBusHub(assistant.BusOptions{Hub: "http://127.0.0.1:1", Token: "jb_test", Logf: func(string, ...any) {}})
-	service := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, Logf: func(string, ...any) {}})
-	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	create := func(title string) string {
-		t.Helper()
-		res := httptest.NewRecorder()
-		service.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/api/v1/todos", strings.NewReader(`{"title":`+strconvQuote(title)+`}`)))
-		if res.Code != http.StatusOK {
-			t.Fatalf("create %q = %d: %s", title, res.Code, res.Body)
-		}
-		var out struct {
-			Todo struct {
-				ID string `json:"id"`
-			} `json:"todo"`
-		}
-		if err := json.Unmarshal(res.Body.Bytes(), &out); err != nil {
-			t.Fatal(err)
-		}
-		return out.Todo.ID
-	}
-	acceptanceID := create("Synthetic accepted work")
-	if err := store.PutSetting(ctx, "assistant.acceptance", map[string]any{
-		acceptanceID: map[string]any{"asked_at": now.Add(-26 * time.Hour), "no_card": true},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	res := httptest.NewRecorder()
-	service.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/overview-digest?limit=10", nil))
-	if res.Code != http.StatusOK {
-		t.Fatalf("digest = %d: %s", res.Code, res.Body)
-	}
-	var digest assistantwire.OverviewDigest
-	if err := json.Unmarshal(res.Body.Bytes(), &digest); err != nil {
-		t.Fatal(err)
-	}
-	acceptance := findItem(t, digest, acceptanceID)
-	if acceptance.Kind != assistantwire.OverviewDigestKindAcceptance || acceptance.WaitKind != assistantwire.OverviewDigestWaitAcceptance ||
-		!slices.Equal(codes(acceptance), []string{overviewdigest.CodeAcceptanceWaitingAge}) {
-		t.Fatalf("assembled acceptance = %+v", acceptance)
-	}
-	if len(digest.TopN) != 1 || digest.Totals == nil || digest.Totals.AcceptancePending != 1 || digest.Totals.WaitingOnOwner != 0 {
-		t.Fatalf("assembled totals = %+v", digest.Totals)
-	}
-	if acceptance.DeepLink == nil || acceptance.DeepLink.TodoID != assistantwire.OverviewDigestID(acceptanceID) {
-		t.Fatalf("assembled acceptance deep link = %+v", acceptance.DeepLink)
+func TestQuietDecisionLeavesPrioritySlotsButStaysInTotals(t *testing.T) {
+	quiet := assistantwire.OverviewDigestItem{ID: "quiet", Open: true, Quiet: true, AskWaiting: true, PushLevel: "p0", CreatedAt: fixedNow.Add(-time.Hour)}
+	live := assistantwire.OverviewDigestItem{ID: "live", Open: true, AskWaiting: true, CreatedAt: fixedNow}
+	d := overviewdigest.Build(assistantwire.OverviewDigestInput{Now: fixedNow, TopNLimit: 1, Items: []assistantwire.OverviewDigestItem{quiet, live}})
+	if len(d.TopN) != 1 || d.TopN[0].ID != live.ID || d.Totals.WaitingOnOwner != 2 || len(d.Clusters) != 1 ||
+		d.Clusters[0].Open != 2 || !slices.Equal(d.Clusters[0].TopItemIDs, []assistantwire.OverviewDigestID{live.ID}) {
+		t.Fatalf("quiet owner decision displaced another item or changed counts: %+v", d)
 	}
 }
 
-func strconvQuote(value string) string {
-	raw, _ := json.Marshal(value)
-	return string(raw)
+func TestDecisionSourceVerdictInDigest(t *testing.T) {
+	asked := fixedNow.Add(-4 * 24 * time.Hour)
+	for _, tc := range []struct {
+		outcome assistantwire.DecisionCheckOutcome
+		age     time.Duration
+		reason  string
+		recheck bool
+	}{
+		{assistantwire.DecisionCheckValid, time.Hour, "source_valid", false},
+		{assistantwire.DecisionCheckUnknown, time.Hour, "source_unknown", true},
+		{assistantwire.DecisionCheckSuperseded, time.Hour, "source_superseded", true},
+		{assistantwire.DecisionCheckValid, 24 * time.Hour, "source_check_due", true},
+	} {
+		checked := fixedNow.Add(-tc.age)
+		item := assistantwire.OverviewDigestItem{ID: "review", Open: true, Kind: assistantwire.OverviewDigestKindAsk, WaitingKind: assistantwire.OverviewDigestWaitDecision, WaitingSince: asked,
+			LifecycleState: assistantwire.OverviewLifecycleNeedsRecheck, SourceCheck: assistantwire.DecisionCheck{At: checked, Outcome: tc.outcome}}
+		d := overviewdigest.Build(assistantwire.OverviewDigestInput{Now: fixedNow, Items: []assistantwire.OverviewDigestItem{item}})
+		row := findItem(t, d, "review")
+		if row.Recheck != tc.recheck || !row.ObservedAt.Equal(asked) || !slices.Equal(codes(row), []string{overviewdigest.CodeOwnerDecisionWaitingAge}) ||
+			row.Reasons[0].Params.Source != tc.reason || row.Reasons[0].Params.ReviewAt != checked.UTC().Format(time.RFC3339Nano) {
+			t.Errorf("%s: %+v", tc.reason, row)
+		}
+	}
 }

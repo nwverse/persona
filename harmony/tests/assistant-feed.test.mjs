@@ -5,7 +5,7 @@ import {readFileSync} from 'node:fs';
 
 registerHooks({
   resolve(specifier, context, next) {
-    if (context.parentURL?.endsWith('.ets') && ['../core/OutboundSenders', '../core/ChatDiagnostics', '../core/TransportPolicy', '../core/SurfaceStream', '../core/DecisionEvidenceState', '../core/ViewExpr', '../core/FeedTailProtocol'].includes(specifier)) {
+    if (context.parentURL?.endsWith('.ets') && ['../core/OutboundSenders', '../core/QuickApprovalGuard', '../core/ScreenNotice', '../core/ChatDiagnostics', '../core/TransportPolicy', '../core/SurfaceStream', '../core/DecisionEvidenceState', '../core/ViewExpr', '../core/FeedTailProtocol', '../core/ExecutionPermission'].includes(specifier)) {
       return {url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true};
     }
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
@@ -66,11 +66,18 @@ function fixture(handler, options = {}) {
       const call = {path, method, body, op, admit, repository: this};
       this.calls.push(call);
       return handler(call, state, admit);
+    },
+    async callWithHeaders(path, method = 'GET') {
+      const data = await this.call(path, method);
+      return {status: 200, data, headers: options.responseHeaders || {}};
     }
   };
   state.repository = repository;
   const model = {
     profile: {manager: state.manager},
+    features: options.features || [],
+    managers: options.managers || [],
+    rosterDefaultId: state.manager,
     sessions: options.sessions || [],
     machines: [],
     scope() { return 'hub:' + state.manager; },
@@ -145,7 +152,7 @@ test('the feed and plan start retain the conversation owner and captured reposit
   const repoA = fixture((call) => {
     if (call.path.includes('/feed')) return feedPage([feedItem('feed-plan', 'plan', {ref: 'plan-1'})], {'plan-1': plan()});
     if (call.path.startsWith('/api/v1/task-plans/plan-1?')) return {plan: plan()};
-    if (call.path.includes('/start')) return new Promise((resolve) => { completeStart = resolve; signalStart(); });
+    if (call.path.includes('/start?manager=work')) return new Promise((resolve) => { completeStart = resolve; signalStart(); });
     return {};
   });
   const repoB = fixture(async () => ({}));
@@ -156,7 +163,7 @@ test('the feed and plan start retain the conversation owner and captured reposit
   assert.match(repoA.repository.calls[0].path, /feed\?paginate=1&manager=work$/);
   const started = feed.startPlan('plan-1');
   await startReached;
-  const startCall = repoA.repository.calls.find((call) => call.path.endsWith('/task-plans/plan-1/start'));
+  const startCall = repoA.repository.calls.find((call) => call.path.endsWith('/task-plans/plan-1/start?manager=work'));
   assert.ok(startCall);
   assert.equal(startCall.repository.owner, 'work');
 
@@ -228,9 +235,9 @@ function mainPlanFixture(options={}) {
     if(call.method==='GET' && call.path==='/api/v1/task-plans/shared?manager='+manager)return read();
     if(call.method==='POST') {
       assert.equal(call.admit(),true);writes.push([call.path,call.body,call.repository.owner]);
-      const state=call.path.endsWith('/start')?'started':'dismissed';
+      const state=call.path.endsWith('/start?manager='+manager)?'started':'dismissed';
       response=feedPage([],{},options.legacy?{}:{pending_plan_ids:[]});
-      return {plan:{...offered,state}};
+      return {plan:options.result || {...offered,state}};
     }
     return {};
   },{manager,row:conversation(options.conversation||'main',manager)});
@@ -239,13 +246,25 @@ function mainPlanFixture(options={}) {
   return {...f,feed,offered,writes,load:()=>feed.open(f.model,f.row),setPage:value=>{response=value},setRead:fn=>{read=fn}};
 }
 
+test('Main dismisses deferred tasks with existing to-dos and accepts the settled started plan',async()=>{
+  const result={...plan('shared'),conversation:'ordinary',space:'design',state:'started',tasks:[{todo_id:'live'},{todo_id:'external',skipped:true}]};
+  const v=mainPlanFixture({result});
+  Object.assign(v.offered,{state:'started',tasks:[{todo_id:'live'},{todo_id:'external',permission_deferred:true}]});
+  await v.load();
+  assert.equal(await v.feed.refreshPlan('shared'),true);
+  assert.equal(v.feed.planCanDismiss('shared'),true);
+  assert.equal(await v.feed.dismissPlan('shared'),true);
+  assert.equal(v.feed.planCanDismiss('shared'),false);
+  assert.equal(v.writes.length,1);
+});
+
 test('Main starts or dismisses the original pending plan exactly once on the captured manager; merely opening performs only reads',async()=>{
   for(const action of ['start','dismiss']) {
     const v=mainPlanFixture();await v.load();assert.deepEqual(v.feed.items,[]);assert.equal(v.feed.planState('shared'),'open');assert.equal(v.writes.length,0);
     assert.equal(await v.feed.refreshPlan('shared'),true);assert.equal(v.feed.planCanStart('shared'),true);assert.equal(v.writes.length,0);
     const version=JSON.stringify(v.feed.plans.shared);
     assert.equal(await (action==='start'?v.feed.startPlan('shared',false,undefined,version):v.feed.dismissPlan('shared',version)),true);
-    assert.deepEqual(v.writes,[['/api/v1/task-plans/shared/'+action,action==='start'?{remember:false}:{},'work']]);
+    assert.deepEqual(v.writes,[['/api/v1/task-plans/shared/'+action+'?manager=work',action==='start'?{remember:false}:{},'work']]);
     assert.equal(v.feed.planCanStart('shared'),false);
   }
 });
@@ -316,7 +335,7 @@ test('an unknown plan start is reconciled and blocked from a second start', asyn
   let startCalls = 0;
   const {feed} = await opened(async (call, state) => {
     if (call.path.includes('/feed')) return feedPage([feedItem('feed-plan', 'plan', {ref: openPlan.id})], {[openPlan.id]: openPlan});
-    if (call.path === '/api/v1/task-plans/plan-unknown/start') {
+    if (call.path === '/api/v1/task-plans/plan-unknown/start?manager=work') {
       startCalls++;
       state.blocked.add(call.path);
       const error = new Error('result_unknown');
@@ -361,7 +380,7 @@ test('editing a read-only task keeps plan permission and explicit Start sends no
       [readonlyPlan.id]: {...readonlyPlan, state}
     });
     if (call.path.startsWith('/api/v1/task-plans/plan-readonly?')) return {plan: {...readonlyPlan, state}};
-    if (call.path.endsWith('/task-plans/plan-readonly/start')) {
+    if (call.path.endsWith('/task-plans/plan-readonly/start?manager=work')) {
       startBody = call.body;
       state = 'started';
       return {plan: {...readonlyPlan, state}};
@@ -390,7 +409,7 @@ test('writable plan edits can submit only the server-required permission mode', 
       [writablePlan.id]: {...writablePlan, state}
     });
     if (call.path.startsWith('/api/v1/task-plans/plan-writable?')) return {plan: {...writablePlan, state}};
-    if (call.path.endsWith('/task-plans/plan-writable/start')) {
+    if (call.path.endsWith('/task-plans/plan-writable/start?manager=work')) {
       startBody = call.body;
       state = 'started';
       return {plan: {...writablePlan, state}};
@@ -602,6 +621,311 @@ test('only a real failed-start receipt with the server retry facts can be retrie
     assert.equal(feed.canRetryReceipt(failedReceipt.id, failedTodo.id), false);
   }
   assert.equal(feed.canRetryReceipt('not-the-clicked-receipt', failedTodo.id), false);
+});
+
+async function waitFor(predicate, timeoutMs = 2000) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.ok(predicate(), 'condition was not met before timeout');
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((res) => { resolve = res; });
+  return {promise, resolve};
+}
+
+const RECOVERY_DETAIL_PATH = (id) => '/api/v1/tasks/' + id;
+const detailCalls = (repository) => repository.calls.filter(call =>
+  call.method === 'GET' && call.path.split('?')[0].startsWith('/api/v1/tasks/'));
+
+test('v0.29 sparse rows recover failed/interrupted fields from task details without /todos reads', async () => {
+  const failedId = 'task-failed';
+  const interruptedId = 'task-interrupted';
+  const failedReceipt = receipt('receipt-failed-sparse', failedId, 'failed');
+  const interruptedReceipt = receipt('receipt-interrupted-sparse', interruptedId, 'interrupted', 'pending');
+  const sparse = (id) => ({
+    id, manager: managerId, origin: conversationId, title: id, phase: 'working',
+    updated_at: '2026-12-12T09:00:00Z',
+    done_at: id === failedId ? '2026-12-12T09:00:00Z' : ''
+  });
+  const details = {
+    [failedId]: {
+      id: failedId, manager: managerId, origin: conversationId,
+      plan_id: 'plan-failed', done_at: '2026-12-12T09:00:00Z', start_error: 'Launcher unavailable', agents: []
+    },
+    [interruptedId]: {
+      id: interruptedId, manager: managerId, origin: conversationId,
+      plan_id: 'plan-interrupted', done_at: '', start_error: '',
+      agents: [{machine_id: 'machine-receipt', session_id: 'session-receipt'}]
+    }
+  };
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt, interruptedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') {
+      return {tasks: [sparse(failedId), sparse(interruptedId)]};
+    }
+    if (path.startsWith('/api/v1/tasks/') && call.method === 'GET') {
+      const id = decodeURIComponent(path.split('/')[4]);
+      return {task: details[id]};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1'], sessions: [listedSession({turn_error: 'rate_limited'})]});
+
+  await waitFor(() => detailCalls(repository).length === 2);
+  assert.equal(feed.canRetryReceipt(failedReceipt.id, failedId), true);
+  assert.equal(feed.canContinueReceipt(interruptedReceipt.id, interruptedId), true);
+  assert.deepEqual(repository.calls.filter((call) => call.path.startsWith('/api/v1/todos')).map((c) => c.path), []);
+
+  // Unchanged updated_at: the directory rebuild reuses the cache and issues no new detail read.
+  await feed.refresh();
+  await waitFor(() => feed.canRetryReceipt(failedReceipt.id, failedId));
+  assert.equal(feed.canContinueReceipt(interruptedReceipt.id, interruptedId), true);
+  assert.equal(detailCalls(repository).length, 2);
+  assert.deepEqual(repository.calls.filter((call) => call.path.startsWith('/api/v1/todos')).map((c) => c.path), []);
+});
+
+test('recovery cache is invalidated when the list row updated_at changes and list state wins', async () => {
+  const taskId = 'task-cache';
+  const failedReceipt = receipt('receipt-cache-failed', taskId, 'failed');
+  const listRows = [{
+    id: taskId, manager: managerId, origin: conversationId, phase: 'failed',
+    updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+  }];
+  let detailReads = 0;
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') return {tasks: listRows};
+    if (path === RECOVERY_DETAIL_PATH(taskId) && call.method === 'GET') {
+      detailReads += 1;
+      return {task: detailReads === 1 ? {
+        id: taskId, plan_id: 'plan-cache', start_error: 'boom', done_at: '2026-12-12T09:00:00Z', agents: []
+      } : {
+        id: taskId, plan_id: 'plan-cache', start_error: '', done_at: '',
+        agents: [{machine_id: 'machine-new', session_id: 'session-new'}]
+      }};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  await waitFor(() => feed.canRetryReceipt(failedReceipt.id, taskId));
+
+  // The task was retried elsewhere: the list now shows a working row with no done_at/start_error.
+  listRows.splice(0, 1, {
+    id: taskId, manager: managerId, origin: conversationId, phase: 'working',
+    updated_at: '2026-12-12T10:00:00Z'
+  });
+  await feed.refresh();
+  await waitFor(() => detailReads === 2);
+  assert.equal(feed.canRetryReceipt(failedReceipt.id, taskId), false);
+  const row = feed.todos.find((item) => item.id === taskId);
+  assert.equal(row.done_at, undefined);
+  assert.equal(row.start_error, undefined);
+  assert.deepEqual(row.agents, [{machine_id: 'machine-new', session_id: 'session-new'}]);
+  assert.equal(feed.directoryTodos.find((item) => item.id === taskId).done_at, undefined);
+});
+
+test('only the latest receipt per task drives recovery detail reads', async () => {
+  const taskId = 'task-latest';
+  const oldFailed = receipt('receipt-old-failed', taskId, 'failed');
+  oldFailed.at = '2026-11-01T00:00:00Z';
+  const newerCompleted = receipt('receipt-new-completed', taskId, 'completed');
+  newerCompleted.at = '2026-11-02T00:00:00Z';
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([oldFailed, newerCompleted]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') {
+      return {tasks: [{id: taskId, manager: managerId, origin: conversationId, phase: 'done', done_at: '2026-11-02T00:00:00Z'}]};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(detailCalls(repository).length, 0);
+  assert.equal(feed.canRetryReceipt(oldFailed.id, taskId), false);
+});
+
+test('recovery detail failure is not retried on message updates but is retried on the next refresh', async () => {
+  const taskId = 'task-503';
+  const failedReceipt = receipt('receipt-503', taskId, 'failed');
+  let detailReads = 0;
+  const {feed, repository, state} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') {
+      return {tasks: [{
+        id: taskId, manager: managerId, origin: conversationId, phase: 'failed',
+        updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+      }]};
+    }
+    if (path === RECOVERY_DETAIL_PATH(taskId) && call.method === 'GET') {
+      detailReads += 1;
+      if (detailReads === 1) throw Object.assign(new Error('unavailable'), {status: 503});
+      return {task: {id: taskId, plan_id: 'plan-503', start_error: 'boom', agents: []}};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+
+  await waitFor(() => detailReads === 1);
+  assert.equal(feed.todosReady, true);
+
+  // A message update must not retry the failed detail request.
+  const pushReceipt = receipt('receipt-push', taskId, 'failed');
+  state.handlers[0](JSON.stringify({type: 'assistant_feed', item: pushReceipt}));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(detailReads, 1);
+
+  // The next directory refresh resets the failure and retries once.
+  await feed.refresh();
+  await waitFor(() => detailReads === 2);
+  assert.equal(feed.canRetryReceipt(failedReceipt.id, taskId), true);
+});
+
+test('a failed detail fetch for one task does not block retrying a cached task', async () => {
+  const failedId = 'task-a';
+  const cachedId = 'task-b';
+  const failedReceipt = receipt('receipt-a', failedId, 'failed');
+  const cachedReceipt = receipt('receipt-b', cachedId, 'failed');
+  const listRow = (id) => ({
+    id, manager: managerId, origin: conversationId, phase: 'failed',
+    updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+  });
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt, cachedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') return {tasks: [listRow(failedId), listRow(cachedId)]};
+    if (path === RECOVERY_DETAIL_PATH(failedId) && call.method === 'GET') {
+      throw Object.assign(new Error('unavailable'), {status: 503});
+    }
+    if (path === RECOVERY_DETAIL_PATH(cachedId) && call.method === 'GET') {
+      return {task: {id: cachedId, plan_id: 'plan-b', start_error: 'boom-b', agents: []}};
+    }
+    if (path === '/api/v1/tasks/' + cachedId + '/retry' && call.method === 'POST') {
+      return {todo: {id: cachedId, origin: conversationId, manager: managerId}};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  await waitFor(() => feed.canRetryReceipt(cachedReceipt.id, cachedId));
+  assert.equal(feed.canRetryReceipt(failedReceipt.id, failedId), false);
+
+  assert.equal(await feed.retryReceipt(cachedReceipt.id, cachedId, 'retry'), true);
+  const posts = repository.calls.filter(call =>
+    call.method === 'POST' && call.path.includes('/retry'));
+  assert.equal(posts.length, 1);
+});
+
+test('a changed updated_at at click time waits for the fresh detail and still posts once', async () => {
+  const taskId = 'task-changed';
+  const failedReceipt = receipt('receipt-changed', taskId, 'failed');
+  const listRows = [{
+    id: taskId, manager: managerId, origin: conversationId, phase: 'failed',
+    updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+  }];
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') return {tasks: listRows};
+    if (path === RECOVERY_DETAIL_PATH(taskId) && call.method === 'GET') {
+      return {task: {id: taskId, plan_id: 'plan-changed', start_error: 'boom', agents: []}};
+    }
+    if (path === '/api/v1/tasks/' + taskId + '/retry' && call.method === 'POST') {
+      return {todo: {id: taskId, origin: conversationId, manager: managerId}};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  await waitFor(() => feed.canRetryReceipt(failedReceipt.id, taskId));
+
+  // The list row changed while still failed: the cache is stale before the click.
+  listRows[0].updated_at = '2026-12-12T10:00:00Z';
+  await feed.refresh();
+  assert.equal(await feed.retryReceipt(failedReceipt.id, taskId, 'retry'), true);
+  assert.equal(repository.calls.filter(call =>
+    call.method === 'POST' && call.path.includes('/retry')).length, 1);
+});
+
+test('an in-flight stale detail is discarded and re-read once for the newer working row', async () => {
+  const taskId = 'task-inflight';
+  const failedReceipt = receipt('receipt-inflight', taskId, 'failed');
+  const listRows = [{
+    id: taskId, manager: managerId, origin: conversationId, phase: 'failed',
+    updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+  }];
+  let detailReads = 0;
+  const gate = deferred();
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') return {tasks: listRows};
+    if (path === RECOVERY_DETAIL_PATH(taskId) && call.method === 'GET') {
+      detailReads += 1;
+      if (detailReads === 1) {
+        await gate.promise;
+        return {task: {id: taskId, plan_id: 'plan-old', start_error: 'boom', done_at: '2026-12-12T09:00:00Z', agents: []}};
+      }
+      return {task: {
+        id: taskId, plan_id: 'plan-new', start_error: '', done_at: '',
+        agents: [{machine_id: 'machine-new', session_id: 'session-new'}]
+      }};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  await waitFor(() => detailReads === 1);
+
+  // Refresh while the old detail is in flight; the row is now working with a new clock.
+  listRows.splice(0, 1, {
+    id: taskId, manager: managerId, origin: conversationId, phase: 'working',
+    updated_at: '2026-12-12T11:00:00Z'
+  });
+  await feed.refresh();
+  gate.resolve();
+  await waitFor(() => detailReads === 2);
+  const row = feed.todos.find(item => item.id === taskId);
+  assert.equal(row.done_at, undefined);
+  assert.equal(row.start_error, undefined);
+  assert.deepEqual(row.agents, [{machine_id: 'machine-new', session_id: 'session-new'}]);
+  assert.equal(feed.canRetryReceipt(failedReceipt.id, taskId), false);
+  assert.equal(repository.calls.filter(call =>
+    call.method === 'POST' && call.path.includes('/retry')).length, 0);
+});
+
+test('a 503 recovery detail at click time rejects retry without a POST', async () => {
+  const taskId = 'task-click-503';
+  const failedReceipt = receipt('receipt-click-503', taskId, 'failed');
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') {
+      return {tasks: [{
+        id: taskId, manager: managerId, origin: conversationId, phase: 'failed',
+        updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+      }]};
+    }
+    if (path === RECOVERY_DETAIL_PATH(taskId) && call.method === 'GET') {
+      throw Object.assign(new Error('unavailable'), {status: 503});
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  await waitFor(() => detailCalls(repository).length === 1);
+  assert.equal(await feed.retryReceipt(failedReceipt.id, taskId, 'retry'), false);
+  assert.equal(repository.calls.filter(call =>
+    call.method === 'POST' && call.path.includes('/retry')).length, 0);
+});
+
+test('no failed/interrupted receipt means no recovery detail fetch', async () => {
+  const receiptDone = receipt('receipt-done', 'task-done', 'completed');
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([receiptDone]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') {
+      return {tasks: [{id: 'task-done', manager: managerId, origin: conversationId, phase: 'done'}]};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  assert.equal(feed.canRetryReceipt(receiptDone.id, 'task-done'), false);
+  assert.equal(detailCalls(repository).length, 0);
 });
 
 test('Retry and Continue index a snapshot once across 2,000 receipts with equal timestamps', async (t) => {
@@ -949,7 +1273,7 @@ test('starting a plan refused with plan_overlap preserves the localized message 
   const { feed } = await opened(async (call) => {
     if (call.path.includes('/feed?')) return feedPage([{ id: 'i1', kind: 'plan', ref: plan.id, body: { plan } }], { [plan.id]: plan });
     if (call.path.startsWith('/api/v1/todos')) return { todos: [existingTodo] };
-    if (call.path.startsWith('/api/v1/task-plans/' + plan.id + '/start') && call.method === 'POST') {
+    if (call.path.startsWith('/api/v1/task-plans/' + plan.id + '/start?manager=work') && call.method === 'POST') {
       throw Object.assign(new Error('plan_overlap'), {
         status: 409,
         code: 'plan_overlap',
@@ -1053,7 +1377,7 @@ test('setPlanPermissionOverride re-previews with task edits and startPlan submit
   const f = fixture(async (call) => {
     if (call.path.includes('/feed?')) return feedPage([{ id: 'i1', kind: 'plan', ref: planId, body: { plan: taskPlan } }], { [planId]: taskPlan });
     if (call.path.startsWith('/api/v1/todos')) return { todos: [] };
-    if (call.path.endsWith('/permission-preview')) {
+    if (call.path.endsWith('/permission-preview?manager=work')) {
       previewBodies.push(call.body);
       previewCount++;
       const requested = call.body?.tasks?.[0]?.permission || 'auto';
@@ -1072,7 +1396,7 @@ test('setPlanPermissionOverride re-previews with task edits and startPlan submit
         }]
       };
     }
-    if (call.path.endsWith('/permission-start')) {
+    if (call.path.endsWith('/permission-start?manager=work')) {
       startBodies.push(call.body);
       return { plan: { ...taskPlan, state: 'started', tasks: [{ ...taskPlan.tasks[0], todo_id: 't1' }] } };
     }
@@ -1102,4 +1426,244 @@ test('setPlanPermissionOverride re-previews with task edits and startPlan submit
   assert.equal(startBodies[0].permissions[0].requested, 'default');
   assert.equal(startBodies[0].permissions[0].source, 'explicit');
   assert.equal(feed.planPermissionOverride(planId, 0), '');
+});
+
+const u7Clear = {clear_floor_seq: 7500, clear_floor_at: '2026-11-11T10:00:01.000000500Z'};
+
+function u7Card(id, epoch, seq, at = '2026-11-11T10:00:02.000000001Z') {
+  return {...feedItem(id, 'notice', {at}), after_item_id: 'user-' + id, turn_id: 'turn-' + id,
+    causal_epoch: epoch, causal_seq: seq};
+}
+
+function u7Push(state, item, manager = managerId) {
+  const payload = JSON.stringify({type: 'assistant_feed', conversation: conversationId, manager, item});
+  for (const handler of state.handlers) handler(payload, 'assistant_feed');
+}
+
+test('B22 feed preserves real HTTP and WS card anchors, independent sequences and RFC3339 nanoseconds', async t => {
+  const cold = u7Card('cold', 9, 1);
+  const live = u7Card('live', 9, 2, '2026-11-11T10:00:02.000000002Z');
+  const {feed, state} = await opened(async ({path}) => path.includes('/feed') ? feedPage([cold]) : {});
+  t.after(() => feed.close());
+  u7Push(state, live);
+  u7Push(state, u7Card('foreign', 9, 3), 'other');
+  assert.deepEqual(feed.items, [cold, live]);
+});
+
+test('B22 feed applies a committed clear to cards and view state without comparing transcript and feed counters', async t => {
+  const old = u7Card('old', 9, 6010, '2026-11-11T10:02:00.000000001Z');
+  const fresh = u7Card('fresh', 10, 6011);
+  let page = feedPage([old], {}, {
+    views: {v: {id: 'v', version: 1, conversation: conversationId}}, view_blocks: ['old#0/0'],
+    task_cards: [{id: 'task1', at: timestamp}]
+  });
+  const {feed, state} = await opened(async ({path}) => path.includes('/feed') ? page : {});
+  t.after(() => feed.close());
+  assert.deepEqual(feed.viewBlocks, ['old#0/0']);
+  page = feedPage([fresh], {}, u7Clear);
+  await feed.refresh();
+  u7Push(state, old);
+  assert.deepEqual({items: feed.items, views: feed.views, blocks: feed.viewBlocks, tasks: feed.taskCards},
+    {items: [fresh], views: {}, blocks: [], tasks: []});
+});
+
+test('B22 feed drops a pre-clear WS card with skewed wall clock even on a cold first page', async t => {
+  const fresh = u7Card('fresh', 10, 6011);
+  const {feed, state} = await opened(async ({path}) => path.includes('/feed') ? feedPage([fresh], {}, u7Clear) : {});
+  t.after(() => feed.close());
+  u7Push(state, u7Card('skewed', 9, 6010, '2026-11-12T10:00:00Z'));
+  u7Push(state, u7Card('live', 10, 6012, '2026-11-11T10:00:03Z'));
+  assert.deepEqual(feed.items.map(row => row.id), ['fresh', 'live']);
+});
+
+test('B22 legacy feed applies the exact clear timestamp to delayed WS frames without inventing causal fields', async t => {
+  const {feed, state} = await opened(async ({path}) => path.includes('/feed') ? feedPage([], {}, u7Clear) : {});
+  t.after(() => feed.close());
+  const keep = feedItem('later', 'notice', {at: '2026-11-11T10:00:01.000000501Z'});
+  u7Push(state, keep);
+  u7Push(state, feedItem('earlier', 'notice', {at: '2026-11-11T10:00:01.000000499Z'}));
+  assert.deepEqual(feed.items, [keep]);
+});
+
+test('B22 feed legacy nanosecond order survives WS arrival and ID order with same-millisecond precision', async t => {
+  const late = feedItem('a', 'notice', {at: '2026-11-11T10:00:01.000000501Z'});
+  const early = feedItem('z', 'notice', {at: '2026-11-11T11:00:01.000000499+01:00'});
+  const {feed, state} = await opened(async ({path}) => path.includes('/feed') ? feedPage([late]) : {});
+  t.after(() => feed.close());
+  u7Push(state, early);
+  assert.deepEqual(feed.items, [early, late]);
+});
+
+test('B22 feed does not downgrade a replacement card when the prior epoch is replayed', async t => {
+  const fresh = u7Card('same', 3, 99);
+  const {feed, state} = await opened(async ({path}) => path.includes('/feed') ? feedPage([fresh]) : {});
+  t.after(() => feed.close());
+  u7Push(state, {...u7Card('same', 2, 98), body: {text: 'rewound'}});
+  assert.deepEqual(feed.items, [fresh]);
+});
+
+test('B22 feed invalidates outstanding older page, cursor and stale projection after a concurrent clear', async t => {
+  const old = u7Card('old', 2, 98, timestamp), fresh = u7Card('fresh', 3, 99);
+  let release, entered, loadingMore = false;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const loading = new Promise(resolve => { entered = resolve; });
+  const {feed} = await opened(async ({path}) => {
+    if (!path.includes('/feed')) return {};
+    const query = new URL(path, 'https://test.invalid').searchParams;
+    if (loadingMore && query.get('cursor') === 'old-page') { entered(); return delayed; }
+    if (query.has('since')) return feedPage([fresh], {}, u7Clear);
+    return feedPage([old], {}, {next_cursor: 'old-page'});
+  });
+  t.after(() => feed.close());
+  loadingMore = true;
+  const older = feed.loadMore();
+  await loading;
+  await feed.refresh();
+  release(feedPage([old], {}, {next_cursor: 'pre-clear-next', view_blocks: ['old#0/0']}));
+  const accepted = await older;
+  assert.deepEqual({accepted, cursor: feed.nextCursor, items: feed.items, blocks: feed.viewBlocks},
+    {accepted: false, cursor: '', items: [fresh], blocks: []});
+});
+
+test('B22 feed retains its clear across remounts while a different owner with the same row is independent', async t => {
+  const old = feedItem('old', 'notice', {at: timestamp});
+  const f = await opened(async ({path}) => path.includes('/feed') ? feedPage([], {}, u7Clear) : {});
+  f.feed.close();
+  f.state.epoch++;
+  const reopened = new AssistantFeedModel();
+  await reopened.open(f.model, f.row, false);
+  t.after(() => reopened.close());
+  const other = await opened(async () => feedPage());
+  t.after(() => other.feed.close());
+  u7Push(f.state, old);
+  u7Push(other.state, old);
+  assert.deepEqual([reopened.items, other.feed.items], [[], [old]]);
+});
+
+test('B22 a negotiated tail ignores an older clear envelope on its pending continuation', async t => {
+  const current = u7Card('current', 10, 7);
+  const f = fixture(async ({path}) => {
+    if (!path.includes('/feed')) return {};
+    if (path.includes('pending_cursor=')) return feedPage([], {}, {
+      clear_floor_seq: 6000, clear_floor_at: timestamp, pending_items: [u7Card('obsolete', 9, 6)],
+      task_cards: [{id: 'retired'}], pending_cursor: ''
+    });
+    return feedPage([current], {}, {...u7Clear, pending_items: [], pending_cursor: 'pending', older_cursor: 'older'});
+  });
+  f.model.managers = [{id: managerId, feed_tail: true}];
+  const feed = new AssistantFeedModel();
+  t.after(() => feed.close());
+  await feed.open(f.model, f.row);
+  assert.ok(f.repository.calls.some(call => call.path.includes('pending_cursor=pending')));
+  assert.deepEqual([feed.items, feed.taskCards, feed.nextCursor], [[current], [], 'older']);
+});
+
+test('B22 authoritative post-clear history may contain surviving cards from before a later branch rewind', async t => {
+  const current = u7Card('current', 12, 92);
+  const prior = u7Card('prior', 10, 88, '2026-11-11T10:00:01.500000001Z');
+  const {feed} = await opened(async ({path}) => {
+    if (!path.includes('/feed')) return {};
+    return path.includes('cursor=')
+      ? feedPage([prior], {}, u7Clear)
+      : feedPage([current], {}, {...u7Clear, next_cursor: 'page2'});
+  });
+  t.after(() => feed.close());
+  assert.deepEqual(feed.items, [prior, current]);
+});
+
+test('B22 a malformed floor and a foreign owner cannot wipe an active window', async t => {
+  const current = u7Card('current', 8, 3);
+  let page = feedPage([current]);
+  const {feed, state} = await opened(async ({path}) => path.includes('/feed') ? page : {});
+  t.after(() => feed.close());
+  page = feedPage([], {}, {clear_floor_seq: -2, clear_floor_at: 'invalid'});
+  await feed.refresh();
+  u7Push(state, u7Card('wrong', 20, 300), 'another-owner');
+  assert.deepEqual(feed.items, [current]);
+});
+
+test('B22 deletion retires the outstanding feed read and its previous cards', async t => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const f = fixture(async ({path}) => path.includes('/feed') ? pending : {});
+  const feed = new AssistantFeedModel();
+  t.after(() => feed.close());
+  const opened = feed.open(f.model, f.row);
+  f.state.handlers[0](JSON.stringify({type: 'conversation_deleted', manager: managerId, conversation: conversationId}));
+  release(feedPage([u7Card('gone', 8, 3)], {}, {next_cursor: 'gone'}));
+  await opened;
+  assert.deepEqual([feed.items, feed.nextCursor, feed.error], [[], '', 'conversation_deleted']);
+});
+
+test('B22 first page clear discards earlier live view state even when no feed card had arrived', async t => {
+  let finish;
+  const page = new Promise(resolve => { finish = resolve; });
+  const f = fixture(async ({path}) => path.includes('/feed') ? page : {});
+  const feed = new AssistantFeedModel();
+  t.after(() => feed.close());
+  const ready = feed.open(f.model, f.row);
+  f.state.handlers[0](JSON.stringify({type: 'assistant_view_block', key: 'old#0/0', manager: managerId, conversation: conversationId}));
+  assert.deepEqual(feed.viewBlocks, ['old#0/0']);
+  finish(feedPage([], {}, u7Clear));
+  await ready;
+  assert.deepEqual(feed.viewBlocks, []);
+});
+
+test('B22 time-first and sequence-first halves of a clear preserve valid cards when the companion arrives', async t => {
+  for (const first of [{clear_floor_seq: 0}, {clear_floor_at: u7Clear.clear_floor_at}]) {
+    const current = u7Card('after-zero', 3, 3);
+    let page = feedPage([current], {}, first);
+    const {feed} = await opened(async ({path}) => path.includes('/feed') ? page : {});
+    t.after(() => feed.close());
+    page = feedPage([], {}, {clear_floor_seq: 0, clear_floor_at: u7Clear.clear_floor_at});
+    await feed.refresh();
+    assert.deepEqual(feed.items, [current]);
+  }
+});
+
+test('B22 a legacy refresh cursor keeps the latest nanosecond from the complete window', async t => {
+  const old = feedItem('a', 'notice', {at: '2026-11-11T10:00:01.000000480Z'});
+  const live = feedItem('b', 'notice', {at: '2026-11-11T10:00:01.000000481Z'});
+  const {feed, repository} = await opened(async ({path}) => path.includes('/feed') ? feedPage([old, live]) : {});
+  t.after(() => feed.close());
+  await feed.refresh();
+  const since = repository.calls.find(call => call.path.includes('since='));
+  assert.equal(new URL(since.path, 'https://test.invalid').searchParams.get('since'), live.at);
+});
+
+test('B22 live view updates the server sorting state at the same version while preserving exact ownership', async t => {
+  const view = {id: 'progress', conversation: conversationId, version: 8, pin: 'top', view: {sections: []}};
+  const {feed, state} = await opened(async ({path}) => path.includes('/feed') ? feedPage([], {}, {views: {progress: view}}) : {});
+  t.after(() => feed.close());
+  const emit = changed => state.handlers[0](JSON.stringify({
+    type: 'assistant_view', manager: managerId, conversation: conversationId, view: changed
+  }));
+  const sorting = {...view, view: {sections: [{key: 'confirm', items: [{type: 'loading', title: 'Sorting'}]}]}};
+  emit(sorting);
+  assert.deepEqual(feed.views.progress, sorting);
+  emit({...view, version: 9, conversation: ' ' + conversationId});
+  assert.deepEqual(feed.views.progress, sorting);
+  emit(view);
+  assert.deepEqual(feed.views.progress, view);
+});
+
+test('B22 unscoped replay cannot re-enable retired inline replies or resurrect old pinned views after a clear', async t => {
+  const old = {id: 'old', conversation: conversationId, version: 7, pin: 'top', view: {sections: []}};
+  const valid = {...old, id: 'current', version: 8};
+  let page = feedPage([u7Card('current', 3, 99)], {}, u7Clear);
+  const {feed, state} = await opened(async ({path}) => path.includes('/feed') ? page : {});
+  t.after(() => feed.close());
+  const emit = frame => state.handlers[0](JSON.stringify({manager: managerId, conversation: conversationId, ...frame}));
+  emit({type: 'assistant_view', view: old});
+  emit({type: 'assistant_view_action', action: {key: old.id, action: 'reply', client_msg_id: 'stale',
+    status: 'sent', revision: 5, version: old.version}});
+  emit({type: 'assistant_view_block', key: 'retired#0/0'});
+  assert.deepEqual([feed.views, feed.viewActions, feed.viewBlocks], [{}, {}, []]);
+  emit({type: 'assistant_view', view: valid});
+  emit({type: 'assistant_view_block', key: 'current#0/0'});
+  page = feedPage([], {}, {...u7Clear, views: {current: valid}, view_blocks: ['current#0/0']});
+  await feed.refresh();
+  assert.deepEqual([feed.views, feed.viewBlocks], [{current: valid}, ['current#0/0']]);
+  emit({type: 'assistant_view', view: {...valid, version: 9}});
+  assert.equal(feed.views.current.version, 9);
 });

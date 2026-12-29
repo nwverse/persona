@@ -4,16 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"slices"
-	"strings"
 	"time"
 
-	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -23,32 +23,20 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The scheduler reaches the rest of the assistant through its Host (#23799). The root pairs data from sibling
-// components, such as a workout report and the Health conversation for the day the workout started.
-
-// schedule is the Service's schedule component (internal/assistant/schedule). A Service gets it at its first use, a
-// Service a test builds as a literal too, with the empty books the Service's own fields had before the move (#23799).
 func (s *Service) schedule() *schedule.Component {
 	if c := s.backgroundComponents.schedule.Load(); c != nil {
 		return c
 	}
-	c := schedule.NewWithFeatures(scheduleHost{s, s, s, s, s}, scheduleBriefing{s}, s.pageRoutine(), s.pushRoutine)
+	c := schedule.NewWithFeatures(scheduleHost{s, s, s, s, s}, scheduleBriefing{s}, s.pageRoutine(), s.pushRoutine, schedule.WithOwnedSlotResolver(schedule.OwnedSlotResolver(&s.moduleRuntime)),
+		schedule.WithWaits(cardWaits{s}, &s.questions, s.fleetOn),
+		askround.ScheduleChecks(s, &s.askTodos, &s.live.asked, s.routineChecks, s.privateSeats, s.outwardReader, s.toolVisibilityRefusal))
 	c.SetParkWake(s.listParkWakeOns, s.applyParkWakeOn)
-	c.SetFleetAutonomy(
-		func(ctx context.Context, callerMachine, callerSession, targetMachine string) bool {
-			_, historyOK := s.fleetStore().(resolvedInteractionInserter)
-			return historyOK && s.trustedInternalCaller(ctx, callerMachine, callerSession) && s.confirmedFleetMachine(ctx, targetMachine)
-		},
-		func(ctx context.Context, machine, session, toolName, op, setting, summary string, before, after json.RawMessage, restoreTool string, restoreArgs json.RawMessage, save func(context.Context) error) error {
-			return s.auditFleetAutonomy(ctx, machine, session, toolName, op, setting, summary, before, after, restoreTool, restoreArgs, proto.DecisionDirection, save)
-		},
-	)
+	c.SetScriptNodeCapable(func(m string) bool { return routinecheck.ScheduledScriptCapable(m, s.devs) })
 	s.backgroundComponents.schedule.CompareAndSwap(nil, c)
 	return s.backgroundComponents.schedule.Load()
 }
+func (s *Service) ScheduleComponent() *schedule.Component { return s.schedule() }
 
-// scheduleHost is the schedule component's Host: the Service it forwards to, held in a field (platform_host.go says
-// why).
 type scheduleHost struct {
 	platform.Base
 	platform.Routes
@@ -65,52 +53,49 @@ func (h scheduleHost) ActiveExternalWatchWake(machine string, session string, no
 	mark, ok := h.s.activeExternalWatchWake(machine, session, now)
 	return mark.watchID, ok
 }
-
+func (h scheduleHost) ArchiveQuietScheduledConversation(ctx context.Context, machine, sid string, rev int64, updated time.Time) (bool, error) {
+	return h.s.archive().CheckQuiet(ctx, h.s.store(), h.s.supervisors(ctx), h.s.Session, machine, sid, rev, updated)
+}
 func (h scheduleHost) ArmFanoutWake(w schedule.DelayedWait, persisted bool) {
 	h.s.armFanoutWake(w, persisted)
 }
-
 func (h scheduleHost) ArmReceiptRecheck(w schedule.DelayedWait, persisted bool) {
 	h.s.armReceiptRecheck(w, persisted)
 }
-
 func (h scheduleHost) Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 	if r, ok := h.s.tryAutonomousRoutineCheck(ctx, ix); ok {
 		return r, nil
 	}
 	return h.s.ask(ctx, ix)
 }
-
 func (h scheduleHost) ClearConversationOriginDevice(sid string) {
 	h.s.clearConversationOriginDevice(sid)
 }
-
 func (h scheduleHost) ConfirmOutboundOrErr(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error {
 	return h.s.confirmOutboundOrErr(ctx, machine, self, targetMachine, targetSession, tool, text, summary, args, nothing)
 }
-
 func (h scheduleHost) CrossSpaceDenied(ctx context.Context, callerSpace string, targetSpace string) bool {
 	return h.s.crossSpaceDenied(ctx, callerSpace, targetSpace)
 }
-
 func (h scheduleHost) DefaultPermissionMode(ctx context.Context) string {
 	return h.s.defaultPermissionMode(ctx)
 }
-
-func (h scheduleHost) DirectionClearInProgress(ctx context.Context, machine string, id string) bool {
-	return h.s.logicalHistory().DirectionClearInProgress(ctx, machine, id)
+func (h scheduleHost) DeviceWithErr(ctx context.Context, id string) (assistantwire.Device, bool, error) {
+	return h.s.deviceWithErr(ctx, id)
 }
-
+func (h scheduleHost) RunWaits(ctx context.Context, machine string, id string, due bool) bool {
+	if !due {
+		return h.s.logicalHistory().DirectionClearInProgress(ctx, machine, id)
+	}
+	return h.s.refusalStops(ctx, machine, id)
+}
 func (h scheduleHost) DirectionTaskPrompt(ctx context.Context, t schedule.Task, due time.Time, now time.Time, loc *time.Location, manual bool, kb bool) string {
 	return h.s.directionTaskPrompt(ctx, t, due, now, loc, manual, kb)
 }
-
 func (h scheduleHost) EnsureFanoutLoaded(ctx context.Context) { h.s.ensureFanoutLoaded(ctx) }
-
 func (h scheduleHost) ExitRedact(ctx context.Context, text string, sid string, space string) bool {
 	return h.s.exitRedact(ctx, text, sid, space)
 }
-
 func (h scheduleHost) FanoutSenderWindow(sender string, now time.Time) map[string]time.Time {
 	return h.s.fanoutSenderWindow(sender, now)
 }
@@ -179,10 +164,6 @@ func (h scheduleHost) MachineFallbackScheduleMachine(ctx context.Context, defMac
 	return h.s.machineFallbackScheduleMachine(ctx, defMachine, now)
 }
 
-func (h scheduleHost) ManagerCardsOf(machine string, id string) (int, bool) {
-	return h.s.managerCardsOf(machine, id)
-}
-
 func (h scheduleHost) ManagerOriginDecision(ctx context.Context, machine string, session string, startOrigin string, newConversation bool) (string, bool) {
 	return h.s.managerOriginDecision(ctx, machine, session, startOrigin, newConversation)
 }
@@ -207,15 +188,13 @@ func (h scheduleHost) NodeCall(ctx context.Context, machine string, method strin
 
 func (h scheduleHost) NodeLayer() bool { return h.s.nodeLayer() }
 
-func (h scheduleHost) NoteAsked(session string) { h.s.noteAsked(session) }
+func (h scheduleHost) NoteAsked(session string) { h.s.fleet.done.NoteAsked(session, time.Now()) }
 
-func (h scheduleHost) NoteReportTurn(session string) { h.s.noteReportTurn(session) }
+func (h scheduleHost) NoteReportTurn(session string) {
+	h.s.fleet.done.NoteReportTurn(session, time.Now())
+}
 
 func (h scheduleHost) ObserveStoreWriteErr(err error) { h.s.observeStoreWriteErr(err) }
-
-func (h scheduleHost) OwnQuestionOut(machine string, id string) bool {
-	return h.s.ownQuestionOut(machine, id)
-}
 
 func (h scheduleHost) OwnerHold(now time.Time) func(schedule.Task, time.Time) time.Duration {
 	present := h.s.ownersPresent(now)
@@ -254,6 +233,13 @@ func (h scheduleHost) RetargetFormerMainTask(ctx context.Context, t *schedule.Ta
 
 func (h scheduleHost) RunRetry() time.Duration { return h.s.runRetry }
 
+func (h scheduleHost) SpaceDisabled(space string) bool {
+	return space == SpaceHealth && !h.s.healthOn()
+}
+func (h scheduleHost) HealthWorkoutsDisabled() bool {
+	return !h.s.healthClaimed(context.Background())
+}
+
 func (h scheduleHost) ScheduleConclusionRelay(ctx context.Context) (string, *bool) {
 	v, _ := h.s.settingsLastGood(ctx) // not settings: its hello would ask the nodes after every run
 	return v.OrchestrationPolicy, v.ScheduleConclusionRelay
@@ -281,7 +267,7 @@ func (h scheduleHost) FallbackLaunchers(ctx context.Context, tier, machine strin
 }
 
 func (h scheduleHost) EscalateScheduleFailure(ctx context.Context, machine, session, title, text string) {
-	a := inboxPostArgs{Title: title, Summary: text, Tier: TierAction, Reason: title}
+	a := inboxPostArgs{Title: title, Summary: text, Tier: record.TierAction, Reason: title}
 	if _, err := h.s.postToInbox(ctx, machine, session, a, time.Now()); err != nil {
 		h.s.logf("schedule escalation: Inbox row: %v", err)
 	}
@@ -333,9 +319,12 @@ func (h scheduleHost) StartTaskConversation(ctx context.Context, t schedule.Task
 	return h.s.startTaskConversation(ctx, t, text, ex, newSessionID)
 }
 
-// PageRoutineRunRecorded finalizes a pending startup grant after the initial durable run record exists.
 func (h scheduleHost) PageRoutineRunRecorded(ctx context.Context, routine, runID, machine, session string) {
 	h.s.pageRoutineRunRecorded(ctx, routine, runID, machine, session)
+}
+
+func (s *Service) pageRoutineRunRecorded(ctx context.Context, routine, runID, machine, session string) {
+	s.pageRoutine().RunRecorded(ctx, routine, runID, machine, session)
 }
 
 func (h scheduleHost) StoreInstalled() bool { return h.s.storeInstalled() }
@@ -367,22 +356,10 @@ func (h scheduleHost) ValidateTaskSelections(ctx context.Context, machine string
 	return h.s.validateTaskSelections(ctx, machine, sid, params, promptSelections)
 }
 
-func (h scheduleHost) WaitKey(machine string, session string, c proto.Session) string {
-	return h.s.waitKey(machine, session, c)
-}
-
-func (h scheduleHost) WaitPreparedCard(ctx context.Context, ix proto.Interaction, op approvalops.Operation) (approvalops.Outcome, error) {
-	return h.s.waitPreparedCard(ctx, ix, op)
-}
-
 func (h scheduleHost) WorkEntry(k [2]string) (db.SessionWork, bool) { return h.s.workEntry(k) }
 
-// The root's rules and shared constants the schedule asks for (schedule.map's c.host ident lines).
 func (scheduleHost) AgentState(sess proto.Session, seenAt time.Time) string {
 	return agentState(sess, seenAt)
-}
-func (scheduleHost) ListScopeIncludes(scope spaceprofile.ListScope, raw string) bool {
-	return listScopeIncludes(scope, raw)
 }
 func (scheduleHost) NewGuestSessionID() string { return newGuestSessionID() }
 func (scheduleHost) NextFanoutSlot(actual map[string]time.Time, waits []schedule.DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time {
@@ -399,72 +376,10 @@ func (scheduleHost) WithTaskViewMemo(ctx context.Context) context.Context {
 func (scheduleHost) SettingCardWait() time.Duration { return settingCardWait }
 func (scheduleHost) ErrNotReady() error             { return errNotReady }
 
-// managerCardsOf is how many cards the fleet holds for machine's session id; only is false when one of them is not a
-// managerOwnedQuestion.
-func (s *Service) managerCardsOf(machine, id string) (n int, only bool) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	for _, p := range s.fleet.interactions {
-		if p.ix.MachineID != machine || p.ix.SessionID != id {
-			continue
-		}
-		if !managerOwnedQuestion(p.ix) {
-			return 0, false
-		}
-		n++
-	}
-	return n, true
-}
-
-// ownQuestionOut: a card the conversation raised through the manager's own tools (ask_user, a confirmation) is out.
-// The snapshot puts it among the fleet's cards a moment later; one listed there already reads busy all the same.
-func (s *Service) ownQuestionOut(machine, id string) bool {
-	s.questions.mu.Lock()
-	defer s.questions.mu.Unlock()
-	for _, q := range s.questions.m {
-		if q != nil && q.ix.SessionID == id && (q.ix.MachineID == "" || q.ix.MachineID == machine) {
-			return true
-		}
-	}
-	return false
-}
-
-// waitKey names the wait session is in: the cards it waits on (their ids), else when it entered the state it is in.
-// A card answered and a new one raised is another wait.
-func (s *Service) waitKey(machine, session string, c proto.Session) string {
-	local := s.fleetOn() && machine != DeviceAll // as localFleetDeviceCall handles session.get
-	if local && c.MachineID != "" {
-		machine = c.MachineID // the returned row uses the canonical machine id
-	}
-	s.fleet.mu.Lock()
-	var ids []string
-	for id, p := range s.fleet.interactions {
-		if p.ix.SessionID == session {
-			ids = append(ids, id)
-		}
-	}
-	mk, marked := s.fleet.stateMarks.Get(machine, session)
-	s.fleet.mu.Unlock()
-	if len(ids) > 0 {
-		slices.Sort(ids)
-		return session + "|" + strings.Join(ids, ",")
-	}
-	// A local read can see a new wait before it is published. Its provisional time (or a mark for a different
-	// state) would name a second wait once publication gives this one its time. A hub read already has a wire time.
-	if local && (!marked || mk.State() != c.State) {
-		return ""
-	}
-	at := c.StateSince
-	if marked && !mk.At().IsZero() {
-		at = mk.At()
-	}
-	return session + "|" + c.State + "@" + at.UTC().Format(time.RFC3339Nano)
-}
-
 // quietTaskTurn: session is a quiet task's own conversation whose turn may go unpushed now
 // (assistantwire.QuietTaskFinish): the channels' mirror leaves it out, as the hub's finished push does.
 func (s *Service) quietTaskTurn(ctx context.Context, machine, session string) bool {
-	if s.meetingTurnNow(machine, session) { // a meeting's batch started it: a side exchange, mirrored nowhere (meeting_turns.go)
+	if s.meetingHooks().TurnNow(machine, session) { // a meeting's batch started it: a side exchange, mirrored nowhere (meeting_turns.go)
 		return true
 	}
 	if end, ok := ctx.Value(supervisionEndKey{}).(supervisionEnd); ok && !end.hold.At.IsZero() {
@@ -475,7 +390,7 @@ func (s *Service) quietTaskTurn(ctx context.Context, machine, session string) bo
 	if !ok {
 		return false
 	}
-	if s.schedule().QuietScheduledInput(ctx, machine, sess) {
+	if s.conversationAttention().SilentReaction(ctx, machine, sess) || s.schedule().QuietScheduledInput(ctx, machine, sess) {
 		return true
 	}
 	if _, quiet := s.schedule().QuietRunTurn(ctx, machine, sess); quiet { // nothing to report (schedule_quiet.go)
@@ -497,7 +412,7 @@ func (s *Service) knownMain(ctx context.Context) (string, bool) {
 func taskStartParams(t schedule.Task, text string, ex schedule.TaskExecution) startParams {
 	return startParams{modelSource: modelhttp.Source{Role: "routine", Todo: t.TodoID, Routine: t.ID}, Text: text, Source: schedule.TaskMessageSource(t), PermissionMode: t.PermissionMode,
 		Purpose: "task." + t.ID, Space: t.Space, Origin: OriginTask, OriginRef: t.ID, MachineID: ex.MachineID, Cwd: ex.Cwd,
-		TaskExecution: true, LegacyTaskExecution: ex.LegacyCompatible, PromptSelections: t.PromptSelections, Visitor: t.Visitor,
+		TaskExecution: true, LegacyTaskExecution: ex.LegacyCompatible, PromptSelections: t.PromptSelections, Visitor: t.Visitor, DMVisitor: t.DMVisitor,
 		TaskModel: &ModelBinding{Provider: models.LauncherProvider(ex.Launcher), Model: ex.Model, Effort: ex.Effort, PermissionMode: ex.PermissionMode}}
 }
 
@@ -589,10 +504,12 @@ func (s *Service) callDevice(ctx context.Context, call DeviceCall) (json.RawMess
 			if err = s.checkRoutedWake(ctx, call.Method); err != nil {
 				return nil, err
 			}
-			res, ok, err = s.localFleetDeviceCall(ctx, call)
-		}
-		if !ok {
-			res, err = s.hub.DeviceCall(ctx, call)
+			res, err = roundbind.DoSend(ctx, func(fctx context.Context) (json.RawMessage, error) {
+				if out, handled, derr := s.localFleetDeviceCall(fctx, call); handled {
+					return out, derr
+				}
+				return s.hub.DeviceCall(fctx, call)
+			})
 		}
 		return res, err
 	}
@@ -628,7 +545,7 @@ func (s *Service) transientTriageOn(ctx context.Context) bool {
 
 // exitRedact: text, leaving the assistant from conversation sid in space, must not show on the lock screen.
 func (s *Service) exitRedact(ctx context.Context, text, sid, space string) bool {
-	return s.exitPolicy(ctx, text, sid, space).Redact
+	return s.exitPolicy(ctx, text, sid, space).Redacts()
 }
 
 // humanSentHas and humanSentFirst: a person sent this line of session (humanSends.has, humanSends.hasFirst).
@@ -651,10 +568,12 @@ func (s *Service) keepNoticeLater(to, src, title, text string) (int, bool) {
 	})
 }
 
-// pushRoutine pushes n, a scheduled task's notice from the card source src, and records it in the notification log
-// when the hub took it: the task, its run and the run's status, and its space (spaceKnown: told, not guessed).
+// pushRoutine sends and records the scheduled task's notice with its run and space.
 func (s *Service) pushRoutine(ctx context.Context, src string, n Notification, taskID, taskTitle, runID string,
 	runStatus assistantwire.NotificationRunStatus, space string, spaceKnown bool) error {
+	if n.RelatedKey == "" {
+		n.RelatedKey = "schedule:" + taskID + ":" + src + ":" + runID
+	}
 	res, err := s.pushResult(withCard(ctx, src), n)
 	if err == nil {
 		s.recordNotification(ctx, notificationEntry{
@@ -694,10 +613,7 @@ func (hook scheduleBriefing) Prepare(ctx context.Context, task *schedule.Task, a
 
 func (hook scheduleBriefing) InputsQuiet(ctx context.Context, task schedule.Task, at time.Time) bool {
 	service := hook.s
-	service.accept.mu.Lock()
-	loaded := service.accept.loaded
-	service.accept.mu.Unlock()
-	if !loaded || !service.todosLoaded() || !service.inboxBookLoaded() || service.inboxHasBriefingUpdates(at.Add(-24*time.Hour)) {
+	if !service.accept.Loaded() || !service.todosLoaded() || !service.inboxBookLoaded() || service.inboxHasBriefingUpdates(at.Add(-24*time.Hour)) {
 		return false
 	}
 	if !briefingadapt.ExternalInputsAbsent(ctx, service.appCall) {

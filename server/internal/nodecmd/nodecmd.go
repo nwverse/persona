@@ -6,10 +6,8 @@
 package nodecmd
 
 import (
-	_ "github.com/nwverse/persona/server/internal/modules/all/node" // the modules that run on the node (Provider seams)
 	// A command started in a folder that does not answer: `tool` goes on from "/", the rest goes back to the folder
 	// (internal/startdir moves it before Go's os package would wait for the folder; settle decides once os has started).
-	_ "github.com/nwverse/persona/server/internal/startdir/settle"
 
 	"context"
 	"encoding/json"
@@ -25,9 +23,12 @@ import (
 	"github.com/nwverse/persona/server/internal/errreport/nodeerrors"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/machineops"
 	"github.com/nwverse/persona/server/internal/mcpserver"
+	_ "github.com/nwverse/persona/server/internal/modules/all/node" // the modules that run on the node (Provider seams)
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/node/machineops"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/commandport"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -37,6 +38,7 @@ import (
 	"github.com/nwverse/persona/server/internal/procs"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 	"github.com/nwverse/persona/server/internal/scriptcli"
+	_ "github.com/nwverse/persona/server/internal/startdir/settle"
 	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/toolcli"
 	"github.com/nwverse/persona/server/internal/writeboundary/ossandbox"
@@ -111,6 +113,9 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 	case ossandbox.Command:
 		stop()
 		return true, ossandbox.Run(rest)
+	case nodekit.VisitorRunCommand:
+		stop()
+		os.Exit(nodekit.RunVisitor(rest, os.Stderr))
 	case sandbox.AgentExecCommand:
 		stop()
 		return true, sandbox.RunAgentExec(rest)
@@ -126,7 +131,7 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		return true, runAgy(stop, rest)
 	case nodeclient.CodexBoundaryCommand:
 		nodeclient.RunCodexBoundary(ctx, rest, os.Stdin, os.Stdout)
-	case node.CodexHookCommand:
+	case codexhooks.Command:
 		node.RunCodexHook(ctx, rest, os.Stdin, os.Getenv)
 	case "launch": // a launcher kept in Settings › Models: its settings from the local node, then claude (docs/integrations/launchers.md)
 		ticket, rest, err := launchTicket(rest) // --ticket: a hand-off's values too (node/secretenv.go)
@@ -159,6 +164,8 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		os.Exit(scriptcli.FileSession(ctx, rest, os.Stdout, os.Stderr))
 	case "quiet-send":
 		os.Exit(scriptcli.QuietSend(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
+	case "daemon-alert":
+		os.Exit(scriptcli.DaemonAlert(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "decision":
 		os.Exit(scriptcli.Decision(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "ops":
@@ -227,10 +234,14 @@ func runNode(ctx context.Context, args []string, b Build) error {
 				os.Exit(1)
 			}
 			return err
+		case "protect":
+			return runNodeProtect(ctx, args[1:])
 		case "agy-hooks": // Persona's entries in the Antigravity CLI's hooks file (node/agyhooks.go)
 			return node.AgyHooksCommand(args[1:], os.Stdout)
 		case "jpeg-digest":
 			return jpegDigest(args[1:], os.Stdin, os.Stdout)
+		case "agy-processes": // for Antigravity's companion, when a conversation may have died at work
+			return agyProcesses(args[1:], os.Stdout)
 		case "agy-profile":
 			return runAgyProfile(ctx, args[1:], os.Stdin, os.Stdout)
 		case "agy-desktop-mcp": // Persona's scoped MCP entry in Antigravity's mcp_config.json (node/agy_desktop_mcp.go)
@@ -261,8 +272,14 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	// Serving itself, it starts children: whatever a parent that exec'd into it left is reaped first, as the resident
 	// node does above. A relay starts none, so it skips the scan.
 	osproc.ReapInherited()
+	// When the hub drops an SSH session, the stdio node's stderr pipe closes while shutdown is still stopping
+	// companion runners and cleanup hooks. Handling SIGPIPE via signal.Notify (not signal.Ignore) turns broken-pipe
+	// stderr writes into EPIPE instead of killing the process, while exec'd children keep the default SIGPIPE behavior.
+	stopSIGPIPE := handleStdioSIGPIPE()
+	defer stopSIGPIPE()
 	nodeerrors.Report(b.Version) // its error lines become error reports for the manager (internal/errreport/nodeerrors)
-	n, err := node.New(b.Version, bindMachineProbes, bindTelemetryRelay)
+	initLinuxMemoryProtection(ctx, "node", log.Printf)
+	n, err := node.New(b.Version, node.WithCodexUsageCLI(node.SystemCodexUsageCLI), bindMachineProbes, bindTelemetryRelay, bindStopLoss)
 	if err != nil {
 		return err
 	}
@@ -272,13 +289,23 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	defer telemetry.StartNode(b.Version, telemetry.HubBlock(identity.HomeDir()), log.Printf).Stop()
 	// A resident node that starts later (a Mac's at the desktop sign-in, or one a deploy restarted) takes the
 	// connection over once that cuts no work: this one then ends cleanly, and the hub's next is relayed there.
-	local := node.DefaultLocalConfig()
+	local := standaloneLocalConfig(log.Default(), node.StartClaudePlugin)
 	n.ResidentSocket = local.AttachPath
-	if err = node.ServeStandalone(ctx, n, local, os.Stdin, os.Stdout); stdioEndedClean(ctx, err) {
+	if err = serveStandalone(ctx, n, local, os.Stdin, os.Stdout); stdioEndedClean(ctx, err) {
 		err = nil
 	}
 	stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	n.StopUnusedHerdr(stop) // a herdr it started and nobody used does not outlive it (#10114)
 	return err
+}
+
+var serveStandalone = node.ServeStandalone
+
+func standaloneLocalConfig(logger *log.Logger, startPlugin func(context.Context, *log.Logger)) node.LocalConfig {
+	local := node.DefaultLocalConfig()
+	if startPlugin != nil {
+		local.OnStandaloneClaimed = func(ctx context.Context) { startPlugin(ctx, logger) }
+	}
+	return local
 }

@@ -55,7 +55,8 @@ func TestChatsFromThePlanWhileStopped(t *testing.T) {
 	at := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
 	want := []connectorwire.HistoryChat{{ID: "d1", Name: "Direct One", Kind: "dm", Bot: true, Estimate: 7},
 		{ID: "p1", Name: "Posts", Kind: "group", Collapsed: true, Source: "posts"}}
-	chats, listed, cached, err := New(fakeHost{assets: stoppedArchive{listed: at, chats: want}}).Chats(t.Context(), data, "chat")
+	c := kbhistory.NewControls(source{Host: fakeHost{assets: stoppedArchive{listed: at, chats: want}}}, "owner")
+	chats, listed, cached, err := c.Chats(t.Context(), data, "chat")
 	if err != nil || !cached || !listed.Equal(at) || len(chats) != 2 || chats[0] != want[0] || chats[1] != want[1] {
 		t.Fatalf("chats %+v listed %v cached %v err %v", chats, listed, cached, err)
 	}
@@ -63,7 +64,7 @@ func TestChatsFromThePlanWhileStopped(t *testing.T) {
 
 // Why Chats failed, as the selection page says it: no history, stopped (with why) or failed (with the error's code).
 func TestChatsProblem(t *testing.T) {
-	l := New(fakeHost{})
+	l := controls{}
 	if p, text := l.ChatsProblem(kbhistory.ErrUnavailable, i18n.Lang("en")); p != "no_history" || text != "" {
 		t.Fatalf("unavailable: %s %q", p, text)
 	}
@@ -118,7 +119,8 @@ func TestToolRendersExistingPaceStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		got, err := New(statusHost{lang: lang, data: data}).Call(t.Context(), "kb_history_status", nil)
+		c := kbhistory.NewControls(source{Host: statusHost{lang: lang, data: data}}, "owner")
+		got, err := c.Call(t.Context(), "kb_history_status", nil)
 		if err != nil || strings.ContainsAny(got, "{}") || strings.Contains(got, "assistant-kb_history.") || strings.Count(got, "6500") != 1 {
 			t.Fatalf("incomplete or duplicate event in %s: %s (%v)", lang, got, err)
 		}
@@ -152,7 +154,7 @@ func (hintHost) HistoryAnchors(context.Context, string, connectorwire.HistoryAnc
 }
 
 func TestHistoryHintBinding(t *testing.T) {
-	s := source{hintHost{}}
+	s := source{Host: hintHost{}}
 	ctx := context.Background()
 	a, e1 := s.Archives(ctx)
 	p, e2 := s.Page(ctx, "example", connectorwire.HistoryQuery{})
@@ -173,12 +175,52 @@ func (h *jobNoticeHost) Notify(context.Context, string, string) { h.notices++ }
 
 func TestSupervisedJobsHistoryWakeAndSnapshot(t *testing.T) {
 	h := &jobNoticeHost{statusHost: statusHost{lang: i18n.En, data: t.TempDir()}}
-	source{h}.Stopped(t.Context(), "chat", kbhistory.NewReason("plan_changed", "count", "1"))
+	source{Host: h}.Stopped(t.Context(), "chat", kbhistory.NewReason("plan_changed", "count", "1"))
 	if h.source != "chat" || h.notices != 1 {
 		t.Fatal(h.source, h.notices)
 	}
-	jobs := New(h).JobSnapshots(t.Context())
+	_, r := New(h)
+	jobs := r.JobSnapshots(t.Context())
 	if len(jobs) != 1 || jobs[0].JobKey != "chat" || jobs[0].State != "unknown" || jobs[0].ReasonCode != "needs_search_index" {
 		t.Fatal(jobs)
+	}
+}
+
+type pressureHostStub struct {
+	knowledgeuihost.Host
+	fgWaiting int64
+	fgUtil    int
+	satTotal  int64
+	lockTotal int64
+	fgActive  int64
+}
+
+func (p *pressureHostStub) HostPressure(context.Context) (int64, int, int64, int64, int64) {
+	return p.fgWaiting, p.fgUtil, p.satTotal, p.lockTotal, p.fgActive
+}
+
+func TestSourceHostPressureReadingsTracksDeltas(t *testing.T) {
+	// Without HostPressure, the adapter degrades cleanly to inactive/zero.
+	if w, u, s, l, a, active := (source{Host: fakeHost{}}).HostPressureReadings(t.Context()); active || w != 0 || u != 0 || s != 0 || l != 0 || a != 0 {
+		t.Fatalf("without hostPressureSource got (%d,%d,%d,%d,%d,%v), want all zero/false", w, u, s, l, a, active)
+	}
+
+	h := &pressureHostStub{fgWaiting: 0, fgUtil: 65, satTotal: 10, lockTotal: 4, fgActive: 1}
+	s := source{
+		Host:     h,
+		pressure: &pressureTracker{},
+	}
+	w, u, satDelta, lockDelta, activeFg, ok := s.HostPressureReadings(t.Context())
+	if !ok || w != 0 || u != 65 || satDelta != 0 || lockDelta != 0 || activeFg != 1 {
+		t.Fatalf("first readings = (%d,%d,%d,%d,%d,%v)", w, u, satDelta, lockDelta, activeFg, ok)
+	}
+
+	h.fgWaiting = 2
+	h.satTotal = 13
+	h.lockTotal = 5
+	h.fgActive = 3
+	w, u, satDelta, lockDelta, activeFg, ok = s.HostPressureReadings(t.Context())
+	if !ok || w != 2 || u != 65 || satDelta != 3 || lockDelta != 1 || activeFg != 3 {
+		t.Fatalf("second readings = (%d,%d,%d,%d,%d,%v)", w, u, satDelta, lockDelta, activeFg, ok)
 	}
 }

@@ -11,10 +11,12 @@ import (
 )
 
 const (
-	desyncText  = "agent executor error: expected pending tool step at index 7, got status CORTEX_STEP_STATUS_CANCELED"
-	doneText    = "agent executor error: expected pending tool step at index 5, got status CORTEX_STEP_STATUS_DONE"
-	plannerText = "agent executor error: expected tool step at index 6, got CORTEX_STEP_TYPE_PLANNER_RESPONSE"
-	bareText    = "INVALID_ARGUMENT (code 400): Request contains an invalid argument."
+	desyncText        = "agent executor error: expected pending tool step at index 7, got status CORTEX_STEP_STATUS_CANCELED"
+	doneText          = "agent executor error: expected pending tool step at index 5, got status CORTEX_STEP_STATUS_DONE"
+	plannerText       = "agent executor error: expected tool step at index 6, got CORTEX_STEP_TYPE_PLANNER_RESPONSE"
+	bareText          = "INVALID_ARGUMENT (code 400): Request contains an invalid argument."
+	transportBareText = "transport error (InvalidArgument, HTTP 400): Request contains an invalid argument."
+	doubleBareText    = "transport error (InvalidArgument, HTTP 400): Request contains an invalid argument.: INVALID_ARGUMENT (code 400): Request contains an invalid argument."
 )
 
 func TestDesyncWords(t *testing.T) {
@@ -53,8 +55,23 @@ func TestDesyncWords(t *testing.T) {
 
 // The service's bare 400, as the Antigravity runtime words it (sanitized from real turns), and nothing that names more.
 func TestInvalidArgumentWords(t *testing.T) {
-	for _, text := range []string{bareText, " " + bareText + "\n", "Request contains an invalid argument.",
-		strings.TrimSuffix(bareText, "."), bareText + " (not run: run_command, call_mcp_tool)"} {
+	for _, text := range []string{
+		bareText,
+		" " + bareText + "\n",
+		"Request contains an invalid argument.",
+		strings.TrimSuffix(bareText, "."),
+		bareText + " (not run: run_command, call_mcp_tool)",
+		transportBareText,
+		" " + transportBareText + "\n",
+		strings.TrimSuffix(transportBareText, "."),
+		"transport error (INVALID_ARGUMENT, HTTP 400): Request contains an invalid argument.",
+		"transport error (InvalidArgument, HTTP 400): " + bareText,
+		doubleBareText,
+		"API error (attempt 1): " + transportBareText,
+		"API error (attempt 1): " + doubleBareText,
+		transportBareText + " (not run: run_command, call_mcp_tool)",
+		doubleBareText + " (not run: run_command, call_mcp_tool)",
+	} {
 		if !InvalidArgumentWords(text) {
 			t.Errorf("%q: not read as the bare 400", text)
 		}
@@ -68,8 +85,19 @@ func TestInvalidArgumentWords(t *testing.T) {
 		"FAILED_PRECONDITION (code 400): Request contains an invalid argument.",
 		"INVALID_ARGUMENT (code 403): Request contains an invalid argument.",
 		"API Error: 400 Request contains an invalid argument.",
+		"API Error: " + transportBareText,
+		transportBareText + " (INVALID_MEDIA)",
+		transportBareText + " The input token count exceeds the maximum number of tokens allowed.",
+		"transport error (InvalidArgument, HTTP 400): Unable to process input image.",
+		"transport error (InvalidArgument, HTTP 400): Request contains an invalid argument: context window exceeded.",
+		"transport error (FailedPrecondition, HTTP 400): Request contains an invalid argument.",
+		"transport error (InvalidArgument, HTTP 403): Request contains an invalid argument.",
+		"transport error (InvalidArgument, HTTP 500): Request contains an invalid argument.",
+		"transport error (InvalidArgument, HTTP 400): Request contains an invalid argument.: FAILED_PRECONDITION (code 400): Request contains an invalid argument.",
+		"transport error (InvalidArgument, HTTP 400): Request contains an invalid argument.: INVALID_ARGUMENT (code 403): Request contains an invalid argument.",
 		bareText + " (not run: a b)",
 		bareText + " (not run: 1, 2, 3, 4, 5, 6, 7, 8, 9)",
+		transportBareText + " (not run: a b)",
 		desyncText,
 	} {
 		if InvalidArgumentWords(text) {
@@ -79,11 +107,13 @@ func TestInvalidArgumentWords(t *testing.T) {
 }
 
 func TestInvalidArgumentTools(t *testing.T) {
-	if got := InvalidArgumentTools(bareText + " (not run: run_command, mcp_github_search)"); strings.Join(got, "|") != "run_command|mcp_github_search" {
-		t.Fatalf("InvalidArgumentTools = %v", got)
-	}
-	if got := InvalidArgumentTools(bareText); got != nil {
-		t.Fatalf("InvalidArgumentTools without tools = %v", got)
+	for _, base := range []string{bareText, transportBareText, doubleBareText} {
+		if got := InvalidArgumentTools(base + " (not run: run_command, mcp_github_search)"); strings.Join(got, "|") != "run_command|mcp_github_search" {
+			t.Fatalf("InvalidArgumentTools(%q) = %v", base, got)
+		}
+		if got := InvalidArgumentTools(base); got != nil {
+			t.Fatalf("InvalidArgumentTools without tools (%q) = %v", base, got)
+		}
 	}
 	if got := InvalidArgumentTools(desyncText + " (not run: run_command)"); got != nil {
 		t.Fatalf("InvalidArgumentTools of a desync = %v", got)
@@ -200,6 +230,9 @@ func TestCarriesTransientCountAndCarryCounts(t *testing.T) {
 	clippedOver8 := textfmt.Clip(prefix+"tool_01_alpha_beta, tool_02_alpha_beta, tool_03_alpha_beta, tool_04_alpha_beta, tool_05_alpha_beta, tool_06_alpha_beta, tool_07_alpha_beta, tool_08_alpha_beta, tool_09_alpha_beta, tool_10_alpha_beta)", 200)
 	clippedOver8ShortNames := prefix + "t1, t2, t3, t4, t5, t6, t7, t8, t9, t10…"
 	clippedNoCodeNoDot := "Request contains an invalid argument (not run: " + strings.Repeat("tool_name_a, ", 12) + "tool_part…"
+	clippedTransport := textfmt.Clip(textfmt.OneLine(transportBareText+" (not run: mcp_github_search_repositories, mcp_github_get_pull_request_files, mcp_github_list_pull_request_reviews, run_command)"), 200)
+	clippedDouble := textfmt.Clip(textfmt.OneLine(doubleBareText+" (not run: mcp_github_search_repositories, run_command)"), 200)
+	clippedAttempt := textfmt.Clip(textfmt.OneLine("API error (attempt 1): "+doubleBareText+" (not run: run_command, call_mcp_tool)"), 200)
 	for _, clipped := range []string{
 		clippedMidTool,
 		clippedBeforeClose,
@@ -208,6 +241,9 @@ func TestCarriesTransientCountAndCarryCounts(t *testing.T) {
 		clippedOver8,
 		clippedOver8ShortNames,
 		clippedNoCodeNoDot,
+		clippedTransport,
+		clippedDouble,
+		clippedAttempt,
 		" " + clippedMidTool + "\n",
 	} {
 		if InvalidArgumentWords(clipped) {
@@ -239,6 +275,10 @@ func TestCarriesTransientCountAndCarryCounts(t *testing.T) {
 		prefix + "run_command",
 		prefix + strings.Repeat("a", 81) + "…",
 		"FAILED_PRECONDITION (code 400): Request contains an invalid argument. (not run: run_command…",
+		"transport error (InvalidArgument, HTTP 400): Request contains an invalid argument: context too long…",
+		"transport error (InvalidArgument, HTTP 400): Request contains an invalid argument. (INVALID_MEDIA)…",
+		"transport error (FailedPrecondition, HTTP 400): Request contains an invalid argument. (not run: run_command…",
+		"transport error (InvalidArgument, HTTP 403): Request contains an invalid argument. (not run: run_command…",
 		"API Error: 503 Service Unavailable",
 		desyncText + " (not run: run_command…",
 	} {
@@ -301,5 +341,51 @@ func TestWakeAfterOverflowAndNegativeWakes(t *testing.T) {
 		if got := WakeAfter(tc.checkMinutes, tc.wakes); got != tc.want {
 			t.Errorf("WakeAfter(%d, %d) = %v, want %v", tc.checkMinutes, tc.wakes, got, tc.want)
 		}
+	}
+}
+
+func TestTriageRulesUnconfirmedForegroundWaitsOnBackgroundOrSkips(t *testing.T) {
+	base := proto.Session{Status: proto.StatusDone,
+		TurnError:     "Result unconfirmed. Check the conversation before retrying.",
+		TurnErrorKind: proto.TurnErrorUser, TurnErrorCode: proto.TurnErrorForegroundUnconfirmed,
+		Background: []proto.BackgroundTask{{ID: "c/task-1", Kind: proto.BackgroundTaskKindShell}}}
+	w, by, skip := TriageRules(base, time.UTC, i18n.En, time.Unix(1760000000, 0), proto.TurnErrorForegroundUnconfirmed,
+		false, false, false, false, false, time.Time{}, false, "", "", "")
+	if skip || w == nil || w.On != proto.WaitExternal || by != "rule" {
+		t.Fatalf("with live background: %+v %s skip=%v", w, by, skip)
+	}
+	none := base
+	none.Background = nil
+	if w, _, skip := TriageRules(none, time.UTC, i18n.En, time.Unix(1760000000, 0), proto.TurnErrorForegroundUnconfirmed,
+		false, false, false, false, false, time.Time{}, false, "", "", ""); w != nil || !skip {
+		t.Fatalf("without background: %+v skip=%v, want skipped triage without a model-error card", w, skip)
+	}
+	// A real model failure keeps its model-error card.
+	failed := proto.Session{Status: proto.StatusDone, TurnError: "Result unconfirmed. Check the conversation before retrying.",
+		TurnErrorKind: proto.TurnErrorUser, TurnErrorCode: proto.TurnErrorContextStalled}
+	if w, _, _ := TriageRules(failed, time.UTC, i18n.En, time.Unix(1760000000, 0), proto.TurnErrorContextStalled,
+		false, false, false, false, false, time.Time{}, false, "", "", ""); w == nil || w.On != proto.WaitUser || len(w.Questions) != 1 {
+		t.Fatalf("context_stalled: %+v, want model-error card", w)
+	}
+}
+
+// A turn that ended with nothing to say is not triaged: what the Agent asked before is on its row, and a model has
+// nothing to read. Work it left running is still waited for.
+func TestTriageRulesQuietEnd(t *testing.T) {
+	rules := func(c proto.Session) (*proto.WorkState, bool) {
+		w, _, skip := TriageRules(c, time.UTC, i18n.En, time.Unix(1760000000, 0), "", false, false, false, false, false, time.Time{}, false, "", "", "")
+		return w, skip
+	}
+	c := proto.Session{Status: proto.StatusDone, LastText: "Ship it on Friday?", Asks: "Ship it on Friday?"}
+	if w, skip := rules(c); w != nil || skip {
+		t.Fatalf("an answer: %+v skip=%v, want it triaged", w, skip)
+	}
+	c.SetQuietEnd(true, time.Unix(1760000000, 0))
+	if w, skip := rules(c); w != nil || !skip {
+		t.Fatalf("nothing to say: %+v skip=%v, want it skipped", w, skip)
+	}
+	c.Background = []proto.BackgroundTask{{ID: "b1", Kind: proto.BackgroundTaskKindShell}}
+	if w, skip := rules(c); w == nil || w.On != proto.WaitExternal || skip {
+		t.Fatalf("with work running: %+v skip=%v", w, skip)
 	}
 }

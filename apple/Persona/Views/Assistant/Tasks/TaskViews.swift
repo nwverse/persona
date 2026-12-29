@@ -95,21 +95,6 @@ struct TaskRemoveMenuItem: View {
     }
 }
 
-/// "12 min", "1 h 5 min" since a date.
-enum TaskClock {
-    /// How often a running step's time is drawn again: it shows minutes.
-    static let tick: TimeInterval = 30
-
-    static func since(_ date: Date?, now: Date = .now) -> String? {
-        guard let date, date.isMeaningful else { return nil }
-        let m = max(0, Int(now.timeIntervalSince(date) / 60))
-        if m < 1 { return String(localized: "Just started") }
-        if m < 60 { return String(localized: "\(m) min [Task Views 135d12]") }
-        let h = m / 60
-        return m % 60 == 0 ? String(localized: "\(h) hr") : String(localized: "\(h) hr \(m % 60) min")
-    }
-}
-
 /// Where a task runs, as the user names it: the machine's name, the project, the agent.
 @MainActor
 enum TaskPlace {
@@ -156,6 +141,50 @@ enum TaskPlace {
     var previewError = false
     var permissionChanged = false
     var previewAttempt = 0
+    /// Rows the owner confirmed on their own (owner_confirmable): index → the preview revision confirmed; a new preview
+    /// of the row asks again.
+    var ownerConfirmed: [Int: String] = [:]
+
+    /// The rows of `preview` the owner confirmed, still on the revision they saw. A row whose revision is empty,
+    /// whitespace-only or omitted on the wire fails closed and is never counted as confirmed.
+    func confirmedRows(_ preview: PlanPermissionReview?) -> [Int] {
+        guard let preview else { return [] }
+        return ownerConfirmed.keys.sorted().filter { i in
+            guard let revision = confirmableRevision(preview, i) else { return false }
+            return revision == ownerConfirmed[i]
+        }
+    }
+
+    /// `preview`'s row `i` when it is owner-confirmable and carries a non-empty revision, nil otherwise.
+    private func confirmableRevision(_ preview: PlanPermissionReview, _ i: Int) -> String? {
+        guard preview.permissions.indices.contains(i), preview.permissions[i].ownerConfirmable == true else { return nil }
+        return preview.permissions[i].confirmableRevision
+    }
+
+    /// Starts `plan` with its checked permissions, with the rows the owner confirmed and `also` (one confirmed just now).
+    func startChecked(_ plan: TaskPlan, also: [Int] = [], store: TasksStore = .shared) {
+        guard let preview else { return }
+        let alsoConfirmable = also.filter { confirmableRevision(preview, $0) != nil }
+        let confirm = Array(Set(confirmedRows(preview) + alsoConfirmable)).sorted()
+        guard preview.readyCount + confirm.count > 0 else { return }
+        let blocked = preview.blockedCount - confirm.count
+        let displayed = edits ?? plan.tasks
+        let startEdits = effectiveEdits(for: plan, blocked: Ultracode.blockedMachines(displayed))
+        Task {
+            let result = await store.start(plan, edits: startEdits, remember: plan.rememberStart(remember),
+                                           scheduleGrant: grantsSchedule(plan), permissions: preview.permissions,
+                                           startReadyOnly: blocked > 0, confirmUnverified: confirm)
+            if result == .permissionChanged {
+                previewFailedChanged()
+            } else if result == .started {
+                edits = nil
+                permissionChanged = false
+                remember = false
+                scheduleGrant = false
+                ownerConfirmed = [:]
+            }
+        }
+    }
 
     func effectiveEdits(for plan: TaskPlan, blocked: Set<String>) -> [PlanTask]? {
         let choices = Ultracode.choices(plan, card: ultra)
@@ -401,7 +430,17 @@ struct PlanCard: View {
                                 permission: preview,
                                 ultra: offered ? .init(on: ultracode.indices.contains(n) ? ultracode[n] : (task.ultracode == true),
                                                        blocked: Ultracode.blocked(machine: task.machine)) : nil,
-                                onUltra: { picked.ultra[n] = $0 })
+                                onUltra: { picked.ultra[n] = $0 },
+                                ownerConfirm: preview?.reason == "unverified" && preview?.ownerConfirmable == true
+                                    && preview?.confirmableRevision != nil ? .init(
+                                    confirmed: picked.confirmedRows(activePreview).contains(n),
+                                    // the plan's only task: the owner's confirmation starts it at once
+                                    confirm: {
+                                        guard let preview, preview.confirmableRevision != nil else { return }
+                                        if displayedTasks.count == 1 { picked.startChecked(plan, also: [n]) }
+                                        else { picked.ownerConfirmed[n] = preview.revision }
+                                    },
+                                    cancel: { picked.ownerConfirmed[n] = nil }) : nil)
                 }
             }
             .disabled(store.busyPlans.contains(plan.id))
@@ -635,8 +674,9 @@ struct PlanActions: View {
     private var start: some View {
         let preview = verifyPermissions ? choices.preview : nil
         let loading = verifyPermissions && choices.previewLoading
-        let ready = preview?.readyCount ?? 0
-        let blocked = preview?.blockedCount ?? 0
+        let confirmed = choices.confirmedRows(preview).count // rows the owner confirmed count as ready
+        let ready = (preview?.readyCount ?? 0) + confirmed
+        let blocked = (preview?.blockedCount ?? 0) - confirmed
         let label: String = {
             if loading { return String(localized: "Checking permissions… [Agent Permissions]") }
             if verifyPermissions, blocked > 0, ready > 0 {
@@ -657,22 +697,7 @@ struct PlanActions: View {
             let blockedMachines = Ultracode.blockedMachines(displayed)
             let edits = choices.effectiveEdits(for: plan, blocked: blockedMachines)
             if verifyPermissions {
-                guard let preview, preview.readyCount > 0 else { return }
-                Task {
-                    let result = await store.start(plan, edits: edits,
-                                                   remember: plan.rememberStart(choices.remember),
-                                                   scheduleGrant: choices.grantsSchedule(plan),
-                                                   permissions: preview.permissions,
-                                                   startReadyOnly: preview.blockedCount > 0)
-                    if result == .permissionChanged {
-                        choices.previewFailedChanged()
-                    } else if result == .started {
-                        choices.edits = nil
-                        choices.permissionChanged = false
-                        choices.remember = false
-                        choices.scheduleGrant = false
-                    }
-                }
+                choices.startChecked(plan)
             } else {
                 Task { await store.start(plan, edits: edits, remember: plan.rememberStart(choices.remember), scheduleGrant: choices.grantsSchedule(plan)) }
             }
@@ -711,6 +736,10 @@ struct PlanTaskRow: View {
     /// The task's ultracode on the card (#12): nil where the hub has none, and the row is drawn as before.
     var ultra: Ultra? = nil
     var onUltra: (Bool) -> Void = { _ in }
+    /// The owner's own confirmation of this row when its permission is unverified (owner_confirmable): confirm starts it,
+    /// or in a plan of several marks it for Start; cancel takes a mark back. nil: the row is drawn as before.
+    struct OwnerConfirm { var confirmed: Bool; var confirm: () -> Void; var cancel: () -> Void }
+    var ownerConfirm: OwnerConfirm? = nil
 
     private var machineDisplay: String {
         TaskPlace.machineName(permission?.machine.isEmpty == false ? (permission?.machine ?? task.machine) : task.machine)
@@ -752,7 +781,7 @@ struct PlanTaskRow: View {
                     UltracodeChip(on: ultra.on, blocked: ultra.blocked, change: onUltra)
                 }
             }
-            if !task.isReadOnly, let summary = task.rolePipeline?.summaryText, !summary.isEmpty {
+            if let summary = task.rolePipeline?.summaryText, !summary.isEmpty {
                 Text(summary)
                     .font(Theme.Font.caption)
                     .foregroundStyle(.secondary)
@@ -760,7 +789,24 @@ struct PlanTaskRow: View {
                     .accessibilityIdentifier("plan.task.pipeline.summary")
             }
             if let preview = permission {
-                if let reason = preview.reason, !reason.isEmpty {
+                if let ownerConfirm, preview.reason == "unverified", preview.ownerConfirmable == true,
+                   preview.confirmableRevision != nil, !preview.requested.isEmpty {
+                    ownerConfirmView(ownerConfirm, mode: AgentPermissionCopy.modeTitle(preview.requested), machine: machineName)
+                } else if preview.reason == "unverified" {
+                    let copy = Self.unverifiedText(preview, machine: machineName)
+                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                        Label(copy.why, systemImage: Theme.Icon.info)
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(Theme.cautionText)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("plan.task.permission.blocked")
+                        Text(copy.next)
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("plan.task.permission.next")
+                    }
+                } else if let reason = preview.reason, !reason.isEmpty {
                     let message = Self.blockedReasonText(reason: reason, requested: preview.requested, machine: machineName)
                     Label(message, systemImage: Theme.Icon.info)
                         .font(Theme.Font.caption)
@@ -787,6 +833,65 @@ struct PlanTaskRow: View {
             }
             // what the task will be held to, shown before Start confirms it
             if let brief = task.brief { PlanBriefView(brief: brief, title: task.title) }
+        }
+    }
+
+    @ViewBuilder
+    private func ownerConfirmView(_ owner: OwnerConfirm, mode: String, machine: String) -> some View {
+        if owner.confirmed {
+            HStack(spacing: Theme.Space.s) {
+                Label(String(localized: "Confirmed: starts with \(mode) [Agent Permissions]"), systemImage: Theme.Icon.success)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(String(localized: "Undo"), action: owner.cancel)
+                    .font(Theme.Font.caption)
+                    .accessibilityIdentifier("plan.task.permission.confirm.undo")
+            }
+        } else {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                Label(String(localized: "Couldn’t verify the requested permissions on \(machine). [Agent Permissions]"), systemImage: Theme.Icon.info)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(Theme.cautionText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("plan.task.permission.blocked")
+                Text("Persona can’t confirm which Agent will run on this computer. If you confirm, it starts with the selected permission. [Agent Permissions]")
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(action: owner.confirm) {
+                    Text(String(localized: "I confirm — start with \(mode) [Agent Permissions]")).lineLimit(1)
+                }
+                .themedButton()
+                .accessibilityIdentifier("plan.task.permission.confirm")
+            }
+        }
+    }
+
+    /// Why an unverified row can't start and what the owner can do, by the hub's unverified_cause (a hub from before it
+    /// sends none, a newer one may send one this app does not know: the generic sentence); `edit` is the card's Edit button.
+    private static func unverifiedText(_ preview: TaskPermissionPreview, machine: String) -> (why: String, next: String) {
+        let edit = String(localized: "Edit [Task Views 928324]")
+        let pickComputer = String(localized: "Tap “\(edit)” to pick a computer, or tell Persona what to change. [Agent Permissions]")
+        switch preview.unverifiedCause {
+        case .agentUnknown?:
+            let launcher = preview.launcher
+            return (launcher.isEmpty
+                    ? String(localized: "Persona can’t tell which Agent this task’s launcher runs, so it can’t check this permission for you. [Agent Permissions]")
+                    : String(localized: "Persona can’t tell which Agent the launcher “\(launcher)” runs, so it can’t check this permission for you. [Agent Permissions]"),
+                    String(localized: "Ask Persona to switch to a launcher it recognizes, such as Claude Code or Codex, or tap “\(edit)” to pick another computer. [Agent Permissions]"))
+        case .computerOffline?:
+            return (String(localized: "\(machine) isn’t connected right now. [Agent Permissions]"),
+                    String(localized: "Start it once the computer is back, or tap “\(edit)” to pick another one. [Agent Permissions]"))
+        case .launchFailed?:
+            let why = String(localized: "Couldn’t verify this task’s launch settings on \(machine). [Agent Permissions]")
+            let detail = (preview.unverifiedDetail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return (detail.isEmpty ? why : "\(why) \(detail)",
+                    String(localized: "Tap “\(edit)” to adjust the computer, model, or launch settings, or tell Persona what to change. [Agent Permissions]"))
+        case .targetUnresolved?:
+            return (String(localized: "Persona couldn’t settle ahead of time the computer, folder or launcher this task needs. [Agent Permissions]"), pickComputer)
+        case .unknown?, nil:
+            return (String(localized: "Couldn’t verify the requested permissions on \(machine). [Agent Permissions]"), pickComputer)
         }
     }
 
@@ -934,7 +1039,8 @@ struct FeedLine: View {
         switch item.kind {
         case .plan, .task:
             if let tasks = DispatchedTasks.entries(for: item, plans: store.plans,
-                                                  titleOf: { store.todos[$0]?.title }, fallback: String(localized: "Tasks")) {
+                                                  titleOf: { store.todos[$0]?.title }, fallback: String(localized: "Tasks"),
+                                                  madeBy: { id in store.todos.values.filter { $0.planID == id }.map(\.id) }) {
                 let model = AppModel.shared
                 let rolesHere = model.collaborationRolesEnabled
                     && model.collaborationRolesEnabled(in: group, manager: model.feedManager(of: item.conversation, group: group))
@@ -1084,7 +1190,7 @@ struct AnsweredLine: View {
             }
         }
         .frame(maxWidth: open ? .infinity : nil, alignment: .leading)
-        .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).maxY }) { bottom = $0 }
+        .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named(MessageMenu.area)).maxY.rounded() }) { bottom = $0 }
         .background(Theme.Fill.chip, in: open ? AnyShape(.rect(cornerRadius: Theme.Radius.card, style: .continuous)) : AnyShape(.capsule))
         .frame(maxWidth: .infinity, alignment: .leading)
         .chatPinned(pinKey)
@@ -1095,7 +1201,7 @@ struct AnsweredLine: View {
             ThemedIcon(Theme.Icon.done).font(Theme.Font.labelStrong)
             HStack(spacing: Theme.Space.xs) {
                 if let id = item.ref, store.todos[id] != nil {
-                    Button { store.detailTask = id } label: { Text(taskTitle).lineLimit(1) }
+                    Button { TaskNavigationRouter.shared.detailTask = id } label: { Text(taskTitle).lineLimit(1) }
                         .buttonStyle(.plain)
                 } else {
                     Text(taskTitle).lineLimit(1)
@@ -1119,7 +1225,7 @@ struct AnsweredLine: View {
         .accessibilityIdentifier(item.relayedAnswer ? "relayed-answer-line" : "answered-line")
         .accessibilityValue(expandable ? (open ? String(localized: "Expanded") : String(localized: "Collapsed [Assistant Sidebar e64447]")) : "")
         .accessibilityAction(named: open ? String(localized: "Collapse") : String(localized: "Expand")) { if expandable { toggle() } }
-        .accessibilityAction(named: "Open Task") { if let id = item.ref, store.todos[id] != nil { store.detailTask = id } }
+        .accessibilityAction(named: "Open Task") { if let id = item.ref, store.todos[id] != nil { TaskNavigationRouter.shared.openTask(id) } }
     }
 
     private func toggle() {
@@ -1171,7 +1277,7 @@ struct MessageCard: View {
                 .overlay(alignment: .leading) { Capsule().fill(Theme.loop).frame(width: Theme.Size.bar) }
             if let id = item.todoID, let todo = store.todos[id] {
                 let state = store.state(todo)
-                Button { store.detailTask = id } label: {
+                Button { TaskNavigationRouter.shared.detailTask = id } label: {
                     HStack(spacing: Theme.Space.s) {
                         TaskMark(state: state).scaledFrame(width: Theme.Size.markM)
                         Text(todo.title).font(Theme.Font.captionStrong).lineLimit(1)
@@ -1456,6 +1562,10 @@ struct RouteChip: View {
 /// (`ComposerMentionMenu`, the iPhone's and the iPad's) the tasks lead that list instead.
 struct TaskMentionList: View {
     var conversation: String
+    /// The conversation's session key, so multi-manager hubs scope task mentions to the viewed conversation's manager.
+    var key: SessionKey? = nil
+    /// The manager this conversation was opened for before its session is listed (`ChatView.itemManager`).
+    var itemManager: String? = nil
     /// What is typed after the @.
     var query = ""
     var pick: (TodoItem) -> Void
@@ -1472,9 +1582,12 @@ struct TaskMentionList: View {
             pick(todo)
         })
         .onAppear {
-            feed.follow(conversation)
+            feed.follow(conversation, key: key, itemManager: itemManager)
             page = MentionRows.taskRows(feed.candidates, query: query)
         }
+        .onChange(of: conversation) { _, conv in feed.follow(conv, key: key, itemManager: itemManager) }
+        .onChange(of: key) { _, newKey in feed.follow(conversation, key: newKey, itemManager: itemManager) }
+        .onChange(of: itemManager) { _, newManager in feed.follow(conversation, key: key, itemManager: newManager) }
         .onDisappear { feed.stop() }
         .onChange(of: query) { _, query in page = MentionRows.taskRows(feed.candidates, query: query) }
         .onChange(of: feed.candidates) { _, tasks in
@@ -1497,8 +1610,8 @@ extension TasksStore {
     /// The conversation's tasks as the @ list ranks them (`MentionRows.taskRows`), finished ones too: the list shows
     /// those only for a typed word that matches them. A task is found by its title, where it runs (`TaskPlace.line`),
     /// its computer, its folder and its Agent's name and session title.
-    func mentionCandidates(of conversation: String) -> [TaskMentionCandidate] {
-        tasks(of: conversation).map { todo in
+    func mentionCandidates(of conversation: String, shown: AssistantLists.Shown? = nil) -> [TaskMentionCandidate] {
+        tasks(of: conversation, shown: shown).map { todo in
             let lead = leadSession(todo)
             var names: [String] = []
             if let agent = todo.activeAgents.first ?? todo.agents.first {

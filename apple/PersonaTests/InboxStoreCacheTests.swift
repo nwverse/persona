@@ -31,10 +31,7 @@ struct InboxStoreCacheTests {
         defer { try? FileManager.default.removeItem(at: folder) }
         let items = [try item("legacy", at: 100)]
         StateCache.save("inbox-items", items, in: folder)
-        for _ in 0..<100 {
-            if StateCache.load("inbox-items", as: [InboxItem].self, in: folder) != nil { break }
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        await CacheWrites.drain()
         #expect(StateCache.load("inbox-items", as: [InboxItem].self, in: folder) == items)
         let restored = InboxStore.loadSaved(in: folder)
         #expect(restored.items == items)
@@ -293,5 +290,19 @@ extension InboxStoreCacheTests {
         secondReply.resume(returning: emptyDelta("m1.last"))
         await first.value
         #expect(hub.sent("GET", "/api/v1/inbox").count == 2)
+    }
+
+    @Test func reloadAlwaysRequestsAllSourcesIncludingConnectors() async throws {
+        let hub = FakeHub()
+        // First response omits cursor so the second reload exercises the ETag fallback path as well.
+        hub.on("GET", "/api/v1/inbox", json: #"{"items":[]}"#)
+        let store = InboxStore(saved: .init(items: [], cursor: nil, hub: nil), cacheFolder: nil)
+
+        await store.reload(from: hub.client).value
+        await store.reload(from: hub.client).value
+
+        let requests = hub.sent("GET", "/api/v1/inbox")
+        #expect(requests.count == 2)
+        #expect(requests.allSatisfy { $0.query["sources"] == "all" })
     }
 }

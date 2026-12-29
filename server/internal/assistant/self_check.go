@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"net/http"
 	"slices"
 	"strconv"
@@ -13,9 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/selfcheck"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -420,18 +419,14 @@ func (s *Service) verifyBotGroupCandidate(ctx context.Context, channel, target s
 		return false
 	}
 	options := s.prepareOutboundOptions(ctx, channel, target, parsedOutboundMessage{}, "bot")
-	for _, opt := range options {
-		if opt.Connector == channel &&
-			opt.Identity == connectorwire.OutboundIdentityBot &&
-			!opt.Disabled &&
-			opt.ChatScope == connectorwire.OutboundChatScopeGroup {
-			return true
-		}
-	}
-	return false
+	sender, ok := outboundvoice.CompositeBotOption(options, target)
+	return ok && sender.Connector == channel
 }
 
-// collectSelfCheckBotCandidates finds strictly verified bot-channel group targets (channel=larkcli, identity=bot,
+// Existing sent-as-user rows and summaries share this archive partition.
+const selfCheckBotArchive = "larkcli"
+
+// collectSelfCheckBotCandidates finds strictly verified bot-channel group targets (identity=bot,
 // let_through.kind=card, outcome=sent|already_delivered, non-recalled, verified active group scope) manually approved
 // >= selfCheckBotRepeatMin times in [since, until) without an existing standing authorization.
 // Owner-identity (send-as-user) rows and 1:1 DMs are ALWAYS excluded.
@@ -440,7 +435,9 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 	if !ok {
 		return nil
 	}
-	rows, err := st.SentAsUsersForArchive(ctx, "larkcli", since, until)
+	// Read the historical channel partition. Each row and the current
+	// prepared sender must independently qualify for a recommendation.
+	rows, err := st.SentAsUsersForArchive(ctx, selfCheckBotArchive, since, until)
 	if err != nil {
 		s.logf("self_check: sent_as_user: %v", err)
 		return nil
@@ -451,44 +448,9 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 	}
 	counts := map[key]int{}
 	for _, row := range rows {
-		if row.At.Before(since) || !row.At.Before(until) || row.RecalledAt != nil ||
-			row.Connector != "larkcli" || row.Action != "message_send" {
-			continue
+		if chat, scenario, ok := outboundvoice.SelfCheckBotRuleCandidate(row, since, until); ok {
+			counts[key{target: chat, scenario: scenario}]++
 		}
-		var target struct {
-			Chat          string `json:"chat"`
-			Identity      string `json:"identity"`
-			ReplyTo       string `json:"reply_to"`
-			ReplyInThread string `json:"reply_in_thread"`
-		}
-		if json.Unmarshal(row.Target, &target) != nil {
-			continue
-		}
-		// Hard safety boundary: NEVER suggest standing authorization for send-as-user (identity != "bot")
-		// or for message/thread replies (standing grants only cover plain bot group sends).
-		if target.Identity != "bot" || !validMessageChat(target.Chat) ||
-			strings.TrimSpace(target.ReplyTo) != "" ||
-			(strings.TrimSpace(target.ReplyInThread) != "" && strings.TrimSpace(target.ReplyInThread) != "false") {
-			continue
-		}
-		var through struct {
-			Kind     string `json:"kind"`
-			Scenario string `json:"scenario"`
-			Outcome  string `json:"outcome"`
-		}
-		if json.Unmarshal(row.LetThrough, &through) != nil {
-			continue
-		}
-		if through.Kind != "card" {
-			continue
-		}
-		if through.Outcome != "sent" && through.Outcome != "already_delivered" {
-			continue
-		}
-		if through.Scenario != "assistant_message" && through.Scenario != "inbox_reply" {
-			continue
-		}
-		counts[key{target: target.Chat, scenario: through.Scenario}]++
 	}
 
 	var preverified []selfcheck.BotRuleCandidate
@@ -496,11 +458,11 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 		if n < selfCheckBotRepeatMin {
 			continue
 		}
-		grant, err := s.messageGrant(ctx, "larkcli", k.target, k.scenario, "bot")
+		grant, err := s.messageGrant(ctx, selfCheckBotArchive, k.target, k.scenario, "bot")
 		if err != nil || grant != nil {
 			continue
 		}
-		preverified = append(preverified, selfcheck.NewBotRuleCandidate("larkcli", k.target, k.scenario, n))
+		preverified = append(preverified, selfcheck.NewBotRuleCandidate(selfCheckBotArchive, k.target, k.scenario, n))
 	}
 	slices.SortFunc(preverified, func(a, b selfcheck.BotRuleCandidate) int {
 		return cmp.Or(b.Count()-a.Count(), strings.Compare(a.Target(), b.Target()), strings.Compare(a.Scenario(), b.Scenario()))
@@ -621,7 +583,7 @@ func (s *Service) selfCheckBriefLines(ctx context.Context, lang i18n.Lang, now t
 	for _, rec := range rep.Recommendations {
 		if rec.Code == assistantwire.SelfCheckRecStandingAuthBot {
 			out = append(out, i18n.T(lang, "assistant-self_check.brief_bot_rule", i18n.Args{
-				"channel":  "larkcli",
+				"channel":  selfCheckBotArchive,
 				"target":   rec.Target,
 				"scenario": selfcheck.ScenarioLabel(lang, rec.Scenario),
 				"count":    rec.Count,

@@ -3,7 +3,6 @@ package hub
 import (
 	"fmt"
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
@@ -24,18 +23,11 @@ import (
 // extwire.Routes (internal/extmgr: an extension's token is judged by their patterns there, extensions.authorize).
 func routePatterns(t *testing.T) []string {
 	seen := map[string]bool{}
-	// larksync's routes are mounted on extmgr's API mux (extmgr/bots.go larkSyncRoutes) since they moved to the module (#16357).
-	for _, dir := range []string{".", filepath.Join("..", "extmgr"), filepath.Join("..", "modules", "lark", "larksync")} {
-		fset := token.NewFileSet()
-		files, _ := filepath.Glob(filepath.Join(dir, "*.go"))
-		for _, name := range files {
-			if strings.HasSuffix(name, "_test.go") {
-				continue
-			}
-			f, err := parser.ParseFile(fset, name, nil, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
+	// larksync's routes are mounted on extmgr's API mux (extmgr/bots.go larkSyncRoutes) since they moved to the module (#16357); the source subscriptions' are in extmgr/sourcesubs (#44694).
+	// mountedRouteSourceDirs covers the hub root and every hub child whose registrars the root mounts directly.
+	dirs := slices.Concat(mountedRouteSourceDirs, []string{filepath.Join("..", "extmgr"), filepath.Join("..", "extmgr", "sourcesubs"), filepath.Join("..", "modules", "lark", "larksync")})
+	for _, dir := range dirs {
+		for _, f := range parseGoSources(t, dir) {
 			ast.Inspect(f, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
 				if !ok || len(call.Args) != 2 {
@@ -96,7 +88,7 @@ func patternOf(e ast.Expr) (string, bool) {
 func TestRouteScopes(t *testing.T) {
 	patterns := routePatterns(t)
 	t.Run("criterion_evidence_refresh_requires_full_credentials", func(t *testing.T) {
-		const pattern = "POST /api/v1/todos/{id}/evidence/refresh"
+		const pattern = "POST /api/v1/tasks/{id}/evidence/refresh"
 		if !slices.Contains(patterns, pattern) {
 			t.Fatalf("missing evidence refresh route: %s", pattern)
 		}
@@ -174,16 +166,16 @@ func TestRouteScopes(t *testing.T) {
 }
 
 func TestApprovalExplanationRequiresFullCredentials(t *testing.T) {
-	pattern := assistantwire.RouteApprovalExplanation
-	if !slices.Contains(routePatterns(t), pattern) {
-		t.Fatalf("missing approval explanation route: %s", pattern)
+	pattern, tensionPattern := assistantwire.RouteApprovalExplanation, assistantwire.ConversationTopicTensionBriefRoute
+	if !slices.Contains(routePatterns(t), pattern) || !slices.Contains(routePatterns(t), tensionPattern) {
+		t.Fatalf("missing owner-only route: %s or %s", pattern, tensionPattern)
 	}
 	for guestRoute := range httpauth.ReadOnlyRoutes() {
-		if guestRoute == pattern {
-			t.Fatalf("approval explanations must not open to read-only credentials: %s", pattern)
+		if guestRoute == pattern || guestRoute == tensionPattern {
+			t.Fatalf("owner-only routes must not open to read-only credentials: %s", guestRoute)
 		}
 	}
-	if scope := extwire.RouteScopes[pattern]; scope != "" || allowed(principal{Role: roleAnswer}, "POST", "/api/v1/assistant/approvals/example/explanation") {
-		t.Fatalf("approval explanations must require full credentials: %s", pattern)
+	if scope := extwire.RouteScopes[pattern]; scope != "" || allowed(principal{Role: roleAnswer}, "POST", "/api/v1/assistant/approvals/example/explanation") || extwire.RouteScopes[tensionPattern] != "" || allowed(principal{Role: roleAnswer}, "GET", "/api/v1/assistant/conversations/example/topics/items/example/tension-brief") {
+		t.Fatalf("owner-only routes must require full credentials: approval scope %q, tension scope %q", scope, extwire.RouteScopes[tensionPattern])
 	}
 }

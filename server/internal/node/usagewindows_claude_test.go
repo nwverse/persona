@@ -1,7 +1,8 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,23 +11,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestClaudeCLIUsageRefreshProtocolFallbackThrottleAndCancel(t *testing.T) {
 	useFakeClaudeUsageCLI(t)
-	// Keep Codex CLI out of this test so only Claude is probed.
-	prevCodex := codexUsageCLI
-	codexUsageCLI = func() (string, error) { return "", os.ErrNotExist }
-	t.Cleanup(func() { codexUsageCLI = prevCodex })
-
 	home := t.TempDir()
 	defaultDir := filepath.Join(home, ".claude")
 	customDir := filepath.Join(home, ".claude-work")
@@ -39,14 +33,10 @@ func TestClaudeCLIUsageRefreshProtocolFallbackThrottleAndCancel(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("PERSONA_TEST_CLAUDE_DEFAULT_DIR", defaultDir)
 
-	n := &Node{home: home, dir: t.TempDir(), cdirs: newClaudeDirs()}
+	now := time.Now().UTC().Truncate(time.Second)
+	n := &Node{home: home, dir: t.TempDir(), cdirs: newClaudeDirs(), usageWin: usageWindowsState{now: func() time.Time { return now }}}
 	n.cdirs.scan = func() map[int]procEnv { return nil }
 	n.cdirs.known = []string{customDir}
-
-	now := time.Now().UTC().Truncate(time.Second)
-	prevNow := claudeUsageNow
-	claudeUsageNow = func() time.Time { return now }
-	t.Cleanup(func() { claudeUsageNow = prevNow })
 
 	// Default dir answers via structured get_usage; custom dir rejects get_usage and falls back to -p /usage.
 	writeClaudeUsageFixture(t, defaultDir, "control", fmt.Sprintf(`{
@@ -162,9 +152,6 @@ func TestClaudeCLIUsageRefreshProtocolFallbackThrottleAndCancel(t *testing.T) {
 
 func TestClaudeCLIUsageKeepsDefaultEnvUnsetWithInheritedNonDefaultDir(t *testing.T) {
 	useFakeClaudeUsageCLI(t)
-	prevCodex := codexUsageCLI
-	codexUsageCLI = func() (string, error) { return "", os.ErrNotExist }
-	t.Cleanup(func() { codexUsageCLI = prevCodex })
 
 	home := t.TempDir()
 	defaultDir := filepath.Join(home, ".claude")
@@ -207,9 +194,6 @@ func TestClaudeCLIUsageKeepsDefaultEnvUnsetWithInheritedNonDefaultDir(t *testing
 
 func TestClaudeCLIUsageSkipsSpawnWhenSingleDirStatusLineIsFresh(t *testing.T) {
 	useFakeClaudeUsageCLI(t)
-	prevCodex := codexUsageCLI
-	codexUsageCLI = func() (string, error) { return "", os.ErrNotExist }
-	t.Cleanup(func() { codexUsageCLI = prevCodex })
 
 	home := t.TempDir()
 	defaultDir := filepath.Join(home, ".claude")
@@ -243,9 +227,6 @@ func TestClaudeCLIUsageSkipsSpawnWhenSingleDirStatusLineIsFresh(t *testing.T) {
 
 func TestClaudeCLIUsageInitializeFailureDoesNotFallbackAndModelTurnDisablesPrint(t *testing.T) {
 	useFakeClaudeUsageCLI(t)
-	prevCodex := codexUsageCLI
-	codexUsageCLI = func() (string, error) { return "", os.ErrNotExist }
-	t.Cleanup(func() { codexUsageCLI = prevCodex })
 
 	home := t.TempDir()
 	defaultDir := filepath.Join(home, ".claude")
@@ -260,9 +241,6 @@ func TestClaudeCLIUsageInitializeFailureDoesNotFallbackAndModelTurnDisablesPrint
 	t.Setenv("PERSONA_TEST_CLAUDE_DEFAULT_DIR", defaultDir)
 
 	now := time.Now().UTC().Truncate(time.Second)
-	prevNow := claudeUsageNow
-	claudeUsageNow = func() time.Time { return now }
-	t.Cleanup(func() { claudeUsageNow = prevNow })
 
 	// defaultDir crashes during initialize: must NOT fall back to `-p /usage`.
 	writeClaudeUsageFixture(t, defaultDir, "control", "init-crash")
@@ -273,7 +251,7 @@ func TestClaudeCLIUsageInitializeFailureDoesNotFallbackAndModelTurnDisablesPrint
 	writeClaudeUsageFixture(t, fallbackDir, "control", "unsupported")
 	writeClaudeUsageFixture(t, fallbackDir, "print", `[{"type":"assistant","message":{"role":"assistant","content":"hi"}},{"type":"result","subtype":"success","total_cost_usd":0.01,"duration_api_ms":700,"result":"Current session: 50% used"}]`)
 
-	n := &Node{home: home, dir: t.TempDir(), cdirs: newClaudeDirs()}
+	n := &Node{home: home, dir: t.TempDir(), cdirs: newClaudeDirs(), usageWin: usageWindowsState{now: func() time.Time { return now }}}
 	n.cdirs.scan = func() map[int]procEnv { return nil }
 	n.cdirs.known = []string{fallbackDir}
 
@@ -307,9 +285,6 @@ func TestClaudeCLIUsageInitializeFailureDoesNotFallbackAndModelTurnDisablesPrint
 
 func TestClaudeCLIUsageRetainsNewerCLISampleAfterStatusLineAges(t *testing.T) {
 	useFakeClaudeUsageCLI(t)
-	prevCodex := codexUsageCLI
-	codexUsageCLI = func() (string, error) { return "", os.ErrNotExist }
-	t.Cleanup(func() { codexUsageCLI = prevCodex })
 
 	home := t.TempDir()
 	defaultDir := filepath.Join(home, ".claude")
@@ -325,9 +300,6 @@ func TestClaudeCLIUsageRetainsNewerCLISampleAfterStatusLineAges(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	prevNow := claudeUsageNow
-	claudeUsageNow = func() time.Time { return now }
-	t.Cleanup(func() { claudeUsageNow = prevNow })
 
 	resetAt := now.Add(2 * time.Hour)
 	writeClaudeUsageFixture(t, defaultDir, "control", fmt.Sprintf(`{
@@ -336,7 +308,7 @@ func TestClaudeCLIUsageRetainsNewerCLISampleAfterStatusLineAges(t *testing.T) {
 		"rate_limits":{"five_hour":{"utilization":45,"resets_at":%q}}
 	}`, resetAt.Format(time.RFC3339)))
 
-	n := &Node{home: home, dir: nodeDir, cdirs: newClaudeDirs()}
+	n := &Node{home: home, dir: nodeDir, cdirs: newClaudeDirs(), usageWin: usageWindowsState{now: func() time.Time { return now }}}
 	n.cdirs.scan = func() map[int]procEnv { return nil }
 
 	// First refresh collects the newer CLI sample (45% at now).
@@ -370,9 +342,6 @@ func TestClaudeCLIUsageRetainsNewerCLISampleAfterStatusLineAges(t *testing.T) {
 
 func TestClaudeCLIUsageFallsBackWhenGetUsageReturnsNoWindows(t *testing.T) {
 	useFakeClaudeUsageCLI(t)
-	prevCodex := codexUsageCLI
-	codexUsageCLI = func() (string, error) { return "", os.ErrNotExist }
-	t.Cleanup(func() { codexUsageCLI = prevCodex })
 
 	home := t.TempDir()
 	maxDir := filepath.Join(home, ".claude")
@@ -387,9 +356,6 @@ func TestClaudeCLIUsageFallsBackWhenGetUsageReturnsNoWindows(t *testing.T) {
 	t.Setenv("PERSONA_TEST_CLAUDE_DEFAULT_DIR", maxDir)
 
 	now := time.Now().UTC().Truncate(time.Second)
-	prevNow := claudeUsageNow
-	claudeUsageNow = func() time.Time { return now }
-	t.Cleanup(func() { claudeUsageNow = prevNow })
 
 	// Fresh process reports rate_limits_available: true with rate_limits: null; `-p /usage` returns limits[].
 	writeClaudeUsageFixture(t, maxDir, "control", `{"subscription_type":"max","rate_limits_available":true,"rate_limits":null}`)
@@ -414,7 +380,7 @@ func TestClaudeCLIUsageFallsBackWhenGetUsageReturnsNoWindows(t *testing.T) {
 	writeClaudeUsageFixture(t, apiDir, "control", `{"rate_limits_available":false,"rate_limits":null}`)
 	writeClaudeUsageFixture(t, apiDir, "print", fmt.Sprintf("Current session: 99%% used · resets %s\n", now.Add(2*time.Hour).Format(time.RFC3339)))
 
-	n := &Node{home: home, dir: t.TempDir(), cdirs: newClaudeDirs()}
+	n := &Node{home: home, dir: t.TempDir(), cdirs: newClaudeDirs(), usageWin: usageWindowsState{now: func() time.Time { return now }}}
 	n.cdirs.scan = func() map[int]procEnv { return nil }
 	n.cdirs.known = []string{apiDir}
 
@@ -451,9 +417,6 @@ func TestClaudeCLIUsageRunsThroughLoginShellWrapper(t *testing.T) {
 	prevCmd := claudeUsageCommand
 	claudeUsageCommand = defaultClaudeUsageCommand
 	t.Cleanup(func() { claudeUsageCommand = prevCmd })
-	prevCodex := codexUsageCLI
-	codexUsageCLI = func() (string, error) { return "", os.ErrNotExist }
-	t.Cleanup(func() { codexUsageCLI = prevCodex })
 
 	home := t.TempDir()
 	defaultDir := filepath.Join(home, ".claude")
@@ -482,9 +445,6 @@ func TestClaudeCLIUsageRunsThroughLoginShellWrapper(t *testing.T) {
 	t.Setenv("PERSONA_TEST_CLAUDE_DEFAULT_DIR", defaultDir)
 
 	now := time.Now().UTC().Truncate(time.Second)
-	prevNow := claudeUsageNow
-	claudeUsageNow = func() time.Time { return now }
-	t.Cleanup(func() { claudeUsageNow = prevNow })
 
 	// Default dir: wrapper-gated get_usage returns rate_limits: null, falling back to -p /usage through the wrapper.
 	writeClaudeUsageFixture(t, defaultDir, "control", `{"subscription_type":"max","rate_limits_available":true,"rate_limits":null}`)
@@ -496,7 +456,7 @@ func TestClaudeCLIUsageRunsThroughLoginShellWrapper(t *testing.T) {
 		now.Add(3*time.Hour).Format(time.RFC3339),
 	))
 
-	n := &Node{home: home, dir: t.TempDir(), cdirs: newClaudeDirs()}
+	n := &Node{home: home, dir: t.TempDir(), cdirs: newClaudeDirs(), usageWin: usageWindowsState{now: func() time.Time { return now }}}
 	n.cdirs.scan = func() map[int]procEnv { return nil }
 	n.cdirs.known = []string{customDir}
 
@@ -531,9 +491,6 @@ func TestClaudeCLIUsageRunsThroughLoginShellWrapper(t *testing.T) {
 // (#19447). A claude of the user's still is.
 func TestClaudeUsageProbeLeavesNoRegistrationAndIsNotItsOwnActivity(t *testing.T) {
 	useFakeClaudeUsageCLI(t)
-	prevCodex := codexUsageCLI
-	codexUsageCLI = func() (string, error) { return "", os.ErrNotExist }
-	t.Cleanup(func() { codexUsageCLI = prevCodex })
 
 	home := t.TempDir()
 	defaultDir := filepath.Join(home, ".claude")
@@ -546,13 +503,10 @@ func TestClaudeUsageProbeLeavesNoRegistrationAndIsNotItsOwnActivity(t *testing.T
 	t.Setenv("PERSONA_TEST_CLAUDE_USAGE_REGISTER", "1")
 
 	var ahead time.Duration // the clock runs, so the probe's writes fall between its start and its end
-	prevNow := claudeUsageNow
-	claudeUsageNow = func() time.Time { return time.Now().Add(ahead) }
-	t.Cleanup(func() { claudeUsageNow = prevNow })
 	writeClaudeUsageFixture(t, defaultDir, "control", fmt.Sprintf(`{"subscription_type":"max","rate_limits_available":true,
 		"rate_limits":{"five_hour":{"utilization":12,"resets_at":%q}}}`, time.Now().Add(4*time.Hour).Format(time.RFC3339)))
 
-	n := &Node{home: home, dir: t.TempDir(), cdirs: newClaudeDirs()}
+	n := &Node{home: home, dir: t.TempDir(), cdirs: newClaudeDirs(), usageWin: usageWindowsState{now: func() time.Time { return time.Now().Add(ahead) }}}
 	n.cdirs.scan = func() map[int]procEnv { return nil }
 	n.refreshUsageWindows(t.Context())
 	if got := readProbeCount(t, defaultDir); got != 1 {
@@ -620,11 +574,6 @@ func readProbeSettings(t *testing.T, dir string) []probeSettingsRecord {
 // the launcher using the same directory. Each directory gets its own file's sign-in keys, and none of the rest of it.
 func TestClaudeUsageProbeCarriesEachConfigDirsSignInSettings(t *testing.T) {
 	useFakeClaudeUsageCLI(t)
-	// Keep Codex CLI out of this test so only Claude is probed.
-	prevCodex := codexUsageCLI
-	codexUsageCLI = func() (string, error) { return "", os.ErrNotExist }
-	t.Cleanup(func() { codexUsageCLI = prevCodex })
-
 	home := t.TempDir()
 	defaultDir := filepath.Join(home, ".claude")
 	customDir := filepath.Join(home, ".claude-work")
@@ -725,9 +674,6 @@ func TestClaudeUsageProbeCarriesEachConfigDirsSignInSettings(t *testing.T) {
 // A directory with no settings.json, or one Claude Code could not read, is probed exactly as before: hooks off alone.
 func TestClaudeUsageProbeSettingsWithoutUsableDirFile(t *testing.T) {
 	useFakeClaudeUsageCLI(t)
-	prevCodex := codexUsageCLI
-	codexUsageCLI = func() (string, error) { return "", os.ErrNotExist }
-	t.Cleanup(func() { codexUsageCLI = prevCodex })
 
 	home := t.TempDir()
 	defaultDir := filepath.Join(home, ".claude")
@@ -774,100 +720,6 @@ func TestClaudeUsageProbeSettingsWithoutUsableDirFile(t *testing.T) {
 // A directory that answered no windows waits for the idle backoff however active it is: activity there cannot make a
 // probe that cannot sign in succeed, and a round costs one process per directory (#25907).
 
-func TestReadClaudeLocalPlanAndApply(t *testing.T) {
-	home := t.TempDir()
-	custom := filepath.Join(home, "custom-claude")
-	if err := os.MkdirAll(custom, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	// Missing file returns empty without error.
-	if got := readClaudeLocalPlan(claudeGlobalConfigPath(home, "")); got.plan != "" {
-		t.Fatalf("missing file returned %+v", got)
-	}
-	// Directory in place of .claude.json returns empty without error.
-	dirAsFile := filepath.Join(t.TempDir(), ".claude.json")
-	if err := os.MkdirAll(dirAsFile, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if got := readClaudeLocalPlan(dirAsFile); got.plan != "" {
-		t.Fatalf("directory path returned %+v", got)
-	}
-
-	defaultCfg := claudeGlobalConfigPath(home, "")
-	if err := os.WriteFile(defaultCfg, []byte(`{"oauthAccount":{"planDisplayName":"Ultra","organizationType":"claude_max"}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := readClaudeLocalPlan(defaultCfg); got.plan != "ultra" || !got.fromDisplayName {
-		t.Fatalf("default config plan = %+v, want ultra (display)", got)
-	}
-	// Updating the file invalidates the stat cache.
-	if err := os.WriteFile(defaultCfg, []byte(`{"oauthAccount":{"organizationRateLimitTier":"default_claude_max_20x"}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	future := time.Now().Add(2 * time.Second)
-	_ = os.Chtimes(defaultCfg, future, future)
-	if got := readClaudeLocalPlan(defaultCfg); got.plan != "max 20x" || got.fromDisplayName {
-		t.Fatalf("updated config plan = %+v, want max 20x", got)
-	}
-
-	// Custom CLAUDE_CONFIG_DIR reads <configDir>/.claude.json independently of ~/.claude.json.
-	customCfg := claudeGlobalConfigPath(home, custom)
-	if err := os.WriteFile(customCfg, []byte(`{"oauthAccount":{"organizationType":"claude_team"}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := readClaudeLocalPlan(customCfg); got.plan != "team" {
-		t.Fatalf("custom config plan = %+v, want team", got)
-	}
-
-	// The pure applyClaudeLocalPlan plan/name matrix (empty fill, displayName
-	// override, same-family refinement, unrelated-tier preservation and the
-	// generic same-family downgrade guard) moved to
-	// agentexec/usagequota/claude_plan_apply_rules_test.go as
-	// TestApplyClaudeLocalPlanMatrix (W10-1b4, #33387); the filesystem and
-	// stat-cache behavior below stays with this Node-hosted test.
-
-	// Oversized file beyond claudeLocalPlanMaxBytes degrades cleanly to empty.
-	prevMax := claudeLocalPlanMaxBytes
-	claudeLocalPlanMaxBytes = 32
-	t.Cleanup(func() { claudeLocalPlanMaxBytes = prevMax })
-	oversized := filepath.Join(t.TempDir(), ".claude.json")
-	if err := os.WriteFile(oversized, []byte(`{"oauthAccount":{"planDisplayName":"Ultra","padding":"1234567890"}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := readClaudeLocalPlan(oversized); got.plan != "" {
-		t.Fatalf("oversized file returned %+v, want empty", got)
-	}
-	claudeLocalPlanMaxBytes = prevMax
-
-	// Atomic rename replacement with identical size and timestamp still invalidates cache via os.SameFile.
-	sameSizeDir := t.TempDir()
-	sameSizePath := filepath.Join(sameSizeDir, ".claude.json")
-	fixedTime := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
-	bodyA := `{"oauthAccount":{"planDisplayName":"Pro"}}`
-	bodyB := `{"oauthAccount":{"planDisplayName":"Max"}}`
-	if len(bodyA) != len(bodyB) {
-		t.Fatalf("fixture bodies differ in size: %d vs %d", len(bodyA), len(bodyB))
-	}
-	if err := os.WriteFile(sameSizePath, []byte(bodyA), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Chtimes(sameSizePath, fixedTime, fixedTime)
-	if got := readClaudeLocalPlan(sameSizePath); got.plan != "pro" {
-		t.Fatalf("initial same-size read = %+v, want pro", got)
-	}
-	tmpReplacement := filepath.Join(sameSizeDir, ".claude.json.tmp")
-	if err := os.WriteFile(tmpReplacement, []byte(bodyB), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Chtimes(tmpReplacement, fixedTime, fixedTime)
-	if err := os.Rename(tmpReplacement, sameSizePath); err != nil {
-		t.Fatal(err)
-	}
-	if got := readClaudeLocalPlan(sameSizePath); got.plan != "max" {
-		t.Fatalf("post-rename same-size/same-mtime read = %+v, want max", got)
-	}
-}
-
 func TestRestoreUsageWindowsSanitizesContaminatedClaudeDetails(t *testing.T) {
 	now := time.Now().Truncate(time.Second).UTC()
 	r5 := now.Add(2 * time.Hour)
@@ -905,11 +757,11 @@ func TestRestoreUsageWindowsSanitizesContaminatedClaudeDetails(t *testing.T) {
 		t.Fatalf("restored named seat was not sanitized: %+v", restored)
 	}
 
-	// formatUsageSnapshot also sanitizes directly even if dedupeClaudeUsage returns early.
-	snap := formatUsageSnapshot(maps.Clone(legacy), now)
+	// usagequota.FormatSnapshot also sanitizes directly even if dedupeClaudeUsage returns early.
+	snap := usagequota.FormatSnapshot(maps.Clone(legacy), now, now)
 	if len(snap.Accounts) != 1 || snap.Accounts[0].Plan != "" || snap.Accounts[0].Name != "Claude" ||
 		snap.Accounts[0].Details == nil || snap.Accounts[0].Details.Email != "other@example.com" {
-		t.Fatalf("formatUsageSnapshot did not sanitize contaminated named seat: %+v", snap.Accounts)
+		t.Fatalf("usagequota.FormatSnapshot did not sanitize contaminated named seat: %+v", snap.Accounts)
 	}
 }
 
@@ -1034,9 +886,6 @@ func TestClaudeConfigPathForDirDistinguishesExplicitDefaultProfile(t *testing.T)
 func TestCollectClaudeCLIUsageReadsLocalPlan(t *testing.T) {
 	useFakeClaudeUsageCLI(t)
 	now := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
-	prevNow := claudeUsageNow
-	claudeUsageNow = func() time.Time { return now }
-	t.Cleanup(func() { claudeUsageNow = prevNow })
 
 	home := t.TempDir()
 	defaultDir := filepath.Join(home, ".claude")
@@ -1060,15 +909,15 @@ func TestCollectClaudeCLIUsageReadsLocalPlan(t *testing.T) {
 	writeClaudeUsageFixture(t, workDir, "control", `{"rate_limits_available":true,"subscription_type":"max","rate_limits":{"five_hour":{"utilization":44,"resets_at":"2026-11-21T17:00:00Z"}}}`)
 	t.Setenv("PERSONA_TEST_CLAUDE_DEFAULT_DIR", defaultDir)
 
-	n := &Node{home: home, dir: t.TempDir()}
+	n := &Node{home: home, dir: t.TempDir(), usageWin: usageWindowsState{now: func() time.Time { return now }}}
 	found := map[string]proto.UsageNodeAccount{}
 	n.collectClaudeCLIUsage(context.Background(), []string{defaultDir, workDir}, nil, found)
 
-	defaultAcct, ok := found[claudeUsagePrefix+codexUsageKey(realPath(defaultDir))]
+	defaultAcct, ok := found[usagequota.ClaudeUsagePrefix+usagequota.HashKey(realPath(defaultDir))]
 	if !ok || defaultAcct.Plan != "ultra" || defaultAcct.Name != "Claude Ultra" {
 		t.Fatalf("default dir account = %+v (ok=%v), want plan=ultra name=Claude Ultra", defaultAcct, ok)
 	}
-	workAcct, ok := found[claudeUsagePrefix+codexUsageKey(realPath(workDir))]
+	workAcct, ok := found[usagequota.ClaudeUsagePrefix+usagequota.HashKey(realPath(workDir))]
 	if !ok || workAcct.Plan != "max 20x" || workAcct.Name != "Claude Max 20x" {
 		t.Fatalf("work dir account = %+v (ok=%v), want plan=max 20x name=Claude Max 20x", workAcct, ok)
 	}
@@ -1112,133 +961,4 @@ func readProbeCount(t *testing.T, dir string) int {
 		return 0
 	}
 	return len(strings.Split(strings.TrimSpace(string(b)), "\n"))
-}
-
-// runFakeClaudeUsageCLI implements both Claude Code's stream-json control protocol and `-p /usage` for tests.
-// Invoked from TestMain before the test harness unsets CLAUDE_CONFIG_DIR.
-func runFakeClaudeUsageCLI() {
-	if os.Getenv("PERSONA_TEST_REQUIRE_WRAPPER") == "1" && os.Getenv("PERSONA_TEST_CLAUDE_WRAPPER") != "1" {
-		os.Exit(1)
-	}
-	cfgEnv, set := os.LookupEnv("CLAUDE_CONFIG_DIR")
-	dir := cfgEnv
-	if !set {
-		home, _ := os.UserHomeDir()
-		dir = filepath.Join(home, ".claude")
-	}
-	if _, err := os.Stat(filepath.Join(dir, "fixture-control")); err != nil {
-		if h := os.Getenv("PERSONA_TEST_CLAUDE_DEFAULT_DIR"); h != "" {
-			dir = h
-		}
-	}
-	val := "<unset>"
-	if set {
-		val = cfgEnv
-	}
-	_ = os.WriteFile(filepath.Join(dir, "fixture-config-dir-env"), []byte(val), 0o600)
-	f, err := os.OpenFile(filepath.Join(dir, "fixture-count"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err == nil {
-		_, _ = f.WriteString("1\n")
-		_ = f.Close()
-	}
-
-	args := os.Args
-	// The --settings this invocation got, so a test can read what a directory's claude is started with. The file itself
-	// lives in the probe's own temporary directory and is gone by the time the test looks.
-	if i := slices.Index(args, "--settings"); i >= 0 && i+1 < len(args) {
-		rec := map[string]any{"path": args[i+1]}
-		if st, err := os.Stat(args[i+1]); err == nil {
-			rec["mode"] = st.Mode().Perm().String()
-		}
-		if b, err := os.ReadFile(args[i+1]); err == nil {
-			var s map[string]any
-			if json.Unmarshal(b, &s) == nil {
-				rec["settings"] = s
-			}
-		}
-		if b, err := json.Marshal(rec); err == nil {
-			if f, err := os.OpenFile(filepath.Join(dir, "fixture-settings"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
-				_, _ = f.Write(append(b, '\n'))
-				_ = f.Close()
-			}
-		}
-	}
-	if slices.Contains(args, "/usage") {
-		body, _ := os.ReadFile(filepath.Join(dir, "fixture-print"))
-		_, _ = os.Stdout.Write(body)
-		return
-	}
-
-	// As Claude Code does: sessions/<pid>.json while it runs, removed when it ends on its own (end of input), left
-	// behind when it is killed.
-	register := os.Getenv("PERSONA_TEST_CLAUDE_USAGE_REGISTER") == "1"
-	if register {
-		reg := filepath.Join(dir, "sessions", strconv.Itoa(os.Getpid())+".json")
-		_ = os.MkdirAll(filepath.Dir(reg), 0o700)
-		_ = os.WriteFile(reg, []byte(`{"pid":`+strconv.Itoa(os.Getpid())+`}`), 0o600)
-		defer os.Remove(reg)
-	}
-
-	scanner := bufio.NewScanner(os.Stdin)
-	out := json.NewEncoder(os.Stdout)
-	for scanner.Scan() {
-		var msg struct {
-			Type      string `json:"type"`
-			RequestID string `json:"request_id"`
-			Request   struct {
-				Subtype string `json:"subtype"`
-			} `json:"request"`
-		}
-		if json.Unmarshal(scanner.Bytes(), &msg) != nil || msg.Type != "control_request" {
-			continue
-		}
-		switch msg.Request.Subtype {
-		case "initialize":
-			body, _ := os.ReadFile(filepath.Join(dir, "fixture-control"))
-			if strings.TrimSpace(string(body)) == "init-crash" {
-				os.Exit(1)
-			}
-			_ = out.Encode(map[string]any{
-				"type": "control_response",
-				"response": map[string]any{
-					"subtype":    "success",
-					"request_id": msg.RequestID,
-					"response":   map[string]any{"account": map[string]any{"subscriptionType": "Claude Pro"}},
-				},
-			})
-		case "get_usage":
-			body, err := os.ReadFile(filepath.Join(dir, "fixture-control"))
-			if err != nil {
-				os.Exit(1)
-			}
-			switch strings.TrimSpace(string(body)) {
-			case "block":
-				_ = os.WriteFile(filepath.Join(dir, "fixture-started"), nil, 0o600)
-				continue // stay blocked in scanner.Scan() until killed by cancel
-			case "unsupported":
-				_ = out.Encode(map[string]any{
-					"type": "control_response",
-					"response": map[string]any{
-						"subtype":    "error",
-						"request_id": msg.RequestID,
-						"error":      "Unsupported control request subtype: get_usage",
-					},
-				})
-				return
-			default:
-				_ = out.Encode(map[string]any{
-					"type": "control_response",
-					"response": map[string]any{
-						"subtype":    "success",
-						"request_id": msg.RequestID,
-						"response":   json.RawMessage(body),
-					},
-				})
-				if register {
-					continue // wait for more input, as Claude Code does
-				}
-				return
-			}
-		}
-	}
 }

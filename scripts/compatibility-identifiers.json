@@ -32,10 +32,6 @@
     "android/core/contracts/src/main/kotlin/persona/core/contracts/ProtocolCompatibility.kt": {
       "reason": "Dedicated adapter for a versioned runtime, protocol or persisted identity.",
       "tokens": [
-        "1jarvis",
-        "1jarvis-",
-        "X-Jarvis-Client",
-        "X-Jarvis-Op-Id",
         "ask_jarvis",
         "jarvis",
         "jarvis-",
@@ -52,8 +48,7 @@
         "jarvis.token",
         "jarvis.tokenId",
         "jarvis_settings",
-        "split.jarvis",
-        "started_by_jarvis"
+        "split.jarvis"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -77,12 +72,10 @@
     "android/core/contracts/src/test/kotlin/persona/core/contracts/ProtocolCompatibilityTest.kt": {
       "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
       "tokens": [
-        "X-Jarvis-Op-Id",
         "ask_jarvis",
         "jarvis",
         "jarvis-circuit",
         "jarvis-context",
-        "jarvis-file",
         "jarvis_settings",
         "mcp__jarvis__agent_read",
         "my-jarvis-art",
@@ -134,9 +127,7 @@
       "tokens": [
         "X-Jarvis-Client",
         "X-Jarvis-Op-Id",
-        "jarvis-context",
-        "jarvis-file",
-        "started_by_jarvis"
+        "jarvis-context"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -191,6 +182,14 @@
       "path_tokens": [],
       "external_refs": []
     },
+    "android/spacepro/src/main/kotlin/persona/spacepro/state/SpatialControllerHelpers.kt": {
+      "reason": "Dedicated adapter for a versioned runtime, protocol or persisted identity.",
+      "tokens": [
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
     "apple/PersonaLink/App/Info.plist": {
       "reason": "Exact OS URL scheme retained for installed clients and existing pairing links.",
       "tokens": [
@@ -241,8 +240,7 @@
         "jarvis.push",
         "jarvisRecording",
         "jarvisRecordingReceipt",
-        "jarvis_group",
-        "started_by_jarvis"
+        "jarvis_group"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -488,6 +486,7 @@
         "X-Jarvis-Client",
         "X-Jarvis-Op-Id",
         "X-Jarvis-Peer-",
+        "X-Jarvis-Source",
         "__jarvisPi",
         "__jarvisPiAskUser",
         "__jarvisPiHost",
@@ -554,6 +553,47 @@
       "path_tokens": [],
       "external_refs": []
     },
+    "extensions/enkeep-memory/internal/entry/session_provenance.go": {
+      "reason": "Dedicated adapter for a versioned runtime, protocol or persisted identity.",
+      "tokens": [
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/web-publishing/program_validation_test.go": {
+      "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
+      "tokens": [
+        "JARVIS_EXTENSION_SOCKET",
+        "JARVIS_PLUGIN_SOCKET"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "harmony/entry/src/main/ets/platform/PhonePairScanner.ets": {
+      "reason": "Exact deep-link scheme retained for existing pairing codes.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/voice/internal/transcript/bounded_properties_test.go": {
+      "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
+      "tokens": [
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/voice/internal/transcript/context_stripping_test.go": {
+      "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
+      "tokens": [
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
     "harmony/entry/src/main/ets/core/DeviceLook.ts": {
       "reason": "Reserved former built-in look package ids that a downloaded device look may not take, kept as the other clients' compatibility adapters keep them.",
       "tokens": [
@@ -569,8 +609,6 @@
     "harmony/entry/src/main/ets/core/WireCompatibility.ts": {
       "reason": "Harmony native transport, persisted session, pairing, deep-link and forwarded-context compatibility with existing deployed hubs.",
       "tokens": [
-        "X-Jarvis-Client",
-        "X-Jarvis-Op-Id",
         "jarvis",
         "jarvis-context",
         "jarvis-file"
@@ -701,8 +739,10 @@
     "integrations/kiro/test/assistant.test.js": {
       "reason": "Exact regression fixture asserting legacy assistant environment keys are passed to personad mcp.",
       "tokens": [
+        ".jarvis",
         "JARVIS_ASSISTANT",
-        "JARVIS_SESSION_ID"
+        "JARVIS_SESSION_ID",
+        "jarvisd"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -871,7 +911,6 @@
       "tokens": [
         ".jarvis",
         "JARVIS_",
-        "X-Jarvis-Op-Id",
         "com.jarvis.hub",
         "com.jarvis.link",
         "com.jarvis.node",
@@ -958,8 +997,6 @@
       "tokens": [
         ".jarvis",
         "JARVIS_",
-        "X-Jarvis-Client",
-        "X-Jarvis-Op-Id",
         "jarvis-context",
         "started_by_jarvis"
       ],
@@ -1016,6 +1053,7 @@
     "scripts/test/test_server_test_env.py": {
       "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
       "tokens": [
+        "JARVIS_HEAVY_SLOTS",
         "JARVIS_SLOW_TESTS",
         "JARVIS_TEST_DATABASE_URL",
         "jarvis",
@@ -1045,6 +1083,28 @@
         "JARVIS_PLUGIN_CONFIG",
         "JARVIS_PLUGIN_ID",
         "JARVIS_PLUGIN_SECRETS"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "sdk/go/ext/env_precedence_property_test.go": {
+      "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
+      "tokens": [
+        "JARVIS_EXTENSION_",
+        "JARVIS_HUB_",
+        "JARVIS_PLUGIN_"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "sdk/go/ext/env_test.go": {
+      "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
+      "tokens": [
+        "JARVIS_EXTENSION_",
+        "JARVIS_HUB_",
+        "JARVIS_HUB_TOKEN",
+        "JARVIS_HUB_URL",
+        "JARVIS_PLUGIN_"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -1190,14 +1250,6 @@
       "path_tokens": [],
       "external_refs": []
     },
-    "server/internal/assistant/testdata/session_reads_apps_list.json": {
-      "reason": "Baseline regression fixture or generated carrier asserting an exact versioned contract.",
-      "tokens": [
-        "started_by_jarvis"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
     "server/internal/assistant/titles_specificity_test.go": {
       "reason": "Title excerpt regression fixture retains the legacy context tag to prove it is stripped from model input.",
       "tokens": [
@@ -1206,15 +1258,20 @@
       "path_tokens": [],
       "external_refs": []
     },
+    "server/internal/hub/hub_tlscert_history_property_test.go": {
+      "reason": "Certificate history property test keeps a pre-rename host name to prove renewed certificates still cover it.",
+      "tokens": [
+        "unit.jarvis.invalid"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
     "server/internal/compat/legacy.go": {
       "reason": "Dedicated adapter for a versioned runtime, protocol or persisted identity.",
       "tokens": [
-        "--jarvis-assistant",
-        "--jarvis-health",
         "-jarvis-assistant",
         ".jarvis",
         ".jarvis-update.lock",
-        ".jarvis.invalid",
         "JARVIS_",
         "Jarvis",
         "JarvisActivityAttributes",
@@ -1245,10 +1302,8 @@
         "jarvis_admin",
         "jarvis_admin_tls",
         "jarvis_settings",
-        "jarvis_wake",
         "jarvisd",
-        "jarvisd.socket",
-        "started_by_jarvis"
+        "jarvisd.socket"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -1269,8 +1324,7 @@
         "jarvis-pi-runtime",
         "jarvis-ports",
         "jarvis-user-package",
-        "mcp__jarvis__ask_user",
-        "mcp__jarvis__lark_agent_reply"
+        "mcp__jarvis__ask_user"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -1283,14 +1337,6 @@
         "jarvis-circuit",
         "jarvis-facet",
         "jarvis-pixel"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
-    "server/internal/compatprobe/fixture.go": {
-      "reason": "Dedicated adapter for a versioned runtime, protocol or persisted identity.",
-      "tokens": [
-        "started_by_jarvis"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -1314,10 +1360,7 @@
     "server/internal/hub/compatibility_test.go": {
       "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
       "tokens": [
-        "JarvisActivityAttributes",
-        "X-Jarvis-Op-Id",
-        "jarvis",
-        "jarvis-circuit"
+        "JarvisActivityAttributes"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -1339,10 +1382,11 @@
       "path_tokens": [],
       "external_refs": []
     },
-    "server/internal/node/herdrstart_test.go": {
-      "reason": "Regression assertion that the retained data-directory environment alias reaches terminal hosts.",
+    "server/internal/memguard/systemd_protect_test.go": {
+      "reason": "Protection tests inspect existing hub and node services and verify drop-ins for both historical unit names.",
       "tokens": [
-        "JARVIS_HOME"
+        "jarvisd-node.service",
+        "jarvisd.service"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -1356,15 +1400,8 @@
       "external_refs": []
     },
     "server/internal/node/powershell_start_test.go": {
-      "reason": "Goldens captured from main's start command, which still names the retained legacy MCP tools and unsets the legacy environment aliases.",
+      "reason": "Goldens captured from main's start command, which still names the retained legacy MCP tools.",
       "tokens": [
-        "JARVIS_ASSISTANT",
-        "JARVIS_ASSISTANT_BIN",
-        "JARVIS_CATEGORIES",
-        "JARVIS_GUEST",
-        "JARVIS_SESSION_ID",
-        "JARVIS_SPACE",
-        "JARVIS_TRACK_KIND",
         "mcp__jarvis__report_to_supervisor",
         "mcp__jarvis__task_plan",
         "mcp__jarvis__task_review",
@@ -1388,22 +1425,6 @@
       "reason": "Regression fixture: tools of the legacy MCP server key do not count as the Persona MCP server.",
       "tokens": [
         "mcp__jarvis__todo_list"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
-    "server/internal/node/testdata/session_list_keep.json": {
-      "reason": "Baseline regression fixture or generated carrier asserting an exact versioned contract.",
-      "tokens": [
-        "started_by_jarvis"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
-    "server/internal/nodeproto/testdata/session_list_patch.json": {
-      "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
-      "tokens": [
-        "started_by_jarvis"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -1436,8 +1457,7 @@
     "server/internal/proto/compatibility.go": {
       "reason": "Dedicated adapter for a versioned runtime, protocol or persisted identity.",
       "tokens": [
-        "jarvis",
-        "started_by_jarvis"
+        "jarvis"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -1454,6 +1474,17 @@
     "server/internal/pushcrypto/compatibility_test.go": {
       "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
       "tokens": [
+        "jarvis",
+        "jarvis_wake"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/pushcrypto/pushcrypto_rapid_test.go": {
+      "reason": "Rapid property and compatibility vector tests asserting exact HPKE push info string, case-sensitive domain separation, and encrypted cutover fixture plaintext.",
+      "tokens": [
+        "JARVIS",
+        "Jarvis",
         "jarvis",
         "jarvis_wake"
       ],
@@ -1483,22 +1514,6 @@
         "jarvisd",
         "jarvisd-linux-amd64.gz",
         "jarvisd-wechat-linux-amd64.gz"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
-    "spec/fixtures/wire/compatibility.json": {
-      "reason": "Baseline regression fixture or generated carrier asserting an exact versioned contract.",
-      "tokens": [
-        "started_by_jarvis"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
-    "spec/fixtures/wire/sessions.json": {
-      "reason": "Baseline regression fixture or generated carrier asserting an exact versioned contract.",
-      "tokens": [
-        "started_by_jarvis"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -1535,6 +1550,14 @@
       "path_tokens": [],
       "external_refs": []
     },
+    "web/src/lib/boot-fallback.test.ts": {
+      "reason": "The recovery test checks that clearing client preferences preserves the previous sign-in storage key.",
+      "tokens": [
+        "jarvis.token"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
     "web/src/lib/extension-ui.test.ts": {
       "reason": "Exact legacy URL fixtures verify previous-generation extension links remain in the app.",
       "tokens": [
@@ -1549,8 +1572,7 @@
         "jarvis",
         "jarvis-context",
         "jarvis-file",
-        "mcp__jarvis__agent_read",
-        "row.started_by_jarvis"
+        "mcp__jarvis__agent_read"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -1576,10 +1598,7 @@
     "web/src/lib/compatibility.test.ts": {
       "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
       "tokens": [
-        "X-Jarvis-Client",
-        "X-Jarvis-Op-Id",
         "jarvis",
-        "jarvis-circuit",
         "jarvis-context",
         "jarvis-file",
         "mcp__jarvis__ask_jarvis",
@@ -1629,11 +1648,6 @@
       "reason": "Dedicated adapter for a versioned runtime, protocol or persisted identity.",
       "tokens": [
         ".jarvis",
-        ".started_by_jarvis",
-        "1jarvis",
-        "1jarvis-",
-        "X-Jarvis-CSRF",
-        "X-Jarvis-Op-Id",
         "ask_jarvis",
         "jarvis",
         "jarvis-blob",
@@ -1648,26 +1662,7 @@
         "jarvis.theme",
         "jarvis.token",
         "jarvis.tokenId",
-        "jarvis_settings",
-        "started_by_jarvis"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
-    "web/src/lib/early-contract.ts": {
-      "reason": "The inline preload script names the client to deployed hubs with the same request headers as the app; this file stays import-free for that script.",
-      "tokens": [
-        "X-Jarvis-Client"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
-    "web/src/views/NewAgent.project-document.test.tsx": {
-      "reason": "Exact regression fixture for legacy context/file markers and URL schemes rewritten by an older hub.",
-      "tokens": [
-        "jarvis",
-        "jarvis-context",
-        "jarvis-file"
+        "jarvis_settings"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -1680,26 +1675,10 @@
       "path_tokens": [],
       "external_refs": []
     },
-    "harmony/tests/agent-task-groups.test.mjs": {
-      "reason": "Exact persisted started-by compatibility fixture for the manual-task grouping contract.",
-      "tokens": [
-        "started_by_jarvis"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
     "harmony/tests/extension-ui.test.mjs": {
       "reason": "Exact legacy deep-link compatibility assertion for the app-owned subscription setup route.",
       "tokens": [
         "jarvis"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
-    "harmony/entry/src/main/ets/models/Wire.ets": {
-      "reason": "Exact persisted started-by compatibility field used by the task-grouping reader.",
-      "tokens": [
-        "started_by_jarvis"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -1804,14 +1783,6 @@
       "path_tokens": [],
       "external_refs": []
     },
-    "server/internal/node/assistant_context_test.go": {
-      "reason": "The recently-notified context delta test uses the previous product runtime context tag as a hostile title fixture and asserts the block keeps one opening and closing tag.",
-      "tokens": [
-        "jarvis-context"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
     "android/core/domain/src/test/kotlin/persona/core/domain/ShareRedactTest.kt": {
       "reason": "Regression fixture proving legacy pairing URLs survive default plain-text redaction.",
       "tokens": [
@@ -1825,6 +1796,675 @@
       "tokens": [
         "jarvis.token",
         "jarvis.tokenId"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "harmony/entry/src/main/ets/core/MainChatBackgroundDetach.ts": {
+      "reason": "Compatibility carrier retaining a pre-rename persisted context or local state identifier.",
+      "tokens": [
+        "idx.lastJarvisClose",
+        "index.lastJarvisClose",
+        "jarvis-context",
+        "lastJarvis",
+        "lastJarvisClose"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "harmony/entry/src/main/ets/core/UnifiedBackgroundFold.ts": {
+      "reason": "Compatibility carrier retaining a pre-rename persisted context or local state identifier.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "harmony/tests/wave77-cross-client-zero-gap.test.mjs": {
+      "reason": "Regression fixture retaining a pre-rename compatibility identifier.",
+      "tokens": [
+        "...jarvisNegatives.map",
+        "Jarvis",
+        "Jarvis-outer",
+        "attr-jarvis-cmp",
+        "attr-jarvis-squote-cmp",
+        "close-before-slash-jarvis",
+        "close-slash-jarvis",
+        "close-tab-jarvis",
+        "direct-nested-jarvis",
+        "extended-jarvis-ascii-attr",
+        "hyphen-tag-jarvis",
+        "jarvis",
+        "jarvis-",
+        "jarvis-ascii-ws-attr-and-close-unicode-val",
+        "jarvis-auto-vs17",
+        "jarvis-balanced-tail",
+        "jarvis-context",
+        "jarvis-context-example",
+        "jarvis-dotted",
+        "jarvis-double",
+        "jarvis-embed",
+        "jarvis-exotic",
+        "jarvis-extended-ascii-gap-nbsp",
+        "jarvis-extended-zwsp",
+        "jarvis-malformed",
+        "jarvis-numeric-1",
+        "jarvis-numeric-10-5",
+        "jarvis-persona",
+        "jarvis-persona-double",
+        "jarvis-persona-single",
+        "jarvis-quote-only",
+        "jarvis-repro",
+        "jarvis-single",
+        "jarvis-space-after-lt",
+        "jarvis-spaced",
+        "jarvis-squote-ampamp",
+        "jarvis-squote-ncr-pipe",
+        "jarvis-tight",
+        "jarvis-to-persona",
+        "jarvis-underscore",
+        "jarvis-vs16-bom",
+        "jarvis-vs17",
+        "jarvis-zwsp-nbsp",
+        "jarvisEmbed",
+        "jarvisNegatives",
+        "jarvisRepro",
+        "json-escaped-cross-tag-jarvis",
+        "json-jarvis-div",
+        "json-jarvis-eq",
+        "json-jarvis-or",
+        "json-jarvis-or-strict-eq",
+        "json-jarvis-squote-eq",
+        "json-jarvis-strict-neq",
+        "json-unicode-lt-jarvis",
+        "persona-jarvis",
+        "persona-jarvis-double",
+        "persona-jarvis-single",
+        "persona-to-jarvis",
+        "selfclose-jarvis",
+        "tjarvis-context",
+        "u003cjarvis-context",
+        "u200bjarvis-context-example",
+        "valid-jarvis-ascii",
+        "valid-jarvis-quoted-gt"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/node/agentexec/termhost/herdr/server_env_rules_test.go": {
+      "reason": "Regression fixture retaining a pre-rename compatibility identifier.",
+      "tokens": [
+        "JARVIS_HOME"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/assistant/autonomy/outward_write_gate_test.go": {
+      "reason": "Regression fixture retaining a pre-rename compatibility identifier.",
+      "tokens": [
+        "mcp__jarvis__exampleim_send"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/runtimepkg/dist_budget_test.go": {
+      "reason": "Regression fixture retaining a pre-rename compatibility identifier.",
+      "tokens": [
+        "jarvisd"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/sessionlist/origin_compat_root_test.go": {
+      "reason": "Regression test that verifies the retired wire name is ignored or absent.",
+      "tokens": [
+        "started_by_jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/node/sessionexec/assistant/context_delta_rules_test.go": {
+      "reason": "Regression fixture retaining a pre-rename compatibility identifier.",
+      "tokens": [
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/shellread/personad_rpc.go": {
+      "reason": "Compatibility carrier retaining a persisted pre-rename environment or wire identifier.",
+      "tokens": [
+        "jarvis",
+        "jarvisd"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/shellread/personad_rpc_test.go": {
+      "reason": "Regression fixture retaining a pre-rename compatibility identifier.",
+      "tokens": [
+        "jarvisd"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/transcript/fold_background.go": {
+      "reason": "Compatibility carrier retaining a persisted pre-rename environment or wire identifier.",
+      "tokens": [
+        "jarvis."
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/transcript/fold_background_test.go": {
+      "reason": "Regression fixture retaining a pre-rename compatibility identifier.",
+      "tokens": [
+        "jarvis.",
+        "jarvis.notify_user",
+        "jarvis.task_plan",
+        "mcp__jarvis__task_plan"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "android/spacepro/src/main/kotlin/persona/spacepro/state/SpatialTranscriptActionsModel.kt": {
+      "reason": "Spatial transcript compaction-recovery filter strips both canonical and legacy context blocks.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "android/spacepro/src/test/kotlin/persona/spacepro/SpaceProWave40AssistantThreadsTest.kt": {
+      "reason": "Regression fixture verifying legacy compaction-recovery context blocks are stripped.",
+      "tokens": [
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "deploy/docker/switch.sh": {
+      "reason": "Deployment switch script honors the legacy image environment variable fallback alongside compose.yaml.",
+      "tokens": [
+        "JARVIS_IMAGE"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "deploy/docker/test_compose.py": {
+      "reason": "Regression assertions for compose.yaml and switch.sh honoring the legacy image environment variable fallback.",
+      "tokens": [
+        "JARVIS_IMAGE"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/agent-bypass-allow/README.md": {
+      "reason": "Extension documentation naming the supported legacy home root for assistant writes and runtime packages.",
+      "tokens": [
+        ".jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/agent-bypass-allow/agy.go": {
+      "reason": "Antigravity CLI hook recognizes legacy home directory roots and assistant/guest environment variables.",
+      "tokens": [
+        ".jarvis",
+        "JARVIS_ASSISTANT",
+        "JARVIS_GUEST"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/agent-bypass-allow/agy_test.go": {
+      "reason": "Regression fixture verifying Antigravity CLI assistant writes under the legacy runtime root.",
+      "tokens": [
+        ".jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/agent-bypass-allow/assistant.go": {
+      "reason": "Assistant write-allow hook recognizes legacy home directories, assistant/guest environment variables, and project slugs.",
+      "tokens": [
+        ".jarvis",
+        "JARVIS_ASSISTANT",
+        "JARVIS_GUEST",
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/agent-bypass-allow/assistant_test.go": {
+      "reason": "Regression fixture verifying assistant write-allow handling of legacy home paths, project slugs, and environment variables.",
+      "tokens": [
+        "-home-u--jarvis-assistant",
+        "-home-u--jarvis-health",
+        ".jarvis",
+        "JARVIS_ASSISTANT"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/agent-bypass-allow/hook.go": {
+      "reason": "Hook socket discovery retains the legacy home directory node socket path as a fallback.",
+      "tokens": [
+        ".jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/agent-bypass-allow/persona-extension.json": {
+      "reason": "Extension manifest default assistant_write_dirs includes the legacy assistant directory for existing installations.",
+      "tokens": [
+        ".jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/ats/node.go": {
+      "reason": "Worktree command runner strips legacy-prefixed environment variables before launching child commands.",
+      "tokens": [
+        "JARVIS_"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/ats/node_test.go": {
+      "reason": "Regression fixture verifying legacy-prefixed environment variables are stripped from child worktree commands.",
+      "tokens": [
+        "JARVIS_EXAMPLE_TOKEN"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/discord/probe_compat_test.go": {
+      "reason": "Exact discovery-request regression fixture retaining both protocol generations.",
+      "tokens": [
+        "jarvis-ports"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/disklessly/cleaner_test.go": {
+      "reason": "Regression fixture verifying host legacy-prefixed secrets are not forwarded to child cleaner commands.",
+      "tokens": [
+        "JARVIS_HUB_TOKEN"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/disklessly/problems.go": {
+      "reason": "Sandbox detection checks both canonical and legacy hub URL environment variables.",
+      "tokens": [
+        "JARVIS_HUB_URL"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/disklessly/scanner.go": {
+      "reason": "Scanner subprocess builder strips legacy-prefixed environment variables.",
+      "tokens": [
+        "JARVIS_"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/enkeep-memory/hardeval_collab.go": {
+      "reason": "Collaboration transcript evaluator strips both canonical and legacy context wrappers.",
+      "tokens": [
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/enkeep-memory/internal/convsrc/convsrc.go": {
+      "reason": "Conversation source parser strips legacy context blocks from transcripts.",
+      "tokens": [
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/enkeep-memory/internal/hubapi/http.go": {
+      "reason": "Hub session wire decoder accepts the legacy started-by JSON field alongside the canonical field.",
+      "tokens": [
+        "started_by_jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/enkeep-memory/internal/hubapi/offline.go": {
+      "reason": "Offline transcript reader strips legacy context blocks from stored messages.",
+      "tokens": [
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/enkeep-memory/internal/relay/relay.go": {
+      "reason": "Relay boilerplate detector and stripper recognize legacy context wrappers.",
+      "tokens": [
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/onepassword/node.go": {
+      "reason": "Subprocess environment filter strips legacy-prefixed host variables before invoking op.",
+      "tokens": [
+        "JARVIS_"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/onepassword/node_test.go": {
+      "reason": "Regression fixture verifying op subprocess environment strips legacy hub and plugin secrets.",
+      "tokens": [
+        "JARVIS_HUB_TOKEN",
+        "JARVIS_PLUGIN_SECRETS"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/recording/internal/recording/meetingprompts/room.go": {
+      "reason": "Meeting room message templates escape both canonical and legacy context tags in quoted speech.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/recording/internal/recording/meetingroom/prompts.go": {
+      "reason": "Meetingroom prompt sanitizer escapes both canonical and legacy context tags.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/recording/internal/recording/meetingroom/prompts_test.go": {
+      "reason": "Regression fixture verifying meetingroom prompt sanitization escapes legacy context tags.",
+      "tokens": [
+        "JARVIS-CONTEXT",
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/recording/internal/recording/meetingroom/room_test.go": {
+      "reason": "Regression fixture verifying read-only meeting turns refuse the normalized legacy voice tool alias.",
+      "tokens": [
+        "ask_jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/search-as-code/cold_sessions_test.go": {
+      "reason": "Regression fixture verifying archive restore CLI commands do not inherit legacy plugin secrets.",
+      "tokens": [
+        "JARVIS_PLUGIN_SECRETS"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/search-as-code/restore.go": {
+      "reason": "Restore subprocess builder strips legacy-prefixed environment variables.",
+      "tokens": [
+        "JARVIS_"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/token-usage/hardening_test.go": {
+      "reason": "Regression fixture verifying partial canonical hub env does not mix with legacy hub token env.",
+      "tokens": [
+        "JARVIS_HUB_TOKEN"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/voice/internal/compat/legacy.go": {
+      "reason": "Ported compatibility adapter mirrored from server/internal/compat/legacy.go and verified by extensions/voice/port.json.",
+      "tokens": [
+        ".jarvis",
+        "Jarvis",
+        "JarvisActivityAttributes",
+        "_jarvis-hub._tcp",
+        "ask_jarvis",
+        "com.jarvis.hub",
+        "com.jarvis.node",
+        "jarvis",
+        "jarvis-context",
+        "jarvis-link",
+        "jarvis-node",
+        "jarvis-pgdata",
+        "jarvis-ports",
+        "jarvis-postgres",
+        "jarvis-runtime.v1",
+        "jarvis_settings",
+        "jarvis_wake",
+        "jarvisd",
+        "jarvisd.socket",
+        "started_by_jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/voice/testdata/hub/session.json": {
+      "reason": "Generated hub wire fixture retaining the legacy started-by field for voice extension decode tests.",
+      "tokens": [
+        "started_by_jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/water/probe_compat_test.go": {
+      "reason": "Exact discovery-request regression fixture retaining both protocol generations.",
+      "tokens": [
+        "jarvis-ports"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/whatsapp/internal/prompts/prompts.go": {
+      "reason": "Prompt sanitizer escapes closing tags for both canonical and legacy context blocks.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/whatsapp/internal/wa/agent_regression_test.go": {
+      "reason": "Regression fixture verifying injected closing legacy context tags are neutralized.",
+      "tokens": [
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/x/internal/x/grok.go": {
+      "reason": "Subprocess environment filter strips legacy-prefixed host variables before launching grok.",
+      "tokens": [
+        "JARVIS_"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/x/internal/x/grok_internal_test.go": {
+      "reason": "Regression fixture verifying grok subprocess environment strips legacy-prefixed variables.",
+      "tokens": [
+        "JARVIS_",
+        "JARVIS_HUB_TOKEN",
+        "JARVIS_X"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "pluginkit/http.go": {
+      "reason": "Plugin socket discovery retains the legacy plugin socket environment variable as a fallback.",
+      "tokens": [
+        "JARVIS_PLUGIN_SOCKET"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "pluginkit/http_test.go": {
+      "reason": "Regression fixture verifying plugin socket environment variable fallback precedence.",
+      "tokens": [
+        "JARVIS_PLUGIN_SOCKET"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/extensions/recording/meetingprompts/room.go": {
+      "reason": "Meeting room message templates escape both canonical and legacy context tags in quoted speech.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/extensions/recording/meetingroom/prompts.go": {
+      "reason": "Meetingroom prompt sanitizer escapes both canonical and legacy context tags.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/extensions/recording/meetingroom/prompts_test.go": {
+      "reason": "Regression fixture verifying meetingroom prompt sanitization escapes legacy context tags.",
+      "tokens": [
+        "JARVIS-CONTEXT",
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/extensions/recording/meetingroom/room_test.go": {
+      "reason": "Regression fixture verifying read-only meeting turns refuse the normalized legacy voice tool alias.",
+      "tokens": [
+        "ask_jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/assistant/autonomy/credential_write_gate_test.go": {
+      "reason": "Regression fixture verifying the legacy settings tool alias normalizes to the canonical tool name.",
+      "tokens": [
+        "jarvis_settings"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/compat/compat_rapid_test.go": {
+      "reason": "Property-based convergence tests for legacy header and environment variable compatibility rules.",
+      "tokens": [
+        "JARVIS_",
+        "JARVIS_FOO",
+        "X-Jarvis-Token"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/hub/lookupload/wire_test.go": {
+      "reason": "Baseline regression fixture asserting persisted wire look identities moved from server/internal/hub/compatibility_test.go.",
+      "tokens": [
+        "jarvis",
+        "jarvis-circuit"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/hub/push_relay_test.go": {
+      "reason": "Regression test that verifies the retired wire name is ignored or absent.",
+      "tokens": [
+        "jarvis_wake"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/node/larkgateport/doc_write_intercept_test.go": {
+      "reason": "Regression fixture verifying document write interception still matches the legacy MCP server prefix.",
+      "tokens": [
+        "mcp__jarvis__outbound_doc_prepare"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/upgrade/testdata/retirements.json": {
+      "reason": "Retirement ledger naming removed wire identifiers so that a new use of them fails the retirement guard.",
+      "tokens": [
+        "X-Jarvis-CSRF",
+        "X-Jarvis-Client",
+        "X-Jarvis-Op-Id",
+        "X-Jarvis-Peer-Auth",
+        "X-Jarvis-Peer-Client",
+        "X-Jarvis-Peer-From",
+        "X-Jarvis-Peer-Local",
+        "X-Jarvis-Peer-Node",
+        "X-Jarvis-Peer-Source",
+        "X-Jarvis-Peer-Ttl",
+        "X-Jarvis-Peer-Tunnel",
+        "X-Jarvis-Source",
+        "jarvis_wake",
+        "started_by_jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "web/src/views/theme-sync.test.tsx": {
+      "reason": "Regression assertion verifying theme updates still mirror to the legacy localStorage theme key.",
+      "tokens": [
+        "jarvis.theme"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "android/feature/chat/src/test/kotlin/persona/feature/chat/ChatComposerStateTest.kt": {
+      "reason": "Historical protocol fixtures that exercise reading legacy context and file tags in queued messages.",
+      "tokens": [
+        "jarvis",
+        "jarvis-context",
+        "jarvis-file"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "android/feature/chat/src/test/kotlin/persona/feature/chat/ChatStatusLoopTest.kt": {
+      "reason": "Historical protocol fixtures that exercise reading legacy context and file tags in queued messages.",
+      "tokens": [
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "android/feature/chat/src/test/kotlin/persona/feature/chat/ChatLinksTest.kt": {
+      "reason": "Historical protocol fixtures that exercise reading legacy context and file tags in queued messages.",
+      "tokens": [
+        "jarvis",
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "android/feature/chat/src/test/kotlin/persona/feature/chat/ChatQueueStripTest.kt": {
+      "reason": "Historical protocol fixtures that exercise reading legacy context and file tags in queued messages.",
+      "tokens": [
+        "jarvis",
+        "jarvis-context",
+        "jarvis-file"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "android/app/src/test/java/persona/android/assist/AssistOverlayControllerTest.kt": {
+      "reason": "Historical protocol fixtures that exercise reading legacy context and file tags in queued messages.",
+      "tokens": [
+        "jarvis-context",
+        "jarvis-file"
       ],
       "path_tokens": [],
       "external_refs": []

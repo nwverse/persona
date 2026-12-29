@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 // An upstream out of quota (docs/assistant/model-config.md "Upstream rate limits"): the first triage pass sends a few requests at most;
@@ -49,7 +50,7 @@ func TestInboxTriageWaitsOutAnExhaustedQuota(t *testing.T) {
 	const items = 20
 	for i := range items {
 		id := fmt.Sprintf("lark:g%d:1", i)
-		h.Service.inbox.items[id] = &InboxItem{ID: id, Kind: KindGroup, Last: "1", Context: "张三：周五灰度", UpdatedAt: time.Now()}
+		h.Service.inbox.look().Items()[id] = &record.InboxItem{ID: id, Kind: KindGroup, Last: "1", Context: "张三：周五灰度", UpdatedAt: time.Now()}
 	}
 	pass := func() {
 		h.Service.triageInbox(ctx)
@@ -57,9 +58,9 @@ func TestInboxTriageWaitsOutAnExhaustedQuota(t *testing.T) {
 		h.Service.inbox.triaging.Unlock()
 	}
 	triaged := func() (n int) {
-		h.Service.inbox.mu.Lock()
-		defer h.Service.inbox.mu.Unlock()
-		for _, it := range h.Service.inbox.items {
+		h.Service.inbox.Hold()
+		defer h.Service.inbox.Release()
+		for _, it := range h.Service.inbox.look().Items() {
 			if it.TriagedAt == it.Last && it.Summary == "周五灰度" {
 				n++
 			}
@@ -71,13 +72,13 @@ func TestInboxTriageWaitsOutAnExhaustedQuota(t *testing.T) {
 	if n := sent.Load(); n < 1 || n > triageConcurrency {
 		t.Fatalf("sent %d request(s) in the first pass", n)
 	}
-	h.Service.inbox.mu.Lock()
-	for _, it := range h.Service.inbox.items {
-		if it.TriagedAt != "" || it.Tier != TierFYI || it.Reason != "按规则" {
+	h.Service.inbox.Hold()
+	for _, it := range h.Service.inbox.look().Items() {
+		if it.TriagedAt != "" || it.Tier != record.TierFYI || it.Reason != "按规则" {
 			t.Errorf("item %s: tier %q reason %q triaged %q", it.ID, it.Tier, it.Reason, it.TriagedAt)
 		}
 	}
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	first := sent.Load()
 	pass()
 	if sent.Load() != first {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -284,12 +285,12 @@ func TestServiceInboxReconcileEndToEndAndConcurrentRace(t *testing.T) {
 		t.Fatalf("GET /api/v1/inbox: %d %s", rec.Code, rec.Body.String())
 	}
 	var list struct {
-		Items []assistant.InboxItem `json:"items"`
+		Items []record.InboxItem `json:"items"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
 		t.Fatalf("decode inbox list: %v", err)
 	}
-	byThread := map[string]assistant.InboxItem{}
+	byThread := map[string]record.InboxItem{}
 	for _, it := range list.Items {
 		if it.Connector != nil {
 			byThread[it.Connector.Thread] = it
@@ -418,7 +419,7 @@ func TestServiceInboxReconcileEndToEndAndConcurrentRace(t *testing.T) {
 	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/inbox/"+botItem.ID, nil)
 	getReq.Header.Set(assistant.RoleHeader, "full")
 	svc.ServeHTTP(getRec, getReq)
-	var detail assistant.InboxItem
+	var detail record.InboxItem
 	if err := json.Unmarshal(getRec.Body.Bytes(), &detail); err != nil {
 		t.Fatalf("decode item detail: %v", err)
 	}
@@ -475,7 +476,7 @@ func TestServiceInboxReconcileEndToEndAndConcurrentRace(t *testing.T) {
 	if httpUndoRec.Code != http.StatusOK {
 		t.Fatalf("HTTP undo failed: %d %s", httpUndoRec.Code, httpUndoRec.Body.String())
 	}
-	var reopened assistant.InboxItem
+	var reopened record.InboxItem
 	if err := json.Unmarshal(httpUndoRec.Body.Bytes(), &reopened); err != nil {
 		t.Fatalf("decode HTTP undo: %v", err)
 	}
@@ -489,6 +490,8 @@ type failingReconcileStore struct {
 	items    map[string][]byte
 	settings map[string][]byte
 	failPut  error
+	turnMu   sync.Mutex
+	turn     *db.AssistantTurn
 }
 
 func (s *failingReconcileStore) Setting(_ context.Context, key string, out any) (bool, error) {
@@ -595,17 +598,63 @@ func (s *failingReconcileStore) DeleteInboxSource(context.Context, string, []str
 	return nil, nil
 }
 
+func (s *failingReconcileStore) EnqueueAssistantTurn(_ context.Context, in db.AssistantTurn) (*db.AssistantTurn, error) {
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+	if s.turn == nil {
+		in.State = "queued"
+		s.turn = &in
+	}
+	out := *s.turn
+	return &out, nil
+}
+
+func (s *failingReconcileStore) AssistantTurn(_ context.Context, id string) (*db.AssistantTurn, error) {
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+	if s.turn == nil || s.turn.ID != id {
+		return nil, nil
+	}
+	out := *s.turn
+	return &out, nil
+}
+
+func (s *failingReconcileStore) ClaimAssistantTurn(_ context.Context) (*db.AssistantTurn, error) {
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+	if s.turn == nil || (s.turn.State != "queued" && s.turn.State != "recording") || time.Now().Before(s.turn.UpdatedAt) {
+		return nil, nil
+	}
+	s.turn.State = "running"
+	out := *s.turn
+	return &out, nil
+}
+
+func (s *failingReconcileStore) SettleAssistantTurn(_ context.Context, in db.AssistantTurn, state string, result json.RawMessage, delay time.Duration) error {
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+	if s.turn == nil || s.turn.ID != in.ID {
+		return nil
+	}
+	s.turn.State, s.turn.Result, s.turn.UpdatedAt = state, result, time.Now().Add(delay)
+	return nil
+}
+
+func (s *failingReconcileStore) RecoverAssistantTurns(context.Context, time.Time, time.Time) error {
+	return nil
+}
+
 func TestInboxReconcileFailedSaveRestoresFollow(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	updatedAt := now.Add(-10 * time.Minute)
 	checkAt := now.Add(4 * time.Hour)
 
-	seeded := assistant.InboxItem{
+	seeded := record.InboxItem{
 		ID:        "gh:follow:77",
 		Source:    "github",
 		Kind:      assistant.KindBot,
 		Title:     "PR #77 waiting for checks",
-		Tier:      assistant.TierFYI,
+		Tier:      record.TierFYI,
 		TriagedAt: "1",
 		Last:      "1",
 		StartedAt: updatedAt,
@@ -630,7 +679,7 @@ func TestInboxReconcileFailedSaveRestoresFollow(t *testing.T) {
 		Modules: []modapi.Module{},
 	})
 
-	getDetail := func() assistant.InboxItem {
+	getDetail := func() record.InboxItem {
 		t.Helper()
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/inbox/"+seeded.ID, nil)
@@ -639,7 +688,7 @@ func TestInboxReconcileFailedSaveRestoresFollow(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET item: status=%d body=%s", rec.Code, rec.Body.String())
 		}
-		var out assistant.InboxItem
+		var out record.InboxItem
 		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 			t.Fatalf("decode item: %v", err)
 		}
@@ -722,12 +771,12 @@ func TestInboxReconcileMCPCallDispatchAndAuthorizationRace(t *testing.T) {
 	updatedAt := now.Add(-5 * time.Minute)
 	const machine = "server"
 
-	seeded := assistant.InboxItem{
+	seeded := record.InboxItem{
 		ID:        "gh:mcp:24643",
 		Source:    "github",
 		Kind:      assistant.KindBot,
 		Title:     "PR #24643 merged",
-		Tier:      assistant.TierFYI,
+		Tier:      record.TierFYI,
 		TriagedAt: "1",
 		Last:      "1",
 		StartedAt: updatedAt,
@@ -772,7 +821,7 @@ func TestInboxReconcileMCPCallDispatchAndAuthorizationRace(t *testing.T) {
 		Modules: []modapi.Module{},
 	})
 
-	getDetail := func() assistant.InboxItem {
+	getDetail := func() record.InboxItem {
 		t.Helper()
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/inbox/"+seeded.ID, nil)
@@ -781,7 +830,7 @@ func TestInboxReconcileMCPCallDispatchAndAuthorizationRace(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET item: status=%d body=%s", rec.Code, rec.Body.String())
 		}
-		var out assistant.InboxItem
+		var out record.InboxItem
 		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 			t.Fatalf("decode item: %v", err)
 		}

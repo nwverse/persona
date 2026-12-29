@@ -1,3 +1,5 @@
+//go:build !hub_shard || hub_push
+
 package hub
 
 import (
@@ -10,14 +12,6 @@ import (
 
 // A to-do's pushes to the owner are keyed by the to-do and their reason (push_todo_dedup.go): repeated rounds of
 // the same decision keep the same key.
-
-// todoDecision is the assistant's decision push of to-do id, round asked, keyed by the to-do and reason.
-func todoDecision(id string, asked time.Time, reason string) assistantwire.Notification {
-	return assistantwire.Notification{ID: "ntf_" + randomHex(8), Kind: assistantwire.NotifyDecide, Subtitle: "Persona",
-		Title: "结论：修登录崩溃", Body: "🤔 要你拍板：先灰度还是直接全量", Level: assistantwire.LevelP0,
-		RelatedKey: assistantwire.TodoPushKey(id, reason),
-		Todo:       &assistantwire.NotifyTodo{ID: id, AskedAt: asked, Recommend: "先灰度 10%"}}
-}
 
 // todoNeedsUser is the assistant's needs-user push of to-do id.
 func todoNeedsUser(id string) assistantwire.Notification {
@@ -264,23 +258,6 @@ func TestTodoPushWithdrawTTLAndNewRoundCancelsQueued(t *testing.T) {
 	})
 }
 
-// The to-do a related key names, in every form a client follows: the legacy round, the reason, the bare to-do.
-func TestRelatedTodoKeysStillNameTheirTodo(t *testing.T) {
-	for _, key := range []string{"todo:todo_1", "todo:todo_1@2026-11-14T10:00:00Z", "todo:todo_1:needs_user", " todo:todo_1:decide "} {
-		if got := relatedTodoID(key, false); got != "todo_1" {
-			t.Errorf("relatedTodoID(%q) = %q", key, got)
-		}
-		if got := relatedDestination(key); got != "todo:todo_1" {
-			t.Errorf("relatedDestination(%q) = %q", key, got)
-		}
-	}
-	for _, key := range []string{"todo:", "todo::needs_user", "ask:todo_1", "reply:s1@1"} {
-		if got := relatedTodoID(key, false); got != "" {
-			t.Errorf("relatedTodoID(%q) = %q, want none", key, got)
-		}
-	}
-}
-
 // Structured concern:<id>:<state> keys deduplicate within 12h even for P0 pushes, release on state change or
 // EventFleetResolved, and apply identically when NotifyInput carries a structured todo: or concern: key.
 func TestConcernStateDedupAcrossP0(t *testing.T) {
@@ -336,12 +313,7 @@ func TestConcernStateDedupAcrossP0(t *testing.T) {
 	// NotifyInput with structured concern: and todo: keys also claims dedup across P0 cards and releases on card resolve.
 	addCard := func(id string) proto.Interaction {
 		ix := proto.Interaction{ID: id, MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission, Summary: "approve", Manager: assistantwire.AssistantID}
-		h.reported.mu.Lock()
-		if h.reported.interactions == nil {
-			h.reported.interactions = map[string]proto.Interaction{}
-		}
-		h.reported.interactions[ix.ID] = ix
-		h.reported.mu.Unlock()
+		announcePending(t, h, ix)
 		return ix
 	}
 	ix1 := addCard("ix_concern_1")
@@ -467,12 +439,7 @@ func TestHeldStructuredTodoAndConcernPushesReleaseDedupReservation(t *testing.T)
 
 		// NotifyInput with structured concern key held by immersive attention mode.
 		ix := proto.Interaction{ID: "ix_imm_1", MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission, Summary: "approve", Manager: assistantwire.AssistantID}
-		h.reported.mu.Lock()
-		if h.reported.interactions == nil {
-			h.reported.interactions = map[string]proto.Interaction{}
-		}
-		h.reported.interactions[ix.ID] = ix
-		h.reported.mu.Unlock()
+		announcePending(t, h, ix)
 		ixHeld, err := h.deliverPushFrom(assistantwire.AssistantID, assistantwire.Notification{
 			ID: "ntf_ix_imm_1", Kind: assistantwire.NotifyInput, Interaction: &ix, Level: assistantwire.LevelP0, RelatedKey: "concern:c_imm:waiting",
 		})

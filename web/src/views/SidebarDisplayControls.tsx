@@ -1,18 +1,17 @@
 // The ⌄ menu button beside the Web sidebar's Persona chats (#27527, #32810): what each conversation row shows.
 // Lightweight at rest: its menu and copy load lazily on intent via SidebarDisplayMenus. Which pages the sidebar and
-// More show is chosen in Settings › Appearance (settings/SidebarNavVisibility.tsx), not here.
+// More show is chosen in Settings › Appearance (settings-v2/AppearancePagesCard.tsx), not here.
 import { memo, Suspense, useState } from "react";
 import { t } from "../i18n";
 import { lazyPage } from "../lib/lazy-page";
 import { cx } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 
+export const SIDEBAR_ROW_DISPLAY_BASE = "touch-hit relative z-10 flex size-5 shrink-0 items-center justify-center rounded-chip border border-line-strong transition-[background-color,color,transform] duration-150 active:scale-[0.94] pointer-coarse:size-7";
+
 const LazyRowDisplayMenu = lazyPage(() => import("./SidebarDisplayMenus").then((m) => m.SidebarRowDisplayMenu));
 
 const preloadRowMenu = () => void LazyRowDisplayMenu.preload().catch(() => {});
-
-const TRIGGER_BASE =
-  "touch-hit relative z-10 flex shrink-0 items-center justify-center transition-[background-color,color,transform] duration-150 active:scale-[0.94]";
 
 /** The Persona chats menu's button: a ⌄ on a filled square, so it reads as a menu and never as the heading's fold
  *  chevron. */
@@ -46,13 +45,12 @@ export const SidebarRowDisplayButton = memo(function SidebarRowDisplayButton({
           setAnchor((cur) => (cur ? null : el));
         }}
         className={cx(
-          TRIGGER_BASE,
-          "size-6 pointer-coarse:size-7 rounded-chip",
-          open ? "bg-hover-2 text-ink" : "bg-field text-ink-2 hover:bg-hover-2 hover:text-ink",
+          SIDEBAR_ROW_DISPLAY_BASE,
+          open ? "bg-hover-2 text-ink" : "bg-hover text-ink-2 hover:bg-hover-2 hover:text-ink dark:bg-field",
           className,
         )}
       >
-        <Icon name="chevron" size={13} stroke={2.2} />
+        <Icon name="chevron" size={12} />
       </button>
       {anchor && (
         <Suspense fallback={null}>

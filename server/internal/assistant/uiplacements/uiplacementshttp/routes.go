@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementsadapt"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/usage"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -41,10 +42,17 @@ type handler struct {
 	initialPublic func() []assistantwire.UIPlacementBucket
 	public        assistantwire.UIPlacementRecommendation
 	presentation  assistantwire.UIPlacementRecommendation
+	composerSlots assistantwire.UIPlacementRecommendation
 	// backgroundActivity bridges the core/message.background-activity leaf to the canonical
 	// assistant.main_background_folded setting. Nil in unit tests and deployments without the
 	// assistant profile seam; the catalog and generic placement behavior still work without it.
 	backgroundActivity *BackgroundActivityBridge
+	// released supplies the frozen released behavior for ?resolved=<host> reads (provided by catalog task C).
+	// When nil, ?resolved=<host> stays rejected and ui_placements_resolved_v1 is not active.
+	released    uiplacementsadapt.ReleasedSource
+	planCatalog PlanCatalogSource
+	bots        BotsListed // the default of Android's Bots section (bots_default.go)
+	usagePool   func(context.Context) context.Context
 }
 
 // RouteOption configures optional handler seams.
@@ -55,22 +63,65 @@ func WithBackgroundActivityBridge(bridge *BackgroundActivityBridge) RouteOption 
 	return func(h *handler) { h.backgroundActivity = bridge }
 }
 
+// WithReleasedCatalog installs the frozen released-behavior provider for ?resolved=<host> reads.
+func WithReleasedCatalog(catalog uiplacementsadapt.ReleasedSource) RouteOption {
+	return func(h *handler) { h.released = catalog }
+}
+
+// WithCapabilities appends the Manager's live UI placement capabilities to caps.
+// ui_placements_resolved_v1 is included only when a non-nil released catalog is injected, ui_placements_plan_v1 only
+// when that catalog also satisfies PlanCatalogSource, and ui_placements_templates_v1 only when it has the Web templates.
+func WithCapabilities(caps []string, store Store, released uiplacementsadapt.ReleasedSource) []string {
+	if store == nil {
+		return caps
+	}
+	caps = append(caps,
+		assistantwire.CapabilityUIPlacementsV1,
+		assistantwire.CapabilityUIPlacementsEntryPresentationV1,
+		assistantwire.CapabilityUIPlacementsTimelineV1,
+		assistantwire.CapabilityUIPlacementsTimelineV2,
+		assistantwire.CapabilityUIPlacementsComposerSlotsV1,
+	)
+	if released != nil {
+		caps = append(caps, assistantwire.CapabilityUIPlacementsResolvedV1)
+		if _, ok := released.(PlanCatalogSource); ok {
+			caps = append(caps, assistantwire.CapabilityUIPlacementsPlanV1)
+		}
+		if _, ok := released.(uiplacementsadapt.TemplateSource); ok {
+			caps = append(caps, assistantwire.CapabilityUIPlacementsTemplatesV1)
+		}
+	}
+	if _, ok := store.(usage.Database); ok {
+		caps = append(caps, assistantwire.CapabilityUIPlacementsUsageV1)
+	}
+	return caps
+}
+
 // Routes binds each exact resource to this Manager and its independently stored owner records. The variadic options
 // keep the historical five-argument call sites (including tests) unchanged.
 func Routes(bind func(string, http.HandlerFunc), manager string, store func() Store, publish func(context.Context, assistantwire.UIPlacementInvalidation), initialPublic func() []assistantwire.UIPlacementBucket, options ...RouteOption) {
 	h := handler{manager: assistantwire.UIPlacementManagerID(manager), store: store, publish: publish,
 		initialPublic: initialPublic, public: publicRecommendation()}
-	h.presentation = presentationRecommendation(h.public)
+	h.presentation = presentationRecommendation(h.public, false)
+	h.composerSlots = presentationRecommendation(h.public, true)
 	for _, option := range options {
 		option(&h)
 	}
 	bind(assistantwire.RouteUIPlacementsGet, h.serve)
 	bind(assistantwire.RouteUIPlacementsPatch, h.serve)
+	bind(assistantwire.RouteUIPlacementsPlanGet, h.servePlan)
 	bind(assistantwire.RoutePrivatePlacementsGet, h.serve)
 	bind(assistantwire.RoutePrivatePlacementsPatch, h.serve)
+	for _, pattern := range assistantwire.UIPlacementUsageRoutes() {
+		bind(pattern, func(w http.ResponseWriter, r *http.Request) { h.resource(w, r, true) })
+	}
 }
 
 func (h handler) serve(w http.ResponseWriter, r *http.Request) {
+	h.resource(w, r, false)
+}
+
+func (h handler) resource(w http.ResponseWriter, r *http.Request, usageRequest bool) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	if !requestrole.Full(r) {
 		apierr.Write(w, http.StatusForbidden, requestrole.ErrAnswerOnly)
@@ -87,18 +138,59 @@ func (h handler) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		owner.Kind = assistantwire.UIPlacementOwnerKindAssistantPrivate
 	}
+	query := r.URL.Query()
+	resolvedRequested := query.Has(assistantwire.UIPlacementResolvedQuery)
+	if resolvedRequested && (r.Method != http.MethodGet || owner.Kind != assistantwire.UIPlacementOwnerKindHubPublic || !assistantwire.ValidUIPlacementResolvedQuery(query)) {
+		reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
+		return
+	}
+	templatesRequested := query.Has(assistantwire.UIPlacementTemplatesQuery)
+	if templatesRequested && (r.Method != http.MethodGet || owner.Kind != assistantwire.UIPlacementOwnerKindHubPublic || !assistantwire.ValidUIPlacementTemplatesQuery(query)) {
+		reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
+		return
+	}
+	timelineRequested := query.Has(assistantwire.UIPlacementTimelineQuery)
+	composerSlotsRequested := query.Has(assistantwire.UIPlacementComposerSlotsQuery)
+	if timelineRequested && (owner.Kind != assistantwire.UIPlacementOwnerKindHubPublic || !assistantwire.ValidUIPlacementTimelineQuery(query)) {
+		reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
+		return
+	}
+	if composerSlotsRequested && (owner.Kind != assistantwire.UIPlacementOwnerKindHubPublic || !assistantwire.ValidUIPlacementComposerSlotsQuery(query)) {
+		reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
+		return
+	}
 	st := h.store()
 	if owner.HubScope == "" || st == nil {
 		unavailable(w)
 		return
 	}
+	if usageRequest {
+		h.serveUsage(w, r, owner, st)
+		return
+	}
 	view := placementView{recommendation: h.public}
-	if values, requested := r.URL.Query()["view"]; requested {
+	if values, requested := query["view"]; requested {
 		if owner.Kind != assistantwire.UIPlacementOwnerKindHubPublic || len(values) != 1 || values[0] != assistantwire.CapabilityUIPlacementsEntryPresentationV1 {
 			reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
 			return
 		}
 		view = placementView{recommendation: h.presentation, unified: true}
+		if composerSlotsRequested {
+			view.recommendation = h.composerSlots
+			view.composerSlots = true
+		}
+		if resolvedRequested {
+			if h.released == nil {
+				unavailable(w)
+				return
+			}
+			view.resolvedHost = assistantwire.UIPlacementHost(query.Get(assistantwire.UIPlacementResolvedQuery))
+		}
+	} else if composerSlotsRequested || resolvedRequested || templatesRequested {
+		// The composer vocabulary, the resolved layout and the Web templates are increments of the entry-presentation
+		// view, never of V1.
+		reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
+		return
 	} else if owner.Kind == assistantwire.UIPlacementOwnerKindAssistantPrivate {
 		var err error
 		view.recommendation, err = privateRecommendation(r.Context(), st)
@@ -106,6 +198,18 @@ func (h handler) serve(w http.ResponseWriter, r *http.Request) {
 			unavailable(w)
 			return
 		}
+	}
+	if timelineRequested {
+		view.timeline = true
+		view.recommendation = timelineRecommendation(view.recommendation)
+	}
+	view.templates = h.templates()
+	if templatesRequested {
+		if view.templates == nil {
+			unavailable(w)
+			return
+		}
+		view.templatesQuery = query.Get(assistantwire.UIPlacementTemplatesQuery)
 	}
 	if r.Method == http.MethodPatch {
 		h.patch(w, r, st, owner, view)
@@ -117,41 +221,163 @@ func (h handler) serve(w http.ResponseWriter, r *http.Request) {
 type placementView struct {
 	recommendation assistantwire.UIPlacementRecommendation
 	unified        bool
+	composerSlots  bool
+	timeline       bool
+	resolvedHost   assistantwire.UIPlacementHost
+	templates      uiplacementsadapt.TemplateSource
+	templatesQuery string
+}
+
+// templates returns the built-in Web templates when the injected catalog has them.
+func (h handler) templates() uiplacementsadapt.TemplateSource {
+	source, _ := h.released.(uiplacementsadapt.TemplateSource)
+	return source
 }
 
 func (view placementView) record(raw json.RawMessage) uiplacementsadapt.Record {
-	return uiplacementsadapt.Record{Stored: raw, EntryPresentation: view.unified}
+	return uiplacementsadapt.Record{Stored: raw, EntryPresentation: view.unified, ComposerSlots: view.composerSlots, IncludeTimeline: view.timeline, Templates: view.templates}
 }
 
-// committedBackgroundVisibility resolves the managed leaf's effective visibility from a committed placement row with
-// the same adapter projection the read path uses. The fold toggle is one global product decision, so the global sheet
-// is authoritative; a form-factor sheet is only a fallback for rows that project no global bucket. ok is false when
-// the row cannot be read or the leaf is absent from every projection. This reads the stored placement result only: it
-// deliberately does not apply canonical reconciliation, so callers can diff two committed placement states.
-func committedBackgroundVisibility(raw json.RawMessage, view placementView) (assistantwire.UIPlacementVisibility, bool) {
+// backgroundScopeVisibilityMap resolves the managed leaf's effective visibility in a committed placement row for
+// every scope the adapter projects, keyed by wire scope. It applies the same projection the read path uses but
+// deliberately does not run canonical reconciliation, so two committed rows can be diffed as stored. ok is false
+// when the row cannot be read.
+func backgroundScopeVisibilityMap(raw json.RawMessage, view placementView) (map[assistantwire.UIPlacementScope]assistantwire.UIPlacementVisibility, bool) {
 	state, err := uiplacementsadapt.Read(view.record(raw), view.recommendation)
 	if err != nil {
-		return "", false
+		return nil, false
 	}
-	var fallback assistantwire.UIPlacementVisibility
-	var haveFallback bool
+	vis := make(map[assistantwire.UIPlacementScope]assistantwire.UIPlacementVisibility)
 	for _, bucket := range state.Effective {
 		if bucket.RegionID != messageProcessBlocks {
 			continue
 		}
 		for _, entry := range bucket.Entries {
-			if entry.ID != messageBackgroundActivity {
-				continue
-			}
-			if bucket.Scope == "global" {
-				return entry.Visibility, true
-			}
-			if !haveFallback {
-				fallback, haveFallback = entry.Visibility, true
+			if entry.ID == messageBackgroundActivity {
+				vis[bucket.Scope] = entry.Visibility
 			}
 		}
 	}
-	return fallback, haveFallback
+	return vis, true
+}
+
+// resolveBackgroundScopeVisibility returns the leaf visibility for scope, falling back through the ancestor chain
+// host:formFactor -> formFactor -> global when a narrower scope is absent from the projection. A scope can disappear
+// from projection after its sole override is cleared (the layout/recommendation no longer names it), and the restored
+// image can bring it back; the ancestor fallback keeps that move visible on both sides of the diff.
+func resolveBackgroundScopeVisibility(vis map[assistantwire.UIPlacementScope]assistantwire.UIPlacementVisibility, scope assistantwire.UIPlacementScope) (assistantwire.UIPlacementVisibility, bool) {
+	if v, ok := vis[scope]; ok {
+		return v, true
+	}
+	if _, formFactor, ok := strings.Cut(scope.String(), ":"); ok && formFactor != "" {
+		if v, ok := vis[assistantwire.UIPlacementScope(formFactor)]; ok {
+			return v, true
+		}
+	}
+	if v, ok := vis[assistantwire.UIPlacementScope("global")]; ok {
+		return v, true
+	}
+	return "", false
+}
+
+// backgroundExplicitSetTarget returns the target scope of the last explicit set_visibility operation on the managed
+// leaf. A batch sends one edit per leaf; the last write wins, matching sequential adapter application.
+func backgroundExplicitSetTarget(ops []assistantwire.UIPlacementOp) (assistantwire.UIPlacementScope, bool) {
+	var scope assistantwire.UIPlacementScope
+	found := false
+	for _, op := range ops {
+		if op.Op != assistantwire.UIPlacementOpSetVisibility || op.Target == nil || op.Target.ID != messageBackgroundActivity {
+			continue
+		}
+		scope = op.Target.Scope
+		found = true
+	}
+	return scope, found
+}
+
+// backgroundCommittedSync resolves the canonical fold visibility a committed placement batch must write after a PATCH
+// or persona_settings restore. It diffs the leaf across the union of projected scopes in the before and after rows, so
+// a move confined to a legacy narrower scope (clear/restore of ios:compact, harmony:compact, android:compact) is
+// detected even when the global sheet never changes. The target rule is:
+//
+//  1. global moved (beforeGlobal != afterGlobal): target afterGlobal;
+//  2. otherwise one or more narrower scopes moved: if every moved narrow scope's post visibility agrees on one
+//     supported value, target that value; otherwise fall back to afterGlobal;
+//  3. nothing moved: sync only when the batch explicitly targets the leaf. An explicit set_visibility resolves the
+//     committed after value at its own target scope (so a same-value rewrite on a legacy narrow scope still expresses
+//     intent); any other touched batch uses afterGlobal. An unrelated edit (move_before, order/slot clear) returns
+//     sync=false and never clobbers a canonical value changed out of band.
+func backgroundCommittedSync(beforeRaw, afterRaw json.RawMessage, view placementView, ops []assistantwire.UIPlacementOp) (assistantwire.UIPlacementVisibility, bool) {
+	after, afterOK := backgroundScopeVisibilityMap(afterRaw, view)
+	if !afterOK {
+		return "", false
+	}
+	before, beforeOK := backgroundScopeVisibilityMap(beforeRaw, view)
+	target := backgroundSyncDecision(before, beforeOK, after, afterOK, ops)
+	return target, target != ""
+}
+
+// backgroundSyncDecision applies the three-tier target rule to two already-projected scope visibility maps. It is
+// separated from row loading so the absent-scope ancestor fallback and disagreement paths can be pinned with synthetic
+// projections.
+func backgroundSyncDecision(before map[assistantwire.UIPlacementScope]assistantwire.UIPlacementVisibility, beforeOK bool, after map[assistantwire.UIPlacementScope]assistantwire.UIPlacementVisibility, afterOK bool, ops []assistantwire.UIPlacementOp) assistantwire.UIPlacementVisibility {
+	afterGlobal, afterGlobalOK := resolveBackgroundScopeVisibility(after, "global")
+	beforeGlobal, beforeGlobalOK := resolveBackgroundScopeVisibility(before, "global")
+	if beforeOK && afterGlobalOK && beforeGlobalOK && beforeGlobal != afterGlobal {
+		return afterGlobal
+	}
+
+	scopes := make(map[assistantwire.UIPlacementScope]struct{})
+	for scope := range before {
+		scopes[scope] = struct{}{}
+	}
+	for scope := range after {
+		scopes[scope] = struct{}{}
+	}
+	var movedAfter []assistantwire.UIPlacementVisibility
+	for scope := range scopes {
+		if scope == "global" {
+			continue
+		}
+		beforeVis, beforePresent := resolveBackgroundScopeVisibility(before, scope)
+		afterVis, afterPresent := resolveBackgroundScopeVisibility(after, scope)
+		if !beforePresent || !afterPresent || beforeVis == afterVis {
+			continue
+		}
+		movedAfter = append(movedAfter, afterVis)
+	}
+	if len(movedAfter) > 0 {
+		target := movedAfter[0]
+		unanimous := true
+		for _, vis := range movedAfter[1:] {
+			if vis != target {
+				unanimous = false
+				break
+			}
+		}
+		if unanimous {
+			if _, supported := BackgroundActivityFolded(target); supported {
+				return target
+			}
+		}
+		if afterGlobalOK {
+			return afterGlobal
+		}
+		return target
+	}
+
+	if !backgroundActivityVisibilityTouched(ops) {
+		return ""
+	}
+	if scope, explicit := backgroundExplicitSetTarget(ops); explicit {
+		if target, ok := resolveBackgroundScopeVisibility(after, scope); ok {
+			return target
+		}
+	}
+	if afterGlobalOK {
+		return afterGlobal
+	}
+	return ""
 }
 
 // A Manager can be rebound to another Hub. A previously accepted layout belongs to its original complete owner.
@@ -186,16 +412,47 @@ func (h handler) get(w http.ResponseWriter, r *http.Request, st Store, owner ass
 		unavailable(w)
 		return
 	}
-	state, err := uiplacementsadapt.Read(view.record(stored), view.recommendation)
+	readRecord := view.record(stored)
+	var effectiveFold *bool
+	if owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic {
+		profileFold := true
+		if h.backgroundActivity != nil {
+			if folded, foldErr := h.backgroundActivity.Folded(ctx); foldErr == nil {
+				profileFold = folded
+			}
+		}
+		if reconciled, resolvedFold, adopted, recErr := reconcileReadWithFold(stored, view, profileFold); recErr == nil {
+			readRecord = reconciled
+			if adopted || h.backgroundActivity != nil {
+				f := resolvedFold
+				effectiveFold = &f
+			}
+		}
+	}
+	var state assistantwire.UIPlacementState
+	if view.resolvedHost != "" {
+		state, err = uiplacementsadapt.ReadResolved(readRecord, view.recommendation, view.resolvedHost, h.released)
+	} else {
+		state, err = uiplacementsadapt.Read(readRecord, view.recommendation)
+	}
 	if err != nil || state.Layout.Owner != owner {
 		unavailable(w)
 		return
 	}
-	// The canonical fold bool wins on every read (legacy and negotiated presentation views), so historical rows and
-	// rows edited from another side converge. A canonical read failure leaves the stored projection usable; the
-	// settings layer serves its last-good value.
-	if h.backgroundActivity != nil && owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic {
-		_ = h.backgroundActivity.Reconcile(ctx, &state)
+	if view.templatesQuery != "" {
+		state.WebTemplate, err = uiplacementsadapt.ReadTemplates(readRecord, view.recommendation, view.templatesQuery == assistantwire.UIPlacementTemplatesLayouts)
+		if err != nil {
+			unavailable(w)
+			return
+		}
+	}
+	// Before takeover the canonical fold bool wins; after takeover the derived timeline fold wins (with rollback
+	// reconciliation already applied above). A canonical read failure leaves the stored projection usable.
+	if effectiveFold != nil {
+		ReconcileBackgroundActivityState(&state, *effectiveFold)
+	}
+	if owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic && h.bots.now() {
+		showBots(&state)
 	}
 	apierr.WriteJSON(w, state)
 }
@@ -213,13 +470,50 @@ func (h handler) patch(w http.ResponseWriter, r *http.Request, st Store, owner a
 		reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
 		return
 	}
+	if hasApplyPlanOp(req.Operations) {
+		h.patchApplyPlan(w, r, st, owner, view, req)
+		return
+	}
 	if !validateBackgroundActivityOps(req.Operations) {
 		reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
 		return
 	}
+	if hasTimelineOperations(req.Operations) {
+		if owner.Kind != assistantwire.UIPlacementOwnerKindHubPublic {
+			reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
+			return
+		}
+		if !view.timeline {
+			view.timeline = true
+			view.recommendation = timelineRecommendation(view.recommendation)
+		}
+	}
+	// The settings-row bridge can stage the canonical profile fold in the same checked transaction as the layout.
+	// Other Store implementations keep the historical single-row path below.
+	if owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic && h.backgroundActivity.commitsProfileRow() {
+		if checked, ok := st.(checkedSettingsStore); ok {
+			h.patchChecked(w, r.Context(), checked, owner, view, req)
+			return
+		}
+	}
 	var result uiplacementsadapt.Record
-	var beforeVis assistantwire.UIPlacementVisibility
-	var beforeOK bool
+	var beforeRaw json.RawMessage
+	var timelineFold *bool
+	if hasTimelineAdoption(req.Operations) && h.backgroundActivity != nil {
+		var current json.RawMessage
+		found, err := st.Setting(r.Context(), settingKey(owner), &current)
+		if err != nil {
+			unavailable(w)
+			return
+		}
+		if found {
+			timelineFold, err = h.readTimelineFold(r.Context(), current, timelineFold)
+			if err != nil {
+				unavailable(w)
+				return
+			}
+		}
+	}
 	_, err = st.UpdateSetting(r.Context(), settingKey(owner), func(current json.RawMessage) (json.RawMessage, error) {
 		switch {
 		case req.Owner != owner:
@@ -229,10 +523,13 @@ func (h handler) patch(w http.ResponseWriter, r *http.Request, st Store, owner a
 		case len(current) == 0:
 			result.Rejection = &assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeRevisionConflict, Reread: true}
 		default:
-			// Capture the pre-commit placement visibility from the same row the adapter patches, so the post-commit
-			// sync can tell a leaf move (clear/adopt/undo) from an unrelated edit.
-			beforeVis, beforeOK = committedBackgroundVisibility(current, view)
-			update, err := uiplacementsadapt.Patch(view.record(current), view.recommendation, req, newRevision())
+			// Capture the pre-commit row bytes the adapter patches, so the post-commit sync can diff every scope
+			// (including legacy narrower sheets) and tell a leaf move (clear/adopt/undo) from an unrelated edit.
+			beforeRaw = append(json.RawMessage(nil), current...)
+			beforeAdopted := owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic && timelineIsAdopted(current)
+			record := view.record(current)
+			record.TimelineFold = timelineFold
+			update, err := uiplacementsadapt.Patch(record, recommendationWithTimeline(view, beforeAdopted), req, newRevision())
 			if err != nil {
 				return nil, err
 			}
@@ -255,30 +552,33 @@ func (h handler) patch(w http.ResponseWriter, r *http.Request, st Store, owner a
 		if len(scopes) == 0 {
 			scopes = changedScopes(req.Operations)
 		}
-		// Converge the canonical profile bool with the committed placement leaf on both wire views. The placement
-		// row remains the generic layout/revision record; read-side reconciliation makes the bool authoritative.
-		//
-		// Sync from the committed result rather than the request op: clear_override, adopt_recommendation and
-		// undo_grouped_adoption do not carry the final visibility, and the adapter resolves it. An explicit leaf
-		// set always expresses intent (including a same-value rewrite that must win over an out-of-band canonical
-		// change); every other batch syncs only when the committed leaf actually moved, so an unrelated layout edit
-		// never clobbers a fold value changed from another surface.
-		if h.backgroundActivity != nil && owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic {
-			afterVis, afterOK := committedBackgroundVisibility(result.Stored, view)
-			requestedVis, explicitSet := backgroundActivityVisibility(req.Operations)
-			touched := backgroundActivityVisibilityTouched(req.Operations)
-			moved := afterOK && beforeOK && beforeVis != afterVis
-			// Explicit leaf edits always express intent; target-less grouped undo is caught by the move diff.
-			if (touched || moved) && afterOK {
-				if err := h.backgroundActivity.SetVisibility(r.Context(), afterVis); err != nil {
-					unavailable(w)
-					return
+		// Converge the canonical profile bool with the committed placement leaf on both wire views. After timeline
+		// takeover (or when undoing first takeover), result.TargetFold is derived once from the final timeline and
+		// synced only when the effective fold actually changed. Before takeover, sync from the committed before/after
+		// rows rather than the request op: clear_override, adopt_recommendation and undo_grouped_adoption do not carry
+		// the final visibility, and the adapter resolves it.
+		if h.backgroundActivity != nil && owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic && !result.TimelineOnly {
+			if result.TargetFold != nil {
+				if result.FoldChanged {
+					if err := h.backgroundActivity.SetVisibility(r.Context(), BackgroundActivityVisibility(*result.TargetFold)); err != nil {
+						unavailable(w)
+						return
+					}
 				}
-			} else if explicitSet {
-				// Projection unreadable but the validated request carries the value; preserve the direct-write seam.
-				if err := h.backgroundActivity.SetVisibility(r.Context(), requestedVis); err != nil {
-					unavailable(w)
-					return
+			} else {
+				targetVis, sync := backgroundCommittedSync(beforeRaw, result.Stored, view, req.Operations)
+				requestedVis, explicitSet := backgroundActivityVisibility(req.Operations)
+				if sync {
+					if err := h.backgroundActivity.SetVisibility(r.Context(), targetVis); err != nil {
+						unavailable(w)
+						return
+					}
+				} else if explicitSet {
+					// Projection unreadable but the validated request carries the value; preserve the direct-write seam.
+					if err := h.backgroundActivity.SetVisibility(r.Context(), requestedVis); err != nil {
+						unavailable(w)
+						return
+					}
 				}
 			}
 		}

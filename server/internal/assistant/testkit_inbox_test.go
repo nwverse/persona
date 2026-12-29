@@ -20,9 +20,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
@@ -56,8 +58,9 @@ type fakeInbox struct {
 	configRaw json.RawMessage
 	// configQueue, when nonempty, supplies successive fresh reads instead of cfg. configHook runs after each config response
 	// is selected and before it is returned, allowing a test to change state during that RPC.
-	configQueue []assistantwire.InboxConfig
-	configHook  func()
+	configQueue    []assistantwire.InboxConfig
+	configHook     func()
+	translateReads int // the translation pass's own reads
 	// model is every inbox purpose's model (nil: none set up), models by purpose over it: manager.json's "ai" and its
 	// triage / judge / kb connections in the hello (models_resolve.go's baselines; translation and drafts are kb's).
 	model   *ai.Client
@@ -201,6 +204,12 @@ func (in *fakeInbox) setModel(m *ai.Client) {
 	in.model = m
 }
 
+func (in *fakeInbox) setPurposeModel(purpose string, m *ai.Client) {
+	in.mu.Lock()
+	in.models[purpose] = m
+	in.mu.Unlock()
+}
+
 // hubModels are the hello's models: model as manager.json's "ai", models' as the connections the purposes' categories
 // fall back to (models.go legacyModelConfig).
 func (in *fakeInbox) hubModels() HubModels {
@@ -222,6 +231,139 @@ func (in *fakeInbox) hubModels() HubModels {
 	out.TriageAI, out.JudgeAI = over(purposeTriage), over(purposeJudge)
 	out.KBAI = over(purposeDraft, models.PurposeTranslate)
 	return out
+}
+
+func (in *fakeInbox) prepareOutbound(ctx context.Context, a assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
+	replyTo := strings.TrimSpace(a.ReplyTo)
+	if a.ReplyInThread && replyTo == "" {
+		return assistantwire.InboxOutboundPrepareResult{}, errors.New("reply_in_thread requires reply_to")
+	}
+	var res assistantwire.InboxOutboundPrepareResult
+	channel := outboundvoice.ChannelFamily(a.Channel)
+	prepCtx := ctx
+	if a.DefaultIdentity.Valid() {
+		prepCtx = connectorwire.WithPreferredOutboundIdentity(prepCtx, a.DefaultIdentity)
+	}
+	connectorFilter := strings.TrimSpace(a.Connector)
+	type phase1Entry struct {
+		conn         connector.Connector
+		sender       connector.OutboundSender
+		canonical    string
+		replyPreview string
+		options      []assistantwire.InboxOutboundOption
+	}
+	var entries []phase1Entry
+	for _, c := range in.conns {
+		if connectorFilter != "" && c.ID() != connectorFilter {
+			continue
+		}
+		s, ok := connector.OutboundSenderOf(c)
+		if !ok {
+			continue
+		}
+		res.HasCapOutboundSend = true
+		pr, perr := s.PrepareOutbound(prepCtx, connectorwire.OutboundPrepare{
+			Channel: channel, Target: a.Target, Text: a.Text, Mentions: a.Mentions,
+			ReplyTo: replyTo, ReplyInThread: a.ReplyInThread, SourceAccount: a.SourceAccount,
+		})
+		if perr != nil || !pr.Supported {
+			continue
+		}
+		var opts []assistantwire.InboxOutboundOption
+		for _, opt := range pr.Options {
+			opts = append(opts, assistantwire.InboxOutboundOption{
+				Key:               proto.SenderKey(c.ID() + ":" + opt.OptionKey),
+				Connector:         c.ID(),
+				OptionKey:         opt.OptionKey,
+				Label:             opt.Label,
+				Detail:            opt.Detail,
+				Identity:          opt.Identity,
+				ChatScope:         opt.ChatScope,
+				DispatchTarget:    a.Target,
+				ResolvedTarget:    opt.ResolvedTarget,
+				ResolvedName:      opt.ResolvedName,
+				Disabled:          opt.Disabled,
+				UnavailableReason: opt.UnavailableReason,
+				Hint:              outboundtext.SanitizeDisplay(opt.Hint, 200),
+				InlineTags:        pr.InlineTags, PlainMentions: pr.PlainMentions[opt.OptionKey],
+			})
+		}
+		entries = append(entries, phase1Entry{
+			conn: c, sender: s, canonical: strings.TrimSpace(pr.CanonicalTarget),
+			replyPreview: outboundtext.SanitizeDisplay(pr.ReplyPreview, outboundtext.MaxReplyPreviewRunes),
+			options:      opts,
+		})
+	}
+	seenCanon := map[string]bool{}
+	for _, e := range entries {
+		if e.canonical != "" && !seenCanon[e.canonical] {
+			seenCanon[e.canonical] = true
+			res.CanonicalTargets = append(res.CanonicalTargets, e.canonical)
+		}
+	}
+	slices.Sort(res.CanonicalTargets)
+	if connectorFilter == "" && len(res.CanonicalTargets) == 1 && res.CanonicalTargets[0] != a.Target {
+		canonical := res.CanonicalTargets[0]
+		for i := range entries {
+			hasResolved := false
+			for _, opt := range entries[i].options {
+				if !opt.Disabled || opt.ResolvedTarget != "" {
+					hasResolved = true
+					break
+				}
+			}
+			if entries[i].canonical != "" || hasResolved {
+				continue
+			}
+			phase2ReplyTo := replyTo
+			if phase2ReplyTo != "" {
+				phase2ReplyTo = "cross-channel-reply"
+			}
+			pr2, perr2 := entries[i].sender.PrepareOutbound(prepCtx, connectorwire.OutboundPrepare{
+				Channel: channel, Target: canonical, Text: a.Text, Mentions: a.Mentions,
+				ReplyTo: phase2ReplyTo, ReplyInThread: a.ReplyInThread, SourceAccount: a.SourceAccount,
+			})
+			if perr2 != nil || !pr2.Supported {
+				continue
+			}
+			var opts2 []assistantwire.InboxOutboundOption
+			for _, opt := range pr2.Options {
+				disabled := opt.Disabled
+				unavail := opt.UnavailableReason
+				hint := opt.Hint
+				if a.ReplyInThread && !disabled {
+					disabled = true
+					unavail = "cannot reply inside the original thread across channels"
+					hint = ""
+				}
+				opts2 = append(opts2, assistantwire.InboxOutboundOption{
+					Key:               proto.SenderKey(entries[i].conn.ID() + ":" + opt.OptionKey),
+					Connector:         entries[i].conn.ID(),
+					OptionKey:         opt.OptionKey,
+					Label:             opt.Label,
+					Detail:            opt.Detail,
+					Identity:          opt.Identity,
+					ChatScope:         opt.ChatScope,
+					DispatchTarget:    canonical,
+					ResolvedTarget:    opt.ResolvedTarget,
+					ResolvedName:      opt.ResolvedName,
+					Disabled:          disabled,
+					UnavailableReason: unavail,
+					Hint:              hint,
+					InlineTags:        pr2.InlineTags, PlainMentions: pr2.PlainMentions[opt.OptionKey],
+				})
+			}
+			entries[i].options = opts2
+			entries[i].replyPreview = ""
+		}
+	}
+	for _, e := range entries {
+		res.Options = append(res.Options, e.options...)
+		if replyTo != "" && res.ReplyPreview == "" && outboundvoice.HasEnabledOption(e.options) {
+			res.ReplyPreview = e.replyPreview
+		}
+	}
+	return res, nil
 }
 
 // answer answers the inbox's app calls; ok false for any other.
@@ -250,24 +392,21 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 	case assistantwire.InboxConfigMethod:
 		in.mu.Lock()
 		configHook := in.configHook
-		if in.configRaw != nil {
-			raw := append(json.RawMessage(nil), in.configRaw...)
-			in.mu.Unlock()
-			if configHook != nil {
-				configHook()
-			}
-			return raw, true, nil
+		out, err = in.cfg, in.configErr
+		switch {
+		case strings.Contains(string(p.Params), `"translate":true`): // no hook and no queued answer: it runs beside the test's reads
+			configHook, in.translateReads = nil, in.translateReads+1
+		case in.configRaw != nil:
+			out = append(json.RawMessage(nil), in.configRaw...)
+		case len(in.configQueue) > 0:
+			out, in.configQueue = in.configQueue[0], in.configQueue[1:]
 		}
-		if len(in.configQueue) > 0 {
-			out = in.configQueue[0]
-			in.configQueue = in.configQueue[1:]
-		} else {
-			out = in.cfg
-		}
-		err = in.configErr
 		in.mu.Unlock()
 		if configHook != nil {
 			configHook()
+		}
+		if raw, ok := out.(json.RawMessage); ok {
+			return raw, true, nil
 		}
 	case assistantwire.InboxMailBody:
 		var ref assistantwire.InboxMailRef
@@ -380,158 +519,6 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 			}
 		}
 		out = res
-	case assistantwire.InboxOutboundPrepare:
-		var a assistantwire.InboxOutboundPrepareParams
-		_ = json.Unmarshal(p.Params, &a)
-		replyTo := strings.TrimSpace(a.ReplyTo)
-		if a.ReplyInThread && replyTo == "" {
-			return nil, true, errors.New("reply_in_thread requires reply_to")
-		}
-		var res assistantwire.InboxOutboundPrepareResult
-		channel := a.Channel
-		if channel == "larkcli" {
-			channel = "lark"
-		}
-		prepCtx := ctx
-		if a.DefaultIdentity.Valid() {
-			prepCtx = connectorwire.WithPreferredOutboundIdentity(prepCtx, a.DefaultIdentity)
-		}
-		connectorFilter := strings.TrimSpace(a.Connector)
-		type phase1Entry struct {
-			conn         connector.Connector
-			sender       connector.OutboundSender
-			canonical    string
-			replyPreview string
-			options      []assistantwire.InboxOutboundOption
-			supported    bool
-		}
-		var entries []phase1Entry
-		for _, c := range in.conns {
-			if connectorFilter != "" && c.ID() != connectorFilter {
-				continue
-			}
-			s, ok := connector.OutboundSenderOf(c)
-			if !ok {
-				continue
-			}
-			res.HasCapOutboundSend = true
-			pr, perr := s.PrepareOutbound(prepCtx, connectorwire.OutboundPrepare{
-				Channel: channel, Target: a.Target, Text: a.Text, Mentions: a.Mentions,
-				ReplyTo: replyTo, ReplyInThread: a.ReplyInThread, SourceAccount: a.SourceAccount,
-			})
-			if perr != nil || !pr.Supported {
-				continue
-			}
-			var opts []assistantwire.InboxOutboundOption
-			for _, opt := range pr.Options {
-				opts = append(opts, assistantwire.InboxOutboundOption{
-					Key:               proto.SenderKey(c.ID() + ":" + opt.OptionKey),
-					Connector:         c.ID(),
-					OptionKey:         opt.OptionKey,
-					Label:             opt.Label,
-					Detail:            opt.Detail,
-					Identity:          opt.Identity,
-					ChatScope:         opt.ChatScope,
-					DispatchTarget:    a.Target,
-					ResolvedTarget:    opt.ResolvedTarget,
-					ResolvedName:      opt.ResolvedName,
-					Disabled:          opt.Disabled,
-					UnavailableReason: opt.UnavailableReason,
-					Hint:              outboundtext.SanitizeDisplay(opt.Hint, 200),
-				})
-			}
-			entries = append(entries, phase1Entry{
-				conn: c, sender: s, canonical: strings.TrimSpace(pr.CanonicalTarget),
-				replyPreview: outboundtext.SanitizeDisplay(pr.ReplyPreview, outboundtext.MaxReplyPreviewRunes),
-				options:      opts, supported: true,
-			})
-		}
-		seenCanon := map[string]bool{}
-		for _, e := range entries {
-			if e.canonical != "" && !seenCanon[e.canonical] {
-				seenCanon[e.canonical] = true
-				res.CanonicalTargets = append(res.CanonicalTargets, e.canonical)
-			}
-		}
-		slices.Sort(res.CanonicalTargets)
-		canonical := ""
-		conflict := false
-		for _, e := range entries {
-			if e.canonical == "" {
-				continue
-			}
-			if canonical == "" {
-				canonical = e.canonical
-			} else if canonical != e.canonical {
-				conflict = true
-				break
-			}
-		}
-		if connectorFilter == "" && !conflict && canonical != "" && canonical != a.Target {
-			for i := range entries {
-				hasResolved := false
-				for _, opt := range entries[i].options {
-					if !opt.Disabled || opt.ResolvedTarget != "" {
-						hasResolved = true
-						break
-					}
-				}
-				if entries[i].canonical != "" || hasResolved {
-					continue
-				}
-				phase2ReplyTo := replyTo
-				if phase2ReplyTo != "" {
-					phase2ReplyTo = "cross-channel-reply"
-				}
-				pr2, perr2 := entries[i].sender.PrepareOutbound(prepCtx, connectorwire.OutboundPrepare{
-					Channel: channel, Target: canonical, Text: a.Text, Mentions: a.Mentions,
-					ReplyTo: phase2ReplyTo, ReplyInThread: a.ReplyInThread, SourceAccount: a.SourceAccount,
-				})
-				if perr2 != nil || !pr2.Supported {
-					continue
-				}
-				var opts2 []assistantwire.InboxOutboundOption
-				for _, opt := range pr2.Options {
-					disabled := opt.Disabled
-					unavail := opt.UnavailableReason
-					hint := opt.Hint
-					if a.ReplyInThread && !disabled {
-						disabled = true
-						unavail = "cannot reply inside the original thread across channels"
-						hint = ""
-					}
-					opts2 = append(opts2, assistantwire.InboxOutboundOption{
-						Key:               proto.SenderKey(entries[i].conn.ID() + ":" + opt.OptionKey),
-						Connector:         entries[i].conn.ID(),
-						OptionKey:         opt.OptionKey,
-						Label:             opt.Label,
-						Detail:            opt.Detail,
-						Identity:          opt.Identity,
-						ChatScope:         opt.ChatScope,
-						DispatchTarget:    canonical,
-						ResolvedTarget:    opt.ResolvedTarget,
-						ResolvedName:      opt.ResolvedName,
-						Disabled:          disabled,
-						UnavailableReason: unavail,
-						Hint:              hint,
-					})
-				}
-				entries[i].options = opts2
-				entries[i].replyPreview = ""
-			}
-		}
-		for _, e := range entries {
-			res.Options = append(res.Options, e.options...)
-			if replyTo != "" && res.ReplyPreview == "" && e.replyPreview != "" {
-				for _, opt := range e.options {
-					if !opt.Disabled {
-						res.ReplyPreview = e.replyPreview
-						break
-					}
-				}
-			}
-		}
-		out = res
 	case assistantwire.InboxOutboundSend:
 		var a assistantwire.InboxOutboundSendParams
 		_ = json.Unmarshal(p.Params, &a)
@@ -544,10 +531,7 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 			}
 			break
 		}
-		channel := a.Channel
-		if channel == "larkcli" {
-			channel = "lark"
-		}
+		channel := outboundvoice.ChannelFamily(a.Channel)
 		sr, serr := s.SendOutbound(ctx, connectorwire.OutboundSend{
 			RequestKey:     a.RequestKey,
 			OptionKey:      a.OptionKey,
@@ -739,7 +723,7 @@ func (s *inboxMemStore) StoredInboxSources(ctx context.Context) ([]string, error
 func (s *inboxMemStore) StoredInboxSourceLabels(ctx context.Context) ([]db.InboxSourceLabel, error) {
 	var labels []db.InboxSourceLabel
 	err := s.InboxItems(ctx, time.Time{}, func(raw []byte) error {
-		var it InboxItem
+		var it record.InboxItem
 		if json.Unmarshal(raw, &it) == nil && it.SourceLabel != "" {
 			labels = append(labels, db.InboxSourceLabel{Source: it.Source, Label: it.SourceLabel})
 		}
@@ -803,16 +787,16 @@ func (s *inboxMemStore) DoneInboxItems(_ context.Context, q db.InboxDoneQuery) (
 	if s.fail != nil {
 		return nil, s.fail
 	}
-	b := newInbox()
+	b := newHeldInbox()
 	for id, raw := range s.rows {
-		var it InboxItem
+		var it record.InboxItem
 		if json.Unmarshal(raw, &it) == nil && s.done[id] != nil {
 			it.ID, it.DoneAt = id, s.done[id]
-			b.items[id] = &it
+			b.look().Items()[id] = &it
 		}
 	}
 	var out []db.InboxRow
-	for _, it := range b.doneItems(q) {
+	for _, it := range b.DoneItemsLocked(q, false, nil, nil) {
 		out = append(out, db.InboxRow{ID: it.ID, Data: s.rows[it.ID], UpdatedAt: it.UpdatedAt, DoneAt: it.DoneAt})
 	}
 	return out, nil
@@ -830,15 +814,15 @@ func (s *inboxMemStore) DoneInboxDays(_ context.Context, zone string, connectors
 	if err != nil {
 		return nil, err
 	}
-	b := newInbox()
+	b := newHeldInbox()
 	for id, raw := range s.rows {
-		var it InboxItem
+		var it record.InboxItem
 		if json.Unmarshal(raw, &it) == nil && s.done[id] != nil {
 			it.ID, it.DoneAt = id, s.done[id]
-			b.items[id] = &it
+			b.look().Items()[id] = &it
 		}
 	}
-	return b.doneDays(loc, connectors), nil
+	return b.DoneDaysLocked(loc, connectors, false, nil, nil), nil
 }
 
 // inboxWriteFails makes every row write fail (on) or succeed again.
@@ -901,7 +885,7 @@ type inboxHub struct {
 	st      *inboxMemStore
 }
 
-func (h *inboxHub) putItems(items ...*InboxItem) { putItems(h.Service, items...) }
+func (h *inboxHub) putItems(items ...*record.InboxItem) { putItems(h.Service, items...) }
 
 func (h *inboxHub) cacheConfig(cfg assistantwire.InboxConfig) {
 	b := &h.Service.inbox
@@ -933,7 +917,7 @@ func newInboxHubWith(t *testing.T, kbo *knowledge.Options) *inboxHub {
 	in := newFakeInbox()
 	f.inbox = in
 	st := newInboxMemStore()
-	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), KB: kbo})
+	s := New(Options{Hub: f, PrepareOutbound: f.prepareOutbound, Store: func() Store { return st }, Logf: testLogf(t), KB: kbo})
 	if kbo != nil {
 		t.Cleanup(s.knowledge.End)
 	}
@@ -942,7 +926,6 @@ func newInboxHubWith(t *testing.T, kbo *knowledge.Options) *inboxHub {
 	setModel(t, s, purposeTriage, ModelBinding{Provider: "legacy.triage"})
 	setModel(t, s, models.PurposeTranslate, ModelBinding{Provider: "legacy.kb"})
 	h := &inboxHub{Service: s, f: f, in: in, st: st}
-	h.Service.inbox.init()
 	return h
 }
 
@@ -959,14 +942,11 @@ func (h *inboxHub) asExtension(id string, on bool) {
 	h.in.mu.Lock()
 	h.in.extension[id] = on
 	h.in.mu.Unlock()
-	h.Service.inbox.init()
-	h.Service.inbox.srcMu.Lock()
 	if on {
-		h.Service.inbox.extensions[id] = true
+		h.Service.inbox.sources.Extends([]string{id})
 	} else {
-		delete(h.Service.inbox.extensions, id)
+		h.Service.inbox.forgetSources() // the next round says the others again
 	}
-	h.Service.inbox.srcMu.Unlock()
 }
 
 // setConfig changes the hub's inbox settings; the inbox reads them again at once.
@@ -1327,7 +1307,7 @@ func (c *extensionLark) Reply(_ context.Context, r connector.InboxReply) error {
 func admitHub(t *testing.T, model *ai.Client, cs ...connector.Connector) (*inboxHub, *inboxMemStore) {
 	t.Helper()
 	h := newInboxHub(t)
-	h.in.model = model
+	h.in.setModel(model)
 	for _, c := range cs {
 		h.addConnector(c, true)
 	}
@@ -1343,13 +1323,13 @@ func agentHub(t *testing.T) *inboxHub {
 	return h
 }
 
-func actionItem(id string, at time.Time) *InboxItem {
-	return &InboxItem{ID: id, Kind: KindDM, Tier: TierAction, Last: "12", TriagedAt: "12", Context: "张三：1013 合了吗？",
+func actionItem(id string, at time.Time) *record.InboxItem {
+	return &record.InboxItem{ID: id, Kind: KindDM, Tier: record.TierAction, Last: "12", TriagedAt: "12", Context: "张三：1013 合了吗？",
 		UpdatedAt: at, Lark: &InboxLark{FeedID: "f1"}}
 }
 
 // cardHub has a task in conv1 and an inbox item about it (a GitHub-like review thread) whose agent is drafting.
-func cardHub(t *testing.T) (*inboxHub, *replierConnector, *InboxItem) {
+func cardHub(t *testing.T) (*inboxHub, *replierConnector, *record.InboxItem) {
 	t.Helper()
 	s, f := newTaskService(t)
 	in := newFakeInbox()
@@ -1359,12 +1339,12 @@ func cardHub(t *testing.T) (*inboxHub, *replierConnector, *InboxItem) {
 	rc := &replierConnector{}
 	h.addConnector(rc, false)
 	todo := startedTask(t, s, f)
-	it := &InboxItem{ID: "example:1", Source: "example", Last: "m1", UpdatedAt: time.Now(),
+	it := &record.InboxItem{ID: "example:1", Source: "example", Last: "m1", UpdatedAt: time.Now(),
 		Connector: &InboxConnector{Thread: "example-org/example-repo#12", CanReply: true},
-		Agent:     &InboxAgent{State: AgentRunning, SessionID: "s1", TodoID: todo.ID}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+		Agent:     &record.InboxAgent{State: record.AgentRunning, SessionID: "s1", TodoID: todo.ID}}
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.Release()
 	return h, rc, it
 }
 
@@ -1457,20 +1437,20 @@ func (c *inboxConnector) Reply(_ context.Context, r connector.InboxReply) error 
 func thing(last string, at time.Time) connector.InboxThing {
 	return connector.InboxThing{Thread: "example-org/example-repo#12", Kind: "review_requested", Label: "请你 review",
 		Title: "Add the example", Sender: "bob", Preview: "请看一下", Context: "上下文", At: at, Last: last,
-		URL: "https://github.com/example-org/example-repo/pull/12", ReplyTo: "评论到 example-org/example-repo#12", CanReply: true, Tier: TierAction}
+		URL: "https://github.com/example-org/example-repo/pull/12", ReplyTo: "评论到 example-org/example-repo#12", CanReply: true, Tier: record.TierAction}
 }
 
-func openItems(h *inboxHub) []*InboxItem {
-	var out []*InboxItem
-	for _, it := range h.Service.inbox.items {
-		if it.open() {
+func openItems(h *inboxHub) []*record.InboxItem {
+	var out []*record.InboxItem
+	for _, it := range h.Service.inbox.look().Items() {
+		if it.Open() {
 			out = append(out, it)
 		}
 	}
 	return out
 }
 
-func chainKinds(it *InboxItem) []string {
+func chainKinds(it *record.InboxItem) []string {
 	var out []string
 	for _, e := range it.Chain {
 		out = append(out, e.Kind)
@@ -1681,13 +1661,13 @@ func forwardHub(t *testing.T, vis *assistantwire.InboxVisibilityConfig) (*Servic
 	return s, f, forwardInbox(t, s, f, vis), repoStore
 }
 
-func artifactInboxItem(s *Service, id, url string) *InboxItem {
-	it := &InboxItem{ID: id, Source: "github", Kind: KindMention, Title: "Review update", Sender: "maintainer",
+func artifactInboxItem(s *Service, id, url string) *record.InboxItem {
+	it := &record.InboxItem{ID: id, Source: "github", Kind: KindMention, Title: "Review update", Sender: "maintainer",
 		Last: id, Count: 1, Preview: "Please check the reported failure.", UpdatedAt: time.Now(),
 		Connector: &InboxConnector{Thread: "example/project#7", URL: url}}
-	s.inbox.mu.Lock()
-	s.inbox.items[id] = it
-	s.inbox.mu.Unlock()
+	s.inbox.Hold()
+	s.inbox.look().Items()[id] = it
+	s.inbox.Release()
 	return it
 }
 
@@ -1727,19 +1707,15 @@ func goldenCall(t *testing.T, name string, c capturedCall) {
 func goldenInbox(t *testing.T) *inboxHub {
 	t.Helper()
 	h := agentHub(t)
-	h.Service.inbox.srcMu.Lock()
-	for kind, d := range map[string]string{"dm": "Telegram 里有人私聊用户，还没读", "mention": "Telegram 群里 @ 了用户，或回复了用户的消息"} {
-		h.Service.inbox.kinds["telegram/"+kind] = d
-	}
-	h.Service.inbox.srcMu.Unlock()
+	h.Service.inbox.sources.Read(assistantwire.InboxRound{Replay: true, Sources: []assistantwire.InboxSource{{ID: "telegram", Extension: true, Kinds: map[string]string{"dm": "Telegram 里有人私聊用户，还没读", "mention": "Telegram 群里 @ 了用户，或回复了用户的消息"}}}})
 	return h
 }
 
-func goldenItems(t *testing.T) map[string]*InboxItem {
+func goldenItems(t *testing.T) map[string]*record.InboxItem {
 	t.Helper()
 	at := time.Date(2026, 10, 31, 9, 0, 0, 0, time.UTC)
-	agent := &InboxAgent{State: AgentQueued, Task: "查清楚构建为什么挂了，回复对方结论"}
-	return map[string]*InboxItem{
+	agent := &record.InboxAgent{State: record.AgentQueued, Task: "查清楚构建为什么挂了，回复对方结论"}
+	return map[string]*record.InboxItem{
 		"dm": {ID: "lark:f2:1", Kind: KindDM, Title: "张三", Context: "张三：1013 合了吗？", Summary: "张三问 1013 是否合入", UpdatedAt: at,
 			Lark: &InboxLark{FeedID: "f2"}, Agent: agent},
 		"mention": {ID: "lark:f1:1", Kind: KindMention, Title: "发布群", Context: "张三（@了我）：@我 周五灰度能提前吗", UpdatedAt: at,
@@ -1752,26 +1728,26 @@ func goldenItems(t *testing.T) map[string]*InboxItem {
 			Doc: &InboxDoc{URL: "https://example.feishu.cn/docx/AbC", Notice: "comment"}, Agent: agent},
 		"moment": {ID: "moment:1", Kind: KindMoment, Title: "我的帖子", Context: "王五评论：写得好", UpdatedAt: at,
 			Moment: &InboxMoment{PostID: "p1", Notice: "comment"}, Agent: agent},
-		"mail_direct": {ID: "mail:1", Kind: KindMail, Title: "季度汇报", Context: "来信：请周五前提交", UpdatedAt: at,
-			Mail: &InboxMail{AccountID: "acc1", Mailbox: "INBOX", UIDs: []uint32{7, 9}, Direct: true, From: MailAddress{Email: "Sender@Example.com"}}, Agent: agent},
-		"mail_cc": {ID: "mail:2", Kind: KindMail, Title: "周报", Context: "抄送：本周进展", UpdatedAt: at,
-			Mail: &InboxMail{AccountID: "acc1", Mailbox: "INBOX"}},
+		"mail_direct": {ID: "mail:1", Kind: record.KindMail, Title: "季度汇报", Context: "来信：请周五前提交", UpdatedAt: at,
+			Mail: &record.InboxMail{AccountID: "acc1", Mailbox: "INBOX", UIDs: []uint32{7, 9}, Direct: true, From: MailAddress{Email: "Sender@Example.com"}}, Agent: agent},
+		"mail_cc": {ID: "mail:2", Kind: record.KindMail, Title: "周报", Context: "抄送：本周进展", UpdatedAt: at,
+			Mail: &record.InboxMail{AccountID: "acc1", Mailbox: "INBOX"}},
 		"github_review": {ID: "github:1", Source: "github", Kind: "review_requested", Title: "Add the example",
 			Context: "GitHub PR example-org/example-repo#12：Add the example\n状态：open · 作者 alice · 等这些人 review：me", UpdatedAt: at,
 			Connector: &InboxConnector{Thread: "example-org/example-repo#12", Label: "请你 review", URL: "https://github.com/example-org/example-repo/pull/12",
-				ReplyTo: "评论到 example-org/example-repo#12（仓库可见的人都能看到）", CanReply: true, RuleTier: TierAction}, Agent: agent},
+				ReplyTo: "评论到 example-org/example-repo#12（仓库可见的人都能看到）", CanReply: true, RuleTier: record.TierAction}, Agent: agent},
 		"imessage_dm": {ID: "imessage:1", Source: "imessage", Kind: "dm", Title: "张三", UpdatedAt: at,
 			Context: "我（10-30 07:58）：在吗\n张三（10-30 07:59）：示例：周五下午三点见，地方你定",
 			Connector: &InboxConnector{Thread: "imessage-0123456789ab", OpenURL: "sms:+15550100", ReplyTo: "在「信息」里回复（Persona 不替你发）",
-				RuleTier: TierAction}, Agent: agent},
+				RuleTier: record.TierAction}, Agent: agent},
 		"imessage_group": {ID: "imessage:2", Source: "imessage", Kind: "group", Title: "周末徒步", UpdatedAt: at,
-			Context: "李四（10-30 08:01）：示例：明天十点出发", Connector: &InboxConnector{Thread: "imessage-ba9876543210", Label: "群聊", RuleTier: TierFYI}},
+			Context: "李四（10-30 08:01）：示例：明天十点出发", Connector: &InboxConnector{Thread: "imessage-ba9876543210", Label: "群聊", RuleTier: record.TierFYI}},
 		"telegram_dm": {ID: "telegram:u1", Source: "telegram", Kind: "dm", Title: "示例用户", UpdatedAt: at,
 			Context:   "示例用户（Telegram 私聊）\n2026-10-30 07:58 我：在吗\n2026-10-30 07:59 示例用户：示例：周五下午三点见",
-			Connector: &InboxConnector{Thread: "u1", Label: "私聊", OpenURL: "tg://resolve?domain=example", RuleTier: TierAction}, Agent: agent},
+			Connector: &InboxConnector{Thread: "u1", Label: "私聊", OpenURL: "tg://resolve?domain=example", RuleTier: record.TierAction}, Agent: agent},
 		"telegram_mention": {ID: "telegram:c2", Source: "telegram", Kind: "mention", Title: "示例群", UpdatedAt: at,
 			Context:   "示例群（Telegram 群）\n2026-10-30 08:01 另一个示例用户：@example 示例方案你怎么看？",
-			Connector: &InboxConnector{Thread: "c2", Label: "@你", OpenURL: "https://t.me/c/2/12", RuleTier: TierAction}},
+			Connector: &InboxConnector{Thread: "c2", Label: "@你", OpenURL: "https://t.me/c/2/12", RuleTier: record.TierAction}},
 	}
 }
 
@@ -1884,7 +1860,7 @@ func (g *groupLark) GroupAppend(_ context.Context, a connector.GroupAppend) (con
 	}
 	return connector.InboxThing{ID: id, Thread: a.Thread, Kind: kind, Title: "示例兜底标题 " + id, Sender: "丙", Preview: "示例预览",
 		Context: "示例群：" + strings.Join(meta.Messages, "、"), At: at, Last: last, Meta: raw, Tier: connector.Tier(g.tier),
-		Extra: &connector.ThingExtra{Source: "lark", Account: "feishu", AccountName: "飞书", Count: cmp.Or(g.count, len(meta.Messages)), RuleTier: cmp.Or(g.ruleTier, TierFYI),
+		Extra: &connector.ThingExtra{Source: "lark", Account: "feishu", AccountName: "飞书", Count: cmp.Or(g.count, len(meta.Messages)), RuleTier: cmp.Or(g.ruleTier, record.TierFYI),
 			Lark: rawJSON(InboxLark{AccountID: 1, FeedID: "F1", IsGroup: kind == KindGroup, StartPosition: first})}}, nil
 }
 
@@ -1991,16 +1967,16 @@ func groupHub(t *testing.T, g *groupLark, model *ai.Client) (*inboxHub, *inboxMe
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Rules = "示例全局规则" })
 	now := time.Now()
 	yesterday := now.Add(-24 * time.Hour)
-	for _, it := range []*InboxItem{
-		{ID: "lark:F1:1051", Source: "lark", Kind: KindGroup, Title: "示例 A 方案评审", Summary: "等你定时间", Tier: TierAction, Reason: "示例",
+	for _, it := range []*record.InboxItem{
+		{ID: "lark:F1:1051", Source: "lark", Kind: KindGroup, Title: "示例 A 方案评审", Summary: "等你定时间", Tier: record.TierAction, Reason: "示例",
 			Last: "1051", TriagedAt: "1051", TriagedBy: "model", Count: 1, UpdatedAt: now.Add(-time.Hour), Context: "示例",
 			Meta: json.RawMessage(`{"messages":["m1051"]}`), Group: &InboxGroup{Connector: "lark", Thread: "chat:F1"},
 			Lark: &InboxLark{AccountID: 1, FeedID: "F1", IsGroup: true, StartPosition: "1051"}},
-		{ID: "lark:F1:900", Source: "lark", Kind: KindGroup, Title: "示例上周的发布", Tier: TierFYI, Last: "900", TriagedAt: "900",
+		{ID: "lark:F1:900", Source: "lark", Kind: KindGroup, Title: "示例上周的发布", Tier: record.TierFYI, Last: "900", TriagedAt: "900",
 			UpdatedAt: yesterday, DoneAt: &yesterday, DoneBy: "user", Meta: json.RawMessage(`{"messages":["m900"]}`),
 			Group: &InboxGroup{Connector: "lark", Thread: "chat:F1"}, Lark: &InboxLark{AccountID: 1, FeedID: "F1", IsGroup: true}},
 	} {
-		h.Service.inbox.items[it.ID] = it
+		h.Service.inbox.look().Items()[it.ID] = it
 	}
 	return h, st
 }
@@ -2013,26 +1989,26 @@ const groupAnswerOK = `{"assign":[{"message":"m1060","event":"lark:F1:1051"},{"m
 
 // handledHub has a Feishu DM (through the plugin that took Feishu over) whose processing conversation s1 runs on the
 // assistant's machine.
-func handledHub(t *testing.T) (*inboxHub, *extensionLark, *InboxItem) {
+func handledHub(t *testing.T) (*inboxHub, *extensionLark, *record.InboxItem) {
 	t.Helper()
 	h := agentHub(t)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = true })
 	lark := &extensionLark{}
 	h.addConnector(lark, true)
 	now := time.Now()
-	it := &InboxItem{ID: "lark:f1:100", Source: "lark", Kind: KindDM, Account: "feishu", AccountName: "飞书", Title: "张三", Sender: "张三",
-		Last: "100", Count: 1, StartedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute), Tier: TierAction, TriagedAt: "100",
+	it := &record.InboxItem{ID: "lark:f1:100", Source: "lark", Kind: KindDM, Account: "feishu", AccountName: "飞书", Title: "张三", Sender: "张三",
+		Last: "100", Count: 1, StartedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute), Tier: record.TierAction, TriagedAt: "100",
 		Summary: "张三问报价", Reason: "私聊直接提问", Context: "飞书私聊（张三）的新消息：\n[11-05 10:00] 张三：周五前能给报价吗？",
 		Lark: &InboxLark{AccountID: 1, FeedID: "f1", StartPosition: "100"}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.Release()
 	h.Service.inbox.escalate(now.Add(-time.Hour), now)
-	h.Service.inbox.mu.Lock()
-	it.Agent.State, it.Agent.MachineID, it.Agent.SessionID, it.Agent.Pending, it.Agent.Wake = AgentRunning, "server", "s1", nil, false
-	h.Service.inbox.noteHandling(it, "server", "s1")
-	h.Service.inbox.setHandling(it, HandlingLooking, "", now)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	it.Agent.State, it.Agent.MachineID, it.Agent.SessionID, it.Agent.Pending, it.Agent.Wake = record.AgentRunning, "server", "s1", nil, false
+	h.Service.inbox.NoteHandlingLocked(it, "server", "s1")
+	it.SetHandling(record.HandlingLooking, "", now)
+	h.Service.inbox.Release()
 	h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking})
 	return h, lark, it
 }
@@ -2056,9 +2032,9 @@ func suggestTool(t *testing.T, h *inboxHub, args string) (string, error) {
 }
 
 func inboxTestProcessingTurn(h *inboxHub, session string) string {
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
-	if it := h.Service.inbox.itemOfAgent(session); it != nil {
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
+	if it := itemOfAgent(h, session); it != nil {
 		return it.Agent.ProcessingTurn
 	}
 	return ""
@@ -2085,9 +2061,9 @@ func toldConv(t *testing.T, h *inboxHub, want string) string {
 	}
 }
 
-func recordedHandoffCounts(h *inboxHub, it *InboxItem) (handoffs, chain int) {
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
+func recordedHandoffCounts(h *inboxHub, it *record.InboxItem) (handoffs, chain int) {
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
 	return len(it.Handoffs), len(it.Chain)
 }
 
@@ -2109,19 +2085,19 @@ const handoffClient = "6f1c2b9e-4d3a-4c5b-8e7f-0a1b2c3d4e5f"
 
 // handoffHub has a Feishu DM (through the plugin that took Feishu over) no processing conversation took, and the
 // main conversation m1 on the assistant's machine.
-func handoffHub(t *testing.T) (*inboxHub, *extensionLark, *InboxItem) {
+func handoffHub(t *testing.T) (*inboxHub, *extensionLark, *record.InboxItem) {
 	t.Helper()
 	h := agentHub(t)
 	lark := &extensionLark{}
 	h.addConnector(lark, true)
 	now := time.Now()
-	it := &InboxItem{ID: "lark:f1:100", Source: "lark", Kind: KindDM, Account: "feishu", AccountName: "飞书", Title: "张三", Sender: "张三",
-		Last: "100", Count: 1, StartedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute), Tier: TierAction, TriagedAt: "100",
+	it := &record.InboxItem{ID: "lark:f1:100", Source: "lark", Kind: KindDM, Account: "feishu", AccountName: "飞书", Title: "张三", Sender: "张三",
+		Last: "100", Count: 1, StartedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute), Tier: record.TierAction, TriagedAt: "100",
 		Summary: "张三问报价", Context: "飞书私聊（张三）的新消息：\n[11-05 10:00] 张三：周五前能给报价吗？",
 		Lark: &InboxLark{AccountID: 1, FeedID: "f1", StartPosition: "100"}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.Release()
 	setSettings(t, h.Service, func(v *Settings) { v.Main = "m1" })
 	h.f.setSessions("server", proto.Session{SessionID: "m1", Assistant: true, Status: proto.StatusIdle})
 	return h, lark, it
@@ -2133,7 +2109,7 @@ func handoffCall(t *testing.T, h *inboxHub, id, body string) (int, map[string]an
 }
 
 // handOff hands it to the main conversation, which must answer 200.
-func handOff(t *testing.T, h *inboxHub, it *InboxItem) {
+func handOff(t *testing.T, h *inboxHub, it *record.InboxItem) {
 	t.Helper()
 	if code, out := handoffCall(t, h, it.ID, `{"text":"看下这件事","client_id":"`+handoffClient+`"}`); code != 200 {
 		t.Fatalf("hand-off: %d %v", code, out)
@@ -2200,16 +2176,6 @@ func (s originErrorStore) Setting(ctx context.Context, key string, out any) (boo
 	return s.Store.Setting(ctx, key, out)
 }
 
-// waitNeedsYouIdle waits for the one teller to finish, including a queued change.
-func waitNeedsYouIdle(t *testing.T, s *Service) {
-	t.Helper()
-	waitFor(t, "the inbox count teller to finish", func() bool {
-		s.inbox.needsYouMu.Lock()
-		defer s.inbox.needsYouMu.Unlock()
-		return !s.inbox.needsYou.telling
-	})
-}
-
 // setHub makes h s's hub; tests swap the hub with it, never with s.hub = h. Background callers (the "Needs you"
 // teller, broadcastEvent, publish) read s.hub through currentHub() under s.hubMu, and setHub swaps it under that
 // lock. It does not wait for the teller: in a synctest bubble a wait's sleep moves the clock, and the bubble's timers
@@ -2235,10 +2201,10 @@ func (c *replyRacingConnector) Reply(ctx context.Context, r connector.InboxReply
 }
 
 // openItem is the one open item of h's inbox.
-func openItem(t *testing.T, h *inboxHub) *InboxItem {
+func openItem(t *testing.T, h *inboxHub) *record.InboxItem {
 	t.Helper()
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
 	open := openItems(h)
 	if len(open) != 1 {
 		t.Fatalf("open items: %d", len(open))
@@ -2265,8 +2231,8 @@ func taskNotification(sender string) *InboxConnector {
 }
 
 // githubItem is an open item of example/project's number n ("pull" or "issues").
-func githubItem(id, kind string, n string) *InboxItem {
-	return &InboxItem{ID: id, Source: "github", Kind: "author", Title: "A comment", Last: "c-" + id, UpdatedAt: time.Now(),
+func githubItem(id, kind string, n string) *record.InboxItem {
+	return &record.InboxItem{ID: id, Source: "github", Kind: "author", Title: "A comment", Last: "c-" + id, UpdatedAt: time.Now(),
 		Connector: &InboxConnector{Thread: "example/project#" + n, URL: "https://github.com/example/project/" + kind + "/" + n,
 			Tags: []connector.Tag{{Key: "repo", Value: "example/project"}}}}
 }
@@ -2288,17 +2254,17 @@ func setNotes(s *Service, id, notes string) {
 	s.todos.mu.Unlock()
 }
 
-func putItems(s *Service, items ...*InboxItem) {
-	s.inbox.mu.Lock()
+func putItems(s *Service, items ...*record.InboxItem) {
+	s.inbox.Hold()
 	for _, it := range items {
-		s.inbox.items[it.ID] = it
+		s.inbox.look().Items()[it.ID] = it
 	}
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 }
 
-func linkedTo(s *Service, it *InboxItem) string {
-	s.inbox.mu.Lock()
-	defer s.inbox.mu.Unlock()
+func linkedTo(s *Service, it *record.InboxItem) string {
+	s.inbox.Hold()
+	defer s.inbox.Release()
 	if it.Agent == nil {
 		return ""
 	}
@@ -2306,9 +2272,9 @@ func linkedTo(s *Service, it *InboxItem) string {
 }
 
 func newInbox() *inboxBook {
-	b := &inboxBook{}
-	b.init()
-	return b
+	s := &Service{logf: func(string, ...any) {}}
+	s.inbox.assemble(inboxHost{s})
+	return &s.inbox
 }
 
 var errMuteStoreDown = &storeDown{}
@@ -2319,7 +2285,7 @@ func (*storeDown) Error() string { return "the database is down" }
 
 // translateHub is an inbox whose hub wants mail translated into Chinese (a device asked for it), with mail 7 to read
 // and a translation model answering what it is given; translated counts the model's calls.
-func translateHub(t *testing.T) (h *inboxHub, en, zh *InboxItem, translated func() int) {
+func translateHub(t *testing.T) (h *inboxHub, en, zh *record.InboxItem, translated func() int) {
 	t.Helper()
 	h = newInboxHub(t)
 	h.Service.inboxReady(context.Background())
@@ -2330,15 +2296,15 @@ func translateHub(t *testing.T) (h *inboxHub, en, zh *InboxItem, translated func
 	h.in.mail = &fakeMail{bodies: map[uint32]assistantwire.InboxMailMessage{7: {Subject: "Can we move the design review?",
 		Text: "Hi, I'm travelling on Thursday, so I won't make the review."}}}
 	h.in.mu.Unlock()
-	en = &InboxItem{ID: "mail:a:t:7", Source: "mail", Kind: KindMail, Title: "Can we move the design review?",
+	en = &record.InboxItem{ID: "mail:a:t:7", Source: "mail", Kind: record.KindMail, Title: "Can we move the design review?",
 		Preview: "Hi, I'm travelling on Thursday, so I won't make the review.", Last: "7", BodyOf: "7", UpdatedAt: time.Now(),
-		Mail: &InboxMail{AccountID: "a", Mailbox: "INBOX", UIDs: []uint32{7}}}
-	zh = &InboxItem{ID: "mail:a:u:8", Source: "mail", Kind: KindMail, Title: "下周的分享能不能提前到周二？",
+		Mail: &record.InboxMail{AccountID: "a", Mailbox: "INBOX", UIDs: []uint32{7}}}
+	zh = &record.InboxItem{ID: "mail:a:u:8", Source: "mail", Kind: record.KindMail, Title: "下周的分享能不能提前到周二？",
 		Preview: "周四我临时要出差，分享能不能挪到周二下午？", Last: "8", BodyOf: "8", UpdatedAt: time.Now(),
-		Mail: &InboxMail{AccountID: "a", Mailbox: "INBOX", UIDs: []uint32{8}}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[en.ID], h.Service.inbox.items[zh.ID] = en, zh
-	h.Service.inbox.mu.Unlock()
+		Mail: &record.InboxMail{AccountID: "a", Mailbox: "INBOX", UIDs: []uint32{8}}}
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[en.ID], h.Service.inbox.look().Items()[zh.ID] = en, zh
+	h.Service.inbox.Release()
 	return h, en, zh, func() int { return len(calls()) }
 }
 
@@ -2406,6 +2372,11 @@ func newQuietServiceWithOpts(t testing.TB, st Store, times superviseTimings, opt
 	return newQuietServiceOnHub(t, f, st, times, opts), f
 }
 
+// Set the retry bounds on this service before starting any tasks. Other services may still be retrying.
+func shortAgentReach(s *Service) {
+	s.tasks.reachAttempts, s.tasks.reachBackoff, s.tasks.reachMax = 2, time.Millisecond, 200*time.Millisecond
+}
+
 // newQuietServiceOnHub is newQuietServiceWithOpts on a caller-constructed fakeHub f (for tests that wrap f in opts.Hub).
 func newQuietServiceOnHub(t testing.TB, f *fakeHub, st Store, times superviseTimings, opts Options) *Service {
 	t.Helper()
@@ -2414,15 +2385,9 @@ func newQuietServiceOnHub(t testing.TB, f *fakeHub, st Store, times superviseTim
 		quietNoticeDelay = 30 * time.Millisecond
 		t.Cleanup(func() { quietNoticeDelay = old })
 	}
-	if agentReachAttempts != 2 || agentReachBackoff != time.Millisecond || agentReachMax != 200*time.Millisecond {
-		reachA, reachB, reachM := agentReachAttempts, agentReachBackoff, agentReachMax
-		agentReachAttempts, agentReachBackoff, agentReachMax = 2, time.Millisecond, 200*time.Millisecond
-		t.Cleanup(func() { agentReachAttempts, agentReachBackoff, agentReachMax = reachA, reachB, reachM })
-	}
 	s := newServiceOnOpts(t, f, st, opts)
-	// Cleanups run last registered first: the digest and notice timers below are stopped and drained, then the
-	// answered cards' hooks still running are waited for (they read the reach timings, tasks_follow.go), then the relay
-	// drains all these started, whose retry timers would fire into later tests, and only then are the timings put back.
+	shortAgentReach(s)
+	// Drain timers, answered card hooks and relays before restoring the notice delay.
 	quiesceRelaysBeforeRestore(t, s)
 	t.Cleanup(func() { waitAnsweredCardHooks(t, s) })
 	t.Cleanup(s.stopQuietTimers)

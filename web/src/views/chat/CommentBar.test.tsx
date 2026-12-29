@@ -3,7 +3,8 @@ import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { onJumpToComment, rangeFor } from "../../lib/comment-marks";
-import { textQuote, parseCommentBlock } from "../../lib/comments";
+import { parseCommentBlock } from "../../lib/comments";
+import { textQuote } from "../../lib/comments-code";
 import { addQuote, getQuotes, removeQuote, setQuotes, withQuoteBlock } from "../../lib/drafts";
 import { currentLanguage, initI18n, t } from "../../i18n";
 import { Toasts } from "../../ui/atoms";
@@ -247,6 +248,111 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
     act(() => input.blur());
     expect(barButton(t("chat-comments.translate_selection"))).not.toBeNull();
     expect(translationPreview()).toBeNull();
+  });
+
+  it("opens with an empty note that fits without sizing its box or measuring the bar twice (#36422)", () => {
+    // a box with no height set shows one 24px line; a set height reads back as given
+    Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", { configurable: true, get(this: HTMLTextAreaElement) { return this.value.split("\n").length * 24; } });
+    Object.defineProperty(HTMLTextAreaElement.prototype, "clientHeight", { configurable: true, get(this: HTMLTextAreaElement) { return parseFloat(this.style.height) || 24; } });
+    let barReads = 0;
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute("data-comment-bar")) barReads++;
+      return 320;
+    });
+    try {
+      act(() => root.render(<CommentBar anchor={{ x: 400, top: 390, bottom: 410 }} onSave={() => {}} onCancel={() => {}} />));
+      const input = document.querySelector<HTMLTextAreaElement>("[data-comment-bar] textarea")!;
+      expect(input.style.height).toBe("");
+      expect(barReads).toBe(1);
+      // the note turning non-empty places the bar again (its quick actions go); a new line sizes the box and places it
+      act(() => setInputValue(input, "a"));
+      expect(input.style.height).toBe("");
+      expect(barReads).toBe(2);
+      act(() => setInputValue(input, "a\nb"));
+      expect(input.style.height).toBe(`${2 * 24}px`);
+      expect(barReads).toBe(3);
+    } finally {
+      delete (HTMLTextAreaElement.prototype as { scrollHeight?: number }).scrollHeight;
+      delete (HTMLTextAreaElement.prototype as { clientHeight?: number }).clientHeight;
+    }
+  });
+
+  it("measures the note box and the bar only when typing can change their size", () => {
+    // jsdom lays nothing out: a line per "\n", 24px each, and the box reads back the height it was given
+    Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", { configurable: true, get(this: HTMLTextAreaElement) { return this.value.split("\n").length * 24; } });
+    Object.defineProperty(HTMLTextAreaElement.prototype, "clientHeight", { configurable: true, get(this: HTMLTextAreaElement) { return parseFloat(this.style.height) || 0; } });
+    let barReads = 0;
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute("data-comment-bar")) barReads++;
+      return 320;
+    });
+    try {
+      act(() => root.render(<CommentBar anchor={{ x: 400, top: 390, bottom: 410 }} onSave={() => {}} onCancel={() => {}} />));
+      const input = document.querySelector<HTMLTextAreaElement>("[data-comment-bar] textarea")!;
+      act(() => setInputValue(input, "a"));
+      const records: MutationRecord[] = [];
+      const observer = new MutationObserver((list) => records.push(...list));
+      observer.observe(input, { attributes: true, attributeFilter: ["style"], attributeOldValue: true });
+      const collapses = () => {
+        records.push(...observer.takeRecords());
+        return records.filter((r) => r.oldValue?.includes("height: auto")).length;
+      };
+      const reads = barReads;
+      for (const value of ["ab", "abc", "abcd"]) act(() => setInputValue(input, value));
+      expect(collapses()).toBe(0);
+      expect(barReads).toBe(reads);
+      expect(input.style.height).toBe("24px");
+      // the text child (defaultValue) is not rewritten on each key: that DOM change restyles the page through :has()
+      expect(input.textContent).toBe("");
+      expect(input.value).toBe("abcd");
+
+      act(() => setInputValue(input, "abcd\ne"));
+      expect(collapses()).toBe(1);
+      expect(input.style.height).toBe(`${2 * 24}px`);
+      expect(barReads).toBe(reads + 1);
+
+      act(() => setInputValue(input, "abcd"));
+      expect(collapses()).toBe(2);
+      expect(input.style.height).toBe("24px");
+      expect(barReads).toBe(reads + 2);
+      observer.disconnect();
+    } finally {
+      delete (HTMLTextAreaElement.prototype as { scrollHeight?: number }).scrollHeight;
+      delete (HTMLTextAreaElement.prototype as { clientHeight?: number }).clientHeight;
+    }
+  });
+
+  it("reads no layout on a key while a one-line note still fits, and measures once it may not (#36790)", () => {
+    // jsdom lays nothing out: one 24px line a "\n", a 300px wide box; a canvas gives each character 7px
+    let heightReads = 0;
+    Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", { configurable: true, get(this: HTMLTextAreaElement) { heightReads++; return this.value.split("\n").length * 24; } });
+    Object.defineProperty(HTMLTextAreaElement.prototype, "clientHeight", { configurable: true, get(this: HTMLTextAreaElement) { return parseFloat(this.style.height) || 24; } });
+    Object.defineProperty(HTMLTextAreaElement.prototype, "clientWidth", { configurable: true, get: () => 300 });
+    const computed = window.getComputedStyle;
+    vi.spyOn(window, "getComputedStyle").mockImplementation((el, pseudo) => {
+      if (!(el instanceof HTMLTextAreaElement)) return computed(el, pseudo);
+      return { lineHeight: "24px", fontSize: "14px", paddingTop: "0px", paddingBottom: "0px", paddingLeft: "0px", paddingRight: "0px", letterSpacing: "normal", fontStyle: "normal", fontWeight: "400", fontFamily: "sans-serif" } as CSSStyleDeclaration;
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({ font: "", measureText: (s: string) => ({ width: s.length * 7 }) }) as unknown as CanvasRenderingContext2D);
+    try {
+      act(() => root.render(<CommentBar anchor={{ x: 400, top: 390, bottom: 410 }} onSave={() => {}} onCancel={() => {}} />));
+      const input = document.querySelector<HTMLTextAreaElement>("[data-comment-bar] textarea")!;
+      act(() => setInputValue(input, "a"));
+      const reads = heightReads;
+      for (const value of ["ab", "abc", "abcd", "abc"]) act(() => setInputValue(input, value));
+      expect(heightReads).toBe(reads);
+      // 300px less a few for the caret holds 42 characters: the 43rd may wrap, so the box is measured
+      act(() => setInputValue(input, "x".repeat(43)));
+      expect(heightReads).toBeGreaterThan(reads);
+      const after = heightReads;
+      act(() => setInputValue(input, "x".repeat(43) + "\ny"));
+      expect(heightReads).toBeGreaterThan(after);
+      expect(input.style.height).toBe(`${2 * 24}px`);
+    } finally {
+      delete (HTMLTextAreaElement.prototype as { scrollHeight?: number }).scrollHeight;
+      delete (HTMLTextAreaElement.prototype as { clientHeight?: number }).clientHeight;
+      delete (HTMLTextAreaElement.prototype as { clientWidth?: number }).clientWidth;
+    }
   });
 
   it("clamps floating bar position inside the viewport and flips above when near the bottom", () => {
@@ -1565,6 +1671,7 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
       const bar = document.querySelector<HTMLElement>("[data-comment-bar]")!;
       const input = bar.querySelector<HTMLTextAreaElement>("textarea")!;
       expect(bar.dataset.focused).toBe("false");
+      expect(bar.classList.contains("comment-bar-focused")).toBe(false);
       expect(bar.getAttribute("role")).toBeNull();
       expect(bar.querySelector("[data-comment-shortcut]")?.textContent).toBe("C");
 
@@ -1581,6 +1688,8 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
       });
       expect(document.activeElement).toBe(input);
       expect(bar.dataset.focused).toBe("true");
+      expect(bar.classList.contains("comment-bar-focused")).toBe(true);
+      expect(bar.classList.contains("border-accent")).toBe(false);
       expect(bar.getAttribute("role")).toBe("dialog");
       expect(bar.querySelector("[data-comment-shortcut]")).toBeNull();
 
@@ -1837,7 +1946,7 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
     expect(onJump).toHaveBeenCalledTimes(1);
   });
 
-  it("dismisses unfocused empty drafts on scroll-away, while active drafts and pin edits pane-dock and jump back to source", () => {
+  it("moves unfocused empty drafts on scroll, pane-docks them on scroll-away, and re-anchors on scroll-back or jump alongside active drafts and pin edits", () => {
     vi.stubGlobal(
       "ResizeObserver",
       class {
@@ -1890,7 +1999,7 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
       scroller.getBoundingClientRect = () => new DOMRect(260, 48, 1020, 612);
       const textNode = host.querySelector("p")!.firstChild as Text;
 
-      // 1. Unfocused empty selection -> scrolling out of bounds dismisses immediately (never docks an empty bar)
+      // 1. Unfocused empty selection -> follows scroll in-view, pane-docks on scroll-away, and re-anchors on scroll-back
       const dormantRange = origCreateRange();
       dormantRange.setStart(textNode, 6);
       dormantRange.setEnd(textNode, 16);
@@ -1900,17 +2009,44 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
       sel.removeAllRanges();
       sel.addRange(dormantRange);
       act(() => document.dispatchEvent(new Event("selectionchange")));
-      expect(document.querySelector("[data-comment-bar]")).toBeTruthy();
+      const initialBar = document.querySelector<HTMLElement>("[data-comment-bar]")!;
+      expect(initialBar).toBeTruthy();
+      expect(initialBar.dataset.docked).toBeUndefined();
+      const initialTop = parseInt(initialBar.style.top, 10);
 
+      // Scroll while still in viewport -> floating bar tracks the selection vertically
+      act(() => {
+        rangeRect = new DOMRect(320, 260, 90, 18);
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+      const movedBar = document.querySelector<HTMLElement>("[data-comment-bar]")!;
+      expect(movedBar.dataset.docked).toBeUndefined();
+      expect(parseInt(movedBar.style.top, 10)).toBeGreaterThan(initialTop);
+
+      // Scroll out of bounds -> unfocused empty bar pane-docks inside [260, 1280] above 660 with Back to quote
       act(() => {
         rangeRect = new DOMRect(320, -40, 90, 18);
         scroller.dispatchEvent(new Event("scroll"));
       });
-      expect(document.querySelector("[data-comment-bar]")).toBeNull();
+      const dockedUnfocused = document.querySelector<HTMLElement>("[data-comment-bar]")!;
+      expect(dockedUnfocused).toBeTruthy();
+      expect(dockedUnfocused.dataset.docked).toBe("true");
+      expect(dockedUnfocused.dataset.dockMode).toBe("pane");
+      expect(parseInt(dockedUnfocused.style.left, 10)).toBeGreaterThanOrEqual(260);
+      expect(parseInt(dockedUnfocused.style.left, 10) + parseInt(dockedUnfocused.style.width, 10)).toBeLessThanOrEqual(1280);
+      expect(dockedUnfocused.style.bottom).toBe("148px");
+      expect(dockedUnfocused.querySelector("[data-comment-jump]")).toBeTruthy();
+
+      // Scroll back into bounds -> undocks cleanly and floats beside the selected words again
+      act(() => {
+        rangeRect = new DOMRect(320, 140, 90, 18);
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+      const returnedBar = document.querySelector<HTMLElement>("[data-comment-bar]")!;
+      expect(returnedBar.dataset.docked).toBeUndefined();
+      expect(parseInt(returnedBar.style.top, 10)).toBe(initialTop);
 
       // 2. Active focused selection -> scrolling out of bounds transitions to pane-docked inside [260, 1280] above 660
-      rangeRect = new DOMRect(320, 140, 90, 18);
-      act(() => document.dispatchEvent(new Event("selectionchange")));
       const draftField = document.querySelector<HTMLTextAreaElement>("[data-comment-bar] textarea")!;
       act(() => {
         draftField.focus();

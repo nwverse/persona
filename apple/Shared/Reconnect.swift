@@ -12,6 +12,10 @@ nonisolated struct LinkDrop: Equatable, Sendable {
     var at: Date
     /// The hub said it was restarting: a `hub_restarting` message, or close code 1001.
     var restart: Bool
+    /// What the socket said as it went, for telemetry (`ws.drop`, #38434): the close frame's code (nil: none came) and
+    /// the error's code (an `NSURLErrorDomain` or POSIX one, such as -1005 for a lost connection).
+    var closeCode: Int? = nil
+    var errorCode: Int? = nil
 
     /// How long a drop stays invisible: an ordinary one, and one the hub announced.
     static let grace: TimeInterval = 8
@@ -31,8 +35,26 @@ nonisolated struct LinkDrop: Equatable, Sendable {
     static func retryDelay(attempt: Int, restart: Bool, sinceDrop: TimeInterval, rand: Double) -> TimeInterval {
         if restart && sinceDrop < restartFast { return attempt == 0 ? 0.15 + rand * 0.25 : 0.5 + rand * 0.5 }
         if attempt == 0 { return 0.3 + rand * 0.3 }
-        return min(20, pow(2, Double(attempt - 1))) * (0.8 + rand * 0.4)
+        return ExponentialBackoff(base: 1, cap: 20, factor: 2, jitter: 0.2)
+            .delay(forAttempt: attempt - 1, randomUnit: rand)
     }
+}
+
+/// A connected socket the app replaced itself, from the replacement to the new socket's hello (`ws.switch`, #38434):
+/// not a drop (no grace, no backoff), but the app had no socket meanwhile, and the old one may die at the hub
+/// unclosed when its network is gone.
+nonisolated struct LinkSwitch: Equatable, Sendable {
+    nonisolated enum Reason: String, Sendable, CaseIterable {
+        /// A better address answered (`LiveConnection.reroute`).
+        case route
+        /// The link was stalled when the network came back (`LiveConnection.reconnectNow`).
+        case stalled
+        /// Another address or credential for the same hub (`LiveConnection.connect`).
+        case config
+    }
+
+    var at: Date
+    var reason: Reason
 }
 
 /// Where this app is in the hub's numbered broadcasts (`event_stream`, `event_seq`; docs/protocol/protocol.md「Event resume」):
@@ -45,6 +67,12 @@ nonisolated struct EventCursor: Equatable, Sendable {
     var queryItems: [URLQueryItem] {
         guard !stream.isEmpty else { return [] }
         return [URLQueryItem(name: "event_stream", value: stream), URLQueryItem(name: "event_seq", value: String(seq))]
+    }
+
+    /// Whether a hello resumes this cursor: a resumed hello on the same non-empty stream only. An empty stream is
+    /// the same as no stream (the hub numbers nothing), so it never resumes and leaves no cursor to replay from.
+    nonisolated func resumes(stream: String?, resumed: Bool) -> Bool {
+        resumed && !(stream ?? "").isEmpty && stream == self.stream
     }
 
     /// The cursor after a hello. Another stream (or a hub that numbers nothing) starts over at the hello's number. On

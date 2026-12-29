@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -18,15 +20,73 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+// testAgyConn is a ready Antigravity connection that runs the assistant, with what else caps names: "builtin" is Persona's
+// own runtime, "env", "guest" and "inbox" its assistant environment, guest isolation and inbox policy.
+func testAgyConn(serial int, instance, caps string) *runtimeConn {
+	h := &runtimeConn{serial: serial, ready: true, builtinAgy: strings.Contains(caps, "builtin"),
+		hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: instance}}
+	c := &h.hello.Caps
+	c.Assistant, c.AssistantEnvironment = true, strings.Contains(caps, "env")
+	c.GuestIsolation, c.InboxPolicy = strings.Contains(caps, "guest"), strings.Contains(caps, "inbox")
+	return h
+}
+
+func attachTestConns(n *Node, conns ...*runtimeConn) {
+	n.runtimes.mu.Lock()
+	defer n.runtimes.mu.Unlock()
+	for _, h := range conns {
+		n.runtimes.conns[h.serial] = h
+	}
+}
+
+// serveTestSock serves node.sock to other processes until the test ends, and says where.
+func serveTestSock(t *testing.T, n *Node) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "guest-")
+	mustNoErr(t, err)
+	path, done := filepath.Join(dir, "n.sock"), make(chan struct{})
+	ln, err := net.Listen("unix", path)
+	mustNoErr(t, err)
+	t.Cleanup(func() { _ = ln.Close(); <-done; _ = os.RemoveAll(dir) })
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go n.serveSock(context.Background(), conn)
+		}
+	}()
+	return path
+}
+
+// askTestSock is what node.sock answers req from a caller it cannot identify.
+func askTestSock(t *testing.T, n *Node, req map[string]any) []byte {
+	t.Helper()
+	a, b := net.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); n.serveSock(context.Background(), a) }()
+	raw, _ := json.Marshal(req)
+	_, err := b.Write(append(raw, '\n'))
+	mustNoErr(t, err)
+	line, err := bufio.NewReader(b).ReadBytes('\n')
+	_ = b.Close()
+	<-done
+	mustNoErr(t, err)
+	return line
+}
 
 func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
@@ -48,39 +108,21 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		})
 		const sid = "agy-guest-guard-1"
 		const recID = "11111111-2222-3333-4444-555555555555"
-		cwd := n.assistantDirOf(guestMeetingDir + "/" + recID)
+		cwd := n.assistantDirOf(testLegacyGuestMeetingDir + "/" + recID)
 		if err := os.MkdirAll(cwd, 0o700); err != nil {
 			t.Fatal(err)
 		}
 		if !n.roomCwd(cwd) {
 			t.Fatalf("expected roomCwd(%q) == true", cwd)
 		}
-		n.state.put(sid, sessionState{
-			Launcher:         agyAgent,
-			Cwd:              cwd,
-			AppMode:          proto.ModeDefault,
-			RuntimeAssistant: true,
-			Guest:            []string{"agent_read", "kb_search"},
-			GuestKind:        guestMeeting,
-			GuestRoomID:      "room-guest-guard-1",
-		})
-		n.runtimes.setSessions(conn, []proto.Session{{
-			SessionID:      sid,
-			Agent:          agyAgent,
-			Cwd:            cwd,
-			Status:         proto.StatusIdle,
-			PermissionMode: proto.ModeDefault,
-			SourceKind:     proto.SourceRuntime,
-			Capabilities:   &proto.SessionCapabilities{Fork: true},
-		}})
+		n.state.put(sid, sessionState{Launcher: agyAgent, Cwd: cwd, AppMode: proto.ModeDefault, RuntimeAssistant: true, Guest: []string{"agent_read", "kb_search"}, GuestKind: guestMeeting, GuestRoomID: "room-guest-guard-1"})
+		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle, PermissionMode: proto.ModeDefault, SourceKind: proto.SourceRuntime, Capabilities: &proto.SessionCapabilities{Fork: true}}})
 		return n, fr, conn, sid, cwd
 	}
 
 	t.Run("nil state never panics across guest guards, modes, model, rewind, aside, and fork", func(t *testing.T) {
-		n, _, conn, _, _ := setupGuest(t, true)
-		savedState := n.state
-		n.state = nil
-		defer func() { n.state = savedState }()
+		live, _, conn, _, _ := setupGuest(t, true)
+		n := detachedNilStateNode(t, live)
 
 		const plainID = "agy-plain-non-guest"
 		n.runtimes.setSessions(conn, []proto.Session{{
@@ -271,7 +313,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 			for _, suffix := range []string{"", "@sub1"} {
 				t.Run(method+suffix, func(t *testing.T) {
 					n, fr, conn, sid, _ := setupGuest(t, true)
-					_, err, handled := n.runtimeHandle(context.Background(), conn, method, marshalTestJSON(t, map[string]any{
+					_, err, handled := n.runtimeHandle(context.Background(), conn, method, mustHistoryJSON(t, map[string]any{
 						"session_id": sid + suffix,
 						"text":       "bypass attempt",
 					}))
@@ -294,7 +336,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		if n.isAssistantSession(sid) || n.runtimeAssistant(sid) {
 			t.Fatal("lost-state runtime meeting room must not elevate to assistant/runtimeAssistant identity")
 		}
-		if _, err := n.handleMethod(context.Background(), "session.send", marshalTestJSON(t, map[string]any{
+		if _, err := n.handleMethod(context.Background(), "session.send", mustHistoryJSON(t, map[string]any{
 			"session_id": sid,
 			"text":       "lost state bypass attempt",
 		})); err == nil {
@@ -308,7 +350,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 	t.Run("direct runtimeHandle session.modes refuses escalated modes, model, and orchestrator, and attests allowed effort", func(t *testing.T) {
 		n, fr, conn, sid, _ := setupGuest(t, true)
 		for _, mode := range []string{proto.ModeBypass, "auto", proto.ModePlan, "acceptEdits"} {
-			_, err, handled := n.runtimeHandle(context.Background(), conn, "session.modes", marshalTestJSON(t, map[string]any{
+			_, err, handled := n.runtimeHandle(context.Background(), conn, "session.modes", mustHistoryJSON(t, map[string]any{
 				"session_id":      sid,
 				"permission_mode": mode,
 			}))
@@ -316,13 +358,13 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 				t.Fatalf("runtimeHandle(session.modes, %q) handled=%v err=%v, want refusal", mode, handled, err)
 			}
 		}
-		if _, err, handled := n.runtimeHandle(context.Background(), conn, "session.modes", marshalTestJSON(t, map[string]any{
+		if _, err, handled := n.runtimeHandle(context.Background(), conn, "session.modes", mustHistoryJSON(t, map[string]any{
 			"session_id": sid,
 			"model":      "gemini-3-pro",
 		})); !handled || err == nil {
 			t.Fatalf("runtimeHandle(session.modes, model) handled=%v err=%v, want refusal", handled, err)
 		}
-		if _, err, handled := n.runtimeHandle(context.Background(), conn, "session.modes", marshalTestJSON(t, map[string]any{
+		if _, err, handled := n.runtimeHandle(context.Background(), conn, "session.modes", mustHistoryJSON(t, map[string]any{
 			"session_id":   sid,
 			"orchestrator": map[string]any{"planner": "gemini-3-pro"},
 		})); !handled || err == nil {
@@ -348,7 +390,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 			return map[string]any{"ok": true}, nil
 		}
 		fr.mu.Unlock()
-		if _, err, handled := n.runtimeHandle(context.Background(), conn, "session.modes", marshalTestJSON(t, map[string]any{
+		if _, err, handled := n.runtimeHandle(context.Background(), conn, "session.modes", mustHistoryJSON(t, map[string]any{
 			"session_id": sid,
 			"effort":     "low",
 		})); !handled || err != nil {
@@ -396,7 +438,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		if got := fr.got("session.rewind"); len(got) != 0 {
 			t.Fatalf("session.rewind reached companion %d times on corrupted room", len(got))
 		}
-		if _, err := n.side(context.Background(), sid, "question", "en", "msg-1"); err == nil || refusalCode(err) != "side_unsupported" || !strings.Contains(strings.ToLower(err.Error()), "guest") {
+		if _, err := n.side(context.Background(), sid, "question", "en", "msg-1", nil); err == nil || refusalCode(err) != "side_unsupported" || !strings.Contains(strings.ToLower(err.Error()), "guest") {
 			t.Fatalf("side(corrupted room) err = %v, want guest side_unsupported", err)
 		}
 		asstRow := proto.Session{SessionID: sid, Assistant: true, Cwd: cwd}
@@ -436,12 +478,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		if err := os.MkdirAll(guestCwd, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		n.state.put(claudeGuestID, sessionState{
-			Launcher: "claude",
-			Cwd:      guestCwd,
-			AppMode:  proto.ModeDefault,
-			Guest:    []string{"kb_search"},
-		})
+		n.state.put(claudeGuestID, sessionState{Launcher: "claude", Cwd: guestCwd, AppMode: proto.ModeDefault, Guest: []string{"kb_search"}})
 		if err := n.setModes(context.Background(), claudeGuestID, proto.ModeBypass, ""); err == nil || !strings.Contains(strings.ToLower(err.Error()), "guest") {
 			t.Fatalf("setModes(bypassPermissions) on stopped Claude guest err = %v, want guest refusal", err)
 		}
@@ -461,7 +498,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		n, _, _, _, _ := setupGuest(t, true)
 		const claudeRoomID = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
 		const recID = "22222222-3333-4444-5555-666666666666"
-		roomCwd := n.assistantDirOf(guestMeetingDir + "/" + recID)
+		roomCwd := n.assistantDirOf(testLegacyGuestMeetingDir + "/" + recID)
 		if err := os.MkdirAll(roomCwd, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -470,7 +507,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 			t.Fatal(err)
 		}
 		src := filepath.Join(projDir, claudeRoomID+".jsonl")
-		line := `{"type":"user","uuid":"u1","cwd":` + string(marshalTestJSON(t, roomCwd)) + `,"message":{"role":"user","content":"hello"}}` + "\n"
+		line := `{"type":"user","uuid":"u1","cwd":` + string(mustHistoryJSON(t, roomCwd)) + `,"message":{"role":"user","content":"hello"}}` + "\n"
 		if err := os.WriteFile(src, []byte(line), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -541,28 +578,28 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		if got := n.guestOf(subID); len(got) != 2 || !slices.Contains(got, "agent_read") || !slices.Contains(got, "kb_search") {
 			t.Fatalf("guestOf(%q) = %v, want [agent_read kb_search]", subID, got)
 		}
-		if n.guestToolAllowed(subID, "owner_secret_tool") {
+		if nodeassistant.W122GuestToolAllowed(w122GuestDeps{n: n}, subID, "owner_secret_tool") {
 			t.Fatal("guestToolAllowed allowed non-guest tool for guest @sub1")
 		}
-		if !n.guestToolAllowed(subID, "agent_read") {
+		if !nodeassistant.W122GuestToolAllowed(w122GuestDeps{n: n}, subID, "agent_read") {
 			t.Fatal("guestToolAllowed rejected allowed tool for guest @sub1")
 		}
 
 		// P0-1: runtimehost mcp.tools and mcp.call fail closed on guest @child and corrupted .persona/guest.
 		rh := &RuntimeHost{reg: n.runtimes}
 		rh.hub.Bind(n)
-		resTools, err := rh.request(context.Background(), h, "mcp.tools", marshalTestJSON(t, map[string]any{
+		resTools, err := rh.request(context.Background(), h, "mcp.tools", mustHistoryJSON(t, map[string]any{
 			"session_id": subID,
 			"assistant":  true,
 		}))
 		if err != nil {
 			t.Fatalf("runtimehost mcp.tools(guest@sub1): %v", err)
 		}
-		rawTools := marshalTestJSON(t, resTools)
+		rawTools := mustHistoryJSON(t, resTools)
 		if strings.Contains(string(rawTools), "memory_") || strings.Contains(string(rawTools), "lark_") {
 			t.Fatalf("runtimehost mcp.tools(guest@sub1) leaked owner tools: %s", string(rawTools))
 		}
-		resCall, err := rh.request(context.Background(), h, "mcp.call", marshalTestJSON(t, map[string]any{
+		resCall, err := rh.request(context.Background(), h, "mcp.call", mustHistoryJSON(t, map[string]any{
 			"session_id": subID,
 			"assistant":  true,
 			"name":       "owner_only_tool",
@@ -571,8 +608,8 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		if err != nil {
 			t.Fatalf("runtimehost mcp.call(guest@sub1): %v", err)
 		}
-		if !strings.Contains(string(marshalTestJSON(t, resCall)), "not available") && !strings.Contains(string(marshalTestJSON(t, resCall)), "denied") && !strings.Contains(string(marshalTestJSON(t, resCall)), "error") && !strings.Contains(string(marshalTestJSON(t, resCall)), "isError") {
-			t.Fatalf("runtimehost mcp.call(guest@sub1, owner_only_tool) was not denied: %s", string(marshalTestJSON(t, resCall)))
+		if !strings.Contains(string(mustHistoryJSON(t, resCall)), "not available") && !strings.Contains(string(mustHistoryJSON(t, resCall)), "denied") && !strings.Contains(string(mustHistoryJSON(t, resCall)), "error") && !strings.Contains(string(mustHistoryJSON(t, resCall)), "isError") {
+			t.Fatalf("runtimehost mcp.call(guest@sub1, owner_only_tool) was not denied: %s", string(mustHistoryJSON(t, resCall)))
 		}
 
 		// Corrupted .persona/guest (st.Guest == nil, RuntimeAssistant == true) must fail closed on mcp.tools, mcp.call, skillCatalog, and attestSessionOrigin.
@@ -589,15 +626,15 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		if isG, _, _, _, _ := n.guestSessionInfo(corruptExtID, ""); !isG {
 			t.Fatal("guestSessionInfo did not detect nested .persona/guest/nested directory")
 		}
-		corruptTools, err := rh.request(context.Background(), h, "mcp.tools", marshalTestJSON(t, map[string]any{
+		corruptTools, err := rh.request(context.Background(), h, "mcp.tools", mustHistoryJSON(t, map[string]any{
 			"session_id": corruptExtID,
 			"assistant":  true,
 		}))
 		if err != nil {
 			t.Fatalf("runtimehost mcp.tools(corrupt ext): %v", err)
 		}
-		if string(marshalTestJSON(t, corruptTools)) != `{"tools":[]}` {
-			t.Fatalf("corrupted guest mcp.tools = %s, want empty tools", string(marshalTestJSON(t, corruptTools)))
+		if string(mustHistoryJSON(t, corruptTools)) != `{"tools":[]}` {
+			t.Fatalf("corrupted guest mcp.tools = %s, want empty tools", string(mustHistoryJSON(t, corruptTools)))
 		}
 		if _, err := n.skillCatalog(context.Background(), skillCatalogRequest{Owner: "owner", SessionID: corruptExtID, Cwd: extSubCwd}); err == nil {
 			t.Fatal("skillCatalog succeeded for corrupted .persona/guest session")
@@ -610,7 +647,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		if err := os.MkdirAll(projDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(projDir, claudeCorruptID+".jsonl"), []byte(`{"type":"user","uuid":"u1","cwd":`+string(marshalTestJSON(t, extCwd))+`,"message":{"role":"user","content":"hi"}}`+"\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(projDir, claudeCorruptID+".jsonl"), []byte(`{"type":"user","uuid":"u1","cwd":`+string(mustHistoryJSON(t, extCwd))+`,"message":{"role":"user","content":"hi"}}`+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		n.state.put(claudeCorruptID, sessionState{Launcher: "claude", Cwd: extCwd, OriginKnown: true})
@@ -646,7 +683,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 
 		// P1-3: caps.Fork == true runtime session backed by local Claude guest transcript is refused by forkable & forkRuntime.
 		const forkTranscriptID = "dddddddd-eeee-4fff-8111-222222222222"
-		if err := os.WriteFile(filepath.Join(projDir, forkTranscriptID+".jsonl"), []byte(`{"type":"user","uuid":"u1","cwd":`+string(marshalTestJSON(t, extCwd))+`,"message":{"role":"user","content":"hi"}}`+"\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(projDir, forkTranscriptID+".jsonl"), []byte(`{"type":"user","uuid":"u1","cwd":`+string(mustHistoryJSON(t, extCwd))+`,"message":{"role":"user","content":"hi"}}`+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		n.mu.Lock()
@@ -681,7 +718,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		// P2-3: runtimeAsk dismisses IxPlan before n.ask for guest & @child; runtimeAlwaysKeys clears AlwaysLabel even when keep_always == false;
 		// valid guest assistantCompactRuntime sends mode=default.
 		for _, planSID := range []string{sid, subID} {
-			resAny, err := n.runtimeAsk(context.Background(), h, marshalTestJSON(t, map[string]any{
+			resAny, err := n.runtimeAsk(context.Background(), h, mustHistoryJSON(t, map[string]any{
 				"interaction": proto.Interaction{
 					Kind:      proto.IxPlan,
 					SessionID: planSID,
@@ -837,10 +874,10 @@ func TestGuestRuntimeGuardsRound5Regressions(t *testing.T) {
 	if out := n.compactRecoveryStart(context.Background(), sockRequest{}, hookInput{HookEventName: "SessionStart", Source: "compact", SessionID: wireids.SessionID(corruptGuestID), Cwd: guestDir}); out != nil {
 		t.Fatalf("compactRecoveryStart returned %+v for corrupted guest, want nil", out)
 	}
-	if resp, err := n.handleHook(context.Background(), sockRequest{Input: marshalTestJSON(t, hookInput{HookEventName: "PermissionRequest", ToolName: "ExitPlanMode", SessionID: wireids.SessionID(corruptGuestID), Cwd: guestDir})}); err != nil || resp == nil {
+	if resp, err := n.handleHook(context.Background(), sockRequest{Input: mustHistoryJSON(t, hookInput{HookEventName: "PermissionRequest", ToolName: "ExitPlanMode", SessionID: wireids.SessionID(corruptGuestID), Cwd: guestDir})}); err != nil || resp == nil {
 		t.Fatalf("handleHook(ExitPlanMode, guest) = (%+v, %v), want deny decision", resp, err)
-	} else if !strings.Contains(string(marshalTestJSON(t, resp)), `"deny"`) {
-		t.Fatalf("handleHook(ExitPlanMode, guest) = %s, want deny", string(marshalTestJSON(t, resp)))
+	} else if !strings.Contains(string(mustHistoryJSON(t, resp)), `"deny"`) {
+		t.Fatalf("handleHook(ExitPlanMode, guest) = %s, want deny", string(mustHistoryJSON(t, resp)))
 	}
 	if err := n.setAssistantModes(context.Background(), &assistantProc{id: corruptGuestID, cwd: guestDir}, proto.ModeBypass, ""); err == nil {
 		t.Fatal("setAssistantModes allowed bypassPermissions for guest")
@@ -865,7 +902,7 @@ func TestGuestRuntimeGuardsRound5Regressions(t *testing.T) {
 	// P1-4: a2aMCPToken refuses guest; memory tools/dir refuse corrupted guest; assistantCompactRuntime closes worker on escalated mode.
 	rh := &RuntimeHost{}
 	rh.hub.Bind(n)
-	if _, err := rh.a2aMCPToken(h, marshalTestJSON(t, map[string]any{"session_id": corruptGuestID})); err == nil {
+	if _, err := rh.a2aMCPToken(h, mustHistoryJSON(t, map[string]any{"session_id": corruptGuestID})); err == nil {
 		t.Fatal("a2aMCPToken minted A2A token for guest session")
 	}
 	if _, ok := n.sessionAllowsMemoryTools(corruptGuestID); ok {
@@ -1115,11 +1152,7 @@ func TestGuestRuntimeGuardsRound7Regressions(t *testing.T) {
 		saved, _, err := n.saveStoppedClaudeSettings(context.Background(), loadingClaudeID, "", proto.ModeBypass, "")
 		saveDone <- saveRes{saved: saved, err: err}
 	}()
-	n.state.put(loadingClaudeID, sessionState{
-		Launcher: "claude",
-		Cwd:      filepath.Join(home, "custom-ext-guest"),
-		Guest:    []string{"meeting_say"},
-	})
+	n.state.put(loadingClaudeID, sessionState{Launcher: "claude", Cwd: filepath.Join(home, "custom-ext-guest"), Guest: []string{"meeting_say"}})
 	n.state.endLoad()
 	sr := <-saveDone
 	if sr.err != nil || sr.saved {
@@ -1135,11 +1168,7 @@ func TestGuestRuntimeGuardsRound7Regressions(t *testing.T) {
 		persistedMu.Unlock()
 	}
 	const revokedID = "agy-revoked-ext-1"
-	n.state.put(revokedID, sessionState{
-		Launcher: agyAgent,
-		Cwd:      filepath.Join(home, "custom-ext-guest"),
-		Guest:    []string{"agent_read"},
-	})
+	n.state.put(revokedID, sessionState{Launcher: agyAgent, Cwd: filepath.Join(home, "custom-ext-guest"), Guest: []string{"agent_read"}})
 	n.state.revokeGuest(revokedID, "")
 	if _, ok := n.state.get(revokedID); ok {
 		t.Fatalf("revoked guest %q still present in n.state.Sessions", revokedID)
@@ -1156,13 +1185,7 @@ func TestGuestRuntimeGuardsRound7Regressions(t *testing.T) {
 
 	// P1-4: GuestRoomID collision is caught by guestSessionInfo (even with empty Guest slice).
 	const roomUUID = "33333333-3333-3333-3333-333333333333"
-	n.state.put("agy-room-collision-1", sessionState{
-		Launcher:    agyAgent,
-		Cwd:         filepath.Join(home, ".persona", "guest-meeting", roomUUID),
-		Guest:       []string{},
-		GuestKind:   guestMeeting,
-		GuestRoomID: roomUUID,
-	})
+	n.state.put("agy-room-collision-1", sessionState{Launcher: agyAgent, Cwd: filepath.Join(home, ".persona", "guest-meeting", roomUUID), Guest: []string{}, GuestKind: guestMeeting, GuestRoomID: roomUUID})
 	if isGuest, isRoom, _, tools, _ := n.guestSessionInfo(roomUUID, filepath.Join(home, "other")); !isGuest || !isRoom || len(tools) != 0 {
 		t.Fatalf("guestSessionInfo(roomUUID collision) = (isGuest=%v, isRoom=%v, tools=%v), want (true, true, nil)", isGuest, isRoom, tools)
 	}
@@ -1226,12 +1249,7 @@ func TestGuestRuntimeGuardsRound8Regressions(t *testing.T) {
 		persistedMu.Unlock()
 	}
 	const extID = "agy-r8-revoked-ext"
-	n.state.put(extID, sessionState{
-		Launcher:         agyAgent,
-		Cwd:              filepath.Join(home, "custom-ext-guest"),
-		RuntimeAssistant: true,
-		Guest:            []string{"agent_read"},
-	})
+	n.state.put(extID, sessionState{Launcher: agyAgent, Cwd: filepath.Join(home, "custom-ext-guest"), RuntimeAssistant: true, Guest: []string{"agent_read"}})
 	n.state.revokeGuest(extID, "")
 	persistedMu.Lock()
 	wire1 := append([]byte(nil), persistedRaw...)
@@ -1281,9 +1299,7 @@ func TestGuestRuntimeGuardsRound8Regressions(t *testing.T) {
 	h := &runtimeConn{serial: 1, ready: true, pid: 4200, assistantPIDs: map[string]int{extID: 4242}}
 	h.hello.Runtime = agyRuntimeID
 	h.hello.Caps.Assistant = true
-	n.runtimes.mu.Lock()
-	n.runtimes.conns[1] = h
-	n.runtimes.mu.Unlock()
+	attachTestConns(n, h)
 	fakeParent := func(pid int) (int, error) {
 		switch pid {
 		case 4243:
@@ -1308,7 +1324,7 @@ func TestGuestRuntimeGuardsRound8Regressions(t *testing.T) {
 	loadingNode.state.beginLoad()
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := loadingNode.side(canceledCtx, extID, "question", "en", "m1"); err == nil {
+	if _, err := loadingNode.side(canceledCtx, extID, "question", "en", "m1", nil); err == nil {
 		t.Fatal("side() succeeded with canceled context while state is loading")
 	}
 	if _, err := loadingNode.assistantAsideRPC(canceledCtx, assistantAsideParams{SessionID: extID}); err == nil {
@@ -1341,17 +1357,8 @@ func TestGuestRuntimeGuardsRound8Regressions(t *testing.T) {
 
 	// P2-2: hasGuestRoomID still catches collision even when a non-guest sessionState record exists under roomUUID.
 	const roomUUID2 = "77777777-7777-7777-7777-777777777777"
-	n.state.put("agy-room-owner-2", sessionState{
-		Launcher:    agyAgent,
-		Cwd:         filepath.Join(home, ".persona", "guest-meeting", roomUUID2),
-		Guest:       []string{"meeting_say"},
-		GuestKind:   guestMeeting,
-		GuestRoomID: roomUUID2,
-	})
-	n.state.put(roomUUID2, sessionState{
-		Launcher: agyAgent,
-		Cwd:      filepath.Join(home, "non-guest-dir"),
-	})
+	n.state.put("agy-room-owner-2", sessionState{Launcher: agyAgent, Cwd: filepath.Join(home, ".persona", "guest-meeting", roomUUID2), Guest: []string{"meeting_say"}, GuestKind: guestMeeting, GuestRoomID: roomUUID2})
+	n.state.put(roomUUID2, sessionState{Launcher: agyAgent, Cwd: filepath.Join(home, "non-guest-dir")})
 	if isGuest, isRoom, _, tools, _ := n.guestSessionInfo(roomUUID2, ""); !isGuest || !isRoom || len(tools) != 0 {
 		t.Fatalf("guestSessionInfo(roomUUID2 with non-guest state) = (isGuest=%v, isRoom=%v, tools=%v), want (true, true, nil)", isGuest, isRoom, tools)
 	}
@@ -1376,9 +1383,7 @@ func TestGuestRuntimeGuardsRound9Regressions(t *testing.T) {
 	}
 	h.hello.Caps.Assistant = true
 	h.hello.Caps.GuestIsolation = true
-	n.runtimes.mu.Lock()
-	n.runtimes.conns[1] = h
-	n.runtimes.mu.Unlock()
+	attachTestConns(n, h)
 	n.state.revokeGuest(revokedID, guestMeeting)
 
 	n.runtimes.clearAttestedWorker(h, revokedID)
@@ -1531,18 +1536,9 @@ func TestGuestRuntimeGuardsRound10Regressions(t *testing.T) {
 
 	// P1-1b: attestSessionGuest (!requireFresh) rejects an empty-allowlist tombstone even if revokedGuests wasn't populated.
 	const staleTombstoneID = "agy-r10-tombstone"
-	h := &runtimeConn{
-		serial: 1,
-		ready:  true,
-		pid:    os.Getppid(),
-		hello:  runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-	}
-	h.hello.Caps.Assistant = true
-	h.hello.Caps.GuestIsolation = true
-	h.hello.Caps.InboxPolicy = true
-	n.runtimes.mu.Lock()
-	n.runtimes.conns[1] = h
-	n.runtimes.mu.Unlock()
+	h := testAgyConn(1, "", "guest inbox")
+	h.pid = os.Getppid()
+	attachTestConns(n, h)
 	n.state.mu.Lock()
 	n.state.Sessions[staleTombstoneID] = sessionState{
 		Launcher:  agyAgent,
@@ -1570,19 +1566,10 @@ func TestGuestRuntimeGuardsRound10Regressions(t *testing.T) {
 	p12Node.state.revokeGuest("agy-r10-guest-a", guestMeeting)
 	p12Node.state.put("agy-r10-owner-b", sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: filepath.Join(home, ".persona", "assistant")})
 	p12Node.state.revokeGuest("agy-r10-swap", guestMeeting)
-	h12 := &runtimeConn{
-		serial: 2,
-		ready:  true,
-		pid:    os.Getppid(),
-		hello:  runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-		attestedPIDs: map[string]attestedWorker{
-			"agy-r10-w1": {pid: os.Getpid()},
-		},
-		assistantPIDs: map[string]int{
-			"agy-r10-w1": os.Getpid(),
-		},
-	}
-	h12.hello.Caps.Assistant = true
+	h12 := testAgyConn(2, "", "")
+	h12.pid = os.Getppid()
+	h12.attestedPIDs = map[string]attestedWorker{"agy-r10-w1": {pid: os.Getpid()}}
+	h12.assistantPIDs = map[string]int{"agy-r10-w1": os.Getpid()}
 	p12Node.runtimes.mu.Lock()
 	p12Node.runtimes.conns[2] = h12
 	p12Node.runtimes.mu.Unlock()
@@ -1601,14 +1588,9 @@ func TestGuestRuntimeGuardsRound10Regressions(t *testing.T) {
 	p12bNode, _ := runtimeNode(t)
 	p12bNode.state.revokeGuest("agy-r10-guest-a", guestMeeting)
 	p12bNode.state.put("agy-r10-owner-b", sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: filepath.Join(home, ".persona", "assistant")})
-	h12b := &runtimeConn{
-		serial:        3,
-		ready:         true,
-		pid:           os.Getppid(),
-		hello:         runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-		assistantPIDs: map[string]int{"agy-r10-guest-a": os.Getpid()},
-	}
-	h12b.hello.Caps.Assistant = true
+	h12b := testAgyConn(3, "", "")
+	h12b.pid = os.Getppid()
+	h12b.assistantPIDs = map[string]int{"agy-r10-guest-a": os.Getpid()}
 	p12bNode.runtimes.mu.Lock()
 	p12bNode.runtimes.conns[3] = h12b
 	p12bNode.runtimes.mu.Unlock()
@@ -1626,14 +1608,9 @@ func TestGuestRuntimeGuardsRound10Regressions(t *testing.T) {
 	// bindAttestedAssistantWorkerWithEpoch replacing a session's worker PID preserves the previous live PID in closedWorkers.
 	p12cNode, _ := runtimeNode(t)
 	p12cNode.state.revokeGuest("agy-r10-swap", guestMeeting)
-	h12c := &runtimeConn{
-		serial:       4,
-		ready:        true,
-		pid:          os.Getppid(),
-		hello:        runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-		attestedPIDs: map[string]attestedWorker{"agy-r10-swap": {pid: os.Getpid()}},
-	}
-	h12c.hello.Caps.Assistant = true
+	h12c := testAgyConn(4, "", "")
+	h12c.pid = os.Getppid()
+	h12c.attestedPIDs = map[string]attestedWorker{"agy-r10-swap": {pid: os.Getpid()}}
 	p12cNode.runtimes.mu.Lock()
 	p12cNode.runtimes.conns[4] = h12c
 	p12cNode.runtimes.mu.Unlock()
@@ -1699,20 +1676,14 @@ func TestGuestRuntimeGuardsRound11Regressions(t *testing.T) {
 		const sid = "agy-r11-inbox-to-owner"
 		ownerCwd := filepath.Join(n.home, ".persona", "assistant")
 		n.state.put(sid, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: ownerCwd})
-		h := &runtimeConn{
-			serial: 1,
-			ready:  true,
-			pid:    os.Getppid(),
-			hello:  runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-			attestedPIDs: map[string]attestedWorker{
-				sid: {pid: os.Getpid()},
-			},
-			assistantPIDs: map[string]int{sid: os.Getpid()},
-		}
+		h := n.runtimes.add(nil)
+		h.mu.Lock()
+		h.ready, h.pid = true, os.Getppid()
+		h.hello = runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}
 		h.hello.Caps.Assistant = true
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = h
-		n.runtimes.mu.Unlock()
+		h.attestedPIDs = map[string]attestedWorker{sid: {pid: os.Getpid()}}
+		h.assistantPIDs = map[string]int{sid: os.Getpid()}
+		h.mu.Unlock()
 		n.runtimes.setSessions(h, []proto.Session{{SessionID: sid, Cwd: ownerCwd}})
 
 		// Revoke worker via clearAttestedWorkerPID (late TOCTOU rollback).
@@ -1735,6 +1706,12 @@ func TestGuestRuntimeGuardsRound11Regressions(t *testing.T) {
 		if err := n.runtimes.bindAttestedAssistantWorkerWithEpoch(h, sid, os.Getpid(), false, false, 0); err == nil {
 			t.Fatal("bindAttestedAssistantWorkerWithEpoch resurrected revoked worker")
 		}
+		n.mu.Lock()
+		n.spare = &assistantProc{id: sid, cwd: ownerCwd, cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getppid()}}}
+		n.mu.Unlock()
+		if n.mcpCallerCwdIn([]int{os.Getppid()}, sid) != ownerCwd || n.mcpCallerCwdIn([]int{os.Getpid(), os.Getppid()}, sid) != "" {
+			t.Fatal("revoked worker must block a verified outer directory for the same session")
+		}
 	})
 
 	// P1-2: registry-level closedWorkers survives clearAssistantPIDs, registerHello, remove + same-PID reconnect,
@@ -1747,17 +1724,10 @@ func TestGuestRuntimeGuardsRound11Regressions(t *testing.T) {
 		n.state.revokeGuest(guestID, guestMeeting)
 		n.state.put(ownerID, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: ownerCwd})
 
-		h1 := &runtimeConn{
-			serial:        1,
-			ready:         true,
-			pid:           os.Getppid(),
-			hello:         runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: "inst-1"},
-			assistantPIDs: map[string]int{guestID: os.Getpid()},
-		}
-		h1.hello.Caps.Assistant = true
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = h1
-		n.runtimes.mu.Unlock()
+		h1 := testAgyConn(1, "inst-1", "")
+		h1.pid = os.Getppid()
+		h1.assistantPIDs = map[string]int{guestID: os.Getpid()}
+		attachTestConns(n, h1)
 
 		// clearAssistantPIDs (hub detach/reconnect) must retain live worker in closedWorkers.
 		n.runtimes.clearAssistantPIDs()
@@ -1770,16 +1740,9 @@ func TestGuestRuntimeGuardsRound11Regressions(t *testing.T) {
 
 		// remove(h1) + same-PID reconnect h2 must STILL block guest worker from impersonating Owner Assistant!
 		n.runtimes.remove(h1)
-		h2 := &runtimeConn{
-			serial: 2,
-			ready:  true,
-			pid:    os.Getppid(),
-			hello:  runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: "inst-1"},
-		}
-		h2.hello.Caps.Assistant = true
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[2] = h2
-		n.runtimes.mu.Unlock()
+		h2 := testAgyConn(2, "inst-1", "")
+		h2.pid = os.Getppid()
+		attachTestConns(n, h2)
 		n.runtimes.setSessions(h2, []proto.Session{{SessionID: ownerID, Cwd: ownerCwd}})
 		if gotID, _, ok := n.mcpAssistantOf(os.Getpid(), nil, parentPID, ownerID); ok || gotID != "" {
 			t.Fatalf("after companion reconnect, closed guest worker impersonated owner in mcpAssistantOf: (%q, %v)", gotID, ok)
@@ -1792,18 +1755,11 @@ func TestGuestRuntimeGuardsRound11Regressions(t *testing.T) {
 		n2, _ := runtimeNode(t)
 		const inboxID = "agy-r11-demoted"
 		n2.state.put(inboxID, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: ownerCwd})
-		hd := &runtimeConn{
-			serial:        1,
-			ready:         true,
-			pid:           os.Getppid(),
-			hello:         runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-			attestedPIDs:  map[string]attestedWorker{inboxID: {pid: os.Getpid()}},
-			assistantPIDs: map[string]int{inboxID: os.Getpid()},
-		}
-		hd.hello.Caps.Assistant = true
-		n2.runtimes.mu.Lock()
-		n2.runtimes.conns[1] = hd
-		n2.runtimes.mu.Unlock()
+		hd := testAgyConn(1, "", "")
+		hd.pid = os.Getppid()
+		hd.attestedPIDs = map[string]attestedWorker{inboxID: {pid: os.Getpid()}}
+		hd.assistantPIDs = map[string]int{inboxID: os.Getpid()}
+		attachTestConns(n2, hd)
 		n2.runtimes.setSessions(hd, []proto.Session{{SessionID: inboxID, Cwd: ownerCwd}})
 		n2.runtimes.demoteAttestedWorker(hd, inboxID)
 		if gotID, _, ok := n2.mcpAssistantOf(os.Getpid(), nil, parentPID, inboxID); ok || gotID != "" {
@@ -1822,19 +1778,9 @@ func TestGuestRuntimeGuardsRound11Regressions(t *testing.T) {
 		n.runtimeHost.agy().mu.Lock()
 		n.runtimeHost.agy().instance = "inst-r13"
 		n.runtimeHost.agy().mu.Unlock()
-		h := &runtimeConn{
-			serial:     1,
-			ready:      true,
-			builtinAgy: true,
-			pid:        os.Getppid(),
-			hello:      runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: "inst-r13"},
-		}
-		h.hello.Caps.Assistant = true
-		h.hello.Caps.InboxPolicy = true
-		h.hello.Caps.GuestIsolation = true
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = h
-		n.runtimes.mu.Unlock()
+		h := testAgyConn(1, "inst-r13", "builtin inbox guest")
+		h.pid = os.Getppid()
+		attachTestConns(n, h)
 
 		// setProvisionalGuestRoom must refuse writing a provisional room for a revoked guest.
 		const revRoom = "agy-r11-rev-room"
@@ -1873,52 +1819,14 @@ func TestGuestRuntimeGuardsRound11Regressions(t *testing.T) {
 	t.Run("P1-4 launcher and secret endpoints refuse guest and closed runtime workers", func(t *testing.T) {
 		n, _ := runtimeNode(t)
 		const guestID = "agy-r11-sock-guest"
-		n.state.put(guestID, sessionState{
-			Launcher:         agyAgent,
-			RuntimeAssistant: true,
-			Guest:            []string{"meeting_say"},
-			GuestKind:        guestMeeting,
-			Cwd:              filepath.Join(n.home, ".persona", "guest"),
-		})
-		h := &runtimeConn{
-			serial:        1,
-			ready:         true,
-			pid:           os.Getppid(),
-			hello:         runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-			attestedPIDs:  map[string]attestedWorker{guestID: {pid: os.Getpid()}},
-			assistantPIDs: map[string]int{guestID: os.Getpid()},
-		}
-		h.hello.Caps.Assistant = true
-		h.hello.Caps.GuestIsolation = true
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = h
-		n.runtimes.mu.Unlock()
+		n.state.put(guestID, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: guestMeeting, Cwd: filepath.Join(n.home, ".persona", "guest")})
+		h := testAgyConn(1, "", "guest")
+		h.pid = os.Getppid()
+		h.attestedPIDs = map[string]attestedWorker{guestID: {pid: os.Getpid()}}
+		h.assistantPIDs = map[string]int{guestID: os.Getpid()}
+		attachTestConns(n, h)
 
-		sockDir, err := os.MkdirTemp("/tmp", "pr11-")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-		sockPath := filepath.Join(sockDir, "n.sock")
-		ln, err := net.Listen("unix", sockPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		srvDone := make(chan struct{})
-		defer func() {
-			_ = ln.Close()
-			<-srvDone
-		}()
-		go func() {
-			defer close(srvDone)
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				go n.serveSock(context.Background(), conn)
-			}
-		}()
+		sockPath := serveTestSock(t, n)
 
 		for _, kind := range []string{"launcher.env", "launcher.pi", "secret.env"} {
 			c, err := net.Dial("unix", sockPath)
@@ -2129,20 +2037,9 @@ func TestGuestRuntimeGuardsRound12Regressions(t *testing.T) {
 	// attestSessionOrigin transition !found rolls back if session was revoked.
 	t.Run("P1-4 consumed attestation abort on release and transition rollback", func(t *testing.T) {
 		n, _ := runtimeNode(t)
-		h := &runtimeConn{
-			serial:     1,
-			ready:      true,
-			builtinAgy: true,
-			pid:        os.Getppid(),
-			procID:     osproc.Identify(os.Getppid()),
-			hello:      runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-		}
-		h.hello.Caps.Assistant = true
-		h.hello.Caps.InboxPolicy = true
-		h.hello.Caps.GuestIsolation = true
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = h
-		n.runtimes.mu.Unlock()
+		h := testAgyConn(1, "", "builtin inbox guest")
+		h.pid, h.procID = os.Getppid(), osproc.Identify(os.Getppid())
+		attachTestConns(n, h)
 
 		// Consumed guest start released with error must set aborted=true.
 		recG := n.runtimes.beginGuestStart(h, "tok-r12-g", guestMeeting, []string{"meeting_say"}, agyAgent, filepath.Join(n.home, ".persona", "guest"), "", "agy-r12-g1")
@@ -2171,42 +2068,15 @@ func TestGuestRuntimeGuardsRound12Regressions(t *testing.T) {
 		const inboxID = "agy-r12-revoked-inbox"
 		ownerCwd := filepath.Join(n.home, ".persona", "assistant")
 		n.state.put(inboxID, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: ownerCwd})
-		h := &runtimeConn{
-			serial:        1,
-			ready:         true,
-			pid:           os.Getppid(),
-			procID:        osproc.Identify(os.Getppid()),
-			hello:         runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-			attestedPIDs:  map[string]attestedWorker{inboxID: {pid: os.Getpid(), procID: osproc.Identify(os.Getpid())}},
-			assistantPIDs: map[string]int{inboxID: os.Getpid()},
-		}
-		h.hello.Caps.Assistant = true
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = h
-		n.runtimes.mu.Unlock()
+		h := testAgyConn(1, "", "")
+		h.pid, h.procID = os.Getppid(), osproc.Identify(os.Getppid())
+		h.attestedPIDs = map[string]attestedWorker{inboxID: {pid: os.Getpid(), procID: osproc.Identify(os.Getpid())}}
+		h.assistantPIDs = map[string]int{inboxID: os.Getpid()}
+		attachTestConns(n, h)
 		// Revoke non-guest worker (guestCaller=false, closedRuntimeWorkerCaller=true).
 		n.runtimes.demoteAttestedWorker(h, inboxID)
 
-		sockDir, err := os.MkdirTemp("/tmp", "pr12-")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-		sockPath := filepath.Join(sockDir, "n.sock")
-		ln, err := net.Listen("unix", sockPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ln.Close()
-		go func() {
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				go n.serveSock(context.Background(), conn)
-			}
-		}()
+		sockPath := serveTestSock(t, n)
 
 		send := func(payload string) map[string]any {
 			t.Helper()
@@ -2231,7 +2101,7 @@ func TestGuestRuntimeGuardsRound12Regressions(t *testing.T) {
 			"notify",
 			"direction.create",
 			"direction.progress",
-			"conversation.quiet_send",
+			"conversation.quiet_send", "conversation.daemon_alert",
 			"direction.file",
 			"direction.filing",
 			"decision.raise",
@@ -2269,18 +2139,8 @@ func TestGuestRuntimeGuardsRound13Regressions(t *testing.T) {
 		const ownerID = "agy-r13-p1-1-owner"
 		ownerCwd := filepath.Join(n.home, ".persona", "assistant")
 		guestCwd := filepath.Join(n.home, ".persona", "guest")
-		n.state.put(guestID, sessionState{
-			Launcher:         agyAgent,
-			RuntimeAssistant: true,
-			Guest:            []string{"meeting_say"},
-			GuestKind:        guestMeeting,
-			Cwd:              guestCwd,
-		})
-		n.state.put(ownerID, sessionState{
-			Launcher:         agyAgent,
-			RuntimeAssistant: true,
-			Cwd:              ownerCwd,
-		})
+		n.state.put(guestID, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: guestMeeting, Cwd: guestCwd})
+		n.state.put(ownerID, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: ownerCwd})
 
 		// Spawn a real second descendant process so both os.Getpid() and child PID are live descendants of os.Getppid().
 		child := exec.Command("sleep", "30")
@@ -2297,28 +2157,12 @@ func TestGuestRuntimeGuardsRound13Regressions(t *testing.T) {
 		n.runtimeHost.agy().mu.Lock()
 		n.runtimeHost.agy().instance = "inst-r13"
 		n.runtimeHost.agy().mu.Unlock()
-		h := &runtimeConn{
-			serial:     1,
-			ready:      true,
-			builtinAgy: true,
-			pid:        os.Getppid(),
-			hello:      runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: "inst-r13"},
-			attestedPIDs: map[string]attestedWorker{
-				guestID: {pid: w1, procID: osproc.Identify(w1)},
-			},
-			assistantPIDs: map[string]int{
-				guestID: w2,
-			},
-			assistantProcIDs: map[string]osproc.ProcIdentity{
-				guestID: osproc.Identify(w2),
-			},
-		}
-		h.hello.Caps.Assistant = true
-		h.hello.Caps.AssistantEnvironment = true
-		h.hello.Caps.GuestIsolation = true
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = h
-		n.runtimes.mu.Unlock()
+		h := testAgyConn(1, "inst-r13", "builtin env guest")
+		h.pid = os.Getppid()
+		h.attestedPIDs = map[string]attestedWorker{guestID: {pid: w1, procID: osproc.Identify(w1)}}
+		h.assistantPIDs = map[string]int{guestID: w2}
+		h.assistantProcIDs = map[string]osproc.ProcIdentity{guestID: osproc.Identify(w2)}
+		attachTestConns(n, h)
 		n.runtimes.setSessions(h, []proto.Session{
 			{SessionID: guestID, Cwd: guestCwd},
 			{SessionID: ownerID, Cwd: ownerCwd},
@@ -2341,20 +2185,9 @@ func TestGuestRuntimeGuardsRound13Regressions(t *testing.T) {
 		// and a stale runtime.assistant_pids reporting w1 must NOT un-close w1 or overwrite h2.attestedPIDs[guestID]=w2.
 		n.runtimes.drainWorkersToClosed(h)
 		n.runtimes.remove(h)
-		h2 := &runtimeConn{
-			serial:     2,
-			ready:      true,
-			builtinAgy: true,
-			pid:        os.Getppid(),
-			procID:     osproc.Identify(os.Getppid()),
-			hello:      runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: "inst-r13"},
-		}
-		h2.hello.Caps.Assistant = true
-		h2.hello.Caps.AssistantEnvironment = true
-		h2.hello.Caps.GuestIsolation = true
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[2] = h2
-		n.runtimes.mu.Unlock()
+		h2 := testAgyConn(2, "inst-r13", "builtin env guest")
+		h2.pid, h2.procID = os.Getppid(), osproc.Identify(os.Getppid())
+		attachTestConns(n, h2)
 		if err := n.runtimes.bindAttestedAssistantWorkerChecked(h2, guestID, w2, false, false, 0, nil); err != nil {
 			t.Fatalf("bindAttestedAssistantWorkerChecked(w2): %v", err)
 		}
@@ -2378,30 +2211,14 @@ func TestGuestRuntimeGuardsRound13Regressions(t *testing.T) {
 	t.Run("P1-2 hard revocations propagate across same-PID reconnect", func(t *testing.T) {
 		n, _ := runtimeNode(t)
 		const sid = "agy-r13-p1-2-sess"
-		h1 := &runtimeConn{
-			serial: 1,
-			ready:  true,
-			pid:    os.Getppid(),
-			procID: osproc.Identify(os.Getppid()),
-			hello:  runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-		}
-		h1.hello.Caps.Assistant = true
-		h2 := &runtimeConn{
-			serial: 2,
-			ready:  true,
-			pid:    os.Getppid(),
-			procID: osproc.Identify(os.Getppid()),
-			hello:  runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-			attestedPIDs: map[string]attestedWorker{
-				sid: {pid: os.Getpid(), procID: osproc.Identify(os.Getpid())},
-			},
-			assistantPIDs:    map[string]int{sid: os.Getpid()},
-			assistantProcIDs: map[string]osproc.ProcIdentity{sid: osproc.Identify(os.Getpid())},
-		}
-		h2.hello.Caps.Assistant = true
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[2] = h2
-		n.runtimes.mu.Unlock()
+		h1 := testAgyConn(1, "", "")
+		h1.pid, h1.procID = os.Getppid(), osproc.Identify(os.Getppid())
+		h2 := testAgyConn(2, "", "")
+		h2.pid, h2.procID = os.Getppid(), osproc.Identify(os.Getppid())
+		h2.attestedPIDs = map[string]attestedWorker{sid: {pid: os.Getpid(), procID: osproc.Identify(os.Getpid())}}
+		h2.assistantPIDs = map[string]int{sid: os.Getpid()}
+		h2.assistantProcIDs = map[string]osproc.ProcIdentity{sid: osproc.Identify(os.Getpid())}
+		attachTestConns(n, h2)
 
 		// Calling demoteAttestedWorker on stale h1 must revoke sid's worker on reconnected h2 too!
 		n.runtimes.demoteAttestedWorker(h1, sid)
@@ -2418,20 +2235,12 @@ func TestGuestRuntimeGuardsRound13Regressions(t *testing.T) {
 		// Same for clearAttestedWorkerPID(h1, sid, pid) when worker migrated onto h2.
 		n2, _ := runtimeNode(t)
 		h2a := &runtimeConn{serial: 1, ready: true, pid: os.Getppid(), procID: osproc.Identify(os.Getppid()), hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}}
-		h2b := &runtimeConn{
-			serial:           2,
-			ready:            true,
-			pid:              os.Getppid(),
-			procID:           osproc.Identify(os.Getppid()),
-			hello:            runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-			attestedPIDs:     map[string]attestedWorker{sid: {pid: os.Getpid(), procID: osproc.Identify(os.Getpid())}},
-			assistantPIDs:    map[string]int{sid: os.Getpid()},
-			assistantProcIDs: map[string]osproc.ProcIdentity{sid: osproc.Identify(os.Getpid())},
-		}
-		h2b.hello.Caps.Assistant = true
-		n2.runtimes.mu.Lock()
-		n2.runtimes.conns[2] = h2b
-		n2.runtimes.mu.Unlock()
+		h2b := testAgyConn(2, "", "")
+		h2b.pid, h2b.procID = os.Getppid(), osproc.Identify(os.Getppid())
+		h2b.attestedPIDs = map[string]attestedWorker{sid: {pid: os.Getpid(), procID: osproc.Identify(os.Getpid())}}
+		h2b.assistantPIDs = map[string]int{sid: os.Getpid()}
+		h2b.assistantProcIDs = map[string]osproc.ProcIdentity{sid: osproc.Identify(os.Getpid())}
+		attachTestConns(n2, h2b)
 		n2.runtimes.clearAttestedWorkerPID(h2a, sid, os.Getpid())
 		if ws := n2.runtimes.assistantWorkers(); len(ws) != 0 {
 			t.Fatalf("clearAttestedWorkerPID(h2a) missed worker on reconnected h2b: %+v", ws)
@@ -2444,28 +2253,10 @@ func TestGuestRuntimeGuardsRound13Regressions(t *testing.T) {
 		n.runtimeHost = nil
 		const guestID = "agy-r13-p1-3-existing"
 		guestCwd := filepath.Join(n.home, ".persona", "guest")
-		n.state.put(guestID, sessionState{
-			Launcher:         agyAgent,
-			RuntimeAssistant: true,
-			Guest:            []string{"meeting_say"},
-			GuestKind:        guestMeeting,
-			GuestRoomID:      "room-keep-alive",
-			Cwd:              guestCwd,
-		})
-		h := &runtimeConn{
-			serial:     1,
-			ready:      true,
-			builtinAgy: true,
-			pid:        os.Getppid(),
-			procID:     osproc.Identify(os.Getppid()),
-			hello:      runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-		}
-		h.hello.Caps.Assistant = true
-		h.hello.Caps.AssistantEnvironment = true
-		h.hello.Caps.GuestIsolation = true
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = h
-		n.runtimes.mu.Unlock()
+		n.state.put(guestID, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: guestMeeting, GuestRoomID: "room-keep-alive", Cwd: guestCwd})
+		h := testAgyConn(1, "", "builtin env guest")
+		h.pid, h.procID = os.Getppid(), osproc.Identify(os.Getppid())
+		attachTestConns(n, h)
 		rh := &RuntimeHost{reg: n.runtimes}
 		rh.hub.Bind(n)
 
@@ -2515,28 +2306,12 @@ func TestGuestRuntimeGuardsRound14Regressions(t *testing.T) {
 		n, _ := runtimeNode(t)
 		guestID := "agy-r14-room-1"
 		guestCwd := filepath.Join(n.home, ".persona", "guest-meeting", "r14-room-1")
-		n.state.put(guestID, sessionState{
-			Cwd:              guestCwd,
-			Launcher:         "runtime",
-			RuntimeAssistant: true,
-			Guest:            []string{"meeting_say"},
-			GuestKind:        guestMeeting,
-			GuestRoomID:      "room-r14-1",
-		})
+		n.state.put(guestID, sessionState{Cwd: guestCwd, Launcher: "runtime", RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: guestMeeting, GuestRoomID: "room-r14-1"})
 		n.runtimeHost.agy().mu.Lock()
 		n.runtimeHost.agy().instance = "inst-r14"
 		n.runtimeHost.agy().mu.Unlock()
-		h1 := &runtimeConn{
-			serial:     1,
-			ready:      true,
-			builtinAgy: true,
-			pid:        os.Getppid(),
-			procID:     osproc.Identify(os.Getppid()),
-			hello:      runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: "inst-r14"},
-		}
-		h1.hello.Caps.Assistant = true
-		h1.hello.Caps.AssistantEnvironment = true
-		h1.hello.Caps.GuestIsolation = true
+		h1 := testAgyConn(1, "inst-r14", "builtin env guest")
+		h1.pid, h1.procID = os.Getppid(), osproc.Identify(os.Getppid())
 
 		h2NonGuest := &runtimeConn{
 			serial: 2,
@@ -2548,17 +2323,8 @@ func TestGuestRuntimeGuardsRound14Regressions(t *testing.T) {
 		h2NonGuest.hello.Caps.Assistant = true
 		h2NonGuest.hello.Caps.AssistantEnvironment = true
 
-		h3GuestCapable := &runtimeConn{
-			serial:     3,
-			ready:      true,
-			builtinAgy: true,
-			pid:        os.Getppid(),
-			procID:     osproc.Identify(os.Getppid()),
-			hello:      runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-		}
-		h3GuestCapable.hello.Caps.Assistant = true
-		h3GuestCapable.hello.Caps.AssistantEnvironment = true
-		h3GuestCapable.hello.Caps.GuestIsolation = true
+		h3GuestCapable := testAgyConn(3, "", "builtin env guest")
+		h3GuestCapable.pid, h3GuestCapable.procID = os.Getppid(), osproc.Identify(os.Getppid())
 
 		n.runtimes.mu.Lock()
 		n.runtimes.conns[1] = h1
@@ -2588,10 +2354,7 @@ func TestGuestRuntimeGuardsRound14Regressions(t *testing.T) {
 		}
 		// Non-runtime session ID must also be rejected on guest fallback.
 		claudeGuestID := "11111111-2222-3333-4444-555555555555"
-		n.state.put(claudeGuestID, sessionState{
-			Guest:     []string{"meeting_say"},
-			GuestKind: guestMeeting,
-		})
+		n.state.put(claudeGuestID, sessionState{Guest: []string{"meeting_say"}, GuestKind: guestMeeting})
 		if n.runtimeWorkerBoundToSession(h1, claudeGuestID) {
 			t.Fatal("runtimeWorkerBoundToSession matched non-runtime Claude guest UUID")
 		}
@@ -2610,30 +2373,15 @@ func TestGuestRuntimeGuardsRound14Regressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		roomID := "agy-r14-del-room"
-		h := &runtimeConn{
-			serial:     1,
-			ready:      true,
-			builtinAgy: true,
-			pid:        os.Getppid(),
-			procID:     osproc.Identify(os.Getppid()),
-			hello:      runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-		}
-		h.hello.Caps.Assistant = true
-		h.hello.Caps.GuestIsolation = true
+		h := testAgyConn(1, "", "builtin guest")
+		h.pid, h.procID = os.Getppid(), osproc.Identify(os.Getppid())
 		n.runtimes.mu.Lock()
 		n.runtimes.conns[1] = h
 		n.runtimes.owner[roomID] = h
 		n.runtimes.known[roomID] = knownSession{runtime: h.hello.Runtime, at: time.Now()}
 		n.runtimes.mu.Unlock()
 
-		n.state.put(roomID, sessionState{
-			Cwd:              roomDir,
-			Launcher:         "runtime",
-			RuntimeAssistant: true,
-			Guest:            []string{"meeting_say"},
-			GuestKind:        guestMeeting,
-			GuestRoomID:      "room-del-1",
-		})
+		n.state.put(roomID, sessionState{Cwd: roomDir, Launcher: "runtime", RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: guestMeeting, GuestRoomID: "room-del-1"})
 
 		delParams, _ := json.Marshal(map[string]string{"dir": roomRel, "session_id": roomID})
 		if _, err := n.assistantGuestDelete(delParams); err != nil {
@@ -2671,14 +2419,7 @@ func TestGuestRuntimeGuardsRound14Regressions(t *testing.T) {
 		n.runtimes.owner[escID] = h
 		n.runtimes.known[escID] = knownSession{runtime: h.hello.Runtime, at: time.Now()}
 		n.runtimes.mu.Unlock()
-		n.state.put(escID, sessionState{
-			Cwd:              escDir,
-			Launcher:         "runtime",
-			RuntimeAssistant: true,
-			Guest:            []string{"meeting_say"},
-			GuestKind:        guestMeeting,
-			GuestRoomID:      "room-esc-1",
-		})
+		n.state.put(escID, sessionState{Cwd: escDir, Launcher: "runtime", RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: guestMeeting, GuestRoomID: "room-esc-1"})
 		// Mode escalation revokes guest in-process before sweep calls assistant.guest_delete.
 		n.state.revokeGuest(escID, guestMeeting)
 		escParams, _ := json.Marshal(map[string]string{"dir": escRel, "session_id": escID})
@@ -2702,41 +2443,16 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		guestID := "agy-r15-room-1"
-		n.state.put(guestID, sessionState{
-			Cwd:              roomDir,
-			Launcher:         agyAgent,
-			RuntimeAssistant: true,
-			Guest:            []string{"meeting_say"},
-			GuestKind:        guestMeeting,
-			GuestRoomID:      "room-r15-1",
-		})
+		n.state.put(guestID, sessionState{Cwd: roomDir, Launcher: agyAgent, RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: guestMeeting, GuestRoomID: "room-r15-1"})
 
 		n.runtimeHost.agy().mu.Lock()
 		n.runtimeHost.agy().instance = "inst-r15-1"
 		n.runtimeHost.agy().mu.Unlock()
-		hBuiltin := &runtimeConn{
-			serial:     1,
-			ready:      true,
-			builtinAgy: true,
-			pid:        os.Getppid(),
-			procID:     osproc.Identify(os.Getppid()),
-			hello:      runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: "inst-r15-1"},
-		}
-		hBuiltin.hello.Caps.Assistant = true
-		hBuiltin.hello.Caps.AssistantEnvironment = true
-		hBuiltin.hello.Caps.GuestIsolation = true
+		hBuiltin := testAgyConn(1, "inst-r15-1", "builtin env guest")
+		hBuiltin.pid, hBuiltin.procID = os.Getppid(), osproc.Identify(os.Getppid())
 
-		hExt := &runtimeConn{
-			serial:     2,
-			ready:      true,
-			builtinAgy: false,
-			pid:        os.Getppid(),
-			procID:     osproc.Identify(os.Getppid()),
-			hello:      runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-		}
-		hExt.hello.Caps.Assistant = true
-		hExt.hello.Caps.AssistantEnvironment = true
-		hExt.hello.Caps.GuestIsolation = true
+		hExt := testAgyConn(2, "", "env guest")
+		hExt.pid, hExt.procID = os.Getppid(), osproc.Identify(os.Getppid())
 
 		hOther := &runtimeConn{
 			serial: 3,
@@ -2771,9 +2487,7 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 
 		// External agy companion takeover: hBuiltin disconnects, hExt connects under agyRuntimeID and inherits owns().
 		n.runtimes.remove(hBuiltin)
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[2] = hExt
-		n.runtimes.mu.Unlock()
+		attachTestConns(n, hExt)
 		if !n.runtimes.owns(hExt, guestID) {
 			t.Fatal("precondition: expected external agy hExt to inherit owns() via b.known")
 		}
@@ -2789,9 +2503,7 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 
 		// Second local caps.assistant runtime listing guestID: owns(hOther, guestID) becomes true,
 		// yet all 3 helpers must still refuse because runtimeSupportsGuest(hOther) is false.
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[3] = hOther
-		n.runtimes.mu.Unlock()
+		attachTestConns(n, hOther)
 		n.runtimes.setSessions(hOther, []proto.Session{{SessionID: guestID, Cwd: roomDir}})
 		if n.runtimeAssistantChat(hOther, guestID) || n.runtimeWorkerBoundToSession(hOther, guestID) || n.runtimeMayName(hOther, guestID) {
 			t.Fatal("non-guest runtime hOther bypassed guest guard by listing guestID")
@@ -2807,14 +2519,7 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		guestID := "agy-r15-room-2"
-		n.state.put(guestID, sessionState{
-			Cwd:              roomDir,
-			Launcher:         agyAgent,
-			RuntimeAssistant: true,
-			Guest:            []string{"meeting_say"},
-			GuestKind:        guestMeeting,
-			GuestRoomID:      "room-r15-2",
-		})
+		n.state.put(guestID, sessionState{Cwd: roomDir, Launcher: agyAgent, RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: guestMeeting, GuestRoomID: "room-r15-2"})
 		var hubToolCalls int
 		fh.answer = func(method string, _ json.RawMessage) (any, error, bool) {
 			switch method {
@@ -2833,25 +2538,9 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 		n.runtimeHost.agy().instance = "inst-r15-2"
 		n.runtimeHost.agy().mu.Unlock()
 		rh := n.runtimeHost
-		hBuiltin := &runtimeConn{
-			serial:     1,
-			ready:      true,
-			builtinAgy: true,
-			hello:      runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: "inst-r15-2"},
-		}
-		hBuiltin.hello.Caps.Assistant = true
-		hBuiltin.hello.Caps.AssistantEnvironment = true
-		hBuiltin.hello.Caps.GuestIsolation = true
+		hBuiltin := testAgyConn(1, "inst-r15-2", "builtin env guest")
 
-		hExt := &runtimeConn{
-			serial:     2,
-			ready:      true,
-			builtinAgy: false,
-			hello:      runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-		}
-		hExt.hello.Caps.Assistant = true
-		hExt.hello.Caps.AssistantEnvironment = true
-		hExt.hello.Caps.GuestIsolation = true
+		hExt := testAgyConn(2, "", "env guest")
 
 		hOther := &runtimeConn{
 			serial: 3,
@@ -2868,7 +2557,7 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 
 		// Non-owning runtime hOther calling mcp.call with assistant=false and assistant=true must be denied.
 		for _, asst := range []bool{false, true} {
-			resCall, err := rh.request(context.Background(), hOther, "mcp.call", marshalTestJSON(t, map[string]any{
+			resCall, err := rh.request(context.Background(), hOther, "mcp.call", mustHistoryJSON(t, map[string]any{
 				"session_id": guestID,
 				"assistant":  asst,
 				"name":       "meeting_say",
@@ -2877,44 +2566,42 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 			if err != nil {
 				t.Fatalf("mcp.call(hOther, assistant=%v) unexpected err: %v", asst, err)
 			}
-			if !strings.Contains(string(marshalTestJSON(t, resCall)), `"is_error":true`) {
-				t.Fatalf("non-owning runtime hOther (assistant=%v) was allowed to invoke guest tool: %s", asst, string(marshalTestJSON(t, resCall)))
+			if !strings.Contains(string(mustHistoryJSON(t, resCall)), `"is_error":true`) {
+				t.Fatalf("non-owning runtime hOther (assistant=%v) was allowed to invoke guest tool: %s", asst, string(mustHistoryJSON(t, resCall)))
 			}
 		}
 
 		// Owning built-in guest-capable runtime hBuiltin succeeds on mcp.tools and mcp.call.
-		okTools, err := rh.request(context.Background(), hBuiltin, "mcp.tools", marshalTestJSON(t, map[string]any{
+		okTools, err := rh.request(context.Background(), hBuiltin, "mcp.tools", mustHistoryJSON(t, map[string]any{
 			"session_id": guestID,
 			"assistant":  true,
 		}))
-		if err != nil || !strings.Contains(string(marshalTestJSON(t, okTools)), `"meeting_say"`) {
-			t.Fatalf("owning hBuiltin mcp.tools = (%s, %v), want meeting_say", string(marshalTestJSON(t, okTools)), err)
+		if err != nil || !strings.Contains(string(mustHistoryJSON(t, okTools)), `"meeting_say"`) {
+			t.Fatalf("owning hBuiltin mcp.tools = (%s, %v), want meeting_say", string(mustHistoryJSON(t, okTools)), err)
 		}
-		okCall, err := rh.request(context.Background(), hBuiltin, "mcp.call", marshalTestJSON(t, map[string]any{
+		okCall, err := rh.request(context.Background(), hBuiltin, "mcp.call", mustHistoryJSON(t, map[string]any{
 			"session_id": guestID,
 			"assistant":  true,
 			"name":       "meeting_say",
 			"args":       map[string]any{"text": "hi"},
 		}))
-		if err != nil || strings.Contains(string(marshalTestJSON(t, okCall)), `"is_error":true`) || hubToolCalls != 1 {
-			t.Fatalf("owning hBuiltin mcp.call = (%s, %v, calls=%d), want success", string(marshalTestJSON(t, okCall)), err, hubToolCalls)
+		if err != nil || strings.Contains(string(mustHistoryJSON(t, okCall)), `"is_error":true`) || hubToolCalls != 1 {
+			t.Fatalf("owning hBuiltin mcp.call = (%s, %v, calls=%d), want success", string(mustHistoryJSON(t, okCall)), err, hubToolCalls)
 		}
 
 		// External agy takeover: hBuiltin disconnects, hExt connects and owns guestID via b.known,
 		// yet mcp.tools must return empty and mcp.call must deny without reaching hub.
 		n.runtimes.remove(hBuiltin)
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[2] = hExt
-		n.runtimes.mu.Unlock()
-		extTools, err := rh.request(context.Background(), hExt, "mcp.tools", marshalTestJSON(t, map[string]any{
+		attachTestConns(n, hExt)
+		extTools, err := rh.request(context.Background(), hExt, "mcp.tools", mustHistoryJSON(t, map[string]any{
 			"session_id": guestID,
 			"assistant":  true,
 		}))
-		if err != nil || strings.Contains(string(marshalTestJSON(t, extTools)), `"meeting_say"`) {
-			t.Fatalf("external agy hExt mcp.tools leaked guest tools: (%s, %v)", string(marshalTestJSON(t, extTools)), err)
+		if err != nil || strings.Contains(string(mustHistoryJSON(t, extTools)), `"meeting_say"`) {
+			t.Fatalf("external agy hExt mcp.tools leaked guest tools: (%s, %v)", string(mustHistoryJSON(t, extTools)), err)
 		}
 		for _, asst := range []bool{false, true} {
-			extCall, err := rh.request(context.Background(), hExt, "mcp.call", marshalTestJSON(t, map[string]any{
+			extCall, err := rh.request(context.Background(), hExt, "mcp.call", mustHistoryJSON(t, map[string]any{
 				"session_id": guestID,
 				"assistant":  asst,
 				"name":       "meeting_say",
@@ -2923,8 +2610,8 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 			if err != nil {
 				t.Fatalf("external agy hExt mcp.call(assistant=%v) err: %v", asst, err)
 			}
-			if !strings.Contains(string(marshalTestJSON(t, extCall)), `"is_error":true`) {
-				t.Fatalf("external agy hExt (assistant=%v) invoked guest tool: %s", asst, string(marshalTestJSON(t, extCall)))
+			if !strings.Contains(string(mustHistoryJSON(t, extCall)), `"is_error":true`) {
+				t.Fatalf("external agy hExt (assistant=%v) invoked guest tool: %s", asst, string(mustHistoryJSON(t, extCall)))
 			}
 		}
 		if hubToolCalls != 1 {
@@ -2942,9 +2629,7 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 		}
 		roomID := "agy-r15-stale-row"
 		h := &runtimeConn{serial: 1, ready: true, builtinAgy: true, hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}}
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = h
-		n.runtimes.mu.Unlock()
+		attachTestConns(n, h)
 		n.runtimes.setSessions(h, []proto.Session{{SessionID: roomID, Cwd: ""}})
 		n.state.revokeGuestWithCwd(roomID, guestMeeting, roomDir)
 
@@ -2980,47 +2665,17 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 		const guestID = "agy-r16-p11-guest"
 		const roomUUID = "room-r16-p11"
 		roomDir := n.assistantDirOf(filepath.Join(".persona", "guest-meeting", roomUUID))
-		n.state.put(guestID, sessionState{
-			Launcher:         agyAgent,
-			RuntimeAssistant: true,
-			Cwd:              roomDir,
-			Guest:            []string{"meeting_lines"},
-			GuestKind:        guestMeeting,
-			GuestRoomID:      roomUUID,
-		})
-		hBuiltin := &runtimeConn{
-			serial: 1, ready: true, builtinAgy: true,
-			hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: "inst-r16-p11"},
-		}
-		hBuiltin.hello.Caps.Assistant = true
-		hBuiltin.hello.Caps.AssistantEnvironment = true
-		hBuiltin.hello.Caps.GuestIsolation = true
+		n.state.put(guestID, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: roomDir, Guest: []string{"meeting_lines"}, GuestKind: guestMeeting, GuestRoomID: roomUUID})
+		hBuiltin := testAgyConn(1, "inst-r16-p11", "builtin env guest")
 		rh.agy().mu.Lock()
 		rh.agy().instance = "inst-r16-p11"
 		rh.agy().mu.Unlock()
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = hBuiltin
-		n.runtimes.mu.Unlock()
+		attachTestConns(n, hBuiltin)
 		n.runtimes.setSessions(hBuiltin, []proto.Session{{SessionID: guestID, Cwd: roomDir}})
 
 		callSock := func(req map[string]any) map[string]any {
 			t.Helper()
-			a, b := net.Pipe()
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				n.serveSock(context.Background(), a)
-			}()
-			raw, _ := json.Marshal(req)
-			if _, err := b.Write(append(raw, '\n')); err != nil {
-				t.Fatal(err)
-			}
-			line, err := bufio.NewReader(b).ReadBytes('\n')
-			_ = b.Close()
-			<-done
-			if err != nil {
-				t.Fatal(err)
-			}
+			line := askTestSock(t, n, req)
 			var out map[string]any
 			if err := json.Unmarshal(line, &out); err != nil {
 				t.Fatalf("unmarshal %s: %v", line, err)
@@ -3045,31 +2700,7 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 
 		// Downgraded assistant=true from an unrelated local process over Unix socket must also be denied.
 		if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
-			sockDir, err := os.MkdirTemp("/tmp", "pr16-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-			sockPath := filepath.Join(sockDir, "n.sock")
-			ln, err := net.Listen("unix", sockPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			srvDone := make(chan struct{})
-			defer func() {
-				_ = ln.Close()
-				<-srvDone
-			}()
-			go func() {
-				defer close(srvDone)
-				for {
-					conn, err := ln.Accept()
-					if err != nil {
-						return
-					}
-					go n.serveSock(context.Background(), conn)
-				}
-			}()
+			sockPath := serveTestSock(t, n)
 			callUnix := func(req map[string]any) map[string]any {
 				t.Helper()
 				c, err := net.Dial("unix", sockPath)
@@ -3130,14 +2761,7 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 		ownerCwd := filepath.Join(n.home, ".persona", "assistant")
 		roomDir := n.assistantDirOf(filepath.Join(".persona", "guest-meeting", "room-r16-p12"))
 		n.state.put(ownerID, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: ownerCwd})
-		n.state.put(guestID, sessionState{
-			Launcher:         agyAgent,
-			RuntimeAssistant: true,
-			Cwd:              roomDir,
-			Guest:            []string{"meeting_lines"},
-			GuestKind:        guestMeeting,
-			GuestRoomID:      "room-r16-p12",
-		})
+		n.state.put(guestID, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: roomDir, Guest: []string{"meeting_lines"}, GuestKind: guestMeeting, GuestRoomID: "room-r16-p12"})
 
 		const rtPID, workerPID, childPID = 9100, 9101, 9102
 		parent := func(pid int) (int, error) {
@@ -3151,14 +2775,9 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 			}
 		}
 
-		hBuiltin := &runtimeConn{
-			serial: 1, ready: true, builtinAgy: true, pid: rtPID,
-			hello:        runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: "inst-r16-p12"},
-			attestedPIDs: map[string]attestedWorker{guestID: {pid: workerPID}},
-		}
-		hBuiltin.hello.Caps.Assistant = true
-		hBuiltin.hello.Caps.AssistantEnvironment = true
-		hBuiltin.hello.Caps.GuestIsolation = true
+		hBuiltin := testAgyConn(1, "inst-r16-p12", "builtin env guest")
+		hBuiltin.pid = rtPID
+		hBuiltin.attestedPIDs = map[string]attestedWorker{guestID: {pid: workerPID}}
 		hOther := &runtimeConn{
 			serial: 2, ready: true,
 			hello: runtimeHello{Runtime: "other-rt", Agent: "other"},
@@ -3166,10 +2785,7 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 		rh.agy().mu.Lock()
 		rh.agy().instance = "inst-r16-p12"
 		rh.agy().mu.Unlock()
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = hBuiltin
-		n.runtimes.conns[2] = hOther
-		n.runtimes.mu.Unlock()
+		attachTestConns(n, hBuiltin, hOther)
 		n.runtimes.setSessions(hBuiltin, []proto.Session{
 			{SessionID: ownerID, Cwd: ownerCwd},
 			{SessionID: guestID, Cwd: roomDir},
@@ -3216,14 +2832,7 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 		const guestID = "agy-r16-p13-guest"
 		const roomUUID = "room-r16-p13-uuid"
 		roomDir := n.assistantDirOf(filepath.Join(".persona", "guest-meeting", roomUUID))
-		n.state.put(guestID, sessionState{
-			Launcher:         agyAgent,
-			RuntimeAssistant: true,
-			Cwd:              roomDir,
-			Guest:            []string{"meeting_lines"},
-			GuestKind:        guestMeeting,
-			GuestRoomID:      roomUUID,
-		})
+		n.state.put(guestID, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: roomDir, Guest: []string{"meeting_lines"}, GuestKind: guestMeeting, GuestRoomID: roomUUID})
 		// Revoke the guest session (simulating mode escalation / delete / abort).
 		n.state.revokeGuestWithCwd(guestID, guestMeeting, roomDir)
 
@@ -3232,22 +2841,14 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 			t.Fatalf("guestSessionInfo(revoked roomUUID) = (guest=%v, room=%v, tools=%v), want (true, true, nil)", isGuest, isRoom, tools)
 		}
 
-		hBuiltin := &runtimeConn{
-			serial: 1, ready: true, builtinAgy: true,
-			hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: "inst-r16-p13"},
-		}
-		hBuiltin.hello.Caps.Assistant = true
-		hBuiltin.hello.Caps.AssistantEnvironment = true
-		hBuiltin.hello.Caps.GuestIsolation = true
+		hBuiltin := testAgyConn(1, "inst-r16-p13", "builtin env guest")
 		rh.agy().mu.Lock()
 		rh.agy().instance = "inst-r16-p13"
 		rh.agy().mu.Unlock()
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = hBuiltin
-		n.runtimes.mu.Unlock()
+		attachTestConns(n, hBuiltin)
 
 		// runtime.sock mcp.call naming revoked roomUUID must be denied without hitting Hub.
-		resRT, err := rh.request(context.Background(), hBuiltin, "mcp.call", marshalTestJSON(t, map[string]any{
+		resRT, err := rh.request(context.Background(), hBuiltin, "mcp.call", mustHistoryJSON(t, map[string]any{
 			"session_id": roomUUID,
 			"assistant":  false,
 			"name":       "meeting_lines",
@@ -3256,31 +2857,18 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("runtime.sock mcp.call(roomUUID) err: %v", err)
 		}
-		if !strings.Contains(string(marshalTestJSON(t, resRT)), `"is_error":true`) {
-			t.Fatalf("runtime.sock mcp.call(revoked roomUUID) succeeded: %s", string(marshalTestJSON(t, resRT)))
+		if !strings.Contains(string(mustHistoryJSON(t, resRT)), `"is_error":true`) {
+			t.Fatalf("runtime.sock mcp.call(revoked roomUUID) succeeded: %s", string(mustHistoryJSON(t, resRT)))
 		}
 
 		// node.sock mcp.call naming revoked roomUUID must also be denied without hitting Hub.
-		a, b := net.Pipe()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			n.serveSock(context.Background(), a)
-		}()
-		raw, _ := json.Marshal(map[string]any{
+		line := askTestSock(t, n, map[string]any{
 			"kind":       "mcp.call",
 			"session_id": roomUUID,
 			"assistant":  false,
 			"name":       "meeting_lines",
 			"args":       map[string]any{},
 		})
-		_, _ = b.Write(append(raw, '\n'))
-		line, err := bufio.NewReader(b).ReadBytes('\n')
-		_ = b.Close()
-		<-done
-		if err != nil {
-			t.Fatal(err)
-		}
 		if !strings.Contains(string(line), `"is_error":true`) {
 			t.Fatalf("node.sock mcp.call(revoked roomUUID) succeeded: %s", string(line))
 		}
@@ -3289,14 +2877,14 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 		}
 
 		// Unowned non-guest session_id on runtime.sock mcp.call must strip session_id before calling Hub.
-		resUnowned, err := rh.request(context.Background(), hBuiltin, "mcp.call", marshalTestJSON(t, map[string]any{
+		resUnowned, err := rh.request(context.Background(), hBuiltin, "mcp.call", mustHistoryJSON(t, map[string]any{
 			"session_id": "some-unowned-hub-id",
 			"assistant":  false,
 			"name":       "kb_search",
 			"args":       map[string]any{},
 		}))
-		if err != nil || strings.Contains(string(marshalTestJSON(t, resUnowned)), `"is_error":true`) {
-			t.Fatalf("runtime.sock unowned non-guest mcp.call = (%s, %v)", string(marshalTestJSON(t, resUnowned)), err)
+		if err != nil || strings.Contains(string(mustHistoryJSON(t, resUnowned)), `"is_error":true`) {
+			t.Fatalf("runtime.sock unowned non-guest mcp.call = (%s, %v)", string(mustHistoryJSON(t, resUnowned)), err)
 		}
 		if hubCalls != 1 {
 			t.Fatalf("hubCalls = %d, want 1", hubCalls)
@@ -3326,10 +2914,7 @@ func TestGuestRuntimeGuardsRound17Regressions(t *testing.T) {
 		ownerCwd := n.assistantDirOf("owner-r17")
 		roomDir := n.assistantDirOf(filepath.Join(".persona", "guest-meeting", "r17-p11"))
 		n.state.put(ownerID, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: ownerCwd})
-		n.state.put(guestID, sessionState{
-			Launcher: agyAgent, RuntimeAssistant: true, Cwd: roomDir,
-			Guest: []string{"meeting_say"}, GuestKind: guestMeeting, GuestRoomID: "room-r17-p11",
-		})
+		n.state.put(guestID, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: roomDir, Guest: []string{"meeting_say"}, GuestKind: guestMeeting, GuestRoomID: "room-r17-p11"})
 		parent := func(pid int) (int, error) {
 			switch pid {
 			case peerPIDVal:
@@ -3343,25 +2928,14 @@ func TestGuestRuntimeGuardsRound17Regressions(t *testing.T) {
 			}
 		}
 
-		hBuiltin := &runtimeConn{
-			serial: 1, ready: true, builtinAgy: true, pid: rtPID,
-			hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: "inst-r17-p11"},
-			attestedPIDs: map[string]attestedWorker{
-				ownerID: {pid: outerPID},
-				guestID: {pid: innerPID},
-			},
-		}
-		hBuiltin.hello.Caps.Assistant = true
-		hBuiltin.hello.Caps.AssistantEnvironment = true
-		hBuiltin.hello.Caps.GuestIsolation = true
+		hBuiltin := testAgyConn(1, "inst-r17-p11", "builtin env guest")
+		hBuiltin.pid = rtPID
+		hBuiltin.attestedPIDs = map[string]attestedWorker{ownerID: {pid: outerPID}, guestID: {pid: innerPID}}
 		hOther := &runtimeConn{serial: 2, ready: true, hello: runtimeHello{Runtime: "other-rt", Agent: "other"}}
 		rh.agy().mu.Lock()
 		rh.agy().instance = "inst-r17-p11"
 		rh.agy().mu.Unlock()
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = hBuiltin
-		n.runtimes.conns[2] = hOther
-		n.runtimes.mu.Unlock()
+		attachTestConns(n, hBuiltin, hOther)
 		n.runtimes.setSessions(hBuiltin, []proto.Session{
 			{SessionID: ownerID, Cwd: ownerCwd},
 			{SessionID: guestID, Cwd: roomDir},
@@ -3404,19 +2978,9 @@ func TestGuestRuntimeGuardsRound17Regressions(t *testing.T) {
 		n, _ := runtimeNode(t)
 		const guestID = "agy-r17-idle-guest"
 		roomDir := n.assistantDirOf(filepath.Join(".persona", "guest-meeting", "r17-p12"))
-		n.state.put(guestID, sessionState{
-			Launcher: agyAgent, RuntimeAssistant: true, Cwd: roomDir,
-			Guest: []string{"meeting_say"}, GuestKind: guestMeeting, GuestRoomID: "room-r17-p12",
-		})
-		h := &runtimeConn{
-			serial: 1, ready: true, builtinAgy: true,
-			hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: "inst-r17-p12"},
-		}
-		h.hello.Caps.Assistant = true
-		h.hello.Caps.GuestIsolation = true
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = h
-		n.runtimes.mu.Unlock()
+		n.state.put(guestID, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: roomDir, Guest: []string{"meeting_say"}, GuestKind: guestMeeting, GuestRoomID: "room-r17-p12"})
+		h := testAgyConn(1, "inst-r17-p12", "builtin guest")
+		attachTestConns(n, h)
 		row := proto.Session{SessionID: guestID, Cwd: roomDir, Status: proto.StatusIdle, ContextTokens: 999999}
 		n.runtimes.setSessions(h, []proto.Session{row})
 
@@ -3460,23 +3024,12 @@ func TestGuestRuntimeGuardsRound17Regressions(t *testing.T) {
 		const claudeGuestUUID = "11111111-2222-3333-4444-555555555555"
 		const unattestedAgyID = "agy-r17-transcript-borrow"
 		roomDir := n.assistantDirOf(filepath.Join(".persona", "guest-meeting", "r17-p13"))
-		n.state.put(claudeGuestUUID, sessionState{
-			Launcher: "claude", Cwd: roomDir,
-			Guest: []string{"lark_agent_reply", "meeting_say"}, GuestKind: guestMeeting,
-		})
-		hBuiltin := &runtimeConn{
-			serial: 1, ready: true, builtinAgy: true,
-			hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: "inst-r17-p13"},
-		}
-		hBuiltin.hello.Caps.Assistant = true
-		hBuiltin.hello.Caps.AssistantEnvironment = true
-		hBuiltin.hello.Caps.GuestIsolation = true
+		n.state.put(claudeGuestUUID, sessionState{Launcher: "claude", Cwd: roomDir, Guest: []string{"lark_agent_reply", "meeting_say"}, GuestKind: guestMeeting})
+		hBuiltin := testAgyConn(1, "inst-r17-p13", "builtin env guest")
 		rh.agy().mu.Lock()
 		rh.agy().instance = "inst-r17-p13"
 		rh.agy().mu.Unlock()
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = hBuiltin
-		n.runtimes.mu.Unlock()
+		attachTestConns(n, hBuiltin)
 		n.runtimes.setSessions(hBuiltin, []proto.Session{
 			{SessionID: unattestedAgyID, Cwd: roomDir},
 			{SessionID: claudeGuestUUID, Cwd: roomDir},
@@ -3494,17 +3047,17 @@ func TestGuestRuntimeGuardsRound17Regressions(t *testing.T) {
 		if n.runtimeMayName(hBuiltin, claudeGuestUUID) {
 			t.Fatalf("runtimeMayName allowed runtime to claim non-runtime Claude guest UUID %q", claudeGuestUUID)
 		}
-		resCall, err := rh.request(context.Background(), hBuiltin, "mcp.call", marshalTestJSON(t, map[string]any{
+		resCall, err := rh.request(context.Background(), hBuiltin, "mcp.call", mustHistoryJSON(t, map[string]any{
 			"session_id": claudeGuestUUID, "assistant": true, "name": "meeting_say", "args": map[string]any{},
 		}))
-		if err != nil || !strings.Contains(string(marshalTestJSON(t, resCall)), `"is_error":true`) {
-			t.Fatalf("runtime.sock mcp.call(Claude guest UUID) = (%s, %v), want denied", string(marshalTestJSON(t, resCall)), err)
+		if err != nil || !strings.Contains(string(mustHistoryJSON(t, resCall)), `"is_error":true`) {
+			t.Fatalf("runtime.sock mcp.call(Claude guest UUID) = (%s, %v), want denied", string(mustHistoryJSON(t, resCall)), err)
 		}
-		resTools, err := rh.request(context.Background(), hBuiltin, "mcp.tools", marshalTestJSON(t, map[string]any{
+		resTools, err := rh.request(context.Background(), hBuiltin, "mcp.tools", mustHistoryJSON(t, map[string]any{
 			"session_id": claudeGuestUUID, "assistant": true,
 		}))
-		if err != nil || strings.Contains(string(marshalTestJSON(t, resTools)), `"meeting_say"`) {
-			t.Fatalf("runtime.sock mcp.tools(Claude guest UUID) = (%s, %v), want empty", string(marshalTestJSON(t, resTools)), err)
+		if err != nil || strings.Contains(string(mustHistoryJSON(t, resTools)), `"meeting_say"`) {
+			t.Fatalf("runtime.sock mcp.tools(Claude guest UUID) = (%s, %v), want empty", string(mustHistoryJSON(t, resTools)), err)
 		}
 		if hubCalls != 0 {
 			t.Fatalf("hubCalls = %d, want 0", hubCalls)
@@ -3523,10 +3076,7 @@ func TestGuestRuntimeGuardsRound17Regressions(t *testing.T) {
 		const guestID = "agy-r17-p14-guest"
 		const roomUUID = "66666666-7777-8888-9999-aaaaaaaaaaaa"
 		roomDir := n1.assistantDirOf(filepath.Join(".persona", "guest-meeting", roomUUID))
-		n1.state.put(guestID, sessionState{
-			Launcher: agyAgent, RuntimeAssistant: true, Cwd: roomDir,
-			Guest: []string{"meeting_lines"}, GuestKind: guestMeeting, GuestRoomID: roomUUID,
-		})
+		n1.state.put(guestID, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: roomDir, Guest: []string{"meeting_lines"}, GuestKind: guestMeeting, GuestRoomID: roomUUID})
 		n1.state.revokeGuestWithCwd(guestID, guestMeeting, roomDir)
 
 		pv, ok := persisted[guestID]
@@ -3550,22 +3100,9 @@ func TestGuestRuntimeGuardsRound17Regressions(t *testing.T) {
 		if !isGuest || !isRoom || len(tools) != 0 {
 			t.Fatalf("after restart guestSessionInfo(roomUUID) = (guest=%v, room=%v, tools=%v), want (true, true, nil)", isGuest, isRoom, tools)
 		}
-		a, b := net.Pipe()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			n2.serveSock(context.Background(), a)
-		}()
-		raw, _ := json.Marshal(map[string]any{
+		line := askTestSock(t, n2, map[string]any{
 			"kind": "mcp.call", "session_id": roomUUID, "assistant": false, "name": "meeting_lines", "args": map[string]any{},
 		})
-		_, _ = b.Write(append(raw, '\n'))
-		line, err := bufio.NewReader(b).ReadBytes('\n')
-		_ = b.Close()
-		<-done
-		if err != nil {
-			t.Fatal(err)
-		}
 		if !strings.Contains(string(line), `"is_error":true`) || hubCalls != 0 {
 			t.Fatalf("after restart node.sock mcp.call(roomUUID) = %s (hubCalls=%d), want denied without hitting hub", string(line), hubCalls)
 		}
@@ -3614,17 +3151,10 @@ func TestGuestRuntimeGuardsRound18Regressions(t *testing.T) {
 	t.Run("p2_1_idle_compact_fails_closed_before_state_load_and_rejects_guest", func(t *testing.T) {
 		n, _ := runtimeNode(t)
 		const sid = "agy-r18-p21-guest"
-		h := &runtimeConn{
-			serial: 1,
-			ready:  true,
-			peer:   &rpc.Peer{},
-			hello:  runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-		}
-		h.hello.Caps.Assistant = true
+		h := testAgyConn(1, "", "")
+		h.peer = &rpc.Peer{}
 		row := proto.Session{SessionID: sid, Cwd: t.TempDir(), Status: proto.StatusIdle}
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = h
-		n.runtimes.mu.Unlock()
+		attachTestConns(n, h)
 		n.runtimes.setSessions(h, []proto.Session{row})
 		n.stateReady = make(chan struct{}) // state not yet loaded
 		if n.agySessionSafeIdleCheck(h, row, false) {
@@ -3633,12 +3163,50 @@ func TestGuestRuntimeGuardsRound18Regressions(t *testing.T) {
 		close(n.stateReady)
 
 		guestDir := n.assistantDirOf(filepath.Join(".persona", "guest", "ext-r18"))
-		n.state.put(sid, sessionState{
-			Launcher: agyAgent, RuntimeAssistant: true, Cwd: guestDir,
-			Guest: []string{"agent_read"}, GuestKind: "ext",
-		})
+		n.state.put(sid, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: guestDir, Guest: []string{"agent_read"}, GuestKind: "ext"})
 		if n.agySessionSafeIdleCheck(h, row, false) {
 			t.Fatal("agySessionSafeIdleCheck returned true for guest session after state load")
 		}
 	})
+}
+
+// A startup rollback clears the attested worker even when the plugin's close refuses or fails: unlike a user close,
+// the authorization is revoked whatever the owner answers.
+func TestRollbackCloseClearsAuthEvenWhenCloseFails(t *testing.T) {
+	n, _ := runtimeNode(t)
+	nodeSide, compSide := net.Pipe()
+	t.Cleanup(func() { _ = nodeSide.Close(); _ = compSide.Close() })
+	compPeer := rpc.New("comp", compSide)
+	compPeer.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+		if method == "session.close" {
+			return nil, &rpc.Error{Code: "busy", Message: "not now"}
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	nodePeer := rpc.New("node", nodeSide)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = compPeer.Serve(ctx, compSide) }()
+	go func() { _ = nodePeer.Serve(ctx, nodeSide) }()
+
+	h := n.runtimes.add(nodePeer)
+	hello := runtimeHello{Runtime: agyAgent, Agent: agyAgent, Name: "Antigravity"}
+	hello.Caps.Close = true
+	if _, _, err := n.runtimes.registerHello(h, hello, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	const id = "agy-rollback-close-fail"
+	h.mu.Lock()
+	h.attestedPIDs = map[string]attestedWorker{id: {pid: 4242}}
+	h.mu.Unlock()
+
+	if err := n.closeUnattestedRuntimeSession(context.Background(), h, id); err == nil {
+		t.Fatal("want the close error returned")
+	}
+	h.mu.Lock()
+	_, stillBound := h.attestedPIDs[id]
+	h.mu.Unlock()
+	if stillBound {
+		t.Fatal("the rollback must clear the attested worker even when the close fails")
+	}
 }

@@ -4,6 +4,7 @@ import { Motion } from '../design/Motion';
 import { PersonaSectionLabel, PersonaSheetHeader } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
+import { formatCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import {
@@ -56,49 +57,73 @@ export struct TodoDecisionsSection {
   @Local private saving: boolean = false;
   @Local private saveError: string = '';
 
+  private mounted: boolean = false;
   private activeTodoKey: string = '';
+  private activeOwner: ClientModel | undefined = undefined;
+  private visit: number = 0;
   private loadSerial: number = 0;
+  private saveSerial: number = 0;
 
   aboutToAppear(): void {
-    this.syncTodo(true);
+    this.mounted = true;
+    this.syncTodo();
   }
 
-  @Monitor('todo.id', 'todo.manager', 'todo.updatedAt', 'model.connected')
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.activeOwner = undefined;
+    this.visit++;
+    this.loadSerial++;
+    this.saveSerial++;
+    this.loading = false;
+    this.saving = false;
+    this.sheetOpen = false;
+  }
+
+  // Todo rows are snapshots. Refresh a newer revision without throwing away an open editor.
+  @Computed private get decisionRevision(): string { return JSON.stringify([this.todoKey(), this.todo.updatedAt]); }
+
+  @Monitor('model', 'model.profile', 'decisionRevision', 'model.connected')
   todoChanged(): void {
-    this.syncTodo(false);
+    if (this.mounted && this.activeOwner) this.syncTodo();
   }
 
   private todoKey(): string {
     return JSON.stringify([this.model.scope(), this.todo.manager || this.model.profile.manager, this.todo.id]);
   }
 
-  private syncTodo(force: boolean): void {
-    const key = this.todoKey();
-    if (!this.todo.id) {
-      this.activeTodoKey = '';
-      this.all = undefined;
-      this.unsupported = false;
-      this.loadError = '';
-      return;
-    }
-    if (key !== this.activeTodoKey) {
+  private syncTodo(): void {
+    if (!this.mounted) return;
+    const key = this.todo.id ? this.todoKey() : '';
+    if (this.activeOwner !== this.model || key !== this.activeTodoKey) {
+      this.activeOwner = this.model;
       this.activeTodoKey = key;
+      this.visit++;
       this.loadSerial++;
+      this.saveSerial++;
       this.all = undefined;
+      this.loading = false;
+      this.saving = false;
       this.unsupported = false;
       this.loadError = '';
       this.showAll = false;
       this.display = 'first';
       this.sheetOpen = false;
       this.revisingTarget = undefined;
-      this.load().catch(() => undefined);
+      this.questionDraft = '';
+      this.choiceDraft = '';
+      this.reasonDraft = '';
+      this.saveError = '';
+    }
+    if (!this.todo.id) return;
+    if (!this.model.connected && !this.model.demo) {
+      this.loadSerial++;
+      this.saveSerial++;
+      this.loading = false;
+      this.saving = false;
       return;
     }
-    if (force || this.all === undefined) {
-      this.load().catch(() => undefined);
-    } else {
-      this.load().catch(() => undefined);
-    }
+    void this.load();
   }
 
   private is404(err: Object): boolean {
@@ -114,23 +139,29 @@ export struct TodoDecisionsSection {
   }
 
   private async load(): Promise<void> {
+    if (!this.mounted) return;
     const owner = this.model;
     const todoId = this.todo.id;
-    if (!todoId || (!owner.connected && !owner.demo)) return;
+    const serial = ++this.loadSerial;
+    if (!todoId || (!owner.connected && !owner.demo)) {
+      this.loading = false;
+      return;
+    }
     const key = this.todoKey();
     const scope = owner.scope();
     const generation = owner.connectionGeneration();
-    const serial = ++this.loadSerial;
+    const admit = (): boolean =>
+      this.mounted && serial === this.loadSerial && this.model === owner && key === this.todoKey() && owner.owns(generation, scope);
     if (this.all === undefined) this.loading = true;
     this.loadError = '';
     try {
-      const raw = await owner.repo().call(todoDecisionsListPath(todoId, this.managerQuery()));
-      if (serial !== this.loadSerial || key !== this.todoKey() || !owner.owns(generation, scope)) return;
+      const raw = await owner.repo().call(todoDecisionsListPath(todoId, this.managerQuery()), 'GET', {}, '', admit);
+      if (!admit()) return;
       this.all = parseTodoDecisionsResponse(raw);
       this.unsupported = false;
       this.loadError = '';
     } catch (err) {
-      if (serial !== this.loadSerial || key !== this.todoKey() || !owner.owns(generation, scope)) return;
+      if (!admit()) return;
       if (this.is404(err as Object)) {
         this.unsupported = true;
         this.loadError = '';
@@ -199,6 +230,7 @@ export struct TodoDecisionsSection {
   }
 
   private openAddSheet(supersedes?: TodoDecision): void {
+    if (!this.mounted || this.saving) return;
     Haptics.tap();
     this.revisingTarget = supersedes;
     this.questionDraft = supersedes ? supersedes.question : '';
@@ -209,7 +241,7 @@ export struct TodoDecisionsSection {
   }
 
   private async submitDecision(): Promise<void> {
-    if (this.saving) return;
+    if (!this.mounted || this.saving || this.activeOwner !== this.model || this.activeTodoKey !== this.todoKey()) return;
     const payload = buildAddTodoDecisionPayload(
       this.questionDraft,
       this.choiceDraft,
@@ -223,50 +255,59 @@ export struct TodoDecisionsSection {
     const scope = owner.scope();
     const generation = owner.connectionGeneration();
     if (!todoId || (!owner.connected && !owner.demo)) return;
+    const visit = this.visit;
+    const saveSeq = ++this.saveSerial;
+    const revising = this.revisingTarget;
+    const admit = (): boolean =>
+      this.mounted && visit === this.visit && saveSeq === this.saveSerial && this.model === owner && key === this.todoKey() && owner.owns(generation, scope);
     this.saving = true;
     this.saveError = '';
     try {
-      await owner.repo().call(todoDecisionsPostPath(todoId, this.managerQuery()), 'POST', payload);
-      if (key !== this.todoKey() || !owner.owns(generation, scope)) return;
+      await owner.repo().call(todoDecisionsPostPath(todoId, this.managerQuery()), 'POST', payload, '', admit);
+      if (!admit()) return;
       this.display = 'all';
       this.sheetOpen = false;
       Haptics.success();
-      toastCenter.success(tr(this.revisingTarget ? 'todo_decision_revised_toast' : 'todo_decision_recorded_toast'));
+      toastCenter.success(tr(revising ? 'todo_decision_revised_toast' : 'todo_decision_recorded_toast'));
       await this.load();
-      this.onChanged();
+      if (admit()) this.onChanged();
     } catch (_) {
-      if (key !== this.todoKey() || !owner.owns(generation, scope)) return;
+      if (!admit()) return;
       Haptics.error();
       this.saveError = tr('failed');
     } finally {
-      this.saving = false;
+      if (visit === this.visit && saveSeq === this.saveSerial) this.saving = false;
     }
   }
 
   private async markSupersedes(d: TodoDecision, oldId: string): Promise<void> {
-    if (this.saving) return;
+    if (!this.mounted || this.saving || this.activeOwner !== this.model || this.activeTodoKey !== this.todoKey()) return;
     const owner = this.model;
     const todoId = this.todo.id;
     const key = this.todoKey();
     const scope = owner.scope();
     const generation = owner.connectionGeneration();
     if (!todoId || (!owner.connected && !owner.demo)) return;
+    const visit = this.visit;
+    const saveSeq = ++this.saveSerial;
+    const admit = (): boolean =>
+      this.mounted && visit === this.visit && saveSeq === this.saveSerial && this.model === owner && key === this.todoKey() && owner.owns(generation, scope);
     this.saving = true;
     try {
       const body: Record<string, Object> = {};
       body['supersedes_id'] = oldId;
-      await owner.repo().call(todoDecisionPatchPath(todoId, d.id, this.managerQuery()), 'PATCH', body);
-      if (key !== this.todoKey() || !owner.owns(generation, scope)) return;
+      await owner.repo().call(todoDecisionPatchPath(todoId, d.id, this.managerQuery()), 'PATCH', body, '', admit);
+      if (!admit()) return;
       Haptics.success();
       toastCenter.success(tr(oldId ? 'todo_decision_marked_revised' : 'todo_decision_revision_undone'));
       await this.load();
-      this.onChanged();
+      if (admit()) this.onChanged();
     } catch (_) {
-      if (key !== this.todoKey() || !owner.owns(generation, scope)) return;
+      if (!admit()) return;
       Haptics.error();
       toastCenter.error(tr('failed'));
     } finally {
-      this.saving = false;
+      if (visit === this.visit && saveSeq === this.saveSerial) this.saving = false;
     }
   }
 
@@ -636,7 +677,7 @@ export struct TodoDecisionsSection {
                 Button({ type: ButtonType.Normal }) {
                   Text(
                     this.display === 'first'
-                      ? tr('todo_decisions_show_all').replace('{count}', String(this.listed.length))
+                      ? formatCount(tr, 'todo_decisions_show_all_one', 'todo_decisions_show_all', this.listed.length)
                       : tr('todo_decisions_show_first').replace('{count}', String(TODO_DECISIONS_FIRST_COUNT))
                   )
                     .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))

@@ -6,15 +6,18 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// ---- the Feishu chat's records the core and the lark module both name (internal/larkhost, #13404) ----
-//
-// The chat's state (the settings row bots.feishu.state) is the lark module's. These are the parts of it the core still
-// reads or writes while the standing board, the workbench pin and the companion bots are the core's, and what the module asks
-// the core about a chat's target. Field names and JSON tags are the state's own: the stored bytes do not change.
+func init() { Routes = append(Routes, "GET /api/v1/assistant/feishu/companions") }
+
+// The Lark module owns bots.feishu.state. The core uses these chat records for the standing board, workbench pin
+// and companion bots. The module asks the core to resolve chat targets (internal/larkhost, #13404).
+// Field names and JSON tags preserve the existing storage format.
 
 // ChatTarget is where a message of the chat goes: the main conversation (whichever it is when the message is sent),
 // another Persona conversation, or a coding agent.
 type ChatTarget struct {
+	// Task explicitly starts a managed task before its execution session is bound.
+	TaskText  string `json:"task_text,omitempty"`
+	Task      bool   `json:"task,omitempty"`
 	Kind      string `json:"kind"` // ChatMain | ChatPersona | ChatAgent
 	MachineID string `json:"machine_id,omitempty"`
 	SessionID string `json:"session_id,omitempty"`
@@ -141,11 +144,12 @@ type ChatBook interface {
 	SetBoard(ref *ChatBoardRef)
 	Pairing() *string
 	Companions() []CompanionBot
-	SetCompanions(bots []CompanionBot)
+	SetCompanions(bots []CompanionBot) error
 }
 
 // ChatTodo is a to-do bound to a topic of the chat, as the topic's messages are taken for it.
 type ChatTodo struct {
+	Isolated    bool // an explicit task conversation must not fall back to the main conversation
 	ID          string
 	Title       string
 	ThreadTitle string // the topic's title as the to-do keeps it

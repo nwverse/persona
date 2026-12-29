@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -234,6 +235,22 @@ func TestModeChangesRoute(t *testing.T) {
 	if c["kind"] != "set" || c["from"] != "acceptEdits" || c["to"] != "plan" || c["applied"] != "now" || c["device_name"] != "Phone" || c["at"] == nil {
 		t.Errorf("change = %v", c)
 	}
+	if _, added := out["timeline_entries"]; added {
+		t.Fatalf("legacy response gained timeline metadata: %v", out)
+	}
+	st.mu.Lock()
+	st.rows[0].ID = 42
+	st.rows[0].At = time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
+	st.mu.Unlock()
+	code, out = clipCall(t, mux, "GET", "/api/v1/sessions/mac/s1/mode-changes?timeline_meta=1", "", "full")
+	entries, _ := out["timeline_entries"].([]any)
+	if code != http.StatusOK || len(entries) != 1 {
+		t.Fatalf("negotiated response: %d %v", code, out)
+	}
+	entry, _ := entries[0].(map[string]any)
+	if entry["class_id"] != "mode_change" || entry["eligibility"] != "movable" {
+		t.Errorf("timeline entry = %v", entry)
+	}
 	if code, out := clipCall(t, mux, "GET", "/api/v1/sessions/mac/other/mode-changes", "", "full"); code != http.StatusOK || len(out["changes"].([]any)) != 0 {
 		t.Errorf("another session: %d %v", code, out)
 	}
@@ -334,6 +351,29 @@ func TestRuntimeObservedModeIsRecordedWithoutNoise(t *testing.T) {
 	for _, e := range host.events[before:] {
 		if e.Event == event {
 			t.Fatal("the runtime observation was forwarded to the hub")
+		}
+	}
+}
+
+func TestQueuedPermissionAuditKeepsRequestedAndEffectiveModesSeparate(t *testing.T) {
+	d := newTestDevices(t)
+	st := &modeChangesStore{memStore: newMemStore()}
+	d.opts.Store = st
+	m := modesMachine(t, d, func() (any, error) { return map[string]any{"applied": "queued", "permission_mode": "acceptEdits"}, nil })
+	actor := &devicewire.Actor{Kind: "device", DeviceID: "d1"}
+	for i, tc := range []struct{ outcome, reason, kind string }{
+		{proto.ModeRestartDropped, proto.ModeRestartReasonCancelled, db.ModeChangeRestartDropped},
+		{proto.ModeRestartFailed, "", db.ModeChangeRestartFailed},
+		{proto.ModeRestartDone, "", db.ModeChangeRestartDone},
+	} {
+		if err := modesCall(d, `{"session_id":"s1","permission_mode":"default"}`, actor); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(proto.ModeRestartEvent{SessionID: "s1", Mode: "default", Outcome: tc.outcome, Reason: tc.reason})
+		m.onEvent(proto.EventModeRestart, b)
+		rows := st.recorded()[2*i:]
+		if len(rows) != 2 || rows[0].Applied != db.ModeAppliedQueued || rows[0].From != "acceptEdits" || rows[0].To != "default" || rows[0].DeviceID != "d1" || rows[1].Kind != tc.kind || rows[1].Reason != tc.reason {
+			t.Fatalf("audit = %+v", rows)
 		}
 	}
 }

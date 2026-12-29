@@ -150,9 +150,12 @@ export const register: Register = on => {
     let step = e
     const observingTurn = classicTurn
     if (e.agentId === undefined) {
-      const session = activeTurn?.turnId === e.turnId ? activeTurn.session : await $.session.id().catch(() => '')
+      const session =
+        activeTurn?.turnId === e.turnId && activeTurn.session !== ''
+          ? activeTurn.session
+          : await $.session.id().catch(() => '')
       if (session !== '') activeTurn = { session, turnId: e.turnId }
-      if (override !== undefined) {
+      if (override !== undefined && session !== '') {
         const sessionModel = override.model !== undefined ? await $.session.model().catch(() => undefined) : undefined
         const applied = applyStepOverride(e, override, session, sessionModel)
         override = applied.nextOverride
@@ -308,10 +311,30 @@ export const register: Register = on => {
         }
 
         const startedAt = await io.now().catch(() => now)
+        if (entry.cancelled || isToolCompleted(preToolCache, toolUseId)) {
+          return passthrough()
+        }
+        if (coreHasDecision) {
+          return coreResult
+        }
         let connected = false
         let disconnectStartedAt: number | undefined
         while (!entry.cancelled) {
           const currentNow = await io.now().catch(() => startedAt)
+          if (entry.cancelled || isToolCompleted(preToolCache, toolUseId)) {
+            return passthrough()
+          }
+          if (coreHasDecision) {
+            if (connected) {
+              void io.done(entry.sock, {
+                session_id: sessionId,
+                req_id: reqId,
+                ...(toolUseId !== '' ? { tool_use_id: toolUseId } : {}),
+                reason: 'local_hook',
+              })
+            }
+            return coreResult
+          }
           if (!connected && (permissionAuth?.session !== sessionId ||
             (elicitation && !permissionAuth.elicitation) ||
             currentNow - permissionAuth.authorizedAt >= AUTH_GRACE_MS)) return passthrough()
@@ -402,7 +425,10 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     observed = undefined
+    const previousWake = wakePoll
+    wakePoll = undefined
     const mine = ++loop
+    void previousWake?.()
     void run(
       $,
       () => mine === loop,
@@ -413,7 +439,10 @@ export const register: Register = on => {
       session => observed?.session === session ? observed.effort : undefined,
       () => classicHooks.passedOver,
       wake => {
-        wakePoll = wake
+        if (mine === loop) wakePoll = wake
+      },
+      wake => {
+        if (wakePoll === wake) wakePoll = undefined
       },
       async (session, update) => {
         const sessionModel = update.model !== undefined ? await $.session.model().catch(() => undefined) : undefined
@@ -441,6 +470,20 @@ export const register: Register = on => {
     // detected inside poll (see the loop comment above); bumping the generation here would kill
     // polling and the permission/question bridge until the plugin is reloaded (ARK P1 on #24299).
     const terminal = e.reason === 'other' || e.reason === 'logout' || e.reason === 'prompt_input_exit'
+    const rec = asRecord(e)
+    const endedSession = typeof rec?.sessionId === 'string'
+      ? rec.sessionId
+      : typeof rec?.session_id === 'string'
+        ? rec.session_id
+        : ''
+    try {
+      handleSessionEnd($, activePerms, endedSession, terminal)
+    } catch {
+      // Session cleanup never blocks session end.
+    }
+    if (terminal || endedSession === '' || permissionAuth?.session === endedSession) {
+      permissionAuth = undefined
+    }
     if (terminal) {
       // The detached poll loop started in session.start is inside a 25 s held /poll and is not
       // awaited by the session-end chain. Bump the generation so the while-loop guard exits once
@@ -452,7 +495,9 @@ export const register: Register = on => {
       // aborting the request from the plugin is not available; the server-side release is the
       // deterministic path.
       loop++
-      void wakePoll?.()
+      const wake = wakePoll
+      wakePoll = undefined
+      void wake?.()
     }
     return next(e)
   })
@@ -547,6 +592,36 @@ function handleTurnDone(
   }
 }
 
+function handleSessionEnd(
+  $: Engine,
+  activePerms: Map<string, ActivePerm>,
+  endedSession: string,
+  terminal: boolean,
+): void {
+  if (activePerms.size === 0) return
+  const byTarget = new Map<string, { sock: string; sessionId: string; reqIds: string[] }>()
+  for (const entry of [...activePerms.values()]) {
+    if (!terminal && endedSession !== '' && entry.sessionId !== endedSession) continue
+    entry.cancel()
+    activePerms.delete(entry.reqId)
+    if (entry.sock === '' || entry.sessionId === '') continue
+    const targetKey = `${entry.sock}\0${entry.sessionId}`
+    let group = byTarget.get(targetKey)
+    if (group === undefined) {
+      group = { sock: entry.sock, sessionId: entry.sessionId, reqIds: [] }
+      byTarget.set(targetKey, group)
+    }
+    group.reqIds.push(entry.reqId)
+  }
+  for (const group of byTarget.values()) {
+    void notifyPermissionDone($, group.sock, {
+      session_id: group.sessionId,
+      req_ids: group.reqIds,
+      reason: 'session_end',
+    })
+  }
+}
+
 async function run(
   $: Engine,
   current: () => boolean,
@@ -555,6 +630,7 @@ async function run(
   observedEffort: (session: string) => StepEffort | undefined,
   classicPassedOver: () => boolean,
   setWakePoll: (wake: () => Promise<void>) => void,
+  clearWakePoll: (wake: () => Promise<void>) => void,
   onSettings: (session: string, update: SettingsUpdate) => Promise<void>,
   updatePermissionAuth: (sock: string, session: string, answer: PollAnswer, now: number | undefined) => void,
 ): Promise<void> {
@@ -573,7 +649,13 @@ async function run(
   let previousSession: string | undefined
   let reset: StepEffort | undefined
   const poll = async (waitMs: number): Promise<void> => {
-    const session = await $.session.id()
+    const session = await $.session.id().catch(() => '')
+    if (session === '') {
+      if (!current()) return
+      backoff = nextBackoff(backoff)
+      if (waitMs === POLL_WAIT_MS) await sleep($, backoff)
+      return
+    }
     if (previousSession !== session) {
       previousSession = session
       const at = await $.clock.now().catch(() => 0)
@@ -603,31 +685,47 @@ async function run(
     }
     const receivedAt = await $.clock.now().catch(() => undefined)
     if (!current()) return
-    if (revision === wakeRevision) updatePermissionAuth(sock, session, answer, receivedAt)
+    const fresh = revision === wakeRevision
+    if (fresh) updatePermissionAuth(sock, session, answer, receivedAt)
     const now = answer.kind === 'messages'
-    if (now !== reachable) {
+    if (fresh && now !== reachable) {
       reachable = now
       $.ui.log(now ? 'Persona node reached' : `Persona node not reachable (${answer.kind})`, { to: 'debug' })
     }
     if (answer.kind !== 'messages') {
+      if (!fresh) return
       backoff = answer.kind === 'refused' ? answer.retryMs : nextBackoff(backoff)
       if (waitMs === POLL_WAIT_MS) await sleep($, backoff)
       return
     }
-    backoff = 0
+    if (fresh) backoff = 0
     if (answer.interrupt !== undefined) {
       await applyInterrupt($, sock, session, answer.interrupt, getActiveTurn, clearActiveTurn)
     }
     if (answer.settings !== undefined) await applySettings($, sock, session, answer.settings, onSettings)
     for (const m of answer.messages) await deliver($, sock, session, m)
-    if (waitMs === POLL_WAIT_MS && answer.retryMs > 0) await sleep($, answer.retryMs)
+    if (fresh && waitMs === POLL_WAIT_MS && answer.retryMs > 0) await sleep($, answer.retryMs)
   }
-  setWakePoll(() => {
+  if (!current()) return
+  const myWake = () => {
     // A response from the previous hook state can still carry messages, but its authorization is stale.
     wakeRevision++
     return poll(1).catch(() => {})
-  })
-  while (current()) await poll(POLL_WAIT_MS)
+  }
+  setWakePoll(myWake)
+  try {
+    while (current()) {
+      try {
+        await poll(POLL_WAIT_MS)
+      } catch {
+        if (!current()) return
+        backoff = nextBackoff(backoff)
+        await sleep($, backoff)
+      }
+    }
+  } finally {
+    clearWakePoll(myWake)
+  }
 }
 
 // Keep engine calls in a top-level helper so Claude Code's module analyzer can trace them.
@@ -699,7 +797,10 @@ async function applyInterrupt(
   clearActiveTurn: (turnId: string) => void,
 ): Promise<void> {
   let ack: { submitted: boolean; reason?: string }
-  if ((await $.clock.now()) > req.deadlineMs) {
+  const now = await $.clock.now().catch(() => undefined)
+  if (now === undefined) {
+    ack = { submitted: false, reason: 'failed' }
+  } else if (now > req.deadlineMs) {
     ack = { submitted: false, reason: 'late' }
   } else {
     const turn = getActiveTurn()
@@ -765,7 +866,8 @@ async function deliver($: Engine, sock: string, session: string, m: Message): Pr
       // The node went away: it reads the transcript to learn what became of the message.
     }
   }
-  let outcome: string = verdict(m, await $.clock.now())
+  const now = await $.clock.now().catch(() => undefined)
+  let outcome: string = now === undefined ? 'failed' : verdict(m, now)
   if (outcome === 'ok' && typeof m.text === 'string') {
     try {
       const pending = $.prompt.submit({ text: m.text, asUser: true })

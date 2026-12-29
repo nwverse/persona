@@ -46,11 +46,33 @@ func (c *Component) FallbackRestoreBlocked(ctx context.Context, machine, launche
 	if model != "" && (h.AgyQuota() || !found || !h.Unusable() || (h.Kind == ErrKindUsageLimit && c.IsMultiModelQuotaLauncher(ctx, machine, launcher, h.Agent))) {
 		return c.ModelQuotaUnavailable(ctx, machine, launcher, model)
 	}
+	if found && h.AgyQuota() {
+		return h, c.AgyDefaultModelExhausted(ctx, machine, launcher, h.Agent)
+	}
 	return h, found && h.Unusable()
 }
 
 func (c *Component) ModelQuotaUnavailable(ctx context.Context, machine, launcher, model string) (LauncherHealth, bool) {
 	return c.modelQuotaUnavailable(ctx, machine, launcher, model, true)
+}
+
+// ModelQuotaUnavailableNow is ModelQuotaUnavailable after one single-flight on-demand probe for an active
+// Antigravity per-model usage limit whose per-model evidence is at least HealthRecheckThrottle old.
+// Estimated resets never clear a limit on their own; only a passing probe for that model clears it.
+func (c *Component) ModelQuotaUnavailableNow(ctx context.Context, machine, launcher, model string) (LauncherHealth, bool) {
+	h, blocked := c.ModelQuotaUnavailable(ctx, machine, launcher, model)
+	if !blocked || !h.AgyQuota() {
+		return h, blocked
+	}
+	matchedKey, probeModel, matched := c.agyModelQuotaMatch(ctx, machine, launcher, model, h, true)
+	if !matched {
+		return h, true
+	}
+	if time.Since(h.agyModelCooldown(matchedKey).CheckedAt) < HealthRecheckThrottle {
+		return h, true
+	}
+	c.recheckAgyModelQuotaNow(ctx, machine, launcher, matchedKey, probeModel)
+	return c.ModelQuotaUnavailable(ctx, machine, launcher, model)
 }
 
 func (c *Component) modelQuotaUnavailable(ctx context.Context, machine, launcher, model string, allowFetch bool) (LauncherHealth, bool) {
@@ -154,11 +176,20 @@ func (c *Component) agyModelQuotaUnavailable(ctx context.Context, machine, launc
 }
 
 func (c *Component) agyModelQuotaUnavailableWithFetch(ctx context.Context, machine, launcher, model string, h LauncherHealth, allowFetch bool) (LauncherHealth, bool) {
-	if _, blocked := h.AgyModelQuota(model); blocked {
-		return h, true
+	_, _, blocked := c.agyModelQuotaMatch(ctx, machine, launcher, model, h, allowFetch)
+	return h, blocked
+}
+
+func (c *Component) agyModelQuotaMatch(ctx context.Context, machine, launcher, model string, h LauncherHealth, allowFetch bool) (matchedKey, probeModel string, blocked bool) {
+	model = strings.TrimSpace(model)
+	if !h.AgyQuota() || h.State == HealthOK || model == "" {
+		return "", "", false
 	}
-	if !h.AgyQuota() || h.State == HealthOK || model == "" || len(h.LimitFamilies()) == 0 {
-		return h, false
+	if _, ok := h.AgyModelQuota(model); ok {
+		return "model:" + strings.ToLower(model), model, true
+	}
+	if len(h.LimitFamilies()) == 0 {
+		return "", "", false
 	}
 	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
 	if allowFetch && len(rows) == 0 {
@@ -172,12 +203,40 @@ func (c *Component) agyModelQuotaUnavailableWithFetch(ctx context.Context, machi
 			continue
 		}
 		for _, id := range ids {
-			if _, blocked := h.AgyModelQuota(id); blocked {
-				return h, true
+			if _, ok := h.AgyModelQuota(id); ok {
+				return "model:" + strings.ToLower(id), id, true
 			}
 		}
 	}
-	return h, false
+	return "", "", false
+}
+
+// agyModelCatalogAliases returns the cached catalog spellings (ID, Resolved, Aliases) for model on
+// (machine, launcher) without performing a node RPC.
+func (c *Component) agyModelCatalogAliases(ctx context.Context, machine, launcher, model string) []string {
+	model = strings.TrimSpace(model)
+	if model == "" || machine == "" || launcher == "" {
+		return nil
+	}
+	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
+	if len(rows) == 0 {
+		if canon := c.host.Canonical(machine); canon != "" && canon != machine {
+			rows = c.cachedLauncherModelRows(ctx, canon, launcher)
+		}
+	}
+	var out []string
+	for _, m := range rows {
+		ids := append([]string{m.ID, m.Resolved}, m.Aliases...)
+		if !slices.ContainsFunc(ids, func(id string) bool { return id != "" && strings.EqualFold(id, model) }) {
+			continue
+		}
+		for _, id := range ids {
+			if id != "" && !slices.ContainsFunc(out, func(cur string) bool { return strings.EqualFold(cur, id) }) {
+				out = append(out, id)
+			}
+		}
+	}
+	return out
 }
 
 // AgyDefaultModelExhausted: launcher, an Antigravity launcher on machine, has a live quota record naming the model it
@@ -212,16 +271,21 @@ func (c *Component) AgyDefaultModelExhausted(ctx context.Context, machine, launc
 	return false
 }
 
-// forgetPreviousAgyAccountQuota keeps up with the signed-in account of native Antigravity launchers on machine (#36260).
-// The node folds the account into the launcher's QuotaScope (node/quota_scope.go), so another OAuth account, or a switch
-// between OAuth and a Gemini API key, changes the scope listed launchers carry. A model's quota belongs to the account
-// that used it up: when the listed scope differs from the account a record last knew (AccountScope, else the scope its
-// evidence carried), the record takes the new account, AccountSince fences every older turn off as an earlier account's,
-// and a quota failure is dropped so the new account starts from a clean slate. Healthy records follow too, so a later
-// switch back cannot revive the turns of the account in between. Success times are kept. A record whose account is
-// unknown only learns the listed one; an unchanged account keeps its failures, and switching back does not bring an
-// earlier account's failures back.
-func (c *Component) forgetPreviousAgyAccountQuota(ctx context.Context, machine string, listed []proto.LauncherEnvelope) {
+// forgetPreviousAgyAccountQuota keeps up with the signed-in account of native Antigravity launchers on machine (#36260),
+// as a listing asked for at asked names it. The node folds the account into the launcher's QuotaScope
+// (node/quota_scope.go), so another OAuth account, or a switch between OAuth and a Gemini API key, changes the scope
+// listed launchers carry. A model's quota belongs to the account that used it up. A listing that names the account a
+// record knows (agyAccount) only dates it (AccountSeenAt), and one for a record that knows none teaches it. One that
+// names another account is a switch, which happened after the last moment the hub knows the previous account was
+// signed in and no later than this listing: that moment becomes AccountSince and fences every older turn off as an
+// earlier account's, the record takes the new account, and whatever was read from it before is outdated (its rev
+// moves, healthy or not, so a check in flight cannot bring the previous account's answer in). A quota failure is
+// dropped so the new account starts from a clean slate, unless the new account met it itself: its evidence already
+// carries the listed scope and is newer than the fence. With nothing to date the previous account (a record stored
+// before AccountSeenAt, or one a check made since the last listing), the fence is this listing, and everything before
+// it counts as the previous account's. Success times are kept, and switching back does not bring an earlier account's
+// failures back.
+func (c *Component) forgetPreviousAgyAccountQuota(ctx context.Context, machine string, listed []proto.LauncherEnvelope, asked time.Time) {
 	current := map[string]string{}
 	for _, env := range listed {
 		if l := proto.Launcher(env); nativeAgyScope(l.Name, l.QuotaScope) {
@@ -248,18 +312,29 @@ func (c *Component) forgetPreviousAgyAccountQuota(ctx context.Context, machine s
 		if !listed || (rec.Machine != machine && (canon == "" || rec.Machine != canon)) {
 			continue
 		}
-		known := rec.AccountScope
-		if known == "" && nativeAgyScope(rec.Launcher, rec.QuotaScope) {
-			known = rec.QuotaScope
-		}
-		if known == scope || known == "" {
+		if known := rec.agyAccount(); known == scope || known == "" {
 			if rec.AccountScope != scope {
 				rec.AccountScope, save = scope, true
 			}
+			if asked.After(rec.AccountSeenAt) {
+				// In memory at once; stored with the record's next change, or by itself once a minute.
+				save = save || asked.Sub(rec.AccountSeenAt) >= agyAccountSeenSaveEvery
+				rec.AccountSeenAt = asked
+			}
 			continue
 		}
-		rec.AccountScope, rec.AccountSince, rec.QuotaScope, save = scope, now, scope, true
-		if !rec.AgyQuota() || rec.State == HealthOK {
+		since := rec.AccountSeenAt
+		if since.IsZero() {
+			since = asked
+		}
+		if since.Before(rec.AccountSince) {
+			since = rec.AccountSince
+		}
+		own := !rec.AccountSeenAt.IsZero() && rec.QuotaScope == scope && rec.CheckedAt.After(since)
+		rec.AccountScope, rec.AccountSince, rec.AccountSeenAt, rec.QuotaScope, save = scope, since, asked, scope, true
+		b.rev++
+		rec.Rev = b.rev
+		if own || !rec.AgyQuota() || rec.State == HealthOK {
 			continue
 		}
 		before, models := rec.State, 0
@@ -270,9 +345,7 @@ func (c *Component) forgetPreviousAgyAccountQuota(ctx context.Context, machine s
 		}
 		rec.State, rec.Kind, rec.Error, rec.Fails, rec.BlockedReason = HealthOK, "", "", 0, ""
 		rec.LimitModels, rec.LimitResets, rec.ResetsAt, rec.ModelCooldowns = nil, nil, nil, nil
-		rec.CheckedAt = now
-		b.rev++
-		rec.Rev = b.rev
+		rec.Source, rec.CheckedAt = "", now
 		changes = append(changes, change{out: *rec, before: before, models: models})
 	}
 	if save {
@@ -282,6 +355,60 @@ func (c *Component) forgetPreviousAgyAccountQuota(ctx context.Context, machine s
 	for _, ch := range changes {
 		c.host.Logf("launcher health: %s on %s: signed-in account changed; dropped %d model quota failures of the previous one", ch.out.Launcher, ch.out.Machine, ch.models)
 		c.healthChanged(ctx, ch.out, ch.before)
+	}
+}
+
+// agyAccountSeenSaveEvery bounds how often a listing that only confirms the account is written to the store.
+const agyAccountSeenSaveEvery = time.Minute
+
+// agyAccount is the native Antigravity account r knows: its AccountScope, or for a record stored before it kept one
+// the native scope its evidence carried.
+func (r LauncherHealth) agyAccount() string {
+	if r.AccountScope == "" && nativeAgyScope(r.Launcher, r.QuotaScope) {
+		return r.QuotaScope
+	}
+	return r.AccountScope
+}
+
+// earlierAgyAccountTurn: a native Antigravity turn of at that now carries scope did not meet the quota of the account
+// signed in now (#36260). It is no newer than the last moment an earlier account is known to have been signed in
+// (AccountSince). Or it carries another account's label and is no newer than a moment the account r knows was signed
+// in (AccountSeenAt): it ran under that account or one before and was published under another, so whichever of the
+// two is signed in now, the turn is not its own.
+func (r LauncherHealth) earlierAgyAccountTurn(scope string, at time.Time) bool {
+	if !r.AccountSince.IsZero() && !at.After(r.AccountSince) {
+		return true
+	}
+	known := r.agyAccount()
+	return known != "" && scope != known && nativeAgyScope(r.Launcher, scope) && !at.After(r.AccountSeenAt)
+}
+
+// agyAccountMovedSince: the hub saw r's native Antigravity account change after o was read from the record, so what
+// o's reader then asked the computer was answered by an account before the one r knows.
+func (r LauncherHealth) agyAccountMovedSince(o LauncherHealth) bool {
+	return !r.AccountSince.Equal(o.AccountSince) || o.AccountScope != "" && o.AccountScope != r.AccountScope
+}
+
+// agyAccountTurnRead: the hub read a native Antigravity turn of at under the label scope. The node labels a turn with
+// the scope in force when it publishes it, no earlier than the turn, so when scope is the account the record knows,
+// that account was signed in until then at least (AccountSeenAt). The turn stays an earlier account's when the node
+// publishes it again under the next one.
+func (c *Component) agyAccountTurnRead(ctx context.Context, machine, launcher, scope string, at time.Time) {
+	if at.IsZero() || !nativeAgyScope(launcher, scope) {
+		return
+	}
+	if now := time.Now(); at.After(now) {
+		at = now
+	}
+	at = at.UTC()
+	target := c.ResolveHealthTarget(ctx, machine, launcher)
+	b := &c.health
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	c.HealthLoadLocked(ctx)
+	if rec, _ := b.RecordFor(machine, launcher, target); rec != nil && rec.agyAccount() == scope && at.After(rec.AccountSeenAt) {
+		rec.AccountScope, rec.AccountSeenAt = scope, at
+		c.healthSaveLocked(ctx)
 	}
 }
 
@@ -347,22 +474,64 @@ func (r LauncherHealth) agyModelCooldown(key string) modelQuotaCooldown {
 	return modelQuotaCooldown{Failures: 1, CheckedAt: r.CheckedAt}
 }
 
-// A reset is only an estimate. Only a real successful call clears a model's quota failure.
+func (r LauncherHealth) agyModelReset(key string, checkedAt time.Time) (time.Time, bool) {
+	if r.Kind != ErrKindUsageLimit || r.State == HealthOK {
+		return time.Time{}, false
+	}
+	reset, ok := r.limitResets()[key]
+	if !ok || reset.IsZero() {
+		return time.Time{}, false
+	}
+	base := checkedAt
+	if base.IsZero() {
+		base = r.CheckedAt
+	}
+	if !base.IsZero() && reset.Sub(base) > HealthLimitMax {
+		return time.Time{}, false
+	}
+	return reset, true
+}
+
+func (r LauncherHealth) agyModelRetryAt(key string) time.Time {
+	cooldown := r.agyModelCooldown(key)
+	next := cooldown.retryAt()
+	if reset, ok := r.agyModelReset(key, cooldown.CheckedAt); ok {
+		if resetAt := reset.Add(LimitContinueAfter); resetAt.After(next) {
+			next = resetAt
+		}
+	}
+	return next
+}
+
+func (r LauncherHealth) agyFallbackRetryAt() time.Time {
+	next := r.CheckedAt.Add((modelQuotaCooldown{Failures: r.Fails}).Delay())
+	if reset, ok := r.LimitReset(); ok {
+		if resetAt := reset.Add(LimitContinueAfter); resetAt.After(next) {
+			next = resetAt
+		}
+	}
+	return next
+}
+
+// AgyQuotaProbe picks the earliest AGY model to probe and reports whether a periodic check is due.
+// Explicit future reset timestamps defer background probes until reset + LimitContinueAfter so
+// multi-day limits do not repeatedly cold-start probes every 30 minutes, while missing or elapsed
+// resets fall back to the bounded 5/10/20/30-minute cooldown. Only a real successful call clears
+// the limit itself; manual, reconnect, and on-demand paths remain immediate.
 func (r LauncherHealth) AgyQuotaProbe(now time.Time) (model string, due bool) {
 	var earliest time.Time
 	for _, key := range r.LimitFamilies() {
 		if !strings.HasPrefix(key, "model:") {
 			continue
 		}
-		cooldown := r.agyModelCooldown(key)
-		next := cooldown.retryAt()
+		next := r.agyModelRetryAt(key)
 		if model == "" || next.Before(earliest) {
 			model = strings.TrimPrefix(key, "model:")
 			earliest = next
 		}
 	}
 	if model == "" {
-		earliest = r.CheckedAt.Add((modelQuotaCooldown{Failures: r.Fails}).Delay())
+		earliest = r.agyFallbackRetryAt()
 	}
 	return model, !now.Before(earliest)
 }
@@ -436,11 +605,10 @@ func (s *Component) HealthRoundDelay(now time.Time, interval time.Duration) time
 				continue
 			}
 			hasModel = true
-			cooldown := h.agyModelCooldown(key)
-			consider(cooldown.retryAt())
+			consider(h.agyModelRetryAt(key))
 		}
 		if !hasModel {
-			consider(h.CheckedAt.Add((modelQuotaCooldown{Failures: h.Fails}).Delay()))
+			consider(h.agyFallbackRetryAt())
 		}
 	}
 	return delay

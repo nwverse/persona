@@ -36,7 +36,7 @@ import SwiftUI
 
     func load(machine: String, features: Set<String> = [], isDemo: Bool = false) async {
         self.isDemo = isDemo
-        guard let api = deps.api() else { return }
+        guard deps.healthLoaded(), let api = deps.api() else { return }
         async let today: Void = loadIntake(api: api, supported: features.contains(HealthIntake.feature))
         async let memory = try? api.assistantMemory(space: Session.healthSpace)
         async let reports = try? api.healthReports(machine: machine)
@@ -88,7 +88,7 @@ import SwiftUI
     }
 
     private func isCurrent(_ api: APIClient) -> Bool {
-        api.sameSettingsScope(as: deps.api()?.manager(nil)) && api.sameSettingsScope(as: intakeScope)
+        deps.healthLoaded() && api.sameSettingsScope(as: deps.api()?.manager(nil)) && api.sameSettingsScope(as: intakeScope)
     }
 
     private func finishIntake(_ api: APIClient) {
@@ -302,8 +302,10 @@ struct HealthView: View {
     private var machine: MachineRef { model.hubRef(model.healthMachineID) }
 
     private func uploadReports(_ urls: [URL]) {
+        guard model.loadsHealth else { return }
         let send = send
         reports.startAll(urls, machine: machine, model: model, dest: Session.healthSpace) { paths in
+            guard model.loadsHealth else { return }
             let names = paths.map(PathInsert.quoted).joined(separator: " ")
             send(String(localized: "This is my checkup report. Please go through it item by item: \(names)"), [])
         }
@@ -318,16 +320,17 @@ struct HealthView: View {
             VStack(spacing: Theme.Space.s) {
                 // Health's own first message that did not start a conversation (#19500), over the composer it holds.
                 if let failed { FailedFirstMessage(message: failed, resend: resend, delete: delete) }
-                if ChatComposerKind.padCard {
-                    // iPhone and iPad, every style: Persona's new conversation's composer (#3825), with the attach panel and
-                    // + menu (#3225, #3805) and the launcher, effort and permission mode in its model button.
-                    StarterComposer(disabled: disabled, shell: StarterComposer.ShellModes(launcher: $launcher, launcherModel: $launcherModel, mode: $mode, effort: $effort, health: true),
-                                    placeholder: String(localized: "Ask about your health…"), uploadDest: Session.healthSpace, send: send)
-                } else if AppStyle.current.usesBeautifulUI {
-                    BeautifulStarterComposer(disabled: disabled, launcher: $launcher, placeholder: String(localized: "Ask about your health…"), uploadDest: Session.healthSpace, send: send)
-                } else {
-                    StarterComposer(disabled: disabled, placeholder: String(localized: "Ask about your health…"), uploadDest: Session.healthSpace, send: send)
-                }
+                StarterComposerDeck(
+                    disabled: disabled,
+                    launcher: $launcher,
+                    launcherModel: $launcherModel,
+                    mode: $mode,
+                    effort: $effort,
+                    health: true,
+                    placeholder: String(localized: "Ask about your health…"),
+                    uploadDest: Session.healthSpace,
+                    send: send
+                )
             }
             .padding(.horizontal, Theme.Space.m)
             .padding(.top, Theme.Space.s)

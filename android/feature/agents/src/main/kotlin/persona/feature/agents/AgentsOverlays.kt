@@ -97,7 +97,7 @@ internal fun AgentsOverlaysHost(
     everySession: List<Session>, everyMachine: List<Machine>, requests: List<Interaction>,
     delivery: Map<String, RequestDelivery>, requestHistory: List<Interaction>,
     commandInputErrors: Map<String, persona.feature.chat.InteractionReply>, now: Instant, names: Map<String, String>,
-    groupings: List<AgentGrouping>, homeChrome: Boolean, requestsInMenu: Boolean, creation: NewAgentState?,
+    groupings: List<GroupingChoice>, ranked: HighlightsView?, homeChrome: Boolean, requestsInMenu: Boolean, creation: NewAgentState?,
     takeoverClient: CodexTakeoverClient?, takeoverCoordinator: persona.feature.chat.CodexTakeoverCoordinator,
     feedback: AppFeedback?, resources: android.content.res.Resources, open: (SessionKey) -> Unit,
     reachable: (Interaction) -> Boolean,
@@ -117,7 +117,7 @@ internal fun AgentsOverlaysHost(
     var allRequests by allRequestsState
     var requestDetail by requestDetailState
     if (menu) AgentsListSettingsMenu(overlays.menu, showArchivesState, searchVisibleState, allRequestsState, model,
-        navigator, onMachineSelected, terminalPanes, homeTerminal, sidebar, page, archives, groupings, homeChrome, requestsInMenu,
+        navigator, onMachineSelected, terminalPanes, homeTerminal, sidebar, page, archives, groupings, ranked, homeChrome, requestsInMenu,
         onNewAgent = {
             creationModel?.startIn(null)
             newAgent = true
@@ -302,7 +302,12 @@ internal fun AgentsOverlaysHost(
     requestDetail?.let { selected ->
         // Every group's requests: a notification's card may belong to a group the list is not showing (#4808).
         val current = everyRequest.firstOrNull { it.id == selected.id && it.sessionKey == selected.sessionKey }
-        val request = current ?: selected.copy(answerDelivery = null)
+        val request = current ?: selected.copy(
+            answerDelivery = null,
+            answerQueuedAt = null,
+            answerWaitReason = null,
+            canInterruptAnswer = null,
+        )
         // Answered here: the sheet goes once the answer is delivered, and the page's notice says what was answered.
         val openedWith = remember(selected.id, selected.sessionKey) { delivery[selected.id] }
         val openedPending = remember(selected.id, selected.sessionKey) { current != null }
@@ -321,6 +326,7 @@ internal fun AgentsOverlaysHost(
                 navigator.navigate(TerminalRoute(request.machineId, request.sessionId))
             }), machine = machine,
             blockedReason = session?.takeIf { !it.canAnswerInteraction(request) }?.let { approveBlocked },
-            terminalHelp = session?.canTerminal != false, refusal = commandInputErrors[request.id]?.notice(resources, request))
+            terminalHelp = session?.canTerminal != false, refusal = commandInputErrors[request.id]?.notice(resources, request),
+            onInterrupt = model::interruptQueuedAnswer)
     }
 }

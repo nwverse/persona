@@ -32,6 +32,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
@@ -347,11 +348,7 @@ func (d *Devices) heldCallOf(ctx context.Context, m *Machine, p devicewire.NodeC
 // lost ErrDropped's identity would make a possible delivery look unwritten), and rpc.ErrNotWritten alone, which a
 // writer's own context error after part of a frame went out (websocket.NetConn) also yields.
 func heldNotWritten(err error) bool {
-	if errors.Is(err, errOffline) || errors.Is(err, errLaneNotDispatched) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrSuspended) {
-		return true
-	}
-	var re *rpc.Error
-	return errors.As(err, &re) && (re.Code == devicewire.CodeMachineOffline || re.Code == devicewire.CodeNodeReconnecting)
+	return apierr.IsHeldNotWritten(err) || errors.Is(err, errLaneNotDispatched) && !apierr.HasInDoubtEvidence(err)
 }
 
 // heldMayHold: a call that failed with err is held. Not when its caller went away (cancelled): nobody waits for the
@@ -821,6 +818,8 @@ func (d *Devices) heldSend(ctx context.Context, machine, session string) {
 		if m != nil {
 			listed, ready = m.heldOn(session)
 		}
+		// Evaluate stop-loss target outside h.mu to preserve strict lock ordering (never hold h.mu over m.mu/store).
+		slDec := d.stopLossDecision(ctx, d.heldMessageStopLossTarget(m, machine, session))
 		now := h.clock()
 		h.mu.Lock()
 		r, head := h.headLocked(machine, session)
@@ -862,6 +861,36 @@ func (d *Devices) heldSend(ctx context.Context, machine, session string) {
 			continue // look at the current head again, which the owner could have deleted during the check
 		}
 		checkedUnseen = 0
+		if slDec.Blocked() {
+			if slDec.CancelsActive() {
+				r.busy = true
+				fromState := r.State
+				h.mu.Unlock()
+				sctx, cancel := heldStoreCtx(ctx)
+				ok, serr := st.SettleHeldOperation(sctx, seq, fromState, db.HeldFailed, db.HeldRefused, slDec.Reason())
+				cancel()
+				h.mu.Lock()
+				if row := h.rowLocked(machine, seq); row != nil {
+					row.busy = false
+					if ok {
+						row.State, row.Failure, row.Error = db.HeldFailed, db.HeldRefused, slDec.Reason()
+					}
+				}
+				delete(h.sending, key)
+				h.mu.Unlock()
+				if serr != nil {
+					d.logf("[%s] %s: fail held message for stop-loss: %v", machine, session, serr)
+				} else if !ok {
+					d.heldSync(ctx, machine, seq)
+				}
+				d.heldChanged(machine)
+				return
+			}
+			// Drain directive: defer replay without failing until the directive clears.
+			delete(h.sending, key)
+			h.mu.Unlock()
+			return
+		}
 		r.State = db.HeldSending // from now on Delete answers that it is being sent
 		h.mu.Unlock()
 		sctx, cancel := heldStoreCtx(ctx)
@@ -1142,12 +1171,14 @@ func heldOutcomeOf(err error) (heldOutcome, string) {
 	switch {
 	case re.Code == proto.CodeEchoUnconfirmed:
 		return heldEchoUnknown, ""
+	case apierr.HasInDoubtEvidence(err):
+		return heldUnclear, ""
 	case re.Code == devicewire.CodeDeadline && data.Delivered == "none":
 		if data.Retryable {
 			return heldNotSent, ""
 		}
 		return heldRefused, textfmt.Clip(textfmt.OneLine(cmp.Or(re.Message, re.Code)), 300)
-	case data.Delivered == "unknown", re.Code == devicewire.CodeNodeClosed, re.Code == devicewire.CodeDeadline:
+	case re.Code == devicewire.CodeNodeClosed, re.Code == devicewire.CodeDeadline:
 		return heldUnclear, ""
 	case re.Code == "" && (re.Message == rpc.ErrClosed.Error() || re.Message == context.DeadlineExceeded.Error() ||
 		re.Message == context.Canceled.Error()):
@@ -1282,6 +1313,10 @@ func (d *Devices) heldExpire(ctx context.Context) {
 			ok, err = d.heldStore().SettleHeldOperation(sctx, e.seq, db.HeldWaiting, db.HeldFailed, db.HeldExpired, "")
 		}
 		cancel()
+		if err == nil && !ok {
+			d.heldSync(ctx, e.machine, e.seq)
+			changed[e.machine] = true
+		}
 		h.mu.Lock()
 		if r := h.rowLocked(e.machine, e.seq); r != nil {
 			r.busy = false
@@ -1291,9 +1326,6 @@ func (d *Devices) heldExpire(ctx context.Context) {
 				r.HeldAt = now
 			case ok:
 				r.State, r.Failure, r.Error = db.HeldFailed, db.HeldExpired, ""
-				changed[e.machine] = true
-			case !e.renew: // the store has it otherwise: left to the owner
-				r.State, r.Failure, r.Error = db.HeldFailed, db.HeldUnclear, ""
 				changed[e.machine] = true
 			}
 		}

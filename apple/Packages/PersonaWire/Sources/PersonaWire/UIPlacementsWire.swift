@@ -154,6 +154,55 @@ public nonisolated struct UIPlacementRevision: RawRepresentable, Codable, Hashab
     }
 }
 
+/// A stable built-in layout preset ID such as compact_focus. Preset IDs are issued by the server recommendation and
+/// are never reused.
+/// It encodes as the bare string.
+public nonisolated struct UIPlacementPresetID: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// A curated set of canonical placement overrides the server offers for one owner. Applying a preset is a normal
+/// batch of leaf writes tagged with its ID; the same single-slot protected undo restores the pre-preset image.
+public nonisolated struct UIPlacementPreset: Codable, Hashable, Sendable {
+    public var id: UIPlacementPresetID
+    public var overrides: [UIPlacementBucket]
+
+    public init(id: UIPlacementPresetID = UIPlacementPresetID(""), overrides: [UIPlacementBucket] = []) {
+        self.id = id
+        self.overrides = overrides
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case overrides
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? c.decodeIfPresent(UIPlacementPresetID.self, forKey: .id)) ?? UIPlacementPresetID("")
+        self.overrides = (try? c.decodeIfPresent([UIPlacementBucket].self, forKey: .overrides)) ?? []
+    }
+}
+
 /// UIPlacementOwnerKind: a closed set of values.
 /// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
 public nonisolated enum UIPlacementOwnerKind: Codable, Hashable, Sendable {
@@ -478,12 +527,15 @@ public nonisolated struct UIPlacementLayout: Codable, Hashable, Sendable {
     public var revision: UIPlacementRevision
     public var baseline: [UIPlacementBucket]
     public var overrides: [UIPlacementBucket]
+    /// Optional timeline scene. Present only for an explicitly timeline-negotiated read; older clients omit it.
+    public var timeline: UIPlacementTimelineSection?
 
-    public init(owner: UIPlacementOwnerRef = UIPlacementOwnerRef(), revision: UIPlacementRevision = UIPlacementRevision(""), baseline: [UIPlacementBucket] = [], overrides: [UIPlacementBucket] = []) {
+    public init(owner: UIPlacementOwnerRef = UIPlacementOwnerRef(), revision: UIPlacementRevision = UIPlacementRevision(""), baseline: [UIPlacementBucket] = [], overrides: [UIPlacementBucket] = [], timeline: UIPlacementTimelineSection? = nil) {
         self.owner = owner
         self.revision = revision
         self.baseline = baseline
         self.overrides = overrides
+        self.timeline = timeline
     }
 
     enum CodingKeys: String, CodingKey {
@@ -491,6 +543,7 @@ public nonisolated struct UIPlacementLayout: Codable, Hashable, Sendable {
         case revision
         case baseline
         case overrides
+        case timeline
     }
 
     public init(from decoder: Decoder) throws {
@@ -499,6 +552,429 @@ public nonisolated struct UIPlacementLayout: Codable, Hashable, Sendable {
         self.revision = (try? c.decodeIfPresent(UIPlacementRevision.self, forKey: .revision)) ?? UIPlacementRevision("")
         self.baseline = (try? c.decodeIfPresent([UIPlacementBucket].self, forKey: .baseline)) ?? []
         self.overrides = (try? c.decodeIfPresent([UIPlacementBucket].self, forKey: .overrides)) ?? []
+        self.timeline = try? c.decodeIfPresent(UIPlacementTimelineSection.self, forKey: .timeline)
+    }
+}
+
+/// A configurable timeline class. protected and unknown are intentionally absent: hard-locked and unrecognized
+/// entries can never be placed by this resource.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum UIPlacementTimelineClassID: Codable, Hashable, Sendable {
+    case supervision
+    case conversationRelay
+    case patrolFollowup
+    case scheduledTask
+    case settledDispatch
+    case settledApproval
+    case inboxAutoForward
+    case extensionInfo
+    case taskDoneNotice
+    case autoRollover
+    case todayBriefing
+    case activeTaskCard
+    case answeredReceipt
+    case draftSuggestion
+    case dynamicViewReport
+    case compactionRecap
+    case modeChange
+    case deviceHandoff
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [UIPlacementTimelineClassID] = [.supervision, .conversationRelay, .patrolFollowup, .scheduledTask, .settledDispatch, .settledApproval, .inboxAutoForward, .extensionInfo, .taskDoneNotice, .autoRollover, .todayBriefing, .activeTaskCard, .answeredReceipt, .draftSuggestion, .dynamicViewReport, .compactionRecap, .modeChange, .deviceHandoff]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "supervision": self = .supervision
+        case "conversation_relay": self = .conversationRelay
+        case "patrol_followup": self = .patrolFollowup
+        case "scheduled_task": self = .scheduledTask
+        case "settled_dispatch": self = .settledDispatch
+        case "settled_approval": self = .settledApproval
+        case "inbox_auto_forward": self = .inboxAutoForward
+        case "extension_info": self = .extensionInfo
+        case "task_done_notice": self = .taskDoneNotice
+        case "auto_rollover": self = .autoRollover
+        case "today_briefing": self = .todayBriefing
+        case "active_task_card": self = .activeTaskCard
+        case "answered_receipt": self = .answeredReceipt
+        case "draft_suggestion": self = .draftSuggestion
+        case "dynamic_view_report": self = .dynamicViewReport
+        case "compaction_recap": self = .compactionRecap
+        case "mode_change": self = .modeChange
+        case "device_handoff": self = .deviceHandoff
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .supervision: "supervision"
+        case .conversationRelay: "conversation_relay"
+        case .patrolFollowup: "patrol_followup"
+        case .scheduledTask: "scheduled_task"
+        case .settledDispatch: "settled_dispatch"
+        case .settledApproval: "settled_approval"
+        case .inboxAutoForward: "inbox_auto_forward"
+        case .extensionInfo: "extension_info"
+        case .taskDoneNotice: "task_done_notice"
+        case .autoRollover: "auto_rollover"
+        case .todayBriefing: "today_briefing"
+        case .activeTaskCard: "active_task_card"
+        case .answeredReceipt: "answered_receipt"
+        case .draftSuggestion: "draft_suggestion"
+        case .dynamicViewReport: "dynamic_view_report"
+        case .compactionRecap: "compaction_recap"
+        case .modeChange: "mode_change"
+        case .deviceHandoff: "device_handoff"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// UIPlacementTimelinePosition: a closed set of values.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum UIPlacementTimelinePosition: Codable, Hashable, Sendable {
+    case inside
+    case outside
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [UIPlacementTimelinePosition] = [.inside, .outside]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "inside": self = .inside
+        case "outside": self = .outside
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .inside: "inside"
+        case .outside: "outside"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// UIPlacementTimelineDisclosure: a closed set of values.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum UIPlacementTimelineDisclosure: Codable, Hashable, Sendable {
+    case collapsed
+    case expanded
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [UIPlacementTimelineDisclosure] = [.collapsed, .expanded]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "collapsed": self = .collapsed
+        case "expanded": self = .expanded
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .collapsed: "collapsed"
+        case .expanded: "expanded"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// UIPlacementTimelineGrouping: a closed set of values.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum UIPlacementTimelineGrouping: Codable, Hashable, Sendable {
+    case adjacent
+    case sameClass
+    case single
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [UIPlacementTimelineGrouping] = [.adjacent, .sameClass, .single]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "adjacent": self = .adjacent
+        case "same_class": self = .sameClass
+        case "single": self = .single
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .adjacent: "adjacent"
+        case .sameClass: "same_class"
+        case .single: "single"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// UIPlacementTimelineStyle: a closed set of values.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum UIPlacementTimelineStyle: Codable, Hashable, Sendable {
+    case compact
+    case card
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [UIPlacementTimelineStyle] = [.compact, .card]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "compact": self = .compact
+        case "card": self = .card
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .compact: "compact"
+        case .card: "card"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// UIPlacementTimelineLeaf: a closed set of values.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum UIPlacementTimelineLeaf: Codable, Hashable, Sendable {
+    case position
+    case initialDisclosure
+    case grouping
+    case style
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [UIPlacementTimelineLeaf] = [.position, .initialDisclosure, .grouping, .style]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "position": self = .position
+        case "initial_disclosure": self = .initialDisclosure
+        case "grouping": self = .grouping
+        case "style": self = .style
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .position: "position"
+        case .initialDisclosure: "initial_disclosure"
+        case .grouping: "grouping"
+        case .style: "style"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+public nonisolated struct UIPlacementTimelineEntry: Codable, Hashable, Sendable {
+    public var classId: UIPlacementTimelineClassID
+    public var position: UIPlacementTimelinePosition?
+
+    public init(classId: UIPlacementTimelineClassID = .unknown(""), position: UIPlacementTimelinePosition? = nil) {
+        self.classId = classId
+        self.position = position
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case classId = "class_id"
+        case position
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.classId = (try? c.decodeIfPresent(UIPlacementTimelineClassID.self, forKey: .classId)) ?? .unknown("")
+        self.position = try? c.decodeIfPresent(UIPlacementTimelinePosition.self, forKey: .position)
+    }
+}
+
+/// One timeline scope layer. Every omitted leaf inherits independently through global, form factor and client scope.
+public nonisolated struct UIPlacementTimelineBucket: Codable, Hashable, Sendable {
+    public var scope: UIPlacementScope
+    public var entries: [UIPlacementTimelineEntry]?
+    public var initialDisclosure: UIPlacementTimelineDisclosure?
+    public var grouping: UIPlacementTimelineGrouping?
+    public var style: UIPlacementTimelineStyle?
+
+    public init(scope: UIPlacementScope = UIPlacementScope(""), entries: [UIPlacementTimelineEntry]? = nil, initialDisclosure: UIPlacementTimelineDisclosure? = nil, grouping: UIPlacementTimelineGrouping? = nil, style: UIPlacementTimelineStyle? = nil) {
+        self.scope = scope
+        self.entries = entries
+        self.initialDisclosure = initialDisclosure
+        self.grouping = grouping
+        self.style = style
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case scope
+        case entries
+        case initialDisclosure = "initial_disclosure"
+        case grouping
+        case style
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.scope = (try? c.decodeIfPresent(UIPlacementScope.self, forKey: .scope)) ?? UIPlacementScope("")
+        self.entries = try? c.decodeIfPresent([UIPlacementTimelineEntry].self, forKey: .entries)
+        self.initialDisclosure = try? c.decodeIfPresent(UIPlacementTimelineDisclosure.self, forKey: .initialDisclosure)
+        self.grouping = try? c.decodeIfPresent(UIPlacementTimelineGrouping.self, forKey: .grouping)
+        self.style = try? c.decodeIfPresent(UIPlacementTimelineStyle.self, forKey: .style)
+    }
+}
+
+/// The accepted timeline baseline and explicit overrides stored in the same owner row and revision as the
+/// conversation layout. adopted is false until the first baseline adoption.
+public nonisolated struct UIPlacementTimelineSection: Codable, Hashable, Sendable {
+    public var adopted: Bool?
+    public var baseline: [UIPlacementTimelineBucket]
+    public var overrides: [UIPlacementTimelineBucket]
+
+    public init(adopted: Bool? = nil, baseline: [UIPlacementTimelineBucket] = [], overrides: [UIPlacementTimelineBucket] = []) {
+        self.adopted = adopted
+        self.baseline = baseline
+        self.overrides = overrides
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case adopted
+        case baseline
+        case overrides
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.adopted = try? c.decodeIfPresent(Bool.self, forKey: .adopted)
+        self.baseline = (try? c.decodeIfPresent([UIPlacementTimelineBucket].self, forKey: .baseline)) ?? []
+        self.overrides = (try? c.decodeIfPresent([UIPlacementTimelineBucket].self, forKey: .overrides)) ?? []
+    }
+}
+
+public nonisolated struct UIPlacementTimelineCatalogEntry: Codable, Hashable, Sendable {
+    public var classId: UIPlacementTimelineClassID
+    public var hosts: [String]
+    public var defaultPosition: UIPlacementTimelinePosition
+
+    public init(classId: UIPlacementTimelineClassID = .unknown(""), hosts: [String] = [], defaultPosition: UIPlacementTimelinePosition = .unknown("")) {
+        self.classId = classId
+        self.hosts = hosts
+        self.defaultPosition = defaultPosition
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case classId = "class_id"
+        case hosts
+        case defaultPosition = "default_position"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.classId = (try? c.decodeIfPresent(UIPlacementTimelineClassID.self, forKey: .classId)) ?? .unknown("")
+        self.hosts = (try? c.decodeIfPresent([String].self, forKey: .hosts)) ?? []
+        self.defaultPosition = (try? c.decodeIfPresent(UIPlacementTimelinePosition.self, forKey: .defaultPosition)) ?? .unknown("")
+    }
+}
+
+/// Timeline classes, hosts and scene choices offered by this owner. The whole member contributes to the
+/// recommendation digest.
+public nonisolated struct UIPlacementTimelineRecommendation: Codable, Hashable, Sendable {
+    public var catalog: [UIPlacementTimelineCatalogEntry]
+    public var baseline: [UIPlacementTimelineBucket]
+    public var disclosures: [UIPlacementTimelineDisclosure]
+    public var groupings: [UIPlacementTimelineGrouping]
+    public var styles: [UIPlacementTimelineStyle]
+
+    public init(catalog: [UIPlacementTimelineCatalogEntry] = [], baseline: [UIPlacementTimelineBucket] = [], disclosures: [UIPlacementTimelineDisclosure] = [], groupings: [UIPlacementTimelineGrouping] = [], styles: [UIPlacementTimelineStyle] = []) {
+        self.catalog = catalog
+        self.baseline = baseline
+        self.disclosures = disclosures
+        self.groupings = groupings
+        self.styles = styles
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case catalog
+        case baseline
+        case disclosures
+        case groupings
+        case styles
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.catalog = (try? c.decodeIfPresent([UIPlacementTimelineCatalogEntry].self, forKey: .catalog)) ?? []
+        self.baseline = (try? c.decodeIfPresent([UIPlacementTimelineBucket].self, forKey: .baseline)) ?? []
+        self.disclosures = (try? c.decodeIfPresent([UIPlacementTimelineDisclosure].self, forKey: .disclosures)) ?? []
+        self.groupings = (try? c.decodeIfPresent([UIPlacementTimelineGrouping].self, forKey: .groupings)) ?? []
+        self.styles = (try? c.decodeIfPresent([UIPlacementTimelineStyle].self, forKey: .styles)) ?? []
     }
 }
 
@@ -630,13 +1106,21 @@ public nonisolated struct UIPlacementRecommendation: Codable, Hashable, Sendable
     public var variantChoices: [UIPlacementVariantChoices]?
     public var entryChoices: [UIPlacementEntryChoices]?
     public var indentChoices: [UIPlacementIndentChoices]?
+    /// The built-in curated presets available for this owner. Absent (empty) for owners without a catalog, such as
+    /// the assistant-private owner; older clients ignore the member.
+    public var presets: [UIPlacementPreset]?
+    /// Present only when the client explicitly negotiates ui_placements_timeline_v1. This member participates in
+    /// digest.
+    public var timeline: UIPlacementTimelineRecommendation?
 
-    public init(digest: String = "", baseline: [UIPlacementBucket] = [], variantChoices: [UIPlacementVariantChoices]? = nil, entryChoices: [UIPlacementEntryChoices]? = nil, indentChoices: [UIPlacementIndentChoices]? = nil) {
+    public init(digest: String = "", baseline: [UIPlacementBucket] = [], variantChoices: [UIPlacementVariantChoices]? = nil, entryChoices: [UIPlacementEntryChoices]? = nil, indentChoices: [UIPlacementIndentChoices]? = nil, presets: [UIPlacementPreset]? = nil, timeline: UIPlacementTimelineRecommendation? = nil) {
         self.digest = digest
         self.baseline = baseline
         self.variantChoices = variantChoices
         self.entryChoices = entryChoices
         self.indentChoices = indentChoices
+        self.presets = presets
+        self.timeline = timeline
     }
 
     enum CodingKeys: String, CodingKey {
@@ -645,6 +1129,8 @@ public nonisolated struct UIPlacementRecommendation: Codable, Hashable, Sendable
         case variantChoices = "variant_choices"
         case entryChoices = "entry_choices"
         case indentChoices = "indent_choices"
+        case presets
+        case timeline
     }
 
     public init(from decoder: Decoder) throws {
@@ -654,6 +1140,8 @@ public nonisolated struct UIPlacementRecommendation: Codable, Hashable, Sendable
         self.variantChoices = try? c.decodeIfPresent([UIPlacementVariantChoices].self, forKey: .variantChoices)
         self.entryChoices = try? c.decodeIfPresent([UIPlacementEntryChoices].self, forKey: .entryChoices)
         self.indentChoices = try? c.decodeIfPresent([UIPlacementIndentChoices].self, forKey: .indentChoices)
+        self.presets = try? c.decodeIfPresent([UIPlacementPreset].self, forKey: .presets)
+        self.timeline = try? c.decodeIfPresent(UIPlacementTimelineRecommendation.self, forKey: .timeline)
     }
 }
 
@@ -683,8 +1171,10 @@ public nonisolated struct UIPlacementTarget: Codable, Hashable, Sendable {
     }
 }
 
-/// A confirmed leaf. Binding adopts the recommended group and host applicability, and seeds visibility when the entry
-/// has none. Order, slot and entry_variant are addressed by entry. Limit, variant and indent are addressed by region.
+/// A confirmed or planned leaf. Binding adopts the recommended group and host applicability, and seeds visibility
+/// when the entry has none. Order, slot and entry_variant are addressed by entry in legacy confirmations; plan
+/// changes address region-level order, limit, variant and indent without an entry ID. Timeline changes use
+/// UIPlacementTimelinePlanChange instead.
 /// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
 public nonisolated enum UIPlacementLeaf: Codable, Hashable, Sendable {
     case binding
@@ -771,11 +1261,18 @@ public nonisolated enum UIPlacementOp: Codable, Hashable, Sendable {
     case setIndent(UIPlacementSetIndent)
     case clearOverride(UIPlacementClearOverride)
     case adoptRecommendation(UIPlacementAdoptRecommendation)
+    case adoptTimelineBaseline(UIPlacementAdoptTimelineBaseline)
+    case setTimelinePosition(UIPlacementSetTimelinePosition)
+    case setTimelineScene(UIPlacementSetTimelineScene)
+    case clearTimelineOverride(UIPlacementClearTimelineOverride)
     case undoGroupedAdoption(UIPlacementUndoGroupedAdoption)
+    case applyPlan(UIPlacementApplyPlan)
+    case takeOverTimeline(UIPlacementTakeOverTimeline)
+    case switchTemplate(UIPlacementSwitchTemplate)
     /// A op this app does not know, or a variant it could not read: skipped when drawn.
     case unknown(op: String)
 
-    public static let ops = ["set_visibility", "move_before", "set_limit", "set_variant", "set_slot", "set_entry_variant", "set_indent", "clear_override", "adopt_recommendation", "undo_grouped_adoption"]
+    public static let ops = ["set_visibility", "move_before", "set_limit", "set_variant", "set_slot", "set_entry_variant", "set_indent", "clear_override", "adopt_recommendation", "adopt_timeline_baseline", "set_timeline_position", "set_timeline_scene", "clear_timeline_override", "undo_grouped_adoption", "apply_plan", "take_over_timeline", "switch_template"]
 
     private enum TagKey: String, CodingKey {
         case tag = "op"
@@ -792,7 +1289,14 @@ public nonisolated enum UIPlacementOp: Codable, Hashable, Sendable {
         case .setIndent: "set_indent"
         case .clearOverride: "clear_override"
         case .adoptRecommendation: "adopt_recommendation"
+        case .adoptTimelineBaseline: "adopt_timeline_baseline"
+        case .setTimelinePosition: "set_timeline_position"
+        case .setTimelineScene: "set_timeline_scene"
+        case .clearTimelineOverride: "clear_timeline_override"
         case .undoGroupedAdoption: "undo_grouped_adoption"
+        case .applyPlan: "apply_plan"
+        case .takeOverTimeline: "take_over_timeline"
+        case .switchTemplate: "switch_template"
         case .unknown(let t): t
         }
     }
@@ -810,7 +1314,14 @@ public nonisolated enum UIPlacementOp: Codable, Hashable, Sendable {
         case "set_indent": decode = Self.decodeSetIndent
         case "clear_override": decode = Self.decodeClearOverride
         case "adopt_recommendation": decode = Self.decodeAdoptRecommendation
+        case "adopt_timeline_baseline": decode = Self.decodeAdoptTimelineBaseline
+        case "set_timeline_position": decode = Self.decodeSetTimelinePosition
+        case "set_timeline_scene": decode = Self.decodeSetTimelineScene
+        case "clear_timeline_override": decode = Self.decodeClearTimelineOverride
         case "undo_grouped_adoption": decode = Self.decodeUndoGroupedAdoption
+        case "apply_plan": decode = Self.decodeApplyPlan
+        case "take_over_timeline": decode = Self.decodeTakeOverTimeline
+        case "switch_template": decode = Self.decodeSwitchTemplate
         default: self = .unknown(op: t); return
         }
         self = decode(decoder, t)
@@ -862,8 +1373,295 @@ public nonisolated enum UIPlacementOp: Codable, Hashable, Sendable {
     }
 
     @inline(never)
+    private static func decodeAdoptTimelineBaseline(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? UIPlacementAdoptTimelineBaseline(from: decoder)).map { .adoptTimelineBaseline($0) } ?? .unknown(op: tag)
+    }
+
+    @inline(never)
+    private static func decodeSetTimelinePosition(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? UIPlacementSetTimelinePosition(from: decoder)).map { .setTimelinePosition($0) } ?? .unknown(op: tag)
+    }
+
+    @inline(never)
+    private static func decodeSetTimelineScene(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? UIPlacementSetTimelineScene(from: decoder)).map { .setTimelineScene($0) } ?? .unknown(op: tag)
+    }
+
+    @inline(never)
+    private static func decodeClearTimelineOverride(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? UIPlacementClearTimelineOverride(from: decoder)).map { .clearTimelineOverride($0) } ?? .unknown(op: tag)
+    }
+
+    @inline(never)
     private static func decodeUndoGroupedAdoption(_ decoder: Decoder, _ tag: String) -> Self {
         (try? UIPlacementUndoGroupedAdoption(from: decoder)).map { .undoGroupedAdoption($0) } ?? .unknown(op: tag)
+    }
+
+    @inline(never)
+    private static func decodeApplyPlan(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? UIPlacementApplyPlan(from: decoder)).map { .applyPlan($0) } ?? .unknown(op: tag)
+    }
+
+    @inline(never)
+    private static func decodeTakeOverTimeline(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? UIPlacementTakeOverTimeline(from: decoder)).map { .takeOverTimeline($0) } ?? .unknown(op: tag)
+    }
+
+    @inline(never)
+    private static func decodeSwitchTemplate(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? UIPlacementSwitchTemplate(from: decoder)).map { .switchTemplate($0) } ?? .unknown(op: tag)
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        if case .unknown(let a) = lhs {
+            if case .unknown(let b) = rhs { return a == b }
+            return false
+        }
+        if case .unknown = rhs { return false }
+        let tag = lhs.op
+        guard tag == rhs.op else { return false }
+        let equal: (Self, Self) -> Bool
+        switch tag {
+        case "set_visibility": equal = Self.equalSetVisibility
+        case "move_before": equal = Self.equalMoveBefore
+        case "set_limit": equal = Self.equalSetLimit
+        case "set_variant": equal = Self.equalSetVariant
+        case "set_slot": equal = Self.equalSetSlot
+        case "set_entry_variant": equal = Self.equalSetEntryVariant
+        case "set_indent": equal = Self.equalSetIndent
+        case "clear_override": equal = Self.equalClearOverride
+        case "adopt_recommendation": equal = Self.equalAdoptRecommendation
+        case "adopt_timeline_baseline": equal = Self.equalAdoptTimelineBaseline
+        case "set_timeline_position": equal = Self.equalSetTimelinePosition
+        case "set_timeline_scene": equal = Self.equalSetTimelineScene
+        case "clear_timeline_override": equal = Self.equalClearTimelineOverride
+        case "undo_grouped_adoption": equal = Self.equalUndoGroupedAdoption
+        case "apply_plan": equal = Self.equalApplyPlan
+        case "take_over_timeline": equal = Self.equalTakeOverTimeline
+        case "switch_template": equal = Self.equalSwitchTemplate
+        default: return false
+        }
+        return equal(lhs, rhs)
+    }
+
+    @inline(never)
+    private static func equalSetVisibility(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .setVisibility(let a) = lhs, case .setVisibility(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalMoveBefore(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .moveBefore(let a) = lhs, case .moveBefore(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalSetLimit(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .setLimit(let a) = lhs, case .setLimit(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalSetVariant(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .setVariant(let a) = lhs, case .setVariant(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalSetSlot(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .setSlot(let a) = lhs, case .setSlot(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalSetEntryVariant(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .setEntryVariant(let a) = lhs, case .setEntryVariant(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalSetIndent(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .setIndent(let a) = lhs, case .setIndent(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalClearOverride(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .clearOverride(let a) = lhs, case .clearOverride(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalAdoptRecommendation(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .adoptRecommendation(let a) = lhs, case .adoptRecommendation(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalAdoptTimelineBaseline(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .adoptTimelineBaseline(let a) = lhs, case .adoptTimelineBaseline(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalSetTimelinePosition(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .setTimelinePosition(let a) = lhs, case .setTimelinePosition(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalSetTimelineScene(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .setTimelineScene(let a) = lhs, case .setTimelineScene(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalClearTimelineOverride(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .clearTimelineOverride(let a) = lhs, case .clearTimelineOverride(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalUndoGroupedAdoption(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .undoGroupedAdoption(let a) = lhs, case .undoGroupedAdoption(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalApplyPlan(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .applyPlan(let a) = lhs, case .applyPlan(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalTakeOverTimeline(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .takeOverTimeline(let a) = lhs, case .takeOverTimeline(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalSwitchTemplate(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .switchTemplate(let a) = lhs, case .switchTemplate(let b) = rhs else { return false }
+        return a == b
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        if case .unknown(let raw) = self {
+            hasher.combine(0)
+            hasher.combine(raw)
+            return
+        }
+        let tag = self.op
+        hasher.combine(1)
+        hasher.combine(tag)
+        let hashPayload: (Self, inout Hasher) -> Void
+        switch tag {
+        case "set_visibility": hashPayload = Self.hashSetVisibility
+        case "move_before": hashPayload = Self.hashMoveBefore
+        case "set_limit": hashPayload = Self.hashSetLimit
+        case "set_variant": hashPayload = Self.hashSetVariant
+        case "set_slot": hashPayload = Self.hashSetSlot
+        case "set_entry_variant": hashPayload = Self.hashSetEntryVariant
+        case "set_indent": hashPayload = Self.hashSetIndent
+        case "clear_override": hashPayload = Self.hashClearOverride
+        case "adopt_recommendation": hashPayload = Self.hashAdoptRecommendation
+        case "adopt_timeline_baseline": hashPayload = Self.hashAdoptTimelineBaseline
+        case "set_timeline_position": hashPayload = Self.hashSetTimelinePosition
+        case "set_timeline_scene": hashPayload = Self.hashSetTimelineScene
+        case "clear_timeline_override": hashPayload = Self.hashClearTimelineOverride
+        case "undo_grouped_adoption": hashPayload = Self.hashUndoGroupedAdoption
+        case "apply_plan": hashPayload = Self.hashApplyPlan
+        case "take_over_timeline": hashPayload = Self.hashTakeOverTimeline
+        case "switch_template": hashPayload = Self.hashSwitchTemplate
+        default: return
+        }
+        hashPayload(self, &hasher)
+    }
+
+    @inline(never)
+    private static func hashSetVisibility(_ value: Self, into hasher: inout Hasher) {
+        if case .setVisibility(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashMoveBefore(_ value: Self, into hasher: inout Hasher) {
+        if case .moveBefore(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashSetLimit(_ value: Self, into hasher: inout Hasher) {
+        if case .setLimit(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashSetVariant(_ value: Self, into hasher: inout Hasher) {
+        if case .setVariant(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashSetSlot(_ value: Self, into hasher: inout Hasher) {
+        if case .setSlot(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashSetEntryVariant(_ value: Self, into hasher: inout Hasher) {
+        if case .setEntryVariant(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashSetIndent(_ value: Self, into hasher: inout Hasher) {
+        if case .setIndent(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashClearOverride(_ value: Self, into hasher: inout Hasher) {
+        if case .clearOverride(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashAdoptRecommendation(_ value: Self, into hasher: inout Hasher) {
+        if case .adoptRecommendation(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashAdoptTimelineBaseline(_ value: Self, into hasher: inout Hasher) {
+        if case .adoptTimelineBaseline(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashSetTimelinePosition(_ value: Self, into hasher: inout Hasher) {
+        if case .setTimelinePosition(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashSetTimelineScene(_ value: Self, into hasher: inout Hasher) {
+        if case .setTimelineScene(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashClearTimelineOverride(_ value: Self, into hasher: inout Hasher) {
+        if case .clearTimelineOverride(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashUndoGroupedAdoption(_ value: Self, into hasher: inout Hasher) {
+        if case .undoGroupedAdoption(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashApplyPlan(_ value: Self, into hasher: inout Hasher) {
+        if case .applyPlan(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashTakeOverTimeline(_ value: Self, into hasher: inout Hasher) {
+        if case .takeOverTimeline(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashSwitchTemplate(_ value: Self, into hasher: inout Hasher) {
+        if case .switchTemplate(let v) = value { hasher.combine(v) }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -877,7 +1675,14 @@ public nonisolated enum UIPlacementOp: Codable, Hashable, Sendable {
         case .setIndent(let v): try v.encode(to: encoder)
         case .clearOverride(let v): try v.encode(to: encoder)
         case .adoptRecommendation(let v): try v.encode(to: encoder)
+        case .adoptTimelineBaseline(let v): try v.encode(to: encoder)
+        case .setTimelinePosition(let v): try v.encode(to: encoder)
+        case .setTimelineScene(let v): try v.encode(to: encoder)
+        case .clearTimelineOverride(let v): try v.encode(to: encoder)
         case .undoGroupedAdoption(let v): try v.encode(to: encoder)
+        case .applyPlan(let v): try v.encode(to: encoder)
+        case .takeOverTimeline(let v): try v.encode(to: encoder)
+        case .switchTemplate(let v): try v.encode(to: encoder)
         case .unknown: break
         }
         var c = encoder.container(keyedBy: TagKey.self)
@@ -1104,21 +1909,807 @@ public nonisolated struct UIPlacementUndoGroupedAdoption: Codable, Hashable, Sen
     }
 }
 
+/// Set one registered class's position in a timeline scope. protected, unknown and unregistered class IDs reject the
+/// whole batch.
+public nonisolated struct UIPlacementSetTimelinePosition: Codable, Hashable, Sendable {
+    public var scope: UIPlacementScope
+    public var classId: UIPlacementTimelineClassID
+    public var position: UIPlacementTimelinePosition
+
+    public init(scope: UIPlacementScope = UIPlacementScope(""), classId: UIPlacementTimelineClassID = .unknown(""), position: UIPlacementTimelinePosition = .unknown("")) {
+        self.scope = scope
+        self.classId = classId
+        self.position = position
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case scope
+        case classId = "class_id"
+        case position
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.scope = (try? c.decodeIfPresent(UIPlacementScope.self, forKey: .scope)) ?? UIPlacementScope("")
+        self.classId = (try? c.decodeIfPresent(UIPlacementTimelineClassID.self, forKey: .classId)) ?? .unknown("")
+        self.position = (try? c.decodeIfPresent(UIPlacementTimelinePosition.self, forKey: .position)) ?? .unknown("")
+    }
+}
+
+/// Set only the supplied scene leaves in one timeline scope. At least one of initial_disclosure, grouping or style is
+/// required.
+public nonisolated struct UIPlacementSetTimelineScene: Codable, Hashable, Sendable {
+    public var scope: UIPlacementScope
+    public var initialDisclosure: UIPlacementTimelineDisclosure?
+    public var grouping: UIPlacementTimelineGrouping?
+    public var style: UIPlacementTimelineStyle?
+
+    public init(scope: UIPlacementScope = UIPlacementScope(""), initialDisclosure: UIPlacementTimelineDisclosure? = nil, grouping: UIPlacementTimelineGrouping? = nil, style: UIPlacementTimelineStyle? = nil) {
+        self.scope = scope
+        self.initialDisclosure = initialDisclosure
+        self.grouping = grouping
+        self.style = style
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case scope
+        case initialDisclosure = "initial_disclosure"
+        case grouping
+        case style
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.scope = (try? c.decodeIfPresent(UIPlacementScope.self, forKey: .scope)) ?? UIPlacementScope("")
+        self.initialDisclosure = try? c.decodeIfPresent(UIPlacementTimelineDisclosure.self, forKey: .initialDisclosure)
+        self.grouping = try? c.decodeIfPresent(UIPlacementTimelineGrouping.self, forKey: .grouping)
+        self.style = try? c.decodeIfPresent(UIPlacementTimelineStyle.self, forKey: .style)
+    }
+}
+
+/// Clear one timeline override leaf. position requires class_id; the scene leaves forbid it.
+public nonisolated struct UIPlacementClearTimelineOverride: Codable, Hashable, Sendable {
+    public var scope: UIPlacementScope
+    public var leaf: UIPlacementTimelineLeaf
+    public var classId: UIPlacementTimelineClassID?
+
+    public init(scope: UIPlacementScope = UIPlacementScope(""), leaf: UIPlacementTimelineLeaf = .unknown(""), classId: UIPlacementTimelineClassID? = nil) {
+        self.scope = scope
+        self.leaf = leaf
+        self.classId = classId
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case scope
+        case leaf
+        case classId = "class_id"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.scope = (try? c.decodeIfPresent(UIPlacementScope.self, forKey: .scope)) ?? UIPlacementScope("")
+        self.leaf = (try? c.decodeIfPresent(UIPlacementTimelineLeaf.self, forKey: .leaf)) ?? .unknown("")
+        self.classId = try? c.decodeIfPresent(UIPlacementTimelineClassID.self, forKey: .classId)
+    }
+}
+
+/// Adopt the previewed timeline baseline under the supplied revision and recommendation digest. The first adoption
+/// seeds the legacy fold decision once; later adoptions never read or write that profile value. The whole pre-image
+/// participates in the same protected undo as grouped recommendation adoption.
+public nonisolated struct UIPlacementAdoptTimelineBaseline: Codable, Hashable, Sendable {
+    public var revision: UIPlacementRevision
+    public var recommendationDigest: String
+
+    public init(revision: UIPlacementRevision = UIPlacementRevision(""), recommendationDigest: String = "") {
+        self.revision = revision
+        self.recommendationDigest = recommendationDigest
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case revision
+        case recommendationDigest = "recommendation_digest"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.revision = (try? c.decodeIfPresent(UIPlacementRevision.self, forKey: .revision)) ?? UIPlacementRevision("")
+        self.recommendationDigest = (try? c.decodeIfPresent(String.self, forKey: .recommendationDigest)) ?? ""
+    }
+}
+
+/// A supported client host for resolved placement reads.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum UIPlacementHost: Codable, Hashable, Sendable {
+    case web
+    case ios
+    case macos
+    case android
+    case harmony
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [UIPlacementHost] = [.web, .ios, .macos, .android, .harmony]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "web": self = .web
+        case "ios": self = .ios
+        case "macos": self = .macos
+        case "android": self = .android
+        case "harmony": self = .harmony
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .web: "web"
+        case .ios: "ios"
+        case .macos: "macos"
+        case .android: "android"
+        case .harmony: "harmony"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// An optional mount point within a region when the same region has multiple host entry points with distinct
+/// behavior.
+/// It encodes as the bare string.
+public nonisolated struct UIPlacementMountID: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// How a host applies a region's numeric limit to visible entries.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum UIPlacementCountRule: Codable, Hashable, Sendable {
+    case overflow
+    case content
+    case truncate
+    case protectedTotal
+    case none
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [UIPlacementCountRule] = [.overflow, .content, .truncate, .protectedTotal, .none]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "overflow": self = .overflow
+        case "content": self = .content
+        case "truncate": self = .truncate
+        case "protected_total": self = .protectedTotal
+        case "none": self = .none
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .overflow: "overflow"
+        case .content: "content"
+        case .truncate: "truncate"
+        case .protectedTotal: "protected_total"
+        case .none: "none"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// Which layer produced an entry's resolved placement.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum UIPlacementResolvedSource: Codable, Hashable, Sendable {
+    case override
+    case adopted
+    case released
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [UIPlacementResolvedSource] = [.override, .adopted, .released]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "override": self = .override
+        case "adopted": self = .adopted
+        case "released": self = .released
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .override: "override"
+        case .adopted: "adopted"
+        case .released: "released"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// One entry in a server-resolved region, ordered in final display order including hidden entries.
+public nonisolated struct UIPlacementResolvedEntry: Codable, Hashable, Sendable {
+    public var id: UIPlacementID
+    public var visibility: UIPlacementVisibility
+    public var slot: UIPlacementSlotID?
+    public var variant: UIPlacementEntryVariantID?
+    public var source: UIPlacementResolvedSource
+
+    public init(id: UIPlacementID = UIPlacementID(""), visibility: UIPlacementVisibility = .unknown(""), slot: UIPlacementSlotID? = nil, variant: UIPlacementEntryVariantID? = nil, source: UIPlacementResolvedSource = .unknown("")) {
+        self.id = id
+        self.visibility = visibility
+        self.slot = slot
+        self.variant = variant
+        self.source = source
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case visibility
+        case slot
+        case variant
+        case source
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? c.decodeIfPresent(UIPlacementID.self, forKey: .id)) ?? UIPlacementID("")
+        self.visibility = (try? c.decodeIfPresent(UIPlacementVisibility.self, forKey: .visibility)) ?? .unknown("")
+        self.slot = try? c.decodeIfPresent(UIPlacementSlotID.self, forKey: .slot)
+        self.variant = try? c.decodeIfPresent(UIPlacementEntryVariantID.self, forKey: .variant)
+        self.source = (try? c.decodeIfPresent(UIPlacementResolvedSource.self, forKey: .source)) ?? .unknown("")
+    }
+}
+
+/// One server-resolved region for a host scope, including unadopted released entries, final order and counting rule.
+public nonisolated struct UIPlacementResolvedBucket: Codable, Hashable, Sendable {
+    public var scope: UIPlacementScope
+    public var regionId: UIPlacementRegionID
+    public var mount: UIPlacementMountID?
+    public var countRule: UIPlacementCountRule
+    public var limit: Int?
+    public var variant: UIPlacementVariantID?
+    public var indent: UIPlacementIndent?
+    public var entries: [UIPlacementResolvedEntry]
+
+    public init(scope: UIPlacementScope = UIPlacementScope(""), regionId: UIPlacementRegionID = UIPlacementRegionID(""), mount: UIPlacementMountID? = nil, countRule: UIPlacementCountRule = .unknown(""), limit: Int? = nil, variant: UIPlacementVariantID? = nil, indent: UIPlacementIndent? = nil, entries: [UIPlacementResolvedEntry] = []) {
+        self.scope = scope
+        self.regionId = regionId
+        self.mount = mount
+        self.countRule = countRule
+        self.limit = limit
+        self.variant = variant
+        self.indent = indent
+        self.entries = entries
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case scope
+        case regionId = "region_id"
+        case mount
+        case countRule = "count_rule"
+        case limit
+        case variant
+        case indent
+        case entries
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.scope = (try? c.decodeIfPresent(UIPlacementScope.self, forKey: .scope)) ?? UIPlacementScope("")
+        self.regionId = (try? c.decodeIfPresent(UIPlacementRegionID.self, forKey: .regionId)) ?? UIPlacementRegionID("")
+        self.mount = try? c.decodeIfPresent(UIPlacementMountID.self, forKey: .mount)
+        self.countRule = (try? c.decodeIfPresent(UIPlacementCountRule.self, forKey: .countRule)) ?? .unknown("")
+        self.limit = try? c.decodeIfPresent(Int.self, forKey: .limit)
+        self.variant = try? c.decodeIfPresent(UIPlacementVariantID.self, forKey: .variant)
+        self.indent = try? c.decodeIfPresent(UIPlacementIndent.self, forKey: .indent)
+        self.entries = (try? c.decodeIfPresent([UIPlacementResolvedEntry].self, forKey: .entries)) ?? []
+    }
+}
+
+/// Whether a diff plan targets the current recommendation or a named preset.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum UIPlacementPlanSourceKind: Codable, Hashable, Sendable {
+    case recommendation
+    case preset
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [UIPlacementPlanSourceKind] = [.recommendation, .preset]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "recommendation": self = .recommendation
+        case "preset": self = .preset
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .recommendation: "recommendation"
+        case .preset: "preset"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// The target source of a server-computed diff plan.
+public nonisolated struct UIPlacementPlanSource: Codable, Hashable, Sendable {
+    public var kind: UIPlacementPlanSourceKind
+    public var presetId: UIPlacementPresetID?
+
+    public init(kind: UIPlacementPlanSourceKind = .unknown(""), presetId: UIPlacementPresetID? = nil) {
+        self.kind = kind
+        self.presetId = presetId
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case presetId = "preset_id"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.kind = (try? c.decodeIfPresent(UIPlacementPlanSourceKind.self, forKey: .kind)) ?? .unknown("")
+        self.presetId = try? c.decodeIfPresent(UIPlacementPresetID.self, forKey: .presetId)
+    }
+}
+
+/// Before or after leaf value in a diff plan change. Carries only the field(s) changed by that item.
+public nonisolated struct UIPlacementPlanValue: Codable, Hashable, Sendable {
+    public var visibility: UIPlacementVisibility?
+    public var slot: UIPlacementSlotID?
+    /// The region variant ID when leaf is variant.
+    public var variant: UIPlacementVariantID?
+    /// The entry variant ID when leaf is binding or entry_variant.
+    public var entryVariant: UIPlacementEntryVariantID?
+    public var order: [UIPlacementID]?
+    public var limit: Int?
+    public var indent: UIPlacementIndent?
+
+    public init(visibility: UIPlacementVisibility? = nil, slot: UIPlacementSlotID? = nil, variant: UIPlacementVariantID? = nil, entryVariant: UIPlacementEntryVariantID? = nil, order: [UIPlacementID]? = nil, limit: Int? = nil, indent: UIPlacementIndent? = nil) {
+        self.visibility = visibility
+        self.slot = slot
+        self.variant = variant
+        self.entryVariant = entryVariant
+        self.order = order
+        self.limit = limit
+        self.indent = indent
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case visibility
+        case slot
+        case variant
+        case entryVariant = "entry_variant"
+        case order
+        case limit
+        case indent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.visibility = try? c.decodeIfPresent(UIPlacementVisibility.self, forKey: .visibility)
+        self.slot = try? c.decodeIfPresent(UIPlacementSlotID.self, forKey: .slot)
+        self.variant = try? c.decodeIfPresent(UIPlacementVariantID.self, forKey: .variant)
+        self.entryVariant = try? c.decodeIfPresent(UIPlacementEntryVariantID.self, forKey: .entryVariant)
+        self.order = try? c.decodeIfPresent([UIPlacementID].self, forKey: .order)
+        self.limit = try? c.decodeIfPresent(Int.self, forKey: .limit)
+        self.indent = try? c.decodeIfPresent(UIPlacementIndent.self, forKey: .indent)
+    }
+}
+
+/// Whether applying a planned change adopts a new item, updates the accepted baseline, replaces an explicit override,
+/// or activates a dormant unbound choice.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum UIPlacementPlanChangeState: Codable, Hashable, Sendable {
+    case new
+    case update
+    case overrides
+    case dormant
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [UIPlacementPlanChangeState] = [.new, .update, .overrides, .dormant]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "new": self = .new
+        case "update": self = .update
+        case "overrides": self = .overrides
+        case "dormant": self = .dormant
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .new: "new"
+        case .update: "update"
+        case .overrides: "overrides"
+        case .dormant: "dormant"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// One selectable item in a server-computed diff plan. Clients treat key as an opaque string.
+public nonisolated struct UIPlacementPlanChange: Codable, Hashable, Sendable {
+    public var key: String
+    public var regionId: UIPlacementRegionID
+    /// Present for entry-level changes; omitted for region-level order, limit, variant and indent changes.
+    public var id: UIPlacementID?
+    public var leaf: UIPlacementLeaf
+    public var writeScope: UIPlacementScope
+    public var current: UIPlacementPlanValue?
+    public var target: UIPlacementPlanValue
+    public var state: UIPlacementPlanChangeState
+
+    public init(key: String = "", regionId: UIPlacementRegionID = UIPlacementRegionID(""), id: UIPlacementID? = nil, leaf: UIPlacementLeaf = .unknown(""), writeScope: UIPlacementScope = UIPlacementScope(""), current: UIPlacementPlanValue? = nil, target: UIPlacementPlanValue = UIPlacementPlanValue(), state: UIPlacementPlanChangeState = .unknown("")) {
+        self.key = key
+        self.regionId = regionId
+        self.id = id
+        self.leaf = leaf
+        self.writeScope = writeScope
+        self.current = current
+        self.target = target
+        self.state = state
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case key
+        case regionId = "region_id"
+        case id
+        case leaf
+        case writeScope = "write_scope"
+        case current
+        case target
+        case state
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.key = (try? c.decodeIfPresent(String.self, forKey: .key)) ?? ""
+        self.regionId = (try? c.decodeIfPresent(UIPlacementRegionID.self, forKey: .regionId)) ?? UIPlacementRegionID("")
+        self.id = try? c.decodeIfPresent(UIPlacementID.self, forKey: .id)
+        self.leaf = (try? c.decodeIfPresent(UIPlacementLeaf.self, forKey: .leaf)) ?? .unknown("")
+        self.writeScope = (try? c.decodeIfPresent(UIPlacementScope.self, forKey: .writeScope)) ?? UIPlacementScope("")
+        self.current = try? c.decodeIfPresent(UIPlacementPlanValue.self, forKey: .current)
+        self.target = (try? c.decodeIfPresent(UIPlacementPlanValue.self, forKey: .target)) ?? UIPlacementPlanValue()
+        self.state = (try? c.decodeIfPresent(UIPlacementPlanChangeState.self, forKey: .state)) ?? .unknown("")
+    }
+}
+
+/// One selectable timeline class position change in a server-computed diff plan. Clients treat key as an opaque
+/// string.
+public nonisolated struct UIPlacementTimelinePlanChange: Codable, Hashable, Sendable {
+    public var key: String
+    public var classId: UIPlacementTimelineClassID
+    public var writeScope: UIPlacementScope
+    public var current: UIPlacementTimelinePosition?
+    public var target: UIPlacementTimelinePosition
+    public var state: UIPlacementPlanChangeState
+
+    public init(key: String = "", classId: UIPlacementTimelineClassID = .unknown(""), writeScope: UIPlacementScope = UIPlacementScope(""), current: UIPlacementTimelinePosition? = nil, target: UIPlacementTimelinePosition = .unknown(""), state: UIPlacementPlanChangeState = .unknown("")) {
+        self.key = key
+        self.classId = classId
+        self.writeScope = writeScope
+        self.current = current
+        self.target = target
+        self.state = state
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case key
+        case classId = "class_id"
+        case writeScope = "write_scope"
+        case current
+        case target
+        case state
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.key = (try? c.decodeIfPresent(String.self, forKey: .key)) ?? ""
+        self.classId = (try? c.decodeIfPresent(UIPlacementTimelineClassID.self, forKey: .classId)) ?? .unknown("")
+        self.writeScope = (try? c.decodeIfPresent(UIPlacementScope.self, forKey: .writeScope)) ?? UIPlacementScope("")
+        self.current = try? c.decodeIfPresent(UIPlacementTimelinePosition.self, forKey: .current)
+        self.target = (try? c.decodeIfPresent(UIPlacementTimelinePosition.self, forKey: .target)) ?? .unknown("")
+        self.state = (try? c.decodeIfPresent(UIPlacementPlanChangeState.self, forKey: .state)) ?? .unknown("")
+    }
+}
+
+/// A stateless server-computed diff plan for one client scope against the current recommendation or a named preset.
+/// Keys across changes and timeline_changes must be unique within a plan.
+public nonisolated struct UIPlacementPlan: Codable, Hashable, Sendable {
+    public var owner: UIPlacementOwnerRef
+    public var revision: UIPlacementRevision
+    public var scope: UIPlacementScope
+    public var source: UIPlacementPlanSource
+    public var planDigest: String
+    public var changes: [UIPlacementPlanChange]
+    public var timelineChanges: [UIPlacementTimelinePlanChange]?
+
+    public init(owner: UIPlacementOwnerRef = UIPlacementOwnerRef(), revision: UIPlacementRevision = UIPlacementRevision(""), scope: UIPlacementScope = UIPlacementScope(""), source: UIPlacementPlanSource = UIPlacementPlanSource(), planDigest: String = "", changes: [UIPlacementPlanChange] = [], timelineChanges: [UIPlacementTimelinePlanChange]? = nil) {
+        self.owner = owner
+        self.revision = revision
+        self.scope = scope
+        self.source = source
+        self.planDigest = planDigest
+        self.changes = changes
+        self.timelineChanges = timelineChanges
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case owner
+        case revision
+        case scope
+        case source
+        case planDigest = "plan_digest"
+        case changes
+        case timelineChanges = "timeline_changes"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.owner = (try? c.decodeIfPresent(UIPlacementOwnerRef.self, forKey: .owner)) ?? UIPlacementOwnerRef()
+        self.revision = (try? c.decodeIfPresent(UIPlacementRevision.self, forKey: .revision)) ?? UIPlacementRevision("")
+        self.scope = (try? c.decodeIfPresent(UIPlacementScope.self, forKey: .scope)) ?? UIPlacementScope("")
+        self.source = (try? c.decodeIfPresent(UIPlacementPlanSource.self, forKey: .source)) ?? UIPlacementPlanSource()
+        self.planDigest = (try? c.decodeIfPresent(String.self, forKey: .planDigest)) ?? ""
+        self.changes = (try? c.decodeIfPresent([UIPlacementPlanChange].self, forKey: .changes)) ?? []
+        self.timelineChanges = try? c.decodeIfPresent([UIPlacementTimelinePlanChange].self, forKey: .timelineChanges)
+    }
+}
+
+/// Batch-exclusive operation applying selected opaque keys from a server-computed diff plan's changes and
+/// timeline_changes against its revision and plan_digest.
+public nonisolated struct UIPlacementApplyPlan: Codable, Hashable, Sendable {
+    public var revision: UIPlacementRevision
+    public var planDigest: String
+    public var scope: UIPlacementScope
+    public var source: UIPlacementPlanSource
+    public var selected: [String]
+
+    public init(revision: UIPlacementRevision = UIPlacementRevision(""), planDigest: String = "", scope: UIPlacementScope = UIPlacementScope(""), source: UIPlacementPlanSource = UIPlacementPlanSource(), selected: [String] = []) {
+        self.revision = revision
+        self.planDigest = planDigest
+        self.scope = scope
+        self.source = source
+        self.selected = selected
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case revision
+        case planDigest = "plan_digest"
+        case scope
+        case source
+        case selected
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.revision = (try? c.decodeIfPresent(UIPlacementRevision.self, forKey: .revision)) ?? UIPlacementRevision("")
+        self.planDigest = (try? c.decodeIfPresent(String.self, forKey: .planDigest)) ?? ""
+        self.scope = (try? c.decodeIfPresent(UIPlacementScope.self, forKey: .scope)) ?? UIPlacementScope("")
+        self.source = (try? c.decodeIfPresent(UIPlacementPlanSource.self, forKey: .source)) ?? UIPlacementPlanSource()
+        self.selected = (try? c.decodeIfPresent([String].self, forKey: .selected)) ?? []
+    }
+}
+
+/// First operation in a batch that adopts the public timeline from the current effective fold state, optionally
+/// keeping inactive choices before following timeline edits.
+public nonisolated struct UIPlacementTakeOverTimeline: Codable, Hashable, Sendable {
+    public var revision: UIPlacementRevision
+    public var recommendationDigest: String
+    public var keepInactiveChoices: Bool?
+
+    public init(revision: UIPlacementRevision = UIPlacementRevision(""), recommendationDigest: String = "", keepInactiveChoices: Bool? = nil) {
+        self.revision = revision
+        self.recommendationDigest = recommendationDigest
+        self.keepInactiveChoices = keepInactiveChoices
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case revision
+        case recommendationDigest = "recommendation_digest"
+        case keepInactiveChoices = "keep_inactive_choices"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.revision = (try? c.decodeIfPresent(UIPlacementRevision.self, forKey: .revision)) ?? UIPlacementRevision("")
+        self.recommendationDigest = (try? c.decodeIfPresent(String.self, forKey: .recommendationDigest)) ?? ""
+        self.keepInactiveChoices = try? c.decodeIfPresent(Bool.self, forKey: .keepInactiveChoices)
+    }
+}
+
+/// Which arrangement Web shows: one of the two built-in templates, or the owner's own choices.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum UIPlacementTemplate: Codable, Hashable, Sendable {
+    case standard
+    case compact
+    case custom
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [UIPlacementTemplate] = [.standard, .compact, .custom]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "standard": self = .standard
+        case "compact": self = .compact
+        case "custom": self = .custom
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .standard: "standard"
+        case .compact: "compact"
+        case .custom: "custom"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// Batch-exclusive operation choosing the Web arrangement for every browser of this owner. The stored choices stay in
+/// place behind a template and come back with custom, which is refused when there are none. Other hosts are
+/// unaffected.
+public nonisolated struct UIPlacementSwitchTemplate: Codable, Hashable, Sendable {
+    public var revision: UIPlacementRevision
+    public var template: UIPlacementTemplate
+
+    public init(revision: UIPlacementRevision = UIPlacementRevision(""), template: UIPlacementTemplate = .unknown("")) {
+        self.revision = revision
+        self.template = template
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case revision
+        case template
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.revision = (try? c.decodeIfPresent(UIPlacementRevision.self, forKey: .revision)) ?? UIPlacementRevision("")
+        self.template = (try? c.decodeIfPresent(UIPlacementTemplate.self, forKey: .template)) ?? .unknown("")
+    }
+}
+
+/// The Web arrangement in effect. Present only on a read that negotiates ui_placements_templates_v1. standard and
+/// compact are the effective Web layouts of the two templates, returned when the read asks for them.
+public nonisolated struct UIPlacementTemplateState: Codable, Hashable, Sendable {
+    public var mode: UIPlacementTemplate
+    /// Whether the owner's own choices differ from both templates, so custom can be chosen.
+    public var hasCustom: Bool
+    public var standard: [UIPlacementResolvedBucket]?
+    public var compact: [UIPlacementResolvedBucket]?
+
+    public init(mode: UIPlacementTemplate = .unknown(""), hasCustom: Bool = false, standard: [UIPlacementResolvedBucket]? = nil, compact: [UIPlacementResolvedBucket]? = nil) {
+        self.mode = mode
+        self.hasCustom = hasCustom
+        self.standard = standard
+        self.compact = compact
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case hasCustom = "has_custom"
+        case standard
+        case compact
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.mode = (try? c.decodeIfPresent(UIPlacementTemplate.self, forKey: .mode)) ?? .unknown("")
+        self.hasCustom = (try? c.decodeIfPresent(Bool.self, forKey: .hasCustom)) ?? false
+        self.standard = try? c.decodeIfPresent([UIPlacementResolvedBucket].self, forKey: .standard)
+        self.compact = try? c.decodeIfPresent([UIPlacementResolvedBucket].self, forKey: .compact)
+    }
+}
+
 public nonisolated struct UIPlacementPatch: Codable, Hashable, Sendable {
     public var owner: UIPlacementOwnerRef
     public var revision: UIPlacementRevision
     public var operations: [UIPlacementOp]
+    /// When set, the batch applies the named built-in preset catalog. The server validates the ID against the owner's
+    /// recommendation and tags the single protected undo with it; the operations still carry every leaf write. Must
+    /// be empty for a singleton undo_grouped_adoption.
+    public var presetId: UIPlacementPresetID?
 
-    public init(owner: UIPlacementOwnerRef = UIPlacementOwnerRef(), revision: UIPlacementRevision = UIPlacementRevision(""), operations: [UIPlacementOp] = []) {
+    public init(owner: UIPlacementOwnerRef = UIPlacementOwnerRef(), revision: UIPlacementRevision = UIPlacementRevision(""), operations: [UIPlacementOp] = [], presetId: UIPlacementPresetID? = nil) {
         self.owner = owner
         self.revision = revision
         self.operations = operations
+        self.presetId = presetId
     }
 
     enum CodingKeys: String, CodingKey {
         case owner
         case revision
         case operations
+        case presetId = "preset_id"
     }
 
     public init(from decoder: Decoder) throws {
@@ -1126,33 +2717,41 @@ public nonisolated struct UIPlacementPatch: Codable, Hashable, Sendable {
         self.owner = (try? c.decodeIfPresent(UIPlacementOwnerRef.self, forKey: .owner)) ?? UIPlacementOwnerRef()
         self.revision = (try? c.decodeIfPresent(UIPlacementRevision.self, forKey: .revision)) ?? UIPlacementRevision("")
         self.operations = (try? c.decodeIfPresent([UIPlacementOp].self, forKey: .operations)) ?? []
+        self.presetId = try? c.decodeIfPresent(UIPlacementPresetID.self, forKey: .presetId)
     }
 }
 
-/// The one protected undo currently available for this owner's latest grouped recommendation adoption. It is emitted
-/// only while the layout revision still equals the adoption commit revision, so it doubles as the availability flag.
-/// The large previous image stays server-side and is never projected. Older clients ignore the member.
+/// The one protected undo currently available for this owner's latest grouped recommendation adoption or preset
+/// application. It is emitted only while the layout revision still equals the commit revision, so it doubles as the
+/// availability flag. The large previous image stays server-side and is never projected. Older clients ignore the
+/// member.
 public nonisolated struct UIPlacementProtectedUndo: Codable, Hashable, Sendable {
-    /// The committed revision of the grouped adoption the undo restores; the undo operation must carry this same
-    /// revision.
+    /// The committed revision of the grouped adoption or preset the undo restores; the undo operation must carry this
+    /// same revision.
     public var revision: UIPlacementRevision
     /// Scopes the grouped batch changed; the undo broadcast invalidates them.
     public var scopes: [UIPlacementScope]?
+    /// Set when the protected undo restores a preset application rather than a grouped recommendation adoption, so
+    /// the undo banner can distinguish the two.
+    public var presetId: UIPlacementPresetID?
 
-    public init(revision: UIPlacementRevision = UIPlacementRevision(""), scopes: [UIPlacementScope]? = nil) {
+    public init(revision: UIPlacementRevision = UIPlacementRevision(""), scopes: [UIPlacementScope]? = nil, presetId: UIPlacementPresetID? = nil) {
         self.revision = revision
         self.scopes = scopes
+        self.presetId = presetId
     }
 
     enum CodingKeys: String, CodingKey {
         case revision
         case scopes
+        case presetId = "preset_id"
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.revision = (try? c.decodeIfPresent(UIPlacementRevision.self, forKey: .revision)) ?? UIPlacementRevision("")
         self.scopes = try? c.decodeIfPresent([UIPlacementScope].self, forKey: .scopes)
+        self.presetId = try? c.decodeIfPresent(UIPlacementPresetID.self, forKey: .presetId)
     }
 }
 
@@ -1187,10 +2786,11 @@ public nonisolated enum UIPlacementRejectCode: Codable, Hashable, Sendable {
     case revisionConflict
     case recommendationConflict
     case anchorUnavailable
+    case planConflict
     /// A value this app does not know, kept as it came.
     case unknown(String)
 
-    public static let all: [UIPlacementRejectCode] = [.invalidOperation, .unknownOperation, .ownerMismatch, .revisionConflict, .recommendationConflict, .anchorUnavailable]
+    public static let all: [UIPlacementRejectCode] = [.invalidOperation, .unknownOperation, .ownerMismatch, .revisionConflict, .recommendationConflict, .anchorUnavailable, .planConflict]
 
     public init(rawValue: String) {
         switch rawValue {
@@ -1200,6 +2800,7 @@ public nonisolated enum UIPlacementRejectCode: Codable, Hashable, Sendable {
         case "revision_conflict": self = .revisionConflict
         case "recommendation_conflict": self = .recommendationConflict
         case "anchor_unavailable": self = .anchorUnavailable
+        case "plan_conflict": self = .planConflict
         default: self = .unknown(rawValue)
         }
     }
@@ -1212,6 +2813,7 @@ public nonisolated enum UIPlacementRejectCode: Codable, Hashable, Sendable {
         case .revisionConflict: "revision_conflict"
         case .recommendationConflict: "recommendation_conflict"
         case .anchorUnavailable: "anchor_unavailable"
+        case .planConflict: "plan_conflict"
         case .unknown(let raw): raw
         }
     }

@@ -15,10 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 var conversationTopicTestAt = time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
@@ -78,47 +76,6 @@ func TestConversationTopicsPagedHistoryBudgetRewindsCoverage(t *testing.T) {
 	}
 }
 
-func TestConversationTopicsHistoryNotReadyClassification(t *testing.T) {
-	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		ctx := i18n.With(t.Context(), lang)
-		if !isConversationTopicHistoryNotReady(ctx, logicalRefusal(ctx, "missing_generation")) {
-			t.Fatalf("missing_generation (%s) not classified as transient history-not-ready", lang)
-		}
-		// Even a plain rpc.Error carrying the localized message or raw code is recognized.
-		if !isConversationTopicHistoryNotReady(ctx, &rpc.Error{Code: CodeBadRequest, Message: i18n.T(lang, "assistant-conversation_segments.missing_generation")}) {
-			t.Fatalf("localized rpc missing_generation (%s) not classified", lang)
-		}
-	}
-	for _, err := range []error{
-		errHistoryGenerationUnavailable,
-		fmt.Errorf("wrapped: %w", errHistoryGenerationUnavailable),
-		db.ErrConversationHistoryChanged,
-		db.ErrConversationSwitchBusy,
-		&rpc.Error{Code: "missing_generation", Message: "history not ready"},
-	} {
-		if !isConversationTopicHistoryNotReady(t.Context(), err) {
-			t.Fatalf("expected transient history-not-ready for %v", err)
-		}
-	}
-	for _, err := range []error{
-		nil,
-		errors.New("machine offline"),
-		logicalRefusal(t.Context(), "unavailable"),
-		db.ErrConversationDeleted,
-		&rpc.Error{Code: codeSessionNotFound, Message: "session not found"},
-	} {
-		if isConversationTopicHistoryNotReady(t.Context(), err) {
-			t.Fatalf("non-transient error %v misclassified as history-not-ready", err)
-		}
-	}
-}
-
-func TestConversationTopicsInvalidationIsConversationContent(t *testing.T) {
-	if !conversationContentEvent(string(assistantwire.ConversationTopicsChanged)) {
-		t.Fatal("a deleted conversation could replay its review invalidation")
-	}
-}
-
 type fakeTopicContextStore struct {
 	Store
 	logicals   map[[2]string]*db.LogicalConversation
@@ -167,10 +124,7 @@ func topicContextFixture(t *testing.T, locale string) (*Service, *fakeHub, *fake
 		boards:   map[db.AssistantConversationTopicKey]*db.AssistantConversationTopicSnapshot{},
 	}
 	s := newServiceOn(t, f, st)
-	s.live.mu.Lock()
-	s.live.snap = &prompts.Snapshot{Now: time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC), Zone: "UTC"}
-	s.live.at = time.Now()
-	s.live.mu.Unlock()
+	s.live.cache.Publish(&prompts.Snapshot{Now: time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC), Zone: "UTC"}, nil, false, 0, time.Now())
 	return s, f, st
 }
 
@@ -201,9 +155,7 @@ func TestConversationTopicsContextEmptyAndDeletedZeroCost(t *testing.T) {
 	fPlain := newFakeHub().withMachine()
 	fPlain.settings = &Settings{MachineID: "server", Main: "main-chat", ConversationTopicsContext: new(true)}
 	sPlain := newServiceOn(t, fPlain, &memStore{})
-	sPlain.live.mu.Lock()
-	sPlain.live.snap, sPlain.live.at = &prompts.Snapshot{Now: time.Now(), Zone: "UTC"}, time.Now()
-	sPlain.live.mu.Unlock()
+	sPlain.live.cache.Publish(&prompts.Snapshot{Now: time.Now(), Zone: "UTC"}, nil, false, 0, time.Now())
 	if sec := sPlain.topics().Section(ctx, "server", "main-chat", ""); sec != "" {
 		t.Fatalf("incapable store must emit empty section, got %q", sec)
 	}

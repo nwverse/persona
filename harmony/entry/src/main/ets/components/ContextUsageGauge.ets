@@ -206,9 +206,6 @@ struct ContextMeterButton {
     if (this.usage.cacheHitPercent !== null) {
       return tr('context_cache_hit').replace('{rate}', String(this.usage.cacheHitPercent));
     }
-    if (this.usage.cacheExpired) {
-      return tr('context_cache_expired');
-    }
     return '';
   }
 
@@ -259,7 +256,7 @@ struct ContextMeterButton {
           .minFontScale(Tokens.typeMinScale('label'))
           .maxFontScale(Tokens.typeMaxScale('label'))
           .fontFeature(Tokens.tabularNumerals)
-          .fontColor(this.usage.cacheExpired ? Colors.working : Colors.secondary)
+          .fontColor(Colors.secondary)
           .width('100%')
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -288,7 +285,7 @@ struct ContextMeterButton {
           .height(13)
           .style({ strokeWidth: 2, enableSmoothEffect: !this.reduceMotion })
           .color(tierColor(this.usage.tier))
-          .backgroundColor(Colors.control)
+          .backgroundColor(Colors.divider)
           .accessibilityLevel('no')
         Text(contextMeter(this.usage.tokens, this.usage.window, tr))
           .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -339,9 +336,6 @@ export struct ContextUsageDetailRow {
   private cacheLine(): string {
     if (this.usage.cacheHitPercent !== null) {
       return tr('context_cache_hit').replace('{rate}', String(this.usage.cacheHitPercent));
-    }
-    if (this.usage.cacheExpired) {
-      return tr('context_cache_expired');
     }
     return '';
   }
@@ -402,7 +396,7 @@ export struct ContextUsageDetailRow {
               .minFontScale(Tokens.typeMinScale('label'))
               .maxFontScale(Tokens.typeMaxScale('label'))
               .fontFeature(Tokens.tabularNumerals)
-              .fontColor(this.usage.cacheExpired ? Colors.working : Colors.secondary)
+              .fontColor(Colors.secondary)
               .maxLines(1)
           }
         }

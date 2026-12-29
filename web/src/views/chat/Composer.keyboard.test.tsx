@@ -1,13 +1,16 @@
 // @vitest-environment jsdom
 // Keyboard sending must not depend on a browser's sometimes-wrong precise-pointer media query (#8249).
+import { pinDraftPreview } from "../../test/composer-placements";
 import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { t } from "../../i18n";
 import { pinFollowUpMode } from "../../test/follow-up-placement";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadPages } from "../../lib/lazy-page";
 import { onModelPicker } from "../../lib/model-switch";
 import { onPermissionPicker } from "../../lib/permissions-command";
 import { Composer, type Outgoing } from "../shell/chat/Composer";
+import { StandaloneLayout } from "../shell/chat/composer-layout/host";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -79,6 +82,84 @@ const plainEnter = async () => {
 };
 const rowReady = async (selector: string) => act(async () => {
   await vi.waitFor(() => expect(host.querySelector(selector)).not.toBeNull());
+});
+
+describe("Markdown draft preview", () => {
+  const source = "[Plan](https://example.com/plan)";
+  it("restores the original editor when the active layout loses its preview placement", async () => {
+    const placements = pinDraftPreview();
+    const onSend = vi.fn(async (_m: Outgoing) => true);
+    const renderLayout = () => act(() => root.render(
+      <StandaloneLayout><Composer draftKey="keyboard" placeholder="" draftPreview onSend={onSend} /></StandaloneLayout>,
+    ));
+    renderLayout();
+    await type(source);
+    await act(async () => vi.dynamicImportSettled());
+    const selector = 'button[data-ui-placement="core/composer.draft-preview"]';
+    expect(host.querySelectorAll(selector)).toHaveLength(1);
+    await act(async () => host.querySelector<HTMLButtonElement>(selector)!.click());
+    expect(host.querySelector('[role="region"][data-composer-input]')).not.toBeNull();
+    placements.mockReturnValue(undefined);
+    renderLayout();
+    expect(host.querySelector(selector)).toBeNull();
+    expect(host.querySelector('[role="region"][data-composer-input]')).toBeNull();
+    expect(box().style.display).toBe("");
+    expect(box().value).toBe(source);
+    expect(onSend).not.toHaveBeenCalled();
+    await act(async () => sendButton().click());
+    expect(onSend).toHaveBeenCalledExactlyOnceWith({ text: source, images: [] });
+  });
+
+  async function preview(props: Partial<ComponentProps<typeof Composer>>, text = source) {
+    pinDraftPreview();
+    mount({ draftPreview: true, ...props });
+    await type(text);
+    await act(async () => vi.dynamicImportSettled());
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composeroverlays.message_preview")}"]`)!.click());
+    await act(async () => vi.dynamicImportSettled());
+    const pane = host.querySelector<HTMLElement>('[role="region"][data-composer-input]')!;
+    expect(document.activeElement).toBe(pane);
+    return pane;
+  }
+  async function enter(target: HTMLElement, extra: KeyboardEventInit = {}) {
+    const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...extra });
+    await act(async () => { target.focus(); target.dispatchEvent(event); });
+    return event.defaultPrevented;
+  }
+
+  it.each(["queue", "immediate"] as const)("uses the editor's Mod+Enter override for %s", async (deliveryMode) => {
+    const onSend = vi.fn(async (_m: Outgoing) => true);
+    const pane = await preview({ working: true, deliveryMode, canSteer: true, onSend });
+    const link = pane.querySelector("a")!;
+    for (const extra of [{}, { ctrlKey: true, altKey: true }, { metaKey: true, shiftKey: true },
+      { ctrlKey: true, isComposing: true }, { metaKey: true, keyCode: 229 }]) {
+      expect(await enter(link, extra)).toBe(false);
+    }
+    expect(onSend).not.toHaveBeenCalled();
+    const queue = deliveryMode === "queue";
+    expect(await enter(queue ? pane : link, { ctrlKey: queue, metaKey: !queue })).toBe(true);
+    expect(onSend).toHaveBeenCalledExactlyOnceWith({ text: source, images: [], followUpOverride: queue ? "immediate" : "queue" });
+  });
+
+  it("hands the queue over only after sending the draft", async () => {
+    const onSend = vi.fn(async (_m: Outgoing) => true);
+    const onSendNow = vi.fn();
+    const pane = await preview({ working: true, deliveryMode: "queue", onSend, onSendNow });
+    expect(await enter(pane, { metaKey: true })).toBe(true);
+    expect(onSend).toHaveBeenCalledExactlyOnceWith({ text: source, images: [], sendNow: true });
+    expect(onSendNow).toHaveBeenCalledOnce();
+    expect(onSend).toHaveBeenCalledBefore(onSendNow);
+  });
+
+  it("nudges once while blocked and preserves the draft", async () => {
+    const onNudge = vi.fn(), onSend = vi.fn(async (_m: Outgoing) => true);
+    const pane = await preview({ blocked: { label: "Finish setup", onNudge }, onSend });
+    expect(await enter(pane, { ctrlKey: true })).toBe(true);
+    await enter(pane, { ctrlKey: true, repeat: true });
+    expect(onNudge).toHaveBeenCalledOnce();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(box().value).toBe(source);
+  });
 });
 
 describe("composer Send button", () => {
@@ -362,4 +443,115 @@ it("resizes the picker highlight to the active row and places it immediately on 
   expect(highlight.style.height).toBe("36px");
   expect(highlight.style.transform).toBe("translateY(0px)");
   expect(highlight.style.transitionProperty).toBe("none");
+});
+
+describe("composer Markdown list continuation", () => {
+  it("continues unordered and ordered lists on Shift+Enter and exits empty list items while keeping Enter as send on desktop", async () => {
+    const onSend = vi.fn(async (_m: Outgoing) => true);
+    mount({ onSend });
+    act(() => window.dispatchEvent(new PointerEvent("pointermove", { pointerType: "mouse", bubbles: true })));
+
+    await type("- first");
+    expect((await press({ shiftKey: true })).defaultPrevented).toBe(true);
+    expect(box().value).toBe("- first\n- ");
+    expect(box().selectionStart).toBe(10);
+    expect(onSend).not.toHaveBeenCalled();
+
+    // Second Shift+Enter on the empty list item clears its prefix to exit the list.
+    expect((await press({ shiftKey: true })).defaultPrevented).toBe(true);
+    expect(box().value).toBe("- first\n");
+    expect(box().selectionStart).toBe(8);
+
+    // Ordered list increments with preserved indentation, then exits on an empty item.
+    await type("  1. step one");
+    expect((await press({ shiftKey: true })).defaultPrevented).toBe(true);
+    expect(box().value).toBe("  1. step one\n  2. ");
+    expect(box().selectionStart).toBe(19);
+    expect((await press({ shiftKey: true })).defaultPrevented).toBe(true);
+    expect(box().value).toBe("  1. step one\n");
+    expect(box().selectionStart).toBe(14);
+
+    // Plain Enter still sends on desktop without inserting another list item.
+    await type("* send me");
+    expect((await press()).defaultPrevented).toBe(true);
+    expect(onSend).toHaveBeenCalledExactlyOnceWith({ text: "* send me", images: [] });
+    expect(box().value).toBe("");
+  });
+
+  it("continues and exits lists on plain Enter when Enter inserts a newline (touch pointer or prompt editor)", async () => {
+    const onSend = vi.fn(async (_m: Outgoing) => true);
+    mount({ onSend });
+    act(() => window.dispatchEvent(new PointerEvent("pointerdown", { pointerType: "touch", bubbles: true })));
+
+    await type("1. first");
+    expect((await press()).defaultPrevented).toBe(true);
+    expect(box().value).toBe("1. first\n2. ");
+    expect((await press()).defaultPrevented).toBe(true);
+    expect(box().value).toBe("1. first\n");
+    expect(onSend).not.toHaveBeenCalled();
+
+    // Mod+Enter still sends on touch pointer.
+    expect((await press({ ctrlKey: true })).defaultPrevented).toBe(true);
+    expect(onSend).toHaveBeenCalledExactlyOnceWith({ text: "1. first", images: [] });
+
+    // Prompt editor mode keeps plain Enter as a newline on desktop too.
+    act(() => window.dispatchEvent(new PointerEvent("pointermove", { pointerType: "mouse", bubbles: true })));
+    let text = "- item";
+    const rerender = () => mount({ editor: { text, refs: [], label: "Prompt", onChange: (next) => { text = next; rerender(); } } });
+    rerender();
+    act(() => box().setSelectionRange(text.length, text.length));
+    expect((await press()).defaultPrevented).toBe(true);
+    expect(box().value).toBe("- item\n- ");
+  });
+
+  it("does not trigger during IME composition or within Safari's compositionend tail window", async () => {
+    const onSend = vi.fn(async (_m: Outgoing) => true);
+    mount({ onSend });
+    act(() => window.dispatchEvent(new PointerEvent("pointermove", { pointerType: "mouse", bubbles: true })));
+    await type("- composing");
+
+    // IME composition flags (isComposing, keyCode 229, Process key, and active compositionstart) must never trigger continuation.
+    for (const extra of [
+      { shiftKey: true, isComposing: true },
+      { shiftKey: true, keyCode: 229 },
+      { shiftKey: true, key: "Process" },
+    ]) {
+      expect((await press(extra)).defaultPrevented).toBe(false);
+    }
+    act(() => box().dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+    expect((await press({ shiftKey: true })).defaultPrevented).toBe(false);
+    act(() => box().dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
+    // Within Safari's compositionend tail window, Enter/Shift+Enter still belongs to the IME.
+    expect((await press({ shiftKey: true })).defaultPrevented).toBe(false);
+    expect(box().value).toBe("- composing");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("leaves Mod+Shift/Alt+Enter untouched and keeps blocked send nudges working on list lines", async () => {
+    const onNudge = vi.fn(), onSend = vi.fn(async (_m: Outgoing) => true);
+    mount({ onSend });
+    act(() => window.dispatchEvent(new PointerEvent("pointermove", { pointerType: "mouse", bubbles: true })));
+    await type("- keep draft");
+
+    // Mod+Shift+Enter and Mod+Alt+Enter remain untouched for window shortcuts.
+    for (const extra of [
+      { ctrlKey: true, shiftKey: true },
+      { metaKey: true, shiftKey: true },
+      { ctrlKey: true, altKey: true },
+      { metaKey: true, altKey: true },
+    ]) {
+      expect((await press(extra)).defaultPrevented).toBe(false);
+    }
+    expect(box().value).toBe("- keep draft");
+
+    // Blocked composer: desktop plain Enter nudges instead of continuing the list; Shift+Enter still edits the draft.
+    mount({ blocked: { label: "Finish setup", onNudge }, onSend });
+    await type("- keep draft");
+    expect((await press()).defaultPrevented).toBe(true);
+    expect(onNudge).toHaveBeenCalledOnce();
+    expect(box().value).toBe("- keep draft");
+    expect((await press({ shiftKey: true })).defaultPrevented).toBe(true);
+    expect(box().value).toBe("- keep draft\n- ");
+    expect(onSend).not.toHaveBeenCalled();
+  });
 });

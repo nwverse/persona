@@ -25,6 +25,11 @@ const LauncherRepairUpgrade = "upgrade_cli"
 // RepairMachine starts repairs for current failures among the launchers covered by the periodic check.
 func (c *Component) RepairMachine(ctx context.Context, d assistantwire.Device, cfg HealthConfig, eligible []string) {
 	external := c.externalLauncherSet(d.ID)
+	// A local launcher on this computer is its owner's script: no CLI upgrade and no repair agent for it.
+	local := map[string]bool{}
+	for _, l := range c.StoredLaunchers(ctx) {
+		local[l.Name] = l.Local && c.RegisteredOn(l, d.ID)
+	}
 	b := &c.health
 	b.Mu.Lock()
 	c.HealthLoadLocked(ctx)
@@ -36,7 +41,7 @@ func (c *Component) RepairMachine(ctx context.Context, d assistantwire.Device, c
 	seen := map[string]bool{}
 	addDue := func(h LauncherHealth) {
 		if h.Launcher == "" || seen[h.Launcher] || !slices.Contains(eligible, h.Launcher) || !h.RepairNow() ||
-			proto.IsExternalLauncher(h.Launcher) || external[h.Launcher] {
+			proto.IsExternalLauncher(h.Launcher) || external[h.Launcher] || local[h.Launcher] {
 			return
 		}
 		seen[h.Launcher] = true
@@ -149,7 +154,11 @@ func (c *Component) StartRepairAgent(ctx context.Context, broken assistantwire.D
 	}
 	if _, bad := c.LauncherUnusable(ctx, am.ID, launcher); bad {
 		launcher = ""
+		hidden := c.HiddenLaunchers(ctx)
 		for _, r := range c.HealthRecords(ctx, HealthOK, am.ID) {
+			if slices.Contains(hidden, r.Launcher) {
+				continue
+			}
 			if !proto.IsExternalLauncher(r.Launcher) && !external[r.Launcher] && (r.Agent == "" || r.Agent == "claude") {
 				launcher = r.Launcher
 				break

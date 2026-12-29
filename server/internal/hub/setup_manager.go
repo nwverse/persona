@@ -16,8 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
+	"github.com/nwverse/persona/server/internal/pgdocker"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -67,34 +69,10 @@ func (e *setupEnv) noManagerServiceWhy(ctx context.Context) string {
 	return i18n.T(e.l, "hub-setup.why_no_service", i18n.Args{"os": e.goos})
 }
 
-// freshManagerMode is a new install's assistant.mode: service when setup installs the built-in manager's service
-// (service true), else the default (child). A mode already in the file stays, but for --manager-service (force),
-// which asks for service over a child written there. assistant.external is left alone: the built-in manager runs
-// elsewhere then.
+// freshManagerMode is a new install's assistant.mode rule; its implementation lives in managerconf beside the
+// ordered JSON object it edits.
 func freshManagerMode(o *jsonObject, service, force bool) error {
-	a, err := o.Object("assistant")
-	if err != nil {
-		return err
-	}
-	if a == nil {
-		a = &jsonObject{}
-	}
-	var external bool
-	if raw, ok := a.Get("external"); ok && json.Unmarshal(raw, &external) == nil && external {
-		return nil
-	}
-	var mode string
-	if raw, ok := a.Get("mode"); ok {
-		_ = json.Unmarshal(raw, &mode)
-	}
-	if !service || mode == AssistantModeService || (mode != "" && !force) {
-		return nil
-	}
-	if err := a.Set("mode", AssistantModeService); err != nil {
-		return err
-	}
-	o.SetObject("assistant", a)
-	return nil
+	return managerconf.SetFreshAssistantMode(o, service, force)
 }
 
 // toManagerService sets an existing hub's assistant.mode to service (--manager-service); changed false when it was.
@@ -369,7 +347,7 @@ func (e *setupEnv) restartStaleBuiltinManager(ctx context.Context, cfg *Config, 
 		out, err = e.run(ctx, nil, "systemctl", "--user", "restart", activeName)
 	}
 	if err != nil {
-		if line := setupFirstLine(string(out)); line != "" {
+		if line := pgdocker.FirstLine(string(out)); line != "" {
 			return false, errors.New(line)
 		}
 		return false, err
@@ -419,31 +397,31 @@ func (e *setupEnv) builtinActiveService(ctx context.Context) (name, printOut str
 }
 
 // builtinStatus reads the built-in manager's entry from GET /api/v1/managers on loopback.
-func (e *setupEnv) builtinStatus(ctx context.Context, cfg *Config) (managerInfo, bool) {
+func (e *setupEnv) builtinStatus(ctx context.Context, cfg *Config) (federation.ManagerInfo, bool) {
 	client, done := loopbackClient()
 	defer done()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, managerconf.CLIHubURL(cfg.Listen)+"/api/v1/managers", nil)
 	if err != nil {
-		return managerInfo{}, false
+		return federation.ManagerInfo{}, false
 	}
 	req.Header = managerconf.CLIHubHeaders(req.URL.Path, cfg.Token)
 	resp, err := client.Do(req)
 	if err != nil {
-		return managerInfo{}, false
+		return federation.ManagerInfo{}, false
 	}
 	defer resp.Body.Close()
 	var body struct {
-		Managers []managerInfo `json:"managers"`
+		Managers []federation.ManagerInfo `json:"managers"`
 	}
 	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body) != nil {
-		return managerInfo{}, false
+		return federation.ManagerInfo{}, false
 	}
 	for _, m := range body.Managers {
 		if m.ID == assistantwire.AssistantID {
 			return m, true
 		}
 	}
-	return managerInfo{}, false
+	return federation.ManagerInfo{}, false
 }
 
 // builtinOnline: the hub has the built-in manager on its bus as a service of its own (GET /api/v1/managers, from
@@ -471,7 +449,7 @@ func builtinCode(ctx context.Context, cfg *Config) (string, time.Time, error) {
 	if cfg.DatabaseURL == "" {
 		return "", time.Time{}, errors.New("hub.json has no database_url")
 	}
-	database, err := db.Open(ctx, cfg.DatabaseURL, db.HubSet)
+	database, err := db.Open(ctx, cfg.DatabaseURL, db.HubSet, db.WithMaxConns(1))
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -485,7 +463,7 @@ func voidBuiltinCode(ctx context.Context, cfg *Config, code string) error {
 	if cfg.DatabaseURL == "" || code == "" {
 		return nil
 	}
-	database, err := db.Open(ctx, cfg.DatabaseURL, db.HubSet)
+	database, err := db.Open(ctx, cfg.DatabaseURL, db.HubSet, db.WithMaxConns(1))
 	if err != nil {
 		return err
 	}

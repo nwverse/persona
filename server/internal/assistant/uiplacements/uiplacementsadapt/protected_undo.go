@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/settingshape"
 )
@@ -21,6 +22,7 @@ func ProtectedUndoProjection(row storedLayout) *assistantwire.UIPlacementProtect
 	}
 	return &assistantwire.UIPlacementProtectedUndo{
 		Revision: marker.CommittedRevision,
+		PresetID: marker.PresetID,
 		Scopes:   slices.Clone(marker.Scopes),
 	}
 }
@@ -43,6 +45,20 @@ func OperationScopes(operations []assistantwire.UIPlacementOp) []assistantwire.U
 			}
 			continue
 		}
+		if op.Op == assistantwire.UIPlacementOpAdoptTimelineBaseline || op.Op == assistantwire.UIPlacementOpTakeOverTimeline {
+			// The recommendation baseline can name every inherited layer; invalidate all shared projections.
+			add("global")
+			add("compact")
+			add("regular")
+			continue
+		}
+		switch op.Op {
+		case assistantwire.UIPlacementOpSetTimelinePosition,
+			assistantwire.UIPlacementOpSetTimelineScene,
+			assistantwire.UIPlacementOpClearTimelineOverride:
+			add(op.Scope)
+			continue
+		}
 		if op.Target != nil {
 			add(op.Target.Scope)
 		}
@@ -50,10 +66,12 @@ func OperationScopes(operations []assistantwire.UIPlacementOp) []assistantwire.U
 	return scopes
 }
 
-// hasGroupedAdoption reports whether the batch carries an explicit adopt_recommendation operation.
+// hasGroupedAdoption reports whether the batch carries an explicit recommendation, timeline baseline adoption, or takeover.
 func hasGroupedAdoption(operations []assistantwire.UIPlacementOp) bool {
 	return slices.ContainsFunc(operations, func(op assistantwire.UIPlacementOp) bool {
-		return op.Op == assistantwire.UIPlacementOpAdoptRecommendation
+		return op.Op == assistantwire.UIPlacementOpAdoptRecommendation ||
+			op.Op == assistantwire.UIPlacementOpAdoptTimelineBaseline ||
+			op.Op == assistantwire.UIPlacementOpTakeOverTimeline
 	})
 }
 
@@ -106,9 +124,41 @@ func stripProtectedUndo(previous json.RawMessage) (json.RawMessage, error) {
 	return json.Marshal(row)
 }
 
+// recordPlanProtectedUndo binds the single-slot protected undo marker for an apply_plan commit using only the scopes
+// actually written. A no-op plan (no actual layout change or empty written scopes) does not occupy the undo slot.
+// When an unadopted plan actually wrote the legacy fold boolean, previousFold preserves the pre-write fold value so
+// undo_grouped_adoption restores it atomically even when stored layout visibility matched the plan target.
+func recordPlanProtectedUndo(
+	stored *storedLayout,
+	previous json.RawMessage,
+	actualScopes []assistantwire.UIPlacementScope,
+	presetID assistantwire.UIPlacementPresetID,
+	timelineOnly bool,
+	layoutChanged bool,
+	next assistantwire.UIPlacementRevision,
+	previousFold *bool,
+) error {
+	if !layoutChanged || len(actualScopes) == 0 {
+		return nil
+	}
+	image, err := stripProtectedUndo(previous)
+	if err != nil {
+		return err
+	}
+	stored.ProtectedUndo = &storedProtectedUndo{
+		CommittedRevision: next,
+		PresetID:          presetID,
+		Scopes:            slices.Clone(actualScopes),
+		Previous:          image,
+		TimelineOnly:      timelineOnly && previousFold == nil,
+		PreviousFold:      previousFold,
+	}
+	return nil
+}
+
 // patchProtectedUndo validates the revision-bound restore inside the caller's locked transaction. Every mismatch is a
 // reread conflict that changes nothing; only the exact matching commit restores the pre-image and consumes the record.
-func patchProtectedUndo(current Record, row settingshape.Preserving[storedLayout], request assistantwire.UIPlacementPatch, op assistantwire.UIPlacementOp, next assistantwire.UIPlacementRevision) (Record, error) {
+func patchProtectedUndo(current Record, row settingshape.Preserving[storedLayout], recommendation assistantwire.UIPlacementRecommendation, rec uiplacements.Recommendation, request assistantwire.UIPlacementPatch, op assistantwire.UIPlacementOp, next assistantwire.UIPlacementRevision) (Record, error) {
 	currentRow := row.Value()
 	conflict := func() Record {
 		return Record{Rejection: &assistantwire.UIPlacementRejection{
@@ -146,10 +196,80 @@ func patchProtectedUndo(current Record, row settingshape.Preserving[storedLayout
 	if restoredRow.Value().Owner.Value() != currentRow.Owner.Value() {
 		return conflict(), nil
 	}
+	beforeFoldKnown := false
+	beforeDerivedFold := false
+	if currentRow.Timeline != nil && currentRow.Timeline.Value().Adopted {
+		currentTimeline, timelineErr := restoreStoredTimeline(currentRow.Timeline.Value())
+		if timelineErr != nil {
+			return Record{}, timelineErr
+		}
+		currentLayout, layoutErr := restore(currentRow.layout(current.EntryPresentation))
+		if layoutErr != nil {
+			return Record{}, layoutErr
+		}
+		derived, derivedErr := derivedLegacyFoldBool(currentLayout.WithTimeline(currentTimeline), rec)
+		if derivedErr != nil {
+			return Record{}, derivedErr
+		}
+		beforeFoldKnown = true
+		beforeDerivedFold = derived
+	}
+	timelineOnly := marker.TimelineOnly
+	var targetFold *bool
+	timelineAdopted := false
+	if restoredRow.Value().Timeline != nil && restoredRow.Value().Timeline.Value().Adopted {
+		timelineAdopted = true
+		timelineOnly = false
+		restoredTimeline, timelineErr := restoreStoredTimeline(restoredRow.Value().Timeline.Value())
+		if timelineErr != nil {
+			return Record{}, timelineErr
+		}
+		restoredLayout, layoutErr := restore(restoredRow.Value().layout(current.EntryPresentation))
+		if layoutErr != nil {
+			return Record{}, layoutErr
+		}
+		restoredLayout = restoredLayout.WithTimeline(restoredTimeline)
+		derived, derivedErr := derivedLegacyFoldBool(restoredLayout, rec)
+		if derivedErr != nil {
+			return Record{}, derivedErr
+		}
+		targetFold = &derived
+		storedVal := restoredRow.Value()
+		if storedVal.Timeline.Value().MirroredFold == nil || *storedVal.Timeline.Value().MirroredFold != derived {
+			section := storedVal.Timeline.Value()
+			section.MirroredFold = &derived
+			updated := storedVal.Timeline.With(section)
+			storedVal.Timeline = &updated
+			restored, err = json.Marshal(restoredRow.With(storedVal))
+			if err != nil {
+				return Record{}, err
+			}
+			if err := json.Unmarshal(restored, &restoredRow); err != nil {
+				return Record{}, err
+			}
+		}
+	} else if marker.PreviousFold != nil {
+		// Undoing the first timeline takeover or an unadopted apply_plan that wrote the legacy fold boolean
+		// restores the pre-write legacy fold boolean alongside the unadopted row.
+		fold := *marker.PreviousFold
+		targetFold = &fold
+		timelineOnly = false
+	}
+	visible, err := shownReceipt(current, recommendation, restoredRow)
+	if err != nil {
+		return Record{}, err
+	}
+	receipt := &assistantwire.UIPlacementReceipt{Layout: visible}
+	projectTimelineMembership(&receipt.Layout, current.IncludeTimeline)
+	foldChanged := targetFold != nil && (!beforeFoldKnown || *targetFold != beforeDerivedFold)
 	return Record{
 		EntryPresentation: current.EntryPresentation,
 		Stored:            restored,
-		Receipt:           &assistantwire.UIPlacementReceipt{Layout: restoredRow.Value().receipt(current.EntryPresentation)},
+		Receipt:           receipt,
 		Scopes:            slices.Clone(marker.Scopes),
+		TimelineOnly:      timelineOnly,
+		TargetFold:        targetFold,
+		TimelineAdopted:   timelineAdopted,
+		FoldChanged:       foldChanged,
 	}, nil
 }

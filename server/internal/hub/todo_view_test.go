@@ -78,26 +78,6 @@ func TestTodoReadContractAcrossManagers(t *testing.T) {
 	}
 }
 
-func TestMergeSharedTodoBlockersKeepsResolvedTarget(t *testing.T) {
-	available := json.RawMessage(`[{"key":"todo:todo_release","kind":"todo","label":"Write release notes",
-		"target_todo_id":"todo_release","target_status":"done","todo_ids":["todo_a","todo_b"],"count":2}]`)
-	unavailable := json.RawMessage(`[{"key":"todo:todo_release","kind":"todo","label":"Related to-do",
-		"todo_ids":["todo_c","todo_d"],"count":2}]`)
-	for _, input := range [][]json.RawMessage{{available, unavailable}, {unavailable, available}} {
-		raw, ok := mergeSharedBlockers(input)
-		var groups []assistantwire.TodoSharedBlocker
-		if !ok || json.Unmarshal(raw, &groups) != nil || len(groups) != 1 {
-			t.Fatalf("expected one merged blocker: %s", raw)
-		}
-		group := groups[0]
-		if group.Kind != assistantwire.TodoSharedBlockerKindTodo || group.Label != "Write release notes" || group.TargetTodoID != "todo_release" ||
-			group.TargetStatus != assistantwire.TodoBlockerTargetStatusDone ||
-			group.Count != 4 || !slices.Equal(group.TodoIds, []wireids.TodoID{"todo_a", "todo_b", "todo_c", "todo_d"}) {
-			t.Fatalf("resolved prerequisite metadata was lost: %+v", group)
-		}
-	}
-}
-
 // todoReplies is what a test manager answers GET /api/v1/todos and GET /api/v1/todos/places with, and any other path it is given a body for (items).
 type todoReplies struct {
 	mu            sync.Mutex
@@ -135,6 +115,9 @@ func (r *todoReplies) answer(method string, params json.RawMessage) (any, error)
 	var req assistantwire.HTTPRequest
 	if err := json.Unmarshal(params, &req); err != nil {
 		return nil, err
+	}
+	if req.Path == assistantwire.TaskWorkspacePath+"/places" {
+		req.Path = "/api/v1/todos/places"
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -509,7 +492,7 @@ func TestTodoPlacesJoined(t *testing.T) {
 		_ = json.Unmarshal(body, &out)
 		return resp.StatusCode, out, body
 	}
-	code, got, body := read("/api/v1/todos/places")
+	code, got, body := read(assistantwire.TaskWorkspacePath + "/places")
 	want := append(fixed(3),
 		assistantwire.TodoPlace{ID: "project:garden", Kind: "project", Title: "Garden", Project: "garden", NeedsYou: 1, Manager: assistantwire.AssistantID},
 		assistantwire.TodoPlace{ID: "project:garden", Kind: "project", Title: "Garden", Project: "garden", NeedsYou: 2, Manager: "m-0c0c0c"},
@@ -521,7 +504,7 @@ func TestTodoPlacesJoined(t *testing.T) {
 	}
 
 	// Naming a manager: its places alone, its projects still stamped.
-	if code, got, body := read("/api/v1/todos/places?manager=m-0c0c0c"); code != http.StatusOK || len(got.Places) != 5 ||
+	if code, got, body := read(assistantwire.TaskWorkspacePath + "/places?manager=m-0c0c0c"); code != http.StatusOK || len(got.Places) != 5 ||
 		got.Places[0].NeedsYou != 2 || got.Places[0].Manager != "" || got.Places[4].Manager != "m-0c0c0c" || got.Counts.Open != 3 {
 		t.Fatalf("one manager's places: %d %s", code, body)
 	}

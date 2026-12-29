@@ -22,6 +22,40 @@ func idleRecord() *assistantwire.TodoDisplayState {
 	return &assistantwire.TodoDisplayState{Section: "todo", Lifecycle: "open", ExecutionState: "idle"}
 }
 
+func TestProjectionNestedWaitKeepsSourceAndDirectStep(t *testing.T) {
+	list := []Facts{
+		{ID: "parent", Canonical: idleRecord()},
+		{ID: "child", PartOf: "parent", Title: "Prepare", Canonical: idleRecord()},
+		{ID: "leaf", PartOf: "child", Title: "Get approval", Canonical: idleRecord(),
+			ActiveBlockers: []assistantwire.TodoActiveBlocker{{ID: "edge", TargetRef: "Approval", State: assistantwire.TodoBlockerStateActive}}},
+	}
+	VisitReadRows(list, testNow, true, func(i int, v assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, id assistantwire.TodoBlockerID) {
+		if id != "edge" {
+			t.Errorf("%s lost the wait's blocker: %q", list[i].ID, id)
+		}
+		if i < 2 && (wait == nil || wait.Step != list[i+1].Title || v.Line == nil || v.Line.Args["step"] != wait.Step) {
+			t.Errorf("%s must name its direct step: line=%+v wait=%+v", list[i].ID, v.Line, wait)
+		}
+	}, func(i int, _ assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, id assistantwire.TodoBlockerID) {
+		if i < 2 && (wait != nil || id != "") {
+			t.Errorf("parent gained a blocker of its own: %s %+v", id, wait)
+		}
+	})
+}
+
+func TestProjectionDeliveredStepCountsBeforeSeen(t *testing.T) {
+	done := hours(-1)
+	for _, state := range []*assistantwire.TodoDisplayState{nil, idleRecord()} {
+		views := Views([]Facts{
+			{ID: "parent", Canonical: state},
+			{ID: "child", PartOf: "parent", DoneAt: &done, Canonical: &assistantwire.TodoDisplayState{Section: "done", Lifecycle: "delivered", ExecutionState: "idle"}},
+		}, testNow)
+		if steps := views[0].Steps; steps == nil || steps.Done != 1 || steps.Total != 1 || views[1].Section != assistantwire.TodoListSectionJustFinished {
+			t.Errorf("parent %v: steps=%+v delivered section=%s", state, steps, views[1].Section)
+		}
+	}
+}
+
 func linkedRun(id, state string, at time.Time) (Agent, proto.Session) {
 	status := proto.StatusDone
 	if state == proto.StateWorking {
@@ -124,17 +158,54 @@ func TestCanonicalRunningWithStoppedRunsReadsAsItsRuns(t *testing.T) {
 		supervised.Supervision = &Supervision{Supervisor: "conv_main", State: "working"}
 		unlisted := taskWithRuns("todo_unlisted", runningRecord(), stoppedAt, [2]string{"run-1", proto.StateUnread})
 		unlisted.Sessions = nil
-		asks := taskWithRuns("todo_asks", runningRecord(), stoppedAt, [2]string{"run-1", proto.StateNeedsYou})
 		starting := taskWithRuns("todo_starting", runningRecord(), stoppedAt, [2]string{"run-1", proto.StateIdle})
 		starting.Sessions[0].Starting = true
 		noAgent := taskWithRuns("todo_no_agent", runningRecord(), stoppedAt)
 		external := taskWithRuns("todo_external", runningRecord(), stoppedAt, [2]string{"run-1", proto.StateUnread})
 		external.ExternalRun = &assistantwire.TodoExternalRun{Source: "muse", RunID: "run-x", Status: assistantwire.TodoExternalRunStatusRunning, UpdatedAt: stoppedAt}
-		for _, f := range []Facts{supervised, unlisted, asks, starting, noAgent, external} {
+		for _, f := range []Facts{supervised, unlisted, starting, noAgent, external} {
 			row := readRows([]Facts{f}, now)[0]
 			if row.board != "working" {
 				t.Errorf("%s = %s/%+v, want working as recorded", f.ID, row.board, row.view)
 			}
+		}
+	})
+
+	t.Run("a linked session waiting on the owner lifts the working record to Needs you", func(t *testing.T) {
+		f := taskWithRuns("todo_asks", runningRecord(), stoppedAt, [2]string{"run-1", proto.StateNeedsYou})
+		f.Sessions[0].AttentionReason = "Trusting the directory"
+		row := readRows([]Facts{f}, now)[0]
+		v := row.view
+		if row.board != "needs_you" || v.Phase != assistantwire.TodoPhaseNeedsYou ||
+			v.Section != assistantwire.TodoListSectionNeedsYou || v.Reason != assistantwire.TodoReasonAgentAsks {
+			t.Fatalf("asking run = %s/%+v, want needs_you/agent_asks", row.board, v)
+		}
+		if len(v.Asks) != 1 || v.Asks[0].Text != "Trusting the directory" || v.Asks[0].Run == nil ||
+			v.Asks[0].Run.SessionID != "run-1" {
+			t.Fatalf("asks = %+v, want the session's dialog as the owner ask", v.Asks)
+		}
+		if v.Line == nil || v.Line.Key != string(assistantwire.TodoLineKeyAgentAsks) || !v.Since.Equal(stoppedAt) {
+			t.Fatalf("line = %+v since %v", v.Line, v.Since)
+		}
+	})
+
+	t.Run("a Codex run before its first message lifts a todo record to Needs you", func(t *testing.T) {
+		f := taskWithRuns("todo_first_message", idleRecord(), stoppedAt, [2]string{"run-1", proto.StateIdle})
+		f.Sessions[0].AwaitingFirstMessage = true
+		row := readRows([]Facts{f}, now)[0]
+		if row.board != "needs_you" || row.view.Reason != assistantwire.TodoReasonAgentAsks {
+			t.Fatalf("first-message wait = %s/%+v, want needs_you/agent_asks", row.board, row.view)
+		}
+	})
+
+	t.Run("a card delegated to the supervisor is not the owner's wait", func(t *testing.T) {
+		f := taskWithRuns("todo_delegated", runningRecord(), stoppedAt, [2]string{"run-1", proto.StateNeedsYou})
+		f.Interactions = []proto.Interaction{{
+			ID: "card-1", MachineID: "box", SessionID: "run-1", Delegating: true, CreatedAt: stoppedAt,
+		}}
+		row := readRows([]Facts{f}, now)[0]
+		if row.board != "working" {
+			t.Fatalf("delegated card = %s/%+v, want working as the supervisor's own work", row.board, row.view)
 		}
 	})
 

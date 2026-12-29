@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -46,6 +47,21 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 		prompts.RenderKBProjectInput(currentInput.KBProjectInput) != prompts.RenderKBProjectInput(input.KBProjectInput) {
 		return nil
 	}
+	if input.reuseSummary {
+		if !canReuseProject(current, input) {
+			return nil
+		}
+		reuseProjectSummary(current, input)
+		if err = s.writeProjectReplayMetadata(current); err != nil {
+			return err
+		}
+		metadataChanged = true
+		return nil
+	}
+	// The model can return extra fields even when asked for metadata alone.
+	if current.SummaryPolicy == summaryOff {
+		d.Summary, d.OneLine = "", ""
+	}
 	wroteOneLine := oneLine(d.OneLine) != "" && !taggingFieldLocked(&current.Tagging, "one_line")
 	if wroteOneLine {
 		current.OneLine = oneLine(d.OneLine)
@@ -69,7 +85,7 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 	}
 	protected := current.Tagging
 	now := e.now().UTC()
-	applyTags(&current.Tagging, d.Importance, int(d.Relevance), d.Tags, now)
+	applyTags(&current.Tagging, d.Importance.String(), int(d.Relevance), d.Tags, now)
 	if taggingFieldLocked(&protected, "importance") {
 		current.Importance = protected.Importance
 	}
@@ -87,7 +103,13 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 	summary := input.Summary
 	if strings.TrimSpace(d.Summary) != "" && !taggingFieldLocked(&current.Tagging, "summary") {
 		path := s.path(KindProject, current.Slug, "summary.md")
-		next := []byte(strings.TrimSpace("# "+current.Name+"\n\n"+stripLeadingH1(d.Summary)) + "\n")
+		body := stripLeadingH1(d.Summary)
+		limit := projectSummaryLimit(current.Kind)
+		if size := utf8.RuneCountInString(body); size > limit {
+			e.logf("event=project_summary_truncated project=%q kind=%q runes=%d limit=%d", current.Slug, current.Kind, size, limit)
+			body = clip(body, limit-1) // Reserve one rune for the ellipsis.
+		}
+		next := []byte(strings.TrimSpace("# "+current.Name+"\n\n"+body) + "\n")
 		old, _, err := readRegularFileStrict(path)
 		if err != nil {
 			return err
@@ -100,6 +122,7 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 				return err
 			}
 			summaryChanged = true
+			s.bumpMutationVersion()
 			if !wroteOneLine && current.OneLine != "" {
 				current.OneLineNeedsReview = true
 			}
@@ -107,6 +130,9 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 		summary = string(next)
 		current.SummaryOrigin = OriginAgent
 		current.recordProjectField("summary", summary, "persona", "kb.project", &input)
+		rec := current.FieldCoverage["summary"]
+		rec.EffectiveInputHash = effectiveProjectInput(current, input, summary)
+		current.FieldCoverage["summary"] = rec
 	}
 	if wroteOneLine {
 		current.recordProjectField("one_line", current.OneLine, "persona", "kb.project", &input)
@@ -114,6 +140,13 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 		rec.SummaryHash = evidenceHash([]byte(summary))
 		current.FieldCoverage["one_line"] = rec
 		current.OneLineNeedsReview = false
+	}
+	// Publish while the exact bytes are pinned. A failed receipt leaves the
+	// project dirty so the next refresh can retry even if the file is unchanged.
+	if current.SummaryOrigin == OriginAgent && !current.LocalOnly && strings.TrimSpace(d.Summary) != "" && !taggingFieldLocked(&current.Tagging, "summary") {
+		if err = s.publishSummaryLocked(KindProject, current.Slug, []byte(summary)); err != nil {
+			return err
+		}
 	}
 	if err = s.writeProjectReplayMetadata(current); err != nil {
 		return err

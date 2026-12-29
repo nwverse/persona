@@ -71,7 +71,24 @@ func TestCoLocatedManagerFollowsOnlyConfirmedHubExecutable(t *testing.T) {
 	if watch.prepareExitForNew(t.Context()) {
 		t.Fatal("manager followed the Hub before self-update confirmation")
 	}
-	if err := os.Remove(pending); err != nil {
+	if err := update.ClaimPending(pending); err != nil {
+		t.Fatal(err)
+	}
+	if watch.prepareExitForNew(t.Context()) {
+		t.Fatal("manager followed a candidate that the Edge or watchdog is going back from")
+	}
+	if err := update.RetireClaim(pending); err != nil {
+		t.Fatal(err)
+	}
+	// Confirmed, but its packages and history are not done: the same record holds back a direct switch and extensions.
+	finishing := update.Pending{ToBuild: 2, InstallComplete: true}
+	if err := update.Save(update.DevelopmentAdoptionPath(filepath.Dir(pending)), finishing); err != nil {
+		t.Fatal(err)
+	}
+	if watch.prepareExitForNew(t.Context()) {
+		t.Fatal("manager followed an update that is not finished")
+	}
+	if err := update.ClearAdoption(filepath.Dir(pending), finishing); err != nil {
 		t.Fatal(err)
 	}
 	if !watch.prepareExitForNew(t.Context()) {

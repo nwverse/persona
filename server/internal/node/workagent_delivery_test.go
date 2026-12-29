@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -18,12 +19,7 @@ import (
 // the conversation and agent.prompt appends the same native USER_INPUT shape observed in a real agy 1.5.16 transcript.
 func stubAgyNativePrompt(t *testing.T, n *Node, f *fakeHerdr, pane, conversation string) {
 	t.Helper()
-	n.mu.Lock()
-	if n.agyReports == nil {
-		n.agyReports = map[string]agyHookReport{}
-	}
-	n.agyReports[pane] = agyHookReport{conversation: conversation, event: "PreInvocation", at: time.Now()}
-	n.mu.Unlock()
+	seedAgyReport(n, pane, panes.NewAgyReport(conversation, "", "PreInvocation", time.Now()))
 	file := agyTestFile(t, n.agyDataRoot(), conversation, "")
 	f.handle("agent.prompt", func(p map[string]any) any {
 		previous, err := os.ReadFile(file)
@@ -113,9 +109,7 @@ func TestAgyFollowUpSendBindsLateConversation(t *testing.T) {
 	const prompt = "Create the conversation with this follow-up"
 	file := agyTestFile(t, n.agyDataRoot(), agyTestID, "")
 	f.handle("agent.prompt", func(map[string]any) any {
-		n.mu.Lock()
-		n.agyReports = map[string]agyHookReport{agyTestPane: {conversation: agyTestID, event: "PreInvocation", at: time.Now()}}
-		n.mu.Unlock()
+		seedAgyReport(n, agyTestPane, panes.NewAgyReport(agyTestID, "", "PreInvocation", time.Now()))
 		line := fmt.Sprintf(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"<USER_REQUEST>\n%s\n</USER_REQUEST>"}`+"\n", time.Now().UTC().Format(time.RFC3339Nano), prompt)
 		if err := os.WriteFile(file, []byte(line), 0o600); err != nil {
 			return herdrFail{Code: "test_write_failed", Message: err.Error()}
@@ -198,9 +192,7 @@ func TestAgyPaneSendTagsClientMsgIDOnItemsAndWatch(t *testing.T) {
 
 	// 1. First send carries an image attachment and binds the conversation late; transcript omits media.
 	f.handle("agent.prompt", func(map[string]any) any {
-		n.mu.Lock()
-		n.agyReports = map[string]agyHookReport{agyTestPane: {conversation: agyTestID, event: "PreInvocation", at: time.Now()}}
-		n.mu.Unlock()
+		seedAgyReport(n, agyTestPane, panes.NewAgyReport(agyTestID, "", "PreInvocation", time.Now()))
 		if err := appendUser(0, prompt1); err != nil {
 			return herdrFail{Code: "test_write_failed", Message: err.Error()}
 		}
@@ -291,6 +283,9 @@ func TestAgyPaneSendTagsClientMsgIDOnItemsAndWatch(t *testing.T) {
 		"message_source": map[string]any{"kind": proto.InjectedTaskNotice},
 	}); err != nil {
 		t.Fatalf("companion-routed agy send: %v", err)
+	}
+	if got, err := requestCtx(t, ctx, n, proto.MethodSessionEchoStatus, map[string]any{"session_id": agyAgent + "-" + agyTestID, "client_msg_id": "msg-companion-4"}); err != nil || got["state"] != string(proto.EchoSeen) {
+		t.Fatalf("companion address lost the receipt of the pane send: %v, %v", got, err)
 	}
 	items, _ = agyTestItems(t, n, agyTestRow, nil)
 	if len(items) != 4 || items[3].ClientMsgID != "msg-companion-4" || items[3].Source == nil || items[3].Source.Kind != proto.InjectedTaskNotice {

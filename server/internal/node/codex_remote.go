@@ -14,29 +14,24 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/assistantskills"
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/sessionexec"
-	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 var errCodexNoOwner = errors.New("没有可共享的 app-server 运行入口")
 
 // An active-writer answer means this app-server did not accept the thread. Nothing was delivered, and trying another
 // server would only contend for the same writer lock; continue through the original owner or wait for it to disconnect.
-func codexWriterConflict(err error) error {
-	var re *codexError
-	if !errors.As(err, &re) || !codexdaemon.WriterConflict(re.Code, re.Message) {
-		return nil
-	}
-	return refusal(assistantwire.CodeCodexWriterBusy, codexdaemon.WriterBusyMessage,
-		map[string]any{"detail": re.Error()})
-}
+func codexWriterConflict(err error) error { return codexdaemon.WriterBusy(err) }
 
 type remotePlan struct {
 	item, turn, text string
@@ -64,6 +59,7 @@ type remoteThread struct {
 	ended string
 	// model and effort are what the app-server says the thread is configured with (codex_effort.go); "" unknown / unset.
 	model, effort       string
+	permissions         codex.ThreadPermissions
 	serviceTier         string
 	serviceTierRevision uint64
 	// failure / failureKind: the latest turn failed, as turn/completed said it (status failed, its error, #2185);
@@ -92,6 +88,7 @@ type remoteThread struct {
 	revision  uint64
 	files     map[string][]string
 	plan      *remotePlan
+	checklist codexChecklist
 }
 
 type remoteAsk struct {
@@ -104,22 +101,27 @@ type codexRemote struct {
 	spec       proto.CodexServer
 	generation string
 	wire       *codexConn
+	turns      codexdaemon.TurnDriver // sends to this connection's threads and stops their turns; set with the connection
 	socket     *websocket.Conn
 	// cdxWrap is the stable engine Remote adapter for this connection; the
 	// engine compares owners by interface identity across two reads.
-	cdxWrapOnce sync.Once
-	cdxWrap     *cdxRemote
-	ctx         context.Context
-	cancel      context.CancelFunc
-	done        chan struct{}
-	once        sync.Once
-	delivery    sync.Mutex
-	mu          sync.Mutex
-	threads     map[string]remoteThread
-	asks        map[string]*remoteAsk
-	joins       sessionexec.Queue
-	finished    map[string]bool
-	ready       bool
+	cdxWrapOnce           sync.Once
+	cdxWrap               *cdxRemote
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	done                  chan struct{}
+	once                  sync.Once
+	delivery              sync.Mutex
+	mu                    sync.Mutex
+	threads               map[string]remoteThread
+	asks                  map[string]*remoteAsk
+	joins                 sessionexec.Queue
+	settings              sessionexec.Queue
+	unmanaged             bool
+	settingsUnsupported   bool
+	finished              map[string]bool
+	ready                 bool
+	userAgent, platformOs json.RawMessage
 	// models: the efforts each model takes, from model/list (codex_effort.go); nil until read.
 	models map[string]codexModelEfforts
 	// slow: loaded threads whose last thread/read timed out; read again only after codexRetryWait (codex_backoff.go).
@@ -194,6 +196,7 @@ func (n *Node) ensureCodexRemote(ctx context.Context, spec proto.CodexServer) {
 	r.attempted(spec, now, print)
 	cctx, cancel := context.WithCancel(ctx)
 	c := &codexRemote{n: n, spec: spec, generation: newUUID(), ctx: cctx, cancel: cancel, done: make(chan struct{}), threads: map[string]remoteThread{}, asks: map[string]*remoteAsk{}, finished: map[string]bool{}}
+	c.turns = codexdaemon.NewTurnDriver(c)
 	r.remotes[spec.ID] = c
 	r.mu.Unlock()
 	if old != nil {
@@ -209,8 +212,6 @@ func validateCodexEndpoint(endpoint string) (string, *http.Client, error) {
 	return codexdaemon.ValidateEndpoint(endpoint, privateSocket)
 }
 
-func codexSocketPath(path string) (string, error) { return codexdaemon.SocketPath(path) }
-
 func (c *codexRemote) run() {
 	reached := false // the handshake went through: the endpoint's backoff ends (codex_backoff.go)
 	defer func() {
@@ -225,7 +226,7 @@ func (c *codexRemote) run() {
 	target, client, err := validateCodexEndpoint(c.spec.Endpoint)
 	if err != nil {
 		diag := codexDiagEndpointInvalid
-		if c.spec.Endpoint == codexhome.ControlEndpoint(c.spec.Home) && codexDaemonSocketGone(c.spec.Home) != nil {
+		if c.spec.Endpoint == codexhome.ControlEndpoint(c.spec.Home) && codexdaemon.SocketGone(c.spec.Home, nil) != nil {
 			diag = codexDiagSocketGone
 		}
 		c.n.codices.setRemoteDiag(c.spec.Endpoint, diag)
@@ -242,7 +243,7 @@ func (c *codexRemote) run() {
 			}
 		}
 		diag := codexDiagUnreachable
-		if c.spec.Endpoint == codexhome.ControlEndpoint(c.spec.Home) && codexDaemonSocketGone(c.spec.Home) != nil {
+		if c.spec.Endpoint == codexhome.ControlEndpoint(c.spec.Home) && codexdaemon.SocketGone(c.spec.Home, nil) != nil {
 			diag = codexDiagSocketGone
 		}
 		c.n.codices.setRemoteDiag(c.spec.Endpoint, diag)
@@ -280,7 +281,9 @@ func (c *codexRemote) run() {
 	}()
 	ctx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
 	var init struct {
-		CodexHome string `json:"codexHome"`
+		CodexHome  string          `json:"codexHome"`
+		UserAgent  json.RawMessage `json:"userAgent"`
+		PlatformOs json.RawMessage `json:"platformOs"`
 	}
 	err = wire.call(ctx, "initialize", map[string]any{"clientInfo": map[string]any{"name": "persona", "title": "Persona", "version": c.n.Version}, "capabilities": map[string]any{"experimentalApi": true}}, &init)
 	cancel()
@@ -301,6 +304,7 @@ func (c *codexRemote) run() {
 		return
 	}
 	c.mu.Lock()
+	c.userAgent, c.platformOs = init.UserAgent, init.PlatformOs
 	c.ready = true
 	c.mu.Unlock()
 	c.n.codices.setRemoteDiag(c.spec.Endpoint, codexDiagNone)
@@ -463,7 +467,7 @@ func (c *codexRemote) enqueueBackgroundJoins(ids []string) {
 	}
 	c.joinMu.Lock()
 	if c.joinBook == nil {
-		c.joinBook = codexdaemon.NewJoinQueue(max(codexJoinConcurrency, 1))
+		c.joinBook = codexdaemon.NewJoinQueue(max(codexdaemon.JoinConcurrency, 1))
 	}
 	start := c.joinBook.Enqueue(ids)
 	c.joinMu.Unlock()
@@ -534,6 +538,8 @@ type remoteThreadData struct {
 	} `json:"turns"`
 	Status remoteThreadStatus `json:"status"`
 }
+
+func (d remoteThreadData) CodexThreadID() string { return d.ID }
 
 func (d remoteThreadData) parentThread() string {
 	if d.ParentThreadID != "" {
@@ -765,7 +771,9 @@ dispatch:
 	for raw, t := range next {
 		if old, ok := c.threads[raw]; ok {
 			t.personaTurn, t.startingPersonaTurn, t.externalTurn = old.personaTurn, old.startingPersonaTurn, old.externalTurn
+			t.permissions = old.permissions
 			t.plan = old.plan
+			t.checklist = old.checklist
 			if old.revision != seenRevision[raw] || old.provisional {
 				t.joined, t.archived, t.turn, t.partial, t.files, t.status, t.revision, t.buffer, t.lastDelta = old.joined, old.archived, old.turn, old.partial, old.files, old.status, old.revision, old.buffer, old.lastDelta
 				t.failure, t.failureKind, t.ended, t.interrupted = old.failure, old.failureKind, old.ended, old.interrupted
@@ -1038,12 +1046,7 @@ func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource
 		closeReady()
 	}
 
-	var reply struct {
-		Thread      remoteThreadData `json:"thread"`
-		Model       string           `json:"model"`
-		Effort      string           `json:"reasoningEffort"`
-		ServiceTier json.RawMessage  `json:"serviceTier"`
-	}
+	var reply codex.ThreadReply[remoteThreadData]
 	if err := wire.call(ctx, "thread/resume", map[string]any{"threadId": src.thread, "excludeTurns": true}, &reply); err != nil {
 		rollback()
 		if codexWriterConflict(err) != nil {
@@ -1051,11 +1054,11 @@ func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource
 		}
 		return err
 	}
-	if reply.Thread.ID != src.thread {
+	if reply.Thread().ID != src.thread {
 		rollback()
 		return errors.New("app-server 接入返回了不同的会话")
 	}
-	d := reply.Thread
+	d := reply.Thread()
 	c.mu.Lock()
 	c.refreshSeq++
 	doneSeq := c.refreshSeq
@@ -1067,6 +1070,9 @@ func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource
 	t.provisional = false
 	t.ready = nil
 	t.pinnedSeq = doneSeq
+	if t.permissions.Revision() == existing.permissions.Revision() {
+		reply.Observe(&t.permissions)
+	}
 	if title := firstNonEmpty(d.Name, d.Preview); title != "" {
 		t.title = title
 	}
@@ -1076,10 +1082,10 @@ func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource
 		t.cwd = stripWinExtendedPath(cwd)
 	}
 	t.path = firstNonEmpty(stripWinExtendedPath(d.Path), t.path, src.path)
-	if m := firstNonEmpty(reply.Model, d.Model); m != "" && (!eventsArrived || t.model == "") {
-		t.model, t.effort = m, firstNonEmpty(reply.Effort, d.Effort)
+	if m := firstNonEmpty(reply.Model(), d.Model); m != "" && (!eventsArrived || t.model == "") {
+		t.model, t.effort = m, firstNonEmpty(reply.Effort(), d.Effort)
 	}
-	if tier := codexServiceTier(reply.ServiceTier); tier != "" && t.serviceTier == "" {
+	if tier := codexServiceTier(reply.ServiceTier()); tier != "" && t.serviceTier == "" {
 		t.serviceTier = tier
 		t.serviceTierRevision++
 	}
@@ -1116,6 +1122,7 @@ func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource
 	c.mu.Unlock()
 	c.n.cx.forgetChildApprovals(c, id)
 	closeReady()
+	c.checkPermissionSupport(ctx, t)
 	c.n.codices.mu.Lock()
 	if c.n.codices.config.Joined == nil {
 		c.n.codices.config.Joined = map[string]string{}
@@ -1150,12 +1157,7 @@ func (c *codexRemote) join(ctx context.Context, id string, remember bool) error 
 		return refusal("codex_read_only", "会话已不在原 app-server 中运行，未恢复或新建会话", nil)
 	}
 	// Subscribe to the loaded thread with its existing runtime configuration.
-	var reply struct {
-		Thread      remoteThreadData `json:"thread"`
-		Model       string           `json:"model"`
-		Effort      string           `json:"reasoningEffort"`
-		ServiceTier json.RawMessage  `json:"serviceTier"`
-	}
+	var reply codex.ThreadReply[remoteThreadData]
 	c.mu.Lock()
 	joining := c.threads[t.id]
 	joining.joined = true
@@ -1177,37 +1179,41 @@ func (c *codexRemote) join(ctx context.Context, id string, remember bool) error 
 		c.mu.Unlock()
 		return err
 	}
-	if reply.Thread.ID != t.id {
+	if reply.Thread().ID != t.id {
 		return errors.New("app-server 接入返回了不同的会话")
 	}
 	c.mu.Lock()
 	current, ok := c.threads[t.id]
 	if ok {
 		current.joined = true
-		if tier := codexServiceTier(reply.ServiceTier); tier != "" && current.serviceTier == "" {
+		if current.permissions.Revision() == t.permissions.Revision() {
+			reply.Observe(&current.permissions)
+		}
+		if tier := codexServiceTier(reply.ServiceTier()); tier != "" && current.serviceTier == "" {
 			current.serviceTier = tier
 			current.serviceTierRevision++
 		}
 		current.revision++
-		if threadPath := stripWinExtendedPath(reply.Thread.Path); threadPath != "" {
+		if threadPath := stripWinExtendedPath(reply.Thread().Path); threadPath != "" {
 			current.path = threadPath
 		}
-		if m := firstNonEmpty(reply.Model, reply.Thread.Model); m != "" {
-			current.model, current.effort = m, firstNonEmpty(reply.Effort, reply.Thread.Effort)
+		if m := firstNonEmpty(reply.Model(), reply.Thread().Model); m != "" {
+			current.model, current.effort = m, firstNonEmpty(reply.Effort(), reply.Thread().Effort)
 		}
-		for _, turn := range reply.Thread.Turns {
+		for _, turn := range reply.Thread().Turns {
 			if turn.Status == "inProgress" && turn.ID != current.ended {
 				current.turn = turn.ID
 			}
 		}
-		if len(reply.Thread.Turns) > 0 && current.turn == "" && reply.Thread.Status.Type != "active" {
-			current.interrupted = reply.Thread.Turns[len(reply.Thread.Turns)-1].Status == "interrupted"
+		if len(reply.Thread().Turns) > 0 && current.turn == "" && reply.Thread().Status.Type != "active" {
+			current.interrupted = reply.Thread().Turns[len(reply.Thread().Turns)-1].Status == "interrupted"
 		}
 		c.threads[t.id] = current
 	}
 	c.mu.Unlock()
 	if ok {
 		c.n.cx.forgetChildApprovals(c, id)
+		c.checkPermissionSupport(ctx, current)
 	}
 	if remember && ok {
 		c.n.codices.mu.Lock()
@@ -1239,6 +1245,7 @@ func (c *codexRemote) hasThreadAsk(thread string) bool {
 	return false
 }
 
+// queueInput is the assistant's own Codex process's; a connection to an app-server sends through its turns.
 func (c *codexConn) queueInput(ctx context.Context, thread string, input []map[string]any) error {
 	clientID, _ := ctx.Value(sendTraceKey{}).(string)
 	if clientID == "" {
@@ -1265,26 +1272,8 @@ func (c *codexConn) queueInput(ctx context.Context, thread string, input []map[s
 	return nil
 }
 
-// Only an explicit rejection because the turn ended permits turn/start.
-// A lost steer response could follow a successful delivery.
-func codexNoActiveTurn(err error) bool {
-	var re *codexError
-	return errors.As(err, &re) && codexdaemon.NoActiveTurn(re.Code, re.Message)
-}
-
-func codexSendError(err error) error {
-	var re *codexError
-	if conflict := codexWriterConflict(err); conflict != nil {
-		return conflict
-	}
-	if errors.As(err, &re) {
-		if re.Code == -32601 || re.Code == -32602 {
-			return refusal("codex_refused", re.Error(), nil)
-		}
-		return uncertain(re)
-	}
-	return uncertain(err)
-}
+func codexNoActiveTurn(err error) bool { return codexdaemon.TurnEnded(err) }
+func codexSendError(err error) error   { return codexdaemon.SendError(err) }
 
 type codexInputOptions struct {
 	steer   bool
@@ -1342,17 +1331,17 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 	if err != nil {
 		return refusal("bad_image", err.Error(), nil)
 	}
-	input := []map[string]any{}
+	wireText := n.attachOriginalImageNotes(text, images)
+	var skills []codexdaemon.Skill
 	for _, skill := range selected {
-		input = append(input, map[string]any{"type": "skill", "name": skill.Name, "path": skill.Path})
-	}
-	if text != "" {
-		input = append(input, map[string]any{"type": "text", "text": text, "text_elements": []any{}})
-	}
-	for _, p := range paths {
-		input = append(input, map[string]any{"type": "localImage", "path": p})
+		skills = append(skills, codexdaemon.Skill{Name: skill.Name, Path: skill.Path})
 	}
 	previous := c
+	release, err := c.settings.Enter(ctx, t.id)
+	if err != nil {
+		return err
+	}
+	defer release()
 	c, t, err = n.codexOwnerCtx(ctx, id)
 	if planDecision && (err != nil || decision.owner != c) {
 		return errCodexPlanSuperseded
@@ -1363,141 +1352,41 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 	if len(selected) > 0 && c != previous {
 		return skillSelectionError(assistantskills.ErrReference)
 	}
-	params := map[string]any{"threadId": t.id, "input": input}
-	if t.status == proto.StatusWorking || t.status == proto.StatusBlocked {
-		if planDecision {
-			return errCodexPlanSuperseded
-		}
-		if _, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a {
-			return a2aBusy()
-		}
-		blocked := !opts.literal && (t.status == proto.StatusBlocked || t.plan != nil || c.hasThreadAsk(t.id) || n.steerBlocked(id))
-		if !opts.steer || blocked {
-			err := c.wire.queueInput(ctx, t.id, input)
-			if err == nil {
-				if clientID, _ := ctx.Value(sendTraceKey{}).(string); clientID != "" {
-					n.noteCodexQueued(id, c.spec.Home, t.id, clientID, codexqueue.SourceWire)
-				}
-				n.appendCodexQueueText(t.id, text)
-				n.refreshCodexQueueFromWire(c, t.id)
-				n.notifyCodex()
-				return nil
-			}
-			var rejected *codexError
-			if !errors.As(err, &rejected) {
-				return err
-			}
-			// Only legacy sends without a waiting card can fall back to
-			// steer on servers that lack the queue method.
-			if blocked || explicitQueue(ctx) {
-				return refusal("codex_refused", rejected.Error(), nil)
-			}
-		}
-		if t.turn == "" {
-			t.turn = c.activeTurn(ctx, t.id) // a turn already running when Persona joined (codex_daemon.go)
-		}
-		if t.turn == "" {
-			return refusal("codex_busy", "这个轮次仍在运行，但尚未收到轮次标识：稍后再发", nil)
-		}
-		params["expectedTurnId"] = t.turn
-		err = c.wire.call(ctx, "turn/steer", params, nil)
-		if err == nil {
-			n.notifyCodex()
-			return nil
-		}
-		if !codexNoActiveTurn(err) || opts.literal {
-			return codexSendError(err)
-		}
-		delete(params, "expectedTurnId")
+	if c != previous || t.permissions.Uncertain() {
+		return codexSettingsUnknown(ctx)
 	}
-	// Model and/or effort the phone chose that its app-server could not take on its own (codex_effort.go): a turn
-	// takes them for itself and the turns after; a steer cannot, so they wait for the next turn.
-	pModel, pEffort := n.codexPendingTurn(id, c, t)
-	if pModel != "" {
-		params["model"] = pModel
-	}
-	if pEffort != "" {
-		params["effort"] = pEffort
-	}
-	var reply struct {
-		Turn struct {
-			ID string `json:"id"`
-		} `json:"turn"`
-	}
-	leavingPlan := false
-	if planDecision {
-		current, err := c.verifyPlan(ctx, t, decision.plan)
-		if err != nil {
-			return err
-		}
-		if decision.afterMode != "" {
-			model := firstNonEmpty(pModel, current.Model, t.model)
-			effort := firstNonEmpty(pEffort, current.Effort, t.effort)
-			if model == "" {
-				path := firstNonEmpty(stripWinExtendedPath(current.Path), t.path)
-				if st, err := os.Stat(path); err == nil {
-					meta := n.metaNow(path, st)
-					model, effort = meta.model, firstNonEmpty(effort, meta.effort)
-				}
-				if model == "" {
-					return errors.New("Codex did not report the plan's model")
-				}
-			}
-			if levels := c.efforts(model); len(levels) == 0 || (effort != "" && !slices.Contains(levels, effort)) {
-				effort = ""
-			}
-			settings := map[string]string{"model": model}
-			if effort != "" {
-				settings["reasoning_effort"] = effort
-			}
-			params["collaborationMode"] = map[string]any{"mode": "default", "settings": settings}
-			st, _ := n.state.get(id)
-			leavingPlan = codexModeIsReadOnly(st.AppMode)
-			if leavingPlan || decision.afterMode != "default" {
-				approval, _ := codexPolicy(decision.afterMode)
-				if leavingPlan && (decision.afterMode == "default" || decision.afterMode == "acceptEdits") {
-					approval = "on-request"
-				}
-				params["approvalPolicy"], params["sandboxPolicy"] = approval, codexSandboxPolicy(decision.afterMode, "")
-			}
-		}
-	}
-	if (!planDecision || decision.afterMode == "") && n.state != nil {
-		if st, ok := n.state.get(id); ok && codexModeIsReadOnly(st.AppMode) {
-			spec := codexPolicySpec(st.AppMode)
-			params["approvalPolicy"], params["sandboxPolicy"] = spec.approval, spec.sandboxPolicy("")
-		}
-	}
-	c.mu.Lock()
-	cur := c.threads[t.id]
-	if planDecision {
-		if !c.planCurrent(cur, decision.plan) || ctx.Err() != nil {
-			c.mu.Unlock()
-			return errCodexPlanSuperseded
-		}
-		cur.plan = nil // this decision's own turn should not cancel its in-flight reply
-	}
-	cur.startingPersonaTurn = true
-	c.threads[t.id] = cur
-	c.mu.Unlock()
-	err = c.wire.call(ctx, "turn/start", params, &reply)
-	if err == nil && planDecision && reply.Turn.ID == "" {
-		err = errors.New("Codex returned no turn ID for the plan continuation")
-	}
-	var re *codexError
-	if errors.As(err, &re) && (pModel != "" || pEffort != "") {
+
+	clientID, _ := ctx.Value(sendTraceKey{}).(string)
+	answer, err := c.turns.Send(ctx, codexdaemon.Message{Session: id, Thread: t.id, Now: codexdaemon.NewThreadState(t.status, t.turn, t.startingPersonaTurn),
+		ID: wireids.ClientMsgID(cmp.Or(clientID, newUUID())), Skills: skills, Text: wireText, Pictures: paths, WhenBusy: n.codexWhenBusy(ctx, id, c, t, opts)})
+	took := answer.Settings
+	picked := took.Model != "" || took.Effort != ""
+	if answer.Refused && picked {
 		// Codex refused a turn that carried the choice: drop it, so it does not fail every message after this one.
 		n.dropCodexPending(id, c.generation, t.id)
 	}
 	if err != nil {
-		c.mu.Lock()
-		cur := c.threads[t.id]
-		cur.startingPersonaTurn = false
-		c.threads[t.id] = cur
-		c.mu.Unlock()
-		return codexSendError(err)
+		if answer.Began {
+			c.mu.Lock()
+			cur := c.threads[t.id]
+			cur.startingPersonaTurn = false
+			c.threads[t.id] = cur
+			c.mu.Unlock()
+		}
+		if errors.Is(err, codexdaemon.ErrBusy) {
+			return a2aBusy()
+		}
+		return err
 	}
-	if leavingPlan {
+	if answer.Outcome == agentexec.SendQueued {
+		markSendQueued(ctx)
+		if clientID != "" {
+			n.noteCodexQueued(id, c.spec.Home, t.id, clientID, codexqueue.SourceWire)
+		}
+		n.appendCodexQueueText(t.id, text)
+		n.refreshCodexQueueFromWire(c, t.id)
+	}
+	if took.LeavesReadOnly {
 		n.state.update(id, func(st *sessionState) bool {
 			if !codexModeIsReadOnly(st.AppMode) {
 				return false
@@ -1506,24 +1395,47 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 			return true
 		})
 	}
-	if pModel != "" || pEffort != "" {
-		n.codexTurnSettingsTaken(id, c, t.id, pModel, pEffort)
+	if picked {
+		n.codexTurnSettingsTaken(id, c, t.id, took.Model, took.Effort)
 	}
-	c.mu.Lock()
-	t = c.threads[t.id]
-	t.startingPersonaTurn = false
-	t.externalTurn = false
-	t.interrupted = false
-	if reply.Turn.ID != "" {
-		t.personaTurn = reply.Turn.ID
-		t.turn = reply.Turn.ID
-		t.status = proto.StatusWorking
-		t.revision++
+	if answer.Began {
+		c.mu.Lock()
+		t = c.threads[t.id]
+		t.startingPersonaTurn = false
+		t.externalTurn = false
+		t.interrupted = false
+		if answer.Turn != "" {
+			t.personaTurn = answer.Turn
+			t.turn = answer.Turn
+			t.status = proto.StatusWorking
+			t.revision++
+		}
+		c.threads[t.id] = t
+		c.mu.Unlock()
 	}
-	c.threads[t.id] = t
-	c.mu.Unlock()
 	n.notifyCodex()
 	return nil
+}
+
+// codexWhenBusy is what becomes of a message if t still runs a turn.
+func (n *Node) codexWhenBusy(ctx context.Context, id string, c *codexRemote, t remoteThread, opts codexInputOptions) codexdaemon.WhenBusy {
+	_, planDecision := ctx.Value(codexPlanDecisionKey{}).(codexPlanDecision)
+	_, a2a := ctx.Value(a2aIdleKey{}).(bool)
+	switch {
+	case planDecision:
+		return codexdaemon.CarryOutPlan
+	case a2a:
+		return codexdaemon.GiveWay
+	case opts.literal:
+		return codexdaemon.JoinOnly
+	case t.status == proto.StatusBlocked || t.plan != nil || c.hasThreadAsk(t.id) || n.steerBlocked(id):
+		return codexdaemon.WaitOnly
+	case opts.steer:
+		return codexdaemon.Join
+	case explicitQueue(ctx):
+		return codexdaemon.WaitOnly
+	}
+	return codexdaemon.Wait
 }
 
 func (c *codexRemote) activeTurn(ctx context.Context, thread string) string {
@@ -1570,65 +1482,91 @@ func (c *codexRemote) turnState(ctx context.Context, thread string) (string, boo
 	return turn, interrupted, true
 }
 
-func (n *Node) interruptCodex(ctx context.Context, id string) error {
-	defer n.execution().Writes().Take(id)()
-	c, t, err := n.codexOwnerCtx(ctx, id)
-	if errors.Is(err, errCodexNoOwner) {
-		if src, ok := n.codexSource(id); ok && codexDesktopChat(src) {
-			return n.interruptCodexDesktop(ctx, src)
+// BeginTurn reads what the turn takes along when it is about to start, not before: a message may first have tried to
+// join the turn before it. The last look at a confirmed plan shares the critical section of the mark.
+func (c *codexRemote) BeginTurn(ctx context.Context, id, thread string) (codexdaemon.TurnSettings, error) {
+	var take, none codexdaemon.TurnSettings
+	n := c.n
+	decision, planDecision := ctx.Value(codexPlanDecisionKey{}).(codexPlanDecision)
+	c.mu.Lock()
+	t := c.threads[thread]
+	c.mu.Unlock()
+	// Model and/or effort the phone chose that its app-server could not take on its own (codex_effort.go): a turn
+	// takes them for itself and the turns after; a steer cannot, so they wait for the next turn.
+	take.Model, take.Effort = n.pendingCodexSettings(id, c, t, nil).Values()
+	if planDecision {
+		current, err := c.verifyPlan(ctx, t, decision.plan)
+		if err != nil {
+			return none, err
+		}
+		if decision.afterMode != "" {
+			model := firstNonEmpty(take.Model, current.Model, t.model)
+			effort := firstNonEmpty(take.Effort, current.Effort, t.effort)
+			if model == "" {
+				path := firstNonEmpty(stripWinExtendedPath(current.Path), t.path)
+				if st, err := os.Stat(path); err == nil {
+					meta := n.metaNow(path, st)
+					model, effort = meta.model, firstNonEmpty(effort, meta.effort)
+				}
+				if model == "" {
+					return none, errors.New("Codex did not report the plan's model")
+				}
+			}
+			st, _ := n.state.get(id)
+			take.LeavesReadOnly = codexModeIsReadOnly(st.AppMode)
+			collaboration, policy := codex.ContinuePlan(model, effort, c.efforts(model), decision.afterMode, take.LeavesReadOnly)
+			take.Collaboration, take.Policy = &collaboration, policy
 		}
 	}
-	if err != nil {
-		return codexOwnerRefusal(err, "仅查看")
-	}
-	if t.turn == "" && t.parent == "" {
-		t.turn = c.activeTurn(ctx, t.id) // a turn already running when Persona joined (codex_daemon.go)
-	}
-	if t.turn == "" || t.parent != "" {
-		return refusal("codex_read_only", "没有可停止的已观察轮次", nil)
-	}
-	return c.wire.call(ctx, "turn/interrupt", map[string]any{"threadId": t.id, "turnId": t.turn}, nil)
-}
-
-// interruptCodexActiveTurn interrupts a running app-server turn without acquiring n.typing.lock, for callers like
-// quitAgent that already hold it; returns true when turn/interrupt was sent (#12389).
-func (n *Node) interruptCodexActiveTurn(ctx context.Context, id string) bool {
-	c, t, err := n.codexOwnerCtx(ctx, id)
-	if err != nil {
-		return false
+	if (!planDecision || decision.afterMode == "") && n.state != nil {
+		if st, ok := n.state.get(id); ok && codexModeIsReadOnly(st.AppMode) {
+			take.Policy = codex.PolicyFor(st.AppMode).Turn("")
+		}
 	}
 	c.mu.Lock()
-	tid, turn, parent := t.id, t.turn, t.parent
-	c.mu.Unlock()
-	if tid == "" || parent != "" {
-		return false
-	}
-	ictx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	if turn == "" {
-		turn = c.activeTurn(ictx, tid)
-	}
-	if turn == "" {
-		return false
-	}
-	if c.wire.call(ictx, "turn/interrupt", map[string]any{"threadId": tid, "turnId": turn}, nil) != nil {
-		return false
-	}
-	for deadline := time.Now().Add(500 * time.Millisecond); time.Now().Before(deadline) && ctx.Err() == nil; {
-		c.mu.Lock()
-		idle := c.threads[tid].turn == ""
-		c.mu.Unlock()
-		if idle {
-			break
+	defer c.mu.Unlock()
+	cur := c.threads[thread]
+	if planDecision {
+		if !c.planCurrent(cur, decision.plan) || ctx.Err() != nil {
+			return none, errCodexPlanSuperseded
 		}
-		time.Sleep(50 * time.Millisecond)
+		cur.plan = nil // this decision's own turn should not cancel its in-flight reply
 	}
-	return true
+	cur.startingPersonaTurn = true
+	c.threads[thread] = cur
+	return take, nil
+}
+
+// SeenTurn, ReadTurn, Call and BeginTurn above are what the connection's own turn driver works with (codexdaemon.TurnConn).
+func (c *codexRemote) SeenTurn(thread string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.threads[thread].turn
+}
+
+func (c *codexRemote) ReadTurn(ctx context.Context, thread string) string {
+	return c.activeTurn(ctx, thread)
+}
+
+func (c *codexRemote) Call(ctx context.Context, method string, params, reply any) error {
+	return c.wire.call(ctx, method, params, reply)
+}
+
+func (n *Node) interruptCodex(ctx context.Context, id string) error {
+	_, err := codexTurn{n}.Interrupt(ctx, agentexec.SessionBinding(id), agentexec.InterruptRequest{})
+	return err
+}
+
+// interruptCodexActiveTurn stops a running app-server turn for callers like quitAgent that already hold n.typing.lock;
+// returns true when turn/interrupt was taken (#12389).
+func (n *Node) interruptCodexActiveTurn(ctx context.Context, id string) bool {
+	c, t, err := n.codexOwnerCtx(ctx, id)
+	return err == nil && t.id != "" && t.parent == "" && c.turns.StopSoon(ctx, t.id)
 }
 
 func (c *codexRemote) message(m codexMessage) {
 	if len(m.ID) > 0 {
-		c.request(m)
+		c.request(m, false)
 		return
 	}
 	c.delivery.Lock()
@@ -1649,15 +1587,10 @@ func (c *codexRemote) message(m codexMessage) {
 			Status string          `json:"status"`
 			Error  json.RawMessage `json:"error"`
 		} `json:"turn"`
-		Item     remoteEventItem `json:"item"`
-		Settings struct {
-			Model       string          `json:"model"`
-			Effort      string          `json:"effort"`
-			ServiceTier json.RawMessage `json:"serviceTier"`
-		} `json:"threadSettings"`
-		Status     remoteThreadStatus              `json:"status"`
-		ThreadName *string                         `json:"threadName"`
-		Plan       []struct{ Step, Status string } `json:"plan"`
+		Item       remoteEventItem     `json:"item"`
+		Settings   codex.SettingsEvent `json:"threadSettings"`
+		Status     remoteThreadStatus  `json:"status"`
+		ThreadName *string             `json:"threadName"`
 	}
 	if json.Unmarshal(m.Params, &ev) != nil {
 		return
@@ -1671,6 +1604,7 @@ func (c *codexRemote) message(m codexMessage) {
 			delete(c.asks, key)
 		}
 		c.mu.Unlock()
+		c.n.codices.kept.Settled(ev.ThreadID, key)
 		c.n.cx.settleChildApproval(c, codexApprovalRequest{thread: ev.ThreadID, id: key})
 		if a != nil && a.thread == ev.ThreadID {
 			if c.n.peer != nil {
@@ -1690,7 +1624,7 @@ func (c *codexRemote) message(m codexMessage) {
 	emit := false
 	refresh := false
 	refreshQueue := false
-	if m.Method == "turn/started" || m.Method == "thread/closed" || m.Method == "thread/archived" || m.Method == "thread/reverted" || ev.Item.Type == "userMessage" {
+	if m.Method == "turn/started" || m.Method == "thread/closed" || m.Method == "thread/archived" || m.Method == "thread/reverted" || ev.Item.Type == "userMessage" && !strings.HasPrefix(ev.Item.ClientID, prompts.RefusalID) {
 		t.plan.stop()
 		t.plan = nil
 	}
@@ -1713,6 +1647,7 @@ func (c *codexRemote) message(m codexMessage) {
 		}
 		refresh = true
 	case "thread/archived":
+		t.permissions.Invalidate()
 		t.ended = firstNonEmpty(t.turn, t.ended)
 		t.status, t.turn, t.partial, t.buffer = proto.StatusIdle, "", "", nil
 		t.externalTurn, t.personaTurn, t.startingPersonaTurn, t.interrupted = false, "", false, false
@@ -1722,6 +1657,7 @@ func (c *codexRemote) message(m codexMessage) {
 		t.archived = false
 		refresh = true
 	case "thread/closed":
+		t.permissions.Invalidate()
 		t.ended = firstNonEmpty(t.turn, t.ended)
 		t.status, t.turn, t.partial, t.buffer = proto.StatusDone, "", "", nil
 		if t.archived {
@@ -1738,9 +1674,14 @@ func (c *codexRemote) message(m codexMessage) {
 		refresh = true
 		refreshQueue = true // project the queue for Web rows (#21867)
 	case "turn/plan/updated":
+		if !codexChecklistTurn(ev.TurnID, t.turn, t.ended) || !t.checklist.update(m.Params) {
+			c.mu.Unlock()
+			return
+		}
 		refresh = true
 	case "thread/reverted":
 		invalidateCodexPaginated(c.spec.Home)
+		t.checklist = codexChecklist{}
 		t.partial, t.failure, t.failureKind, t.interrupted = "", "", "", false
 		t.buffer = nil
 		emit, refresh = true, true
@@ -1764,7 +1705,7 @@ func (c *codexRemote) message(m codexMessage) {
 	case "turn/completed":
 		// A turn that began before Persona joined (a resume started with its message, #5598) never had its
 		// turn/started here: with no turn known, this is its end, or its live text would stay on the hub.
-		if t.turn == ev.Turn.ID || (t.turn == "" && ev.Turn.ID != t.ended) {
+		if codexdaemon.ShouldCompleteTurn(t.turn, t.ended, ev.Turn.ID) {
 			if p := t.plan; p != nil && p.turn == ev.Turn.ID && p.cancel == nil {
 				if ev.Turn.Status == "completed" {
 					ctx, cancel := context.WithCancel(c.ctx)
@@ -1780,13 +1721,8 @@ func (c *codexRemote) message(m codexMessage) {
 			t.externalTurn = false
 			t.personaTurn = ""
 			t.startingPersonaTurn = false
-			t.failure, t.failureKind = "", ""
-			t.interrupted = ev.Turn.Status == "interrupted"
-			if ev.Turn.Status == "failed" { // interrupted is the user's Esc, no failure
-				if t.failure, t.failureKind = transcript.CodexTurnError(ev.Turn.Error); t.failure == "" {
-					t.failure = transcript.CodexTurnFailed // failed with no error to say why
-				}
-			}
+			outcome := codexdaemon.ResolveTurnCompletion(ev.Turn.Status, ev.Turn.Error)
+			t.failure, t.failureKind, t.interrupted = outcome.Failure(), outcome.FailureKind(), outcome.Interrupted()
 			t.partial = ""
 			t.buffer = nil
 			emit = true
@@ -1818,8 +1754,8 @@ func (c *codexRemote) message(m codexMessage) {
 			t.lastDelta = time.Now()
 		}
 	case "thread/settings/updated": // the thread's settings changed: on the computer, or from here (codex_effort.go)
-		t.model, t.effort = firstNonEmpty(ev.Settings.Model, t.model), ev.Settings.Effort
-		if tier := codexServiceTier(ev.Settings.ServiceTier); tier != "" {
+		t.model, t.effort = t.permissions.ApplyRemote(ev.Settings, t.model)
+		if tier := codexServiceTier(ev.Settings.ServiceTier()); tier != "" {
 			t.serviceTier = tier
 			t.serviceTierRevision++
 		}
@@ -1868,6 +1804,9 @@ func (c *codexRemote) message(m codexMessage) {
 		c.n.notifyCodex()
 	}
 }
+
+// codexRequestKey fingerprints a JSON-RPC request id.
+func codexRequestKey(raw json.RawMessage) string { return codex.RequestKey(raw) }
 
 func remoteInteractionID(machine, instance, generation, thread string, id json.RawMessage) string {
 	return codexdaemon.InteractionID(machine, instance, generation, thread, codexRequestKey(id))

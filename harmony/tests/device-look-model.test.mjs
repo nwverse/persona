@@ -37,30 +37,30 @@ globalThis.deviceLookBoundary = {
   hapticsEnabled: true,
   io: {
     OpenMode: { CREATE: 1, WRITE_ONLY: 2, TRUNC: 4 },
-    statSync(path) {
+    async stat(path) {
       if (files.has(path)) return { size: files.get(path).byteLength, isDirectory: () => false };
       if (directories.has(path)) return { size: 0, isDirectory: () => true };
       throw missing();
     },
-    mkdirSync(path, recursive = false) {
+    async mkdir(path, recursive = false) {
       if (!recursive && !directories.has(parent(path))) throw missing();
       ensureDirectory(path);
     },
-    listFileSync(path) {
+    async listFile(path) {
       if (!directories.has(path)) throw missing();
       return children(path);
     },
-    openSync(path) { return { fd: path }; },
-    writeSync(fd, bytes) { files.set(fd, new Uint8Array(bytes.slice(0))); return bytes.byteLength; },
-    fsyncSync() {},
-    closeSync() {},
-    renameSync(from, to) {
+    async open(path) { return { fd: path }; },
+    async write(fd, bytes) { files.set(fd, new Uint8Array(bytes.slice(0))); return bytes.byteLength; },
+    async fsync() {},
+    async close() {},
+    async rename(from, to) {
       const bytes = files.get(from);
       if (!bytes) throw missing();
       files.set(to, bytes); files.delete(from);
     },
-    unlinkSync(path) { if (!files.delete(path)) throw missing(); },
-    rmdirSync(path) { if (children(path).length) throw new Error('directory_not_empty'); directories.delete(path); }
+    async unlink(path) { if (!files.delete(path)) throw missing(); },
+    async rmdir(path) { if (children(path).length) throw new Error('directory_not_empty'); directories.delete(path); }
   },
   async requestBytes(path) {
     calls.push(['bytes', path]);
@@ -398,28 +398,28 @@ test('chat appearance options default off, persist apart from the Hub, and resto
   assert.deepEqual(deviceLookBoundary.calls, []);
 });
 
-test('sidebar conversation trees default off and are restored from the device across Hub changes', async () => {
+test('sidebar conversation trees default on and are restored from the device across Hub changes', async () => {
   deviceLookBoundary.reset();
   const look = await openModel();
-  assert.equal(look.sidebarConversationTreeEnabled, false);
-  assert.equal(await look.setSidebarConversationTreeEnabled(true), true);
+  assert.equal(look.sidebarConversationTreeEnabled, true);
+  assert.equal(await look.setSidebarConversationTreeEnabled(false), true);
   assert.deepEqual(deviceLookBoundary.calls, []);
 
   const restored = new DeviceLook();
   const changes = [];
   const unsubscribe = restored.subscribeSidebarConversationTree(value => changes.push(value));
   await restored.initialize({ filesDir: '/private/app' });
-  assert.equal(restored.sidebarConversationTreeEnabled, true);
-  assert.deepEqual(changes, [true]);
+  assert.equal(restored.sidebarConversationTreeEnabled, false);
+  assert.deepEqual(changes, [false]);
   await restored.bind(makeClient({ profileId: 'profile-2', hubId: 'hub-2' }));
   await restored.forgetHub('profile-2', 'hub-2');
-  assert.equal(restored.sidebarConversationTreeEnabled, true);
-  assert.deepEqual(changes, [true]);
+  assert.equal(restored.sidebarConversationTreeEnabled, false);
+  assert.deepEqual(changes, [false]);
 
   unsubscribe();
-  assert.equal(await restored.setSidebarConversationTreeEnabled(false), true);
-  assert.equal((await openModel()).sidebarConversationTreeEnabled, false);
-  assert.deepEqual(changes, [true]);
+  assert.equal(await restored.setSidebarConversationTreeEnabled(true), true);
+  assert.equal((await openModel()).sidebarConversationTreeEnabled, true);
+  assert.deepEqual(changes, [false]);
 });
 
 test('sidebar conversation trees switch immediately during saves and restore the last saved choice on failure', async () => {
@@ -430,26 +430,26 @@ test('sidebar conversation trees switch immediately during saves and restore the
   const firstSave = Promise.withResolvers();
   const firstStarted = Promise.withResolvers();
   deviceLookBoundary.putGate = async (_key, value) => {
-    if (value === 'false') throw new Error('disk unavailable');
+    if (value === 'true') throw new Error('disk unavailable');
     firstStarted.resolve();
     await firstSave.promise;
   };
 
-  const enabling = look.setSidebarConversationTreeEnabled(true);
-  assert.equal(look.sidebarConversationTreeEnabled, true);
-  await firstStarted.promise;
   const disabling = look.setSidebarConversationTreeEnabled(false);
   assert.equal(look.sidebarConversationTreeEnabled, false);
-  assert.deepEqual(changes, [true, false]);
+  await firstStarted.promise;
+  const enabling = look.setSidebarConversationTreeEnabled(true);
+  assert.equal(look.sidebarConversationTreeEnabled, true);
+  assert.deepEqual(changes, [false, true]);
   firstSave.resolve();
 
-  assert.deepEqual(await Promise.all([enabling, disabling]), [true, false]);
-  assert.equal(look.sidebarConversationTreeEnabled, true);
+  assert.deepEqual(await Promise.all([disabling, enabling]), [true, false]);
+  assert.equal(look.sidebarConversationTreeEnabled, false);
   assert.equal(look.error, 'device_look_storage_failed');
-  assert.deepEqual(changes, [true, false, true]);
+  assert.deepEqual(changes, [false, true, false]);
   deviceLookBoundary.putGate = undefined;
-  assert.equal(await look.setSidebarConversationTreeEnabled(false), true);
-  assert.equal((await openModel()).sidebarConversationTreeEnabled, false);
+  assert.equal(await look.setSidebarConversationTreeEnabled(true), true);
+  assert.equal((await openModel()).sidebarConversationTreeEnabled, true);
 });
 
 test('device-only menu choices persist together, survive invalid storage, and keep the last saved value on write failure', async () => {
@@ -467,4 +467,31 @@ test('device-only menu choices persist together, survive invalid storage, and ke
   deviceLookBoundary.putError = false;
   assert.equal(await next.setChatToolVisible('ocr', true), true);
   assert.deepEqual((await openModel()).hiddenChatTools, ['doc_scan', 'read-aloud']);
+});
+
+test('phoneChatsEnabled defaults off, persists on device across Hub changes, and rolls back on storage failure', async () => {
+  deviceLookBoundary.reset();
+  const look = await openModel();
+  assert.equal(look.phoneChatsEnabled, false);
+  assert.equal(await look.setPhoneChatsEnabled(true), true);
+  assert.equal(deviceLookBoundary.saved.get('labs.phoneChats'), '1');
+
+  const restored = new DeviceLook();
+  const events = [];
+  const unsub = restored.subscribePhoneChatsEnabled(v => events.push(v));
+  await restored.initialize({ filesDir: '/private/app' });
+  assert.equal(restored.phoneChatsEnabled, true);
+  assert.deepEqual(events, [true]);
+
+  deviceLookBoundary.putError = true;
+  assert.equal(await restored.setPhoneChatsEnabled(false), false);
+  assert.equal(restored.phoneChatsEnabled, true);
+  assert.equal(restored.error, 'device_look_storage_failed');
+  deviceLookBoundary.putError = false;
+  assert.equal(await restored.setPhoneChatsEnabled(false), true);
+  assert.equal((await openModel()).phoneChatsEnabled, false);
+  unsub();
+
+  assert.equal(await restored.writeDevicePreference('phoneChats.bar.test', '["agents"]'), true);
+  assert.equal(await restored.readDevicePreference('phoneChats.bar.test'), '["agents"]');
 });

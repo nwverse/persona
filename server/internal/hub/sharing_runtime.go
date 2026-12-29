@@ -92,3 +92,17 @@ func (h *Hub) sharingPeer(r *http.Request, now time.Time) (string, bool) {
 	}
 	return r.RemoteAddr, false
 }
+
+// admitShareIngress is the single gateway ingress gate shared by public agent/conversation
+// shares and public review shares: it verifies any signed shareproof ingress header,
+// normalizes the peer to its /64 source key, acknowledges verified ingress proofs, and
+// enforces the process-level shareIngress concurrency and token-bucket limits.
+func (h *Hub) admitShareIngress(ingress *shareIngress, w http.ResponseWriter, r *http.Request, tokenKey string, now time.Time) (sourceKey string, release func(), admitted bool) {
+	peer, authenticated := h.sharingPeer(r, now)
+	sourceKey = shareSourceKey(peer)
+	if authenticated {
+		w.Header().Set(shareproof.Acknowledgement, shareproof.Accepted)
+	}
+	release, admitted = ingress.enter(sourceKey, tokenKey, now)
+	return sourceKey, release, admitted
+}

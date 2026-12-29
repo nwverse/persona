@@ -1,6 +1,8 @@
 package devices
 
 import (
+	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -16,10 +18,7 @@ import (
 // any dropped one). A forwarded port's streams queue apart from the rest (portNote): on a framed connection their bytes
 // wait for credit, and terminal input behind them would wait with them. A stall is no progress at all: on a framed
 // connection a note can wait for credit while the connection writes everything else.
-var (
-	noteStall    = 30 * time.Second
-	maxNoteBytes = 32 << 20
-)
+var maxNoteBytes = 32 << 20
 
 type nodeNotes struct {
 	mu      sync.Mutex
@@ -107,9 +106,23 @@ func (m *Machine) writeNotes(n *nodeNotes) {
 		if p == nil {
 			continue
 		}
+		var releaseGate func()
+		if gate := m.d.opts.SideEffectGate; gate != nil {
+			nctx := m.ctx
+			if nctx == nil {
+				nctx = context.Background()
+			}
+			var gerr error
+			releaseGate, gerr = gate.Acquire(nctx, "devices.notify:"+e.event)
+			if gerr != nil {
+				m.d.logf("[%s] dropped hub %s: %v", m.cfg.ID, e.event, gerr)
+				continue
+			}
+		}
 		// While the connection waits to be resumed nothing is written (resume.go): the note is watched again from the
 		// resume, which counts as a write.
-		watch := watchNote(p.LastWrite, p.Lost, func() {
+		noteStall := cmp.Or(m.d.noteStall, 30*time.Second)
+		watch := watchNote(noteStall, p.LastWrite, p.Lost, func() {
 			stalled := errors.New("the node stopped taking events")
 			if p.Lose(stalled) { // the node keeps the connection: a new transport takes it back
 				m.d.logf("[%s] its node took nothing for %s: resuming on a new transport", m.cfg.ID, noteStall)
@@ -120,6 +133,9 @@ func (m *Machine) writeNotes(n *nodeNotes) {
 		})
 		_ = p.Notify(e.event, e.params)
 		watch.stop()
+		if releaseGate != nil {
+			releaseGate()
+		}
 	}
 }
 
@@ -144,7 +160,7 @@ type noteWatch struct {
 	done bool
 }
 
-func watchNote(written func() time.Time, waiting func() bool, stalled func()) *noteWatch {
+func watchNote(noteStall time.Duration, written func() time.Time, waiting func() bool, stalled func()) *noteWatch {
 	w := &noteWatch{}
 	var check func()
 	check = func() {

@@ -19,7 +19,7 @@ from them instead of being written once per platform:
 | `activity.schema.json` | **Plugin-side.** Bounded activity reads (`docs/extensions/extensions.md` "Bounded activity reads"): `activity.read` from the program with the exact `permissions.hub` grant `activity.read:<selector>` (never `hub_api`); one selector per call (`owner_activity`, `owner_words`, `agent_conclusions`, `owner_agent_words`, `chat_days`, `project_activity`, `meeting_minutes`) |
 | `machines.schema.json` | **Plugin-side.** Pairing links and status (#12798): `machines.pair_link` (`machines.pair`) and `machines.status` (`machines.read` or `machines.pair`). `machines.usage_snapshot` requires `machines.usage.read` and the owner's selected local computer. |
 | `browser.schema.json` | **Plugin-side.** Cross-machine browser automation via pluggable `BrowserBackend` (#12866): `browser.machines` and `browser.run` (`browser.run`) |
-| `device_relay.schema.json` | **Plugin-side.** Generic extension-to-device relay channels over authenticated `/api/v1/ws`: `device.relay.devices`, `device.relay.call` and `device.relay.cancel` (`device.relay:<channel>`, named grant only) |
+| `device_relay.schema.json` | **Plugin-side.** Generic extension-to-device relay channels over authenticated `/api/v1/ws`: `device.relay.devices`, `device.relay.call` and `device.relay.cancel` (`device.relay:<channel>`, named grant only), plus the optional negotiated request, device support and host-verified installation origin binding |
 | `models.schema.json` | **Plugin-side.** Calling a model through the hub (`docs/extensions/extensions.md` "Model calls"): `model.complete` with the permission `models` |
 | `model_channel.schema.json` | **Plugin-side.** Live metadata for the `model_channels` extension point: the `model_channel.describe` call and the `model_channel.changed` event keep the hub's channel snapshot current; API credentials stay sealed on the hub |
 | `transcription.schema.json` | **Plugin-side.** With `transcription`, a consumer sends its own audio to the transcriber the owner chose (`transcription.start`, `transcription.audio`, `transcription.finish`, `transcription.cancel`). The separate named grant `speech.provide` binds a provider's `SpeechProvider` declaration to its own secret and existing speech/transcription contributions. `SpeechInfo` and `SpeechSpeakParams` describe the HTTP speech point. See `docs/extensions/extensions.md` "Transcription for extensions" and "Standard speech providers". |
@@ -312,7 +312,8 @@ The generator understands only what is below; anything else stops it with an err
 
 - Each schema file has only `$defs` (the manifest's root also has a `$ref` to `Manifest`, for validation), plus the
   annotations `x-side`, `x-methods` and `x-events` above. **Definition names are global**; a reference to another file
-  is `<file>.json#/$defs/<name>`.
+  is `<file>.json#/$defs/<name>`. A definition cannot be called `Record`: the generated TypeScript writes maps as
+  `Record<string, …>`, which a type of that name in the same file would shadow (the generator refuses it).
 - A definition is one of:
   - **A validation-only alias**: `$ref` to an existing named native type, optionally with validation overlays. The
     generator reuses that type and rejects alias cycles; no second model is generated.

@@ -95,6 +95,7 @@ type ExecDecl struct {
 	enforcedReadonlyRuntimes map[string][]string
 	modelAliases             map[execModelScope]execModelAliases
 	agyCatalogs              map[execModelScope][]proto.AgentModel
+	failedModelProbes        map[execModelScope]bool
 	noAliasContextMarker     map[string]bool
 	machineChannels          map[string]map[string]proto.ChannelSupply
 	unhydratedChannels       map[string]proto.ChannelSupply
@@ -124,10 +125,17 @@ func (d ExecDecl) Alias(name string) (ExecAlias, bool) {
 }
 
 // launcherFor is the launcher alias that runs runtime on channel, the first by name, for the records and clients
-// that still name launchers; "" when none does. It never decides whether a combination runs.
+// that still name launchers; "" when none does. With no alias on native:<runtime> it is the computer's own launcher
+// named as the runtime, a wrapper on its shell channel (wrapsOwnRuntime). It never decides whether a combination runs.
 func (d ExecDecl) launcherFor(runtime, channel string) string {
 	for _, a := range d.Aliases {
 		if a.Spec.Runtime == runtime && a.Spec.Channel == channel {
+			return a.Name
+		}
+	}
+	if runtime != "" && channel == proto.NativeChannel(runtime) {
+		if a, ok := d.Alias(runtime); ok && a.Spec.Runtime == runtime && a.Spec.Channel == proto.ShellChannel(runtime) &&
+			d.Channels[a.Spec.Channel].Kind == proto.ChannelExternalShell {
 			return a.Name
 		}
 	}
@@ -200,8 +208,19 @@ func (v ExecVerdict) Rank() int {
 }
 
 func (r ExecReason) messageKey() string {
-	if r.Code == proto.ReasonNotAssistantCapable && r.args["machine"] == "" {
-		return "assistant-execution.reason_not_assistant_capable_general"
+	if r.Code == proto.ReasonChannelUnknown {
+		ch, _ := r.args["channel"].(string)
+		if strings.TrimSpace(ch) == "" {
+			return "assistant-execution.reason_channel_unconfigured"
+		}
+	}
+	if r.Code == proto.ReasonNotAssistantCapable {
+		switch {
+		case r.args["machine"] == "":
+			return "assistant-execution.reason_not_assistant_capable_general"
+		case r.args["runtime"] == "cursor":
+			return "assistant-execution.reason_not_assistant_capable_cursor" // it can, once the computer advertises it
+		}
 	}
 	return "assistant-execution.reason_" + string(r.Code)
 }
@@ -627,9 +646,26 @@ func (d ExecDecl) judgeAssistant(v *ExecVerdict, machine string) {
 		}
 		return
 	}
+	if machine == "" && d.assistantOnSomeMachine(v.Launcher, v.Spec.Runtime) {
+		return
+	}
 	if !slices.Contains([]string{"claude", "codex", "agy"}, v.Spec.Runtime) {
 		v.add(proto.ReasonNotAssistantCapable, "runtime", i18n.Args{"runtime": v.Spec.Runtime, "machine": ""})
 	}
+}
+
+// assistantOnSomeMachine: some computer advertises launcher (or, with none named, runtime) for Persona assistant chats.
+func (d ExecDecl) assistantOnSomeMachine(launcher, runtime string) bool {
+	able, name := d.assistantAllowed, launcher
+	if launcher == "" {
+		able, name = d.assistantRuntimes, runtime
+	}
+	for _, names := range able {
+		if names[name] {
+			return true
+		}
+	}
+	return false
 }
 
 // suffixWire is how a channel takes m's effort when it is a model id suffix: the model's own declaration, else the

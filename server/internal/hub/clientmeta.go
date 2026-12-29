@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/hub/headsetalert"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -15,14 +17,15 @@ import (
 // clientMeta is what a client says about itself in client_hello. A zero value is a legacy iOS client.
 // All access is protected by client.mu; identity here never replaces the authenticated device or role.
 type clientMeta struct {
-	DeviceID         string          `json:"device_id"`
-	Instance         string          `json:"instance"`
-	Platform         string          `json:"platform"`
-	DeviceFormFactor string          `json:"device_form_factor"`
-	Version          string          `json:"version"`
-	Build            json.RawMessage `json:"build"`
-	ClientProtocol   int             `json:"client_protocol"`
-	MinHubProtocol   int             `json:"min_hub_protocol"`
+	DeviceID       string          `json:"device_id"`
+	Instance       string          `json:"instance"`
+	Platform       string          `json:"platform"`
+	Channel        string          `json:"channel,omitempty"`
+	FormFactor     string          `json:"device_form_factor"`
+	Version        string          `json:"version"`
+	Build          json.RawMessage `json:"build"`
+	ClientProtocol int             `json:"client_protocol"`
+	MinHubProtocol int             `json:"min_hub_protocol"`
 	// Locale: the interface language the client shows (zh-Hans / en / ja, docs/protocol/i18n.md); kept when a later hello omits it.
 	Locale string `json:"locale"`
 	OS     struct {
@@ -38,7 +41,8 @@ type clientMeta struct {
 
 func (meta *clientMeta) fillVersion(previous clientMeta) {
 	meta.Platform = cmp.Or(meta.Platform, previous.Platform)
-	meta.DeviceFormFactor = cmp.Or(meta.DeviceFormFactor, previous.DeviceFormFactor)
+	meta.Channel = cmp.Or(meta.Channel, previous.Channel)
+	meta.FormFactor = cmp.Or(meta.FormFactor, previous.FormFactor)
 	meta.Version = cmp.Or(meta.Version, previous.Version)
 	meta.ClientProtocol = cmp.Or(meta.ClientProtocol, previous.ClientProtocol)
 	meta.MinHubProtocol = cmp.Or(meta.MinHubProtocol, previous.MinHubProtocol)
@@ -48,10 +52,10 @@ func (meta *clientMeta) fillVersion(previous clientMeta) {
 }
 
 func (client requestClient) socketMeta(done <-chan struct{}) clientMeta {
-	meta := clientMeta{Platform: client.Platform, Version: client.Version, ClientProtocol: client.ClientProtocol,
+	meta := clientMeta{Platform: client.Platform, Channel: client.Channel, Version: client.Version, ClientProtocol: client.ClientProtocol,
 		MinHubProtocol: client.MinHubProtocol, updates: make(chan heartbeatConfig, 1), done: done}
 	if client.Build > 0 {
-		meta.Build = json.RawMessage(strconv.Itoa(client.Build))
+		meta.Build = json.RawMessage(strconv.FormatInt(client.Build, 10))
 	}
 	return meta
 }
@@ -71,6 +75,13 @@ func (c *client) has(feature string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.meta.features[feature]
+}
+
+// isHeadset: an XR headset that reports whether it is worn (hub/headsetalert).
+func (c *client) isHeadset() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.meta.features[headsetalert.Feature] && headsetalert.IsHeadset(c.meta.FormFactor)
 }
 
 // wants reports whether the client asked for feature on the WebSocket URL (?features=) or in client_hello: the
@@ -94,21 +105,23 @@ func (c *client) osName() string {
 // before c.meta is replaced or the app is recorded in client_apps. It applies to the same
 // admission-constrained roles as admitClient; link/peer/extension keep their own negotiation.
 // Direct unit callers have no live connection (c.conn == nil) and keep normal metadata handling.
-func helloProtocolRejection(c *client, meta clientMeta) (string, error) {
+func (h *Hub) helloProtocolRejection(c *client, meta clientMeta) (string, error) {
 	if c.conn == nil || compat.ProtocolExemptRole(c.role) {
 		return "", nil
 	}
-	build, _ := strconv.Atoi(buildText(meta.Build))
+	build := compat.ParseClientBuild(buildText(meta.Build))
+	channel := compat.ParseClientChannel(meta.Channel)
 	// No effective floor declaration means no explicit override to re-check; the handshake already enforced presence.
 	if meta.ClientProtocol == 0 && meta.MinHubProtocol == 0 && build == 0 {
 		return "", nil
 	}
 	return requestClient{
 		Platform:       meta.Platform,
+		Channel:        channel,
 		Build:          build,
 		ClientProtocol: meta.ClientProtocol,
 		MinHubProtocol: meta.MinHubProtocol,
-	}.incompatibility(proto.MinAppBuild, proto.MinClientProtocol)
+	}.incompatibility(h.admissionPolicy())
 }
 
 func (h *Hub) onClientHello(c *client, data []byte) {
@@ -156,7 +169,7 @@ func (h *Hub) onClientHello(c *client, data []byte) {
 	if !i18n.Valid(i18n.Lang(msg.Locale)) {
 		msg.Locale = c.meta.Locale
 	}
-	if code, reason := helloProtocolRejection(c, msg.clientMeta); code != "" {
+	if code, reason := h.helloProtocolRejection(c, msg.clientMeta); code != "" {
 		c.mu.Unlock()
 		h.mu.Unlock()
 		h.rejectClientHello(c, code, reason)
@@ -174,6 +187,15 @@ func (h *Hub) onClientHello(c *client, data []byte) {
 		}
 		h.clientOS[c.device] = osName
 		h.mu.Unlock()
+	}
+	// The initial snapshot can precede client_hello. Refresh only affected
+	// lists on a locale change, after releasing the client and hub locks.
+	if lang := c.lang(); lang != wasLang && !c.listMode && (c.role == roleFull || c.role == roleReadOnly) {
+		for _, m := range h.machinesNow() {
+			if sessioncache.AttentionChanged(m.keptSessions(), wasLang, lang) {
+				h.snapshotSessions(c, m)
+			}
+		}
 	}
 	if c.role != roleReadOnly {
 		// Last, after the cards it can now answer: the notify events kept while it had no ws_notify socket (notifyring.go).
@@ -205,6 +227,7 @@ func (h *Hub) onClientHello(c *client, data []byte) {
 	if !wasCounts && c.wants(proto.FeatureCountsView) {
 		defer h.sendCountsViews(c) // the views kept so far; the new ones follow (counts_view.go)
 	}
+	h.featuresChanged() // it may listen only now
 	c.helloAck(hb)
 }
 

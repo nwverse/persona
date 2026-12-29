@@ -1,40 +1,18 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// asBash runs script the way the node does where the login shell is bash (`bash -ic`), with defs as the ~/.bashrc,
-// in asNode's minimal environment (without fixedBins).
-func asBash(t *testing.T, defs, script string) string {
-	t.Helper()
-	return asBashIn(t, t.TempDir(), defs, script)
-}
-
-// zshHome skips the test where there is no zsh on Unix, else makes a temporary home the login shell (zsh) reads its
-// startup files from.
-func zshHome(t *testing.T) string {
-	t.Helper()
-	if _, err := exec.LookPath("zsh"); err != nil || runtime.GOOS == "windows" {
-		t.Skip("uses zsh on Unix")
-	}
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("ZDOTDIR", home)
-	t.Setenv("SHELL", "/bin/zsh")
-	return home
-}
 
 func TestLauncherScanTimeoutDiscardsIncompleteFramesAndBoundsChildOutput(t *testing.T) {
 	home := zshHome(t)
@@ -81,15 +59,10 @@ func TestConcurrentLaunchersShareFailedShellScan(t *testing.T) {
 	}
 	waitFor(t, "previous background launcher refresh", refreshFinished)
 	stale := []proto.Launcher{{Name: "stale"}}
+	saveAndRestoreNodeLauncherState(t)
 	launcherCache.Lock()
-	oldAt, oldList, oldCodex, oldSettings, oldScripts := launcherCache.at, launcherCache.list, launcherCache.codex, launcherCache.settings, launcherCache.scripts
 	launcherCache.at, launcherCache.list = time.Now().Add(-launcherListTTL-time.Minute), stale
 	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list, launcherCache.codex, launcherCache.settings, launcherCache.scripts = oldAt, oldList, oldCodex, oldSettings, oldScripts
-		launcherCache.Unlock()
-	})
 	rc, started, release := filepath.Join(home, ".zshrc"), filepath.Join(home, "started"), filepath.Join(home, "release")
 	const recordStart = `printf 'start\n' >> "$HOME/started"` + "\n"
 	writeFile(t, rc, recordStart+`while [ ! -f "$HOME/release" ]; do /bin/sleep 0.02; done
@@ -227,26 +200,6 @@ func TestFreshLauncherCacheDoesNotJoinShellScan(t *testing.T) {
 	}
 }
 
-// asBashIn is asBash with dir as the HOME, for a test that puts something in it first.
-func asBashIn(t *testing.T, dir, defs, script string) string {
-	t.Helper()
-	bash, err := exec.LookPath("bash")
-	if err != nil {
-		t.Skip("no bash")
-	}
-	if err := os.WriteFile(filepath.Join(dir, ".bashrc"), []byte(defs), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	script = strings.ReplaceAll(script, fixedBins, "")
-	cmd := exec.CommandContext(context.Background(), bash, "-ic", script)
-	cmd.Env = []string{"HOME=" + dir, "PATH=/usr/bin:/bin", "USER=tester", "TERM=dumb"}
-	out, err := cmd.Output()
-	if err != nil && len(out) == 0 {
-		t.Fatalf("bash: %v", err)
-	}
-	return string(out)
-}
-
 // A machine whose login shell is bash lists the launchers in its ~/.bashrc: the same aliases as in a ~/.zshrc give
 // the same launchers, with the same gateways and models.
 func TestBashrcAliasLaunchers(t *testing.T) {
@@ -354,18 +307,5 @@ func TestBashAliases(t *testing.T) {
 	want := "kcc\x1fANTHROPIC_MODEL=m 1\x1fclaude\x1f\x1eodd\x1fclaude\x1f\x1e"
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
-	}
-}
-
-func TestPasswdShell(t *testing.T) {
-	passwd := "root:x:0:0:root:/root:/bin/bash\nme:x:501:20::/Users/me:/bin/zsh\n# comment\n"
-	if s := passwdShell(passwd, 0); s != "bash" {
-		t.Errorf("uid 0: %q", s)
-	}
-	if s := passwdShell(passwd, 501); s != "zsh" {
-		t.Errorf("uid 501: %q", s)
-	}
-	if s := passwdShell(passwd, 7); s != "" {
-		t.Errorf("uid 7: %q", s)
 	}
 }

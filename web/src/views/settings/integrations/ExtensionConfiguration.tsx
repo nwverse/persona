@@ -22,6 +22,8 @@ import { Icon } from "../../../ui/icons";
 import { SEARCHABLE_SELECT_THRESHOLD, SearchableSelect } from "../../../ui/SearchableSelect";
 import { TriageRuleField } from "../../../ui/TriageRuleField";
 import { Row, SettingsHint, Switch } from "../SettingsParts";
+import { AwsCredentialsForm, awsProblemText } from "./AwsCredentialsForm";
+import { awsDraftEmpty, awsFromDraft, EMPTY_AWS_DRAFT, type AwsDraftField } from "./awsCredentials";
 import type { ExtensionMutation, Typed } from "./extensionDrafts";
 
 const inputClass = "h-8 w-full rounded-control bg-field px-2.5 text-tree-row text-ink outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
@@ -659,7 +661,8 @@ function EffortFieldControl({
 
 /** A list of texts (each removable, more added), or of choices (each one pressed in or out). */
 /** A list of the hub's machines (format machine): a switch per machine of the systems the field names, by name and how
- *  it is, in effect at once; a value naming no machine still shows, to be turned off. */
+ *  it is, in effect at once; a value naming no machine still shows, to be turned off. A maximum of one replaces the
+ *  current machine, like a single choice; a larger maximum stops at the limit. */
 function MachineSwitches({ field: f, path, draft, onSaveNow, computers, nodes, id }: Pick<FieldProps, "field" | "path" | "draft" | "onSaveNow" | "computers"> & { nodes?: ExtensionNodeState[]; id: string }) {
   const all = useStore((s) => s.machines);
   const items = listItems(draft, path, f);
@@ -668,12 +671,18 @@ function MachineSwitches({ field: f, path, draft, onSaveNow, computers, nodes, i
   const unknown = items.filter((x) => !all.some((m) => m.id === x));
   // x-confirm: a machine waiting on it before it is turned on (turning one off is not asked).
   const [asking, setAsking] = useState<{ id: string; name: string } | null>(null);
+  const max = f.max_items;
   const save = (mid: string, on: boolean) => {
-    const next = items.filter((x) => x !== mid);
-    if (on) next.push(mid);
+    let next = items.filter((x) => x !== mid);
+    if (on) {
+      if (max === 1) next = [mid];
+      else if (max !== undefined && next.length >= max) return;
+      else next.push(mid);
+    }
     onSaveNow(path, next.length ? next : undefined);
   };
   const flip = (mid: string, name: string, on: boolean) => (asksFirst(f, on) ? setAsking({ id: mid, name }) : save(mid, on));
+  const atMax = max !== undefined && max > 1 && items.length >= max;
   // The field picking where the plugin's program runs: a machine switched on says how the program is there.
   const status = (m: (typeof machines)[number]) =>
     nodes && items.includes(m.id) ? `${m.online ? t("settings-extensions.online") : t("settings-extensions.offline")} · ${nodeProgramStatus(nodes.find((n) => n.machine_id === m.id))}` : machineStatus(m, computers);
@@ -681,15 +690,19 @@ function MachineSwitches({ field: f, path, draft, onSaveNow, computers, nodes, i
   if (!rows.length) return <p className="text-tree-row text-ink-3">{os.join() === "darwin" ? t("settings-extensions.no_mac") : t("settings-extensions.no_machine")}</p>;
   return (
     <div id={id} role="group" className="flex flex-col divide-y divide-line rounded-control shadow-hairline">
-      {rows.map((r) => (
-        <div key={r.id} className="flex items-center gap-3 px-3 py-2">
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-meta text-ink">{r.name}</p>
-            <p className="truncate text-submeta text-ink-3">{r.status}</p>
+      {rows.map((r) => {
+        const on = items.includes(r.id);
+        return (
+          <div key={r.id} className="flex items-center gap-3 px-3 py-2">
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-meta text-ink">{r.name}</p>
+              <p className="truncate text-submeta text-ink-3">{r.status}</p>
+            </div>
+            <Switch on={on} disabled={!on && atMax} onChange={(x) => flip(r.id, r.name, x)} label={r.name} />
           </div>
-          <Switch on={items.includes(r.id)} onChange={(on) => flip(r.id, r.name, on)} label={r.name} />
-        </div>
-      ))}
+        );
+      })}
+      {atMax && <p role="status" className="px-3 py-2 text-submeta text-ink-3">{t("settings-extensions.machine_limit", { count: max })}</p>}
       <TurnOnDialog name={asking?.name ?? null} sentence={f.confirm} onCancel={() => setAsking(null)} onConfirm={() => { if (asking) save(asking.id, true); setAsking(null); }} />
     </div>
   );
@@ -708,9 +721,21 @@ function entryDisplayTitle(list: ExtensionField, entry: JsonObject, index: numbe
 }
 
 function objectEntrySummary(entry: JsonObject): string {
-  const parts = [entry.target, entry.launcher, entry.model, typeof entry.effort === "string" && entry.effort ? effortTitle(entry.effort) : ""]
-    .filter((v): v is string => typeof v === "string" && v.trim() !== "");
+  const parts = [
+    entry.enabled === false ? t("settings-extensions.object_entry_disabled") : "",
+    entry.target,
+    entry.tier,
+    entry.machine,
+    entry.launcher,
+    entry.model,
+    typeof entry.effort === "string" && entry.effort ? effortTitle(entry.effort) : "",
+    entry.isolate_session === true ? t("settings-extensions.object_entry_isolated") : "",
+  ].filter((v): v is string => typeof v === "string" && v.trim() !== "");
   return parts.join(" · ");
+}
+
+function foldedEntryPrefix(entry: JsonObject): string {
+  return typeof entry.prefix === "string" ? entry.prefix.trim().normalize("NFKC").toLowerCase() : "";
 }
 
 /** A plain structured list of objects (no x-secret, no host-minted _id). Supports schema defaults, explicit [] to
@@ -746,12 +771,25 @@ function ObjectListControl(props: FieldProps & { id: string; ring: string }) {
     };
   }, [props.modelCatalogs, f]);
 
+  const hasPrefixField = itemFields.some((field) => field.name === "prefix");
+  const duplicatePrefixes = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (!hasPrefixField) return counts;
+    for (const entry of entries) {
+      const folded = foldedEntryPrefix(entry);
+      if (folded) counts.set(folded, (counts.get(folded) ?? 0) + 1);
+    }
+    return counts;
+  }, [entries, hasPrefixField]);
+
   return (
     <div id={id} role="group" aria-label={fieldLabel(f)} data-object-list={f.name} className={cx("flex flex-col gap-2 rounded-control", ring)}>
       {entries.map((entry, index) => {
         const key = entryKey(entry);
         const title = entryDisplayTitle(f, entry, index);
         const summary = objectEntrySummary(entry);
+        const foldedPrefix = hasPrefixField ? foldedEntryPrefix(entry) : "";
+        const duplicatePrefix = foldedPrefix !== "" && (duplicatePrefixes.get(foldedPrefix) ?? 0) > 1;
         const rowDraft: JsonObject = Array.isArray(valueAt(draft, path)) ? draft : { ...draft, [f.name]: entries };
         return (
           <section key={key} data-object-entry={index} className="overflow-hidden rounded-control bg-surface shadow-hairline">
@@ -759,6 +797,7 @@ function ObjectListControl(props: FieldProps & { id: string; ring: string }) {
               <div className="min-w-0 flex-1">
                 <p className="truncate text-meta font-medium text-ink">{title}</p>
                 {summary && <p className="mt-0.5 truncate text-submeta text-ink-3">{summary}</p>}
+                {duplicatePrefix && <p role="alert" className="mt-0.5 text-submeta text-red">{t("settings-extensions.object_entry_duplicate_prefix")}</p>}
               </div>
               <IconButton
                 icon="x"
@@ -947,13 +986,29 @@ export function SecretDialog({ extension, secret, onClose, mutate }: { extension
   const [confirm, setConfirm] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const errorId = useId();
+  // Cloud Hosts takes only the text of a credentials file and drops what it cannot read without a word: its AWS key has
+  // fields of its own, read before they are sent.
+  const isAws = !byRef && extension === "cloud-hosts" && secret.name === "aws_credentials";
+  const [aws, setAws] = useState(EMPTY_AWS_DRAFT);
+  const [awsInvalid, setAwsInvalid] = useState<AwsDraftField | null>(null);
+  const empty = isAws ? awsDraftEmpty(aws) : !value.trim();
   // The field is disabled while the hub answers; a refused value stays typed in it, with the focus back to change it.
   useEffect(() => {
     if (!busy && error) input.current?.focus();
   }, [busy, error]);
   const run = async (kind: "save" | "clear") => {
-    const v = value.trim();
-    if (kind === "save" && !v) return;
+    let v = value.trim();
+    if (kind === "save" && empty) return;
+    setAwsInvalid(null);
+    if (kind === "save" && isAws) {
+      const read = awsFromDraft(aws);
+      if (!read.ok) {
+        setAwsInvalid(read.field);
+        setError(t("settings-extensions.not_saved", { error: awsProblemText(read.problem) }));
+        return;
+      }
+      v = read.value;
+    }
     setBusy(kind);
     setError("");
     try {
@@ -961,10 +1016,11 @@ export function SecretDialog({ extension, secret, onClose, mutate }: { extension
         : byRef ? setExtensionSecretReference(extension, secret.name, v, client) : setExtensionSecret(extension, secret.name, v, client));
       // A saved value leaves the page.
       setValue("");
+      setAws(EMPTY_AWS_DRAFT);
       toast(t(kind === "clear" ? "settings-extensions.secret_cleared" : byRef ? "settings-extensions.secret_reference_saved" : "settings-extensions.secret_saved", { title: secret.title }), "ok");
       onClose();
     } catch (e) {
-      if (!isAbort(e)) setError(errorText(e));
+      if (!isAbort(e)) setError(t("settings-extensions.not_saved", { error: errorText(e) }));
     } finally {
       setBusy("");
     }
@@ -993,7 +1049,7 @@ export function SecretDialog({ extension, secret, onClose, mutate }: { extension
           <Button tone="quiet" onClick={onClose} disabled={!!busy}>
             {t("common.cancel")}
           </Button>
-          <Button tone="primary" busy={busy === "save"} disabled={!value.trim() || !!busy} onClick={() => void run("save")}>
+          <Button tone="primary" busy={busy === "save"} disabled={empty || !!busy} onClick={() => void run("save")}>
             {t("common.save")}
           </Button>
         </>
@@ -1020,42 +1076,80 @@ export function SecretDialog({ extension, secret, onClose, mutate }: { extension
               onChange={(on) => {
                 setByRef(on);
                 setValue(on ? (secret.reference?.reference ?? "") : "");
+                setAws(EMPTY_AWS_DRAFT);
                 setError("");
               }}
             />
           </div>
         )}
-        <div className="flex items-center gap-1.5">
-          <input
-            ref={input}
-            type={byRef || shown ? "text" : "password"}
-            value={value}
-            onChange={(e) => (setValue(e.target.value), setError(""))}
-            autoFocus
-            autoComplete={byRef ? "off" : "new-password"}
-            spellCheck={false}
-            placeholder={byRef ? t("settings-extensions.reference_placeholder") : secret.set ? t("settings-extensions.secret_replace_placeholder") : t("settings-extensions.secret_placeholder")}
-            aria-label={secret.title}
-            aria-invalid={!!error || undefined}
-            aria-describedby={error ? errorId : undefined}
+        {isAws ? (
+          <AwsCredentialsForm
+            key={aws.useFile ? "file" : "fields"}
+            title={secret.title}
+            inputClass={inputClass}
+            draft={aws}
+            onDraft={(draft) => {
+              setAws(draft);
+              setAwsInvalid(null);
+              setError("");
+            }}
+            onProblem={(field, problem) => {
+              setAwsInvalid(field);
+              setError(awsProblemText(problem));
+            }}
+            failed={!!error && !busy}
+            invalid={awsInvalid}
+            errorId={error ? errorId : undefined}
+            replace={secret.set}
             disabled={!!busy}
-            className={cx(inputClass, "h-9 min-w-0 flex-1 font-mono shadow-inset-field")}
           />
-          {!byRef && (
-            <IconButton
-              icon={shown ? "eyeOff" : "eye"}
-              label={shown ? t("settings-extensions.secret_hide") : t("settings-extensions.secret_show")}
-              onClick={() => setShown((x) => !x)}
+        ) : (
+          <div className="flex items-center gap-1.5">
+            <input
+              ref={input}
+              type={byRef || shown ? "text" : "password"}
+              value={value}
+              onChange={(e) => (setValue(e.target.value), setError(""))}
+              autoFocus
+              autoComplete={byRef ? "off" : "new-password"}
+              spellCheck={false}
+              placeholder={byRef ? t("settings-extensions.reference_placeholder") : secret.set ? t("settings-extensions.secret_replace_placeholder") : t("settings-extensions.secret_placeholder")}
+              aria-label={secret.title}
+              aria-invalid={!!error || undefined}
+              aria-describedby={error ? errorId : undefined}
               disabled={!!busy}
+              className={cx(inputClass, "h-9 min-w-0 flex-1 font-mono shadow-inset-field")}
             />
-          )}
-        </div>
+            {!byRef && (
+              <IconButton
+                icon={shown ? "eyeOff" : "eye"}
+                label={shown ? t("settings-extensions.secret_hide") : t("settings-extensions.secret_show")}
+                onClick={() => setShown((x) => !x)}
+                disabled={!!busy}
+              />
+            )}
+          </div>
+        )}
         {error && (
           <p id={errorId} role="alert" className="rounded-[8px] bg-red-tint px-2.5 py-1.5 text-label break-words text-red select-text">
-            {t("settings-extensions.not_saved", { error })}
+            {error}
           </p>
         )}
-        <p className="text-submeta leading-relaxed text-ink-3">{byRef ? t("settings-extensions.reference_hint") : secret.description || t("settings-extensions.secret_hint")}</p>
+        <p className="text-submeta leading-relaxed text-ink-3">{byRef ? t("settings-extensions.reference_hint") : isAws && !aws.useFile ? t("settings-extensions.aws_hint") : secret.description || t("settings-extensions.secret_hint")}</p>
+        {isAws && (
+          <button
+            type="button"
+            disabled={!!busy}
+            onClick={() => {
+              setAws({ ...aws, useFile: !aws.useFile });
+              setAwsInvalid(null);
+              setError("");
+            }}
+            className="touch-hit self-start text-label font-medium text-accent-ink hover:underline disabled:opacity-60"
+          >
+            {aws.useFile ? t("settings-extensions.aws_use_fields") : t("settings-extensions.aws_use_ini")}
+          </button>
+        )}
         <button type="submit" hidden />
       </form>
     </Dialog>

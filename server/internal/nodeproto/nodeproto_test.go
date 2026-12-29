@@ -110,6 +110,15 @@ func TestSpaceWorkspaceCapabilityAnnounced(t *testing.T) {
 	}
 }
 
+func TestBoundaryConstraintsCapabilityAnnounced(t *testing.T) {
+	if !slices.Contains(Announced, BoundaryConstraints) {
+		t.Fatalf("Announced lacks %q", BoundaryConstraints)
+	}
+	if slices.Contains(Required, BoundaryConstraints) {
+		t.Fatalf("%q must be optional, not in Required", BoundaryConstraints)
+	}
+}
+
 func TestRepoAdaptersCapabilityRequiresLocalRegistration(t *testing.T) {
 	if slices.Contains(Announced, RepoAdapters) || slices.Contains(Required, RepoAdapters) {
 		t.Fatalf("%q must depend on a node's local adapter registration", RepoAdapters)
@@ -209,5 +218,49 @@ func TestFallsBackToLegacyCallAndRetireCancel(t *testing.T) {
 		if FallsBackToLegacyCall(m) {
 			t.Fatalf("FallsBackToLegacyCall(%q) = true, want false", m)
 		}
+	}
+}
+
+func TestNativeIdleCapabilityAnnouncedAndOptional(t *testing.T) {
+	if !slices.Contains(Announced, NativeIdle) || slices.Contains(Required, NativeIdle) {
+		t.Fatal("nodes must advertise native idle without excluding older peers")
+	}
+}
+
+func TestStopLossSyncOptionalAndControlLane(t *testing.T) {
+	if StopLossSync != "stoploss_sync_v1" {
+		t.Fatalf("StopLossSync = %q, want stoploss_sync_v1", StopLossSync)
+	}
+	if !slices.Contains(Announced, StopLossSync) {
+		t.Fatalf("Announced lacks %q", StopLossSync)
+	}
+	if slices.Contains(Required, StopLossSync) {
+		t.Fatalf("%q must be optional, never in Required", StopLossSync)
+	}
+	for _, name := range []string{MethodStopLossSync, EventStopLossSync} {
+		if !slices.Contains(ControlLane, name) {
+			t.Fatalf("ControlLane lacks %q", name)
+		}
+	}
+	if StopLossFallbackSeq != "stoploss_fallback_seq_v1" {
+		t.Fatalf("StopLossFallbackSeq = %q, want stoploss_fallback_seq_v1", StopLossFallbackSeq)
+	}
+	if !slices.Contains(Announced, StopLossFallbackSeq) {
+		t.Fatalf("Announced lacks %q", StopLossFallbackSeq)
+	}
+	if slices.Contains(Required, StopLossFallbackSeq) {
+		t.Fatalf("%q must be optional, never in Required", StopLossFallbackSeq)
+	}
+}
+
+func TestNodeUpdateGzipCapabilityAnnouncedAndOptional(t *testing.T) {
+	if NodeUpdateGzip != "node_update_gzip_v1" {
+		t.Fatalf("NodeUpdateGzip = %q, want node_update_gzip_v1", NodeUpdateGzip)
+	}
+	if !slices.Contains(Announced, NodeUpdateGzip) {
+		t.Fatalf("Announced lacks %q", NodeUpdateGzip)
+	}
+	if slices.Contains(Required, NodeUpdateGzip) {
+		t.Fatalf("%q must be optional, never in Required", NodeUpdateGzip)
 	}
 }
