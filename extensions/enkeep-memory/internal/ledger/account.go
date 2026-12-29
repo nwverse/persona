@@ -1573,7 +1573,7 @@ func entryScopeString(e *entry.Entry) string {
 // ConfirmRule promotes a proposed or demoted rule to active (or hard when hard==true).
 func (s *State) ConfirmRule(id, by, at string, hard bool) bool {
 	if by == ConfirmedBySupervisor {
-		return s.ConfirmSupervisorRule(id, hard, !hard, at)
+		return s.ConfirmSupervisorRule(id, hard, at)
 	}
 	r := s.Resolve(id)
 	if r == nil || r.Status == StatusRetired {
@@ -1648,9 +1648,10 @@ func (s *State) EditRuleText(id, newText, at string, actor ...string) bool {
 		by = strings.TrimSpace(actor[0])
 	}
 	oldText, oldUser := r.Text, supervisorPriorUser(r)
+	oldHard := r.Status == StatusHard
 	r.Text, r.CompactText, r.UserEdited = newText, newText, by == "user"
 	if by == ConfirmedBySupervisor {
-		applySupervisorConfirmation(r, oldText, oldUser, false, at)
+		applySupervisorConfirmation(r, oldText, oldUser, oldHard, at)
 	}
 	if at != "" {
 		s.UpdatedAt = at
@@ -1661,18 +1662,19 @@ func (s *State) EditRuleText(id, newText, at string, actor ...string) bool {
 
 // ConfirmSupervisorRule changes status and records authority in one place.
 // levelChanged marks a user-confirmed hard rule moved down to the catalog.
-func (s *State) ConfirmSupervisorRule(id string, hard, levelChanged bool, at string) bool {
+func (s *State) ConfirmSupervisorRule(id string, hard bool, at string) bool {
 	r := s.Resolve(id)
 	if r == nil || r.Status == StatusRetired {
 		return false
 	}
 	oldText, oldUser := r.Text, supervisorPriorUser(r)
+	oldHard := r.Status == StatusHard
 	if hard {
 		r.Status = StatusHard
 	} else {
 		r.Status = StatusActive
 	}
-	applySupervisorConfirmation(r, oldText, oldUser, levelChanged, at)
+	applySupervisorConfirmation(r, oldText, oldUser, oldHard, at)
 	if at != "" {
 		s.UpdatedAt = at
 	}
@@ -1681,6 +1683,9 @@ func (s *State) ConfirmSupervisorRule(id string, hard, levelChanged bool, at str
 }
 
 func supervisorPriorUser(r *LedgerRule) bool {
+	if r.ConfirmedBy == ConfirmedBySupervisor || r.HardReason == HardSupervisorConfirmed {
+		return false
+	}
 	return r.ConfirmedBy == "user" || r.ConfirmedBy == "seed" ||
 		r.HardReason == HardUserConfirmed || r.HardReason == HardSeedHard ||
 		r.Origin == OriginUserAuthored || r.Origin == OriginSeedConfirmed
@@ -1689,12 +1694,13 @@ func supervisorPriorUser(r *LedgerRule) bool {
 // applySupervisorConfirmation is the single authority transition for supervisor
 // harden/catalog/rewrite/merge decisions. Unchanged wording and level preserve
 // an earlier user/seed confirmation.
-func applySupervisorConfirmation(r *LedgerRule, oldText string, oldUser, levelChanged bool, at string) {
+func applySupervisorConfirmation(r *LedgerRule, oldText string, oldUser, oldHard bool, at string) {
 	wordingChanged := oldText != r.Text
-	if oldUser && (wordingChanged || levelChanged) && r.UserConfirmedText == "" {
+	hardChanged := oldHard != (r.Status == StatusHard)
+	if oldUser && (wordingChanged || hardChanged) && r.UserConfirmedText == "" {
 		r.UserConfirmedText = oldText
 	}
-	if oldUser && !wordingChanged && !levelChanged {
+	if oldUser && !wordingChanged && !hardChanged {
 		if r.Status == StatusHard && r.HardReason == "" {
 			if r.ConfirmedBy == "seed" {
 				r.HardReason = HardSeedHard
@@ -1736,6 +1742,7 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 	}
 	supervisor := opt.Actor == ConfirmedBySupervisor
 	keepOldText, keepOldUser := keep.Text, supervisorPriorUser(keep)
+	keepOldHard := keep.Status == StatusHard
 	if !supervisor && keep.ConfirmedBy == ConfirmedBySupervisor {
 		return nil
 	}
@@ -1754,6 +1761,7 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 		}
 		droppedSet[d.ID] = true
 		dropOldText, dropOldUser := d.Text, supervisorPriorUser(d)
+		dropOldHard := d.Status == StatusHard
 		inheritedSuperseded = append(inheritedSuperseded, d.AllSupersededRuleIDs()...)
 		keep.EvidenceIDs = addUnique(keep.EvidenceIDs, d.EvidenceIDs...)
 		keep.DistinctDays = addSortedUnique(keep.DistinctDays, d.DistinctDays...)
@@ -1815,7 +1823,7 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 		d.Status = StatusRetired
 		d.MergedInto = keep.ID
 		if supervisor {
-			applySupervisorConfirmation(d, dropOldText, dropOldUser, false, asOfDay)
+			applySupervisorConfirmation(d, dropOldText, dropOldUser, dropOldHard, asOfDay)
 		}
 		d.PendingPortraitRestore = nil
 		d.Revision++
@@ -1858,7 +1866,7 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 		}
 	}
 	if supervisor {
-		applySupervisorConfirmation(keep, keepOldText, keepOldUser, false, asOfDay)
+		applySupervisorConfirmation(keep, keepOldText, keepOldUser, keepOldHard, asOfDay)
 	}
 	if ex := strings.TrimSpace(exception); ex != "" && keep.Exception == "" && !keep.UserEdited {
 		keep.Exception = ex

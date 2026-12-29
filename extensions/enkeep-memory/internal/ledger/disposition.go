@@ -25,9 +25,10 @@ type DispositionRule struct {
 
 // DispositionState is carried by an existing RetirementOperation.
 type DispositionState struct {
-	Rules         []DispositionRule `json:"rules,omitempty"`
-	CorrectionIDs []string          `json:"correction_ids,omitempty"`
-	LedgerRefs    map[string]string `json:"ledger_refs,omitempty"`
+	Rules           []DispositionRule `json:"rules,omitempty"`
+	CorrectionIDs   []string          `json:"correction_ids,omitempty"`
+	LedgerRefs      map[string]string `json:"ledger_refs,omitempty"`
+	LedgerRefWrites map[string]string `json:"ledger_ref_writes,omitempty"`
 }
 
 func cloneDispositionRule(r *LedgerRule) *LedgerRule {
@@ -49,6 +50,12 @@ func cloneDispositionState(in *DispositionState) *DispositionState {
 		out.LedgerRefs = make(map[string]string, len(in.LedgerRefs))
 		for id, ref := range in.LedgerRefs {
 			out.LedgerRefs[id] = ref
+		}
+	}
+	if len(in.LedgerRefWrites) > 0 {
+		out.LedgerRefWrites = make(map[string]string, len(in.LedgerRefWrites))
+		for id, ref := range in.LedgerRefWrites {
+			out.LedgerRefWrites[id] = ref
 		}
 	}
 	for _, r := range in.Rules {
