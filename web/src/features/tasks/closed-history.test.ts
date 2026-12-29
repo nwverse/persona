@@ -135,6 +135,77 @@ describe("conversation-scoped history: Core /tasks filter (#34745)", () => {
     expect(new URL(api.mock.calls[0]![0], "http://hub").pathname).toBe("/tasks");
   });
 
+  it("does not fix a capability-unknown legacy page: a later page restarts Core when the capability arrives", async () => {
+    // Mirrors DerivedChatsPopover: every page echoes the previous cursor and transport unchanged.
+    const legacyCursor2 = Buffer.from(JSON.stringify({ created_at: "2026-10-01T00:00:00Z", id: "legacy-2" })).toString("base64url");
+    rosterWith(false);
+    api.mockResolvedValueOnce({ todos: [legacyRow], has_more: true, next_cursor: legacyCursor2 });
+
+    const first = await loadConversationHistoryPage({ conversationId: conv, manager: "work" });
+    expect(new URL(api.mock.calls[0]![0], "http://hub").pathname).toBe("/todos");
+    // The read happened only because the capability was not there yet: do not pin the walk to legacy.
+    expect(first.transport).toBeUndefined();
+
+    rosterWith(true);
+    api.mockImplementationOnce(async (_path, init) => {
+      (init as RequestInit & { onResponse?: (h: Headers, status: number) => void })?.onResponse?.(
+        new Headers({ "X-Persona-Tasks-Owner-Rows": "1" }), 200,
+      );
+      return { tasks: [{ ...summary }], next_cursor: undefined };
+    });
+    const second = await loadConversationHistoryPage({
+      conversationId: conv, manager: "work", cursor: first.nextCursor, transport: first.transport,
+    });
+
+    expect(second.transport).toBe("tasks");
+    const [path] = api.mock.calls[1]!;
+    const url = new URL(path, "http://hub");
+    expect(url.pathname).toBe("/tasks");
+    expect(url.searchParams.get("cursor")).toBeNull();
+    expect(api.mock.calls.filter(([p]) => String(p).startsWith("/todos"))).toHaveLength(1);
+  });
+
+  it("keeps paging /todos after a Core 409 refusal even when the caller echoes the legacy transport", async () => {
+    rosterWith(true);
+    const refusal = new ApiError(409, "conversation filter unavailable", { code: "task_conversation_filter_unavailable" });
+    api.mockRejectedValueOnce(refusal);
+    const legacyCursor2 = Buffer.from(JSON.stringify({ created_at: "2026-10-01T00:00:00Z", id: "legacy-2" })).toString("base64url");
+    api.mockResolvedValueOnce({ todos: [legacyRow], has_more: true, next_cursor: legacyCursor2 });
+    api.mockResolvedValueOnce({ todos: [], has_more: false });
+
+    const first = await loadConversationHistoryPage({ conversationId: conv, manager: "work" });
+    expect(first).toMatchObject({ nextCursor: legacyCursor2, transport: "legacy" });
+
+    const second = await loadConversationHistoryPage({
+      conversationId: conv, manager: "work", cursor: first.nextCursor, transport: first.transport,
+    });
+    expect(second.transport).toBe("legacy");
+    const legacyPage = api.mock.calls[2]!;
+    expect(new URL(legacyPage[0], "http://hub").pathname).toBe("/todos");
+    expect(new URL(legacyPage[0], "http://hub").searchParams.get("cursor")).toBe(legacyCursor2);
+    expect(api.mock.calls.filter(([p]) => String(p).startsWith("/tasks"))).toHaveLength(1);
+  });
+
+  it("keeps paging /todos with continuous positions while the capability never arrives", async () => {
+    const legacyCursor2 = Buffer.from(JSON.stringify({ created_at: "2026-10-01T00:00:00Z", id: "legacy-2" })).toString("base64url");
+    const legacyCursor3 = Buffer.from(JSON.stringify({ created_at: "2026-10-02T00:00:00Z", id: "legacy-3" })).toString("base64url");
+    rosterWith(false);
+    api.mockResolvedValueOnce({ todos: [legacyRow], has_more: true, next_cursor: legacyCursor2 });
+    api.mockResolvedValueOnce({ todos: [], has_more: true, next_cursor: legacyCursor3 });
+
+    const first = await loadConversationHistoryPage({ conversationId: conv, manager: "work" });
+    expect(first.transport).toBeUndefined();
+    const second = await loadConversationHistoryPage({
+      conversationId: conv, manager: "work", cursor: first.nextCursor, transport: first.transport,
+    });
+    expect(second.transport).toBeUndefined();
+    const calls = api.mock.calls.map(([p]) => new URL(p, "http://hub"));
+    expect(calls[0]!.pathname).toBe("/todos");
+    expect(calls[1]!.pathname).toBe("/todos");
+    expect(calls[1]!.searchParams.get("cursor")).toBe(legacyCursor2);
+    expect(second.nextCursor).toBe(legacyCursor3);
+  });
+
   it("makes one legacy retry on a stale capability 409, then pages with the legacy cursor", async () => {
     rosterWith(true);
     const refusal = new ApiError(409, "conversation filter unavailable", { code: "task_conversation_filter_unavailable" });

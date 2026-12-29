@@ -249,7 +249,7 @@ export async function loadConversationHistoryPage({
   /** The transport the previous page used; its cursor cannot be replayed against the other domain. */
   transport?: "tasks" | "legacy";
   signal?: AbortSignal;
-}): Promise<{ nextCursor: string; hasMore: boolean; rows: Todo[]; transport: "tasks" | "legacy" }> {
+}): Promise<{ nextCursor: string; hasMore: boolean; rows: Todo[]; transport?: "tasks" | "legacy" }> {
   const owner = credentialOwner();
   syncAuthoritativeOwner();
   const headers = manager ? stampedHeaders(manager) : undefined;
@@ -271,9 +271,17 @@ export async function loadConversationHistoryPage({
   // live cannot be replayed against /tasks either: restart the Core walk from its first page and merge by id.
   const capabilityOn = conversationTasksEnabled(manager);
   const dialect = cursor ? cursorTransport(cursor, capabilityOn) : capabilityOn ? "tasks" : "legacy";
-  const staleLegacyPosition = !transport && Boolean(cursor) && capabilityOn && dialect === "legacy";
-  const useTasks = transport ? transport === "tasks" : dialect === "tasks" || staleLegacyPosition;
-  const effectiveCursor = staleLegacyPosition ? undefined : cursor;
+  const restartLegacyPosition = !transport && Boolean(cursor) && capabilityOn && dialect === "legacy";
+  const explicitLegacy = transport === "legacy";
+  const useTasks = transport
+    ? transport === "tasks"
+    : dialect === "tasks" || restartLegacyPosition;
+  const effectiveCursor = restartLegacyPosition ? undefined : cursor;
+  // A legacy read is "fixed" only when the Core domain was explicitly tried and refused before dispatch (the 409
+  // stale-capability fallback), or the caller already carries a negotiated legacy transport. A legacy read made
+  // merely because the capability had not arrived yet stays unnegotiated (undefined), so a later page re-judges once
+  // the capability lands and restarts the Core walk instead of paging /todos forever.
+  let fixedLegacy = explicitLegacy;
   const startsAuthoritativeRead = useTasks && !effectiveCursor && Boolean(conversationId);
   const previousRun = useTasks && effectiveCursor ? authoritativeReads.get(conversationId) : undefined;
   const readRun: AuthoritativeRead | undefined = startsAuthoritativeRead
@@ -307,15 +315,20 @@ export async function loadConversationHistoryPage({
       if (!signal?.aborted) noteScopedConversationTasks(conversationId, explicitlyRelatedIds(fetched, conversationId));
       noteFetchedRows(fetched);
       mergeFetchedRows(fetched);
+      // A Core refusal before dispatch fixes this walk on legacy; later pages carry `transport: "legacy"`.
       return { nextCursor, hasMore: Boolean(nextCursor), rows: fetched, transport: "legacy" };
     }
   } else {
     const answer = await readLegacy();
     fetched = answer.todos ?? [];
     nextCursor = answer.has_more ? answer.next_cursor || "" : "";
+    // A legacy read chosen because the capability had not arrived (no negotiated transport) is deliberately not
+    // fixed: return undefined so the caller's next page re-judges against the roster once it lands. An explicit
+    // `transport: "legacy"` (a prior refusal replay) stays fixed and is echoed unchanged.
+    fixedLegacy = explicitLegacy;
   }
 
-  if (credentialOwner() !== owner) return { nextCursor: "", hasMore: false, rows: [], transport: useTasks ? "tasks" : "legacy" };
+  if (credentialOwner() !== owner) return { nextCursor: "", hasMore: false, rows: [], transport: useTasks ? "tasks" : fixedLegacy ? "legacy" : undefined };
   // A negotiated Core filter is authoritative for every returned row; a legacy answer only proves the relations
   // its own fields name because an N-1 server may not have applied the filter.
   if (!signal?.aborted) {
@@ -342,7 +355,8 @@ export async function loadConversationHistoryPage({
   }
   noteFetchedRows(fetched);
   mergeFetchedRows(fetched);
-  return { nextCursor, hasMore: Boolean(nextCursor), rows: fetched, transport: useTasks ? "tasks" : "legacy" };
+  const resolvedTransport: "tasks" | "legacy" | undefined = useTasks ? "tasks" : fixedLegacy ? "legacy" : undefined;
+  return { nextCursor, hasMore: Boolean(nextCursor), rows: fetched, ...(resolvedTransport ? { transport: resolvedTransport } : {}) };
 }
 
 /** Remember each row's owner for later item-scoped writes/reads, which resolve by the legacy path stamp. */
