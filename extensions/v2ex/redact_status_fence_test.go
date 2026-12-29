@@ -157,20 +157,91 @@ func TestInitResetsStatusAndNilGuardsWork(t *testing.T) {
 	}
 }
 
+func TestProxyCredentialsWithDelimitersRedacted(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://maluser:sec]ret@proxy.example:8080")
+
+	a := newApp()
+	var logged []string
+	a.logf = func(format string, args ...any) {
+		logged = append(logged, strings.TrimSpace(strings.ReplaceAll(format, "%s", "")+" "+strings.Join(stringify(args), " ")))
+	}
+	a.site = newSite("https://v2ex.example.invalid/api")
+	a.site.http = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return nil, &url.Error{
+				Op:  "Get",
+				URL: r.URL.String(),
+				Err: errors.New(`invalid proxy address "http://maluser:sec]ret@proxy.example:8080": net/url: invalid userinfo (also http://bob:pa)ss'q\"w\\e@proxy.example:8080/api)`),
+			}
+		}),
+	}
+	if _, err := a.init(context.Background(), &ext.Init{}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := a.read(context.Background(), "/topics/hot.json", 0)
+	if err == nil {
+		t.Fatal("read succeeded, want error")
+	}
+	st := a.status()
+	allLogs := strings.Join(logged, "\n")
+	for _, secret := range []string{"maluser", "sec]ret", "bob", `pa)ss`, `q\"w\\e`} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("read error leaked %q in %q", secret, err.Error())
+		}
+		if strings.Contains(st.Error, secret) {
+			t.Errorf("status error leaked %q in %q", secret, st.Error)
+		}
+		if strings.Contains(allLogs, secret) {
+			t.Errorf("log leaked %q in %q", secret, allLogs)
+		}
+	}
+	if !strings.Contains(err.Error(), `"http://[REDACTED]@proxy.example:8080":`) {
+		t.Errorf("malformed proxy host damaged: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), `http://[REDACTED]@proxy.example:8080/api)`) {
+		t.Errorf("delimited proxy host/path damaged: %q", err.Error())
+	}
+
+	// Malformed HTTPS_PROXY that fails url.Parse must still redact raw credentials via env fallback.
+	if fallback := redactSecrets("proxy failed for maluser with sec]ret"); strings.Contains(fallback, "maluser") || strings.Contains(fallback, "sec]ret") {
+		t.Errorf("env fallback leaked malformed proxy credentials in %q", fallback)
+	}
+
+	// Non-credential URLs with '@' in path, query, or fragment must stay intact.
+	for _, intact := range []string{
+		"https://example.com/user@domain",
+		"https://example.com?contact=user@domain",
+		"https://example.com#user@domain",
+	} {
+		if got := redactSecrets(intact); got != intact {
+			t.Errorf("redactSecrets altered non-credential URL %q to %q", intact, got)
+		}
+	}
+}
+
 func TestRapidRequestErrorRedactsAllProxyCredentials(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		scheme := rapid.SampledFrom([]string{"http", "https", "socks5", "socks5h"}).Draw(rt, "scheme")
-		user := rapid.StringMatching(`[A-Za-z][A-Za-z0-9]{5,12}`).Draw(rt, "user")
-		pass := rapid.StringMatching(`[A-Za-z0-9@]{8,16}`).Draw(rt, "pass")
+		delim := rapid.SampledFrom([]string{"@", ")", "]", "'", `"`, `\`}).Draw(rt, "delim")
+		user := "u" + rapid.StringMatching(`[A-Za-z0-9]{5,12}`).Draw(rt, "user")
+		part1 := "p1" + rapid.StringMatching(`[A-Za-z0-9]{4,8}`).Draw(rt, "part1")
+		part2 := "p2" + rapid.StringMatching(`[A-Za-z0-9]{4,8}`).Draw(rt, "part2")
+		pass := part1 + delim + part2
 		hdrSecret := rapid.StringMatching(`[A-Za-z0-9._-]{10,20}`).Draw(rt, "hdrSecret")
+		wrap := rapid.SampledFrom([][2]string{{"", ""}, {"(", ")"}, {"[", "]"}, {`"`, `"`}}).Draw(rt, "wrap")
 
-		rawErr := errors.New("proxyconnect tcp: " + scheme + "://" + user + ":" + pass + "@proxy.internal:8080 Proxy-Authorization: Bearer " + hdrSecret)
+		rawErr := errors.New("proxyconnect tcp: " + wrap[0] + scheme + "://" + user + ":" + pass + "@proxy.example:8080" + wrap[1] + " Proxy-Authorization: Bearer " + hdrSecret)
 		err := requestError(rawErr)
 		msg := err.Error()
-		for _, secret := range []string{user, pass, hdrSecret} {
+		for _, secret := range []string{user, part1, part2, pass, hdrSecret} {
 			if strings.Contains(msg, secret) {
 				rt.Fatalf("requestError leaked %q in %q", secret, msg)
 			}
+		}
+		wantURL := wrap[0] + scheme + "://[REDACTED]@proxy.example:8080" + wrap[1]
+		if !strings.Contains(msg, wantURL) {
+			rt.Fatalf("proxy authority corrupted: got %q, want %q", msg, wantURL)
 		}
 	})
 }

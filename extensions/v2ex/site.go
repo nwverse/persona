@@ -276,16 +276,39 @@ func redactHeaderValue(text, keyword string) string {
 	return b.String()
 }
 
+func isURLAuthorityEnd(b byte) bool {
+	switch b {
+	case '/', '?', '#', ' ', '\t', '\r', '\n', '\v', '\f':
+		return true
+	default:
+		return false
+	}
+}
+
+func rawURLUserInfo(raw string) (user, pass string) {
+	rest := raw
+	if idx := strings.Index(rest, "://"); idx >= 0 {
+		rest = rest[idx+3:]
+	}
+	end := 0
+	for end < len(rest) && !isURLAuthorityEnd(rest[end]) {
+		end++
+	}
+	at := strings.LastIndexByte(rest[:end], '@')
+	if at < 0 {
+		return "", ""
+	}
+	user, pass, _ = strings.Cut(rest[:at], ":")
+	return user, pass
+}
+
 func redactURLUserInfo(text string) string {
 	var b strings.Builder
 	for i := 0; i < len(text); {
 		if asciiWordAt(text, i, "://") {
 			start := i + 3
 			sep := start
-			for sep < len(text) && text[sep] != '/' && text[sep] != '?' && text[sep] != '#' &&
-				text[sep] != ' ' && text[sep] != '\t' && text[sep] != '"' && text[sep] != '\'' &&
-				text[sep] != '\\' && text[sep] != '\n' && text[sep] != '\r' &&
-				text[sep] != ')' && text[sep] != ']' {
+			for sep < len(text) && !isURLAuthorityEnd(text[sep]) {
 				sep++
 			}
 			if at := strings.LastIndexByte(text[start:sep], '@'); at >= 0 {
@@ -319,6 +342,19 @@ func redactSecrets(text string) string {
 			if pass, ok := u.User.Password(); ok && pass != "" {
 				text = strings.ReplaceAll(text, pass, "[REDACTED]")
 				if esc := url.QueryEscape(pass); esc != pass {
+					text = strings.ReplaceAll(text, esc, "[REDACTED]")
+				}
+			}
+		} else if user, pass := rawURLUserInfo(raw); user != "" || pass != "" {
+			if pass != "" {
+				text = strings.ReplaceAll(text, pass, "[REDACTED]")
+				if esc := url.QueryEscape(pass); esc != pass {
+					text = strings.ReplaceAll(text, esc, "[REDACTED]")
+				}
+			}
+			if len(user) >= 4 {
+				text = strings.ReplaceAll(text, user, "[REDACTED]")
+				if esc := url.QueryEscape(user); esc != user {
 					text = strings.ReplaceAll(text, esc, "[REDACTED]")
 				}
 			}
