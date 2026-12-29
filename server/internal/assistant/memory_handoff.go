@@ -27,8 +27,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	initial, found := s.todoNow(t.TodoID)
 	explicit := cmp.Or(t.Origin, t.Supervisor)
 	origin := cmp.Or(explicit, initial.Origin)
-	agrees := found && initial.Origin == origin && (t.Project == "" || initial.Project == "" || t.Project == initial.Project)
-	bound := kbtools.HandoffLeader(origin, agrees, s.isLeader, s.leaderBoundProject)
+	bound, agrees := kbtools.HandoffLeader(origin, t.Project, initial.Origin, initial.Project, found, s.isLeader, s.leaderBoundProject)
 	var directionRequired bool
 	rulesOn := memoryapp.HandoffRulesOn(s.memoryApplicabilityOn(ctx), s.memoryHandoffStandingOn(ctx))
 	if rulesOn {
@@ -67,8 +66,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 				if !ok || todo.CancelledAt != nil || todo.DoneAt != nil || todo.InboxItem != "" || !memoryapp.HandoffTodoProjectAllowed(todo.Project, t.Project) {
 					return false
 				}
-				if !agrees || todo.Origin != origin || todo.Project != initial.Project ||
-					!bound.Allows(ctx, directionRequired, explicit, todo.Project, t.Project) {
+				if unchanged := agrees && todo.Origin == origin && todo.Project == initial.Project; !bound.Allows(ctx, unchanged, directionRequired, explicit, todo.Project, t.Project) {
 					return trace.Deny("binding_changed")
 				}
 			}
@@ -86,8 +84,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 }
 
 func assembleHandoffChannels(logf func(string, ...any), all []proto.AssistantEntry, f assembleFor, info func(proto.AssistantEntry) infoUse, ext memoryExtensionBatch) assembled {
-	entries, sensitive := memoryapp.SelectHandoff(all, memoryAssembly(f), info, memoryUsage, ext.Entries)
-	kbtools.ObserveHandoffRules(logf, f.MemoryRole, string(f.Scene.CallerScene()), entries, memoryapp.HandoffRuleIDs(ext.Entries))
+	entries, sensitive := kbtools.SelectHandoff(logf, f.MemoryRole, string(f.Scene.CallerScene()), all, memoryAssembly(f), info, memoryUsage, ext.Entries)
 	return assembled{Entries: entries, Sensitive: sensitive}
 }
 
