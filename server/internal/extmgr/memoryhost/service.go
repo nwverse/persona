@@ -27,7 +27,7 @@ type Signals struct {
 
 // Sources binds the shared tracker to the current extension registry.
 type Sources struct {
-	Evidence     func(context.Context, map[string]string) (map[string][]string, func(string) bool)
+	evidence     func(context.Context, map[string]string) (map[string][]string, func(string) bool)
 	sameRevision func(*extension.Extension, *extension.Extension) bool
 	tracker      *Tracker
 	registry     *extension.Registry
@@ -61,4 +61,37 @@ func NewSources(reg *extension.Registry, tracker *Tracker, lookup func(string) R
 
 func New(sources *Sources, store any, member, started func() bool, cfg *Config) *Service {
 	return &Service{sources: sources, store: store, member: member, started: started, config: cfg}
+}
+
+// Callbacks belong to the manager across provider generations.
+type Callbacks struct {
+	memorySourcesChangedCb atomic.Pointer[func(context.Context)]
+	conversationEvidence   atomic.Pointer[func(context.Context, map[string]string) (map[string][]string, func(string) bool)]
+}
+
+func (h *Callbacks) NotifyChanged(ctx context.Context) {
+	if cb := h.memorySourcesChangedCb.Load(); cb != nil && *cb != nil {
+		(*cb)(ctx)
+	}
+}
+
+func (h *Callbacks) BindSources(sources *Sources) {
+	if fn := h.conversationEvidence.Load(); sources != nil && fn != nil {
+		sources.evidence = *fn
+	}
+}
+
+// OnMemorySourcesChanged registers a non-blocking callback invoked whenever a running memory extension reports a
+// live data mutation via the "memory.changed" event so downstream caches can refresh immediately without waiting
+// for the periodic polling interval.
+func (h *Callbacks) OnMemorySourcesChanged(fn func(context.Context)) {
+	if fn == nil {
+		h.memorySourcesChangedCb.Store(nil)
+		return
+	}
+	h.memorySourcesChangedCb.Store(&fn)
+}
+
+func (h *Callbacks) BindConversationEvidence(fn func(context.Context, map[string]string) (map[string][]string, func(string) bool)) {
+	h.conversationEvidence.Store(&fn)
 }

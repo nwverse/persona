@@ -94,6 +94,7 @@ type RetainPurgeCandidate struct {
 // RetainSubmitted represents acceptance, not completion. The checkpoint
 // transfers responsibility to an independent receipt queue before advancing.
 type RetainSubmitted struct {
+	Reconcile bool   `json:"reconcile,omitempty"`
 	Project   string `json:"project,omitempty"`
 	Shared    bool   `json:"shared,omitempty"`
 	Operation string `json:"operation"`
@@ -101,3 +102,29 @@ type RetainSubmitted struct {
 }
 
 func (*RetainSubmitted) Error() string { return "memory write submitted" }
+
+// ConversationCursor advances only with a verified batch or a page that had
+// no eligible records. History changes invalidate positional coordinates.
+type ConversationCursor struct {
+	After     int
+	History   string
+	SeenUser  bool
+	OwnerTurn bool
+}
+
+type ConversationLine struct {
+	ID     string
+	At     time.Time
+	Text   string
+	User   bool
+	Card   bool
+	Cursor ConversationCursor
+}
+
+type ConversationWindow struct {
+	Lines   []ConversationLine
+	End     ConversationCursor
+	More    bool
+	Working bool
+	Last    time.Time
+}

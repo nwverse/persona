@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/kbsent"
+	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -14,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
@@ -157,4 +159,66 @@ func (s *Service) ownerNotice(ctx context.Context, source, id, title, body, rela
 			held: res.Held, heldReason: res.Reason})
 	}
 	return err
+}
+
+// MemoryBinding is also called immediately before dispatch. Never infer a
+// destination from the text of a main conversation or from a worker's task.
+func (h knowledgeHost) MemoryBinding(ctx context.Context, session, project string) (string, time.Time, bool) {
+	return h.memoryBinding(ctx, session, project, false)
+}
+
+func (h knowledgeHost) MemoryReadable(ctx context.Context, session, project string) bool {
+	_, _, ok := h.memoryBinding(ctx, session, project, true)
+	return ok
+}
+
+func (h knowledgeHost) memoryBinding(ctx context.Context, session, project string, recall bool) (string, time.Time, bool) {
+	s := h.s
+	machine := s.directionMachine(ctx, s.settings(ctx), session)
+	if !s.canReadPersonalMemory(ctx, machine, session) || s.conversationAvailable(ctx, machine, session) != nil {
+		return "", time.Time{}, false
+	}
+	if recall {
+		space, known := s.notedSpaces(ctx, []string{session})[session]
+		if !known || space != "" {
+			return "", time.Time{}, false
+		}
+	} else if space := s.conversationSpaces(ctx, []string{session})[session]; !space.known || space.space != "" {
+		return "", time.Time{}, false
+	}
+	main := s.isMain(ctx, session)
+	if !kbtools.ConversationRoleAllowed(main, s.supervisionRoleOf(ctx, session).IsLeader(), project) {
+		return "", time.Time{}, false
+	}
+	if main {
+		return machine, time.Time{}, true
+	}
+	return kbtools.ConversationDirection(s.directions().Of(session), machine, project)
+}
+
+func (h knowledgeHost) MemoryWindow(ctx context.Context, machine, session, project string, since time.Time, start kbwire.ConversationCursor, full func([]kbwire.ConversationLine) bool) (kbwire.ConversationWindow, error) {
+	s := h.s
+	return kbtools.MemoryWindow(ctx, machine, session, since, start, full, s.store(), s.accept, s.ownConversations, s.conversationHistoryOptions, s.call, func(ids map[string]bool) (map[string]string, error) {
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return nil, err
+		}
+		tasks, err := s.todos.read(ctx, ids, func(t *Todo) bool {
+			return kbtools.ConversationTask(t.ID, t.ItemType, t.Project, supervisorOf(*t), t.Origin, session, project)
+		})
+		if err != nil || len(tasks) == 0 {
+			return nil, err
+		}
+		keys := make([]string, 0, len(tasks))
+		for _, task := range tasks {
+			keys = append(keys, task.ID)
+		}
+		verdicts, err := s.todoVerdictsReadFor(ctx, keys, nil, nil, workerOutcomeBlocked)
+		titles := make(map[string]string, len(tasks))
+		for _, task := range tasks {
+			if v, known := verdicts[task.ID]; known && v == todoShown {
+				titles[task.ID] = task.Title
+			}
+		}
+		return titles, err
+	})
 }

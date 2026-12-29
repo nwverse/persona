@@ -6,8 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -24,15 +22,7 @@ import (
 )
 
 // Extension assistant.read: the assistant's own conversations, only the user's and assistant's words; the hub checked the grant (#1288).
-
-const (
-	conversationsLimit     = 50
-	conversationsLimitMost = 200
-	messagesLimit          = 200
-	messagesLimitMost      = 500
-	// messagesScanPages bounds the node pages (500 items each) one call reads before returning next_seq.
-	messagesScanPages = 8
-)
+const messagesScanPages = conversationhistory.MessagesScanPages
 
 // conversationsRequest answers assistant.conversations and assistant.messages; false for any other method.
 func (s *Service) conversationsRequest(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
@@ -161,28 +151,7 @@ func conversationsCallError(err error) error {
 }
 
 func (s *Service) extensionConversations(ctx context.Context, p assistantwire.AssistantConversationsParams) (assistantwire.AssistantConversationsResult, error) {
-	m := assistantwire.MethodAssistantConversations
-	out := assistantwire.AssistantConversationsResult{Items: []assistantwire.AssistantConversation{}}
-	since, err := conversationhistory.ParseTimeParam(m, "since", p.Since, true)
-	if err != nil {
-		return out, err
-	}
-	until, err := conversationhistory.ParseTimeParam(m, "until", p.Until, false)
-	if err != nil {
-		return out, err
-	}
-	if p.Limit < 0 || p.Limit > conversationsLimitMost || p.Offset < 0 {
-		return out, conversationsInvalid(m, fmt.Sprintf("limit is 0 to %d, offset nonnegative", conversationsLimitMost))
-	}
-	if p.Limit == 0 {
-		p.Limit = conversationsLimit
-	}
-	list, main, err := s.ownConversations(ctx, p.IncludeArchived)
-	if err != nil {
-		return out, err
-	}
-	// Live inventory has offline caps; conversationhistory adds the history window and owns mapping and paging.
-	return conversationhistory.Run(ctx, s.conversationHistoryOptions(ctx, p.IncludeArchived).Read(since, until, p.Limit, p.Offset, main), list), nil
+	return conversationhistory.ExtensionConversations(ctx, p, s.ownConversations, s.conversationHistoryOptions)
 }
 
 // extensionSessionPlaces uses the same logical index and placeFacts as assistant.conversations, without a history scan.
@@ -235,47 +204,11 @@ func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchive
 func ownTitle(c proto.Session) string { return conversationhistory.OwnTitle(c) }
 
 func (s *Service) extensionMessages(ctx context.Context, p assistantwire.AssistantMessagesParams) (assistantwire.AssistantMessagesResult, error) {
-	m := assistantwire.MethodAssistantMessages
 	out := assistantwire.AssistantMessagesResult{Messages: []assistantwire.AssistantMessage{}}
 	if row, ok, err := s.deletedConversation(ctx, s.directionMachine(ctx, s.settings(ctx), p.ID), p.ID); err != nil {
 		return out, err
 	} else if ok && row.Space == "" {
 		return out, s.conversationAvailable(ctx, row.Machine, row.ID)
 	}
-	if strings.TrimSpace(p.ID) == "" {
-		return out, conversationsInvalid(m, "id is required")
-	}
-	since, err := conversationhistory.ParseTimeParam(m, "since", p.Since, false)
-	if err != nil {
-		return out, err
-	}
-	until, err := conversationhistory.ParseTimeParam(m, "until", p.Until, false)
-	if err != nil {
-		return out, err
-	}
-	if p.Limit < 0 || p.Limit > messagesLimitMost || p.AfterSeq != nil && *p.AfterSeq < 0 {
-		return out, conversationsInvalid(m, fmt.Sprintf("limit is 0 to %d, after_seq nonnegative", messagesLimitMost))
-	}
-	if p.Limit == 0 {
-		p.Limit = messagesLimit
-	}
-	list, _, err := s.ownConversations(ctx, true)
-	if err != nil {
-		return out, err
-	}
-	// Find covers live and history rows, old and archived conversations included, and the durable copy (#28304).
-	opts := s.conversationHistoryOptions(ctx, true)
-	c, err := conversationhistory.Find(ctx, opts, list, p.ID)
-	if err != nil {
-		return out, &rpc.Error{Code: assistantwire.CodeConversationNotFound, Message: m + ": no conversation " + p.ID + " in the assistant's own space"}
-	}
-	after := 0
-	if p.AfterSeq != nil {
-		after = *p.AfterSeq
-	}
-	out, err = opts.ReadMessages(ctx, s.store(), *c, after, since, until, p.Limit, messagesScanPages)
-	if err != nil {
-		return out, conversationsCallError(err)
-	}
-	return out, nil
+	return conversationhistory.ExtensionMessages(ctx, p, s.store(), s.ownConversations, s.conversationHistoryOptions, conversationsCallError)
 }

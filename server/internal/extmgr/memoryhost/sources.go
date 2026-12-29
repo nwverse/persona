@@ -855,9 +855,9 @@ func (ps *Sources) readMemorySource(ctx context.Context, b MemoryReadBounds, sce
 	case binding != nil:
 		request := *scene
 		var allowed func(string) bool
-		if archiveWriter(cfg) != nil && cfg.Primary.Extension == binding.Extension && cfg.Primary.Contribution == binding.Contribution && cfg.Primary.Dataset == binding.Dataset && binding.ShareQuery && ps.Evidence != nil {
+		if archiveWriter(cfg) != nil && cfg.Primary.Extension == binding.Extension && cfg.Primary.Contribution == binding.Contribution && cfg.Primary.Dataset == binding.Dataset && binding.ShareQuery && ps.evidence != nil {
 			if selected := conversationSelection(p, binding.Contribution); len(selected) > 0 {
-				request.evidence, allowed = ps.Evidence(readCtx, selected)
+				request.evidence, allowed = ps.evidence(readCtx, selected)
 				if allowed == nil {
 					r.Err = ErrReadNotGranted
 					return out

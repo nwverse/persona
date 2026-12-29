@@ -423,13 +423,13 @@ func (h *Service) PollMemoryRetain(ctx context.Context, consumer kbwire.EventCon
 	if r.Shared {
 		visibility = kbwire.RetainWorkerVisibility
 	}
-	params := ext.MemoryReceiptParams{Space: "main", Project: r.Project, Contribution: b.Contribution, ContractVersion: ContractVersion, OwnerID: string(b.OwnerID), SpaceID: "main", DatasetID: b.Dataset, OperationID: r.Operation, Scopes: []memoryRetainScope{legacyRetainScope(r.Project, r.Shared)}, Visibility: []string{visibility}}
+	params := ext.MemoryReceiptParams{Reconcile: r.Reconcile, Space: "main", Project: r.Project, Contribution: b.Contribution, ContractVersion: ContractVersion, OwnerID: string(b.OwnerID), SpaceID: "main", DatasetID: b.Dataset, OperationID: r.Operation, Scopes: []memoryRetainScope{legacyRetainScope(r.Project, r.Shared)}, Visibility: []string{visibility}}
 	var raw json.RawMessage
 	if err := (fencedMemoryCaller{caller, current}).Call(ctx, ext.MemoryReceiptMethod, params, &raw); err != nil {
 		return "", err
 	}
 	var result ext.MemoryRetainResult
-	if !current() || len(raw) > memoryrpc.MaxResponseBytes || memoryrpc.DecodeObject(raw, &result) != nil || result.OperationID != r.Operation || result.ProviderOperation != r.Provider {
+	if !current() || len(raw) > memoryrpc.MaxResponseBytes || memoryrpc.DecodeObject(raw, &result) != nil || result.OperationID != r.Operation || !r.Reconcile && result.ProviderOperation != r.Provider {
 		return "", ErrMemoryResponseInvalid
 	}
 	return result.Status, nil

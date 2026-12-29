@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -468,23 +469,84 @@ func (s *Store) hiddenSummaryLink(kind, id string) bool {
 	return err != nil || !exists || DocSensitive(sensitive, category)
 }
 
-// CurrentProjectDigests distinguishes the live summary and accepted decisions
-// from historical timeline entries that share the same project source ID.
+type projectDigestSnapshot struct {
+	files   [2]os.FileInfo
+	digests []string
+}
+
+func (s *Store) digestFiles(slug string) (projectDigestSnapshot, bool) {
+	var snapshot projectDigestSnapshot
+	for i, name := range []string{"summary.md", "memory.jsonl"} {
+		info, err := os.Lstat(s.path(KindProject, slug, name))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return snapshot, false
+		}
+		snapshot.files[i] = info
+	}
+	return snapshot, true
+}
+
+func (a projectDigestSnapshot) matches(b projectDigestSnapshot) bool {
+	for i, f := range a.files {
+		g := b.files[i]
+		if f == nil && g == nil {
+			continue
+		}
+		if f == nil || g == nil || !os.SameFile(f, g) || f.Size() != g.Size() || !f.ModTime().Equal(g.ModTime()) {
+			return false
+		}
+	}
+	return true
+}
+
+// CurrentProjectDigests caches only the fingerprints of the current summary
+// and unsuperseded decisions. Authorization is always read separately.
 func (s *Store) CurrentProjectDigests(slug string) []string {
-	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
-	if !s.ConversationProjectAllowed(slug) {
+	if SafeID(slug) != slug || !s.metaMu.TryLock() {
 		return nil
 	}
-	var out []string
-	if m, err := s.readSummaryLocked("project:" + slug); err == nil && m.Ref.Digest != "" {
-		out = append(out, m.Ref.Digest)
+	defer s.metaMu.Unlock()
+	p, found, err := s.ProjectStrict(slug)
+	if err != nil || !found || !conversationProjectAllowed(p, slug) {
+		return nil
 	}
-	if err := s.visitDecisionsLocked(slug, func(_ string, m kbwire.RetainMaterial) error {
-		out = append(out, m.Ref.Digest)
+	snap, ok := s.digestFiles(slug)
+	if !ok {
+		return nil
+	}
+	if cached, ok := s.trialCache[slug]; ok && snap.matches(cached) {
+		return slices.Clone(cached.digests)
+	}
+	if !s.mu.TryLock() {
+		return nil
+	}
+	rows, _, err := s.readProjectMemoryLocked(slug, true)
+	s.mu.Unlock()
+	if err != nil {
+		return nil
+	}
+	m, err := s.readSummaryLocked("project:" + slug)
+	if err != nil {
+		return nil
+	}
+	if m.Ref.Digest != "" {
+		snap.digests = append(snap.digests, m.Ref.Digest)
+	}
+	if err := visitCurrentDecisions(p, rows, func(_ string, m kbwire.RetainMaterial) error {
+		snap.digests = append(snap.digests, m.Ref.Digest)
 		return nil
 	}); err != nil {
 		return nil
 	}
-	return out
+	if after, ok := s.digestFiles(slug); !ok || !snap.matches(after) {
+		return nil
+	}
+	if s.trialCache == nil {
+		s.trialCache = make(map[string]projectDigestSnapshot)
+	}
+	s.trialCache[slug] = snap
+	return slices.Clone(snap.digests)
 }

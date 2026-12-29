@@ -40,17 +40,6 @@ func (a access) trialAllows(d documentRecord) bool {
 		if project != "" && projectSource(d.Source) == project {
 			return slices.Contains(a.evidence["project:"+project], d.ContentHash)
 		}
-		if project != "" && !slices.Contains(a.projects, project) {
-			continue
-		}
-		switch kind, _, _ := strings.Cut(id, ":"); kind {
-		case "chat", "person", "topic":
-			return false
-		case "entity":
-			if strings.HasPrefix(id, "entity:people:") || strings.HasPrefix(id, "entity:topics:") {
-				return false
-			}
-		}
 	}
 	return true
 }

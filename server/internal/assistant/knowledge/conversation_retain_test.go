@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
@@ -30,10 +33,11 @@ func TestConversationDispatchRechecksSelection(t *testing.T) {
 func TestConversationPendingReplayAndLateArrival(t *testing.T) {
 	now := time.Unix(10000, 0)
 	var lines []conversationLine
-	for i := range 11 {
-		lines = append(lines, conversationLine{fmt.Sprint(i), now.Add(time.Duration(i) * time.Second), fmt.Sprintf("line %d", i)})
+	for i := range 10 {
+		lines = append(lines, conversationLine{id: fmt.Sprint(i), at: now, text: strings.Repeat("x", 1100)})
 	}
-	ids, body, _, err := conversationBatch(lines, conversationCheckpoint{}, now)
+	lines = append(lines, conversationLine{id: "10", at: now, text: strings.Repeat("y", 1000), user: true})
+	ids, body, _, err := conversationBatch(lines, conversationCheckpoint{}, false)
 	if err != nil || len(ids) != 10 {
 		t.Fatal(ids, err)
 	}
@@ -42,23 +46,23 @@ func TestConversationPendingReplayAndLateArrival(t *testing.T) {
 	if json.Unmarshal(raw, &restart) != nil || strings.Contains(string(raw), "line ") {
 		t.Fatal("checkpoint")
 	}
-	lines = append(lines, lines[0], conversationLine{"late", now.Add(-time.Minute), "late arrival"})
-	retry, replay, _, err := conversationBatch(lines, restart, now)
+	lines = append([]conversationLine{{id: "late", at: now.Add(-time.Minute), text: "late arrival"}}, lines...)
+	retry, replay, _, err := conversationBatch(lines, restart, false)
 	if err != nil || !slices.Equal(ids, retry) || replay != body {
 		t.Fatal("pending batch changed")
 	}
-	if _, _, _, err := conversationBatch(lines[1:10], restart, now); !errors.Is(err, errRetainChanged) {
+	if _, _, _, err := conversationBatch(lines[1:10], restart, false); !errors.Is(err, errRetainChanged) {
 		t.Fatal("missing pending input acknowledged")
 	}
 	done := conversationCheckpoint{Done: make(map[string]bool)}
 	for _, id := range ids {
 		done.Done[id] = true
 	}
-	if next, _, _, _ := conversationBatch(lines, done, now); len(next) != 0 {
+	if next, _, _, _ := conversationBatch(lines, done, false); len(next) != 0 {
 		t.Fatal("quiet window")
 	}
-	next, tail, _, err := conversationBatch(lines, done, now.Add(3*time.Minute))
-	if err != nil || !slices.Equal(next, []string{"late", "10"}) || tail != "late arrival\nline 10\n" {
+	next, tail, _, err := conversationBatch(lines, done, true)
+	if err != nil || !slices.Equal(next, []string{"late", "10"}) || tail != "late arrival\n"+lines[11].text+"\n" {
 		t.Fatal(next, tail, err)
 	}
 }
@@ -86,6 +90,7 @@ func (s *trialCheckpointStore) UpdateSetting(_ context.Context, _ string, edit f
 type trialHost struct {
 	Host
 	store *trialCheckpointStore
+	read  func(kbwire.ConversationCursor) kbwire.ConversationWindow
 }
 
 func (h trialHost) Store() platform.Store { return h.store }
@@ -94,9 +99,17 @@ func (trialHost) MemoryBinding(context.Context, string, string) (string, time.Ti
 	return "local", time.Time{}, true
 }
 
-func (trialHost) MemoryLines(_ context.Context, _, _ string, _ time.Time, emit func(string, time.Time, string)) error {
-	emit("id", time.Unix(1, 0), "User: example")
-	return nil
+func (trialHost) MemoryReadable(context.Context, string, string) bool { return true }
+
+func (trialHost) Hello(context.Context) assistantwire.Hello {
+	return assistantwire.Hello{KB: &assistantwire.KBSettings{}}
+}
+
+func (h trialHost) MemoryWindow(_ context.Context, _, _, _ string, _ time.Time, start kbwire.ConversationCursor, _ func([]kbwire.ConversationLine) bool) (kbwire.ConversationWindow, error) {
+	if h.read != nil {
+		return h.read(start), nil
+	}
+	return kbwire.ConversationWindow{Lines: []kbwire.ConversationLine{{ID: "id", At: time.Unix(1, 0), Text: "User: example"}}}, nil
 }
 
 type trialWriter struct {
@@ -128,7 +141,7 @@ func TestConversationRetainTimeoutRestartAndReceipt(t *testing.T) {
 	}
 	run := func() error {
 		c := &Component{host: host, memoryRetainer: writer}
-		return c.retainConversation(t.Context(), e, host, writer, "writer", "main", "")
+		return c.stepConversation(t.Context(), e, host, writer, "writer", "main", "", func() {}, func() {})
 	}
 	if err := run(); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
@@ -166,5 +179,176 @@ func TestConversationTrialTimelineRouting(t *testing.T) {
 		if trialSummary(nil, selected, ref) != tc.skip || trialSummary(nil, nil, ref) {
 			t.Fatal(tc)
 		}
+	}
+}
+
+func TestConversationActionsKeepReplyWithQuestion(t *testing.T) {
+	lines := []conversationLine{{id: "first", text: strings.Repeat("a", 10500), user: true}, {id: "ask", text: "User: question", user: true}}
+	for i := range 200 {
+		lines = append(lines, conversationLine{id: fmt.Sprint(i), text: "Action: read"})
+	}
+	lines = append(lines, conversationLine{id: "answer", text: "Assistant: answer"})
+	ids, _, _, _ := conversationBatch(lines, conversationCheckpoint{}, true)
+	if !slices.Equal(ids, []string{"first"}) {
+		t.Fatal(ids)
+	}
+	if ids, _, _, _ := conversationBatch(lines[1:], conversationCheckpoint{}, false); len(ids) != 0 {
+		t.Fatal("premature flush")
+	}
+	ids, _, _, _ = conversationBatch(lines[1:], conversationCheckpoint{}, true)
+	if len(ids) != 202 || ids[0] != "ask" || ids[201] != "answer" {
+		t.Fatal(ids)
+	}
+}
+
+func TestConversationMissingPendingRecovers(t *testing.T) {
+	for _, status := range []string{"absent", "complete"} {
+		t.Run(status, func(t *testing.T) {
+			original := kbwire.ConversationLine{ID: "a", At: time.Unix(1, 0), Text: "User: removed"}
+			keep := kbwire.ConversationLine{ID: "b", At: time.Unix(2, 0), Text: "User: retained"}
+			lines := []kbwire.ConversationLine{original, keep}
+			host := trialHost{store: &trialCheckpointStore{}, read: func(kbwire.ConversationCursor) kbwire.ConversationWindow {
+				return kbwire.ConversationWindow{Lines: lines}
+			}}
+			writer := &trialWriter{retainTestProvider: &retainTestProvider{}, selected: map[string]string{"main": ""}, status: status}
+			var sent []string
+			writer.write = func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error {
+				sent = append(sent, m.Content)
+				if len(sent) == 1 {
+					return context.DeadlineExceeded
+				}
+				return nil
+			}
+			run := func() error {
+				c := &Component{host: host, memoryRetainer: writer}
+				return c.stepConversation(t.Context(), &kb.Engine{Store: &kb.Store{}}, host, writer, "writer", "main", "", func() {}, func() {})
+			}
+			if !errors.Is(run(), context.DeadlineExceeded) {
+				t.Fatal("missing timeout")
+			}
+			lines = []kbwire.ConversationLine{keep, {ID: "c", At: time.Unix(3, 0), Text: "User: next"}}
+			for range 3 {
+				if err := run(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(sent) != 2 || !strings.Contains(sent[1], "next") || strings.Contains(sent[1], "removed") || strings.Contains(sent[1], "retained") != (status == "absent") {
+				t.Fatal(sent)
+			}
+		})
+	}
+}
+
+func TestConversationLongHistoryProgress(t *testing.T) {
+	const count = 1000
+	host := trialHost{store: &trialCheckpointStore{}}
+	reads, sent := 0, 0
+	host.read = func(start kbwire.ConversationCursor) kbwire.ConversationWindow {
+		reads++
+		w := kbwire.ConversationWindow{End: start}
+		for i := start.After + 1; i <= min(count, start.After+12); i++ {
+			w.End.After = i
+			w.Lines = append(w.Lines, kbwire.ConversationLine{At: time.Unix(int64(i), 0), ID: fmt.Sprint(i), Text: strings.Repeat("x", 1100), User: true, Cursor: w.End})
+		}
+		w.More = w.End.After < count
+		return w
+	}
+	writer := &trialWriter{retainTestProvider: &retainTestProvider{}, selected: map[string]string{"main": ""}}
+	writer.write = func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error {
+		sent += strings.Count(m.Content, "\n")
+		return nil
+	}
+	for range 101 {
+		c := &Component{host: host, memoryRetainer: writer}
+		if err := c.stepConversation(t.Context(), &kb.Engine{Store: &kb.Store{}}, host, writer, "writer", "main", "", func() {}, func() {}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sent != count || reads != 101 {
+		t.Fatal(sent, reads)
+	}
+}
+
+func TestConversationMixedProjectEvidenceLatency(t *testing.T) {
+	dir := t.TempDir()
+	st, err := kb.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, project := range []string{"work", "other"} {
+		if err := st.PutProject(&kb.Project{Slug: project, Name: project, Status: "active"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id, projects := range map[string][]string{"pilot": {"work"}, "shared": {"work", "other"}, "outside": {"other"}} {
+		if err := st.PutChat(&kb.Chat{ID: id, Projects: projects}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PutPerson(&kb.Person{ID: id, Projects: projects}); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(kb.Topic{Slug: id, Projects: projects})
+		path := filepath.Join(dir, kb.KindTopic, id)
+		if os.MkdirAll(path, 0700) != nil || os.WriteFile(filepath.Join(path, "meta.json"), raw, 0600) != nil {
+			t.Fatal("topic")
+		}
+	}
+	c := &Component{host: trialHost{}}
+	c.kb.dir = dir
+	c.kb.cur.Store(&Opened{eng: &kb.Engine{Store: st}})
+	selected := map[string]string{"leader": "work"}
+	summary := filepath.Join(dir, kb.KindProject, "work", "summary.md")
+	if err := os.WriteFile(summary, []byte(strings.Repeat("current ", 1500)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	archive := string(kb.ChatRetainSourceID(&kb.Chat{Source: "lark", SourceID: "pilot"}))
+	var firstDigest string
+	var samples []time.Duration
+	for range 201 {
+		start := time.Now()
+		evidence, allowed := c.conversationEvidence(t.Context(), selected)
+		if !allowed(archive) || len(evidence["project:work"]) != 1 {
+			t.Fatal("missing raw archive or current summary")
+		}
+		firstDigest = evidence["project:work"][0]
+		for _, prefix := range []string{"chat:", "person:", "topic:", "entity:people:", "entity:topics:", "entity:chats:"} {
+			if !allowed(prefix+"outside") || allowed(prefix+"shared") || allowed(prefix+"pilot") {
+				t.Fatal(prefix)
+			}
+		}
+		samples = append(samples, time.Since(start))
+	}
+	if err := os.WriteFile(summary, []byte("replaced"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	evidence, _ := c.conversationEvidence(t.Context(), selected)
+	if len(evidence["project:work"]) != 1 || evidence["project:work"][0] == firstDigest {
+		t.Fatal("stale digest")
+	}
+	first := samples[0]
+	slices.Sort(samples)
+	t.Logf("increment over disabled (no callback), 18 refs, local metadata, stub binding: cold %v, p50 %v, p95 %v", first, samples[100], samples[190])
+}
+
+func TestConversationCardIdentitySurvivesTitleEdit(t *testing.T) {
+	line := kbwire.ConversationLine{ID: "decision:task:round", At: time.Unix(10, 0), Card: true, User: true, Text: "Owner: Blue"}
+	host := trialHost{store: &trialCheckpointStore{}, read: func(kbwire.ConversationCursor) kbwire.ConversationWindow {
+		return kbwire.ConversationWindow{Lines: []kbwire.ConversationLine{line, line}}
+	}}
+	writer := &trialWriter{retainTestProvider: &retainTestProvider{}, selected: map[string]string{"main": ""}}
+	delivered := 0
+	writer.write = func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error {
+		delivered += strings.Count(m.Content, "Blue")
+		return nil
+	}
+	for range 2 {
+		c := &Component{host: host, memoryRetainer: writer}
+		if err := c.stepConversation(t.Context(), &kb.Engine{Store: &kb.Store{}}, host, writer, "writer", "main", "", func() {}, func() {}); err != nil {
+			t.Fatal(err)
+		}
+		line.Text += " (updated matter)"
+	}
+	if delivered != 1 {
+		t.Fatal(delivered)
 	}
 }

@@ -161,6 +161,7 @@ type MemoryRetainResult struct {
 const MemoryReceiptMethod = "memory.receipt"
 
 type MemoryReceiptParams struct {
+	Reconcile       bool                `json:"experimental_reconcile,omitempty"`
 	Space           string              `json:"space,omitempty"`
 	Project         string              `json:"project,omitempty"`
 	Topic           string              `json:"topic,omitempty"`

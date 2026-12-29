@@ -1,11 +1,15 @@
-package assistant
+package kbtools
 
 import (
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantshare"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -57,6 +61,16 @@ func TestConversationSourceOwnerCard(t *testing.T) {
 			t.Fatal(want)
 		}
 	}
+	for _, class := range []proto.DecisionClass{proto.DecisionMoney, proto.DecisionInPerson} {
+		rec.Interaction.DecisionClass = class
+		if ownerCardText(rec) != "" {
+			t.Fatal(class)
+		}
+	}
+	rec.Interaction.DecisionClass = proto.DecisionOwnerKnows
+	if ownerCardText(rec) == "" {
+		t.Fatal("missing owner knowledge")
+	}
 	rec.AnsweredVia.Owner = false
 	if ownerCardText(rec) != "" {
 		t.Fatal("non-owner")
@@ -75,10 +89,10 @@ func TestConversationSourceCredentials(t *testing.T) {
 }
 
 func TestConversationSourceWorkerAndMainScope(t *testing.T) {
-	if conversationRoleAllowed(false, false, "work") || conversationRoleAllowed(false, false, "") {
+	if ConversationRoleAllowed(false, false, "work") || ConversationRoleAllowed(false, false, "") {
 		t.Fatal("worker")
 	}
-	if conversationRoleAllowed(true, false, "work") || !conversationRoleAllowed(true, false, "") || !conversationRoleAllowed(false, true, "work") {
+	if ConversationRoleAllowed(true, false, "work") || !ConversationRoleAllowed(true, false, "") || !ConversationRoleAllowed(false, true, "work") {
 		t.Fatal("main or direction")
 	}
 }
@@ -93,5 +107,54 @@ func TestConversationSourceActionAndAutomatedReply(t *testing.T) {
 	conversationLine(proto.Item{Kind: proto.KindText, Role: "user", Wake: true}, receipts, false, &turn)
 	if conversationLine(proto.Item{Kind: proto.KindText, Role: "assistant", Text: "background reply"}, receipts, false, &turn) != "" {
 		t.Fatal("supervision reply")
+	}
+}
+
+func TestConversationTaskOwnerReceipt(t *testing.T) {
+	at := time.Unix(1000, 123456789)
+	if !ConversationTask("task", "", "work", "leader", "", "leader", "work") || ConversationTask("task", "personal", "work", "leader", "", "leader", "work") ||
+		ConversationTask("task", "", "work", "leader", "", "other", "work") || ConversationTask("task", "", "work", "leader", "", "leader", "other") {
+		t.Fatal("routing")
+	}
+	a := acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: at.Add(-time.Hour), AcceptedAt: at, OptionTaken: true, Chosen: "Blue", WhyOwner: "only_owner_knows"}
+	row := db.TodoDecisionRow{Question: "Color?", Choice: "Blue", Source: db.DecisionCard, SourceMessage: projection.DecisionAskID(a.AskedAt)}
+	agentdelivery.InitDecisionRow(&row, "task", agentdelivery.ReceiptKey(a.AskedAt, time.RFC3339Nano), at, func() string { return "id" })
+	a.Answer = agentdelivery.NewPendingReceipt(row, "", row.Choice, "", "", a.AskedAt, nil)
+	row.CreatedAt = row.CreatedAt.Truncate(time.Microsecond)
+	line, ok := taskCardLine("task", "Paint", a, row)
+	if !ok || !line.At.Equal(at) || !strings.Contains(line.Text, "Paint\nQuestion: Color?\nSelected: Blue") || !strings.Contains(line.Text, at.UTC().Format(time.RFC3339Nano)) {
+		t.Fatal(line)
+	}
+	for _, change := range []func(*acceptance.Ask){
+		func(a *acceptance.Ask) { a.ByAssistant = true },
+		func(a *acceptance.Ask) { a.BySupervisor = true },
+		func(a *acceptance.Ask) { a.ByDefault = true },
+		func(a *acceptance.Ask) { a.WhyOwner = "money" },
+		func(a *acceptance.Ask) { a.WhyOwner = "in_person" },
+		func(a *acceptance.Ask) { a.Answer = nil },
+	} {
+		copy := a
+		change(&copy)
+		if _, ok := taskCardLine("task", "Paint", copy, row); ok {
+			t.Fatal("unauthorized")
+		}
+	}
+	row.Source = ""
+	if _, ok := taskCardLine("task", "Paint", a, row); ok {
+		t.Fatal("no device provenance")
+	}
+}
+
+func TestConversationDirectionChangeBoundsHistory(t *testing.T) {
+	d := &direction.Direction{Project: "other", At: time.Unix(1, 0), ProjectSince: time.Unix(50, 0)}
+	if _, _, ok := ConversationDirection(d, "local", "work"); ok {
+		t.Fatal("old binding")
+	}
+	if _, since, ok := ConversationDirection(d, "local", "other"); !ok || !since.Equal(d.ProjectSince) {
+		t.Fatal("incorrect history start")
+	}
+	d.EndedAt = &d.ProjectSince
+	if _, _, ok := ConversationDirection(d, "local", "other"); ok {
+		t.Fatal("ended direction")
 	}
 }

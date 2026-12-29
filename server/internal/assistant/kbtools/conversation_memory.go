@@ -1,4 +1,4 @@
-package assistant
+package kbtools
 
 import (
 	"context"
@@ -7,34 +7,17 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
-	"github.com/nwverse/persona/server/internal/assistant/kbtools"
+	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// MemoryBinding is also called immediately before dispatch. Never infer a
-// destination from the text of a main conversation or from a worker's task.
-func (h knowledgeHost) MemoryBinding(ctx context.Context, session, project string) (string, time.Time, bool) {
-	s := h.s
-	machine := s.directionMachine(ctx, s.settings(ctx), session)
-	if !s.canReadPersonalMemory(ctx, machine, session) || s.conversationAvailable(ctx, machine, session) != nil {
-		return "", time.Time{}, false
-	}
-	space := s.conversationSpaces(ctx, []string{session})[session]
-	if !space.known || space.space != "" {
-		return "", time.Time{}, false
-	}
-	main := s.isMain(ctx, session)
-	if !conversationRoleAllowed(main, s.supervisionRoleOf(ctx, session).IsLeader(), project) {
-		return "", time.Time{}, false
-	}
-	if main {
-		return machine, time.Time{}, true
-	}
-	d := s.directions().Of(session)
+func ConversationDirection(d *direction.Direction, machine, project string) (string, time.Time, bool) {
 	if d == nil || d.Outside != nil || d.EndedAt != nil || d.ConversationOnly || d.Project != project || d.At.IsZero() {
 		return "", time.Time{}, false
 	}
@@ -45,7 +28,7 @@ func (h knowledgeHost) MemoryBinding(ctx context.Context, session, project strin
 	return machine, since, true
 }
 
-func conversationRoleAllowed(main, leader bool, project string) bool {
+func ConversationRoleAllowed(main, leader bool, project string) bool {
 	if main {
 		return project == ""
 	}
@@ -53,7 +36,7 @@ func conversationRoleAllowed(main, leader bool, project string) bool {
 }
 
 func safeConversationText(text string) bool {
-	return kbtools.SafeMemoryText(text)
+	return safeMemoryText(text)
 }
 
 // Retain assistant turns only after a verified owner input. A scheduled or
@@ -92,7 +75,7 @@ func ownerCardText(rec db.InteractionRecord) string {
 		return ""
 	}
 	switch ix.DecisionClass {
-	case proto.DecisionDirection, proto.DecisionOutward, proto.DecisionIrreversible:
+	case proto.DecisionOwnerKnows, proto.DecisionDirection, proto.DecisionOutward, proto.DecisionIrreversible:
 	default:
 		return ""
 	}
@@ -126,65 +109,113 @@ type conversationCardStore interface {
 	LogicalConversation(context.Context, string, string) (*db.LogicalConversation, error)
 }
 
-func (h knowledgeHost) MemoryLines(ctx context.Context, machine, session string, since time.Time, emit func(string, time.Time, string)) error {
-	s := h.s
-	store, ok := s.store().(conversationCardStore)
-	if !ok {
+func appendConversationPage(w *kbwire.ConversationWindow, page durablehistory.Page, since time.Time, receipts conversationhistory.OwnerReceipts) error {
+	c := &w.End
+	if page.Partial || page.Fallback {
 		return kbwire.ErrSourceEventGap
 	}
-	live, _, err := s.ownConversations(ctx, true)
-	if err != nil {
-		return err
+	if c.History != "" && page.History != c.History || page.ToSeq != nil && *page.ToSeq < c.After || page.ClearFloorSeq != nil && *page.ClearFloorSeq > c.After {
+		*w = kbwire.ConversationWindow{More: true}
+		w.End.History = page.History
+		if page.ClearFloorSeq != nil {
+			w.End.After = *page.ClearFloorSeq
+		}
+		return nil
 	}
-	opts := s.conversationHistoryOptions(ctx, true)
+	c.History = page.History
+	before := c.After
+	for _, it := range page.Items {
+		if it.Seq <= c.After {
+			continue
+		}
+		if w.Working && (it.Queued || it.RuntimePlaceholder) || page.CommittedToSeq != nil && it.Seq > *page.CommittedToSeq {
+			w.Working = true
+			w.More = false
+			return nil
+		}
+		c.After = it.Seq
+		first := !c.SeenUser && it.Role == "user" && it.Kind == proto.KindText
+		c.SeenUser = c.SeenUser || first
+		if it.TS.IsZero() || it.TS.Before(since) {
+			c.OwnerTurn = false
+			continue
+		}
+		w.Last = it.TS
+		if text := conversationLine(it, receipts, first, &c.OwnerTurn); text != "" {
+			id := it.ID
+			if _, physical, ok := proto.ParseSegmentItemID(id); ok {
+				id = physical
+			}
+			if it.ClientMsgID != "" && it.Role == "user" {
+				id = it.ClientMsgID
+			}
+			w.Lines = append(w.Lines, kbwire.ConversationLine{ID: id, At: it.TS, Text: text, User: it.Role == "user", Cursor: *c})
+		}
+	}
+	if page.ToSeq != nil {
+		end := *page.ToSeq
+		if page.CommittedToSeq != nil {
+			end = min(end, *page.CommittedToSeq)
+		}
+		c.After = max(c.After, end)
+	}
+	w.More = page.MoreAfter || page.More
+	if w.More && before == c.After {
+		return kbwire.ErrSourceEventGap
+	}
+	return nil
+}
+
+func MemoryWindow(ctx context.Context, machine, session string, since time.Time, start kbwire.ConversationCursor, full func([]kbwire.ConversationLine) bool,
+	dbStore any, book *acceptance.Book, own func(context.Context, bool) ([]proto.Session, string, error),
+	options func(context.Context, bool) conversationhistory.Options, call conversationhistory.CallFunc, titles func(map[string]bool) (map[string]string, error)) (kbwire.ConversationWindow, error) {
+	w := kbwire.ConversationWindow{End: start}
+	store, ok := dbStore.(conversationCardStore)
+	if !ok {
+		return w, kbwire.ErrSourceEventGap
+	}
+	live, _, err := own(ctx, true)
+	if err != nil {
+		return w, err
+	}
+	opts := options(ctx, true)
 	row, err := conversationhistory.Find(ctx, opts, live, session)
 	if err != nil || row == nil || row.MachineID != machine || row.SessionID != session {
-		return kbwire.ErrSourceEventGap
+		return w, kbwire.ErrSourceEventGap
 	}
-	receipts := opts.LoadOwnerReceipts(ctx, store, machine, session)
-	after, first, ownerTurn := 0, true, false
+	receipts, complete := opts.LoadOwnerReceiptsChecked(ctx, store, machine, session)
+	if !complete {
+		return w, kbwire.ErrSourceEventGap
+	}
+	w.Working = row.Status == proto.StatusWorking
 	for {
-		var page struct {
-			Items []proto.Item `json:"items"`
-			More  bool         `json:"more_after"`
+		var page durablehistory.Page
+		if err := call(ctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": session, "after_seq": w.End.After, "limit": 256, "lazy_images": true}, &page); err != nil {
+			return w, err
 		}
-		if err := s.call(ctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": session, "after_seq": after, "lazy_images": true}, &page); err != nil {
-			return err
+		n := len(w.Lines)
+		if err := appendConversationPage(&w, page, since, receipts); err != nil {
+			return w, err
 		}
-		before := after
-		for _, it := range page.Items {
-			if it.Seq <= after {
-				continue
-			}
-			after = it.Seq
-			isFirst := first && it.Role == "user" && it.Kind == proto.KindText
-			first = first && !isFirst
-			if it.TS.IsZero() || it.TS.Before(since) {
-				continue
-			}
-			if text := conversationLine(it, receipts, isFirst, &ownerTurn); text != "" {
-				id := it.ID
-				if it.ClientMsgID != "" && it.Role == "user" {
-					id = it.ClientMsgID
-				}
-				emit(id, it.TS, text)
-			}
+		if len(w.Lines) == 0 && w.More {
+			return w, nil
 		}
-		if !page.More {
+		if !w.More || full(w.Lines[n:]) {
 			break
 		}
-		if after == before {
-			return kbwire.ErrSourceEventGap
-		}
+	}
+	cards, err := conversationTaskCards(ctx, dbStore, book, titles, since)
+	if err != nil {
+		return w, err
 	}
 	logical, err := store.LogicalConversation(ctx, machine, session)
 	if err != nil {
-		return err
+		return w, err
 	}
 	places := map[[2]string]bool{{machine, session}: true}
 	if logical != nil {
 		if logical.Deleted {
-			return kbwire.ErrSourceEventGap
+			return w, kbwire.ErrSourceEventGap
 		}
 		for _, seg := range logical.Segments {
 			if seg.Ordinal >= logical.ClearFloorOrdinal && seg.MachineID != "" && seg.SessionID != "" {
@@ -197,13 +228,13 @@ func (h knowledgeHost) MemoryLines(ctx context.Context, machine, session string,
 		for {
 			page, err := store.InteractionsPage(ctx, q)
 			if err != nil {
-				return err
+				return w, err
 			}
 			for _, rec := range page.Records {
 				ix := rec.Interaction
 				if ix.MachineID == q.Machine && ix.SessionID == q.Session && !ix.CreatedAt.Before(since) {
 					if text := ownerCardText(rec); text != "" {
-						emit("card:"+ix.ID, *rec.ResolvedAt, text)
+						cards = append(cards, kbwire.ConversationLine{ID: "card:" + ix.ID, At: *rec.ResolvedAt, Text: text, Card: true, User: true})
 					}
 				}
 			}
@@ -213,5 +244,10 @@ func (h knowledgeHost) MemoryLines(ctx context.Context, machine, session string,
 			q.Before, q.BeforeID = *page.NextBefore, page.NextBeforeID
 		}
 	}
-	return nil
+	for _, card := range cards {
+		if !w.More || !card.At.After(w.Last) {
+			w.Lines = append(w.Lines, card)
+		}
+	}
+	return w, nil
 }

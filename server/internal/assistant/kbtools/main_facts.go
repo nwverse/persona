@@ -754,7 +754,3 @@ func mainWorkingFacts(ctx context.Context, query string) []memoryapp.Entry {
 	}
 	return rules[:min(2, len(rules))]
 }
-
-// SafeMemoryText applies the same privacy and credential checks to outbound
-// conversation material as to incoming facts.
-func SafeMemoryText(text string) bool { return safeMemoryText(text) }

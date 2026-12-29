@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
@@ -18,7 +20,8 @@ import (
 
 type conversationReader interface {
 	MemoryBinding(context.Context, string, string) (string, time.Time, bool)
-	MemoryLines(context.Context, string, string, time.Time, func(string, time.Time, string)) error
+	MemoryReadable(context.Context, string, string) bool
+	MemoryWindow(context.Context, string, string, string, time.Time, kbwire.ConversationCursor, func([]kbwire.ConversationLine) bool) (kbwire.ConversationWindow, error)
 }
 
 type conversationWriter interface {
@@ -27,6 +30,10 @@ type conversationWriter interface {
 }
 
 type conversationCheckpoint struct {
+	Since   time.Time
+	Cards   []string
+	Cursor  kbwire.ConversationCursor
+	Next    kbwire.ConversationCursor
 	Version int64
 	Done    map[string]bool
 	Pending []string
@@ -34,9 +41,12 @@ type conversationCheckpoint struct {
 }
 
 type conversationLine struct {
-	id   string
-	at   time.Time
-	text string
+	id     string
+	at     time.Time
+	text   string
+	user   bool
+	card   string
+	cursor kbwire.ConversationCursor
 }
 
 func (c *Component) conversationLane() *Lane {
@@ -52,63 +62,147 @@ func (c *Component) conversationLane() *Lane {
 		if consumer == "" {
 			return
 		}
-		for session, project := range writer.ConversationSources(consumer) {
-			if ctx.Err() != nil {
-				return
+		pending := writer.ConversationSources(consumer)
+		// Give each source a turn, then drain the backlog in this lane only.
+		until := time.Now().Add(90 * time.Second)
+		for len(pending) > 0 && time.Now().Before(until) {
+			next := make(map[string]string)
+			for session, project := range pending {
+				if ctx.Err() != nil || !sameConversation(writer.ConversationSources(consumer), session, project) {
+					continue
+				}
+				// Limit stalls, not the total duration of a sparse transcript.
+				round, cancel := context.WithCancel(ctx)
+				stall := time.AfterFunc(memoryRetainRoundTimeout, cancel)
+				work, err := memorypurge.CaptureWork(round, c.host.Store())
+				if err == nil {
+					err = c.stepConversation(work, e, reader, writer, consumer, session, project, func() { next[session] = project }, func() { stall.Reset(memoryRetainRoundTimeout) })
+				}
+				stall.Stop()
+				cancel()
+				if err != nil && ctx.Err() == nil {
+					delete(next, session)
+					c.host.Logf("kb: conversation memory pending, will retry")
+				}
 			}
-			round, cancel := context.WithTimeout(ctx, memoryRetainRoundTimeout)
-			work, err := memorypurge.CaptureWork(round, c.host.Store())
-			if err == nil {
-				err = c.retainConversation(work, e, reader, writer, consumer, session, project)
-			}
-			cancel()
-			if err != nil && ctx.Err() == nil {
-				c.host.Logf("kb: conversation memory pending, will retry")
+			pending = next
+			if len(pending) > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(3 * time.Second):
+				}
 			}
 		}
 	}}
 }
 
-// Persist only identities. Late arrivals stay eligible even if their sequence
-// number predates the last successful batch or a new segment renumbers items.
-func conversationBatch(lines []conversationLine, cp conversationCheckpoint, now time.Time) ([]string, string, time.Time, error) {
+const conversationTarget = 12000
+
+// Stable identities survive changes in the logical sequence. Split an
+// oversized message before checkpointing so its remaining text stays eligible.
+func conversationLines(w kbwire.ConversationWindow) []conversationLine {
+	var lines []conversationLine
+	for _, line := range w.Lines {
+		prefix := line.At.UTC().Format(time.RFC3339Nano) + " "
+		text := []rune(line.Text)
+		for part := 0; len(text) > 0; part++ {
+			n := min(len(text), conversationTarget-len(prefix)-1)
+			body := prefix + string(text[:n])
+			hash := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s", line.ID, part, body))))
+			l := conversationLine{id: hash, at: line.At, text: body, user: line.User && part == 0}
+			if line.Card {
+				// A title edit does not create a new answer. Keep the content
+				// hash for pending replay and the receipt identity for completion.
+				l.card = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d", line.ID, part))))
+			}
+			text = text[n:]
+			if len(text) == 0 {
+				l.cursor = line.Cursor
+			} else if part == 0 {
+				if line.User {
+					prefix += "User: "
+				} else {
+					prefix += "Assistant: "
+				}
+			}
+			lines = append(lines, l)
+		}
+	}
 	slices.SortStableFunc(lines, func(a, b conversationLine) int { return a.at.Compare(b.at) })
+	return lines
+}
+
+func conversationBatch(lines []conversationLine, cp conversationCheckpoint, quiet bool) ([]string, string, time.Time, error) {
 	byID := make(map[string]conversationLine)
 	ids := cp.Pending
+	size, boundary := 0, 0
+	ready := len(ids) != 0
 	for _, line := range lines {
 		if _, seen := byID[line.id]; seen || cp.Done[line.id] {
 			continue
 		}
 		byID[line.id] = line
-		if len(cp.Pending) == 0 && len(ids) < 10 {
-			ids = append(ids, line.id)
+		if len(cp.Pending) != 0 {
+			continue
 		}
+		if line.user && line.card == "" {
+			boundary = len(ids)
+		}
+		size += utf8.RuneCountInString(line.text) + 1
+		if size > conversationTarget && len(ids) > 0 {
+			if boundary > 0 {
+				ids = ids[:boundary]
+			}
+			ready = true
+			break
+		}
+		ids = append(ids, line.id)
 	}
-	if len(ids) == 0 {
+	if !ready && !quiet {
 		return nil, "", time.Time{}, nil
 	}
 	var body strings.Builder
 	var stamp time.Time
-	for i, id := range ids {
+	for _, id := range ids {
 		line, ok := byID[id]
 		if !ok {
 			return nil, "", time.Time{}, errRetainChanged
-		}
-		if body.Len()+len(line.text)+1 > kbwire.RetainContentMost {
-			if i == 0 || len(cp.Pending) > 0 {
-				return nil, "", time.Time{}, errRetainChanged
-			}
-			ids = ids[:i]
-			break
 		}
 		body.WriteString(line.text)
 		body.WriteByte('\n')
 		stamp = line.at
 	}
-	if len(cp.Pending) == 0 && len(ids) < 10 && len(byID) == len(ids) && now.Sub(stamp) < 2*time.Minute {
-		return nil, "", time.Time{}, nil
-	}
 	return ids, body.String(), stamp, nil
+}
+
+func batchIdentity(ids []string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(ids, "."))))
+}
+
+// Never checkpoint past an unsent line, even if timestamps were reordered.
+func nextCursor(w kbwire.ConversationWindow, lines []conversationLine, cp conversationCheckpoint, ids []string) kbwire.ConversationCursor {
+	minUnsent := 0
+	for _, line := range lines {
+		if !cp.Done[line.id] && !slices.Contains(ids, line.id) {
+			if line.cursor.After == 0 {
+				return cp.Cursor
+			}
+			if minUnsent == 0 || line.cursor.After < minUnsent {
+				minUnsent = line.cursor.After
+			}
+		}
+	}
+	if minUnsent == 0 {
+		return w.End
+	}
+	next := cp.Cursor
+	for _, line := range lines {
+		if line.cursor.After > next.After && line.cursor.After < minUnsent {
+			next = line.cursor
+		}
+	}
+	return next
 }
 
 func sameConversation(selected map[string]string, session, project string) bool {
@@ -116,7 +210,7 @@ func sameConversation(selected map[string]string, session, project string) bool 
 	return ok && current == project
 }
 
-func (c *Component) retainConversation(ctx context.Context, e *kb.Engine, reader conversationReader, writer conversationWriter, consumer kbwire.EventConsumer, session, project string) error {
+func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader conversationReader, writer conversationWriter, consumer kbwire.EventConsumer, session, project string, again, progress func()) error {
 	machine, since, ok := reader.MemoryBinding(ctx, session, project)
 	if !ok || !e.Store.ConversationProjectAllowed(project) || project != "" && e.ArchiveHidden(kb.KindProject, project) {
 		return nil
@@ -131,7 +225,11 @@ func (c *Component) retainConversation(ctx context.Context, e *kb.Engine, reader
 	if _, err := st.Setting(ctx, key, &cp); err != nil {
 		return err
 	}
+	if !cp.Since.Equal(since) {
+		cp.Since, cp.Cursor, cp.Next = since, kbwire.ConversationCursor{}, kbwire.ConversationCursor{}
+	}
 	save := func() error {
+		again()
 		return memorypurge.CommitWork(ctx, func() error {
 			_, err := st.UpdateSetting(ctx, key, func(raw json.RawMessage) (json.RawMessage, error) {
 				var old conversationCheckpoint
@@ -151,6 +249,11 @@ func (c *Component) retainConversation(ctx context.Context, e *kb.Engine, reader
 		for _, id := range cp.Pending {
 			cp.Done[id] = true
 		}
+		for _, card := range cp.Cards {
+			cp.Done[card] = true
+		}
+		cp.Cards = nil
+		cp.Cursor = cp.Next
 		cp.Pending, cp.Ticket = nil, nil
 		return save()
 	}
@@ -166,31 +269,80 @@ func (c *Component) retainConversation(ctx context.Context, e *kb.Engine, reader
 			cp.Ticket = nil
 			return save()
 		default:
+			again()
 			return nil
 		}
 	}
-	var lines []conversationLine
-	err := reader.MemoryLines(ctx, machine, session, since, func(id string, at time.Time, text string) {
-		body := at.UTC().Format(time.RFC3339Nano) + " " + text
-		hash := fmt.Sprintf("%x", sha256.Sum256([]byte(id+"\x00"+body)))
-		if !cp.Done[hash] {
-			lines = append(lines, conversationLine{hash, at, body})
+	// A reset or a partially delivered oversized message may put completed
+	// lines in this window. Only unseen text counts toward the page budget.
+	size := 0
+	seen := make(map[string]bool)
+	w, err := reader.MemoryWindow(ctx, machine, session, project, since, cp.Cursor, func(page []kbwire.ConversationLine) bool {
+		progress()
+		for _, l := range conversationLines(kbwire.ConversationWindow{Lines: page}) {
+			if !cp.Done[l.id] && !seen[l.id] {
+				size += utf8.RuneCountInString(l.text) + 1
+				seen[l.id] = true
+			}
 		}
+		return size > conversationTarget
 	})
 	if err != nil {
 		return err
 	}
-	ids, body, stamp, err := conversationBatch(lines, cp, time.Now())
-	if err != nil || len(ids) == 0 {
+	lines := slices.DeleteFunc(conversationLines(w), func(l conversationLine) bool {
+		return l.card != "" && cp.Done[l.card]
+	})
+	last := w.Last
+	if len(lines) > 0 && lines[len(lines)-1].at.After(last) {
+		last = lines[len(lines)-1].at
+	}
+	ids, body, stamp, err := conversationBatch(lines, cp, !w.Working && !w.More && time.Since(last) >= 2*time.Minute)
+	if errors.Is(err, errRetainChanged) {
+		// The request may have committed before its acknowledgement was lost.
+		// Reconcile by the original operation before regrouping surviving lines.
+		batch := batchIdentity(cp.Pending)
+		raw, _ := json.Marshal([]string{string(consumer), source, batch, batch})
+		op := fmt.Sprintf("retain-%x", sha256.Sum256(raw))
+		status, err := writer.PollMemoryRetain(ctx, consumer, kbwire.RetainSubmitted{Project: project, Operation: op, Reconcile: true})
+		if err != nil {
+			return err
+		}
+		cp.Next = cp.Cursor
+		switch status {
+		case "complete":
+			return complete()
+		case "absent", "failed", "cancelled":
+			cp.Pending, cp.Cards = nil, nil
+			return save()
+		default:
+			again()
+			return nil
+		}
+	}
+	if err != nil {
 		return err
+	}
+	if len(ids) == 0 {
+		if next := nextCursor(w, lines, cp, nil); next != cp.Cursor {
+			cp.Cursor = next
+			return save()
+		}
+		return nil
 	}
 	if len(cp.Pending) == 0 {
 		cp.Pending = ids
+		for _, line := range lines {
+			if line.card != "" && slices.Contains(ids, line.id) {
+				cp.Cards = append(cp.Cards, line.card)
+			}
+		}
+		cp.Next = nextCursor(w, lines, cp, ids)
 		if err := save(); err != nil {
 			return err
 		}
 	}
-	batch := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(ids, "."))))
+	batch := batchIdentity(ids)
 	ref := kbwire.DurableSourceRef{
 		Kind: "conversation", SourceID: kbwire.SourceID(source), SourceEpoch: "conversation", Day: batch,
 		ChatID: kbwire.ArchiveChatID(source), ObservedAt: stamp.UTC(), Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(body))),
@@ -221,13 +373,17 @@ func (c *Component) retainConversation(ctx context.Context, e *kb.Engine, reader
 // The extension checks every parent of a synthesized observation. Only
 // digests of currently authorized documents cross the process boundary.
 func (c *Component) conversationEvidence(ctx context.Context, selected map[string]string) (map[string][]string, func(string) bool) {
-	e, err := c.Get(ctx)
+	opened, settings := c.kb.cur.Load(), c.Settings(ctx)
 	reader, ok := c.host.(conversationReader)
-	if err != nil || e == nil || !ok {
+	if opened == nil || !ok || settings == nil || settings.Off || !sameKBSettings(opened.set, *settings) {
 		return nil, nil
 	}
+	e := opened.eng
 	out := make(map[string][]string)
 	for session, project := range selected {
+		if ctx.Err() != nil {
+			return nil, nil
+		}
 		if project != "" {
 			if !e.Store.ConversationProjectAllowed(project) || e.ArchiveHidden(kb.KindProject, project) {
 				continue
@@ -236,10 +392,11 @@ func (c *Component) conversationEvidence(ctx context.Context, selected map[strin
 				out["project:"+project] = e.Store.CurrentProjectDigests(project)
 			}
 		}
-		if _, _, valid := reader.MemoryBinding(ctx, session, project); valid {
+		if reader.MemoryReadable(ctx, session, project) {
 			out[ext.ExperimentalConversationSource(project, session)] = []string{project}
 		}
 	}
+	var checked sync.Map
 	return out, func(ref string) bool {
 		if strings.HasPrefix(ref, "conversation:") {
 			_, ok := out[ref]
@@ -251,7 +408,12 @@ func (c *Component) conversationEvidence(ctx context.Context, selected map[strin
 				break
 			}
 		}
-		return !trialSummary(e, selected, kbwire.DurableSourceRef{SourceID: kbwire.SourceID(ref)})
+		if allowed, ok := checked.Load(ref); ok {
+			return allowed.(bool)
+		}
+		allowed := !trialSummary(e, selected, kbwire.DurableSourceRef{SourceID: kbwire.SourceID(ref)})
+		checked.Store(ref, allowed)
+		return allowed
 	}
 }
 
@@ -276,17 +438,23 @@ func trialSummary(e *kb.Engine, selected map[string]string, ref kbwire.DurableSo
 		}
 		projects = []string{id}
 	case kb.KindPerson:
-		if person, found, err := e.Store.PersonStrict(id); err == nil && found {
-			projects = person.Projects
+		person, found, err := e.Store.PersonStrict(id)
+		if err != nil || !found {
+			return true
 		}
+		projects = person.Projects
 	case kb.KindChat:
-		if chat, found, err := e.Store.ChatStrict(id); err == nil && found {
-			projects = chat.Projects
+		chat, found, err := e.Store.ChatStrict(id)
+		if err != nil || !found {
+			return true
 		}
+		projects = chat.Projects
 	case kb.KindTopic:
-		if topic, found := e.Store.Topic(id); found {
-			projects = topic.Projects
+		topic, found := e.Store.Topic(id)
+		if !found {
+			return true
 		}
+		projects = topic.Projects
 	default:
 		return false
 	}
