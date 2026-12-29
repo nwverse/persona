@@ -4,14 +4,19 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // DeliveryError distinguishes a refused send from a missing receipt after recording a round.
-func DeliveryError(lang i18n.Lang, round int, err error, unknown bool) error {
+func DeliveryError(lang i18n.Lang, round int, err error, unknown bool, retryKey string) error {
 	args := i18n.Args{"round": round, "reason": err.Error()}
 	if unknown {
 		return errors.New(i18n.T(lang, "assistant-tasks.rework_delivery_unknown", args))
+	}
+	if retryKey != "" {
+		args["key"] = retryKey
+		return errors.New(i18n.T(lang, "assistant-tasks.rework_delivery_retry", args))
 	}
 	return errors.New(i18n.T(lang, "assistant-tasks.rework_delivery_failed", args))
 }
@@ -72,4 +77,27 @@ func LeaderReply(round, cap, maxTotal int, sent, kind string, stalled int, model
 	}
 	return fmt.Sprintf("Rework round %d of %d (stalled/low-ROI %d of %d): %s. Its next stop comes back to you as a supervision message.",
 		round, maxTotal, stalled, cap, sent)
+}
+
+// ReworkReceipt reports delivery separately from review accounting. Only
+// the latest open, definitively unsent review can offer a retry.
+func ReworkReceipt(lang i18n.Lang, round int, d assistantwire.ManualRework, retry, warningOnly bool) string {
+	if d.State == "" || warningOnly && d.State != "unknown" {
+		return ""
+	}
+	args := i18n.Args{"round": round}
+	if warningOnly {
+		return " " + i18n.T(lang, "assistant-tasks.rework_delivery_warning", args)
+	}
+	receipt := fmt.Sprintf("rework_delivery: %s (round %d)", d.State, round)
+	if d.Session != "" {
+		receipt += fmt.Sprintf(" %s/%s", d.Machine, d.Session)
+	}
+	if d.Reason != "" {
+		receipt += fmt.Sprintf(" %q", d.Reason)
+	}
+	if retry && d.State == "not_sent" {
+		receipt += " retry_rework=" + d.Attempt
+	}
+	return receipt + "\n"
 }

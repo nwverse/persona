@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -44,10 +45,11 @@ func TestOfflineReworkDeliveryResult(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, st, hub := offlineReworkEnv(t)
 			var attempts atomic.Int32
-			hub.beforeSend = func(id string) {
+			hub.beforeSend = func(_ context.Context, id string, _ json.RawMessage) error {
 				if id == arWorkerSess {
 					attempts.Add(1)
 				}
+				return nil
 			}
 			hub.sendErr = tc.cause
 			msg, failed := reviewOfflineTask(t, svc, "rework")
@@ -55,10 +57,10 @@ func TestOfflineReworkDeliveryResult(t *testing.T) {
 				t.Fatalf("missing delivery error: %s", msg)
 			}
 			if tc.unknown {
-				if !strings.Contains(msg, "Delivery is unconfirmed") || !strings.Contains(msg, "Do not resend") || strings.Contains(msg, "agent_send") {
+				if !strings.Contains(msg, "Delivery is unconfirmed") || !strings.Contains(msg, "Do not resend") || strings.Contains(msg, "retry_rework") {
 					t.Fatalf("unsafe retry advice: %s", msg)
 				}
-			} else if !strings.Contains(msg, "did not receive") || !strings.Contains(msg, "agent_send") {
+			} else if !strings.Contains(msg, "did not receive") || !strings.Contains(msg, "retry_rework") {
 				t.Fatalf("missing recovery advice: %s", msg)
 			}
 			st.mu.Lock()
@@ -68,71 +70,6 @@ func TestOfflineReworkDeliveryResult(t *testing.T) {
 				t.Fatalf("attempts=%d state=%s round=%d", attempts.Load(), v.State, v.Round)
 			}
 		})
-	}
-}
-
-func TestOfflineReworkKeepsReviewTurnUntilReceipt(t *testing.T) {
-	svc, st, hub := offlineReworkEnv(t)
-	entered, release := make(chan struct{}), make(chan struct{})
-	defer func() {
-		select {
-		case <-release:
-		default:
-			close(release)
-		}
-	}()
-	hub.beforeSend = func(id string) {
-		if id == arWorkerSess {
-			close(entered)
-			<-release
-			if autoReviewTodoDone(st) {
-				t.Error("worker received rework after acceptance")
-			}
-		}
-	}
-	type result struct {
-		msg    string
-		failed bool
-	}
-	review := func(verdict string) <-chan result {
-		out := make(chan result, 1)
-		go func() { msg, failed := reviewOfflineTask(t, svc, verdict); out <- result{msg, failed} }()
-		return out
-	}
-	rework := review("rework")
-	select {
-	case <-entered:
-	case r := <-rework:
-		t.Fatalf("returned before send: %+v", r)
-	case <-time.After(5 * time.Second):
-		t.Fatal("no send")
-	}
-	accepted := review("accepted")
-	select {
-	case r := <-rework:
-		t.Fatalf("returned before receipt: %+v", r)
-	case r := <-accepted:
-		t.Fatalf("accepted before receipt: %+v", r)
-	case <-time.After(100 * time.Millisecond):
-	}
-	close(release)
-	for _, out := range []<-chan result{rework, accepted} {
-		select {
-		case r := <-out:
-			if r.failed {
-				t.Fatal(r.msg)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("review stuck")
-		}
-	}
-	if !autoReviewTodoDone(st) {
-		t.Fatal("task still open")
-	}
-	hub.mu.Lock()
-	defer hub.mu.Unlock()
-	if len(hub.sends) != 1 || hub.sends[0].SessionID != arWorkerSess || !strings.Contains(hub.sends[0].Text, "Correct the missing totals") {
-		t.Fatalf("sends: %+v", hub.sends)
 	}
 }
 

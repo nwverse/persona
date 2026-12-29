@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
@@ -309,7 +310,7 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 	if contextFull(c) {
 		wait += compactSendWait // and then a compaction (#11137)
 	}
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
+	sctx, cancel := codereview.ResumeContext(ctx, wait)
 	defer cancel()
 	sendNote, err := s.noteAgentSend(sctx, self, am.ID, c.SessionID, "", text) // more from its task's conversation reopens an accepted task (#6726, #7539)
 	if err != nil {

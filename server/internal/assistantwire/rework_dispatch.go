@@ -70,3 +70,13 @@ func (r ReworkState) ConfirmedTarget() (machine, session string, since time.Time
 	}
 	return r.ReworkTargetMachine, r.ReworkTargetSession, r.ReworkDispatchedAt, true
 }
+
+// ManualRework is stored in the review JSON alongside its note and checks.
+// An empty value means this review predates receipts or uses a different route.
+type ManualRework struct {
+	Attempt string `json:"attempt"`
+	State   string `json:"state"`
+	Machine string `json:"machine,omitempty"`
+	Session string `json:"session,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+}

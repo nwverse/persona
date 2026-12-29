@@ -2178,6 +2178,9 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 	}
 	s.todos.indexTodoLocked(t, false)
 	s.todos.history.RowWritten(id, t.Supervision != nil)
+	if row.DoneAt != nil {
+		s.accept.CancelRework(id)
+	}
 	t.Title = row.Title
 	t.Notes = row.Notes
 	becameDone := t.DoneAt == nil && row.DoneAt != nil

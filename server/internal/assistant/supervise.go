@@ -149,7 +149,8 @@ type TaskProgress struct {
 
 // TaskReview is one review: the assistant's verdict, with each criterion's evidence or gap.
 type TaskReview struct {
-	DecisionKey string `json:"decision_key,omitempty"`
+	Delivery    assistantwire.ManualRework `json:"rework_delivery,omitzero"`
+	DecisionKey string                     `json:"decision_key,omitempty"`
 	// WaitReading persists progress across Agent turns and manager restarts.
 	WaitReading         *parkWaitReading `json:"wait_reading,omitempty"`
 	At                  time.Time        `json:"at"`
@@ -970,6 +971,9 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 		}
 		if direction != nil && (!sg.DirectionIfEmpty || cur.DirectionID == "") {
 			cur.DirectionID, cur.directionStored = *direction, true
+		}
+		if v.State == reviewRework && (cur.Supervision == nil || cur.Supervision.Round != v.Round) {
+			s.accept.CancelRework(id)
 		}
 		cur.Supervision = next
 		if sg.ExternalRun != nil {

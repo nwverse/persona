@@ -4396,6 +4396,10 @@
         "stage": {
           "type": "object"
         },
+        "retry_rework": {
+          "type": "string",
+          "description": "Retry only the unsent round with the key from todo_get"
+        },
         "rework_kind": {
           "type": "string",
           "enum": [
