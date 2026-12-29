@@ -53,10 +53,10 @@ struct StylePrimitivesTests {
     }
 
     @Test func themedStatusChipDotPrioritizesRunningOverDone() {
-        #expect(ThemedStatusChip.dotColor(running: true, done: false) == Theme.busy)
-        #expect(ThemedStatusChip.dotColor(running: true, done: true) == Theme.busy)
-        #expect(ThemedStatusChip.dotColor(running: false, done: true) == Theme.positive)
-        #expect(ThemedStatusChip.dotColor(running: false, done: false) == nil)
+        #expect(ThemedStatusChipLabel.dotColor(running: true, done: false) == Theme.busy)
+        #expect(ThemedStatusChipLabel.dotColor(running: true, done: true) == Theme.busy)
+        #expect(ThemedStatusChipLabel.dotColor(running: false, done: true) == Theme.positive)
+        #expect(ThemedStatusChipLabel.dotColor(running: false, done: false) == nil)
     }
 
     @Test func stylePrimitivesConstructCleanlyForBothStyles() {
@@ -71,8 +71,8 @@ struct StylePrimitivesTests {
             _ = ThemedStatusPill(text: "Done", isError: false).body
             _ = ThemedStatusPill(text: "Failed", isError: true).body
             _ = ThemedErrorNote(text: "Error").body
-            _ = ThemedCountChip(title: "All", symbol: Theme.Icon.list, count: 3) {}.body
-            _ = ThemedStatusChip(title: "Worker", symbol: nil, running: true, done: false, isActive: true, accessibilityText: "Worker, running") {}.body
+            _ = ThemedCountChipLabel(title: "All", symbol: Theme.Icon.list, count: 3).body
+            _ = ThemedStatusChipLabel(title: "Worker", symbol: nil, running: true, done: false, isActive: true).body
             _ = ThemedStatTile(title: "CPU", value: "42%", detail: "4 cores", fraction: 0.42, severity: .warning) { EmptyView() }.body
             _ = StyleAdaptiveView { Text("B") } plain: { Text("P") }.body
             _ = BeautifulUIOnly { Text("Only") }.body

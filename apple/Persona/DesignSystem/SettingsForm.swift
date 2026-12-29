@@ -235,12 +235,11 @@ struct SettingsSegmentedRow<Value: Hashable>: View {
             BUIListRow(title) {
                 IconTile(symbol, tint: tint)
             } trailing: {
-                BUISegmented(options.map { .init($0.value, $0.label) }, selection: $selection)
-                    .fixedSize()
+                segmentedControl
             }
         } else if showsPlainIcon {
             LabeledContent {
-                plainPicker
+                segmentedControl
             } label: {
                 Label {
                     Text(title)
@@ -250,18 +249,13 @@ struct SettingsSegmentedRow<Value: Hashable>: View {
             }
         } else {
             LabeledContent(title) {
-                plainPicker
+                segmentedControl
             }
         }
     }
 
-    private var plainPicker: some View {
-        Picker(title, selection: $selection) {
-            ForEach(options.indices, id: \.self) { index in
-                Text(options[index].label).tag(options[index].value)
-            }
-        }
-        .pickerStyle(.segmented)
-        .fixedSize()
+    private var segmentedControl: some View {
+        SegmentedChoice(title, options, fills: false, selection: $selection)
+            .fixedSize()
     }
 }

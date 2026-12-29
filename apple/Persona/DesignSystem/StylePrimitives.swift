@@ -236,74 +236,52 @@ struct ThemedStatTile<Meter: View>: View {
     }
 }
 
-/// Action chip with icon, title, and count: `BUIFilterChip` under BeautifulUI, well capsule button otherwise.
-struct ThemedCountChip: View {
+/// Plain-style well capsule label for count-bearing chips (used alongside `BUIFilterChip` via `StyleAdaptiveView`).
+struct ThemedCountChipLabel: View {
     var title: String
     var symbol: String
     var count: Int
-    var isActive = false
-    var action: () -> Void
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI {
-            BUIFilterChip(title, count: count, isActive: isActive, action: action)
-        } else {
-            Button(action: action) {
-                HStack(spacing: Theme.Space.sm) {
-                    ThemedIcon(symbol).font(Theme.Font.labelStrong)
-                    Text(title).lineLimit(1)
-                    Text("\(count)").monospacedDigit().foregroundStyle(.secondary)
-                }
-                .font(Theme.Font.labelMedium)
-                .padding(.horizontal, Theme.Space.m)
-                .padding(.vertical, Theme.Space.sm)
-                .background(Theme.Fill.well, in: .capsule)
-                .foregroundStyle(Color.primary)
-            }
-            .buttonStyle(.plain)
+        HStack(spacing: Theme.Space.sm) {
+            ThemedIcon(symbol).font(Theme.Font.labelStrong)
+            Text(title).lineLimit(1)
+            Text("\(count)").monospacedDigit().foregroundStyle(.secondary)
         }
+        .font(Theme.Font.labelMedium)
+        .padding(.horizontal, Theme.Space.m)
+        .padding(.vertical, Theme.Space.sm)
+        .background(Theme.Fill.well, in: .capsule)
+        .foregroundStyle(Color.primary)
     }
 }
 
-/// Status-bearing filter/selection chip (e.g. subagent switcher): `BUIFilterChip` with status dot under BeautifulUI,
-/// bordered well capsule with spinner/checkmark/icon otherwise.
-struct ThemedStatusChip: View {
+/// Plain-style status-bearing capsule label (e.g. subagent switcher) with shared status-dot mapping for `BUIFilterChip`.
+struct ThemedStatusChipLabel: View {
     var title: String
     var symbol: String?
     var running: Bool
     var done: Bool
     var isActive: Bool
     var plainMaxWidth: CGFloat? = nil
-    var accessibilityText: String
-    var action: () -> Void
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI {
-            BUIFilterChip(title, dot: Self.dotColor(running: running, done: done), isActive: isActive, action: action)
-                .accessibilityLabel(accessibilityText)
-        } else {
-            Button(action: action) {
-                HStack(spacing: Theme.Space.sm) {
-                    if running {
-                        ProgressView().controlSize(.mini)
-                    } else if done {
-                        ThemedIcon(Theme.Icon.successFilled).font(Theme.Font.label).foregroundStyle(Theme.positive)
-                    } else if let symbol {
-                        ThemedIcon(symbol).font(Theme.Font.labelStrong)
-                    }
-                    Text(title).lineLimit(1).frame(maxWidth: plainMaxWidth)
-                }
-                .font(isActive ? Theme.Font.labelStrong : Theme.Font.labelMedium)
-                .padding(.horizontal, Theme.Space.m)
-                .padding(.vertical, Theme.Space.sm)
-                .background(isActive ? Theme.accent.opacity(0.15) : Theme.Fill.well, in: .capsule)
-                .overlay(Capsule().stroke(isActive ? Theme.accent.opacity(0.45) : .clear, lineWidth: Theme.Size.line))
-                .foregroundStyle(isActive ? Theme.accent : Color.primary)
+        HStack(spacing: Theme.Space.sm) {
+            if running {
+                ProgressView().controlSize(.mini)
+            } else if done {
+                ThemedIcon(Theme.Icon.successFilled).font(Theme.Font.label).foregroundStyle(Theme.positive)
+            } else if let symbol {
+                ThemedIcon(symbol).font(Theme.Font.labelStrong)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(accessibilityText)
-            .accessibilityAddTraits(isActive ? .isSelected : [])
+            Text(title).lineLimit(1).frame(maxWidth: plainMaxWidth)
         }
+        .font(isActive ? Theme.Font.labelStrong : Theme.Font.labelMedium)
+        .padding(.horizontal, Theme.Space.m)
+        .padding(.vertical, Theme.Space.sm)
+        .background(isActive ? Theme.accent.opacity(0.15) : Theme.Fill.well, in: .capsule)
+        .overlay(Capsule().stroke(isActive ? Theme.accent.opacity(0.45) : .clear, lineWidth: Theme.Size.line))
+        .foregroundStyle(isActive ? Theme.accent : Color.primary)
     }
 
     nonisolated static func dotColor(running: Bool, done: Bool) -> Color? {
