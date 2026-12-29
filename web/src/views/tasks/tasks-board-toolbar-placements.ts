@@ -53,10 +53,9 @@ export function releasedTasksBoardToolbarSpec(): ReleasedRegionSpec<TasksBoardTo
   return {
     regionId: TASKS_BOARD_TOOLBAR_REGION,
     countRule: "none",
-    entries: [
-      ...BUNDLED_VISIBLE.map((id) => ({ id, visibility: "pinned" as const })),
-      { id: TASKS_PANORAMA, visibility: "hidden" },
-    ],
+    entries: ([...BUNDLED_VISIBLE, TASKS_PANORAMA] as const).map((id) => ({
+      id, visibility: id === TASKS_PANORAMA ? "hidden" : "pinned",
+    })),
   };
 }
 

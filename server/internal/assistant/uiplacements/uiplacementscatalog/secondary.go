@@ -215,6 +215,7 @@ func secondaryPageRegionDecls() []regionDecl {
 				webEntry("core/tasks.story-journey-body", hidden),
 				webEntry("core/tasks.story-scene-journey", hidden),
 				webEntry("core/tasks.story-shared-journey", hidden),
+				webEntry("core/tasks.agent-steps", hidden),
 			},
 		},
 		{
