@@ -753,6 +753,30 @@ struct TaskRouteMigrationTests {
         #expect(hub.sent("PATCH", "/api/v1/tasks/t1").count == 1)
     }
 
+    /// A decision answer is routed by its own ask/accept path and must not trigger the domain detail probe: even a
+    /// 503 detail on an unknown target must not stop the answer from being POSTed exactly once.
+    @Test func answerWriteSkipsDomainProbeAndPostsOnce() async throws {
+        let hub = FakeHub()
+        hub.taskRouteManagers = ["home": TaskRouteFeatures([write])]
+        hub.taskRouteDefaultManager = "home"
+        hub.on("POST", "/api/v1/tasks/t1/accept", json: #"{"ok":true}"#)
+        hub.on("GET", "/api/v1/tasks/t1") { _ in
+            throw APIError(status: 503, message: "busy")
+        }
+        let api = hub.client.manager("ghost")
+
+        let store = TodoStore(cachedTodos: [], cacheWriter: nil, hubListChanged: {},
+                              read: { _, _ in TodosPage(list: []) },
+                              v1: .on(features: TodoFeatures()), pushes: .immediate)
+        defer { store.forget() }
+        let answer = TodoOutbox.AskAnswer(ask: "", kind: "decision",
+                                         round: "2026-11-12T01:02:03Z", option: "Yes", response: nil, label: "Yes")
+        try await store.write(.answer(answer), todo: "t1", manager: nil, opID: UUID(), api: api)
+
+        #expect(hub.sent("GET", "/api/v1/tasks/t1").isEmpty)
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").count == 1)
+    }
+
     /// On an unknown target resolved to a task, a plan carrying remind_at (always sent by the UI, even as null) is
     /// rejected with a non-replayable 400 by /tasks: keep that edit on the legacy route.
     @Test func unknownTaskReminderPlanStaysOnLegacyRoute() async throws {

@@ -1698,6 +1698,10 @@ final class TodoStore {
             rowDomain = knownDomain
         } else if case .create(_, _, _, _, let project) = write {
             rowDomain = project?.isEmpty == false ? .task : .personal
+        } else if case .answer = write {
+            // The answer branch chooses the ask/accept route itself and never reads rowDomain; skip the detail
+            // probe so a transient detail failure cannot block an answer whose POST was never sent yet.
+            rowDomain = .personal
         } else {
             // An offline/outbox row missing from the list has no classification: read detail on an unknown
             // target first (as Android does); a failed read throws so the write stays not-sent.
