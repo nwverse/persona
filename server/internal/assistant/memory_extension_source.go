@@ -135,7 +135,8 @@ func (s *Service) assembleExtension(ctx context.Context, f assembleFor, b memory
 	}
 	f.ExtensionStanding = b.standingBudget(s.memoryExtensionStandingBytes(ctx))
 	if f.handoffRules {
-		return assembleHandoffChannels(all, f, info, b)
+		entries, sensitive := memoryapp.SelectHandoff(all, memoryAssembly(f), info, memoryUsage, b.Entries)
+		return assembled{Entries: entries, Sensitive: sensitive}
 	}
 	return assembleEntries(all, f, info)
 }
@@ -290,7 +291,7 @@ func (s *Service) agentStartMemory(ctx context.Context, machine, query string) s
 		return ""
 	}
 	s.journalMemory(ctx, "", "worker", "agent_start", a.Entries)
-	return s.renderMemoryEntries(ctx, a)
+	return memoryapp.RenderEntries(a.Entries, answerLanguage(s.hello(ctx).Locale))
 }
 
 // inboxMemoryContext is the Inbox helper's background block of the memory extension's entries for the item query (scene 5): general entries the item bears on, never a sensitive one, the most important within memoryInboxMax.

@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -93,6 +94,11 @@ func workerProject(e *kb.Engine, slug string) bool {
 	return err == nil && ok && p.Slug == slug && !p.LocalOnly && p.Mode != "reference-only" && p.Live() && p.Status != "ignored" && len(p.SensitiveCategories) == 0
 }
 
+// WorkerProjectAllowed reports whether slug is a live, non-sensitive project
+// that worker memory may use. It is the same gate the handoff and worker
+// search paths apply.
+func WorkerProjectAllowed(e *kb.Engine, slug string) bool { return workerProject(e, slug) }
+
 // Require an explicit grant for the current document. Older shared coordinates may predate revision digests.
 func workerSource(e *kb.Engine, ref, project string) bool {
 	if kind, id, ok := kb.SummarySourceEntity(ref); ok {
@@ -134,21 +140,33 @@ func (checks projectChecks) verify(e *kb.Engine, ref, text string) (time.Time, b
 	return checks[id](text)
 }
 
-func (checks projectChecks) worker(e *kb.Engine, entry memoryapp.Entry, project string) (memoryapp.Entry, bool) {
+func (checks projectChecks) worker(e *kb.Engine, entry memoryapp.Entry, project string, counts *workerRecallCounts) (memoryapp.Entry, bool) {
 	text := entry.Assistant("").Text
 	ok := entry.AllSources(func(ref string) bool {
 		if !workerSource(e, ref, project) {
 			return false
 		}
 		stamp, valid := checks.verify(e, ref, text)
+		if !valid && counts != nil {
+			counts.projectDenied++
+		}
 		entry = entry.AtObservation(stamp)
 		return valid
 	})
 	return entry, ok
 }
 
+// Only aggregate counts reach the journal. Never log queries or rejected text.
+type workerRecallCounts struct {
+	merged, screened, projectDenied, verified, relevant, ranked int
+}
+
 // Search and handoff use the same authenticated project and live source checks.
 func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, project string) ([]memoryapp.Entry, bool) {
+	return c.readSharedFacts(ctx, e, query, project, &workerRecallCounts{})
+}
+
+func (c *Component) readSharedFacts(ctx context.Context, e *kb.Engine, query, project string, counts *workerRecallCounts) ([]memoryapp.Entry, bool) {
 	reader, ok := c.memorySource.(memorySearchReader)
 	if !ok || !reader.PrimaryMemoryConfigured() {
 		return nil, false
@@ -157,26 +175,34 @@ func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, projec
 	if project != "" {
 		params.Projects = []string{project}
 	}
-	merged, ok := recallPrimaryFacts(ctx, reader, params, false)
+	// The handoff opening read owns an 800 ms budget without a named scope:
+	// its caller deadline is exempt from both shared and scope failure counts.
+	merged, ok := recallPrimaryFacts(ctx, reader, params, false, extwire.MemoryTimeoutScopeUnspecified)
 	if !ok {
 		return nil, false
 	}
 	scene := memoryapp.NewScene("", "", params.Projects, "").ForTask()
 	checks := projectChecks{}
 	var allowed []memoryapp.Entry
+	counts.merged = len(merged.Entries())
 	for _, entry := range merged.Entries() {
 		if !scene.Includes(entry) {
 			continue
 		}
 		text := entry.Assistant("").Text
 		if entry.WorkerFact(project) && !credentialText(text) && !privateFactText(text) && !kb.AutomatedStatus(text) {
-			if checked, ok := checks.worker(e, entry, project); ok {
+			counts.screened++
+			if checked, ok := checks.worker(e, entry, project, counts); ok {
 				allowed = append(allowed, checked)
 			}
 		}
 	}
+	counts.verified = len(allowed)
 	allowed = memoryapp.ProjectWorkerCandidates(query, allowed)
-	return memoryapp.RankedWorkerFacts(query, allowed), ctx.Err() == nil
+	counts.relevant = len(allowed)
+	ranked := memoryapp.RankedWorkerFacts(query, allowed)
+	counts.ranked = len(ranked)
+	return ranked, ctx.Err() == nil
 }
 
 func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, entries []memoryapp.Entry, project string) ([]assistantwire.KBAgentMatch, string, bool) {
@@ -192,7 +218,7 @@ func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, entries []mem
 		}
 		text := memoryapp.FactLine(entry.Assistant("").Text)
 		key := normalizeSearchText(text)
-		if _, ok := checks.worker(e, entry, project); seen[key] || !ok {
+		if _, ok := checks.worker(e, entry, project, nil); seen[key] || !ok {
 			continue
 		}
 		row := assistantwire.KBAgentMatch{Kind: "memory", ID: proto.AssistantEntryID(entry.ID()), Text: text, Note: note}
@@ -222,13 +248,31 @@ func (c *Component) HandoffFacts(ctx context.Context, query, project, lang strin
 // Every launch attempt validates the selected sources without querying the
 // provider again or relying on the already expired read context.
 func (c *Component) PrepareHandoff(ctx context.Context, query, project, lang string, authorize func(context.Context) bool) ([]proto.AssistantEntry, func(context.Context) bool) {
+	return c.prepareHandoff(ctx, query, project, lang, authorize, BeginWorkerHandoff())
+}
+
+func (c *Component) prepareHandoff(ctx context.Context, query, project, lang string, authorize func(context.Context) bool, trace *handoffTrace) ([]proto.AssistantEntry, func(context.Context) bool) {
+	trace.outcome = "todo_denied"
 	ctx, cancel := context.WithTimeout(ctx, memoryapp.HandoffReadTimeout)
 	defer cancel()
+	// Screen the original text before stripping quoted replies; quotes may
+	// contain credentials, while only the user's new text is searched.
 	if !memoryQueryAllowed(query) || c.host.OutwardReader(ctx) || !authorize(ctx) {
+		if !memoryQueryAllowed(query) {
+			trace.outcome = "query_denied"
+		} else if c.host.OutwardReader(ctx) {
+			trace.outcome = "outward_reader"
+		}
 		return nil, nil
 	}
+	query = stripQuotedReply(query)
 	e, err := c.host.Knowledge(ctx)
-	if err != nil || e == nil || e.Store == nil || project != "" && !workerProject(e, project) {
+	if err != nil || e == nil || e.Store == nil {
+		trace.outcome = "knowledge_unavailable"
+		return nil, nil
+	}
+	if project != "" && !workerProject(e, project) {
+		trace.outcome = "project_denied"
 		return nil, nil
 	}
 	source, versioned := c.memorySource.(interface{ MemorySourcesGeneration() uint64 })
@@ -236,12 +280,25 @@ func (c *Component) PrepareHandoff(ctx context.Context, query, project, lang str
 	if versioned {
 		generation = source.MemorySourcesGeneration()
 	}
-	facts, ok := c.sharedFacts(ctx, e, query, project)
+	facts, ok := c.readSharedFacts(ctx, e, query, project, &trace.counts)
 	if !ok || !authorize(ctx) || project != "" && !workerProject(e, project) || ctx.Err() != nil {
+		switch {
+		case ctx.Err() == context.DeadlineExceeded:
+			trace.outcome = "timeout"
+		case ctx.Err() != nil:
+			trace.outcome = "cancelled"
+		case !ok:
+			trace.outcome = "read_unavailable"
+		default:
+			trace.outcome = "grant_changed"
+		}
 		return nil, nil
 	}
+	trace.outcome = "prepared"
 	rows := memoryapp.SharedOpening(facts, lang)
+	trace.selected = len(rows)
 	if len(rows) == 0 {
+		trace.outcome = trace.emptyReason()
 		return nil, nil
 	}
 	selected := make(map[proto.AssistantEntryID]bool, len(rows))
@@ -260,7 +317,7 @@ func (c *Component) PrepareHandoff(ctx context.Context, query, project, lang str
 		}
 		checks := projectChecks{}
 		for _, fact := range selectedFacts {
-			if _, ok := checks.worker(e, fact, project); !ok {
+			if _, ok := checks.worker(e, fact, project, nil); !ok {
 				return false
 			}
 		}

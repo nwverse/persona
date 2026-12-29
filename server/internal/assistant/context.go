@@ -739,7 +739,7 @@ func (s *Service) taskConversationContext(ctx context.Context, p ContextParams) 
 func (s *Service) longContext(ctx context.Context, p ContextParams, snapshot string, dedup *memrecall.TurnDedup, direct, foreground bool, injectedOut ...*[]proto.TurnMemoryInjection) string {
 	machine, session := p.MachineID, p.SessionID
 	personal := s.canReadPersonalMemory(ctx, machine, session)
-	dynamic := personal && foreground && p.Query != "" && memoryapp.SceneConfigured(s.memoryExtension) && (s.isMain(ctx, session) || s.supervisionRoleOf(ctx, session).IsLeader())
+	dynamic := personal && foreground && p.Query != "" && (memoryapp.SceneConfigured(s.memoryExtension) || kbtools.NarrowLocalKBEnabled()) && (s.isMain(ctx, session) || s.supervisionRoleOf(ctx, session).IsLeader())
 	readCtx := ctx
 	if dynamic {
 		var cancel context.CancelFunc
@@ -773,12 +773,11 @@ func (s *Service) longContext(ctx context.Context, p ContextParams, snapshot str
 }
 
 func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, snapshot string, dedup *memrecall.TurnDedup) (string, []proto.TurnMemoryInjection) {
-	if s.meetingHooks().JustMeNow(p.MachineID, p.SessionID) || s.sessionSpacePolicyBlocked(ctx, p.MachineID, p.SessionID) {
-		return "", nil
-	}
-	f := s.assembleForConversation(ctx, p.SessionID, memoryapp.RoleRecall)
-	leader := f.MemoryRole == "leader" && f.Scene.CallerScene() == wire.MemoryCallerSceneOwnerLeader && len(f.Topic) == 0
-	if (!f.MemoryMain && !leader) || f.Scene.InSpace() || !f.TopicKnown {
+	start, f := time.Now(), s.assembleForConversation(ctx, p.SessionID, memoryapp.RoleRecall)
+	leader := f.MemoryRole == "leader" && f.Scene.CallerScene() == wire.MemoryCallerSceneOwnerLeader && (len(f.Topic) == 0 || kbtools.LocalPrimaryMemory(s.ext))
+	pendingClear := leader && len(f.Topic) == 0 && infoTagOf(s).PendingClear(ctx, p.SessionID)
+	if reason := kbtools.AssemblyGateReason(s.meetingHooks().JustMeNow(p.MachineID, p.SessionID), s.sessionSpacePolicyBlocked(ctx, p.MachineID, p.SessionID), f.TopicKnown, f.MemoryMain, leader, f.Scene.InSpace(), pendingClear, leader && len(f.Topic) != 0); reason != "" {
+		kbtools.LogGateSkip(s.logf, reason, time.Since(start))
 		return "", nil
 	}
 	personal := kbtools.WithMemoryPersonal(ctx, true)
@@ -794,8 +793,9 @@ func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, snapsho
 			return s.rulebooks().MainWorkingText(read, p.MachineID, p.SessionID, s.canReadPersonalMemory)
 		})
 	}
-	facts := kbtools.NewWithSync(kbToolsHost{s}, s.ext).MainFacts(personal, p.Query, infoTagOf(s).MainQueryScreen(f.Topic, !s.noInfoTag), kbtools.RecentMainTurns(s.recentTurns, p.MachineID, p.SessionID))
-	if len(facts) == 0 {
+	facts := kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithLogger(s.logf)).MainFacts(personal, p.Query, infoTagOf(s).MainQueryScreen(f.Topic, !s.noInfoTag), kbtools.RecentMainTurns(s.recentTurns, p.MachineID, p.SessionID))
+	// Recheck a pending-clear leader follow-up after recall: a settled sensitive category or space block discards it.
+	if len(facts) == 0 || pendingClear && (!infoTagOf(s).ConfirmedClear(ctx, p.SessionID) || s.sessionSpacePolicyBlocked(ctx, p.MachineID, p.SessionID)) {
 		return "", nil
 	}
 	visible := s.nonSensitiveExtensionEntries(ctx, p.SessionID, memoryExtensionBatch{Entries: facts, Tagged: true}, f)
@@ -805,7 +805,7 @@ func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, snapsho
 		}
 		visible = memoryapp.WithoutSnapshotFacts(snapshot, visible, normalizeMemoryLine)
 	}
-	section, sent, injected := memoryapp.MainFactsWithInjections(visible, f.MemoryLang, dedup, normalizeMemoryLine)
+	section, sent, injected := memoryapp.MainFactsWithInjections(visible, f.MemoryLang, dedup, normalizeMemoryLine, s.logf)
 	contextbudget.TurnOnly(ctx, section)
 	s.journalMemory(ctx, p.SessionID, f.MemoryRole, "entity", sent, project)
 	memoryapp.RecordTurnMemoryInjection(ctx, s.store(), s.logicalSessionRoot(ctx, p.SessionID), p.MachineID, p.SessionID, p.ClientMsgID, p.Query, injected, s.logf)

@@ -1,0 +1,57 @@
+package kbtools
+
+import (
+	"context"
+	"strings"
+
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
+)
+
+type handoffLeader func(context.Context) string
+
+// Allows keeps the original explicit-source grant unless a direction was
+// needed. A rejected direction must never degrade into an unscoped read.
+func (live handoffLeader) Allows(ctx context.Context, required bool, explicit, saved, resolved string) bool {
+	if required {
+		return resolved != "" && live(ctx) == resolved
+	}
+	return explicit != "" || saved != ""
+}
+
+// HandoffLeader reads the current direction on each authorization attempt.
+// A plan cannot substitute another source for the one recorded on the todo.
+func HandoffLeader(origin string, agrees bool, leader func(context.Context, string) bool, bound func(context.Context, string) (string, string)) handoffLeader {
+	return func(ctx context.Context) string {
+		if !agrees || !leader(ctx, origin) {
+			return ""
+		}
+		slug, _ := bound(ctx, origin)
+		return slug
+	}
+}
+
+// ResolveHandoffProject reports whether authorization depends on the live
+// direction binding. A directory match never serves as proof of that binding.
+func ResolveHandoffProject(ctx context.Context, host Host, explicit, machine, dir string, leader func(context.Context) string) (project string, directionRequired bool) {
+	e, err := host.Knowledge(ctx)
+	if err != nil || e == nil || e.Store == nil {
+		return "", false
+	}
+	var slugs []string
+	if dir = strings.TrimSpace(dir); machine != "" && dir != "" {
+		for _, p := range e.ProjectsForDir(machine, dir) {
+			if p != nil {
+				slugs = append(slugs, p.Slug)
+			}
+		}
+	}
+	matched := memoryapp.UniqueProjectSlug(slugs)
+	var leaderSlug string
+	if strings.TrimSpace(explicit) == "" && matched == "" {
+		leaderSlug = leader(ctx)
+	}
+	project = memoryapp.ResolveHandoffProject(explicit, matched, leaderSlug, func(slug string) bool {
+		return WorkerProjectAllowed(e, slug)
+	})
+	return project, leaderSlug != ""
+}
