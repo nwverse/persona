@@ -57,15 +57,18 @@ func (c *Component) WorkerSearch(store any, authorize func(context.Context) (str
 			return nil, "", false
 		}
 		var ids []proto.AssistantEntryID
+		var counts workerRecallCounts
 		defer func() {
-			logf("worker memory at=%s task=%q ids=%q elapsed=%s", start.UTC().Format(time.RFC3339Nano), task, ids, time.Since(start))
+			logf("worker memory at=%s task=%q ids=%q elapsed=%s merged=%d screened=%d project_denied=%d verified=%d relevant=%d ranked=%d",
+				start.UTC().Format(time.RFC3339Nano), task, ids, time.Since(start),
+				counts.merged, counts.screened, counts.projectDenied, counts.verified, counts.relevant, counts.ranked)
 		}()
 		source, versioned := c.memorySource.(interface{ MemorySourcesGeneration() uint64 })
 		var generation uint64
 		if versioned {
 			generation = source.MemorySourcesGeneration()
 		}
-		entries, ok := c.sharedFacts(ctx, e, strings.TrimSpace(query), project)
+		entries, ok := c.readSharedFacts(ctx, e, strings.TrimSpace(query), project, &counts)
 		if !ok {
 			return nil, "unavailable", false
 		}
