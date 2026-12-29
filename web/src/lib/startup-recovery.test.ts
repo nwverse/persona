@@ -114,6 +114,22 @@ describe("startup and stale-chunk recovery", () => {
     }
   });
 
+  it("still reloads when the app only rewrites the address's query while the server is asked", async () => {
+    let answer: (r: Response) => void = () => {};
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => (answer = resolve))));
+    vi.stubGlobal("caches", { delete: async () => true });
+    history.replaceState(null, "", "/s/x?at=m1");
+    try {
+      const reload = vi.fn();
+      expect(reloadForStaleChunk(new TypeError("Failed to fetch dynamically imported module: https://hub.example.com/assets/Repo-1.js"), reload)).toBe(true);
+      history.replaceState(null, "", "/s/x"); // the chat consumes ?at= on the same page
+      answer(new Response(null, { status: 404 }));
+      await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce());
+    } finally {
+      history.replaceState(null, "", "/");
+    }
+  });
+
   it("does not loop-reload when sessionStorage is blocked and the current navigation is already a reload", () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new DOMException("Blocked", "SecurityError"); });
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("Blocked", "SecurityError"); });

@@ -97,12 +97,13 @@ export function reloadForStaleChunk(
     if (nav?.type === "reload") return false;
   }
   // The page the error broke; if the user has gone to another meanwhile (a page boundary resets on a new route), that
-  // page is not reloaded, and the reload this would have been is given back.
-  const at = typeof location === "undefined" ? "" : location.href;
+  // page is not reloaded, and the reload this would have been is given back. Only the path: the app rewrites its query
+  // and fragment without leaving the page (?at=, ?token=).
+  const at = typeof location === "undefined" ? "" : location.pathname;
   void staleBuild(error)
     .then((stale) => (stale ? clearShellCache() : undefined))
     .finally(() => {
-      if (typeof location === "undefined" || location.href === at) return reload();
+      if (typeof location === "undefined" || location.pathname === at) return reload();
       try {
         sessionStorage.removeItem(RELOADED);
       } catch {
