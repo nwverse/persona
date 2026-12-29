@@ -6,8 +6,11 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -541,6 +544,334 @@ func TestRapidLCUExtractDirectoryBudgetInvariant(t *testing.T) {
 			}
 			if budget.inodes > maxEntries {
 				rt.Fatalf("budget.inodes=%d exceeded maxEntries=%d", budget.inodes, maxEntries)
+			}
+		}
+	})
+}
+
+func lcuRawTarHeader(name string, typeflag byte, mode, size int64, linkname string) []byte {
+	var hdr [512]byte
+	copy(hdr[0:100], name)
+	copy(hdr[100:108], fmt.Sprintf("%07o\x00", mode))
+	copy(hdr[108:116], "0000000\x00")
+	copy(hdr[116:124], "0000000\x00")
+	copy(hdr[124:136], fmt.Sprintf("%011o\x00", size))
+	copy(hdr[136:148], "00000000000\x00")
+	for i := 148; i < 156; i++ {
+		hdr[i] = ' '
+	}
+	hdr[156] = typeflag
+	copy(hdr[157:257], linkname)
+	copy(hdr[257:263], "ustar\x00")
+	copy(hdr[263:265], "00")
+	var sum int64
+	for _, b := range hdr {
+		sum += int64(b)
+	}
+	copy(hdr[148:156], fmt.Sprintf("%06o\x00 ", sum))
+	return hdr[:]
+}
+
+func lcuPAXRecord(key, val string) string {
+	body := fmt.Sprintf(" %s=%s\n", key, val)
+	length := len(body) + 1
+	for {
+		rec := fmt.Sprintf("%d%s", length, body)
+		if len(rec) == length {
+			return rec
+		}
+		length = len(rec)
+	}
+}
+
+func lcuWriteRawTarBlock(w io.Writer, hdr, payload []byte) error {
+	if _, err := w.Write(hdr); err != nil {
+		return err
+	}
+	if len(payload) == 0 {
+		return nil
+	}
+	if _, err := w.Write(payload); err != nil {
+		return err
+	}
+	if rem := len(payload) % 512; rem != 0 {
+		var pad [512]byte
+		if _, err := w.Write(pad[:512-rem]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func lcuGzipRawTar(t *testing.T, writeFn func(w io.Writer) error) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFn(gz); err != nil {
+		t.Fatal(err)
+	}
+	var eof [1024]byte
+	if _, err := gz.Write(eof[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestLCUExtractRejectsNonRegularPayloadAndMetadataBombs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("LCU installation is supported on macOS and Linux")
+	}
+
+	script := []byte("#!/bin/sh\n# --runtime-only\n")
+	writeScript := func(w io.Writer) error {
+		return lcuWriteRawTarBlock(w, lcuRawTarHeader("bundle/scripts/install.sh", tar.TypeReg, 0o755, int64(len(script)), ""), script)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		entry    string
+		typeflag byte
+		mode     int64
+		size     int64
+		linkname string
+	}{
+		{"directory with nonzero positive size", "bundle/dir", tar.TypeDir, 0o755, 1 << 20, ""},
+		{"symlink with nonzero positive size", "bundle/link", tar.TypeSymlink, 0o777, 1 << 20, "scripts/install.sh"},
+		{"legacy trailing-slash dir with nonzero size", "bundle/legacy/", tar.TypeRegA, 0o755, 4096, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			archive := lcuGzipRawTar(t, func(w io.Writer) error {
+				if err := writeScript(w); err != nil {
+					return err
+				}
+				return lcuWriteRawTarBlock(w, lcuRawTarHeader(tc.entry, tc.typeflag, tc.mode, tc.size, tc.linkname), nil)
+			})
+			stage := lcuTestStage(t)
+			if _, err := extractLCU(stage, archive); err == nil || !strings.Contains(err.Error(), "nonzero size") {
+				t.Fatalf("extractLCU(%s, size=%d) err = %v, want nonzero size rejection", tc.name, tc.size, err)
+			}
+			// Only bundle, bundle/scripts, and bundle/scripts/install.sh may exist before rejection.
+			if got := countStageNodes(t, stage); got > 3 {
+				t.Fatalf("rejected non-regular entry created extra staging entries: %d", got)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name     string
+		entry    string
+		typeflag byte
+		mode     int64
+		linkname string
+	}{
+		{"directory with negative PAX size", "bundle/negdir", tar.TypeDir, 0o755, ""},
+		{"symlink with negative PAX size", "bundle/neglink", tar.TypeSymlink, 0o777, "scripts/install.sh"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pax := []byte(lcuPAXRecord("size", "-16"))
+			archive := lcuGzipRawTar(t, func(w io.Writer) error {
+				if err := writeScript(w); err != nil {
+					return err
+				}
+				if err := lcuWriteRawTarBlock(w, lcuRawTarHeader("pax", tar.TypeXHeader, 0o644, int64(len(pax)), ""), pax); err != nil {
+					return err
+				}
+				return lcuWriteRawTarBlock(w, lcuRawTarHeader(tc.entry, tc.typeflag, tc.mode, 0, tc.linkname), nil)
+			})
+			stage := lcuTestStage(t)
+			if _, err := extractLCU(stage, archive); err == nil || !strings.Contains(err.Error(), "nonzero size") {
+				t.Fatalf("extractLCU(%s) err = %v, want nonzero size rejection", tc.name, err)
+			}
+			if got := countStageNodes(t, stage); got > 3 {
+				t.Fatalf("rejected negative-size entry created extra staging entries: %d", got)
+			}
+		})
+	}
+
+	t.Run("repeated PAX metadata decompression bomb exceeds stream cap", func(t *testing.T) {
+		// Each PAX extended header stays below archive/tar's 1 MiB special-file cap,
+		// so tar.Reader consumes all of them inside a single Next() call unless the
+		// underlying gzip stream is bounded.
+		paxBody := []byte(lcuPAXRecord("comment", strings.Repeat("a", 512<<10)))
+		var oneChunk bytes.Buffer
+		if err := lcuWriteRawTarBlock(&oneChunk, lcuRawTarHeader("pax", tar.TypeXHeader, 0o644, int64(len(paxBody)), ""), paxBody); err != nil {
+			t.Fatal(err)
+		}
+		chunkBytes := oneChunk.Bytes()
+		repeats := int(lcuDecompressedMost/int64(len(chunkBytes))) + 8
+		archive := lcuGzipRawTar(t, func(w io.Writer) error {
+			for range repeats {
+				if _, err := w.Write(chunkBytes); err != nil {
+					return err
+				}
+			}
+			return writeScript(w)
+		})
+		if int64(len(archive)) > lcuArchiveMost {
+			t.Fatalf("compressed PAX bomb unexpectedly exceeded download limit: %d", len(archive))
+		}
+		if _, err := extractLCU(lcuTestStage(t), archive); err == nil || !strings.Contains(err.Error(), "decompressed size limit") {
+			t.Fatalf("extractLCU(repeated PAX metadata bomb) err = %v, want decompressed size limit rejection", err)
+		}
+	})
+}
+
+func TestRapidLCUEntrySizePolicyInvariant(t *testing.T) {
+	typeflags := []byte{
+		tar.TypeReg,
+		tar.TypeRegA,
+		tar.TypeDir,
+		tar.TypeSymlink,
+		tar.TypeLink,
+		tar.TypeChar,
+		tar.TypeBlock,
+		tar.TypeFifo,
+		tar.TypeXGlobalHeader,
+		tar.TypeGNUSparse,
+		'Z',
+	}
+	boundarySizes := []int64{
+		math.MinInt64,
+		-1 << 20,
+		-1,
+		0,
+		1,
+		512,
+		lcuArchiveMost - 1,
+		lcuArchiveMost,
+		lcuArchiveMost + 1,
+		lcuExtractedMost,
+		lcuExtractedMost + 1,
+		math.MaxInt64,
+	}
+	boundaryTotals := []int64{
+		math.MinInt64,
+		-1,
+		0,
+		1,
+		lcuExtractedMost - lcuArchiveMost,
+		lcuExtractedMost - 1,
+		lcuExtractedMost,
+		lcuExtractedMost + 1,
+		math.MaxInt64,
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		tf := rapid.SampledFrom(typeflags).Draw(rt, "typeflag")
+		var size int64
+		if rapid.Bool().Draw(rt, "boundarySize") {
+			size = rapid.SampledFrom(boundarySizes).Draw(rt, "size")
+		} else {
+			size = rapid.Int64Range(-64, lcuArchiveMost+64).Draw(rt, "size")
+		}
+		var total int64
+		if rapid.Bool().Draw(rt, "boundaryTotal") {
+			total = rapid.SampledFrom(boundaryTotals).Draw(rt, "totalBytes")
+		} else {
+			total = rapid.Int64Range(-64, lcuExtractedMost+64).Draw(rt, "totalBytes")
+		}
+
+		err := lcuCheckEntrySize(tf, size, total)
+		var wantOK bool
+		switch tf {
+		case tar.TypeReg, tar.TypeRegA:
+			wantOK = size >= 0 && size <= lcuArchiveMost &&
+				total >= 0 && total <= lcuExtractedMost &&
+				size <= lcuExtractedMost-total
+		case tar.TypeDir, tar.TypeSymlink:
+			wantOK = size == 0
+		default:
+			wantOK = false
+		}
+		if (err == nil) != wantOK {
+			rt.Fatalf("lcuCheckEntrySize(type=%q, size=%d, total=%d) err=%v, wantOK=%v", tf, size, total, err, wantOK)
+		}
+	})
+}
+
+type lcuCountingSliceReader struct {
+	data          []byte
+	pos           int
+	eofWithLast   bool
+	maxReadOffset int
+}
+
+func (r *lcuCountingSliceReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.pos:])
+	r.pos += n
+	if r.pos > r.maxReadOffset {
+		r.maxReadOffset = r.pos
+	}
+	if r.eofWithLast && r.pos >= len(r.data) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestRapidLCULimitedReaderInvariant(t *testing.T) {
+	limitErr := errors.New("limit exceeded")
+
+	rapid.Check(t, func(rt *rapid.T) {
+		streamLen := rapid.IntRange(0, 2048).Draw(rt, "streamLen")
+		limit := rapid.Int64Range(-4, 2048).Draw(rt, "limit")
+		eofWithLast := rapid.Bool().Draw(rt, "eofWithLast")
+		payload := make([]byte, streamLen)
+		for i := range payload {
+			payload[i] = byte(i*31 + 7)
+		}
+
+		src := &lcuCountingSliceReader{data: payload, eofWithLast: eofWithLast}
+		lr := newLCULimitedReader(src, limit, limitErr)
+		effectiveLimit := max(limit, int64(0))
+
+		var got []byte
+		var finalErr error
+		if n, err := lr.Read(nil); n != 0 || err != nil {
+			rt.Fatalf("zero-length read before EOF returned (%d, %v), want (0, nil)", n, err)
+		}
+		for step := 0; step < streamLen+8; step++ {
+			chunkLen := rapid.IntRange(1, 256).Draw(rt, fmt.Sprintf("chunk_%d", step))
+			buf := make([]byte, chunkLen)
+			n, err := lr.Read(buf)
+			if n > 0 {
+				got = append(got, buf[:n]...)
+			}
+			if err != nil {
+				finalErr = err
+				break
+			}
+		}
+
+		if int64(src.maxReadOffset) > effectiveLimit+1 {
+			rt.Fatalf("underlying reader read %d bytes, exceeding effectiveLimit+1 (%d)", src.maxReadOffset, effectiveLimit+1)
+		}
+		if int64(streamLen) <= effectiveLimit {
+			if !errors.Is(finalErr, io.EOF) {
+				rt.Fatalf("streamLen=%d limit=%d: finalErr=%v, want io.EOF", streamLen, limit, finalErr)
+			}
+			if !bytes.Equal(got, payload) {
+				rt.Fatalf("streamLen=%d limit=%d: output mismatch (got %d bytes, want %d)", streamLen, limit, len(got), len(payload))
+			}
+		} else {
+			if !errors.Is(finalErr, limitErr) {
+				rt.Fatalf("streamLen=%d limit=%d: finalErr=%v, want limitErr", streamLen, limit, finalErr)
+			}
+			if !bytes.Equal(got, payload[:effectiveLimit]) {
+				rt.Fatalf("streamLen=%d limit=%d: delivered %d bytes before limitErr, want %d", streamLen, limit, len(got), effectiveLimit)
+			}
+			// Once exceeded, subsequent reads must stay latched on limitErr.
+			var again [8]byte
+			if n, err := lr.Read(again[:]); n != 0 || !errors.Is(err, limitErr) {
+				rt.Fatalf("subsequent read after limitErr returned (%d, %v), want (0, limitErr)", n, err)
 			}
 		}
 	})

@@ -36,6 +36,7 @@ var lcuInstallRun = runLCUInstaller
 const (
 	lcuArchiveMost       = 80 << 20
 	lcuExtractedMost     = 256 << 20
+	lcuDecompressedMost  = lcuExtractedMost + 16<<20
 	lcuArchiveMaxEntries = 4096
 	lcuArchiveMaxDepth   = 64
 	lcuMaxRedirects      = 10
@@ -345,6 +346,69 @@ func (b *lcuExtractBudget) commit(added []string, leafCount int) {
 	b.inodes += len(added) + leafCount
 }
 
+// lcuLimitedReader bounds total decompressed bytes read from the archive stream so skipped tar
+// metadata (such as repeated PAX or GNU long-name headers) or trailing padding cannot drive
+// unbounded decompression before headers are returned.
+type lcuLimitedReader struct {
+	r         io.Reader
+	remaining int64
+	exceeded  bool
+	limitErr  error
+}
+
+func newLCULimitedReader(r io.Reader, limit int64, limitErr error) *lcuLimitedReader {
+	if limit < 0 {
+		limit = 0
+	}
+	return &lcuLimitedReader{r: r, remaining: limit, limitErr: limitErr}
+}
+
+func (l *lcuLimitedReader) Read(p []byte) (int, error) {
+	if l.exceeded {
+		return 0, l.limitErr
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if l.remaining == 0 {
+		var probe [1]byte
+		n, err := l.r.Read(probe[:])
+		if n > 0 {
+			l.exceeded = true
+			return 0, l.limitErr
+		}
+		return 0, err
+	}
+	if int64(len(p)) > l.remaining {
+		p = p[:l.remaining]
+	}
+	n, err := l.r.Read(p)
+	if n > 0 {
+		l.remaining -= int64(n)
+	}
+	return n, err
+}
+
+func lcuCheckEntrySize(typeflag byte, size, totalBytes int64) error {
+	switch typeflag {
+	case tar.TypeReg, tar.TypeRegA:
+		if size < 0 || size > lcuArchiveMost {
+			return errors.New("An LCU archive file exceeds the size limit")
+		}
+		if totalBytes < 0 || totalBytes > lcuExtractedMost || size > lcuExtractedMost-totalBytes {
+			return errors.New("LCU archive exceeds the extracted size limit")
+		}
+		return nil
+	case tar.TypeDir, tar.TypeSymlink:
+		if size != 0 {
+			return errors.New("LCU archive non-regular entry has nonzero size")
+		}
+		return nil
+	default:
+		return errors.New("LCU archive contains an unsupported entry type")
+	}
+}
+
 // The public v0.13.6 wrapper forwards every argument to the adjacent Node installer. Pin its bytes so accepting
 // this form does not turn a marker in an arbitrary shell script into permission to run it. The release checksum is
 // delivered by the same source as the archive, not an independent signature.
@@ -394,7 +458,7 @@ func extractLCU(dir string, archive []byte) (string, error) {
 		return "", errors.New("安装包不是 gzip")
 	}
 	defer gz.Close()
-	tr := tar.NewReader(gz)
+	tr := tar.NewReader(newLCULimitedReader(gz, lcuDecompressedMost, errors.New("LCU archive exceeds the decompressed size limit")))
 	var root string
 	var links []lcuArchiveLink
 	seen := make(map[string]bool)
@@ -425,6 +489,9 @@ func extractLCU(dir string, archive []byte) (string, error) {
 		if h.Mode < 0 || h.Mode&^int64(0o777) != 0 {
 			return "", errors.New("LCU archive contains privileged permission bits")
 		}
+		if err := lcuCheckEntrySize(h.Typeflag, h.Size, totalBytes); err != nil {
+			return "", err
+		}
 		dest := filepath.FromSlash(name)
 		switch h.Typeflag {
 		case tar.TypeDir:
@@ -439,12 +506,6 @@ func extractLCU(dir string, archive []byte) (string, error) {
 		case tar.TypeReg, tar.TypeRegA:
 			if h.Mode&0o022 != 0 {
 				return "", errors.New("LCU archive file is writable by group or others")
-			}
-			if h.Size < 0 || h.Size > lcuArchiveMost {
-				return "", errors.New("An LCU archive file exceeds the size limit")
-			}
-			if h.Size > lcuExtractedMost-totalBytes {
-				return "", errors.New("LCU archive exceeds the extracted size limit")
 			}
 			newDirs, err := budget.reserve(path.Dir(name), 1)
 			if err != nil {
