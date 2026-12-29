@@ -21,110 +21,36 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// Shared numbering between GitHub issues and pull requests keeps the event's own kind and canonical URL: an issue
+// URL about PR #321 forwards to the task delivering PR #321 as an issue event. The symmetric PR-on-issue row, the
+// thread-only synthesis and the invalid #0 rejection now run against the forward index in
+// task/inboxlink TestForwardIndexSharedNumberKindsAndCanonicalURLs.
 func TestInboxTodoForwardSharedNumberPreservesEventKindAndRejectsZeroThread(t *testing.T) {
 	ctx := context.Background()
-	s, f, _, repoStore := forwardHub(t, nil)
+	s, f, _, _ := forwardHub(t, nil)
 
 	todoPR := agentTask(t, s, f)
-	todoIssue := supervisedTodo(t, s, "Issue 322 task")
-	f.setSessions("box",
-		proto.Session{SessionID: "sec00001", MachineID: "box", Cwd: "/code/desk", Agent: "claude", Title: "PR Agent", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()},
-		proto.Session{SessionID: "iss32201", MachineID: "box", Cwd: "/code/desk", Agent: "claude", Title: "Issue Agent", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()},
-	)
-	s.todos.mu.Lock()
-	s.todos.todos[todoPR.ID].PRURL = "https://github.com/example/repo/pull/321"
-	s.todos.todos[todoIssue.ID].Agents = []TodoAgent{{MachineID: "box", SessionID: "iss32201", LinkedAt: time.Now()}}
-	s.todos.mu.Unlock()
-	repoStore.repos[todoIssue.ID] = []repository.TaskRepository{{
-		RepoID: "repo-1",
-		Links:  []repository.TaskLink{{Kind: "issue", Number: "322", CanonicalURL: "https://github.com/example/repo/issues/322"}},
-	}}
+	setTodoPRURL(s, "https://github.com/example/repo/pull/321", todoPR)
 
-	// 1. Issue URL event matching a PR-bound to-do via shared number must preserve Issue kind and URL.
-	issueEvent := &record.InboxItem{
-		ID:        "github:issue-comment-on-pr-321",
-		Source:    "github",
-		Kind:      KindMention,
-		Title:     "Comment on #321",
-		Sender:    "reviewer",
-		Preview:   "Please re-check this case",
-		Last:      "c-321",
-		UpdatedAt: time.Now(),
+	it := &record.InboxItem{
+		ID: "github:issue-comment-on-pr-321", Source: "github", Kind: KindMention, Title: "Comment on #321",
+		Sender: "reviewer", Preview: "Please re-check this case", Last: "c-321", UpdatedAt: time.Now(),
 		Connector: &InboxConnector{Thread: "example/repo#321", URL: "https://github.com/Example/Repo/issues/321#issuecomment-12"},
 	}
-	// 2. Symmetric case: PR URL event matching an Issue-bound to-do via shared number must preserve PR kind and URL.
-	prEvent := &record.InboxItem{
-		ID:        "github:pr-on-issue-322",
-		Source:    "github",
-		Kind:      KindMention,
-		Title:     "Review on #322",
-		Sender:    "reviewer",
-		Preview:   "Looks good overall",
-		Last:      "c-322",
-		UpdatedAt: time.Now(),
-		Connector: &InboxConnector{Thread: "example/repo#322", URL: "https://github.com/example/repo/pull/322#discussion_r5"},
-	}
-	// 3. Thread-only fallback without an exact URL synthesizes from the matched binding table.
-	threadOnlyEvent := &record.InboxItem{
-		ID:        "github:thread-only-321",
-		Source:    "github",
-		Kind:      KindMention,
-		Title:     "Notification on #321",
-		Sender:    "reviewer",
-		Preview:   "Ping",
-		Last:      "c-321-t",
-		UpdatedAt: time.Now(),
-		Connector: &InboxConnector{Thread: "example/repo#321"},
-	}
-	// 4. Invalid #0 thread must never synthesize a match or audit metadata.
-	zeroEvent := &record.InboxItem{
-		ID:        "github:zero-thread",
-		Source:    "github",
-		Kind:      KindMention,
-		Title:     "Malformed #0 notification",
-		Sender:    "reviewer",
-		Preview:   "Should be ignored",
-		Last:      "c-0",
-		UpdatedAt: time.Now(),
-		Connector: &InboxConnector{Thread: "example/repo#0"},
-	}
-
-	s.inbox.Hold()
-	for _, it := range []*record.InboxItem{issueEvent, prEvent, threadOnlyEvent, zeroEvent} {
-		s.inbox.look().Items()[it.ID] = it
-	}
-	s.inbox.Release()
+	insertForwardItem(s, it)
 
 	before := len(sentToAgent(f))
 	s.handPass(ctx)
-
 	sent := sentToAgent(f)[before:]
-	if len(sent) != 3 {
-		t.Fatalf("expected 3 forwarded messages, got %d", len(sent))
+	if len(sent) != 1 {
+		t.Fatalf("expected 1 forwarded message, got %d", len(sent))
 	}
-	if issueEvent.TodoForward == nil || issueEvent.TodoForward.TodoID != todoPR.ID ||
-		issueEvent.TodoForward.MatchKind != todoForwardMatchIssue ||
-		issueEvent.TodoForward.CanonicalURL != "https://github.com/example/repo/issues/321" ||
-		issueEvent.TodoForward.Status != TodoForwardSent {
-		t.Fatalf("issue shared-number fallback corrupted kind/url: %+v", issueEvent.TodoForward)
+	if it.TodoForward == nil || it.TodoForward.TodoID != todoPR.ID ||
+		it.TodoForward.MatchKind != todoForwardMatchIssue ||
+		it.TodoForward.CanonicalURL != "https://github.com/example/repo/issues/321" ||
+		it.TodoForward.Status != TodoForwardSent {
+		t.Fatalf("issue shared-number fallback corrupted kind/url: %+v", it.TodoForward)
 	}
-	if prEvent.TodoForward == nil || prEvent.TodoForward.TodoID != todoIssue.ID ||
-		prEvent.TodoForward.MatchKind != todoForwardMatchPR ||
-		prEvent.TodoForward.CanonicalURL != "https://github.com/example/repo/pull/322" ||
-		prEvent.TodoForward.Status != TodoForwardSent {
-		t.Fatalf("PR shared-number fallback corrupted kind/url: %+v", prEvent.TodoForward)
-	}
-	if threadOnlyEvent.TodoForward == nil || threadOnlyEvent.TodoForward.TodoID != todoPR.ID ||
-		threadOnlyEvent.TodoForward.MatchKind != todoForwardMatchPR ||
-		threadOnlyEvent.TodoForward.CanonicalURL != "https://github.com/example/repo/pull/321" ||
-		threadOnlyEvent.TodoForward.Status != TodoForwardSent {
-		t.Fatalf("thread-only fallback unexpected TodoForward: %+v", threadOnlyEvent.TodoForward)
-	}
-	if zeroEvent.TodoForward != nil {
-		t.Fatalf("expected #0 thread not to match or persist TodoForward, got %+v", zeroEvent.TodoForward)
-	}
-
-	// Verify the forwarded envelope for issueEvent carries the actual Issue URL rather than a synthesized PR URL.
 	foundIssueEnvelope := false
 	for _, msg := range sent {
 		if strings.Contains(msg, "inbox_item_id: github:issue-comment-on-pr-321") {
@@ -230,25 +156,12 @@ func TestInboxTodoForwardPROverIssuePrecedenceAndTodoRepositories(t *testing.T) 
 	model, calls := captureModel(t, `{"task_id":"wrong"}`)
 	in.setModel(model)
 
-	// Todo A bound to PR #100 via todo_repositories; Todo B bound to Issue #200 via todo_repositories.
+	// Todo A bound to PR #100 via todo_repositories. The Issue-only repository row moved to
+	// task/inboxlink TestForwardIndexExactIssueURLFromRepositories.
 	todoPR := agentTask(t, s, f)
-	todoIssue := supervisedTodo(t, s, "Issue 200 task")
-	// Add a separate agent on todoIssue so we can distinguish which todo got the forward.
-	f.setSessions("box",
-		proto.Session{SessionID: "sec00001", MachineID: "box", Cwd: "/code/desk", Agent: "claude", Title: "PR Agent", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()},
-		proto.Session{SessionID: "issue001", MachineID: "box", Cwd: "/code/desk", Agent: "claude", Title: "Issue Agent", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()},
-	)
-	s.todos.mu.Lock()
-	s.todos.todos[todoIssue.ID].Agents = []TodoAgent{{MachineID: "box", SessionID: "issue001", LinkedAt: time.Now()}}
-	s.todos.mu.Unlock()
-
 	repoStore.repos[todoPR.ID] = []repository.TaskRepository{{
 		RepoID: "repo-1",
 		Links:  []repository.TaskLink{{Kind: "pull_request", Number: "100", CanonicalURL: "https://github.com/example/repo/pull/100"}},
-	}}
-	repoStore.repos[todoIssue.ID] = []repository.TaskRepository{{
-		RepoID: "repo-1",
-		Links:  []repository.TaskLink{{Kind: "issue", Number: "200", CanonicalURL: "https://github.com/example/repo/issues/200"}},
 	}}
 
 	// Incoming item references BOTH PR #100 (link) and Issue #200 (body "Fixes ..."): PR must win.
@@ -314,26 +227,6 @@ func TestInboxTodoForwardPROverIssuePrecedenceAndTodoRepositories(t *testing.T) 
 	if !hasAudit {
 		t.Fatalf("expected audit feed entry on todo %s, got %+v", todoPR.ID, feed)
 	}
-
-	// Now test Issue-only item matches todoIssue via todo_repositories.
-	it2 := &record.InboxItem{
-		ID:        "github:issue200",
-		Source:    "github",
-		Kind:      KindMention,
-		Title:     "Comment on Issue #200",
-		Sender:    "reporter",
-		Preview:   "Can reproduce on Linux",
-		Last:      "c-200",
-		UpdatedAt: time.Now(),
-		Connector: &InboxConnector{Thread: "example/repo#200", URL: "https://github.com/example/repo/issues/200#issuecomment-5"},
-	}
-	s.inbox.Hold()
-	s.inbox.look().Items()[it2.ID] = it2
-	s.inbox.Release()
-	s.handPass(ctx)
-	if it2.TodoForward == nil || it2.TodoForward.TodoID != todoIssue.ID || it2.TodoForward.MatchKind != todoForwardMatchIssue || it2.TodoForward.Status != TodoForwardSent {
-		t.Fatalf("expected Issue match on todoIssue, got %+v", it2.TodoForward)
-	}
 }
 
 func TestInboxTodoForwardSkipsClosedTodosAndSelfAuthor(t *testing.T) {
@@ -367,22 +260,11 @@ func TestInboxTodoForwardSkipsClosedTodosAndSelfAuthor(t *testing.T) {
 		Preview: "My own comment", Last: "c2", UpdatedAt: now,
 		Connector: &InboxConnector{URL: "https://github.com/example/repo/pull/77"},
 	}
-	// 3. Self-authored mail from own account email.
-	selfMailItem := &record.InboxItem{
-		ID: "mail:pr77-self", Source: "mail", Kind: record.KindMail, AccountName: "alice@example.com",
-		Title: "Re: PR #77", Sender: "Alice <alice@example.com>",
-		Preview: "https://github.com/example/repo/pull/77", Last: "101", UpdatedAt: now,
-		Mail: &record.InboxMail{AccountID: "m1", From: MailAddress{Name: "Alice", Email: "alice@example.com"}},
-	}
-	// 4. Self-tagged connector item.
-	selfTagItem := &record.InboxItem{
-		ID: "github:pr77-tag", Source: "github", Kind: KindMention, Title: "PR #77", Sender: "bot-alias",
-		Preview: "Self event", Last: "c3", UpdatedAt: now,
-		Connector: &InboxConnector{URL: "https://github.com/example/repo/pull/77", Tags: []connector.Tag{{Key: "self", Value: "true"}}},
-	}
+	// The owner's own mail account, self connector tag and explicit-sender precedence rows now run in
+	// task/inboxlink TestForwardsSkipsWhatTheOwnerWrote.
 
 	s.inbox.Hold()
-	for _, it := range []*record.InboxItem{closedItem, selfNameItem, selfMailItem, selfTagItem} {
+	for _, it := range []*record.InboxItem{closedItem, selfNameItem} {
 		s.inbox.look().Items()[it.ID] = it
 	}
 	s.inbox.Release()
@@ -1114,19 +996,9 @@ func TestInboxTodoForwardMultiHostMRAndSelfAuthorSemantics(t *testing.T) {
 			},
 		},
 	}
-	// 2. Self-authored event on the same MR (owner is explicit sender) must be skipped.
-	selfItem := &record.InboxItem{
-		ID: "ext:mr881-self", Source: "forge", Kind: "mr_comment", Title: "[team/app !881] My reply", Sender: "alice",
-		Preview: "Addressed comments", Last: "comment:881:self", UpdatedAt: now,
-		Connector: &InboxConnector{
-			URL: mrURL,
-			Tags: []connector.Tag{
-				{Key: "sender", Value: "alice"},
-				{Key: "author", Value: "alice"},
-			},
-		},
-	}
-	// 3. Self-hosted GitLab MR review event with subpath (/diffs) in body only.
+	// The owner's explicit-sender self event on this MR moved to
+	// task/inboxlink TestForwardsSkipsWhatTheOwnerWrote.
+	// 2. Self-hosted GitLab MR review event with subpath (/diffs) in body only.
 	glItem := &record.InboxItem{
 		ID: "mail:gl42", Source: "mail", Kind: record.KindMail, Title: "MR !42 review", Sender: "bob@example.com",
 		Body: "Please check " + glURL + "/diffs#note_77", Last: "m42", UpdatedAt: now,
@@ -1134,7 +1006,7 @@ func TestInboxTodoForwardMultiHostMRAndSelfAuthorSemantics(t *testing.T) {
 	}
 
 	s.inbox.Hold()
-	for _, it := range []*record.InboxItem{ciItem, selfItem, glItem} {
+	for _, it := range []*record.InboxItem{ciItem, glItem} {
 		s.inbox.look().Items()[it.ID] = it
 	}
 	s.inbox.Release()
@@ -1143,7 +1015,7 @@ func TestInboxTodoForwardMultiHostMRAndSelfAuthorSemantics(t *testing.T) {
 	s.forwardInboxToTodos(ctx)
 	sent := sentToAgent(f)[before:]
 	if len(sent) != 2 {
-		t.Fatalf("expected 2 forwarded MR events (CI + GitLab mail, skipping self), got %d: %v", len(sent), sent)
+		t.Fatalf("expected 2 forwarded MR events (CI + GitLab mail), got %d: %v", len(sent), sent)
 	}
 	joined := strings.Join(sent, "\n===\n")
 	if !strings.Contains(joined, "<persona-untrusted-inbox-event>") ||
@@ -1154,9 +1026,6 @@ func TestInboxTodoForwardMultiHostMRAndSelfAuthorSemantics(t *testing.T) {
 	}
 	if ciItem.TodoForward == nil || ciItem.TodoForward.Status != TodoForwardSent || ciItem.TodoForward.MatchKind != todoForwardMatchPR || ciItem.TodoForward.CanonicalURL != mrURL {
 		t.Fatalf("unexpected ciItem TodoForward: %+v", ciItem.TodoForward)
-	}
-	if selfItem.TodoForward != nil {
-		t.Fatalf("self-authored MR event must not be forwarded: %+v", selfItem.TodoForward)
 	}
 	if glItem.TodoForward == nil || glItem.TodoForward.Status != TodoForwardSent || glItem.TodoForward.MatchKind != todoForwardMatchPR || glItem.TodoForward.CanonicalURL != glURL {
 		t.Fatalf("unexpected glItem TodoForward: %+v", glItem.TodoForward)
