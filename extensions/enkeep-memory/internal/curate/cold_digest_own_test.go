@@ -17,7 +17,7 @@ func TestOwnEditColdEntryPreservesColdDigestBodies(t *testing.T) {
 	}
 
 	const (
-		entryID  = "e-synthetic-cold"
+		entryID   = "e-synthetic-cold"
 		digestKey = "chats/synthetic@2026-10-01"
 	)
 	st.Lock()
@@ -43,6 +43,10 @@ func TestOwnEditColdEntryPreservesColdDigestBodies(t *testing.T) {
 	if got := st.LastRetier(); got == nil || got.DigestBodies != 1 {
 		st.Unlock()
 		t.Fatalf("initial retier report = %+v, want one digest body", got)
+	}
+	if _, err := st.MigrateToSplit(store.SplitMigrateOptions{}); err != nil {
+		st.Unlock()
+		t.Fatal(err)
 	}
 	st.Unlock()
 	if err := st.Close(); err != nil {
